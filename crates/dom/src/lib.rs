@@ -1043,20 +1043,6 @@ impl Document {
         self.record(Mutation::Attr { node: id, name, old });
     }
 
-    /// Replace the text of a text node.
-    pub fn set_text(&mut self, id: NodeId, text: &str) {
-        if let NodeData::Text(t) = &mut self.nodes[id].data {
-            if t != text {
-                let old_len = t.encode_utf16().count();
-                *t = text.to_string();
-                self.record(Mutation::Text { node: id });
-                if !self.live_points.is_empty() {
-                    self.live_replace_data(id, 0, old_len, text.encode_utf16().count());
-                }
-            }
-        }
-    }
-
     /// Is the node attached to the document (reachable from the root,
     /// crossing from shadow roots to their hosts)? An id this document
     /// never allocated (a node of a frame's earlier document, kept by a

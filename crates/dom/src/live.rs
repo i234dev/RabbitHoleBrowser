@@ -212,12 +212,34 @@ impl Document {
         }
     }
 
+    /// Replace the text of a text node. An unchanged assignment leaves live
+    /// positions untouched, unlike the DOM CharacterData replacement steps.
+    pub fn set_text(&mut self, id: NodeId, text: &str) {
+        if matches!(&self.nodes[id].data, NodeData::Text(old) if old != text) {
+            self.set_char_data(id, text);
+        }
+    }
+
+    fn write_character_data(&mut self, id: NodeId, value: String, offset: usize, removed: usize, inserted: &str) -> Option<String> {
+        let (NodeData::Text(current) | NodeData::Comment(current)) = &mut self.nodes[id].data else { return None };
+        let changed = *current != value;
+        let old = std::mem::replace(current, value);
+        if changed {
+            self.record(Mutation::Text { node: id });
+        }
+        // Identical replacement still adjusts live positions.
+        if !self.live_points.is_empty() {
+            self.live_replace_data(id, offset, removed, inserted.encode_utf16().count());
+        }
+        Some(old)
+    }
+
     /// DOM "replace data": replace `count` UTF-16 code units at `offset`
     /// of a text or comment node with `data`, updating live ranges.
     /// Returns the previous value (None for other nodes). Offsets past the
     /// end are clamped.
     pub fn replace_data(&mut self, id: NodeId, offset: usize, count: usize, data: &str) -> Option<String> {
-        let old = self.char_data(id)?.to_string();
+        let old = self.char_data(id)?;
         let units: Vec<u16> = old.encode_utf16().collect();
         let offset = offset.min(units.len());
         let count = count.min(units.len() - offset);
@@ -226,24 +248,13 @@ impl Document {
         out.extend(data.encode_utf16());
         out.extend_from_slice(&units[offset + count..]);
         let new = String::from_utf16_lossy(&out);
-        if new != old {
-            if let NodeData::Text(t) | NodeData::Comment(t) = &mut self.nodes[id].data {
-                *t = new;
-            }
-            self.record(Mutation::Text { node: id });
-        }
-        // Replacing a span with identical data still runs the live-range
-        // replacement steps. Only the rendering invalidation is elided.
-        if !self.live_points.is_empty() {
-            self.live_replace_data(id, offset, count, data.encode_utf16().count());
-        }
-        Some(old)
+        self.write_character_data(id, new, offset, count, data)
     }
 
     /// Set the whole character data of a text or comment node.
     pub fn set_char_data(&mut self, id: NodeId, data: &str) -> Option<String> {
         let len = self.char_data(id)?.encode_utf16().count();
-        self.replace_data(id, 0, len, data)
+        self.write_character_data(id, data.to_owned(), 0, len, data)
     }
 
     /// DOM `Text.splitText`: the text after `offset` (UTF-16 code units)
@@ -279,6 +290,27 @@ mod tests {
         let body = d.create_element("body", vec![]);
         d.append_child(Document::ROOT, body);
         (d, body)
+    }
+
+    #[test]
+    fn whole_text_writes_preserve_mutation_and_live_range_contracts() {
+        let (mut doc, parent) = setup();
+        let node = doc.create_text("a😀b");
+        doc.append_child(parent, node);
+        let point = doc.add_live_point(BoundaryPoint { node, offset: 3 });
+        doc.track_mutations(true);
+        doc.set_text(node, "a😀b");
+        assert_eq!(doc.live_point(point).unwrap().offset, 3);
+        assert!(!doc.has_mutations());
+        assert_eq!(doc.set_char_data(node, "a😀b").as_deref(), Some("a😀b"));
+        assert_eq!(doc.live_point(point).unwrap().offset, 0);
+        assert!(!doc.has_mutations());
+        doc.set_text(node, "new");
+        assert_eq!(doc.char_data(node), Some("new"));
+        assert_eq!(doc.take_mutations().entries, vec![Mutation::Text { node }]);
+        let comment = doc.create(NodeData::Comment("unchanged".into()));
+        doc.set_text(comment, "ignored");
+        assert_eq!(doc.char_data(comment), Some("unchanged"));
     }
 
     #[test]
