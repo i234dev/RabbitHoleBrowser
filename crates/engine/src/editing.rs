@@ -57,9 +57,46 @@ impl Engine {
         Some(self.settle(page, false))
     }
 
+    /// The active control or editing host eligible for a history gesture.
+    pub fn history_host(&self, page: &Page) -> Option<usize> {
+        let n = page.state.focused?;
+        if matches!(page.doc.tag(n), Some("input" | "textarea")) {
+            return (!crate::pointer::is_disabled_control(&page.doc, n) && page.doc.attr(n, "readonly").is_none() &&
+                matches!(page.control_kind(n), crate::ControlKind::Text | crate::ControlKind::TextArea | crate::ControlKind::Password)).then_some(n);
+        }
+        page.doc.editing_host(n)
+    }
+
+    pub fn history_gesture(&self, page: &mut Page, redo: bool) -> Option<ScriptOutcome> {
+        let target = self.history_host(page)?;
+        if !page.doc.can_replay_edit(target, redo) { return Some(ScriptOutcome::default()); }
+        let identity = page.doc.weak_identity();
+        let op = if redo { "historyRedo" } else { "historyUndo" };
+        self.ensure_script_host(page);
+        let mut out = self.dispatch_event(page, target, "beforeinput", input_event_init(op, None, true));
+        if !out.default_prevented && out.navigation.is_none() && identity.is_for(&page.doc) &&
+            self.history_host(page) == Some(target) {
+            if let Some(mut host) = page.script.host.take() {
+                host.realm().begin_task();
+                let changed = host.replay_edit(&mut EngineEnv { engine: self, page }, target, redo);
+                host.realm().set_deadline(None);
+                page.script.host = Some(host);
+                if changed { out.merge(self.dispatch_event(page, target, "input", input_event_init(op, None, false))); }
+            }
+        }
+        Some(out)
+    }
+
     /// Called after keydown. A handled key consumes the GUI default even
     /// if a beforeinput listener prevents the edit or moves focus away.
     pub fn editable_key_default(&self, page: &mut Page, key: &str, mods: Modifiers) -> Option<ScriptOutcome> {
+        if (mods.ctrl || mods.meta) && !mods.alt {
+            match key {
+                "z" | "Z" => return self.history_gesture(page, mods.shift),
+                "y" | "Y" if !mods.shift => return self.history_gesture(page, true),
+                _ => {}
+            }
+        }
         let focused = page.state.focused?;
         if matches!(page.doc.tag(focused), Some("input" | "textarea" | "select" | "button")) { return None; }
         let target = page.doc.editing_host(focused)?;
@@ -76,6 +113,22 @@ impl Engine {
             k if !shortcut && k.chars().count() == 1 && !k.chars().any(char::is_control) => ("inserttext", "insertText", Some(k)),
             _ => return None,
         };
+        self.edit_host_text(page, focused, target, command, input_type, text)
+    }
+
+    /// Preedit is held by the platform. Only the committed composition
+    /// changes the DOM, in a single independently undoable transaction.
+    pub fn commit_composition(&self, page: &mut Page, text: &str) -> Option<ScriptOutcome> {
+        let focused = page.state.focused?;
+        let target = page.doc.editing_host(focused)?;
+        if text.is_empty() { return None; }
+        page.doc.break_edit_group();
+        let out = self.edit_host_text(page, focused, target, "inserttext", "insertText", Some(text));
+        page.doc.break_edit_group();
+        out
+    }
+
+    fn edit_host_text(&self, page: &mut Page, focused: usize, target: usize, command: &str, input_type: &str, text: Option<&str>) -> Option<ScriptOutcome> {
         let Some(selection) = page.doc.selection() else { return Some(ScriptOutcome::default()); };
         if [selection.start, selection.end].iter().any(|p| page.doc.editing_host(p.node) != Some(target)) {
             return Some(ScriptOutcome::default());

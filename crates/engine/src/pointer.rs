@@ -132,7 +132,7 @@ fn chain(doc: &Document, n: NodeId) -> Vec<NodeId> {
     v
 }
 
-fn is_disabled_control(doc: &Document, n: NodeId) -> bool {
+pub(crate) fn is_disabled_control(doc: &Document, n: NodeId) -> bool {
     if matches!(doc.tag(n), Some("button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")) && doc.attr(n, "disabled").is_some() {
         return true;
     }
