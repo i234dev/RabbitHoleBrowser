@@ -225,6 +225,9 @@ impl Document {
         let changed = *current != value;
         let old = std::mem::replace(current, value);
         if changed {
+            if let Some(entry) = &mut self.history.pending {
+                entry.text(id, &old, current, None);
+            }
             self.record(Mutation::Text { node: id });
         }
         // Identical replacement still adjusts live positions.
