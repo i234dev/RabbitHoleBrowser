@@ -110,7 +110,23 @@ fn run_file(dir: &Path, rel: &str) -> Stats {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(_) => return Stats::default(),
     };
-    run_script(&text)
+    rabbithole_wasm::features::set(features_for(rel));
+    let st = run_script(&text);
+    rabbithole_wasm::features::set(Default::default());
+    st
+}
+
+/// Validation features a file is written against. The threads proposal
+/// repository still builds on WebAssembly 1.0 (one memory, one table, as
+/// its `assert_invalid` cases check); the custom-descriptors proposal
+/// relaxes `br_on_cast` typing, which the core suite does not include.
+fn features_for(rel: &str) -> rabbithole_wasm::features::Features {
+    let threads = rel.starts_with("proposals/threads/");
+    rabbithole_wasm::features::Features {
+        multi_memory: !threads,
+        multi_table: !threads,
+        relaxed_branch_casts: rel.starts_with("proposals/custom-descriptors/"),
+    }
 }
 
 /// Files of the fast default subset (all must pass completely).

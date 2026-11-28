@@ -162,6 +162,7 @@ fn open_snapshot() {
     let Some((parent, before, tag, ns, form)) = context else { return };
     let mut parser = Parser::new_fragment(parent, &tag, ns, parent, before, form, true, false);
     parser.set_pause_on_scripts(true);
+    parser.set_merge_following_text(true);
     parser.set_insertion_point_at_end();
     // The engine's outer script is already executing. A written external
     // blocking script must wait until that script and its checkpoint end.
