@@ -45,6 +45,8 @@ pub(super) fn ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     let Some(mut id) = locale_id::parse(&tag) else {
         return realm.range_error(&format!("Incorrect locale information provided: {}", tag));
     };
+    // ApplyOptionsToTag canonicalizes the tag before the options apply.
+    locale_id::canonicalize_id(&mut id);
     // UpdateLanguageId.
     if let Some(o) = options {
         if let Some(lang) = get_opt(realm, o, "language")? {
@@ -226,6 +228,7 @@ fn likely_special(lang: &str, script: Option<&str>, region: Option<&str>) -> Opt
         ("und", None, Some("fr")) => ("fr", "latn", ""),
         ("und", None, Some("es")) => ("es", "latn", ""),
         ("und", None, Some("th")) => ("th", "thai", ""),
+        ("und", None, Some("cw")) => ("pap", "latn", ""),
         _ => return None,
     })
 }
@@ -268,7 +271,7 @@ fn maximize_id(id: &mut LocaleId) {
             id.region = Some(r.to_ascii_lowercase());
         }
     }
-    let extra: &[(&str, &str, &str)] = &[("jbo", "Latn", "001"), ("hak", "Hans", "CN"), ("hsn", "Hans", "CN"), ("xtg", "Latn", "FR"), ("yi", "Hebr", "UA"), ("gss", "Grek", "GR"), ("hyw", "Armn", "AM")];
+    let extra: &[(&str, &str, &str)] = &[("jbo", "Latn", "001"), ("hak", "Hans", "CN"), ("hsn", "Hans", "CN"), ("yi", "Hebr", "UA"), ("gss", "Grek", "GR"), ("hyw", "Armn", "AM"), ("aa", "Latn", "ET"), ("aae", "Latn", "IT"), ("pap", "Latn", "CW")];
     let found = locale_id::LIKELY.iter().chain(extra.iter()).find(|(l, _, _)| *l == id.language);
     if let Some((_, s, r)) = found {
         if id.script.is_none() {

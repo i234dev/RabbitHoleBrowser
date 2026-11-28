@@ -38,6 +38,11 @@ pub const ARGS_USED: &str = "\u{0}argsused";
 /// function itself, which the frame serves without an object).
 pub const ARGS_OBJ: &str = "\u{0}argsobj";
 
+/// Marker in a function's own set: it reads some function's legacy
+/// `.arguments` property (often its own, `f.arguments`), so it keeps an
+/// arguments object for that property to return.
+pub const LEGACY_ARGS: &str = "\u{0}legacyargs";
+
 /// Marker in a function's own set: an arrow function is nested in it
 /// (through arrows only): its `this` / `super()` may be used from there.
 pub const HAS_ARROW: &str = "\u{0}arrow";
@@ -110,6 +115,16 @@ impl Analyzer {
                 if obj || i != last {
                     self.sets[i].insert(ARGS_OBJ.to_string());
                 }
+                return;
+            }
+        }
+    }
+
+    /// A `.arguments` property read at the current level.
+    fn legacy_args(&mut self) {
+        for i in (1..self.sets.len()).rev() {
+            if !self.arrow[i] {
+                self.sets[i].insert(LEGACY_ARGS.to_string());
                 return;
             }
         }
@@ -360,6 +375,29 @@ impl Analyzer {
         }
     }
 
+    /// A class element's key: one compiled as a strict arrow (see
+    /// [`crate::ast::strict_class_key`]) is a nested arrow level.
+    fn class_key(&mut self, k: &PropertyKey) {
+        match k {
+            PropertyKey::Computed(e) if crate::ast::strict_class_key(e) => {
+                for i in (1..self.sets.len()).rev() {
+                    if !self.arrow[i] {
+                        self.sets[i].insert(HAS_ARROW.to_string());
+                        break;
+                    }
+                }
+                self.stack.push(std::ptr::null());
+                self.arrow.push(true);
+                self.sets.push(NameSet::default());
+                self.expr(e);
+                self.sets.pop();
+                self.arrow.pop();
+                self.stack.pop();
+            }
+            _ => self.prop_key(k),
+        }
+    }
+
     fn elements(&mut self, list: &[ArrayElement]) {
         for a in list {
             match a {
@@ -380,11 +418,11 @@ impl Analyzer {
             match m {
                 ClassMember::Constructor(f) => self.function(f),
                 ClassMember::Method { key, value, .. } | ClassMember::Getter { key, value, .. } | ClassMember::Setter { key, value, .. } => {
-                    self.prop_key(key);
+                    self.class_key(key);
                     self.function(value);
                 }
                 ClassMember::Field { key, value, .. } => {
-                    self.prop_key(key);
+                    self.class_key(key);
                     if let Some(v) = value {
                         self.synthetic(|a| a.expr(v));
                     }
@@ -485,7 +523,11 @@ impl Analyzer {
             ExprKind::Member { object, property, .. } => {
                 self.expr(object);
                 match property {
-                    MemberProp::Identifier(_) => {}
+                    MemberProp::Identifier(n) => {
+                        if n == "arguments" {
+                            self.legacy_args();
+                        }
+                    }
                     MemberProp::Private(n) => self.name(&format!("#{}", n)),
                     MemberProp::Computed(k) => self.expr(k),
                 }
