@@ -15,8 +15,18 @@ impl App {
     pub(crate) fn redraw(&mut self) {
         let size = self.window_size();
         let (w, h) = (size.width, size.height);
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else { return };
-        if self.surface.is_none() {
+        // Android: the surface covers the whole window, the UI only its
+        // content rect (below the status bar, above the keyboard).
+        #[cfg(target_os = "android")]
+        let (full, origin) = {
+            let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(size);
+            let (l, t, _, _) = super::android::content_rect(full);
+            (full, (l.max(0) as usize, t.max(0) as usize))
+        };
+        #[cfg(not(target_os = "android"))]
+        let full = size;
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(full.width), NonZeroU32::new(full.height)) else { return };
+        if w == 0 || h == 0 || self.surface.is_none() {
             return;
         }
         if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
@@ -25,8 +35,24 @@ impl App {
         let picture = self.paint(w, h);
         let Some(surface) = self.surface.as_mut() else { return };
         if let Ok(mut buffer) = surface.buffer_mut() {
-            let n = buffer.len().min(self.canvas.data.len());
-            buffer[..n].copy_from_slice(&self.canvas.data[..n]);
+            #[cfg(target_os = "android")]
+            {
+                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                buffer.fill(bg);
+                let (fw, fh) = (full.width as usize, full.height as usize);
+                let (cw, ch) = (w as usize, h as usize);
+                for row in 0..ch.min(fh.saturating_sub(origin.1)) {
+                    let src = &self.canvas.data[row * cw..row * cw + cw];
+                    let dst_start = (row + origin.1) * fw + origin.0;
+                    let n = cw.min(fw.saturating_sub(origin.0));
+                    buffer[dst_start..dst_start + n].copy_from_slice(&src[..n]);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let n = buffer.len().min(self.canvas.data.len());
+                buffer[..n].copy_from_slice(&self.canvas.data[..n]);
+            }
             if buffer.present().is_ok() {
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
