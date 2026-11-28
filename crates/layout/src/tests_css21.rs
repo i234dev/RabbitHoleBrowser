@@ -713,3 +713,14 @@ fn first_line_color_reaches_currentcolor_of_inline_boxes() {
     assert_eq!(bg(0), (lime, lime), "{}", t.dump());
     assert_eq!(bg(1).0, rabbithole_gfx::Color::rgb(255, 0, 0));
 }
+
+#[test]
+fn cloned_inline_boxes_get_their_edges_on_every_line() {
+    let fx = Fx::new("<div><span style='border: 5px solid; box-decoration-break: clone'>a<br>b</span></div>", "body { margin: 0 }");
+    let t = fx.layout();
+    let div = &t.root.children[0].children[0];
+    for l in 0..2 {
+        let edges = div.lines[l].fragments.iter().find_map(|f| match &f.kind { crate::tree::FragmentKind::InlineBox { left_edge, right_edge, .. } => Some((*left_edge, *right_edge, f.rect.x)), _ => None }).unwrap();
+        assert!(edges.0 && edges.1 && close(edges.2, 0.0), "line {l}: {edges:?} {}", t.dump());
+    }
+}

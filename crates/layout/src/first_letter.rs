@@ -340,6 +340,9 @@ fn first_line_box_style(style: &rabbithole_style::ComputedStyle, origin: rabbith
     swap(&mut s.border_color.bottom);
     swap(&mut s.border_color.left);
     s.box_shadow.iter_mut().for_each(|sh| swap(&mut sh.color));
+    if let Some(c) = s.outline_color.as_mut() {
+        swap(c);
+    }
     use rabbithole_style::BackgroundImage as I;
     for l in s.background_layers.iter_mut() {
         if let I::LinearGradient { stops, .. } | I::RadialGradient { stops, .. } | I::ConicGradient { stops, .. } = &mut l.image {

@@ -1268,6 +1268,26 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             o.started_here = false;
             o.pending = 0.0;
         }
+        // `box-decoration-break: clone` boxes start every line with their
+        // start edge.
+        if self.cur.open.iter().any(|o| self.items_clone(o.item)) {
+            let cw = self.content_w;
+            let mut x = x;
+            for i in 0..self.cur.open.len() {
+                let st = self.style(self.cur.open[i].item).clone();
+                self.cur.open[i].start_x = x;
+                self.cur.open[i].origin_x = x;
+                if st.box_decoration_clone {
+                    self.cur.open[i].started_here = true;
+                    x += st.border_width.left + st.padding.left.resolve_or_zero(cw);
+                }
+            }
+            self.cur.x = x;
+        }
+    }
+
+    fn items_clone(&self, item: usize) -> bool {
+        self.style(item).box_decoration_clone
     }
 
     fn run(&mut self, pieces: &[Piece]) -> f32 {
@@ -2777,6 +2797,21 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // ones. Bidi mirroring must transform their full widths, before it
         // updates the cursor/open markers for the next line.
         let line_end = self.cur.x;
+        // `box-decoration-break: clone` boxes end with their end edge on
+        // every line (inner boxes' edges inside outer ones').
+        let cw = self.content_w;
+        let mut ends: Vec<f32> = Vec::new();
+        if self.cur.open.iter().any(|o| self.items_clone(o.item)) {
+            let mut cloned_edges = 0.0;
+            ends = vec![line_end; self.cur.open.len()];
+            for idx in (0..self.cur.open.len()).rev() {
+                let st = self.style(self.cur.open[idx].item);
+                ends[idx] = line_end + cloned_edges;
+                if st.box_decoration_clone {
+                    cloned_edges += st.border_width.right + st.padding.right.resolve_or_zero(cw);
+                }
+            }
+        }
         for idx in 0..self.cur.open.len() {
             let (start_x, item, started_here) = {
                 let o = &self.cur.open[idx];
@@ -2785,13 +2820,16 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if start_x > line_end + 0.01 {
                 continue;
             }
-            if needs_bg(self.style(item)) {
+            let style = self.style(item);
+            let clone = style.box_decoration_clone;
+            let edge = if clone { style.border_width.right + style.padding.right.resolve_or_zero(cw) } else { 0.0 };
+            if needs_bg(style) {
                 self.cur.bg.push(BgFrag {
                     x: start_x,
-                    w: (line_end - start_x).max(0.0),
+                    w: (ends.get(idx).copied().unwrap_or(line_end) + edge - start_x).max(0.0),
                     item,
                     left_edge: started_here,
-                    right_edge: false,
+                    right_edge: clone,
                     tail_space: false,
                 });
             }

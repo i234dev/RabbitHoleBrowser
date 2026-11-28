@@ -1824,6 +1824,9 @@ pub struct ComputedStyle {
     pub outline_width: f32,
     /// `outline-style: auto`: an automatic color takes `accent-color`.
     pub outline_auto: bool,
+    /// `box-decoration-break: clone`: each fragment gets the whole box's
+    /// borders, padding and backgrounds.
+    pub box_decoration_clone: bool,
     pub outline_style: BorderStyle,
     /// `None` = `invert`/currentcolor
     pub outline_color: Option<Color>,
@@ -2214,6 +2217,7 @@ impl ComputedStyle {
             transform3d: None,
             outline_width: 3.0,
             outline_auto: false,
+            box_decoration_clone: false,
             outline_style: BorderStyle::None,
             outline_color: None,
             outline_offset: 0.0,
