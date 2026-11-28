@@ -1652,3 +1652,12 @@ fn layer_plan_snapshots_fixed_layers_that_read_the_page() {
     // The header and the dialog are adjacent fixed groups: one snapshot.
     assert_eq!(layer_kinds(&plan), [FixedBackdrop, Scroll]);
 }
+
+#[test]
+fn auto_outlines_take_the_accent_color() {
+    let fx = Fixture::new("<div id=a></div><div id=b></div>", "div { width: 10px; height: 10px } #a { outline: auto; accent-color: rgb(128, 0, 128) } #b { outline: auto 3px; outline-color: rgb(0, 128, 0); accent-color: red }");
+    let list = fx.display_list();
+    let colors: Vec<rabbithole_gfx::Color> = list.items.iter().filter_map(|i| match i { DisplayItem::Border { colors, widths, .. } if widths[0] > 0.0 => Some(colors[0]), _ => None }).collect();
+    assert!(colors.contains(&rabbithole_gfx::Color::rgb(128, 0, 128)), "{colors:?}");
+    assert!(colors.contains(&rabbithole_gfx::Color::rgb(0, 128, 0)), "{colors:?}");
+}
