@@ -354,3 +354,31 @@ fn element_from_point_uses_paint_order() {
     assert_eq!(eval(&e, &mut page, "document.elementFromPoint(50, 50).id"), "top");
     assert_eq!(eval(&e, &mut page, "document.elementFromPoint(50, 200).id"), "under");
 }
+
+/// "Update the rendering" before a paint runs the Resize / Intersection
+/// observer steps whatever the time since they last ran, and restyles what
+/// their callbacks change: the next frame never shows the state before
+/// them.
+#[test]
+fn observers_run_before_each_painted_frame() {
+    let mut e = engine(true);
+    let mut page = load(
+        &mut e,
+        r#"<div id="box" style="width:100px;height:20px"></div><p id="label">none</p>
+           <script>
+             new ResizeObserver(es => {
+               for (const en of es) document.getElementById('label').textContent = 'w' + Math.round(en.contentRect.width);
+             }).observe(document.getElementById('box'));
+           </script>"#,
+    );
+    let _ = e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "document.getElementById('label').textContent"), "w100");
+    for w in [150, 60, 220] {
+        // A handler resizes the box; the frame painted right after (well
+        // within 16 ms of the previous one) delivers the observation.
+        eval(&e, &mut page, &format!("document.getElementById('box').style.width = '{w}px'; ''"));
+        let _ = e.update_rendering(&mut page);
+        let label = page.doc.element_by_id("label").unwrap();
+        assert_eq!(page.doc.text_content(label), format!("w{w}"));
+    }
+}
