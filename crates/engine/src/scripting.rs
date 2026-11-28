@@ -1044,6 +1044,30 @@ impl Engine {
         self.tick_tasks(page, None).1
     }
 
+    /// HTML "update the rendering" before painting a frame: the Resize /
+    /// Intersection observer steps run against the current layout (when
+    /// observers are active and something changed), and what their
+    /// callbacks change is restyled, so the painted frame never shows the
+    /// state before them. Embedders call this right before painting.
+    pub fn update_rendering(&self, page: &mut Page) -> ScriptOutcome {
+        let Some(mut host) = page.script.host.take() else {
+            return ScriptOutcome::default();
+        };
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        let ran = {
+            let mut env = EngineEnv { engine: self, page };
+            let ran = host.update_rendering(&mut env, now);
+            host.realm().set_deadline(None);
+            ran
+        };
+        page.script.host = Some(host);
+        if ran {
+            self.settle(page, false)
+        } else {
+            ScriptOutcome::default()
+        }
+    }
+
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
         // Images first: install finished background loads, fire their
         // events and advance animations.
