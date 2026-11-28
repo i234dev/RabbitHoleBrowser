@@ -14,8 +14,17 @@ pub fn handle(req: &Request, cfg: &Config) -> Option<Response> {
         "/html/syntax/speculative-parsing/resources/stash.py" => Some(speculative_stash(req, cfg)),
         "/FileAPI/file/resources/echo-content-escaped.py" => Some(echo_content(req, true)),
         "/fetch/api/resources/echo-content.py" => Some(echo_content(req, false)),
+        "/dom/nodes/encoding.py" => Some(meta_charset(req)),
         _ => None,
     }
+}
+
+/// `/dom/nodes/encoding.py?label=L`: an HTML document declaring its
+/// encoding with `<meta charset="L">` (HTML-escaped).
+fn meta_charset(req: &Request) -> Response {
+    let label = req.get("label").unwrap_or_default();
+    let escaped = label.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;");
+    Response::new(200, "text/html", format!("<!doctype html><meta charset=\"{escaped}\">").into_bytes())
 }
 
 /// `/common/slow.py?delay=MS`: an empty response after `delay` ms

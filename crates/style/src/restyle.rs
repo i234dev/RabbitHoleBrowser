@@ -500,6 +500,12 @@ impl InvalidationMap {
                     add_attr_dep(&mut self.attrs, "checked", rel, subject);
                     add_attr_dep(&mut self.attrs, "selected", rel, subject);
                 }
+                // `:heading()` levels follow `headingoffset` / `headingreset`
+                // of the element and its ancestors.
+                Pseudo::Heading(_) => {
+                    *self.attrs.entry("headingoffset".into()).or_default() |= rel | R_DESC;
+                    *self.attrs.entry("headingreset".into()).or_default() |= rel | R_DESC;
+                }
                 // `:lang()` looks at the nearest ancestor with `lang`.
                 Pseudo::Lang(_) => {
                     add_attr_dep(&mut self.attrs, "lang", rel | R_DESC, None);

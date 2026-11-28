@@ -755,6 +755,9 @@ fn signal_throw_if_aborted(realm: &mut Realm, this: Value, _: &[Value]) -> JsRes
     Ok(Value::Undefined)
 }
 
+/// DOM "signal abort": the signal and its dependent signals (those of
+/// `AbortSignal.any()`) are all marked aborted, with the same reason,
+/// before any of their abort steps run.
 pub(crate) fn abort_signal(realm: &mut Realm, sig: ObjectId, reason: Option<Value>) {
     if get_hidden(realm, sig, "__aborted").truthy() {
         return;
@@ -764,7 +767,65 @@ pub(crate) fn abort_signal(realm: &mut Realm, sig: ObjectId, reason: Option<Valu
         _ => dom_exception(realm, "AbortError", "signal is aborted without reason"),
     };
     set_hidden(realm, sig, "__aborted", Value::Bool(true));
-    set_hidden(realm, sig, "__reason", reason);
+    set_hidden(realm, sig, "__reason", reason.clone());
+    let mut dependents = Vec::new();
+    for d in signal_list(realm, sig, "__dependents") {
+        if !get_hidden(realm, d, "__aborted").truthy() {
+            set_hidden(realm, d, "__aborted", Value::Bool(true));
+            set_hidden(realm, d, "__reason", reason.clone());
+            dependents.push(d);
+        }
+    }
+    let _roots: Vec<rabbithole_js::Root> = dependents.iter().map(|&d| realm.root_object(d)).collect();
+    run_abort_steps(realm, sig);
+    for d in dependents {
+        run_abort_steps(realm, d);
+    }
+}
+
+/// The signals held (weakly, for dependents) in hidden list `key` of `sig`.
+fn signal_list(realm: &mut Realm, sig: ObjectId, key: &str) -> Vec<ObjectId> {
+    let list = get_hidden(realm, sig, key);
+    let V::Object(a) = list.v() else { return Vec::new() };
+    let items: Vec<Value> = realm.obj(a).array_elements().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for item in items {
+        let target = if key == "__dependents" {
+            // WeakRef: a dependent signal nobody holds can go.
+            match realm.get_str(item.clone(), "deref").and_then(|f| realm.call(f, item, &[])) {
+                Ok(v) => v,
+                Err(_) => Value::Undefined,
+            }
+        } else {
+            item
+        };
+        if let V::Object(o) = target.v() {
+            out.push(o);
+        }
+    }
+    out
+}
+
+/// Append `value` to hidden array `key` of `sig`.
+fn push_hidden(realm: &mut Realm, sig: ObjectId, key: &str, value: Value) {
+    let list = get_hidden(realm, sig, key);
+    let arr = match list.v() {
+        V::Object(a) => a,
+        _ => {
+            let a = realm.new_array(Vec::new());
+            set_hidden(realm, sig, key, Value::Object(a));
+            a
+        }
+    };
+    if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
+        elements.push(value);
+        *length = elements.len() as u32;
+    }
+}
+
+/// The abort steps of a signal: listeners registered with it are removed
+/// and `abort` fires.
+fn run_abort_steps(realm: &mut Realm, sig: ObjectId) {
     // Remove listeners registered with this signal.
     let list = get_hidden(realm, sig, "__listeners");
     if let V::Object(a) = list.v() {
@@ -815,8 +876,57 @@ fn abort_timeout_fire(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<
     Ok(Value::Undefined)
 }
 
-fn abort_signal_any(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Object(new_abort_signal(realm)))
+/// `AbortSignal.any(signals)`: DOM "create a dependent abort signal".
+fn abort_signal_any(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'any' on 'AbortSignal': 1 argument required, but only 0 present."));
+    }
+    let items = realm.iterate_to_vec(arg(args, 0))?;
+    let signal_proto = proto("AbortSignal");
+    let mut signals = Vec::new();
+    for v in items {
+        let ok = matches!(v.v(), V::Object(o) if {
+            let mut p = realm.obj(o).proto;
+            let mut found = false;
+            while let Some(q) = p {
+                if q == signal_proto { found = true; break; }
+                p = realm.obj(q).proto;
+            }
+            found
+        });
+        let V::Object(o) = v.v() else { return Err(realm.throw_type_error("Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'.")) };
+        if !ok {
+            return Err(realm.throw_type_error("Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'."));
+        }
+        signals.push(o);
+    }
+    let result = new_abort_signal(realm);
+    for &s in &signals {
+        if get_hidden(realm, s, "__aborted").truthy() {
+            let reason = get_hidden(realm, s, "__reason");
+            set_hidden(realm, result, "__aborted", Value::Bool(true));
+            set_hidden(realm, result, "__reason", reason);
+            return Ok(Value::Object(result));
+        }
+    }
+    set_hidden(realm, result, "__dependent", Value::Bool(true));
+    let weak_ctor = realm.get_str(Value::Object(realm.global()), "WeakRef")?;
+    let mut sources: Vec<ObjectId> = Vec::new();
+    for &s in &signals {
+        let from = if get_hidden(realm, s, "__dependent").truthy() { signal_list(realm, s, "__sources") } else { vec![s] };
+        for src in from {
+            if sources.contains(&src) {
+                continue;
+            }
+            sources.push(src);
+            push_hidden(realm, result, "__sources", Value::Object(src));
+            let weak = if realm.is_callable(&weak_ctor) { realm.construct(weak_ctor.clone(), &[Value::Object(result)], weak_ctor.clone())? } else { Value::Undefined };
+            if weak.is_object() {
+                push_hidden(realm, src, "__dependents", weak);
+            }
+        }
+    }
+    Ok(Value::Object(result))
 }
 
 // ----------------------------------------------------------- Notification
@@ -868,7 +978,7 @@ pub(crate) fn forms_data_set(doc: &Document, form: NodeId) -> (Vec<(String, Stri
                 for o in doc.select_options(n) {
                     if doc.is_option_selected(o) && !doc.option_disabled(o) {
                         let value = doc.attr(o, "value").map(str::to_string)
-                            .unwrap_or_else(|| doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "));
+                            .unwrap_or_else(|| doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
                         fields.push((name.clone(), value));
                     }
                 }
@@ -888,7 +998,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.obj_mut(de).set_proto(Some(error_proto));
     realm.define_method(de, "toString", 0, dom_exception_to_string);
     for (k, v) in [("INDEX_SIZE_ERR", 1.0), ("HIERARCHY_REQUEST_ERR", 3.0), ("NOT_FOUND_ERR", 8.0), ("NOT_SUPPORTED_ERR", 9.0), ("INVALID_STATE_ERR", 11.0), ("SYNTAX_ERR", 12.0), ("ABORT_ERR", 20.0)] {
-        realm.define_property(de, k, Value::Number(v), 0);
+        // WebIDL constants: read-only, enumerable, non-configurable.
+        realm.define_property(de, k, Value::Number(v), rabbithole_js::ENUMERABLE);
     }
     let dp = define_class(realm, "DOMParser", None, dom_parser_ctor);
     realm.define_method(dp, "parseFromString", 2, dom_parser_parse);
@@ -943,8 +1054,11 @@ pub(crate) fn install(realm: &mut Realm) {
         }
     }
     let nf = realm.new_object();
-    for (k, v) in [("FILTER_ACCEPT", 1.0), ("FILTER_REJECT", 2.0), ("FILTER_SKIP", 3.0), ("SHOW_ALL", 4294967295.0), ("SHOW_ELEMENT", 1.0), ("SHOW_TEXT", 4.0), ("SHOW_COMMENT", 128.0), ("SHOW_DOCUMENT", 256.0), ("SHOW_DOCUMENT_FRAGMENT", 1024.0)] {
-        realm.define_property(nf, k, Value::Number(v), 0);
+    // The NodeFilter callback interface object and its constants.
+    for (k, v) in [("FILTER_ACCEPT", 1.0), ("FILTER_REJECT", 2.0), ("FILTER_SKIP", 3.0), ("SHOW_ALL", 4294967295.0), ("SHOW_ELEMENT", 1.0), ("SHOW_ATTRIBUTE", 2.0),
+        ("SHOW_TEXT", 4.0), ("SHOW_CDATA_SECTION", 8.0), ("SHOW_ENTITY_REFERENCE", 16.0), ("SHOW_ENTITY", 32.0), ("SHOW_PROCESSING_INSTRUCTION", 64.0),
+        ("SHOW_COMMENT", 128.0), ("SHOW_DOCUMENT", 256.0), ("SHOW_DOCUMENT_TYPE", 512.0), ("SHOW_DOCUMENT_FRAGMENT", 1024.0), ("SHOW_NOTATION", 2048.0)] {
+        realm.define_property(nf, k, Value::Number(v), ENUMERABLE);
     }
     realm.define_global("NodeFilter", Value::Object(nf));
     define_class(realm, "Selection", None, illegal_ctor);

@@ -34,6 +34,25 @@ pub fn decode_text_with_encoding(body: &[u8], hint: Option<&str>) -> (String, &'
     }
 }
 
+/// Whether `body` decodes without errors in the encoding named `name` (as
+/// chosen by [`decode_text_with_encoding`]; a byte order mark is skipped).
+/// XML treats malformed input as a fatal well-formedness error (XML 1.0
+/// §4.3.3), where HTML decoding substitutes U+FFFD.
+pub fn decodes_cleanly(body: &[u8], name: &str) -> bool {
+    let (enc, body) = match bom_sniff(body) {
+        Some((enc, n)) => (enc, &body[n..]),
+        None => match Encoding::for_label(name) {
+            Some(enc) => (enc, body),
+            None => return true,
+        },
+    };
+    if enc == Encoding::UTF_8 {
+        return std::str::from_utf8(body).is_ok();
+    }
+    let mut out = String::with_capacity(body.len());
+    enc.new_decoder().decode(body, true, true, &mut out).is_ok()
+}
+
 /// Decode a style sheet (CSS Syntax 3 §3.2): byte order mark, then the
 /// HTTP charset, then an `@charset "...";` rule at the very start (UTF-16
 /// labels mean UTF-8 there), then as [`decode_text`] without a hint.
@@ -143,6 +162,16 @@ mod tests {
             u16be.extend_from_slice(&u.to_be_bytes());
         }
         assert_eq!(decode_text(&u16be, None), "hi");
+    }
+
+    #[test]
+    fn strict_decoding_check() {
+        assert!(decodes_cleanly("caf\u{e9}".as_bytes(), "UTF-8"));
+        assert!(!decodes_cleanly(b"invalid \xbf byte", "UTF-8"));
+        assert!(decodes_cleanly(b"\xbf", "windows-1252"));
+        assert!(!decodes_cleanly(b"\x82", "Shift_JIS"));
+        // A byte order mark selects the encoding.
+        assert!(decodes_cleanly(&[0xEF, 0xBB, 0xBF, b'x'], "windows-1252"));
     }
 
     #[test]

@@ -1067,8 +1067,12 @@ fn memory_buffer(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Va
             }
         }
     }
-    let abp = realm.intrinsics.get("ArrayBufferPrototype");
-    let ab = realm.alloc(Object::new(abp, ObjectKind::ArrayBuffer(rabbithole_js::heap::ArrayBufferData::from_rc(cur))));
+    // A shared memory's buffer is a SharedArrayBuffer.
+    let shared = mem.ty.shared;
+    let abp = realm.intrinsics.get(if shared { "SharedArrayBufferPrototype" } else { "ArrayBufferPrototype" });
+    let mut data = rabbithole_js::heap::ArrayBufferData::from_rc(cur);
+    data.shared = shared;
+    let ab = realm.alloc(Object::new(abp, ObjectKind::ArrayBuffer(data)));
     realm.define_property(id, key, Value::Object(ab), 0);
     Ok(Value::Object(ab))
 }

@@ -58,6 +58,9 @@ pub enum Pseudo {
     Lang(Vec<String>),
     /// `:dir(rtl)` (true) / `:dir(ltr)`.
     Dir(bool),
+    /// `:heading` (empty: any level) / `:heading(levels)`: the HTML h1–h6
+    /// elements (Selectors 5).
+    Heading(Vec<i32>),
     Enabled,
     Disabled,
     Checked,
@@ -372,19 +375,23 @@ pub struct SelectorParser<'a> {
     /// An unknown pseudo-class was read (it never matches; the rule does
     /// not count as valid for `@import` placement).
     pub(crate) unknown_pseudo: bool,
+    /// The end of the input closes open attribute selectors (a whole
+    /// selector string, as `querySelector` parses it; not a rule prelude,
+    /// which ends at its block).
+    eof_closes: bool,
 }
 
 impl<'a> SelectorParser<'a> {
     pub fn new(toks: &'a [Token]) -> Self {
-        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, unknown_pseudo: false }
+        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, unknown_pseudo: false, eof_closes: false }
     }
 
     pub(crate) fn nested(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
-        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false }
+        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false, eof_closes: false }
     }
 
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false }
+        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false, eof_closes: self.eof_closes }
     }
 
     fn nesting(&self) -> Pseudo {
@@ -420,6 +427,18 @@ impl<'a> SelectorParser<'a> {
 
     /// Parse a comma separated selector list. Returns None if any selector
     /// is invalid (the whole rule is then dropped, as the spec requires).
+    /// Parse a selector string for the DOM selector APIs ("parse a
+    /// selector"): unknown pseudo-classes and pseudo-elements make it
+    /// invalid, and the end of the string closes open blocks.
+    pub fn parse_list_strict(&mut self) -> Option<Vec<Selector>> {
+        self.eof_closes = true;
+        let list = self.parse_list()?;
+        if self.unknown_pseudo {
+            return None;
+        }
+        Some(list)
+    }
+
     pub fn parse_list(&mut self) -> Option<Vec<Selector>> {
         let mut list = Vec::new();
         loop {
@@ -592,6 +611,9 @@ impl<'a> SelectorParser<'a> {
         };
         self.skip_ws();
         let op = match self.peek() {
+            None if self.eof_closes => {
+                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false });
+            }
             Some(Token::CloseBracket) => {
                 self.pos += 1;
                 return Some(AttrSelector {
@@ -636,8 +658,11 @@ impl<'a> SelectorParser<'a> {
             self.pos += 1;
             self.skip_ws();
         }
-        if self.bump() != Some(&Token::CloseBracket) {
-            return None;
+        let eof_closes = self.eof_closes;
+        match self.bump() {
+            Some(Token::CloseBracket) => {}
+            None if eof_closes => {}
+            _ => return None,
         }
         Some(AttrSelector {
             any_namespace, namespace,
@@ -674,7 +699,15 @@ impl<'a> SelectorParser<'a> {
                     return Some(PseudoParse::Element(e));
                 }
                 if pseudo_element {
-                    // Unknown pseudo-element (::-webkit-scrollbar, ...) never matches.
+                    // Pseudo-elements without styling here (::-webkit-scrollbar,
+                    // ::cue, ...) never match; other names are invalid.
+                    let valid = lname.starts_with('-')
+                        || matches!(lname.as_str(), "cue" | "cue-region" | "view-transition" | "details-content" | "checkmark" | "picker-icon"
+                            | "column" | "scroll-marker" | "scroll-marker-group" | "search-text" | "first-letter" | "first-line" | "spelling-error"
+                            | "grammar-error" | "target-text");
+                    if !valid {
+                        self.unknown_pseudo = true;
+                    }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
                 Some(PseudoParse::Class(match lname.as_str() {
@@ -708,7 +741,9 @@ impl<'a> SelectorParser<'a> {
                     "popover-open" => Pseudo::PopoverOpen,
                     "fullscreen" | "-webkit-full-screen" | "picture-in-picture" | "autofill" | "-webkit-autofill" | "user-invalid"
                     | "user-valid" | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
-                    | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" => Pseudo::NeverState,
+                    | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
+                    | "active-view-transition" | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
+                    "-webkit-any-link" | "-moz-any-link" => Pseudo::AnyLink,
                     "hover" => Pseudo::Hover,
                     "active" => Pseudo::Active,
                     "focus" => Pseudo::Focus,
@@ -718,6 +753,7 @@ impl<'a> SelectorParser<'a> {
                     "target" => Pseudo::Target,
                     "host" => Pseudo::Host(Vec::new()),
                     "defined" => Pseudo::Defined,
+                    "heading" => Pseudo::Heading(Vec::new()),
                     _ => {
                         self.unknown_pseudo = true;
                         Pseudo::Never
@@ -774,6 +810,11 @@ impl<'a> SelectorParser<'a> {
                         let mut sub = self.subparser(inner);
                         // Forgiving selector list: drop invalid parts.
                         let mut list = if lname == "not" { sub.parse_list()? } else { sub.parse_list_forgiving() };
+                        // (:not() takes a plain selector list: an unknown
+                        // pseudo-class makes the whole selector invalid.)
+                        if lname == "not" && sub.unknown_pseudo {
+                            self.unknown_pseudo = true;
+                        }
                         // The default namespace applies to the subject of a logical
                         // combination only when it has an explicit type or universal.
                         for selector in &mut list {
@@ -835,6 +876,22 @@ impl<'a> SelectorParser<'a> {
                             return None;
                         }
                         Pseudo::Lang(ranges)
+                    }
+                    "heading" => {
+                        // A comma-separated list of integers.
+                        let mut levels = Vec::new();
+                        let mut want_number = true;
+                        for t in inner.iter().filter(|t| !matches!(t, Token::Whitespace)) {
+                            match t {
+                                Token::Number(value) if want_number && value.fract() == 0.0 => { levels.push(*value as i32); want_number = false; }
+                                Token::Comma if !want_number => want_number = true,
+                                _ => return None,
+                            }
+                        }
+                        if want_number {
+                            return None;
+                        }
+                        Pseudo::Heading(levels)
                     }
                     "dir" => {
                         let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
@@ -1518,6 +1575,12 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 None => false,
             },
             Pseudo::Dir(rtl) => is_rtl(doc, node) == *rtl,
+            Pseudo::Heading(levels) => match doc.element(node) {
+                Some(e) if e.ns == rabbithole_dom::Namespace::Html && e.tag.len() == 2 && e.tag.starts_with('h') && (b'1'..=b'6').contains(&e.tag.as_bytes()[1]) => {
+                    levels.is_empty() || levels.contains(&heading_level(doc, node, (e.tag.as_bytes()[1] - b'0') as i32))
+                }
+                _ => false,
+            },
             Pseudo::Enabled | Pseudo::Disabled => {
                 let disabled = match el.tag.as_str() {
                     "input" | "button" | "select" | "textarea" | "fieldset" => Some(is_disabled_control(doc, node)),
@@ -1582,7 +1645,9 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             },
             Pseudo::Hover => MatchState::is_or_contains(doc, state.hovered, node),
             Pseudo::Active => MatchState::is_or_contains(doc, state.active, node),
-            Pseudo::Focus => state.focused == Some(node),
+            // A shadow host that delegates focus matches while focus is in
+            // its shadow tree.
+            Pseudo::Focus => state.focused == Some(node) || state.focused.is_some_and(|f| focus_in_delegating_host(doc, node, f)),
             Pseudo::FocusVisible => state.focus_visible && state.focused == Some(node),
             Pseudo::FocusWithin => MatchState::is_or_contains(doc, state.focused, node),
             Pseudo::Target => match (&state.target_id, el.id()) {
@@ -2127,6 +2192,55 @@ pub fn auto_direction(doc: &Document, node: NodeId) -> Option<bool> {
         }
     }
     None
+}
+
+/// Is `focused` inside the shadow tree of `host`, a shadow host whose
+/// shadow root delegates focus?
+fn focus_in_delegating_host(doc: &Document, host: NodeId, focused: NodeId) -> bool {
+    let Some(root) = doc.shadow_root(host) else { return false };
+    if !doc.shadow_info.get(&root).is_some_and(|i| i.delegates_focus) {
+        return false;
+    }
+    let mut cur = Some(focused);
+    while let Some(c) = cur {
+        if c == root {
+            return true;
+        }
+        cur = doc.parent(c).or_else(|| doc.shadow_host(c));
+    }
+    false
+}
+
+/// The heading level of an h1–h6 element: its rank plus the
+/// `headingoffset` values of it and its shadow-including ancestors, up to the
+/// first `headingreset` (or modal dialog), at most 9 (HTML headingoffset).
+fn heading_level(doc: &Document, node: NodeId, rank: i32) -> i32 {
+    let offset_of = |n: NodeId| {
+        doc.attr(n, "headingoffset").map(|v| {
+            let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let (neg, digits) = match v.as_bytes().first() {
+                Some(b'-') => (true, &v[1..]),
+                Some(b'+') => (false, &v[1..]),
+                _ => (false, v),
+            };
+            let n: i64 = digits.bytes().take_while(u8::is_ascii_digit).take(4).fold(0, |a, b| a * 10 + (b - b'0') as i64);
+            if neg { 0 } else { n.min(9) as i32 }
+        }).unwrap_or(0)
+    };
+    let mut offset = 0;
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if doc.element(n).is_some() {
+            offset += offset_of(n);
+            if offset >= 9 || doc.attr(n, "headingreset").is_some() || (doc.is_element(n, "dialog") && doc.is_modal(n)) {
+                break;
+            }
+        }
+        // (The tree of hosts, not the flat tree: slot containers inside a
+        // shadow tree do not offset slotted headings.)
+        cur = doc.parent(n).or_else(|| doc.shadow_host(n));
+    }
+    (rank + offset).min(9)
 }
 
 /// The directionality of an element (HTML §3.2.6.4): `true` for RTL.

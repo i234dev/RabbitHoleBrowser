@@ -504,6 +504,9 @@ fn d_import_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
     let Some(n) = node_of(realm, &arg(args, 0)) else {
         return Err(realm.throw_type_error("parameter 1 is not of type 'Node'"));
     };
+    if n.node == Document::ROOT || with_doc(n.doc, |doc| doc.shadow_host(n.node).is_some()) {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'importNode' on 'Document': The node provided is a document or a shadow root, which may not be imported."));
+    }
     let deep = realm.to_boolean(&arg(args, 1));
     let copy = if n.doc == d {
         with_doc(d, |doc| doc.clone_subtree(n.node, deep))
@@ -533,6 +536,7 @@ fn d_import_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
         copy
     };
     let copy = NodeRef { doc: d, node: copy };
+    node::copy_scripts_started(n, copy);
     crate::shadow::queue_upgrades(copy);
     crate::shadow::drain_ce_reactions(realm);
     Ok(wrap(realm, copy))
@@ -543,6 +547,9 @@ fn d_adopt_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
     if let Some(n) = node_of(realm, &arg(args, 0)) {
         if n.node == Document::ROOT {
             return Err(crate::misc::dom_exception(realm, "NotSupportedError", "The node provided is a document, which may not be adopted."));
+        }
+        if with_doc(n.doc, |doc| doc.shadow_host(n.node).is_some()) {
+            return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "The node provided is a shadow root, which may not be adopted."));
         }
         if n.doc == d {
             node::remove_node(realm, n);
