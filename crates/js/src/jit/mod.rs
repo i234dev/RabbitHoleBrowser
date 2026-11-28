@@ -1,6 +1,6 @@
 //! Baseline compiler ("Level 1", docs/jit-design.md).
 //!
-//! Hot functions are translated whole into x86-64 templates over the
+//! Hot functions are translated whole into x86-64 or AArch64 templates over the
 //! interpreter's own frame: every value lives in its `vstack` slot, so
 //! native code and the interpreter can hand a frame to each other at any
 //! instruction boundary without reconstructing state. Native code never
@@ -32,16 +32,21 @@ use std::cell::{Cell, OnceCell};
 
 #[cfg(target_arch = "x86_64")]
 mod emit;
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) use emit::PHASE;
-#[cfg(all(test, not(target_arch = "x86_64")))]
+#[cfg(target_arch = "aarch64")]
+#[path = "emit_a64.rs"]
+mod emit;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod plan;
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) use plan::PHASE;
+#[cfg(all(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(crate) const PHASE: u8 = 0;
 mod debug;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod helpers;
 #[cfg(all(any(test, windows), target_arch = "x86_64"))]
 mod windows_unwind;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod layout;
 
 
@@ -398,13 +403,13 @@ pub(crate) fn compile(code: &FunctionCode, stats: &mut Stats) {
 
 /// Generate the native code of `code` (and its listing when dumping).
 fn build(code: &FunctionCode) -> Result<(CodeMem, Option<String>), String> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let o = options();
         let dump = o.dump.as_ref().map(|d| d == "*" || code.name.to_rust_string().contains(d.as_str())).unwrap_or(false);
         emit::compile(code, dump)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = code;
         Err("no code generator for this architecture".into())
@@ -412,7 +417,7 @@ fn build(code: &FunctionCode) -> Result<(CodeMem, Option<String>), String> {
 }
 
 // Keep the VM hook available when the feature is enabled without a backend.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl Realm {
     #[inline(always)]
     pub(crate) fn jit_reload(&mut self, _code: &FunctionCode, _pc: usize) -> crate::vm::Ctl {
@@ -420,7 +425,7 @@ impl Realm {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod budget_tests {
     use super::*;
 
@@ -461,10 +466,15 @@ mod budget_tests {
         let _restore = RestoreCodeBytes(code_bytes());
         let page = rabbithole_jit::ExecMem::mapped_len_for(1).unwrap();
         let baseline = MAX_CODE_BYTES - page;
-        CODE_BYTES.with(|n| n.set(baseline));
+        let start = code_bytes();
+        let extra;
         {
             let mut realm = Realm::new();
             let code = realm.compile("21 + 21", "last-page.js", false).unwrap();
+            // With RABBITHOLE_JIT_THRESHOLD=0 the realm's own builtin
+            // scripts compile first; their code is released with the realm.
+            extra = code_bytes() - start;
+            CODE_BYTES.with(|n| n.set(baseline));
             let mut stats = Stats::default();
             compile(&code, &mut stats);
             assert_eq!(code.jit.s.state.get(), COMPILED);
@@ -473,6 +483,6 @@ mod budget_tests {
             let result = realm.run_script(code).unwrap();
             assert_eq!(realm.to_string(result).unwrap().to_rust_string(), "42");
         }
-        assert_eq!(code_bytes(), baseline);
+        assert_eq!(code_bytes(), baseline - extra);
     }
 }
