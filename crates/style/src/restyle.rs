@@ -503,8 +503,8 @@ impl InvalidationMap {
                 // `:heading()` levels follow `headingoffset` / `headingreset`
                 // of the element and its ancestors.
                 Pseudo::Heading(_) => {
-                    *self.attrs.entry("headingoffset".into()).or_default() |= rel | R_DESC;
-                    *self.attrs.entry("headingreset".into()).or_default() |= rel | R_DESC;
+                    add_attr_dep(&mut self.attrs, "headingoffset", rel | R_DESC, None);
+                    add_attr_dep(&mut self.attrs, "headingreset", rel | R_DESC, None);
                 }
                 // `:lang()` looks at the nearest ancestor with `lang`.
                 Pseudo::Lang(_) => {
