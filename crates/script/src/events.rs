@@ -595,9 +595,73 @@ fn ev_stop_immediate(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
     Ok(Value::Undefined)
 }
 
+/// (root of a closed shadow tree, slot in a closed shadow tree) for a
+/// path entry.
+fn closed_tree_flags(realm: &Realm, v: &Value) -> (bool, bool) {
+    let Some(n) = node_of(realm, v) else { return (false, false) };
+    with_doc(n.doc, |doc| {
+        let closed = |root: NodeId| doc.shadow_host(root).is_some() && doc.shadow_info.get(&root).is_some_and(|i| !i.open);
+        (closed(n.node), doc.is_element(n.node, "slot") && closed(doc.tree_root(n.node)))
+    })
+}
+
+/// DOM `composedPath()`: the path as seen from the current target, without
+/// the nodes of closed shadow trees it cannot see.
 fn ev_composed_path(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let path = event_data(realm, &this)?.path.clone();
-    Ok(realm.new_array_value(path))
+    let (path, current) = {
+        let d = event_data(realm, &this)?;
+        (d.path.clone(), d.current_target.clone())
+    };
+    if path.is_empty() || current.is_null() || current.is_undefined() {
+        return Ok(realm.new_array_value(Vec::new()));
+    }
+    let flags: Vec<(bool, bool)> = path.iter().map(|v| closed_tree_flags(realm, v)).collect();
+    let same = |a: &Value, b: &Value| matches!((a.v(), b.v()), (V::Object(x), V::Object(y)) if x == y);
+    let mut current_index = 0usize;
+    let mut level: i32 = 0;
+    for index in (0..path.len()).rev() {
+        if flags[index].0 {
+            level += 1;
+        }
+        if same(&path[index], &current) {
+            current_index = index;
+            break;
+        }
+        if flags[index].1 {
+            level -= 1;
+        }
+    }
+    let mut before = Vec::new();
+    let (mut cur, mut max) = (level, level);
+    for index in (0..current_index).rev() {
+        if flags[index].0 {
+            cur += 1;
+        }
+        if cur <= max {
+            before.push(path[index].clone());
+        }
+        if flags[index].1 {
+            cur -= 1;
+        }
+        max = max.min(cur);
+    }
+    before.reverse();
+    let mut out = before;
+    out.push(current);
+    let (mut cur, mut max) = (level, level);
+    for index in current_index + 1..path.len() {
+        if flags[index].1 {
+            cur += 1;
+        }
+        if cur <= max {
+            out.push(path[index].clone());
+        }
+        if flags[index].0 {
+            cur -= 1;
+        }
+        max = max.min(cur);
+    }
+    Ok(realm.new_array_value(out))
 }
 
 fn ev_init_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -658,6 +722,29 @@ pub(crate) fn target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
     }
 }
 
+/// [`target_key`] for the EventTarget operations: plain objects that do not
+/// inherit from `EventTarget.prototype` are not event targets.
+fn event_target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
+    let key = target_key(realm, this)?;
+    if let TargetKey::Object(o) = key {
+        let et = proto("EventTarget");
+        let mut p = realm.obj(o).proto;
+        while let Some(q) = p {
+            if q == et {
+                return Some(key);
+            }
+            p = realm.obj(q).proto;
+        }
+        // (Objects from other parts of the engine with their own target
+        // semantics, e.g. a WindowProxy's target, keep working.)
+        if matches!(&realm.obj(o).kind, rabbithole_js::ObjectKind::Proxy { .. }) {
+            return Some(key);
+        }
+        return None;
+    }
+    Some(key)
+}
+
 fn listener_options(realm: &mut Realm, v: &Value) -> JsResult<(bool, bool, bool, Option<ObjectId>)> {
     let (c, o, p, s) = listener_options_raw(realm, v)?;
     Ok((c, o, p.unwrap_or(false), s))
@@ -697,7 +784,7 @@ fn default_passive(key: TargetKey, ty: &str) -> bool {
 }
 
 fn et_add_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(key) = target_key(realm, &this) else {
+    let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
     let ty = arg_str(realm, args, 0)?;
@@ -718,6 +805,9 @@ fn et_add_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Value, capture: bool, once: bool, passive: bool, signal: Option<ObjectId>) {
+    if ty == "slotchange" {
+        crate::shadow::note_slotchange_listener();
+    }
     {
         let st = state();
         let mut st = st.borrow_mut();
@@ -768,7 +858,7 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
 }
 
 fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(key) = target_key(realm, &this) else {
+    let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
     let ty = arg_str(realm, args, 0)?;
@@ -779,7 +869,7 @@ fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> J
 }
 
 fn et_dispatch_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(key) = target_key(realm, &this) else {
+    let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
     let ev = arg(args, 0);
@@ -822,6 +912,16 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
         None => ("Event".to_string(), "{}".to_string()),
     };
     let ty = realm.host_data::<EventData>(eid).map(|d| d.ty.clone()).unwrap_or_default();
+    // Listeners this realm added to nodes of that document (a parent
+    // script calling `addEventListener` on `iframe.contentDocument`
+    // nodes) live here: they run after the frame's own.
+    let local_listeners = {
+        let st = state();
+        let st = st.borrow();
+        st.listener_counts.iter().any(|((k, t), c)| *c > 0 && *t == ty && matches!(k, TargetKey::Node(m) if m.doc == n.doc))
+    // (Not for a document that is no longer fully active: its frame was
+    // removed or navigated.)
+    } && with_env(|env| env.frame_fully_active(frame));
     match crate::frames::call_frame(frame, crate::FrameCall::Dispatch { node: n.node, iface, ty, init }) {
         Some(crate::FrameReply::Bool(not_cancelled)) => {
             if !not_cancelled {
@@ -829,10 +929,18 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
                     d.default_prevented = true;
                 }
             }
+            if local_listeners {
+                let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
+                return Ok(Value::Bool(!r.default_prevented));
+            }
             Ok(Value::Bool(not_cancelled))
         }
         Some(crate::FrameReply::Error(m)) => {
             crate::host::log("error", &format!("Uncaught {m}"));
+            if local_listeners {
+                let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
+                return Ok(Value::Bool(!r.default_prevented));
+            }
             Ok(Value::Bool(true))
         }
         // The frame is gone (or not scriptable): nothing listens.
@@ -1501,6 +1609,9 @@ fn handler_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
     let Some(o) = handler_receiver(realm, &spec, &this)? else { return Ok(Value::Undefined) };
     let v = arg(args, 0);
     let v = if realm.is_callable(&v) { v } else { Value::Null };
+    if spec.ty == "slotchange" && v.is_object() {
+        crate::shadow::note_slotchange_listener();
+    }
     realm.define_property(o, spec.key.clone(), v.clone(), rabbithole_js::HIDDEN);
     if v.is_object() {
         if let Some(key) = target_key(realm, &this) {

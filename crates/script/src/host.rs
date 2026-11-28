@@ -72,6 +72,9 @@ pub struct MutationRecord {
     pub removed: Vec<NodeRef>,
     pub attribute_name: Option<String>,
     pub old_value: Option<String>,
+    /// childList records: the siblings around the added / removed nodes.
+    pub previous_sibling: Option<NodeRef>,
+    pub next_sibling: Option<NodeRef>,
 }
 
 pub struct ObserverReg {
@@ -126,6 +129,19 @@ pub struct HostState {
     pub ran_scripts: HashSet<NodeId>,
     pub inline_handlers: HashMap<(NodeRef, String), Value>,
     pub observers: Vec<ObserverReg>,
+    /// childList records are not queued (DOM "suppress observers flag":
+    /// the caller queues one record for a compound mutation).
+    pub suppress_child_list: bool,
+    /// Text controls whose selection changed: `selectionchange` is queued
+    /// for them (once per control until it fires).
+    pub selection_changes: Vec<NodeRef>,
+    /// Frames of this document inserted with scripts whose post-connection
+    /// setup has not run yet: no content window / document until then.
+    pub frames_pending_setup: Vec<NodeId>,
+    /// `value` of file inputs with selected files (C:\fakepath\name).
+    pub file_input_values: HashMap<NodeRef, String>,
+    /// Elements focusable through a platform-provided behavior.
+    pub implicitly_focusable: HashSet<NodeRef>,
     pub mutation_records: HashMap<ObjectId, Vec<MutationRecord>>,
     pub pending_observers: Vec<ObjectId>,
     /// Lazily created native callback shared by mutation notification jobs.
@@ -566,7 +582,11 @@ pub(crate) fn define_class(realm: &mut Realm, name: &'static str, parent: Option
         None => Some(realm.intrinsics.object_proto),
     };
     let p = realm.new_object_with_proto(parent_proto);
-    let c = realm.new_native_constructor(name, 0, ctor, p);
+    // Interface objects throw when called as functions (WebIDL §3.7.1).
+    let data: std::rc::Rc<dyn std::any::Any> = std::rc::Rc::new(ClassCtor { ctor, name });
+    let c = realm.new_native_function_full(name, 0, class_ctor, Some(data), Vec::new(), true);
+    realm.obj_mut(c).props.insert(PropertyKey::str("prototype"), rabbithole_js::heap::Property::data(Value::Object(p), 0));
+    realm.obj_mut(p).props.insert(PropertyKey::str("constructor"), rabbithole_js::heap::Property::data(Value::Object(c), HIDDEN));
     // The interface object inherits from its parent interface's object.
     if let Some(pp) = parent.map(proto) {
         if let Some(parent_ctor) = realm.obj(pp).props.get(&PropertyKey::str("constructor")).and_then(|d| d.value.as_object()) {
@@ -577,6 +597,24 @@ pub(crate) fn define_class(realm: &mut Realm, name: &'static str, parent: Option
     realm.define_property(p, rabbithole_js::realm::SYM_TO_STRING_TAG, Value::str(name), rabbithole_js::CONFIGURABLE);
     state().borrow_mut().protos.insert(name, p);
     p
+}
+
+/// The constructor behind an interface object made by [`define_class`].
+struct ClassCtor {
+    ctor: rabbithole_js::NativeFn,
+    name: &'static str,
+}
+
+/// An interface object's [[Call]] / [[Construct]]: a call without `new`
+/// is a TypeError; construction runs the interface's constructor.
+fn class_ctor(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(data) = realm.current_native().and_then(|c| realm.native_data::<ClassCtor>(c)) else {
+        return Err(realm.throw_type_error("Illegal constructor"));
+    };
+    if !realm.is_construct_call() {
+        return Err(realm.throw_type_error(&format!("Failed to construct '{}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", data.name)));
+    }
+    (data.ctor)(realm, this, args)
 }
 
 /// A constructor that refuses direct construction.

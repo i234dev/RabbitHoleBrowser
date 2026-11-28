@@ -145,6 +145,16 @@ pub trait HostEnv {
     /// `None` removes the key.
     fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>);
     fn storage_keys(&mut self, local: bool) -> Vec<String>;
+    /// Whether storing `value` under `key` would exceed the area's quota.
+    fn storage_exceeds_quota(&mut self, _local: bool, _key: &str, _value: &str) -> bool {
+        false
+    }
+    /// `clear()`: remove every key (one `storage` event for the change).
+    fn storage_clear(&mut self, local: bool) {
+        for k in self.storage_keys(local) {
+            self.storage_set(local, &k, None);
+        }
+    }
     fn log(&mut self, level: &str, msg: &str);
     fn alert(&mut self, msg: &str);
     fn confirm(&mut self, msg: &str) -> bool;
@@ -194,6 +204,12 @@ pub trait HostEnv {
         Vec::new()
     }
     /// Does frame `id` still exist (`closed` is its negation)?
+    /// Whether frame `id`'s document is fully active as far as this
+    /// document can tell (its frame element, and theirs up to here, are
+    /// still connected).
+    fn frame_fully_active(&self, _id: u64) -> bool {
+        true
+    }
     fn frame_exists(&self, id: u64) -> bool {
         id == self.frame_id()
     }

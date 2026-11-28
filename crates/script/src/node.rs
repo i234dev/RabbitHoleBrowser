@@ -6,7 +6,7 @@ use rabbithole_js::V;
 use crate::host::*;
 use rabbithole_css::{selector::{SelectorMatcher, SelectorParser}, Selector, Tokenizer};
 use rabbithole_dom::{Document, NodeData, NodeId};
-use rabbithole_js::{JsResult, ObjectId, Realm, Value, HIDDEN};
+use rabbithole_js::{JsResult, ObjectId, Realm, Value, ENUMERABLE, HIDDEN};
 
 pub const ELEMENT_NODE: f64 = 1.0;
 pub const TEXT_NODE: f64 = 3.0;
@@ -125,7 +125,7 @@ pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
 pub(crate) fn parse_selectors(realm: &mut Realm, src: &str) -> JsResult<Vec<Selector>> {
     let toks = Tokenizer::tokenize(src);
     let mut p = SelectorParser::new(&toks);
-    match p.parse_list() {
+    match p.parse_list_strict() {
         Some(list) if !list.is_empty() => Ok(list),
         _ => Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("'{src}' is not a valid selector"))),
     }
@@ -329,16 +329,46 @@ fn kind_of(doc: &Document, id: NodeId) -> Kind {
     }
 }
 
-/// DOM "ensure pre-insertion validity" (and the matching checks of
-/// "replace" when `replacing`): `child` is the reference child (insert) or
-/// the child being replaced.
-pub(crate) fn ensure_insert_validity(realm: &mut Realm, parent: NodeRef, node: NodeRef, child: Option<NodeId>, replacing: bool) -> JsResult<()> {
+/// The first steps of "ensure pre-insertion validity": `parent` can have
+/// children and `node` is not an inclusive ancestor of it. Returns the
+/// parent's kind.
+fn insert_pre_checks(realm: &mut Realm, parent: NodeRef, node: NodeRef) -> JsResult<Kind> {
     let parent_kind = with_doc(parent.doc, |doc| kind_of(doc, parent.node));
     if !matches!(parent_kind, Kind::Document | Kind::Fragment | Kind::Element) {
         return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "This node type does not support this method."));
     }
     if node.doc == parent.doc && (node.node == parent.node || with_doc(parent.doc, |doc| doc.is_ancestor(node.node, parent.node))) {
         return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "The new child element contains the parent."));
+    }
+    Ok(parent_kind)
+}
+
+/// A reference child of another document: never a child of `parent`
+/// (NotFoundError, after the checks that come first).
+fn foreign_child_error(realm: &mut Realm, parent: NodeRef, node: NodeRef, replacing: bool) -> JsResult<()> {
+    insert_pre_checks(realm, parent, node)?;
+    Err(crate::misc::dom_exception(realm, "NotFoundError", if replacing { "The node to be replaced is not a child of this node." } else { "The node before which the new node is to be inserted is not a child of this node." }))
+}
+
+/// DOM "ensure pre-insertion validity" (and the matching checks of
+/// "replace" when `replacing`): `child` is the reference child (insert) or
+/// the child being replaced.
+pub(crate) fn ensure_insert_validity(realm: &mut Realm, parent: NodeRef, node: NodeRef, child: Option<NodeId>, replacing: bool) -> JsResult<()> {
+    insert_validity(realm, parent, node, child, replacing, false)
+}
+
+/// "Ensure pre-replace-all validity": as pre-insertion validity, with
+/// the parent's current children ignored (they are all replaced).
+pub(crate) fn ensure_replace_all_validity(realm: &mut Realm, parent: NodeRef, node: NodeRef) -> JsResult<()> {
+    insert_validity(realm, parent, node, None, false, true)
+}
+
+fn insert_validity(realm: &mut Realm, parent: NodeRef, node: NodeRef, child: Option<NodeId>, replacing: bool, replace_all: bool) -> JsResult<()> {
+    let parent_kind = insert_pre_checks(realm, parent, node)?;
+    if let Some(c) = child {
+        if with_doc(parent.doc, |doc| doc.parent(c)) != Some(parent.node) {
+            return Err(crate::misc::dom_exception(realm, "NotFoundError", if replacing { "The node to be replaced is not a child of this node." } else { "The node before which the new node is to be inserted is not a child of this node." }));
+        }
     }
     let (node_kind, frag_elements, frag_text) = with_doc(node.doc, |doc| {
         let k = kind_of(doc, node.node);
@@ -365,7 +395,7 @@ pub(crate) fn ensure_insert_validity(realm: &mut Realm, parent: NodeRef, node: N
         return Ok(());
     }
     let bad = with_doc(parent.doc, |doc| {
-        let kids: Vec<NodeId> = doc.children(parent.node).collect();
+        let kids: Vec<NodeId> = if replace_all { Vec::new() } else { doc.children(parent.node).collect() };
         let others = |k: Kind| kids.iter().any(|&c| kind_of(doc, c) == k && (!replacing || Some(c) != child));
         let pos = child.and_then(|c| kids.iter().position(|&k| k == c));
         let doctype_after = pos.map(|i| kids[i + 1..].iter().any(|&c| kind_of(doc, c) == Kind::Doctype) || (!replacing && kind_of(doc, kids[i]) == Kind::Doctype)).unwrap_or(false);
@@ -433,13 +463,29 @@ impl HostState {
     }
 }
 
-/// Record a childList mutation for observers watching `parent`.
+/// Record a childList mutation for observers watching `parent`. The
+/// siblings of an insertion are read from the tree; removals report none
+/// (see [`record_child_list_at`]).
 pub(crate) fn record_child_list(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>) {
+    record_child_list_at(realm, parent, added, removed, None)
+}
+
+/// The previous and next siblings of `node` (for a removal record, read
+/// before the removal), when observers are registered.
+pub(crate) fn siblings_for_record(node: NodeRef) -> Option<(Option<NodeId>, Option<NodeId>)> {
+    if state().borrow().observers.is_empty() {
+        return None;
+    }
+    Some(with_doc(node.doc, |doc| (doc.prev_sibling(node.node), doc.next_sibling(node.node))))
+}
+
+/// [`record_child_list`] with the record's previous / next siblings.
+pub(crate) fn record_child_list_at(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>) {
     crate::shadow::on_child_list(parent, &added, &removed);
     crate::media::note_child_list(parent, &added, &removed);
     let st = state();
     let mut st = st.borrow_mut();
-    if st.observers.is_empty() {
+    if st.observers.is_empty() || st.suppress_child_list || (added.is_empty() && removed.is_empty()) {
         return;
     }
     let mut hits: Vec<ObjectId> = Vec::new();
@@ -458,6 +504,17 @@ pub(crate) fn record_child_list(realm: &mut Realm, parent: NodeRef, added: Vec<N
             st.notify_observer(realm, observer);
         }
     }
+    if hits.is_empty() {
+        return;
+    }
+    let (previous, next) = match siblings {
+        Some(s) => s,
+        // An insertion: the nodes are in place.
+        None if removed.is_empty() => with_doc(parent.doc, |doc| (doc.prev_sibling(added[0].node), added.last().and_then(|l| doc.next_sibling(l.node)))),
+        None => (None, None),
+    };
+    let previous_sibling = previous.map(|node| NodeRef { doc: parent.doc, node });
+    let next_sibling = next.map(|node| NodeRef { doc: parent.doc, node });
     for observer in hits {
         st.queue_record(realm, observer, MutationRecord {
             ty: "childList",
@@ -466,6 +523,8 @@ pub(crate) fn record_child_list(realm: &mut Realm, parent: NodeRef, added: Vec<N
             removed: removed.clone(),
             attribute_name: None,
             old_value: None,
+            previous_sibling,
+            next_sibling,
         });
     }
 }
@@ -503,6 +562,8 @@ pub(crate) fn record_attribute(realm: &mut Realm, target: NodeRef, name: &str, o
             removed: Vec::new(),
             attribute_name: Some(name.to_string()),
             old_value: if want_old { old.clone() } else { None },
+            previous_sibling: None,
+            next_sibling: None,
         });
     }
 }
@@ -524,7 +585,7 @@ pub(crate) fn record_character_data(realm: &mut Realm, target: NodeRef, old: Opt
         }
     }
     for observer in hits {
-        st.queue_record(realm, observer, MutationRecord { ty: "characterData", target, added: Vec::new(), removed: Vec::new(), attribute_name: None, old_value: old.clone() });
+        st.queue_record(realm, observer, MutationRecord { ty: "characterData", target, added: Vec::new(), removed: Vec::new(), attribute_name: None, old_value: old.clone(), previous_sibling: None, next_sibling: None });
     }
 }
 
@@ -553,9 +614,10 @@ pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: Nod
         kids
     } else {
         let old_parent = with_doc(parent.doc, |doc| doc.parent(child.node));
+        let old_siblings = old_parent.and_then(|_| siblings_for_record(child));
         with_doc(parent.doc, |doc| doc.insert_before(parent.node, child.node, before));
         if let Some(op) = old_parent {
-            record_child_list(realm, NodeRef { doc: parent.doc, node: op }, Vec::new(), vec![child]);
+            record_child_list_at(realm, NodeRef { doc: parent.doc, node: op }, Vec::new(), vec![child], old_siblings);
         }
         vec![child]
     };
@@ -572,8 +634,11 @@ pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: Nod
 
 /// Run newly connected scripts and custom-element reactions.
 fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<()> {
-    let mut scripts = Vec::new();
-    let mut frames = Vec::new();
+    // Post-connection steps in tree order: scripts run and frames are set
+    // up one after the other, so a script sees the frames inserted before
+    // it (not those after it) with a content window.
+    enum Step { Script(NodeId), Frame(NodeId, bool) }
+    let mut steps = Vec::new();
     {
         let st = state();
         let st = st.borrow();
@@ -582,27 +647,43 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
             for n in inserted {
                 for d in doc.shadow_including_descendants(n.node) {
                     if doc.is_element(d, "script") && !st.ran_scripts.contains(&d) {
-                        scripts.push(d);
-                    } else if matches!(doc.tag(d), Some("iframe" | "frame")) && doc.attr(d, "src").is_none() && (!doc.is_element(d, "iframe") || doc.attr(d, "srcdoc").is_none()) {
-                        frames.push(d);
+                        steps.push(Step::Script(d));
+                    } else if matches!(doc.tag(d), Some("iframe" | "frame")) {
+                        let blank = doc.attr(d, "src").is_none() && (!doc.is_element(d, "iframe") || doc.attr(d, "srcdoc").is_none());
+                        steps.push(Step::Frame(d, blank));
                     }
                 }
             }
         });
     }
+    let has_scripts = steps.iter().any(|s| matches!(s, Step::Script(_)));
+    if has_scripts {
+        let st = state();
+        let mut st = st.borrow_mut();
+        for s in &steps {
+            if let Step::Frame(f, _) = s {
+                st.frames_pending_setup.push(*f);
+            }
+        }
+    }
     // Custom element reactions (queued by record_child_list) run first:
     // upgrades and connectedCallback in tree order.
     crate::shadow::drain_ce_reactions(realm);
-    // An iframe inserted without `src` gets its initial about:blank
-    // document and fires `load` synchronously (HTML "process the iframe
-    // attributes", initial insertion).
-    for f in frames {
-        if with_env(|env| env.ensure_frame(f)).is_some() && is_connected(NodeRef::main(f)) && with_env(|env| env.take_initial_frame_load(f)) {
-            crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(f)), "load", crate::EventInit { bubbles: false, cancelable: false, detail: None }, true);
+    for s in steps {
+        match s {
+            Step::Frame(f, blank) => {
+                if has_scripts {
+                    state().borrow_mut().frames_pending_setup.retain(|&p| p != f);
+                }
+                // An iframe inserted without `src` gets its initial
+                // about:blank document and fires `load` synchronously (HTML
+                // "process the iframe attributes", initial insertion).
+                if blank && with_env(|env| env.ensure_frame(f)).is_some() && is_connected(NodeRef::main(f)) && with_env(|env| env.take_initial_frame_load(f)) {
+                    crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(f)), "load", crate::EventInit { bubbles: false, cancelable: false, detail: None }, true);
+                }
+            }
+            Step::Script(sc) => run_script_element(realm, NodeRef::main(sc)),
         }
-    }
-    for s in scripts {
-        run_script_element(realm, NodeRef::main(s));
     }
     Ok(())
 }
@@ -692,7 +773,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         None => (inline, with_env(|env| env.document_url().to_string())),
     };
     let prev = state().borrow().current_script;
-    state().borrow_mut().current_script = Some(n);
+    state().borrow_mut().current_script = current_script_for(n, is_module);
     let r = if is_module { realm.eval_module(&source, &url) } else { realm.eval(&source, &url) };
     state().borrow_mut().current_script = prev;
     if let Err(e) = r {
@@ -700,6 +781,15 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     }
     state().borrow_mut().pending_script_events.push((n, "load"));
     schedule_script_events(realm);
+}
+
+/// `document.currentScript` while `n` runs: the element, unless it is a
+/// module script or in a shadow tree (null then).
+fn current_script_for(n: NodeRef, is_module: bool) -> Option<NodeRef> {
+    if is_module || with_doc(n.doc, |doc| doc.is_shadow_root(doc.tree_root(n.node))) {
+        return None;
+    }
+    Some(n)
 }
 
 /// Run dynamically inserted scripts whose background download finished.
@@ -731,7 +821,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
             Ok(resp) if resp.status < 400 => {
                 let source = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
                 let prev = state().borrow().current_script;
-                state().borrow_mut().current_script = Some(n);
+                state().borrow_mut().current_script = current_script_for(n, is_module);
                 let dbg = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();
                 let t = std::time::Instant::now();
                 if dbg {
@@ -776,12 +866,42 @@ pub(crate) fn deliver_script_events(realm: &mut Realm, _this: Value, _args: &[Va
     Ok(Value::Undefined)
 }
 
-/// Remove a node from its parent.
+/// Cloning steps of `<script>`: a copy of an "already started" script is
+/// already started too (it never runs). `src` and `copy` have the same
+/// shape (a deep or shallow clone). Scripts of this document are started
+/// when they ran; those of other documents when they are connected.
+pub(crate) fn copy_scripts_started(src: NodeRef, copy: NodeRef) {
+    if copy.doc != 0 {
+        return;
+    }
+    let src_scripts: Vec<bool> = {
+        let st = state();
+        let st = st.borrow();
+        with_doc(src.doc, |doc| {
+            let connected = doc.is_connected(src.node);
+            doc.descendants(src.node).filter(|&d| doc.is_element(d, "script")).map(|d| if src.doc == 0 { st.ran_scripts.contains(&d) } else { connected }).collect()
+        })
+    };
+    if !src_scripts.iter().any(|&b| b) {
+        return;
+    }
+    let copies: Vec<NodeId> = with_doc(copy.doc, |doc| doc.descendants(copy.node).filter(|&d| doc.is_element(d, "script")).collect());
+    let st = state();
+    let mut st = st.borrow_mut();
+    for (started, c) in src_scripts.into_iter().zip(copies) {
+        if started {
+            st.ran_scripts.insert(c);
+        }
+    }
+}
+
+/// Remove a node from its parent./// Remove a node from its parent.
 pub(crate) fn remove_node(realm: &mut Realm, child: NodeRef) {
     let parent = with_doc(child.doc, |doc| doc.parent(child.node));
     let Some(p) = parent else { return };
+    let siblings = siblings_for_record(child);
     with_doc(child.doc, |doc| doc.detach(child.node));
-    record_child_list(realm, NodeRef { doc: child.doc, node: p }, Vec::new(), vec![child]);
+    record_child_list_at(realm, NodeRef { doc: child.doc, node: p }, Vec::new(), vec![child], siblings);
     if child.doc == 0 {
         mark_dirty();
     }
@@ -1198,14 +1318,11 @@ fn n_insert_before(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         None => return Err(realm.throw_type_error("Failed to execute 'insertBefore' on 'Node': parameter 1 is not of type 'Node'.")),
     };
     let before = match (args.get(1)).map(Value::v) {
-        None | Some(V::Null) | Some(V::Undefined) => None,
+        None => return Err(realm.throw_type_error("Failed to execute 'insertBefore' on 'Node': 2 arguments required, but only 1 present.")),
+        Some(V::Null) | Some(V::Undefined) => None,
         Some(v) => match node_of(realm, &v.to_value()) {
-            Some(r) => {
-                if with_doc(n.doc, |doc| doc.parent(r.node)) != Some(n.node) {
-                    return Err(crate::misc::dom_exception(realm, "NotFoundError", "The node before which the new node is to be inserted is not a child of this node."));
-                }
-                Some(r.node)
-            }
+            Some(r) if r.doc != n.doc => return foreign_child_error(realm, n, child, false).map(|_| Value::Undefined),
+            Some(r) => Some(r.node),
             None => return Err(realm.throw_type_error("Failed to execute 'insertBefore' on 'Node': parameter 2 is not of type 'Node'.")),
         },
     };
@@ -1233,12 +1350,16 @@ fn n_replace_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     let (Some(new), Some(old)) = (new, old) else {
         return Err(realm.throw_type_error("Failed to execute 'replaceChild' on 'Node': parameters must be Nodes."));
     };
-    if with_doc(n.doc, |doc| doc.parent(old.node)) != Some(n.node) {
-        return Err(crate::misc::dom_exception(realm, "NotFoundError", "The node to be replaced is not a child of this node."));
+    if old.doc != n.doc {
+        return foreign_child_error(realm, n, new, true).map(|_| Value::Undefined);
     }
     ensure_insert_validity(realm, n, new, Some(old.node), true)?;
-    let next = with_doc(n.doc, |doc| doc.next_sibling(old.node));
-    let next = next.filter(|nx| Some(*nx) != Some(new.node));
+    // The reference child: the replaced node's next sibling, or the next
+    // sibling of the inserted node when that is it.
+    let next = with_doc(n.doc, |doc| match doc.next_sibling(old.node) {
+        Some(nx) if new.doc == n.doc && nx == new.node => doc.next_sibling(new.node),
+        nx => nx,
+    });
     remove_node(realm, old);
     insert_node_checked(realm, n, new, next, false)?;
     Ok(arg(args, 1))
@@ -1250,12 +1371,36 @@ fn n_remove(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Undefined)
 }
 
-fn insert_many(realm: &mut Realm, parent: NodeRef, args: &[Value], before: Option<NodeId>) -> JsResult<()> {
-    for a in args {
-        let c = node_or_text(realm, parent.doc, a)?;
-        insert_node(realm, parent, c, before)?;
+/// DOM "convert nodes into a node": the one node (a string becomes a
+/// Text node), or a new fragment holding them all in order.
+fn convert_nodes(realm: &mut Realm, doc: u32, args: &[Value]) -> JsResult<Option<NodeRef>> {
+    match args.len() {
+        0 => Ok(None),
+        1 => node_or_text(realm, doc, &args[0]).map(Some),
+        _ => {
+            let frag = NodeRef { doc, node: with_doc(doc, |d| d.create_element("#fragment", vec![])) };
+            for a in args {
+                let c = node_or_text(realm, doc, a)?;
+                insert_node(realm, frag, c, None)?;
+            }
+            Ok(Some(frag))
+        }
     }
-    Ok(())
+}
+
+/// Insert the nodes of `args` (converted into one node) into `parent`
+/// before `before`.
+fn insert_many(realm: &mut Realm, parent: NodeRef, args: &[Value], before: Option<NodeId>) -> JsResult<()> {
+    match convert_nodes(realm, parent.doc, args)? {
+        Some(node) => insert_node(realm, parent, node, before),
+        None => Ok(()),
+    }
+}
+
+/// The nodes among `args` (ChildNode methods skip them when looking for a
+/// viable sibling).
+fn arg_nodes(realm: &Realm, args: &[Value]) -> Vec<NodeId> {
+    args.iter().filter_map(|a| node_of(realm, a)).map(|n| n.node).collect()
 }
 
 fn n_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1266,45 +1411,109 @@ fn n_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
 
 fn n_prepend(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "prepend")?;
+    let Some(node) = convert_nodes(realm, n.doc, args)? else { return Ok(Value::Undefined) };
     let first = with_doc(n.doc, |doc| doc.first_child(n.node));
-    insert_many(realm, n, args, first)?;
+    insert_node(realm, n, node, first)?;
     Ok(Value::Undefined)
 }
 
 fn n_before(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "before")?;
-    let parent = with_doc(n.doc, |doc| doc.parent(n.node));
-    if let Some(p) = parent {
-        insert_many(realm, NodeRef { doc: n.doc, node: p }, args, Some(n.node))?;
-    }
+    let Some(p) = with_doc(n.doc, |doc| doc.parent(n.node)) else { return Ok(Value::Undefined) };
+    // The viable previous sibling: the first preceding sibling not in
+    // the arguments.
+    let skip = arg_nodes(realm, args);
+    let viable = with_doc(n.doc, |doc| {
+        let mut cur = doc.prev_sibling(n.node);
+        while let Some(c) = cur.filter(|c| skip.contains(c)) {
+            cur = doc.prev_sibling(c);
+        }
+        cur
+    });
+    let Some(node) = convert_nodes(realm, n.doc, args)? else { return Ok(Value::Undefined) };
+    let before = with_doc(n.doc, |doc| match viable {
+        Some(v) => doc.next_sibling(v),
+        None => doc.first_child(p),
+    });
+    insert_node(realm, NodeRef { doc: n.doc, node: p }, node, before)?;
     Ok(Value::Undefined)
+}
+
+/// The first following sibling of `n` not among `skip`.
+fn viable_next_sibling(n: NodeRef, skip: &[NodeId]) -> Option<NodeId> {
+    with_doc(n.doc, |doc| {
+        let mut cur = doc.next_sibling(n.node);
+        while let Some(c) = cur.filter(|c| skip.contains(c)) {
+            cur = doc.next_sibling(c);
+        }
+        cur
+    })
 }
 
 fn n_after(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "after")?;
-    let (parent, next) = with_doc(n.doc, |doc| (doc.parent(n.node), doc.next_sibling(n.node)));
-    if let Some(p) = parent {
-        insert_many(realm, NodeRef { doc: n.doc, node: p }, args, next)?;
-    }
+    let Some(p) = with_doc(n.doc, |doc| doc.parent(n.node)) else { return Ok(Value::Undefined) };
+    let skip = arg_nodes(realm, args);
+    let next = viable_next_sibling(n, &skip);
+    let Some(node) = convert_nodes(realm, n.doc, args)? else { return Ok(Value::Undefined) };
+    insert_node(realm, NodeRef { doc: n.doc, node: p }, node, next)?;
     Ok(Value::Undefined)
 }
 
 fn n_replace_with(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "replaceWith")?;
-    let (parent, next) = with_doc(n.doc, |doc| (doc.parent(n.node), doc.next_sibling(n.node)));
-    if let Some(p) = parent {
+    let Some(p) = with_doc(n.doc, |doc| doc.parent(n.node)) else { return Ok(Value::Undefined) };
+    let parent = NodeRef { doc: n.doc, node: p };
+    let skip = arg_nodes(realm, args);
+    let next = viable_next_sibling(n, &skip);
+    let node = convert_nodes(realm, n.doc, args)?;
+    if with_doc(n.doc, |doc| doc.parent(n.node)) == Some(p) {
+        // Replace this node with the converted node.
+        if let Some(node) = node {
+            ensure_insert_validity(realm, parent, node, Some(n.node), true)?;
+        }
         remove_node(realm, n);
-        insert_many(realm, NodeRef { doc: n.doc, node: p }, args, next)?;
+        if let Some(node) = node {
+            insert_node_checked(realm, parent, node, next, false)?;
+        }
+    } else if let Some(node) = node {
+        insert_node(realm, parent, node, next)?;
     }
     Ok(Value::Undefined)
 }
 
 fn n_replace_children(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "replaceChildren")?;
+    // "Convert nodes into a node": one node, or a fragment of them all.
+    let node = match args.len() {
+        0 => None,
+        1 => Some(node_or_text(realm, n.doc, &args[0])?),
+        _ => {
+            let frag = NodeRef { doc: n.doc, node: with_doc(n.doc, |doc| doc.create_element("#fragment", vec![])) };
+            insert_many(realm, frag, args, None)?;
+            Some(frag)
+        }
+    };
+    if let Some(node) = node {
+        ensure_replace_all_validity(realm, n, node)?;
+    }
+    // "Replace all": one record for the removed children and the inserted
+    // nodes (an argument that already was a child is not reported
+    // removed separately).
     let old = children_of(n);
     with_doc(n.doc, |doc| doc.clear_children(n.node));
-    record_child_list(realm, n, Vec::new(), old);
-    insert_many(realm, n, args, None)?;
+    let mut added = Vec::new();
+    if let Some(node) = node {
+        if with_doc(node.doc, |doc| doc.parent(node.node)).is_some() && !is_fragment(node) {
+            remove_node(realm, node);
+        }
+        added = if is_fragment(node) { children_of(node) } else { vec![node] };
+        state().borrow_mut().suppress_child_list = true;
+        let r = insert_node_checked(realm, n, node, None, false);
+        state().borrow_mut().suppress_child_list = false;
+        r?;
+    }
+    record_child_list_at(realm, n, added, old, Some((None, None)));
     if n.doc == 0 {
         mark_dirty();
     }
@@ -1313,9 +1522,13 @@ fn n_replace_children(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
 
 fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "cloneNode")?;
+    if with_doc(n.doc, |doc| doc.shadow_host(n.node).is_some()) {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'cloneNode' on 'Node': ShadowRoot nodes are not clonable."));
+    }
     let deep = realm.to_boolean(&arg(args, 0));
     let copy = with_doc(n.doc, |doc| doc.clone_subtree(n.node, deep));
     let copy = NodeRef { doc: n.doc, node: copy };
+    copy_scripts_started(n, copy);
     crate::shadow::queue_upgrades(copy);
     crate::shadow::drain_ce_reactions(realm);
     Ok(wrap(realm, copy))
@@ -1461,16 +1674,11 @@ fn n_get_root_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     Ok(wrap(realm, NodeRef { doc: n.doc, node: root }))
 }
 
-fn n_null(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Null)
-}
-
-fn n_false(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(false))
-}
-
 fn n_query_selector(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "querySelector")?;
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'querySelector': 1 argument required, but only 0 present."));
+    }
     let s = arg_str(realm, args, 0)?;
     let found = query_all(realm, n, &s, true)?;
     Ok(match found.first() {
@@ -1481,6 +1689,9 @@ fn n_query_selector(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 fn n_query_selector_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "querySelectorAll")?;
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'querySelectorAll': 1 argument required, but only 0 present."));
+    }
     let s = arg_str(realm, args, 0)?;
     let found = query_all(realm, n, &s, false)?;
     Ok(node_list(realm, found))
@@ -1521,9 +1732,38 @@ fn n_get_elements_by_tag_name(realm: &mut Realm, this: Value, args: &[Value]) ->
     Ok(html_collection(realm, found))
 }
 
+/// DOM "list of elements with namespace and local name": `*` matches any
+/// namespace / local name; the empty string is the null namespace.
+fn n_get_elements_by_tag_name_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "getElementsByTagNameNS")?;
+    if args.len() < 2 {
+        return Err(realm.throw_type_error(&format!("Failed to execute 'getElementsByTagNameNS' on 'Document': 2 arguments required, but only {} present.", args.len())));
+    }
+    let ns = match arg(args, 0).v() {
+        V::Null | V::Undefined => None,
+        _ => Some(arg_str(realm, args, 0)?).filter(|s| !s.is_empty()),
+    };
+    let local = arg_str(realm, args, 1)?;
+    let found = with_doc(n.doc, |doc| {
+        doc.descendants(n.node)
+            .skip(1)
+            .filter(|&d| {
+                let Some(e) = doc.element(d) else { return false };
+                if e.tag.starts_with('#') {
+                    return false;
+                }
+                let ns_ok = ns.as_deref() == Some("*") || e.ns.uri() == ns.as_deref();
+                ns_ok && (local == "*" || e.tag == local)
+            })
+            .map(|d| NodeRef { doc: n.doc, node: d })
+            .collect::<Vec<_>>()
+    });
+    Ok(html_collection(realm, found))
+}
+
 fn n_get_elements_by_class_name(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "getElementsByClassName")?;
-    let classes: Vec<String> = arg_str(realm, args, 0)?.split_whitespace().map(|s| s.to_string()).collect();
+    let classes: Vec<String> = arg_str(realm, args, 0)?.split_ascii_whitespace().map(|s| s.to_string()).collect();
     let found = with_doc(n.doc, |doc| {
         // Document-wide lookups of a rare class go through the class index.
         if n.node == Document::ROOT && !classes.is_empty() {
@@ -1772,30 +2012,34 @@ fn collection_named_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
 /// HTMLCollection. Requires EventTarget to exist.
 pub(crate) fn install(realm: &mut Realm) {
     let node = define_class(realm, "Node", Some("EventTarget"), illegal_ctor);
-    let consts: [(&str, f64); 12] = [
+    // WebIDL constants: read-only, enumerable, non-configurable, on both
+    // the interface object and its prototype.
+    let consts: [(&str, f64); 18] = [
         ("ELEMENT_NODE", 1.0),
         ("ATTRIBUTE_NODE", 2.0),
         ("TEXT_NODE", 3.0),
         ("CDATA_SECTION_NODE", 4.0),
+        ("ENTITY_REFERENCE_NODE", 5.0),
+        ("ENTITY_NODE", 6.0),
         ("PROCESSING_INSTRUCTION_NODE", 7.0),
         ("COMMENT_NODE", 8.0),
         ("DOCUMENT_NODE", 9.0),
         ("DOCUMENT_TYPE_NODE", 10.0),
         ("DOCUMENT_FRAGMENT_NODE", 11.0),
+        ("NOTATION_NODE", 12.0),
         ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
         ("DOCUMENT_POSITION_PRECEDING", 2.0),
         ("DOCUMENT_POSITION_FOLLOWING", 4.0),
+        ("DOCUMENT_POSITION_CONTAINS", 8.0),
+        ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
+        ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
     ];
     let ctor = realm.obj(node).props.get(&rabbithole_js::PropertyKey::str("constructor")).map(|p| p.value.clone());
     for (k, v) in consts {
-        realm.define_property(node, k, Value::Number(v), 0);
+        realm.define_property(node, k, Value::Number(v), ENUMERABLE);
         if let Some(V::Object(c)) = ctor.as_ref().map(Value::v) {
-            realm.define_property(c, k, Value::Number(v), 0);
+            realm.define_property(c, k, Value::Number(v), ENUMERABLE);
         }
-    }
-    if let Some(V::Object(c)) = ctor.as_ref().map(Value::v) {
-        realm.define_property(c, "DOCUMENT_POSITION_CONTAINS", Value::Number(8.0), 0);
-        realm.define_property(c, "DOCUMENT_POSITION_CONTAINED_BY", Value::Number(16.0), 0);
     }
     let acc = |realm: &mut Realm, name: &str, g: rabbithole_js::NativeFn| realm.define_accessor(node, name, Some(g), None, rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
     acc(realm, "nodeType", n_node_type);
@@ -1827,9 +2071,7 @@ pub(crate) fn install(realm: &mut Realm) {
     m(realm, "hasChildNodes", 0, n_has_child_nodes);
     m(realm, "normalize", 0, n_normalize);
     m(realm, "getRootNode", 0, n_get_root_node);
-    m(realm, "lookupNamespaceURI", 1, n_null);
-    m(realm, "lookupPrefix", 1, n_null);
-    m(realm, "isDefaultNamespace", 1, n_false);
+    // (lookupNamespaceURI / lookupPrefix / isDefaultNamespace: dom.js.)
 
     let cd = define_class(realm, "CharacterData", Some("Node"), illegal_ctor);
     install_child_node(realm, cd);
@@ -2012,6 +2254,6 @@ pub(crate) fn install_non_document_type_child_node(realm: &mut Realm, p: ObjectI
 /// getElementsByTagName / NS / ClassName: Document and Element.
 pub(crate) fn install_get_elements_by(realm: &mut Realm, p: ObjectId) {
     realm.define_method(p, "getElementsByTagName", 1, n_get_elements_by_tag_name);
-    realm.define_method(p, "getElementsByTagNameNS", 2, n_get_elements_by_tag_name);
+    realm.define_method(p, "getElementsByTagNameNS", 2, n_get_elements_by_tag_name_ns);
     realm.define_method(p, "getElementsByClassName", 1, n_get_elements_by_class_name);
 }

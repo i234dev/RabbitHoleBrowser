@@ -1459,7 +1459,10 @@ impl TreeBuilder {
     fn insert_template(&mut self, t: &Tag) {
         let mode = t.attrs.iter().find(|(n, _)| n == "shadowrootmode").map(|(_, v)| v.to_ascii_lowercase());
         let host = self.adjusted_current();
-        let declarative = self.allow_dsd && matches!(mode.as_deref(), Some("open" | "closed")) && host.is_some() && host != self.open.first().copied();
+        // (Never on the root of the stack, nor on a fragment's context
+        // element, which is not part of the parsed tree.)
+        let declarative = self.allow_dsd && matches!(mode.as_deref(), Some("open" | "closed")) && host.is_some() && host != self.open.first().copied()
+            && !(self.fragment && host == self.context);
         let host = match host {
             Some(h) if declarative && !self.doc.shadow_roots.contains_key(&h) && self.doc.can_host_shadow(h) => h,
             _ => {
@@ -1472,7 +1475,8 @@ impl TreeBuilder {
         let root = self.doc.attach_shadow(host);
         let flag = |n: &str| t.attrs.iter().any(|(a, _)| a == n);
         self.doc.shadow_info.insert(root, rabbithole_dom::ShadowInfo {
-            open: mode.as_deref() == Some("open"), declarative: true, manual: false,
+            open: mode.as_deref() == Some("open"), declarative: true,
+            manual: t.attrs.iter().any(|(a, v)| a == "shadowrootslotassignment" && v.eq_ignore_ascii_case("manual")),
             clonable: flag("shadowrootclonable"),
             serializable: flag("shadowrootserializable"),
             delegates_focus: flag("shadowrootdelegatesfocus"),

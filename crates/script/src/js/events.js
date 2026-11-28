@@ -244,7 +244,9 @@
   method(g.StorageEvent, 'initStorageEvent', function (type, bubbles, cancelable, key, oldValue, newValue, url, storageArea) {
     this.initEvent(type, bubbles, cancelable);
     const set = (k, v) => setSlot(this, k, v);
-    set('key', key ?? null); set('oldValue', oldValue ?? null); set('newValue', newValue ?? null); set('url', String(url ?? '')); set('storageArea', storageArea ?? null);
+    // DOMString? members (null stays null), USVString url (default "").
+    const str = (v) => (v === undefined || v === null ? null : String(v));
+    set('key', str(key)); set('oldValue', str(oldValue)); set('newValue', str(newValue)); set('url', url === undefined ? '' : String(url)); set('storageArea', storageArea ?? null);
   });
   // Native constructors that copy the whole dictionary keep the class's
   // own members; the generic subclass constructors above handle the rest.

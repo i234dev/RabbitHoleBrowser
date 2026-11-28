@@ -435,7 +435,15 @@
     }, configurable: true, enumerable: true });
   }
   const formAssociated = (el) => { try { const C = customElements.get(el.localName); return !!(C && C.formAssociated); } catch (e) { return false; } };
+  // Platform-provided behaviors (tentative): a custom element with a
+  // submit button behavior is focusable like a button.
+  if (!g.HTMLSubmitButtonBehavior) {
+    class HTMLSubmitButtonBehavior {}
+    tag(HTMLSubmitButtonBehavior, 'HTMLSubmitButtonBehavior');
+    Object.defineProperty(g, 'HTMLSubmitButtonBehavior', { value: HTMLSubmitButtonBehavior, writable: true, configurable: true });
+  }
   method(HE, 'attachInternals', function () {
+    const options = arguments[0];
     if (internalsOf.has(this)) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", 'NotSupportedError');
     if (!this.localName.includes('-')) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
     const states = Object.create(CustomStateSet.prototype);
@@ -443,6 +451,8 @@
     const i = Object.create(ElementInternals.prototype);
     hidden(i, S, { el: this, value: null, state: null, flags: {}, message: '', anchor: null, aria: {}, states });
     internalsOf.set(this, i);
+    const behaviors = options && options.behaviors;
+    if (behaviors && Array.from(behaviors).some((b) => b instanceof g.HTMLSubmitButtonBehavior)) N.markFocusable(this);
     return i;
   });
 
@@ -649,11 +659,6 @@
   });
   for (const C of [g.HTMLTextAreaElement]) {
     acc(C, 'selectionDirection', function () { return 'none'; }, function () {});
-    method(C, 'setRangeText', function (text, start, end) {
-      const v = this.value;
-      if (start === undefined) { start = this.selectionStart || 0; end = this.selectionEnd || 0; }
-      this.value = v.slice(0, start) + String(text) + v.slice(end);
-    });
   }
   for (const C of [g.HTMLButtonElement, g.HTMLInputElement]) {
     acc(C, 'popoverTargetAction', function () { const v = (this.getAttribute('popovertargetaction') || '').toLowerCase(); return ['show', 'hide'].includes(v) ? v : 'toggle'; }, function (v) { this.setAttribute('popovertargetaction', v); });
@@ -693,12 +698,21 @@
     acc(F, 'elements', function () { const l = this.querySelectorAll('button, fieldset, input, object, output, select, textarea'); Object.setPrototypeOf(l, HTMLFormControlsCollection.prototype); return l; });
   }
   for (const C of [g.HTMLObjectElement, g.HTMLLegendElement, g.HTMLOptionElement].filter(Boolean)) acc(C, 'form', function () { return this.closest('form'); });
-  if (g.HTMLObjectElement) {
-    acc(g.HTMLObjectElement, 'contentDocument', function () { return null; });
-    acc(g.HTMLObjectElement, 'contentWindow', function () { return null; });
-    method(g.HTMLObjectElement, 'getSVGDocument', function () { return null; });
+  // headingOffset / headingReset (HTML headingoffset): the attributes.
+  acc(g.HTMLElement, 'headingOffset', function () {
+    const v = parseInt(this.getAttribute('headingoffset'), 10);
+    return Number.isFinite(v) && v >= 0 ? Math.min(v, 8) : 0;
+  }, function (v) { this.setAttribute('headingoffset', String(Number(v) >>> 0)); });
+  acc(g.HTMLElement, 'headingReset', function () { return this.hasAttribute('headingreset'); }, function (v) { if (v) this.setAttribute('headingreset', ''); else this.removeAttribute('headingreset'); });
+  // getSVGDocument(): the content document when it is an SVG document
+  // (image/svg+xml), else null. <embed> has no content document here.
+  for (const C of [g.HTMLObjectElement, g.HTMLEmbedElement, g.HTMLIFrameElement, g.HTMLFrameElement].filter(Boolean)) {
+    method(C, 'getSVGDocument', function () {
+      if (C === g.HTMLEmbedElement) return null;
+      const d = this.contentDocument;
+      return d && d.contentType === 'image/svg+xml' ? d : null;
+    });
   }
-  for (const C of [g.HTMLEmbedElement, g.HTMLIFrameElement, g.HTMLFrameElement].filter(Boolean)) method(C, 'getSVGDocument', function () { return null; });
   function labelsFor(el) {
     const out = [];
     for (const l of document.querySelectorAll('label')) if (l.control === el) out.push(l);

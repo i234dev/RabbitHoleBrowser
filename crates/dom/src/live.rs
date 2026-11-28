@@ -118,7 +118,9 @@ impl Document {
         }
         for i in 0..self.live_iterators.len() {
             let Some(mut it) = self.live_iterators[i] else { continue };
-            if child == it.root || !self.is_inclusive_ancestor(child, it.node) {
+            // (Removing the root, or a subtree holding it, leaves the
+            // iterator alone.)
+            if self.is_inclusive_ancestor(child, it.root) || !self.is_inclusive_ancestor(child, it.node) {
                 continue;
             }
             if it.before {
