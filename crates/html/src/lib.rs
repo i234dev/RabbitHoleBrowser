@@ -203,6 +203,7 @@ pub struct Parser {
     tb: TreeBuilder,
     tk: Tokenizer,
     finished: bool,
+    merge_following_text: bool,
 }
 
 impl Parser {
@@ -212,7 +213,7 @@ impl Parser {
         let mut tb = TreeBuilder::new(scripting);
         tb.allow_dsd = true;
         tb.pause_on_scripts = scripting;
-        Parser { tb, tk: Tokenizer::streaming(), finished: false }
+        Parser { tb, tk: Tokenizer::streaming(), finished: false, merge_following_text: false }
     }
 
     /// A streaming fragment parser (`streamHTML()` and friends): the HTML
@@ -247,7 +248,7 @@ impl Parser {
             }
         }
         tb.mode_reset_pending = true;
-        Parser { tb, tk, finished: false }
+        Parser { tb, tk, finished: false, merge_following_text: false }
     }
 
     /// Add input at the end of the stream.
@@ -322,11 +323,22 @@ impl Parser {
             self.tb.reset_insertion_mode();
         }
         let status = self.tb.run_tokens(&mut self.tk);
+        if status == ParseStatus::Finished && self.merge_following_text {
+            self.tb.merge_following_text();
+        }
         std::mem::swap(doc, &mut self.tb.doc);
         if status == ParseStatus::Finished {
             self.finished = true;
         }
         status
+    }
+
+    /// A fragment parser that stands for `document.write` input inserted
+    /// into an already parsed page: when it ends, text it left just before
+    /// the insertion node joins a following text node, as if the page's
+    /// remaining input had been parsed after the written markup.
+    pub fn set_merge_following_text(&mut self, on: bool) {
+        self.merge_following_text = on;
     }
 
     /// Stop parsing (`document.open` / abort): the parser is finished
@@ -687,7 +699,7 @@ impl TreeBuilder {
     fn scope_boundary(&self, n: NodeId, extra: &[&str]) -> bool {
         let (t, ns) = self.el(n);
         match ns {
-            Namespace::Html => matches!(t, "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "template") || extra.contains(&t),
+            Namespace::Html => matches!(t, "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "select" | "template") || extra.contains(&t),
             Namespace::MathMl => matches!(t, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"),
             Namespace::Svg => matches!(t, "foreignObject" | "desc" | "title"),
             _ => false,
@@ -837,6 +849,21 @@ impl TreeBuilder {
         match place.1 {
             Some(before) => self.doc.insert_before(place.0, node, Some(before)),
             None => self.doc.append_child(place.0, node),
+        }
+    }
+
+    /// See [`Parser::set_merge_following_text`].
+    fn merge_following_text(&mut self) {
+        let Some(next) = self.root_before else { return };
+        let Some(prev) = self.doc.prev_sibling(next) else { return };
+        if prev < self.merge_floor || self.doc.is_cdata(prev) || self.doc.is_cdata(next) {
+            return;
+        }
+        let NodeData::Text(tail) = &self.doc.node(next).data else { return };
+        let tail = tail.clone();
+        if let NodeData::Text(t) = &mut self.doc.node_mut(prev).data {
+            t.push_str(&tail);
+            self.doc.detach(next);
         }
     }
 
@@ -1511,6 +1538,9 @@ impl TreeBuilder {
             Tok::End(ref n) if !matches!(n.as_str(), "body" | "html" | "br") => {}
             _ => {
                 self.insert_html_named("body");
+                // Nothing before the implied body can be body content, so a
+                // head-level template must not keep <frameset> out.
+                self.frameset_ok = true;
                 self.mode = Mode::InBody;
                 self.reprocess(tok);
             }

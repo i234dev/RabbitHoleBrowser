@@ -20,6 +20,7 @@
 pub mod atomics;
 pub mod binary;
 pub mod compile;
+pub mod features;
 pub mod gc;
 pub mod interp;
 pub mod jit;
