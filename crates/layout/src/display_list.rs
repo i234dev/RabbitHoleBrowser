@@ -2015,7 +2015,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if !self.visible(&r) {
             return;
         }
-        let color = s.outline_color.unwrap_or(s.color);
+        let color = s.outline_color.unwrap_or(if s.outline_auto { s.accent_color.unwrap_or(s.color) } else { s.color });
         let radii = box_radii(b);
         let g = |r: f32| (r + off + w).max(0.0);
         let grown: Radii = [(g(radii[0].0), g(radii[0].1)), (g(radii[1].0), g(radii[1].1)), (g(radii[2].0), g(radii[2].1)), (g(radii[3].0), g(radii[3].1))];
@@ -2402,7 +2402,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 if !self.visible(&r) {
                     continue;
                 }
-                let color = style.outline_color.unwrap_or(style.color);
+                let color = style.outline_color.unwrap_or(if style.outline_auto { style.accent_color.unwrap_or(style.color) } else { style.color });
                 self.list.push(DisplayItem::Border { rect: r, widths: [w; 4], colors: [color; 4], styles: [style.outline_style; 4], radii: [(0.0, 0.0); 4] });
             }
         }

@@ -2731,10 +2731,14 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "outline" => {
             to.outline_width = from.outline_width;
             to.outline_style = from.outline_style;
+            to.outline_auto = from.outline_auto;
             to.outline_color = from.outline_color;
         }
         "outline-width" => to.outline_width = from.outline_width,
-        "outline-style" => to.outline_style = from.outline_style,
+        "outline-style" => {
+            to.outline_style = from.outline_style;
+            to.outline_auto = from.outline_auto;
+        }
         "outline-color" => to.outline_color = from.outline_color,
         "outline-offset" => to.outline_offset = from.outline_offset,
         "text-overflow" => to.text_overflow = from.text_overflow.clone(),

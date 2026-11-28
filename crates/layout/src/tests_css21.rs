@@ -694,3 +694,22 @@ fn border_box_aspect_ratio_relates_border_boxes() {
     assert!(close(a.w, 80.0) && close(a.h, 40.0), "{a:?}");
     assert!(close(b.w, 50.0) && close(b.h, 40.0), "{b:?}");
 }
+
+#[test]
+fn intrinsic_min_width_beats_a_fixed_width() {
+    let fx = Fx::new("<div id=a style='width: 10px; min-width: fit-content(100px); height: 10px'><div style='display:inline-block;width:60px'></div> <div style='display:inline-block;width:60px'></div></div><div id=b style='width: fit-content'><div id=c style='min-width: fit-content; width: 10px'><span style='display:inline-block;width:50px'></span><span style='display:inline-block;width:50px'></span></div></div>", "body { margin: 0 }");
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").w, 100.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "b").w, 100.0) && close(fx.rect(&t, "c").w, 100.0), "{}", t.dump());
+}
+
+#[test]
+fn first_line_color_reaches_currentcolor_of_inline_boxes() {
+    let fx = Fx::new("<div><span>a<br>b</span></div>", "div { color: red } div::first-line { color: lime } span { background-color: currentColor; border: 1px solid currentColor }");
+    let t = fx.layout();
+    let div = &t.root.children[0].children[0];
+    let bg = |l: usize| div.lines[l].fragments.iter().find_map(|f| match &f.kind { crate::tree::FragmentKind::InlineBox { style, .. } => Some((style.background_color, style.border_color.top)), _ => None }).unwrap();
+    let lime = rabbithole_gfx::Color::rgb(0, 255, 0);
+    assert_eq!(bg(0), (lime, lime), "{}", t.dump());
+    assert_eq!(bg(1).0, rabbithole_gfx::Color::rgb(255, 0, 0));
+}
