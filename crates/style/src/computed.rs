@@ -1822,6 +1822,8 @@ pub struct ComputedStyle {
     /// Individual transforms and 3D properties (`None`: all initial).
     pub transform3d: Option<Box<Transform3dProps>>,
     pub outline_width: f32,
+    /// `outline-style: auto`: an automatic color takes `accent-color`.
+    pub outline_auto: bool,
     pub outline_style: BorderStyle,
     /// `None` = `invert`/currentcolor
     pub outline_color: Option<Color>,
@@ -2211,6 +2213,7 @@ impl ComputedStyle {
             transform_origin: (Length::Percent(50.0), Length::Percent(50.0)),
             transform3d: None,
             outline_width: 3.0,
+            outline_auto: false,
             outline_style: BorderStyle::None,
             outline_color: None,
             outline_offset: 0.0,

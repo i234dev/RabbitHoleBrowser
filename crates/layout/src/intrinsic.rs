@@ -78,7 +78,20 @@ impl<'a> Layouter<'a> {
             }
         } else if let Length::Px(w) = style.width {
             let w = adj(w);
-            (w, w)
+            // An intrinsic minimum width contributes the contents' sizes
+            // (`fit-content` as min-content / max-content).
+            let kw_min = style.min_width.is_intrinsic() || rabbithole_style::is_fit_content_fn(style.min_width);
+            if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+                let (cmin, cmax) = self.intrinsic_contents(b);
+                let (lo, hi) = match style.min_width {
+                    Length::MinContent => (cmin, cmin),
+                    Length::MaxContent => (cmax, cmax),
+                    _ => (cmin, cmax),
+                };
+                (w.max(lo), w.max(hi))
+            } else {
+                (w, w)
+            }
         } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && !style.writing_mode.is_vertical()))
             && !matches!(style.display, rabbithole_style::Display::Inline)
             && b.kind != BoxKind::Image
@@ -101,7 +114,14 @@ impl<'a> Layouter<'a> {
                 },
                 _ => self.replaced_size(b, None, if pct { outer_h } else { None }, pb),
             };
-            (w, w)
+            // A percentage width makes a replaced element compressible: no
+            // min-content contribution (CSS Sizing 3 §5.2.2).
+            // (Not for a vertical one, whose width is its block size.)
+            if (style.width.has_percent() || style.max_width.has_percent()) && !style.writing_mode.is_vertical() {
+                (0.0, w)
+            } else {
+                (w, w)
+            }
         } else if let (Some(ratio), true) = (style.aspect_ratio.filter(|r| *r > 0.0), style.width.is_auto() && b.kind != BoxKind::Image) {
             // A definite height (clamped by min/max-height) transfers
             // through `aspect-ratio`; the contents still set a minimum.
@@ -140,7 +160,7 @@ impl<'a> Layouter<'a> {
 
     /// (min, max) of a box's contents by formatting context.
     #[inline]
-    fn intrinsic_contents(&mut self, b: &mut LayoutBox) -> (f32, f32) {
+    pub(crate) fn intrinsic_contents(&mut self, b: &mut LayoutBox) -> (f32, f32) {
         if b.style.multicol && matches!(b.formatting, Formatting::Inline | Formatting::Block) {
             if let Some(r) = crate::multicol::spanner_intrinsic(self, b) {
                 return r;

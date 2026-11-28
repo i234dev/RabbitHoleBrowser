@@ -1319,6 +1319,7 @@ impl<'a> Layouter<'a> {
         // then the first non-empty one) and of the trailing ones are zero.
         let trim_start = b.style.margin_trim & rabbithole_style::MARGIN_TRIM_BLOCK_START != 0;
         let trim_end = b.style.margin_trim & rabbithole_style::MARGIN_TRIM_BLOCK_END != 0;
+        let mut trailing_empty: Vec<usize> = Vec::new();
         let mut leading = true;
         for i in 0..b.children.len() {
             match b.children[i].flow {
@@ -1396,7 +1397,11 @@ impl<'a> Layouter<'a> {
                         if !at_top {
                             pending = pending.join(child_top);
                         }
+                        if trim_end {
+                            trailing_empty.push(i);
+                        }
                     } else {
+                        trailing_empty.clear();
                         at_top = false;
                         leading = false;
                         cursor = child.rect.bottom();
@@ -1407,6 +1412,14 @@ impl<'a> Layouter<'a> {
         }
         if trim_end {
             pending = Margins::default();
+            // Trailing boxes the trimmed margins collapsed through sit at
+            // the end of the content.
+            if !at_top {
+                for &i in &trailing_empty {
+                    let dy = cursor - b.children[i].rect.y;
+                    b.children[i].translate(0.0, dy);
+                }
+            }
         }
         if at_top {
             // No in-flow content separated the parent's margins.
@@ -1444,7 +1457,16 @@ impl<'a> Layouter<'a> {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn compute_width_with_limits(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>, pb_h: f32, ml: Option<f32>, mr: Option<f32>, mode: WidthMode) -> (f32, f32, f32) {
-        let sizes = self.intrinsic_in(b, cb_h);
+        // The limits need the contents' sizes, not the box's own preferred
+        // width (a fixed `width` would answer for itself).
+        let sizes = if matches!(b.style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..)) && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+            let saved = std::mem::replace(&mut self.intrinsic_cb_h, cb_h);
+            let r = self.intrinsic_contents(b);
+            self.intrinsic_cb_h = saved;
+            r
+        } else {
+            self.intrinsic_in(b, cb_h)
+        };
         let saved = self.width_intrinsic.replace(sizes);
         let r = self.compute_width_inner(b, cbw, cb_h, pb_h, ml, mr, mode);
         self.width_intrinsic = saved;
@@ -1657,7 +1679,10 @@ impl<'a> Layouter<'a> {
             match l {
                 Length::MinContent => Some(mn),
                 Length::MaxContent => Some(mx),
-                Length::FitContent => Some(mx.min((cbw - pb_h).max(mn))),
+                Length::FitContent => {
+                    let m = style.margin.left.resolve_or_zero(cbw) + style.margin.right.resolve_or_zero(cbw);
+                    Some(mx.min((cbw - m - pb_h).max(mn)))
+                }
                 Length::Math(_) => rabbithole_style::fit_content_arg(l).map(|a| mx.min(adj(a.eval(cbw)).max(mn))),
                 _ => None,
             }

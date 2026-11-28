@@ -305,13 +305,48 @@ pub(crate) fn apply_first_line_color(b: &mut LayoutBox, fl: &ComputedStyle) {
     }
     if let Some(line) = first_line_mut(b) {
         for f in &mut line.fragments {
-            if let crate::tree::FragmentKind::Text { color, .. } = &mut f.kind {
-                if *color == origin {
-                    *color = fl.color;
+            match &mut f.kind {
+                crate::tree::FragmentKind::Text { color, shadows, .. } => {
+                    if *color == origin {
+                        *color = fl.color;
+                        // (Shadows in `currentcolor` follow.)
+                        shadows.iter_mut().filter(|s| s.color == origin).for_each(|s| s.color = fl.color);
+                    }
                 }
+                // An inline box inheriting the line's color: its
+                // `currentcolor` values take the first line's color.
+                crate::tree::FragmentKind::InlineBox { style, .. } if style.color == origin => {
+                    *style = std::rc::Rc::new(first_line_box_style(style, origin, fl.color));
+                }
+                _ => {}
             }
         }
     }
+}
+
+/// `style` (of an inline box on the first line) with `color` and the
+/// colors equal to it (`currentcolor` values, as computed) in `to`.
+fn first_line_box_style(style: &rabbithole_style::ComputedStyle, origin: rabbithole_gfx::Color, to: rabbithole_gfx::Color) -> rabbithole_style::ComputedStyle {
+    let mut s = style.clone();
+    s.color = to;
+    let swap = |c: &mut rabbithole_gfx::Color| {
+        if *c == origin {
+            *c = to;
+        }
+    };
+    swap(&mut s.background_color);
+    swap(&mut s.border_color.top);
+    swap(&mut s.border_color.right);
+    swap(&mut s.border_color.bottom);
+    swap(&mut s.border_color.left);
+    s.box_shadow.iter_mut().for_each(|sh| swap(&mut sh.color));
+    use rabbithole_style::BackgroundImage as I;
+    for l in s.background_layers.iter_mut() {
+        if let I::LinearGradient { stops, .. } | I::RadialGradient { stops, .. } | I::ConicGradient { stops, .. } = &mut l.image {
+            stops.iter_mut().for_each(|st| swap(&mut st.color));
+        }
+    }
+    s
 }
 
 fn first_line_mut(b: &mut LayoutBox) -> Option<&mut crate::tree::LineBox> {
