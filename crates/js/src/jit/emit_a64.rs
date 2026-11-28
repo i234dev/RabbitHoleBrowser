@@ -46,7 +46,6 @@ const IC_HOLDER_SHAPE: i32 = std::mem::offset_of!(crate::bytecode::PropIc, holde
 const IC_MID: i32 = std::mem::offset_of!(crate::bytecode::PropIc, mid) as i32;
 const IC_MID_SHAPE: i32 = std::mem::offset_of!(crate::bytecode::PropIc, mid_shape) as i32;
 const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
-const ONE: u64 = 0x3FF0_0000_0000_0000;
 const SIGN: u64 = 0x8000_0000_0000_0000;
 const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// Offsets from `TAG_MIN` of the special values.
@@ -84,6 +83,9 @@ enum Stub {
     Call { from: Label, pc: usize, args: u64 },
     /// `ReturnR` through `h_return` (never continues in line).
     Return { from: Label, slot: u16 },
+    /// A NaN result in `d0`: replace it by the canonical NaN (a quieted
+    /// signaling NaN could fall in the tag space), then continue.
+    Canon { from: Label, resume: Label },
 }
 
 struct Gen<'a> {
@@ -227,6 +229,16 @@ impl Gen<'_> {
         self.a.b_cond(HS, slow);
     }
 
+    /// `dn` = slot `s` as a double, jumping to `slow` unless it is a
+    /// number (`r` gets the bits for the check; the double is loaded
+    /// directly, off the conversion's latency).
+    fn load_num_d(&mut self, dn: u8, r: u8, s: u16, slow: Label) {
+        self.lds(r, s);
+        self.a.ldr(Sz::D, dn, SLOTS, soff(s));
+        self.a.cmp(r, TAGMIN);
+        self.a.b_cond(HS, slow);
+    }
+
     /// `d` = constant `k` when it is a number (`false`: it is not).
     fn load_knum(&mut self, d: u8, k: u32) -> bool {
         if !self.code.constants[k as usize].is_number() {
@@ -289,16 +301,64 @@ impl Gen<'_> {
         self.a.stx(X17, scratch, -16);
     }
 
-    /// Store the number in `d0` into slot `d`.
+    /// Store the number in `d0` into slot `d` (canonicalizing a NaN out
+    /// of line).
     fn store_d0(&mut self, d: u16, slow: Label) {
-        self.a.fmov_xd(X0, D0);
-        self.canon();
-        self.store(d, slow);
+        let (from, resume) = (self.a.label(), self.a.label());
+        self.a.fcmp(D0, D0);
+        self.a.b_cond(VS, from);
+        self.a.bind(resume);
+        self.stubs.push(Stub::Canon { from, resume });
+        self.store_d(D0, d, slow);
+    }
+
+    /// Store the number in `dn` (not a NaN in the tag space) into slot `d`,
+    /// releasing the old value as [`Gen::store`] does.
+    fn store_d(&mut self, dn: u8, d: u16, slow: Label) {
+        self.lds(X2, d);
+        if self.rc {
+            self.a.str(Sz::D, dn, SLOTS, soff(d));
+            self.release_if_counted(X2);
+        } else {
+            self.a.cmp(X2, RCMIN);
+            self.a.b_cond(HS, slow);
+            self.a.str(Sz::D, dn, SLOTS, soff(d));
+        }
+    }
+
+    /// `x % y` of two numbers in `d0` / `d1` into `d0`: integer division
+    /// when `x` is a non-negative int32 and `y` a non-zero int32 (the
+    /// remainder is exact and has `x`'s sign, so +0 stays +0), `fmod`
+    /// otherwise. `x0` holds the bits of `x` ([`Gen::operands`]).
+    /// Clobbers `x0`..`x2`, `d2`.
+    fn modulo(&mut self) {
+        let (call, done) = (self.a.label(), self.a.label());
+        self.a.tbz(true, X0, 63, call);
+        self.a.fcvtzs_w(X0, D0);
+        self.a.scvtf_w(D2, X0);
+        self.a.fcmp(D0, D2);
+        self.a.b_cond(NE, call);
+        self.a.fcvtzs_w(X1, D1);
+        self.a.scvtf_w(D2, X1);
+        self.a.fcmp(D1, D2);
+        self.a.b_cond(NE, call);
+        self.a.cbz(W::W32, false, X1, call);
+        self.a.sdiv(W::W32, X2, X0, X1);
+        self.a.msub(W::W32, X0, X2, X1, X0);
+        self.a.scvtf_w(D0, X0);
+        self.a.b(done);
+        self.a.bind(call);
+        self.a.call_abs(h_mod as *const () as usize, "h_mod");
+        self.a.bind(done);
     }
 
     /// ToInt32 of the number in `dn` into `w(r)`, or `slow` (outside the
     /// range of the 64-bit truncation). NaN converts to 0, as ToInt32 wants.
     fn to_int32(&mut self, r: u8, dn: u8, slow: Label) {
+        if jscvt() {
+            self.a.fjcvtzs(r, dn);
+            return;
+        }
         self.a.fcvtzs(r, dn);
         // Saturated results (i64::MIN, i64::MAX) are the only ones whose
         // `x ^ (x >> 63)` is i64::MAX.
@@ -353,17 +413,14 @@ impl Gen<'_> {
     fn operands(&mut self, a: u16, b: Result<u16, u32>, slow: Label) -> bool {
         match b {
             Ok(b) => {
-                self.load_num(X0, a, slow);
-                self.load_num(X1, b, slow);
-                self.a.fmov_dx(D0, X0);
-                self.a.fmov_dx(D1, X1);
+                self.load_num_d(D0, X0, a, slow);
+                self.load_num_d(D1, X1, b, slow);
             }
             Err(k) => {
                 if !self.load_knum(D1, k) {
                     return false;
                 }
-                self.load_num(X0, a, slow);
-                self.a.fmov_dx(D0, X0);
+                self.load_num_d(D0, X0, a, slow);
             }
         }
         true
@@ -382,7 +439,7 @@ impl Gen<'_> {
         }
         match op {
             Some(op) => self.a.fop(op, D0, D0, D1),
-            None => self.a.call_abs(h_mod as *const () as usize, "h_mod"),
+            None => self.modulo(),
         }
         self.store_d0(d, slow);
     }
@@ -399,7 +456,7 @@ impl Gen<'_> {
             1 => self.a.fop(FOp::Sub, D0, D0, D1),
             2 => self.a.fop(FOp::Mul, D0, D0, D1),
             3 => self.a.fop(FOp::Div, D0, D0, D1),
-            4 => self.a.call_abs(h_mod as *const () as usize, "h_mod"),
+            4 => self.modulo(),
             11 => self.a.call_abs(h_pow as *const () as usize, "h_pow"),
             5..=10 => {
                 self.to_int32(X0, D0, slow);
@@ -417,6 +474,9 @@ impl Gen<'_> {
                 } else {
                     self.a.scvtf_w(D0, X0);
                 }
+                // never a NaN
+                self.store_d(D0, d, slow);
+                return;
             }
             _ => {
                 self.a.b(slow);
@@ -1501,10 +1561,8 @@ impl Gen<'_> {
             Op::CmpRK(kd, d, a, c) => self.cmp(pc, kd, d, a, Err(c as u32)),
             Op::IncR(d, s) | Op::DecR(d, s) => {
                 let slow = self.exec_slow(pc);
-                self.load_num(X0, s, slow);
-                self.a.fmov_dx(D0, X0);
-                self.a.mov_imm(X1, ONE);
-                self.a.fmov_dx(D1, X1);
+                self.load_num_d(D0, X0, s, slow);
+                self.a.fmov_one(D1);
                 self.a.fop(if matches!(op, Op::IncR(..)) { FOp::Add } else { FOp::Sub }, D0, D0, D1);
                 self.store_d0(d, slow);
             }
@@ -1605,8 +1663,7 @@ impl Gen<'_> {
                 let slow = self.slow(h_inc as *const () as usize, "h_inc", pc, next);
                 match op {
                     Op::IncJumpIfLtRR(_, b, _) => {
-                        self.load_num(X1, b, slow);
-                        self.a.fmov_dx(D1, X1);
+                        self.load_num_d(D1, X1, b, slow);
                     }
                     Op::IncJumpIfLtRK(_, c, _) => {
                         if !self.load_knum(D1, c as u32) {
@@ -1616,15 +1673,16 @@ impl Gen<'_> {
                     }
                     _ => unreachable!(),
                 }
-                self.load_num(X0, r, slow);
-                self.a.fmov_dx(D0, X0);
-                self.a.mov_imm(X1, ONE);
-                self.a.fmov_dx(D2, X1);
+                self.load_num_d(D0, X0, r, slow);
+                self.a.fmov_one(D2);
                 self.a.fop(FOp::Add, D0, D0, D2);
-                self.a.fmov_xd(X0, D0);
-                self.canon();
                 // The old value was a number: overwrite freely.
-                self.sts(X0, r);
+                let (from, resume) = (self.a.label(), self.a.label());
+                self.a.fcmp(D0, D0);
+                self.a.b_cond(VS, from);
+                self.a.bind(resume);
+                self.stubs.push(Stub::Canon { from, resume });
+                self.a.str(Sz::D, D0, SLOTS, soff(r));
                 // n < lim: loop; else (or NaN) skip the entry test that follows.
                 self.a.fcmp(D0, D1);
                 let exit = self.lbl(pc + 2);
@@ -1845,6 +1903,12 @@ impl Gen<'_> {
                 self.a.call_abs(h_return as *const () as usize, "h_return");
                 self.a.b(self.status);
             }
+            Stub::Canon { from, resume } => {
+                self.a.bind(from);
+                self.a.mov_imm(T, CANON_NAN);
+                self.a.fmov_dx(D0, T);
+                self.a.b(resume);
+            }
             Stub::Release { from, reg, resume } => {
                 // Last reference: leave the count at one and let Rust free it.
                 self.a.bind(from);
@@ -1861,6 +1925,20 @@ impl Gen<'_> {
                 self.a.b(resume);
             }
         }
+    }
+}
+
+/// Does the CPU implement `fjcvtzs` (FEAT_JSCVT: every Apple silicon
+/// core; detected elsewhere)?
+fn jscvt() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        static J: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *J.get_or_init(|| std::arch::is_aarch64_feature_detected!("jsconv"))
     }
 }
 
@@ -1973,6 +2051,7 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
                 Stub::MegaGet { .. } => "stub mega-get".to_string(),
                 Stub::Call { pc, .. } => format!("stub h_call {pc}"),
                 Stub::Return { .. } => "stub h_return".to_string(),
+                Stub::Canon { .. } => "stub canonical NaN".to_string(),
             };
             g.a.comment(|| what);
         }

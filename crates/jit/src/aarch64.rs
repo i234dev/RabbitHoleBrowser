@@ -663,6 +663,14 @@ impl Asm {
     pub fn mul(&mut self, w: W, rd: u8, rn_: u8, rm: u8) {
         self.put(0x1B00_7C00 | sf(w) | (rm as u32) << 16 | (rn_ as u32) << 5 | rd as u32, || format!("mul {}, {}, {}", rn(w, rd), rn(w, rn_), rn(w, rm)));
     }
+    /// `sdiv rd, rn, rm` (truncating; division by zero gives 0).
+    pub fn sdiv(&mut self, w: W, rd: u8, rn_: u8, rm: u8) {
+        self.put(0x1AC0_0C00 | sf(w) | (rm as u32) << 16 | (rn_ as u32) << 5 | rd as u32, || format!("sdiv {}, {}, {}", rn(w, rd), rn(w, rn_), rn(w, rm)));
+    }
+    /// `msub rd, rn, rm, ra` (`ra - rn * rm`).
+    pub fn msub(&mut self, w: W, rd: u8, rn_: u8, rm: u8, ra: u8) {
+        self.put(0x1B00_8000 | sf(w) | (rm as u32) << 16 | (ra as u32) << 10 | (rn_ as u32) << 5 | rd as u32, || format!("msub {}, {}, {}, {}", rn(w, rd), rn(w, rn_), rn(w, rm), rn(w, ra)));
+    }
     /// `mvn wd, wm`
     pub fn mvn_w(&mut self, rd: u8, rm: u8) {
         self.put(0x2A20_03E0 | (rm as u32) << 16 | rd as u32, || format!("mvn {}, {}", wn(rd), wn(rm)));
@@ -820,6 +828,14 @@ impl Asm {
     /// `fmov dd, dn`
     pub fn fmov_dd(&mut self, dd: u8, dn: u8) {
         self.put(0x1E60_4000 | (dn as u32) << 5 | dd as u32, || format!("fmov d{dd}, d{dn}"));
+    }
+    /// `fmov dd, #1.0`
+    pub fn fmov_one(&mut self, dd: u8) {
+        self.put(0x1E6E_1000 | dd as u32, || format!("fmov d{dd}, #1.0"));
+    }
+    /// `fjcvtzs wd, dn`: ECMAScript ToInt32 (FEAT_JSCVT).
+    pub fn fjcvtzs(&mut self, wd: u8, dn: u8) {
+        self.put(0x1E7E_0000 | (dn as u32) << 5 | wd as u32, || format!("fjcvtzs {}, d{dn}", wn(wd)));
     }
     /// `fadd/fsub/fmul/fdiv dd, dn, dm`
     pub fn fop(&mut self, op: FOp, dd: u8, dn: u8, dm: u8) {
@@ -1046,6 +1062,10 @@ mod tests {
         assert_eq!(enc(|a| a.scvtf(D1, X9)), [0x9e620121]); // scvtf d1, x9
         assert_eq!(enc(|a| a.scvtf_w(D0, X0)), [0x1e620000]); // scvtf d0, w0
         assert_eq!(enc(|a| a.ucvtf_w(D0, X0)), [0x1e630000]); // ucvtf d0, w0
+        assert_eq!(enc(|a| a.sdiv(W::W32, X2, X0, X1)), [0x1ac10c02]); // sdiv w2, w0, w1
+        assert_eq!(enc(|a| a.msub(W::W32, X0, X2, X1, X0)), [0x1b018040]); // msub w0, w2, w1, w0
+        assert_eq!(enc(|a| a.fmov_one(D2)), [0x1e6e1002]); // fmov d2, #1.0
+        assert_eq!(enc(|a| a.fjcvtzs(X0, D0)), [0x1e7e0000]); // fjcvtzs w0, d0
         assert_eq!(enc(|a| a.br(X16)), [0xd61f0200]); // br x16
         assert_eq!(enc(|a| a.blr(X16)), [0xd63f0200]); // blr x16
         assert_eq!(enc(|a| a.ret()), [0xd65f03c0]); // ret
