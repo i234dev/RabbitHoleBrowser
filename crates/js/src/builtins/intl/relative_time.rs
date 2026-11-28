@@ -94,29 +94,31 @@ fn plural(lang: &str, v: f64) -> &'static str {
 fn unit_word(lang: &str, style: &str, unit: &str, cat: &str) -> String {
     match lang {
         "pl" => {
-            let pick = |one: &str, few: &str, many: &str| -> String {
+            // CLDR forms: one, few, many, and other (fractions).
+            let pick = |one: &str, few: &str, many: &str, other: &str| -> String {
                 match cat {
                     "one" => one,
                     "few" => few,
+                    "other" => other,
                     _ => many,
                 }
                 .to_string()
             };
             match (style, unit) {
-                ("long", "second") => pick("sekundę", "sekundy", "sekund"),
-                ("long", "minute") => pick("minutę", "minuty", "minut"),
-                ("long", "hour") => pick("godzinę", "godziny", "godzin"),
-                ("long", "week") => pick("tydzień", "tygodnie", "tygodni"),
-                ("long", "month") => pick("miesiąc", "miesiące", "miesięcy"),
-                ("long", "quarter") => pick("kwartał", "kwartały", "kwartałów"),
-                (_, "day") => pick("dzień", "dni", "dni"),
-                (_, "year") => pick("rok", "lata", "lat"),
+                ("long", "second") => pick("sekundę", "sekundy", "sekund", "sekundy"),
+                ("long", "minute") => pick("minutę", "minuty", "minut", "minuty"),
+                ("long", "hour") => pick("godzinę", "godziny", "godzin", "godziny"),
+                ("long", "week") => pick("tydzień", "tygodnie", "tygodni", "tygodnia"),
+                ("long", "month") => pick("miesiąc", "miesiące", "miesięcy", "miesiąca"),
+                ("long", "quarter") => pick("kwartał", "kwartały", "kwartałów", "kwartału"),
+                (_, "day") => pick("dzień", "dni", "dni", "dnia"),
+                (_, "year") => pick("rok", "lata", "lat", "roku"),
                 ("short", "second") => "sek.".into(),
                 ("narrow", "second") => "s".into(),
                 (_, "minute") => "min".into(),
                 ("short", "hour") => "godz.".into(),
                 ("narrow", "hour") => "g.".into(),
-                (_, "week") => pick("tydz.", "tyg.", "tyg."),
+                (_, "week") => pick("tydz.", "tyg.", "tyg.", "tyg."),
                 (_, "month") => "mies.".into(),
                 _ => "kw.".into(),
             }

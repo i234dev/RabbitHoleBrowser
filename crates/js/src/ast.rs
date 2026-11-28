@@ -640,3 +640,99 @@ pub enum ExportDecl {
         namespace: Option<String>,
     },
 }
+
+/// A class element's computed key evaluates as strict code, but in the
+/// frame of the (possibly sloppy) code defining the class: keys whose
+/// result depends on strictness (assignments, updates, `delete`, direct
+/// `eval`) are compiled as a strict arrow called in place. Keys that
+/// contain `yield` / `await` (which an arrow cannot) or destructuring
+/// assignments are left alone.
+pub fn strict_class_key(e: &Expr) -> bool {
+    /// `Some(sensitive)`, or `None` when the key cannot be wrapped.
+    fn walk(e: &Expr) -> Option<bool> {
+        let all = |list: &mut dyn Iterator<Item = &Expr>| -> Option<bool> {
+            let mut any = false;
+            for x in list {
+                any |= walk(x)?;
+            }
+            Some(any)
+        };
+        let elements = |list: &[ArrayElement]| -> Option<bool> {
+            all(&mut list.iter().filter_map(|a| match a {
+                ArrayElement::Hole => None,
+                ArrayElement::Expr(x) | ArrayElement::Spread(x) => Some(x),
+            }))
+        };
+        Some(match &e.kind {
+            ExprKind::Identifier(_)
+            | ExprKind::Null
+            | ExprKind::Undefined
+            | ExprKind::This
+            | ExprKind::Super
+            | ExprKind::Bool(_)
+            | ExprKind::Number(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::String(_)
+            | ExprKind::Regex { .. }
+            | ExprKind::NewTarget
+            | ExprKind::ImportMeta
+            // Nested functions and classes carry their own strictness.
+            | ExprKind::Function(_)
+            | ExprKind::Arrow(_)
+            | ExprKind::Class(_) => false,
+            ExprKind::Yield { .. } | ExprKind::Await(_) => return None,
+            ExprKind::Template { expressions, .. } => all(&mut expressions.iter())?,
+            ExprKind::TaggedTemplate { tag, expressions, .. } => walk(tag)? | all(&mut expressions.iter())?,
+            ExprKind::Array(list) => elements(list)?,
+            ExprKind::Object(props) => {
+                let mut any = false;
+                for p in props {
+                    match p {
+                        ObjectProperty::Spread(x) => any |= walk(x)?,
+                        ObjectProperty::Property { key, value, .. } => {
+                            if let PropertyKey::Computed(k) = key {
+                                any |= walk(k)?;
+                            }
+                            if let PropertyValue::Init(v) = value {
+                                any |= walk(v)?;
+                            }
+                        }
+                    }
+                }
+                any
+            }
+            ExprKind::Unary { op, operand } => walk(operand)? | (*op == UnaryOp::Delete),
+            ExprKind::Update { target, .. } => {
+                walk(target)?;
+                true
+            }
+            ExprKind::Assign { target, value, .. } => {
+                match &**target {
+                    Pattern::Identifier(_) => {}
+                    Pattern::Expr(t) => {
+                        walk(t)?;
+                    }
+                    _ => return None,
+                }
+                walk(value)?;
+                true
+            }
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => walk(left)? | walk(right)?,
+            ExprKind::Conditional { test, consequent, alternate } => walk(test)? | walk(consequent)? | walk(alternate)?,
+            ExprKind::Call { callee, args, .. } => matches!(&callee.kind, ExprKind::Identifier(n) if n == "eval") | walk(callee)? | elements(args)?,
+            ExprKind::New { callee, args } => walk(callee)? | elements(args)?,
+            ExprKind::Member { object, property, .. } => {
+                walk(object)?
+                    | match property {
+                        MemberProp::Computed(k) => walk(k)?,
+                        _ => false,
+                    }
+            }
+            ExprKind::OptionalChain(x) | ExprKind::Spread(x) => walk(x)?,
+            ExprKind::Sequence(list) => all(&mut list.iter())?,
+            ExprKind::DynamicImport(x, o) => walk(x)? | o.as_deref().map(walk).unwrap_or(Some(false))?,
+            ExprKind::PrivateIn { object, .. } => walk(object)?,
+        })
+    }
+    walk(e) == Some(true)
+}

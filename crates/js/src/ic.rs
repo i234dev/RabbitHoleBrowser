@@ -402,7 +402,14 @@ impl Realm {
                 _ => {}
             }
         }
-        let virtual_length = |k: &ObjectKind| len_key && matches!(k, ObjectKind::Array { .. } | ObjectKind::String(_));
+        // Legacy `f.caller` / `f.arguments` depend on the call stack (see
+        // `Realm::legacy_function_property`): never cached on functions.
+        if let (V::Object(id), PropertyKey::String(k)) = (recv.v(), key) {
+            if matches!(self.obj(id).kind, ObjectKind::Function(_)) && (k.eq_str("caller") || k.eq_str("arguments")) {
+                return ic;
+            }
+        }
+                let virtual_length = |k: &ObjectKind| len_key && matches!(k, ObjectKind::Array { .. } | ObjectKind::String(_));
         // Symbols (element reads such as `o[Symbol.iterator]`) are cached
         // by the megamorphic cache only.
         if matches!(key, PropertyKey::String(_)) && cacheable_key(key).is_none() {

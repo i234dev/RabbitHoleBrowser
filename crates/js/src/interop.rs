@@ -159,6 +159,11 @@ impl Realm {
 
     /// Walk the prototype chain starting at `id`, with `receiver` as `this` for getters.
     pub fn get_from_object(&mut self, id: ObjectId, key: &PropertyKey, receiver: Value) -> JsResult<Value> {
+        if matches!(self.obj(id).kind, ObjectKind::Function(_)) {
+            if let Some(v) = self.legacy_function_property(id, key) {
+                return Ok(v);
+            }
+        }
         let mut cur = id;
         let mut depth = 0;
         loop {
