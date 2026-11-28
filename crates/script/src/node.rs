@@ -634,8 +634,11 @@ pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: Nod
 
 /// Run newly connected scripts and custom-element reactions.
 fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<()> {
-    let mut scripts = Vec::new();
-    let mut frames = Vec::new();
+    // Post-connection steps in tree order: scripts run and frames are set
+    // up one after the other, so a script sees the frames inserted before
+    // it (not those after it) with a content window.
+    enum Step { Script(NodeId), Frame(NodeId, bool) }
+    let mut steps = Vec::new();
     {
         let st = state();
         let st = st.borrow();
@@ -644,27 +647,43 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
             for n in inserted {
                 for d in doc.shadow_including_descendants(n.node) {
                     if doc.is_element(d, "script") && !st.ran_scripts.contains(&d) {
-                        scripts.push(d);
-                    } else if matches!(doc.tag(d), Some("iframe" | "frame")) && doc.attr(d, "src").is_none() && (!doc.is_element(d, "iframe") || doc.attr(d, "srcdoc").is_none()) {
-                        frames.push(d);
+                        steps.push(Step::Script(d));
+                    } else if matches!(doc.tag(d), Some("iframe" | "frame")) {
+                        let blank = doc.attr(d, "src").is_none() && (!doc.is_element(d, "iframe") || doc.attr(d, "srcdoc").is_none());
+                        steps.push(Step::Frame(d, blank));
                     }
                 }
             }
         });
     }
+    let has_scripts = steps.iter().any(|s| matches!(s, Step::Script(_)));
+    if has_scripts {
+        let st = state();
+        let mut st = st.borrow_mut();
+        for s in &steps {
+            if let Step::Frame(f, _) = s {
+                st.frames_pending_setup.push(*f);
+            }
+        }
+    }
     // Custom element reactions (queued by record_child_list) run first:
     // upgrades and connectedCallback in tree order.
     crate::shadow::drain_ce_reactions(realm);
-    // An iframe inserted without `src` gets its initial about:blank
-    // document and fires `load` synchronously (HTML "process the iframe
-    // attributes", initial insertion).
-    for f in frames {
-        if with_env(|env| env.ensure_frame(f)).is_some() && is_connected(NodeRef::main(f)) && with_env(|env| env.take_initial_frame_load(f)) {
-            crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(f)), "load", crate::EventInit { bubbles: false, cancelable: false, detail: None }, true);
+    for s in steps {
+        match s {
+            Step::Frame(f, blank) => {
+                if has_scripts {
+                    state().borrow_mut().frames_pending_setup.retain(|&p| p != f);
+                }
+                // An iframe inserted without `src` gets its initial
+                // about:blank document and fires `load` synchronously (HTML
+                // "process the iframe attributes", initial insertion).
+                if blank && with_env(|env| env.ensure_frame(f)).is_some() && is_connected(NodeRef::main(f)) && with_env(|env| env.take_initial_frame_load(f)) {
+                    crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(f)), "load", crate::EventInit { bubbles: false, cancelable: false, detail: None }, true);
+                }
+            }
+            Step::Script(sc) => run_script_element(realm, NodeRef::main(sc)),
         }
-    }
-    for s in scripts {
-        run_script_element(realm, NodeRef::main(s));
     }
     Ok(())
 }
@@ -754,7 +773,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         None => (inline, with_env(|env| env.document_url().to_string())),
     };
     let prev = state().borrow().current_script;
-    state().borrow_mut().current_script = Some(n);
+    state().borrow_mut().current_script = current_script_for(n, is_module);
     let r = if is_module { realm.eval_module(&source, &url) } else { realm.eval(&source, &url) };
     state().borrow_mut().current_script = prev;
     if let Err(e) = r {
@@ -762,6 +781,15 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     }
     state().borrow_mut().pending_script_events.push((n, "load"));
     schedule_script_events(realm);
+}
+
+/// `document.currentScript` while `n` runs: the element, unless it is a
+/// module script or in a shadow tree (null then).
+fn current_script_for(n: NodeRef, is_module: bool) -> Option<NodeRef> {
+    if is_module || with_doc(n.doc, |doc| doc.is_shadow_root(doc.tree_root(n.node))) {
+        return None;
+    }
+    Some(n)
 }
 
 /// Run dynamically inserted scripts whose background download finished.
@@ -793,7 +821,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
             Ok(resp) if resp.status < 400 => {
                 let source = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
                 let prev = state().borrow().current_script;
-                state().borrow_mut().current_script = Some(n);
+                state().borrow_mut().current_script = current_script_for(n, is_module);
                 let dbg = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();
                 let t = std::time::Instant::now();
                 if dbg {

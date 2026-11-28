@@ -135,6 +135,13 @@ pub struct HostState {
     /// Text controls whose selection changed: `selectionchange` is queued
     /// for them (once per control until it fires).
     pub selection_changes: Vec<NodeRef>,
+    /// Frames of this document inserted with scripts whose post-connection
+    /// setup has not run yet: no content window / document until then.
+    pub frames_pending_setup: Vec<NodeId>,
+    /// `value` of file inputs with selected files (C:\fakepath\name).
+    pub file_input_values: HashMap<NodeRef, String>,
+    /// Elements focusable through a platform-provided behavior.
+    pub implicitly_focusable: HashSet<NodeRef>,
     pub mutation_records: HashMap<ObjectId, Vec<MutationRecord>>,
     pub pending_observers: Vec<ObjectId>,
     /// Lazily created native callback shared by mutation notification jobs.

@@ -425,6 +425,12 @@ impl InvalidationMap {
                     *self.attrs.entry("checked".into()).or_default() |= rel;
                     *self.attrs.entry("selected".into()).or_default() |= rel;
                 }
+                // `:heading()` levels follow `headingoffset` / `headingreset`
+                // of the element and its ancestors.
+                Pseudo::Heading(_) => {
+                    *self.attrs.entry("headingoffset".into()).or_default() |= rel | R_DESC;
+                    *self.attrs.entry("headingreset".into()).or_default() |= rel | R_DESC;
+                }
                 // `:lang()` looks at the nearest ancestor with `lang`.
                 Pseudo::Lang(_) => {
                     *self.attrs.entry("lang".into()).or_default() |= rel | R_DESC;

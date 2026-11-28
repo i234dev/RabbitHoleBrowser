@@ -140,7 +140,9 @@
           if (gen !== st.gen) return;
           st.state = 2; st.result = packageRead(buf, blob, kind, encoding);
           fire(fr, 'load', progress);
-          if (gen === st.gen && st.state !== 1) fire(fr, 'loadend', progress);
+          // (After the microtasks of the `load` listeners, as between two
+          // event dispatches of a task.)
+          queueMicrotask(() => { if (gen === st.gen && st.state !== 1) fire(fr, 'loadend', progress); });
         };
         setTimeout(() => {
           if (gen !== st.gen) return;

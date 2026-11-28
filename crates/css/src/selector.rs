@@ -1577,8 +1577,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::Dir(rtl) => is_rtl(doc, node) == *rtl,
             Pseudo::Heading(levels) => match doc.element(node) {
                 Some(e) if e.ns == rabbithole_dom::Namespace::Html && e.tag.len() == 2 && e.tag.starts_with('h') && (b'1'..=b'6').contains(&e.tag.as_bytes()[1]) => {
-                    let level = (e.tag.as_bytes()[1] - b'0') as i32;
-                    levels.is_empty() || levels.contains(&level)
+                    levels.is_empty() || levels.contains(&heading_level(doc, node, (e.tag.as_bytes()[1] - b'0') as i32))
                 }
                 _ => false,
             },
@@ -1646,7 +1645,9 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             },
             Pseudo::Hover => MatchState::is_or_contains(doc, state.hovered, node),
             Pseudo::Active => MatchState::is_or_contains(doc, state.active, node),
-            Pseudo::Focus => state.focused == Some(node),
+            // A shadow host that delegates focus matches while focus is in
+            // its shadow tree.
+            Pseudo::Focus => state.focused == Some(node) || state.focused.is_some_and(|f| focus_in_delegating_host(doc, node, f)),
             Pseudo::FocusVisible => state.focus_visible && state.focused == Some(node),
             Pseudo::FocusWithin => MatchState::is_or_contains(doc, state.focused, node),
             Pseudo::Target => match (&state.target_id, el.id()) {
@@ -2191,6 +2192,55 @@ pub fn auto_direction(doc: &Document, node: NodeId) -> Option<bool> {
         }
     }
     None
+}
+
+/// Is `focused` inside the shadow tree of `host`, a shadow host whose
+/// shadow root delegates focus?
+fn focus_in_delegating_host(doc: &Document, host: NodeId, focused: NodeId) -> bool {
+    let Some(root) = doc.shadow_root(host) else { return false };
+    if !doc.shadow_info.get(&root).is_some_and(|i| i.delegates_focus) {
+        return false;
+    }
+    let mut cur = Some(focused);
+    while let Some(c) = cur {
+        if c == root {
+            return true;
+        }
+        cur = doc.parent(c).or_else(|| doc.shadow_host(c));
+    }
+    false
+}
+
+/// The heading level of an h1–h6 element: its rank plus the
+/// `headingoffset` values of it and its shadow-including ancestors, up to the
+/// first `headingreset` (or modal dialog), at most 9 (HTML headingoffset).
+fn heading_level(doc: &Document, node: NodeId, rank: i32) -> i32 {
+    let offset_of = |n: NodeId| {
+        doc.attr(n, "headingoffset").map(|v| {
+            let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let (neg, digits) = match v.as_bytes().first() {
+                Some(b'-') => (true, &v[1..]),
+                Some(b'+') => (false, &v[1..]),
+                _ => (false, v),
+            };
+            let n: i64 = digits.bytes().take_while(u8::is_ascii_digit).take(4).fold(0, |a, b| a * 10 + (b - b'0') as i64);
+            if neg { 0 } else { n.min(9) as i32 }
+        }).unwrap_or(0)
+    };
+    let mut offset = 0;
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if doc.element(n).is_some() {
+            offset += offset_of(n);
+            if offset >= 9 || doc.attr(n, "headingreset").is_some() || (doc.is_element(n, "dialog") && doc.is_modal(n)) {
+                break;
+            }
+        }
+        // (The tree of hosts, not the flat tree: slot containers inside a
+        // shadow tree do not offset slotted headings.)
+        cur = doc.parent(n).or_else(|| doc.shadow_host(n));
+    }
+    (rank + offset).min(9)
 }
 
 /// The directionality of an element (HTML §3.2.6.4): `true` for RTL.

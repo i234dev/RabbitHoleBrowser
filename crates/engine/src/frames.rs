@@ -701,7 +701,11 @@ impl Engine {
             if (c.page.is_none() || c.stale) && c.pending.is_none() {
                 c.stale = false;
                 let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
-                let loader = base_loader.clone();
+                let mut loader = base_loader.clone();
+                // A sandboxed iframe without allow-scripts runs no scripts.
+                if page.doc.is_element(c.node, "iframe") && page.doc.attr(c.node, "sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-scripts"))) {
+                    loader.load_scripts = false;
+                }
                 let (tx, rx) = std::sync::mpsc::channel();
                 match c.source.clone() {
                     FrameSource::Blank => {
