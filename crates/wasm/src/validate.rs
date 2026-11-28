@@ -341,6 +341,13 @@ pub fn validate(m: &mut Module) -> Result<Vec<crate::ir::Code>> {
     for t in m.memories.iter().skip(m.num_imported_memories as usize) {
         check_memory_type(t)?;
     }
+    let features = crate::features::current();
+    if !features.multi_memory && m.memories.len() > 1 {
+        return invalid("multiple memories");
+    }
+    if !features.multi_table && m.tables.len() > 1 {
+        return invalid("multiple tables");
+    }
     // Globals: initializers may refer to previous (immutable) globals.
     for (i, g) in m.globals.iter().enumerate().skip(m.num_imported_globals as usize) {
         check_val(ntypes, g.ty)?;
