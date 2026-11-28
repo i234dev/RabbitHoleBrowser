@@ -6,6 +6,8 @@
 //! logic (tab strip, omnibox, smooth scrolling, PDF) in modules of their
 //! own with unit tests.
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod bench;
 pub mod chrome;
 pub mod console;
@@ -129,7 +131,14 @@ pub const SESSION_SAVE_EVERY: Duration = Duration::from_secs(2);
 /// Run the GUI. `start_urls` empty → restore the last session (or open
 /// the home page).
 pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event()
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let app = android::app().ok_or("no Android activity")?.clone();
+        builder.with_android_app(app);
+    }
+    let event_loop = builder
         .build()
         .map_err(|e| format!("could not create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -208,7 +217,13 @@ pub struct App {
     pub(crate) last_click: Option<(Instant, PhysicalPosition<f64>)>,
     /// Where the next page context menu opens (physical px).
     pub(crate) context_pos: (f32, f32),
+    #[cfg(not(target_os = "android"))]
     pub(crate) clipboard: Option<arboard::Clipboard>,
+    /// No system clipboard on Android yet: copy and paste stay in the app.
+    #[cfg(target_os = "android")]
+    pub(crate) clipboard: Option<String>,
+    #[cfg(target_os = "android")]
+    pub(crate) touch: android::TouchState,
     /// Headless tests observe the central clipboard path without using the OS.
     #[cfg(test)]
     pub(crate) clipboard_test: Option<Result<Vec<String>, ()>>,
@@ -318,6 +333,8 @@ impl App {
             last_click: None,
             context_pos: (0.0, 0.0),
             clipboard: None,
+            #[cfg(target_os = "android")]
+            touch: android::TouchState::default(),
             #[cfg(test)]
             clipboard_test: None,
             start_urls,
@@ -362,7 +379,15 @@ impl App {
     // ------------------------------------------------------------ geometry
 
     pub(crate) fn window_size(&self) -> PhysicalSize<u32> {
-        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800))
+        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800));
+        // The UI lives in the part not covered by system bars or the
+        // soft keyboard.
+        #[cfg(target_os = "android")]
+        let size = {
+            let (l, t, r, b) = android::content_rect(size);
+            PhysicalSize::new((r - l) as u32, (b - t) as u32)
+        };
+        size
     }
 
     /// UI scale (device pixels per logical pixel).
@@ -2024,17 +2049,32 @@ impl App {
                 Err(()) => false,
             };
         }
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
+        #[cfg(target_os = "android")]
+        {
+            self.clipboard = Some(text.to_string());
+            true
         }
-        self.clipboard.as_mut().is_some_and(|cb| cb.set_text(text.to_string()).is_ok())
+        #[cfg(not(target_os = "android"))]
+        {
+            if self.clipboard.is_none() {
+                self.clipboard = arboard::Clipboard::new().ok();
+            }
+            self.clipboard.as_mut().is_some_and(|cb| cb.set_text(text.to_string()).is_ok())
+        }
     }
 
     pub(crate) fn clipboard_get(&mut self) -> Option<String> {
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
+        #[cfg(target_os = "android")]
+        {
+            self.clipboard.clone()
         }
-        self.clipboard.as_mut().and_then(|cb| cb.get_text().ok())
+        #[cfg(not(target_os = "android"))]
+        {
+            if self.clipboard.is_none() {
+                self.clipboard = arboard::Clipboard::new().ok();
+            }
+            self.clipboard.as_mut().and_then(|cb| cb.get_text().ok())
+        }
     }
 
     // ------------------------------------------------------------ bookmarks
@@ -2173,6 +2213,17 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // Android destroys the native window whenever the app goes to the
+        // background: a new surface is made for the same window.
+        #[cfg(target_os = "android")]
+        if let (Some(window), None) = (self.window.clone(), self.surface.as_ref()) {
+            match softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone())) {
+                Ok(s) => self.surface = Some(s),
+                Err(e) => log_error(&format!("could not recreate the surface: {e}")),
+            }
+            self.request_redraw();
+            return;
+        }
         if self.window.is_some() {
             return;
         }
@@ -2184,7 +2235,7 @@ impl ApplicationHandler<UserEvent> for App {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
-                eprintln!("rabbithole: could not create window: {e}");
+                log_error(&format!("could not create window: {e}"));
                 event_loop.exit();
                 return;
             }
@@ -2192,7 +2243,7 @@ impl ApplicationHandler<UserEvent> for App {
         let context = match softbuffer::Context::new(window.clone()) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("rabbithole: could not create graphics context: {e}");
+                log_error(&format!("could not create graphics context: {e}"));
                 event_loop.exit();
                 return;
             }
@@ -2200,17 +2251,36 @@ impl ApplicationHandler<UserEvent> for App {
         match softbuffer::Surface::new(&context, window.clone()) {
             Ok(s) => self.surface = Some(s),
             Err(e) => {
-                eprintln!("rabbithole: could not create surface: {e}");
+                log_error(&format!("could not create surface: {e}"));
                 event_loop.exit();
                 return;
             }
         }
+        // On Android this would pop the soft keyboard up: it is shown when
+        // a text field is tapped instead.
+        #[cfg(not(target_os = "android"))]
         window.set_ime_allowed(true);
         self.os_dark = window.theme() == Some(winit::window::Theme::Dark);
         self.window = Some(window);
         self.apply_theme();
         self.open_initial_tabs();
         self.request_redraw();
+    }
+
+    /// Android: the native window is gone (app in the background). Drop
+    /// the surface and save state, since the process may be killed.
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.surface = None;
+        self.save_session();
+        if !self.options.private {
+            self.history.flush(&self.profile.history_path());
+            if let Ok(mut ls) = self.engine.local_storage.lock() {
+                ls.save();
+            }
+        }
+        self.save_zoom();
+        self.save_cookies();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -2221,7 +2291,11 @@ impl ApplicationHandler<UserEvent> for App {
         self.stats.record("content message", t.elapsed());
     }
 
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        #[cfg(target_os = "android")]
+        self.tick_touch(event_loop);
+        #[cfg(not(target_os = "android"))]
+        let _ = event_loop;
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.expire_toasts();
             self.tick_scroll();
@@ -2234,7 +2308,15 @@ impl ApplicationHandler<UserEvent> for App {
         if self.session_dirty && self.session_saved.elapsed() >= SESSION_SAVE_EVERY {
             self.save_session();
         }
-        match self.next_wakeup() {
+        #[cfg(target_os = "android")]
+        self.tick_touch(event_loop);
+        let wakeup = self.next_wakeup();
+        #[cfg(target_os = "android")]
+        let wakeup = match (wakeup, self.touch_wakeup()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match wakeup {
             Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -2290,6 +2372,8 @@ impl ApplicationHandler<UserEvent> for App {
                 winit::event::ElementState::Released => self.handle_mouse_up(button, event_loop),
             },
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(delta),
+            #[cfg(target_os = "android")]
+            WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
             WindowEvent::Focused(false) => {
                 self.mouse_down = None;
                 self.tab_drag = None;
@@ -2325,4 +2409,11 @@ pub(crate) fn about_url() -> Url {
 
 pub(crate) fn about_page(name: &str) -> Url {
     Url { scheme: "about".to_string(), path: name.to_string(), opaque_path: true, ..Default::default() }
+}
+
+/// Report a fatal GUI error (stderr; logcat on Android).
+fn log_error(msg: &str) {
+    #[cfg(target_os = "android")]
+    log::error!("{msg}");
+    eprintln!("rabbithole: {msg}");
 }

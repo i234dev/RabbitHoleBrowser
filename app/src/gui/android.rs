@@ -1,0 +1,237 @@
+//! Android glue for the GUI (built only for `target_os = "android"`):
+//! the `AndroidApp` handle, the content rectangle (status bar and soft
+//! keyboard insets), touch gestures mapped onto the desktop input paths
+//! (tap → click, drag → pixel wheel, fling → decaying wheel, long press
+//! → context menu) and the soft keyboard.
+
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{MouseButton, MouseScrollDelta, Touch, TouchPhase};
+use winit::event_loop::ActiveEventLoop;
+use winit::platform::android::activity::AndroidApp;
+
+use super::{App, UiFocus};
+
+static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
+
+/// Store the activity handle before `run` creates the event loop.
+pub fn set_app(app: AndroidApp) {
+    let _ = ANDROID_APP.set(app);
+}
+
+pub fn app() -> Option<&'static AndroidApp> {
+    ANDROID_APP.get()
+}
+
+/// Drag distance (logical px) before a touch becomes a scroll.
+const TOUCH_SLOP: f32 = 8.0;
+/// Holding still this long opens the context menu.
+const LONG_PRESS: Duration = Duration::from_millis(550);
+/// Fling velocity decay time constant.
+const FLING_TAU: f32 = 0.33;
+/// Flings slower than this (physical px/s) stop.
+const FLING_MIN: f32 = 40.0;
+
+/// One finger on the screen.
+#[derive(Debug, Clone, Copy)]
+struct Finger {
+    id: u64,
+    /// Where it went down (window-relative, inset applied).
+    start: PhysicalPosition<f64>,
+    last: PhysicalPosition<f64>,
+    down_at: Instant,
+    dragging: bool,
+    /// The touch started over the page (drags scroll it).
+    on_page: bool,
+    /// A long press already fired (the release does nothing).
+    consumed: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct TouchState {
+    finger: Option<Finger>,
+    /// Recent drag samples (time, dx, dy) for the fling velocity.
+    samples: Vec<(Instant, f32, f32)>,
+    /// Active fling: velocity (physical px/s) and last tick.
+    fling: Option<((f32, f32), Instant)>,
+    /// The soft keyboard is shown.
+    keyboard: bool,
+    /// A tap happened since the last tick (the keyboard only opens in
+    /// response to one).
+    tapped: Option<Instant>,
+    /// Content rect last seen (to notice inset changes).
+    rect: Option<(i32, i32, i32, i32)>,
+}
+
+impl TouchState {
+    pub fn busy(&self) -> bool {
+        self.fling.is_some() || self.finger.is_some_and(|f| !f.dragging && !f.consumed)
+    }
+}
+
+/// The part of the window not covered by system bars or the soft
+/// keyboard, as (left, top, right, bottom) physical px.
+pub fn content_rect(window: PhysicalSize<u32>) -> (i32, i32, i32, i32) {
+    let full = (0, 0, window.width as i32, window.height as i32);
+    let Some(app) = app() else { return full };
+    let r = app.content_rect();
+    let (l, t, rr, b) = (r.left.max(0), r.top.max(0), r.right.min(full.2), r.bottom.min(full.3));
+    if rr - l < 64 || b - t < 64 {
+        return full;
+    }
+    (l, t, rr, b)
+}
+
+impl App {
+    fn inset_origin(&self) -> (f64, f64) {
+        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(0, 0));
+        let (l, t, _, _) = content_rect(full);
+        (l as f64, t as f64)
+    }
+
+    pub(crate) fn handle_touch(&mut self, touch: Touch, event_loop: &ActiveEventLoop) {
+        let (ox, oy) = self.inset_origin();
+        let pos = PhysicalPosition::new(touch.location.x - ox, touch.location.y - oy);
+        let now = Instant::now();
+        match touch.phase {
+            TouchPhase::Started => {
+                if self.touch.finger.is_some() {
+                    return; // second finger: ignored (no pinch zoom yet)
+                }
+                self.touch.fling = None;
+                self.touch.samples.clear();
+                self.scroll_anim = None;
+                let on_page = self.to_css(pos).is_some();
+                self.touch.finger = Some(Finger { id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, consumed: false });
+                self.cursor = pos;
+                self.handle_cursor_moved();
+            }
+            TouchPhase::Moved => {
+                let Some(mut f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
+                let slop = (TOUCH_SLOP * self.ui_scale()) as f64;
+                if !f.dragging && !f.consumed && ((pos.x - f.start.x).hypot(pos.y - f.start.y) > slop) {
+                    f.dragging = true;
+                    f.last = f.start;
+                }
+                if f.dragging && f.on_page {
+                    let (dx, dy) = ((pos.x - f.last.x) as f32, (pos.y - f.last.y) as f32);
+                    if dx != 0.0 || dy != 0.0 {
+                        self.touch.samples.push((now, dx, dy));
+                        self.touch.samples.retain(|s| now.duration_since(s.0) < Duration::from_millis(100));
+                        self.wheel_at(f.start, dx, dy);
+                    }
+                }
+                f.last = pos;
+                self.touch.finger = Some(f);
+            }
+            TouchPhase::Ended => {
+                let Some(f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
+                self.touch.finger = None;
+                if f.consumed {
+                    return;
+                }
+                if f.dragging {
+                    if f.on_page {
+                        let recent: Vec<_> = self.touch.samples.iter().filter(|s| now.duration_since(s.0) < Duration::from_millis(80)).copied().collect();
+                        if let (Some(first), true) = (recent.first(), recent.len() >= 2) {
+                            let span = now.duration_since(first.0).as_secs_f32().max(0.016);
+                            let (sx, sy) = recent.iter().fold((0.0, 0.0), |a, s| (a.0 + s.1, a.1 + s.2));
+                            let v = (sx / span, sy / span);
+                            if v.0.hypot(v.1) > FLING_MIN * 4.0 {
+                                self.touch.fling = Some((v, now));
+                                self.touch.finger = None;
+                                self.cursor = f.start;
+                            }
+                        }
+                    }
+                    self.touch.samples.clear();
+                    return;
+                }
+                // A tap: a full left click where the finger went down.
+                self.touch.tapped = Some(now);
+                self.cursor = f.start;
+                self.handle_cursor_moved();
+                self.handle_mouse_down(MouseButton::Left, event_loop);
+                self.handle_mouse_up(MouseButton::Left, event_loop);
+                self.request_redraw();
+            }
+            TouchPhase::Cancelled => {
+                self.touch.finger = None;
+                self.touch.samples.clear();
+            }
+        }
+    }
+
+    /// A pixel wheel step at `at` (the desktop path: inner scrollers,
+    /// wheel listeners, then the page).
+    fn wheel_at(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
+        self.cursor = at;
+        self.handle_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(dx as f64, dy as f64)));
+    }
+
+    /// Advance flings and long presses, follow inset changes and keep
+    /// the soft keyboard in step with the focused field. Called on every
+    /// loop iteration.
+    pub(crate) fn tick_touch(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if let Some(((vx, vy), last)) = self.touch.fling {
+            let dt = now.duration_since(last).as_secs_f32().min(0.05);
+            if dt > 0.0 {
+                let decay = (-dt / FLING_TAU).exp();
+                let (nvx, nvy) = (vx * decay, vy * decay);
+                let at = self.cursor;
+                self.wheel_at(at, vx * dt, vy * dt);
+                self.touch.fling = if nvx.hypot(nvy) < FLING_MIN { None } else { Some(((nvx, nvy), now)) };
+            }
+        }
+        if let Some(mut f) = self.touch.finger {
+            if !f.dragging && !f.consumed && now.duration_since(f.down_at) >= LONG_PRESS {
+                f.consumed = true;
+                self.touch.finger = Some(f);
+                self.cursor = f.start;
+                self.handle_cursor_moved();
+                self.handle_mouse_down(MouseButton::Right, event_loop);
+                self.handle_mouse_up(MouseButton::Right, event_loop);
+                self.request_redraw();
+            }
+        }
+        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(0, 0));
+        let rect = content_rect(full);
+        if self.touch.rect != Some(rect) {
+            self.touch.rect = Some(rect);
+            self.request_redraw();
+        }
+        let editing = self.tab().map(|t| t.state.editing).unwrap_or(false);
+        let wants = self.ui_focus != UiFocus::Page || editing;
+        // The field's focus may arrive from the content thread a little
+        // after the tap.
+        let tapped = self.touch.tapped.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
+        if wants && tapped {
+            // Show it again even if we think it is up: the user may have
+            // dismissed it with the back key, which never reaches us.
+            self.touch.tapped = None;
+            self.touch.keyboard = true;
+            if let Some(w) = self.window.as_ref() {
+                w.set_ime_allowed(true);
+            }
+        } else if !wants && self.touch.keyboard {
+            self.touch.keyboard = false;
+            if let Some(w) = self.window.as_ref() {
+                w.set_ime_allowed(false);
+            }
+        }
+    }
+
+    /// When the loop must wake up for touch work.
+    pub(crate) fn touch_wakeup(&self) -> Option<Instant> {
+        if self.touch.fling.is_some() {
+            Some(Instant::now() + Duration::from_millis(8))
+        } else if let Some(f) = self.touch.finger.filter(|f| !f.dragging && !f.consumed) {
+            Some(f.down_at + LONG_PRESS)
+        } else {
+            None
+        }
+    }
+}
