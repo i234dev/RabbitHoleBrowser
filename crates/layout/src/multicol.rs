@@ -1544,7 +1544,8 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
         if p.trim & rabbithole_style::MARGIN_TRIM_BLOCK_START != 0 && spans.is_empty() && rows.iter().all(|r| r.height <= 0.0) {
             mt = 0.0;
         }
-        if p.trim & rabbithole_style::MARGIN_TRIM_BLOCK_END != 0 && !evs[b + 1..].iter().any(|e| matches!(e, Ev::Leaf { .. } | Ev::Span { .. })) {
+        // (Any box after it counts, an empty block too.)
+        if p.trim & rabbithole_style::MARGIN_TRIM_BLOCK_END != 0 && !evs[b + 1..].iter().any(|e| matches!(e, Ev::Leaf { .. } | Ev::Span { .. } | Ev::Start { .. })) {
             mb = 0.0;
         }
         // The spanner, across the container below the row.

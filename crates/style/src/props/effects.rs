@@ -434,12 +434,17 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "outline" => {
             let mut width = None;
             let mut ostyle = None;
+            let mut auto = false;
             let mut col: Option<Option<Color>> = None;
             for c in comps {
                 if let Some(kw) = values::ident(c) {
                     match kw.as_str() {
                         "none" | "hidden" => ostyle = Some(BorderStyle::None),
-                        "auto" | "solid" | "inset" | "outset" | "groove" | "ridge" => ostyle = Some(BorderStyle::Solid),
+                        "auto" => {
+                            ostyle = Some(BorderStyle::Solid);
+                            auto = true;
+                        }
+                        "solid" | "inset" | "outset" | "groove" | "ridge" => ostyle = Some(BorderStyle::Solid),
                         "dashed" => ostyle = Some(BorderStyle::Dashed),
                         "dotted" => ostyle = Some(BorderStyle::Dotted),
                         "double" => ostyle = Some(BorderStyle::Double),
@@ -464,6 +469,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
             }
             style.outline_style = ostyle.unwrap_or(BorderStyle::None);
+            style.outline_auto = auto;
             // The width is kept with `none` (it inherits as specified;
             // painting checks the style).
             style.outline_width = width.unwrap_or(3.0);
@@ -483,6 +489,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "outline-style" => {
             if let Some(kw) = values::ident(c0) {
+                style.outline_auto = kw == "auto";
                 style.outline_style = match kw.as_str() {
                     "none" | "hidden" => BorderStyle::None,
                     "auto" | "solid" | "inset" | "outset" | "groove" | "ridge" => BorderStyle::Solid,
@@ -494,7 +501,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "outline-color" => {
-            if values::is_ident(c0, "invert") {
+            if values::is_ident(c0, "invert") || values::is_ident(c0, "auto") {
                 style.outline_color = None;
             } else if let Some(cc) = color(c0, current) {
                 style.outline_color = Some(cc);

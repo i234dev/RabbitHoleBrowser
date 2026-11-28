@@ -128,6 +128,8 @@ enum Prop {
     BorderTopRightRadius,
     BorderBottomRightRadius,
     BorderBottomLeftRadius,
+    BoxShadow,
+    TextShadow,
 }
 
 const ALL: &[Prop] = &[
@@ -228,6 +230,8 @@ const ALL: &[Prop] = &[
     Prop::BorderTopRightRadius,
     Prop::BorderBottomRightRadius,
     Prop::BorderBottomLeftRadius,
+    Prop::BoxShadow,
+    Prop::TextShadow,
 ];
 
 impl Prop {
@@ -330,6 +334,8 @@ impl Prop {
             Prop::BorderTopRightRadius => "border-top-right-radius",
             Prop::BorderBottomRightRadius => "border-bottom-right-radius",
             Prop::BorderBottomLeftRadius => "border-bottom-left-radius",
+            Prop::BoxShadow => "box-shadow",
+            Prop::TextShadow => "text-shadow",
         }
     }
 
@@ -422,6 +428,8 @@ enum Val {
     VerticalAlign(rabbithole_style::VerticalAlign),
     /// A corner radius (horizontal, vertical).
     Radius((Length, Length)),
+    /// `box-shadow` / `text-shadow`.
+    Sh(Vec<rabbithole_style::Shadow>),
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -524,6 +532,8 @@ fn get(s: &ComputedStyle, p: Prop) -> Val {
         BorderTopRightRadius => Val::Radius(s.border_radii[1]),
         BorderBottomRightRadius => Val::Radius(s.border_radii[2]),
         BorderBottomLeftRadius => Val::Radius(s.border_radii[3]),
+        BoxShadow => Val::Sh(s.box_shadow.clone()),
+        TextShadow => Val::Sh(s.text_shadow.clone()),
     }
 }
 
@@ -703,6 +713,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (BorderBottomWidth, Val::F(w)) => s.border_width.bottom = if s.border_style.bottom.is_visible() { snap_line_width(*w) } else { 0.0 },
         (BorderLeftWidth, Val::F(w)) => s.border_width.left = if s.border_style.left.is_visible() { snap_line_width(*w) } else { 0.0 },
         (OutlineWidth, Val::F(w)) => s.outline_width = snap_line_width(*w),
+        (BoxShadow, Val::Sh(v)) => s.box_shadow = v.clone(),
+        (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
         (TextIndent, Val::L(l)) => s.text_indent = *l,
@@ -1287,6 +1299,36 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
 /// CSS Color 4 §12.1: legacy sRGB colors interpolate in premultiplied
 /// sRGB; once either is not legacy, in Oklab, and the result keeps its
 /// Oklab components.
+/// Shadow lists interpolate pairwise, the shorter one padded with
+/// transparent zero shadows of the other's kind (CSS Backgrounds 3 §7.3);
+/// inset and outset shadows do not interpolate together.
+fn lerp_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow], t: f32) -> Option<Vec<rabbithole_style::Shadow>> {
+    let blank = |s: &rabbithole_style::Shadow| rabbithole_style::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::TRANSPARENT, inset: s.inset };
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = a.get(i).copied().unwrap_or_else(|| blank(&b[i]));
+        let q = b.get(i).copied().unwrap_or_else(|| blank(&a[i]));
+        if p.inset != q.inset {
+            return None;
+        }
+        // (Colors in premultiplied sRGB.)
+        let pa = p.color.a as f32 / 255.0;
+        let qa = q.color.a as f32 / 255.0;
+        let alpha = lerp(pa, qa, t);
+        let ch = |x: u8, y: u8| if alpha <= 0.0 { 0 } else { ((lerp(x as f32 * pa, y as f32 * qa, t) / alpha).round().clamp(0.0, 255.0)) as u8 };
+        out.push(rabbithole_style::Shadow {
+            x: lerp(p.x, q.x, t),
+            y: lerp(p.y, q.y, t),
+            blur: lerp(p.blur, q.blur, t).max(0.0),
+            spread: lerp(p.spread, q.spread, t),
+            color: rabbithole_gfx::Color { r: ch(p.color.r, q.color.r), g: ch(p.color.g, q.color.g), b: ch(p.color.b, q.color.b), a: (alpha * 255.0).round().clamp(0.0, 255.0) as u8 },
+            inset: p.inset,
+        });
+    }
+    Some(out)
+}
+
 fn interpolate_colors(a: &Val, b: &Val, t: f32) -> Val {
     use rabbithole_style::color_model::{interpolate, Abs, Space};
     let abs = |v: &Val| match v {
@@ -1337,6 +1379,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(*x, *y, t)))
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
+        (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         // Integers interpolate rounded to the nearest (CSS Values 4 §3.1).
         (Val::Count(Some(x)), Val::Count(Some(y))) => Val::Count(Some((lerp(*x as f32, *y as f32, t) + 0.5 + 1e-4).floor().max(1.0) as u32)),
         (Val::OptPx(Some(x)), Val::OptPx(Some(y))) => Val::OptPx(Some(lerp(*x, *y, t).max(0.0))),
@@ -2661,6 +2704,19 @@ mod tests {
         // Equal up to the homogeneous scale.
         let (r, e) = (m(&ops), m(&[TransformOp::Perspective(Some(100.0)), TransformOp::Translate3d(Length::Px(0.0), Length::Px(0.0), 10.0)]));
         assert!(r.iter().zip(e.iter()).all(|(p, q)| (p / r[15] - q / e[15]).abs() < 1e-4), "{r:?} {e:?}");
+    }
+
+    #[test]
+    fn shadows_interpolate_pairwise() {
+        use rabbithole_style::Shadow;
+        let black = Shadow { x: 100.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::BLACK, inset: false };
+        let lime = Shadow { color: rabbithole_gfx::Color::rgb(0, 255, 0), ..black };
+        let mid = lerp_shadows(&[black], &[lime], 0.5).unwrap();
+        assert_eq!(mid[0].color, rabbithole_gfx::Color::rgb(0, 128, 0));
+        let fade = lerp_shadows(&[], &[lime], 0.5).unwrap();
+        assert_eq!((fade[0].x, fade[0].color.a), (50.0, 128));
+        let inset = Shadow { inset: true, ..lime };
+        assert!(lerp_shadows(&[black], &[inset], 0.5).is_none());
     }
 
     #[test]
