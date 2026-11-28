@@ -1529,6 +1529,84 @@ fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
     Ok(Value::Undefined)
 }
 
+/// Is `n` a focusable area (HTML "focusable area"; rendering aside)?
+fn focusable_element(doc: &rabbithole_dom::Document, n: NodeId) -> bool {
+    use rabbithole_dom::Namespace;
+    let Some(el) = doc.element(n) else { return false };
+    if el.ns == Namespace::Html && matches!(el.tag.as_str(), "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset") && el.attr("disabled").is_some() {
+        return false;
+    }
+    // (Editable content keeps focus() working for editing: in design mode
+    // and inside editing hosts the editing code places the caret.)
+    if doc.explicit_tab_index(n).is_some() || doc.design_mode {
+        return true;
+    }
+    let mut cur = doc.parent(n);
+    while let Some(a) = cur {
+        if let Some(v) = doc.attr(a, "contenteditable") {
+            if v.eq_ignore_ascii_case("false") {
+                break;
+            }
+            return true;
+        }
+        cur = doc.parent(a);
+    }
+    match (&el.ns, el.tag.as_str()) {
+        (Namespace::Html, "a" | "area") => el.attr("href").is_some(),
+        (Namespace::Html, "button" | "select" | "textarea" | "iframe" | "frame" | "embed" | "object") => true,
+        (Namespace::Html, "input") => !el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        (Namespace::Html, "summary") => doc.parent(n).is_some_and(|p| doc.is_element(p, "details") && doc.child_elements(p).find(|&c| doc.is_element(c, "summary")) == Some(n)),
+        (Namespace::Html, "audio" | "video") => el.attr("controls").is_some(),
+        (Namespace::Svg, "a") => el.attr("href").is_some() || el.attr("xlink:href").is_some(),
+        _ => el.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+    }
+}
+
+/// The shadow root of `n` when it delegates focus.
+fn delegating_root(doc: &rabbithole_dom::Document, n: NodeId) -> Option<NodeId> {
+    let root = doc.shadow_root(n)?;
+    doc.shadow_info.get(&root).filter(|i| i.delegates_focus).map(|_| root)
+}
+
+/// HTML "focus delegate" of a shadow host: its shadow tree's autofocus
+/// delegate, else the first focusable area in tree order (looking into
+/// nested hosts that delegate focus).
+fn focus_delegate(doc: &rabbithole_dom::Document, host: NodeId) -> Option<NodeId> {
+    let root = delegating_root(doc, host)?;
+    let kids: Vec<NodeId> = doc.descendants(root).skip(1).collect();
+    for &d in &kids {
+        if doc.attr(d, "autofocus").is_some() {
+            if focusable_element(doc, d) {
+                return Some(d);
+            }
+            if let Some(f) = focus_delegate(doc, d) {
+                return Some(f);
+            }
+        }
+    }
+    for d in kids {
+        if focusable_element(doc, d) {
+            return Some(d);
+        }
+        if let Some(f) = focus_delegate(doc, d) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Is `n` a shadow-including ancestor of `of`?
+fn shadow_including_ancestor(doc: &rabbithole_dom::Document, n: NodeId, of: NodeId) -> bool {
+    let mut cur = Some(of);
+    while let Some(c) = cur {
+        if c == n {
+            return true;
+        }
+        cur = doc.parent(c).or_else(|| doc.shadow_host(c));
+    }
+    false
+}
+
 pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "focus")?;
     if forward_to_frame(n, "focus") {
@@ -1537,6 +1615,21 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     if n.doc != 0 {
         return Ok(Value::Undefined);
     }
+    // HTML focusing steps: a host that delegates focus passes it to its
+    // focus delegate (unless focus already is inside it); other elements
+    // must be focusable areas.
+    let focused = state().borrow().focused;
+    let target = with_doc(n.doc, |doc| {
+        if delegating_root(doc, n.node).is_some() {
+            if focused.is_some_and(|f| f != n.node && shadow_including_ancestor(doc, n.node, f)) {
+                return None;
+            }
+            return focus_delegate(doc, n.node);
+        }
+        focusable_element(doc, n.node).then_some(n.node)
+    }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node));
+    let Some(target) = target else { return Ok(Value::Undefined) };
+    let n = NodeRef { doc: n.doc, node: target };
     let prev = state().borrow().focused;
     if prev == Some(n.node) {
         return Ok(Value::Undefined);
@@ -1557,9 +1650,13 @@ fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     if forward_to_frame(n, "blur") {
         return Ok(Value::Undefined);
     }
-    if state().borrow().focused != Some(n.node) {
-        return Ok(Value::Undefined);
-    }
+    let focused = state().borrow().focused;
+    // (A host that delegates focus blurs the focused element inside it.)
+    let n = match focused {
+        Some(f) if f == n.node => n,
+        Some(f) if n.doc == 0 && with_doc(0, |doc| delegating_root(doc, n.node).is_some_and(|root| shadow_including_ancestor(doc, root, f))) => NodeRef::main(f),
+        _ => return Ok(Value::Undefined),
+    };
     state().borrow_mut().focused = None;
     with_env(|env| env.focus_node(None));
     crate::events::dispatch(realm, TargetKey::Node(n), "blur", crate::EventInit::simple(false, false), true);
@@ -1769,7 +1866,7 @@ fn input_value_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
             let ty = get_attribute(n, "type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
             if ty == "file" {
                 // "filename" mode: C:\fakepath\ and the first file's name.
-                return Ok(Value::str(&control_value(n).unwrap_or_default()));
+                return Ok(Value::str(state().borrow().file_input_values.get(&n).map(String::as_str).unwrap_or("")));
             }
             let v = get_attribute(n, "value").unwrap_or_default();
             if matches!(ty.as_str(), "checkbox" | "radio") && v.is_empty() {
@@ -1808,13 +1905,21 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         if !v.is_empty() {
             return Err(crate::misc::dom_exception(realm, "InvalidStateError", "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string."));
         }
-        with_doc(n.doc, |doc| doc.set_control_value(n.node, None));
+        state().borrow_mut().file_input_values.remove(&n);
         let clear = realm.get_str(this.clone(), "__rhClearFiles")?;
         if realm.is_callable(&clear) {
             realm.call(clear, this, &[])?;
         }
     } else {
         set_attribute(realm, n, "value", Some(&v));
+    }
+    Ok(Value::Undefined)
+}
+
+/// `markFocusable(element)`: a platform-provided behavior makes it focusable.
+pub(crate) fn mark_focusable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(n) = node_of(realm, &arg(args, 0)) {
+        state().borrow_mut().implicitly_focusable.insert(n);
     }
     Ok(Value::Undefined)
 }
@@ -1827,7 +1932,12 @@ pub(crate) fn set_file_input_value(realm: &mut Realm, _this: Value, args: &[Valu
         V::Null | V::Undefined => None,
         _ => Some(arg_str(realm, args, 1)?),
     };
-    with_doc(n.doc, |doc| doc.set_control_value(n.node, name.map(|f| format!("C:\\fakepath\\{f}")).as_deref()));
+    let st = state();
+    let mut st = st.borrow_mut();
+    match name {
+        Some(f) => st.file_input_values.insert(n, format!("C:\\fakepath\\{f}")),
+        None => st.file_input_values.remove(&n),
+    };
     Ok(Value::Undefined)
 }
 
@@ -2625,8 +2735,16 @@ fn media_can_play_type(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResul
     Ok(Value::str(""))
 }
 
+/// A frame of this document whose post-connection setup is still to run.
+fn frame_pending_setup(n: NodeRef) -> bool {
+    n.doc == 0 && { let st = state(); let st = st.borrow(); !st.frames_pending_setup.is_empty() && st.frames_pending_setup.contains(&n.node) }
+}
+
 fn iframe_content_window(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "contentWindow")?;
+    if frame_pending_setup(n) {
+        return Ok(Value::Null);
+    }
     let id = with_env(|env| if n.doc == 0 { env.ensure_frame(n.node) }
         else if n.doc & FRAME_DOC != 0 { env.ensure_frame_in((n.doc & !FRAME_DOC) as u64, n.node) }
         else { None });
@@ -2636,6 +2754,9 @@ fn iframe_content_window(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
 /// The frame's document, when it is same-origin (null otherwise).
 fn iframe_content_document(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "contentDocument")?;
+    if frame_pending_setup(n) {
+        return Ok(Value::Null);
+    }
     let Some(id) = with_env(|env| if n.doc == 0 { env.ensure_frame(n.node) }
         else if n.doc & FRAME_DOC != 0 { env.ensure_frame_in((n.doc & !FRAME_DOC) as u64, n.node) }
         else { None }) else { return Ok(Value::Null) };

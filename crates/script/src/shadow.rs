@@ -44,6 +44,13 @@ pub struct ShadowState {
     pub slot_check_scheduled: bool,
     /// Manually assigned nodes (`slotAssignment: "manual"`).
     pub manual: HashMap<NodeRef, Vec<NodeId>>,
+    /// A `slotchange` listener exists: slot assignments are compared at
+    /// each mutation (DOM "signal a slot change"), not only at the next
+    /// checkpoint, so slots that change and leave the tree in one task
+    /// still fire.
+    pub slotchange_listened: bool,
+    /// Slots signalled since the last delivery, in order.
+    pub signal_slots: Vec<NodeRef>,
 }
 
 fn sstate<R>(f: impl FnOnce(&mut ShadowState) -> R) -> R {
@@ -144,8 +151,63 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
             }
             v
         });
+        let eager = sstate(|s| s.slotchange_listened);
+        if eager {
+            // Slots leaving a shadow tree lose their assigned nodes.
+            let gone: Vec<NodeRef> = with_doc(parent.doc, |doc| {
+                if doc.containing_shadow_root(parent.node).is_none() && !doc.is_shadow_root(parent.node) {
+                    return Vec::new();
+                }
+                removed.iter().flat_map(|n| doc.descendants(n.node).filter(|&d| doc.is_element(d, "slot")).map(|d| NodeRef { doc: parent.doc, node: d }).collect::<Vec<_>>()).collect()
+            });
+            for slot in gone {
+                let had = sstate(|s| s.slot_cache.insert(slot, Vec::new())).is_some_and(|v| !v.is_empty());
+                if had {
+                    signal_slot(slot);
+                }
+            }
+        }
         for r in roots {
-            mark_slots_dirty(NodeRef { doc: parent.doc, node: r });
+            let root = NodeRef { doc: parent.doc, node: r };
+            if eager { signal_changed_slots(root) } else { mark_slots_dirty(root) }
+        }
+    }
+}
+
+/// DOM "signal a slot change" for `slot`.
+fn signal_slot(slot: NodeRef) {
+    sstate(|s| {
+        if !s.signal_slots.contains(&slot) {
+            s.signal_slots.push(slot);
+        }
+    });
+}
+
+/// Compare the slots of shadow root `root` with their last known assigned
+/// nodes now, signalling those that changed.
+fn signal_changed_slots(root: NodeRef) {
+    let slots: Vec<(NodeRef, Vec<NodeId>)> = with_doc(root.doc, |doc| {
+        if !doc.is_shadow_root(root.node) {
+            return Vec::new();
+        }
+        doc.descendants(root.node).filter(|&d| doc.is_element(d, "slot")).map(|s| (NodeRef { doc: root.doc, node: s }, doc.assigned_nodes(s))).collect()
+    });
+    for (slot, now) in slots {
+        let prev = sstate(|s| s.slot_cache.insert(slot, now.clone())).unwrap_or_default();
+        if prev != now {
+            signal_slot(slot);
+        }
+    }
+}
+
+/// A `slotchange` listener was added: from now on assignments are compared
+/// eagerly (the roots changed so far are brought up to date first).
+pub(crate) fn note_slotchange_listener() {
+    let first = sstate(|s| !std::mem::replace(&mut s.slotchange_listened, true));
+    if first {
+        let dirty = sstate(|s| std::mem::take(&mut s.slots_dirty));
+        for root in dirty {
+            signal_changed_slots(root);
         }
     }
 }
@@ -177,7 +239,8 @@ pub(crate) fn on_attribute(n: NodeRef, name: &str, old: Option<String>, new: Opt
             }
         });
         if let Some(r) = root {
-            mark_slots_dirty(NodeRef { doc: n.doc, node: r });
+            let root = NodeRef { doc: n.doc, node: r };
+            if sstate(|s| s.slotchange_listened) { signal_changed_slots(root) } else { mark_slots_dirty(root) }
         }
     }
 }
@@ -284,13 +347,19 @@ pub(crate) fn check_slots(realm: &mut Realm) {
             }
         }
     }
+    let signalled = sstate(|s| std::mem::take(&mut s.signal_slots));
+    for slot in signalled {
+        if !changed.contains(&slot) {
+            changed.push(slot);
+        }
+    }
     for slot in changed {
         crate::events::dispatch(realm, TargetKey::Node(slot), "slotchange", crate::EventInit::simple(true, false), false);
     }
 }
 
 pub(crate) fn has_pending_slot_checks() -> bool {
-    sstate(|s| !s.slots_dirty.is_empty())
+    sstate(|s| !s.slots_dirty.is_empty() || !s.signal_slots.is_empty())
 }
 
 pub(crate) fn has_pending_reactions() -> bool {
@@ -735,7 +804,7 @@ fn microtask_work(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Valu
 /// Make sure pending reactions / slot checks run at the next microtask.
 pub(crate) fn schedule_microtask_work(realm: &mut Realm) {
     let need = sstate(|s| {
-        let pending = !s.ce_queue.is_empty() || !s.slots_dirty.is_empty();
+        let pending = !s.ce_queue.is_empty() || !s.slots_dirty.is_empty() || !s.signal_slots.is_empty();
         if pending && !s.slot_check_scheduled {
             s.slot_check_scheduled = true;
             true
