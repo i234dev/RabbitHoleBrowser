@@ -1695,13 +1695,26 @@ fn file_last_modified(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     Err(realm.throw_type_error("Illegal invocation"))
 }
 
+/// A rejected promise for `e` (promise-returning operations never throw).
+fn rejected_with(realm: &mut Realm, e: Value) -> JsResult<Value> {
+    let (p, _, reject) = realm.new_promise();
+    realm.call(Value::Object(reject), Value::Undefined, &[e])?;
+    Ok(Value::Object(p))
+}
+
 fn blob_text(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let text = Value::str(&decode_utf8(&blob_data(realm, &this)?.bytes));
+    let text = match blob_data(realm, &this) {
+        Ok(d) => Value::str(&decode_utf8(&d.bytes)),
+        Err(e) => return rejected_with(realm, e),
+    };
     resolved(realm, text)
 }
 
 fn blob_array_buffer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let bytes = blob_data(realm, &this)?.bytes.clone();
+    let bytes = match blob_data(realm, &this) {
+        Ok(d) => d.bytes.clone(),
+        Err(e) => return rejected_with(realm, e),
+    };
     let ab = make_array_buffer(realm, bytes);
     resolved(realm, ab)
 }
@@ -2419,7 +2432,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(blob, "type", Some(blob_type), None, ACC);
     realm.define_method(blob, "text", 0, blob_text);
     realm.define_method(blob, "arrayBuffer", 0, blob_array_buffer);
-    realm.define_method(blob, "slice", 2, blob_slice);
+    realm.define_method(blob, "slice", 0, blob_slice);
     realm.define_method(blob, "stream", 0, blob_text);
     let file = define_class(realm, "File", Some("Blob"), file_ctor);
     realm.define_accessor(file, "name", Some(file_name), None, ACC);

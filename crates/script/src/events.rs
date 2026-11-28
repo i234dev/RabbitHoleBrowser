@@ -822,6 +822,16 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
         None => ("Event".to_string(), "{}".to_string()),
     };
     let ty = realm.host_data::<EventData>(eid).map(|d| d.ty.clone()).unwrap_or_default();
+    // Listeners this realm added to nodes of that document (a parent
+    // script calling `addEventListener` on `iframe.contentDocument`
+    // nodes) live here: they run after the frame's own.
+    let local_listeners = {
+        let st = state();
+        let st = st.borrow();
+        st.listener_counts.iter().any(|((k, t), c)| *c > 0 && *t == ty && matches!(k, TargetKey::Node(m) if m.doc == n.doc))
+    // (Not for a document that is no longer fully active: its frame was
+    // removed or navigated.)
+    } && with_env(|env| env.frame_fully_active(frame));
     match crate::frames::call_frame(frame, crate::FrameCall::Dispatch { node: n.node, iface, ty, init }) {
         Some(crate::FrameReply::Bool(not_cancelled)) => {
             if !not_cancelled {
@@ -829,10 +839,18 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
                     d.default_prevented = true;
                 }
             }
+            if local_listeners {
+                let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
+                return Ok(Value::Bool(!r.default_prevented));
+            }
             Ok(Value::Bool(not_cancelled))
         }
         Some(crate::FrameReply::Error(m)) => {
             crate::host::log("error", &format!("Uncaught {m}"));
+            if local_listeners {
+                let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
+                return Ok(Value::Bool(!r.default_prevented));
+            }
             Ok(Value::Bool(true))
         }
         // The frame is gone (or not scriptable): nothing listens.
