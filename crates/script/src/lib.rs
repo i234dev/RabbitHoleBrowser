@@ -647,6 +647,32 @@ impl ScriptHost {
         })
     }
 
+    /// HTML "update the rendering" right before a frame is painted: run
+    /// the Resize / Intersection observer steps when observers are active
+    /// and the DOM, scroll position or viewport changed since they last
+    /// ran, so the frame shows what their callbacks change. Returns
+    /// whether the hook ran.
+    pub fn update_rendering(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
+        {
+            let st = self.state.borrow();
+            if !st.render.active || st.render.hook.is_none() {
+                return false;
+            }
+        }
+        self.enter(env, |realm| {
+            let origin = state().borrow().time_origin;
+            realm.begin_task();
+            if !natives::update_rendering(realm, now_ms - origin, true) {
+                return false;
+            }
+            realm.begin_task();
+            shadow::flush(realm);
+            realm.run_jobs();
+            frames::checkpoint();
+            true
+        })
+    }
+
     /// Something that observers depend on changed outside of scripts
     /// (e.g. an inner scroll container scrolled): run the "update the
     /// rendering" hook (IntersectionObserver / ResizeObserver) soon.
@@ -890,7 +916,7 @@ impl ScriptHost {
             // Update the rendering: Resize / Intersection observers.
             let origin = state().borrow().time_origin;
             realm.begin_task();
-            if natives::update_rendering(realm, now_ms - origin) {
+            if natives::update_rendering(realm, now_ms - origin, false) {
                 ran = true;
                 realm.begin_task();
                 shadow::flush(realm);

@@ -417,6 +417,10 @@ impl Engine {
         let anim_snapshot = page.anim.snapshot(&page.styles);
         // Element styles before a full recomputation.
         let mut previous_styles: Vec<Option<std::rc::Rc<rabbithole_style::ComputedStyle>>> = Vec::new();
+        // Some style changed or boxes are damaged: layout and the display
+        // list are out of date (a restyle that changed nothing, such as a
+        // `:hover` move between elements no rule tells apart, leaves them).
+        let mut damaged = fresh;
         if fresh {
             let mut se = StyleEngine::new(&page.sheets, &env);
             previous_styles = std::mem::replace(&mut page.styles, se.full(&page.doc, &page.sheets, &opts)).styles;
@@ -443,6 +447,7 @@ impl Engine {
                 }
             }
             anim_full = out.full;
+            damaged |= out.full || !out.changes.is_empty() || !out.flat_changed.is_empty();
             if !out.full && (!page.anim.is_idle() || out.changes.iter().any(|c| c.new.as_ref().map(|s| !s.transitions.is_empty() || !s.animations.is_empty()).unwrap_or(false))) {
                 anim_changes = out.changes.iter().map(|c| (c.node, c.old.clone(), c.new.clone())).collect();
             }
@@ -490,8 +495,10 @@ impl Engine {
                 }
             }
         }
-        incr.layout_dirty = true;
-        incr.dl_dirty = true;
+        if damaged || incr.layout_full || !incr.box_dirty.is_empty() {
+            incr.layout_dirty = true;
+            incr.dl_dirty = true;
+        }
         let uses_unloaded = std::mem::take(&mut page.incr.uses_unloaded_family);
         self.load_added_fonts(page, uses_unloaded);
         page.background = canvas_background(&page.doc, &page.styles);

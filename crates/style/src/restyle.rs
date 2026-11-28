@@ -157,14 +157,14 @@ const R_HAS: u8 = 16;
 /// Which selectors depend on which features, and how.
 #[derive(Default, Debug)]
 struct InvalidationMap {
-    classes: HashMap<String, u8>,
-    ids: HashMap<String, u8>,
+    classes: HashMap<String, Dep>,
+    ids: HashMap<String, Dep>,
     /// Attributes pseudo-classes depend on (`:checked`, `:dir()`, ...).
-    attrs: HashMap<String, u8>,
+    attrs: HashMap<String, Dep>,
     /// Attribute selectors by attribute name, with their relation: a
     /// change restyles by the relations of the selectors whose match
     /// differs between the old and the new value.
-    attr_sels: HashMap<String, Vec<(rabbithole_css::selector::AttrSelector, u8)>>,
+    attr_sels: HashMap<String, Vec<(rabbithole_css::selector::AttrSelector, Dep)>>,
     /// Relation of `:dir()` to the content of `dir=auto` elements.
     dir_auto: u8,
     /// Compounds using `:hover` / `:active` / `:focus`, so a state change
@@ -185,6 +185,11 @@ struct InvalidationMap {
     /// preceding sibling.
     nth_back: u8,
     empty: u8,
+    /// Subject features of the `:empty` relations.
+    empty_dep: Dep,
+    /// Subject features of the structural relations (`first`, `last`,
+    /// `nth_*`, `sibling_follow`).
+    structural: Dep,
     /// Relation of compounds right of a `+`/`~` combinator (elements whose
     /// match changes when a previous sibling is inserted or removed).
     sibling_follow: u8,
@@ -211,6 +216,46 @@ struct InvalidationMap {
     /// Some `:has()` argument starts with `+` or `~`: preceding siblings of
     /// a changed element's ancestors are possible subjects.
     has_sib: bool,
+    /// While recording a selector: a feature the element it styles must
+    /// have (from its subject compound), or `None` when unknown. A dynamic
+    /// state change then restyles only the related elements with it.
+    subject: Option<Feature>,
+}
+
+/// A simple feature an element must have to match a compound.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Feature {
+    Id(String),
+    Class(String),
+    Tag(String),
+    Attr(String),
+}
+
+impl Feature {
+    /// The most selective feature of `c` (none for universal compounds).
+    fn of(c: &Compound) -> Option<Feature> {
+        if let Some(id) = &c.id {
+            return Some(Feature::Id(id.clone()));
+        }
+        if let Some(cls) = c.classes.first() {
+            return Some(Feature::Class(cls.clone()));
+        }
+        if let Some(t) = c.tag.as_ref().filter(|t| *t != "*") {
+            return Some(Feature::Tag(t.to_ascii_lowercase()));
+        }
+        c.attrs.first().map(|a| Feature::Attr(a.name.clone()))
+    }
+
+    /// Could `el` have the feature? (ASCII case-insensitive, a superset of
+    /// quirks-mode class and id matching.)
+    fn matches(&self, el: &rabbithole_dom::ElementData) -> bool {
+        match self {
+            Feature::Id(id) => el.id().is_some_and(|v| v.eq_ignore_ascii_case(id)),
+            Feature::Class(c) => el.attr("class").is_some_and(|v| v.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case(c))),
+            Feature::Tag(t) => el.tag.eq_ignore_ascii_case(t),
+            Feature::Attr(a) => el.attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case(a)),
+        }
+    }
 }
 
 /// A `:has()` whose result change restyles more than its subject.
@@ -257,9 +302,25 @@ impl InvalidationMap {
     fn build(scopes: &ScopeIndex) -> InvalidationMap {
         let mut m = InvalidationMap::default();
         for r in std::iter::once(&scopes.doc).chain(scopes.shadow.iter()).flat_map(|ix| ix.rules.iter()) {
-            m.add_selector(&r.selector, R_SELF, false, &[]);
+            m.add_top_selector(&r.selector);
         }
         m
+    }
+
+    /// Record a rule's selector (its subject compound gives the feature of
+    /// the elements it styles).
+    fn add_top_selector(&mut self, sel: &Selector) {
+        self.subject = sel.compounds.last().and_then(Feature::of);
+        self.add_selector(sel, R_SELF, false, &[]);
+        self.subject = None;
+    }
+
+    /// [`InvalidationMap::add_selector`] for a selector nested where the
+    /// enclosing rule's subject feature does not hold.
+    fn add_selector_unscoped(&mut self, sel: &Selector, outer: u8, in_has: bool, same: &[Compound]) {
+        let saved = self.subject.take();
+        self.add_selector(sel, outer, in_has, same);
+        self.subject = saved;
     }
 
     /// Can inserting or removing the subtree at `root` change what some
@@ -283,7 +344,7 @@ impl InvalidationMap {
     fn add_groups(&mut self, scopes: &ScopeIndex, groups: &[usize]) {
         for &g in groups {
             for r in scopes.shadow[g].rules.iter().filter(|r| !r.is_ua) {
-                self.add_selector(&r.selector, R_SELF, false, &[]);
+                self.add_top_selector(&r.selector);
             }
         }
     }
@@ -318,6 +379,7 @@ impl InvalidationMap {
             };
             if i > 0 && matches!(sel.combinators[i - 1], Combinator::NextSibling | Combinator::SubsequentSibling) {
                 self.sibling_follow |= rel;
+                self.structural.add(rel, self.subject.as_ref());
             }
             self.add_compound(c, rel, in_has, if i == last { same } else { &[] });
         }
@@ -356,25 +418,35 @@ impl InvalidationMap {
                 attrs.insert(a.name.clone());
             }
         }
+        let subject = self.subject.clone();
+        let subject = subject.as_ref();
         for cls in &c.classes {
-            *self.classes.entry(cls.clone()).or_default() |= rel;
+            self.classes.entry(cls.clone()).or_default().add(rel, subject);
         }
         if let Some(id) = &c.id {
-            *self.ids.entry(id.clone()).or_default() |= rel;
+            self.ids.entry(id.clone()).or_default().add(rel, subject);
         }
         for a in &c.attrs {
             let sels = self.attr_sels.entry(a.name.clone()).or_default();
             if let Some(e) = sels.iter_mut().find(|(s, _)| s == a) {
-                e.1 |= rel;
+                e.1.add(rel, subject);
             } else {
-                sels.push((a.clone(), rel));
+                let mut d = Dep::default();
+                d.add(rel, subject);
+                sels.push((a.clone(), d));
             }
         }
         for p in &c.pseudos {
+            if matches!(
+                p,
+                Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild | Pseudo::NthChildOf(..) | Pseudo::NthLastChildOf(..) | Pseudo::NthChild(..) | Pseudo::NthOfType(..) | Pseudo::FirstOfType | Pseudo::NthLastChild(..) | Pseudo::NthLastOfType(..) | Pseudo::LastOfType | Pseudo::OnlyOfType
+            ) {
+                self.structural.add(rel, subject);
+            }
             match p {
-                Pseudo::Hover => self.hover.add(c, rel),
-                Pseudo::Active => self.active.add(c, rel),
-                Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(c, rel),
+                Pseudo::Hover => self.hover.add(c, rel, self.subject.as_ref()),
+                Pseudo::Active => self.active.add(c, rel, self.subject.as_ref()),
+                Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(c, rel, self.subject.as_ref()),
                 Pseudo::Target => self.target |= rel,
                 Pseudo::FirstChild => self.first |= rel,
                 Pseudo::LastChild => self.last |= rel,
@@ -386,7 +458,7 @@ impl InvalidationMap {
                     if matches!(p, Pseudo::NthChildOf(..)) { self.nth_fwd |= rel; } else { self.nth_back |= rel; }
                     // A filter change can alter sibling membership, including
                     // complex selectors depending on ancestors or :has().
-                    for s in list { self.add_selector(s, R_GLOBAL, false, &[]); }
+                    for s in list { self.add_selector_unscoped(s, R_GLOBAL, false, &[]); }
                 }
                 Pseudo::NthChild(..) | Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.nth_fwd |= rel,
                 Pseudo::NthLastChild(..) | Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.nth_back |= rel,
@@ -394,10 +466,13 @@ impl InvalidationMap {
                     self.nth_fwd |= rel;
                     self.nth_back |= rel;
                 }
-                Pseudo::Empty => self.empty |= rel,
+                Pseudo::Empty => {
+                    self.empty |= rel;
+                    self.empty_dep.add(rel, subject);
+                }
                 Pseudo::Defined => self.defined |= rel,
-                Pseudo::Link | Pseudo::AnyLink => *self.attrs.entry("href".into()).or_default() |= rel,
-                Pseudo::Enabled | Pseudo::Disabled => *self.attrs.entry("disabled".into()).or_default() |= rel,
+                Pseudo::Link | Pseudo::AnyLink => add_attr_dep(&mut self.attrs, "href", rel, subject),
+                Pseudo::Enabled | Pseudo::Disabled => add_attr_dep(&mut self.attrs, "disabled", rel, subject),
                 // Form states read the value, checkedness and validation
                 // attributes of the element, and (`:invalid` forms and
                 // fieldsets, radio groups, `:default` buttons) of other
@@ -417,23 +492,23 @@ impl InvalidationMap {
                 | Pseudo::Open => {
                     let rel = if matches!(p, Pseudo::Valid | Pseudo::Invalid | Pseudo::Indeterminate | Pseudo::Default) { rel | R_HAS } else { rel };
                     for a in ["value", "checked", "placeholder", "required", "readonly", "disabled", "type", "min", "max", "selected", "data-rh-indeterminate", "data-rh-custom-validity", "open", "contenteditable"] {
-                        *self.attrs.entry(a.into()).or_default() |= rel;
+                        add_attr_dep(&mut self.attrs, a, rel, subject);
                     }
                 }
-                Pseudo::PopoverOpen => *self.attrs.entry("popover".into()).or_default() |= rel,
+                Pseudo::PopoverOpen => add_attr_dep(&mut self.attrs, "popover", rel, subject),
                 Pseudo::Checked => {
-                    *self.attrs.entry("checked".into()).or_default() |= rel;
-                    *self.attrs.entry("selected".into()).or_default() |= rel;
+                    add_attr_dep(&mut self.attrs, "checked", rel, subject);
+                    add_attr_dep(&mut self.attrs, "selected", rel, subject);
                 }
                 // `:lang()` looks at the nearest ancestor with `lang`.
                 Pseudo::Lang(_) => {
-                    *self.attrs.entry("lang".into()).or_default() |= rel | R_DESC;
-                    *self.attrs.entry("xml:lang".into()).or_default() |= rel | R_DESC;
+                    add_attr_dep(&mut self.attrs, "lang", rel | R_DESC, None);
+                    add_attr_dep(&mut self.attrs, "xml:lang", rel | R_DESC, None);
                 }
                 // `:dir()` looks at the nearest ancestor with `dir`, and at
                 // the text of `dir=auto` elements.
                 Pseudo::Dir(_) => {
-                    *self.attrs.entry("dir".into()).or_default() |= rel | R_DESC;
+                    add_attr_dep(&mut self.attrs, "dir", rel | R_DESC, None);
                     self.dir_auto |= rel | R_DESC;
                 }
                 Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
@@ -472,18 +547,22 @@ impl InvalidationMap {
                         });
                     }
                     for (_, s) in list {
-                        self.add_selector(s, R_HAS, true, &[]);
+                        self.add_selector_unscoped(s, R_HAS, true, &[]);
                     }
                 }
                 Pseudo::Host(list) | Pseudo::HostContext(list) | Pseudo::Slotted(list) => {
                     for s in list {
-                        self.add_selector(s, rel | R_DESC, in_has, &[]);
+                        self.add_selector_unscoped(s, rel | R_DESC, in_has, &[]);
                     }
                 }
                 _ => {}
             }
         }
     }
+}
+
+fn add_attr_dep(attrs: &mut HashMap<String, Dep>, name: &str, rel: u8, subject: Option<&Feature>) {
+    attrs.entry(name.into()).or_default().add(rel, subject);
 }
 
 /// The nearest inclusive ancestor whose direction comes from its content
@@ -507,32 +586,85 @@ fn auto_dir_ancestor(doc: &Document, mut node: NodeId) -> Option<NodeId> {
 /// over-approximates).
 #[derive(Default, Debug)]
 struct StateDeps {
-    deps: HashMap<(Option<String>, Option<String>, Vec<String>), u8>,
+    deps: HashMap<(Option<String>, Option<String>, Vec<String>), Dep>,
+}
+
+/// How a change of a feature (class, attribute, dynamic state) of an
+/// element restyles it and the elements related to it.
+#[derive(Default, Debug, Clone)]
+struct Dep {
+    rel: u8,
+    /// Descendants (`R_DESC`) / following siblings and their subtrees
+    /// (`R_SIB`) with one of `desc` / `sib` are restyled; all of them when
+    /// the flag is set (a selector's subject feature is unknown).
+    desc_all: bool,
+    sib_all: bool,
+    desc: Vec<Feature>,
+    sib: Vec<Feature>,
+}
+
+fn add_feature(v: &mut Vec<Feature>, f: &Feature) {
+    if !v.contains(f) {
+        v.push(f.clone());
+    }
+}
+
+impl Dep {
+    /// A selector relating with `rel`, whose subject has `subject`.
+    fn add(&mut self, rel: u8, subject: Option<&Feature>) {
+        self.rel |= rel;
+        match subject {
+            Some(f) => {
+                if rel & R_DESC != 0 {
+                    add_feature(&mut self.desc, f);
+                }
+                if rel & R_SIB != 0 {
+                    add_feature(&mut self.sib, f);
+                }
+            }
+            None => {
+                self.desc_all |= rel & R_DESC != 0;
+                self.sib_all |= rel & R_SIB != 0;
+            }
+        }
+    }
+
+    fn merge(&mut self, o: &Dep) {
+        self.rel |= o.rel;
+        self.desc_all |= o.desc_all;
+        self.sib_all |= o.sib_all;
+        for f in &o.desc {
+            add_feature(&mut self.desc, f);
+        }
+        for f in &o.sib {
+            add_feature(&mut self.sib, f);
+        }
+    }
 }
 
 impl StateDeps {
-    fn add(&mut self, c: &Compound, rel: u8) {
+    fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>) {
         let tag = c.tag.clone().filter(|t| t != "*");
-        *self.deps.entry((tag, c.id.clone(), c.classes.clone())).or_default() |= rel;
+        self.deps.entry((tag, c.id.clone(), c.classes.clone())).or_default().add(rel, subject);
     }
 
     fn is_empty(&self) -> bool {
         self.deps.is_empty()
     }
 
-    /// Combined relation of the compounds `node` may match.
-    fn relation(&self, doc: &Document, node: NodeId) -> u8 {
-        let Some(el) = doc.element(node) else { return 0 };
-        let mut rel = 0;
-        for ((tag, id, classes), r) in &self.deps {
+    /// Combined dependency of the compounds `node` may match.
+    fn relation(&self, doc: &Document, node: NodeId) -> Dep {
+        let mut out = Dep::default();
+        let Some(el) = doc.element(node) else { return out };
+        for ((tag, id, classes), d) in &self.deps {
             if tag.as_ref().is_some_and(|t| *t != el.tag) || id.as_ref().is_some_and(|i| el.id() != Some(i.as_str())) {
                 continue;
             }
             if classes.iter().all(|c| el.has_class(c)) {
-                rel |= r;
+                out.merge(d);
             }
         }
-        rel
+        out
     }
 }
 
@@ -671,6 +803,101 @@ impl Marks<'_> {
         }
     }
 
+    /// The dynamic state of `node` (`:hover`, ...) flipped and it may match
+    /// compounds with dependency `dep`. Descendants / sibling subtrees
+    /// restricted to features are queued in `scoped` (see
+    /// [`Marks::mark_scoped`]).
+    fn apply_state(&mut self, node: NodeId, dep: &Dep, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
+        let rel = dep.rel;
+        if rel & (R_HAS | R_GLOBAL) != 0 {
+            self.apply(node, rel);
+            return;
+        }
+        if rel & R_SELF != 0 {
+            self.mark(node, N_SELF);
+        }
+        let queue = |root: NodeId, features: &[Feature], scoped: &mut HashMap<NodeId, Vec<Feature>>| {
+            let v = scoped.entry(root).or_default();
+            for f in features {
+                add_feature(v, f);
+            }
+        };
+        if rel & R_DESC != 0 {
+            if dep.desc_all {
+                self.mark(node, N_SUBTREE);
+            } else if !dep.desc.is_empty() {
+                queue(node, &dep.desc, scoped);
+            }
+        }
+        if rel & R_SIB != 0 {
+            let mut cur = self.doc.next_sibling(node);
+            while let Some(s) = cur {
+                if dep.sib_all {
+                    self.mark(s, N_SUBTREE);
+                } else if !dep.sib.is_empty() && self.doc.element(s).is_some() {
+                    queue(s, &dep.sib, scoped);
+                }
+                cur = self.doc.next_sibling(s);
+            }
+        }
+    }
+
+    /// Restyle the elements with one of the features listed for a subtree
+    /// root that is an inclusive ancestor of them (one walk per outermost
+    /// root; shadow trees included).
+    fn mark_scoped(&mut self, scoped: &HashMap<NodeId, Vec<Feature>>) {
+        if scoped.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let up = |n: NodeId| if self.shadow { doc.parent(n).or_else(|| doc.shadow_host(n)) } else { doc.parent(n) };
+        let mut found: Vec<NodeId> = Vec::new();
+        for &root in scoped.keys() {
+            if !doc.is_connected(root) {
+                continue;
+            }
+            let mut cur = up(root);
+            let mut nested = false;
+            while let Some(p) = cur {
+                if scoped.contains_key(&p) {
+                    nested = true;
+                    break;
+                }
+                cur = up(p);
+            }
+            if nested {
+                continue;
+            }
+            // (node, active features before it)
+            let mut active: Vec<&Feature> = Vec::new();
+            let mut stack: Vec<(NodeId, usize)> = vec![(root, 0)];
+            while let Some((n, len)) = stack.pop() {
+                active.truncate(len);
+                if let Some(fs) = scoped.get(&n) {
+                    active.extend(fs.iter());
+                }
+                if let Some(el) = doc.element(n) {
+                    if active.iter().any(|f| f.matches(el)) {
+                        found.push(n);
+                    }
+                }
+                let len = active.len();
+                if self.shadow {
+                    if let Some(r) = doc.shadow_root(n) {
+                        stack.push((r, len));
+                    }
+                }
+                let kids: Vec<NodeId> = doc.children(n).collect();
+                for &k in kids.iter().rev() {
+                    stack.push((k, len));
+                }
+            }
+        }
+        for n in found {
+            self.mark(n, N_SELF);
+        }
+    }
+
     /// A `:has()` argument may have changed at `node`: restyle the possible
     /// subjects (its inclusive ancestors and, for arguments starting with a
     /// sibling combinator, their preceding siblings). Where a `:has()` whose
@@ -731,7 +958,9 @@ impl Marks<'_> {
     /// After `child` was inserted: mark its following (`forward`) or
     /// preceding element siblings with `all`, and the nearest one with
     /// `nearest` as well.
-    fn siblings(&mut self, child: NodeId, forward: bool, all: u8, nearest: u8) {
+    /// With `feats`, a relation beyond the element itself restyles only
+    /// the elements with one of them in its subtree (queued in `scoped`).
+    fn siblings(&mut self, child: NodeId, forward: bool, all: u8, nearest: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
         if all | nearest == 0 {
             return;
         }
@@ -754,23 +983,48 @@ impl Marks<'_> {
             if rel == 0 {
                 break;
             }
-            self.mark(s, if rel & !R_SELF != 0 { N_SUBTREE } else { N_SELF });
+            self.mark_related(s, rel, feats, scoped);
+        }
+    }
+
+    /// Mark `node`, whose structural match may have flipped, and what
+    /// relates to it by `rel` (its subtree; see [`Marks::siblings`]).
+    fn mark_related(&mut self, node: NodeId, rel: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
+        if rel & !R_SELF == 0 {
+            self.mark(node, N_SELF);
+            return;
+        }
+        match feats {
+            Some(fs) => {
+                self.mark(node, N_SELF);
+                let v = scoped.entry(node).or_default();
+                for f in fs {
+                    add_feature(v, f);
+                }
+            }
+            None => self.mark(node, N_SUBTREE),
         }
     }
 
     /// Mark the element children of `parent` with `rel` (structural and
     /// sibling-combinator dependencies after a child list change).
-    fn children(&mut self, parent: NodeId, rel: u8) {
+    fn children(&mut self, parent: NodeId, rel: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
         if rel == 0 {
             return;
         }
-        let flag = if rel & !R_SELF != 0 { N_SUBTREE } else { N_SELF };
         if rel & R_GLOBAL != 0 {
             self.global = true;
 
             self.why = "child relation (R_GLOBAL)";
         }
         let kids: Vec<NodeId> = self.doc.child_elements(parent).collect();
+        if rel & !R_SELF != 0 && feats.is_some() {
+            for k in kids {
+                self.mark_related(k, rel, feats, scoped);
+            }
+            return;
+        }
+        let flag = if rel & !R_SELF != 0 { N_SUBTREE } else { N_SELF };
         for k in kids {
             self.mark(k, flag);
         }
@@ -1127,6 +1381,9 @@ impl StyleEngine {
         // Children logged more than once (moved): their old position is
         // unknown.
         let mut moved: HashMap<NodeId, u32> = HashMap::new();
+        // Subtrees where only elements with some features are restyled
+        // (see `Marks::mark_scoped`).
+        let mut scoped: HashMap<NodeId, Vec<Feature>> = HashMap::new();
         // Child list changes per parent: past a few, all the children are
         // marked once instead of sweeping the siblings of each change.
         let mut per_parent: HashMap<NodeId, u32> = HashMap::new();
@@ -1151,6 +1408,11 @@ impl StyleEngine {
         // and is not now.
         let empty_may_flip = |p: NodeId| !has_more_content_children(doc, p, content_changes.get(&p).copied().unwrap_or(0));
         let structural = inval.first | inval.last | inval.nth_fwd | inval.nth_back | inval.sibling_follow;
+        // Features of the subjects related to elements whose structural
+        // match flips (none known: their whole subtrees restyle).
+        let sd = &inval.structural;
+        let sfeats: Vec<Feature> = if structural != 0 { sd.desc.iter().chain(sd.sib.iter()).cloned().collect() } else { Vec::new() };
+        let structural_feats: Option<&[Feature]> = (sd.rel & (R_HAS | R_GLOBAL) == 0 && !sd.desc_all && !sd.sib_all).then_some(&sfeats[..]);
         if structural != 0 {
             for mu in &log.entries {
                 if let Mutation::Children { parent, child } = mu {
@@ -1213,12 +1475,12 @@ impl StyleEngine {
                         continue;
                     }
                     m.mark(node, N_SELF);
-                    let mut rel = inval.attrs.get(name.as_str()).copied().unwrap_or(0);
+                    let mut dep = inval.attrs.get(name.as_str()).cloned().unwrap_or_default();
                     let new = doc.attr(node, name);
                     if let Some(sels) = inval.attr_sels.get(name.as_str()) {
-                        for (a, r) in sels {
+                        for (a, d) in sels {
                             if a.any_namespace || a.namespace.is_some() || rabbithole_css::selector::attr_value_matches(a, old.as_deref()) != rabbithole_css::selector::attr_value_matches(a, new) {
-                                rel |= *r;
+                                dep.merge(d);
                             }
                         }
                     }
@@ -1227,20 +1489,28 @@ impl StyleEngine {
                             let o: HashSet<&str> = old.as_deref().unwrap_or("").split_ascii_whitespace().collect();
                             let nw: HashSet<&str> = new.unwrap_or("").split_ascii_whitespace().collect();
                             for c in o.symmetric_difference(&nw) {
-                                rel |= inval.classes.get(*c).copied().unwrap_or(0);
+                                if let Some(d) = inval.classes.get(*c) {
+                                    dep.merge(d);
+                                }
                             }
                         }
                         "id" => {
                             for id in [old.as_deref(), new].into_iter().flatten() {
-                                rel |= inval.ids.get(id).copied().unwrap_or(0);
+                                if let Some(d) = inval.ids.get(id) {
+                                    dep.merge(d);
+                                }
                             }
                             if new_state.target_id.is_some() {
-                                rel |= inval.target;
+                                dep.rel |= inval.target;
+                                dep.desc_all |= inval.target & R_DESC != 0;
+                                dep.sib_all |= inval.target & R_SIB != 0;
                             }
                         }
                         _ => {}
                     }
-                    m.apply(node, rel);
+                    if dep.rel != 0 {
+                        m.apply_state(node, &dep, &mut scoped);
+                    }
                 }
                 Mutation::Children { parent, child } => {
                     let (parent, child) = (*parent, *child);
@@ -1257,7 +1527,7 @@ impl StyleEngine {
                         // satisfying a `:has()` of the parent chain.
                         has_done.insert(parent);
                         m.has_scope(parent);
-                        m.children(parent, R_SELF);
+                        m.children(parent, R_SELF, None, &mut scoped);
                         if inval.has_sib {
                             // Inserted or removed: any child may be a subject
                             // whose `:has(~ ...)` / `:has(+ ...)` changed.
@@ -1273,17 +1543,17 @@ impl StyleEngine {
                             // Inserted: only siblings after it change their
                             // index, only those before it their index from
                             // the end.
-                            m.siblings(child, true, inval.nth_fwd | inval.sibling_follow, inval.first);
-                            m.siblings(child, false, inval.nth_back, inval.last);
+                            m.siblings(child, true, inval.nth_fwd | inval.sibling_follow, inval.first, structural_feats, &mut scoped);
+                            m.siblings(child, false, inval.nth_back, inval.last, structural_feats, &mut scoped);
                         } else {
                             // (Marks a superset of what the sweeps above do.)
                             swept.insert(parent);
-                            m.children(parent, structural);
+                            m.children(parent, structural, structural_feats, &mut scoped);
                         }
                     }
                     if parent_done.insert(parent) {
                         if inval.empty != 0 && empty_may_flip(parent) {
-                            m.apply(parent, inval.empty);
+                            m.apply_state(parent, &inval.empty_dep, &mut scoped);
                         }
                         if inval.dir_auto != 0 {
                             // Content of a `dir=auto` element: its direction.
@@ -1300,7 +1570,7 @@ impl StyleEngine {
                 Mutation::Text { node } => {
                     if let Some(p) = doc.parent(*node) {
                         if inval.empty != 0 && doc.is_connected(p) && empty_may_flip(p) {
-                            m.apply(p, inval.empty);
+                            m.apply_state(p, &inval.empty_dep, &mut scoped);
                         }
                         if inval.dir_auto != 0 && doc.is_connected(p) {
                             if let Some(a) = auto_dir_ancestor(doc, p) {
@@ -1321,7 +1591,7 @@ impl StyleEngine {
                         }
                     } else if let Some(p) = doc.parent(node) {
                         if inval.empty != 0 {
-                            m.apply(p, inval.empty);
+                            m.apply_state(p, &inval.empty_dep, &mut scoped);
                         }
                     }
                 }
@@ -1344,9 +1614,9 @@ impl StyleEngine {
             let sb: HashSet<NodeId> = b.iter().copied().collect();
             for &e in a.iter().filter(|e| !sb.contains(e)).chain(b.iter().filter(|e| !sa.contains(e))) {
                 if doc.is_connected(e) {
-                    let rel = deps.relation(doc, e);
-                    if rel != 0 {
-                        m.apply(e, rel);
+                    let dep = deps.relation(doc, e);
+                    if dep.rel != 0 {
+                        m.apply_state(e, &dep, &mut scoped);
                     }
                 }
             }
@@ -1458,6 +1728,7 @@ impl StyleEngine {
             }
             self.defined_seen = doc.defined_custom.clone();
         }
+        m.mark_scoped(&scoped);
         m.drop_stale_has();
         let global = m.global;
         if global && debug_enabled() {

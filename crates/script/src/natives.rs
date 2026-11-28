@@ -21,13 +21,15 @@ pub struct RenderState {
 }
 
 /// Run the rendering hook if observers are active and something changed
-/// (DOM, scroll, viewport) at most once per frame. Returns whether it ran.
-pub(crate) fn update_rendering(realm: &mut Realm, now: f64) -> bool {
+/// (DOM, scroll, viewport) at most once per frame (`frame`: a frame is
+/// about to be painted, the hook runs whatever the time since the last
+/// run). Returns whether it ran.
+pub(crate) fn update_rendering(realm: &mut Realm, now: f64, frame: bool) -> bool {
     let (hook, due) = {
         let st = state();
         let st = st.borrow();
         let r = &st.render;
-        (r.hook.clone(), r.active && now - r.last_run >= 16.0)
+        (r.hook.clone(), r.active && (frame || now - r.last_run >= 16.0))
     };
     let Some(hook) = hook else { return false };
     if !due {
