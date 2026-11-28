@@ -58,6 +58,9 @@ pub enum Pseudo {
     Lang(Vec<String>),
     /// `:dir(rtl)` (true) / `:dir(ltr)`.
     Dir(bool),
+    /// `:heading` (empty: any level) / `:heading(levels)`: the HTML h1–h6
+    /// elements (Selectors 5).
+    Heading(Vec<i32>),
     Enabled,
     Disabled,
     Checked,
@@ -372,19 +375,23 @@ pub struct SelectorParser<'a> {
     /// An unknown pseudo-class was read (it never matches; the rule does
     /// not count as valid for `@import` placement).
     pub(crate) unknown_pseudo: bool,
+    /// The end of the input closes open attribute selectors (a whole
+    /// selector string, as `querySelector` parses it; not a rule prelude,
+    /// which ends at its block).
+    eof_closes: bool,
 }
 
 impl<'a> SelectorParser<'a> {
     pub fn new(toks: &'a [Token]) -> Self {
-        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, unknown_pseudo: false }
+        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, unknown_pseudo: false, eof_closes: false }
     }
 
     pub(crate) fn nested(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
-        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false }
+        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false, eof_closes: false }
     }
 
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false }
+        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false, eof_closes: self.eof_closes }
     }
 
     fn nesting(&self) -> Pseudo {
@@ -420,6 +427,18 @@ impl<'a> SelectorParser<'a> {
 
     /// Parse a comma separated selector list. Returns None if any selector
     /// is invalid (the whole rule is then dropped, as the spec requires).
+    /// Parse a selector string for the DOM selector APIs ("parse a
+    /// selector"): unknown pseudo-classes and pseudo-elements make it
+    /// invalid, and the end of the string closes open blocks.
+    pub fn parse_list_strict(&mut self) -> Option<Vec<Selector>> {
+        self.eof_closes = true;
+        let list = self.parse_list()?;
+        if self.unknown_pseudo {
+            return None;
+        }
+        Some(list)
+    }
+
     pub fn parse_list(&mut self) -> Option<Vec<Selector>> {
         let mut list = Vec::new();
         loop {
@@ -592,6 +611,9 @@ impl<'a> SelectorParser<'a> {
         };
         self.skip_ws();
         let op = match self.peek() {
+            None if self.eof_closes => {
+                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false });
+            }
             Some(Token::CloseBracket) => {
                 self.pos += 1;
                 return Some(AttrSelector {
@@ -636,8 +658,11 @@ impl<'a> SelectorParser<'a> {
             self.pos += 1;
             self.skip_ws();
         }
-        if self.bump() != Some(&Token::CloseBracket) {
-            return None;
+        let eof_closes = self.eof_closes;
+        match self.bump() {
+            Some(Token::CloseBracket) => {}
+            None if eof_closes => {}
+            _ => return None,
         }
         Some(AttrSelector {
             any_namespace, namespace,
@@ -674,7 +699,15 @@ impl<'a> SelectorParser<'a> {
                     return Some(PseudoParse::Element(e));
                 }
                 if pseudo_element {
-                    // Unknown pseudo-element (::-webkit-scrollbar, ...) never matches.
+                    // Pseudo-elements without styling here (::-webkit-scrollbar,
+                    // ::cue, ...) never match; other names are invalid.
+                    let valid = lname.starts_with('-')
+                        || matches!(lname.as_str(), "cue" | "cue-region" | "view-transition" | "details-content" | "checkmark" | "picker-icon"
+                            | "column" | "scroll-marker" | "scroll-marker-group" | "search-text" | "first-letter" | "first-line" | "spelling-error"
+                            | "grammar-error" | "target-text");
+                    if !valid {
+                        self.unknown_pseudo = true;
+                    }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
                 Some(PseudoParse::Class(match lname.as_str() {
@@ -708,7 +741,9 @@ impl<'a> SelectorParser<'a> {
                     "popover-open" => Pseudo::PopoverOpen,
                     "fullscreen" | "-webkit-full-screen" | "picture-in-picture" | "autofill" | "-webkit-autofill" | "user-invalid"
                     | "user-valid" | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
-                    | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" => Pseudo::NeverState,
+                    | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
+                    | "active-view-transition" | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
+                    "-webkit-any-link" | "-moz-any-link" => Pseudo::AnyLink,
                     "hover" => Pseudo::Hover,
                     "active" => Pseudo::Active,
                     "focus" => Pseudo::Focus,
@@ -718,6 +753,7 @@ impl<'a> SelectorParser<'a> {
                     "target" => Pseudo::Target,
                     "host" => Pseudo::Host(Vec::new()),
                     "defined" => Pseudo::Defined,
+                    "heading" => Pseudo::Heading(Vec::new()),
                     _ => {
                         self.unknown_pseudo = true;
                         Pseudo::Never
@@ -774,6 +810,11 @@ impl<'a> SelectorParser<'a> {
                         let mut sub = self.subparser(inner);
                         // Forgiving selector list: drop invalid parts.
                         let mut list = if lname == "not" { sub.parse_list()? } else { sub.parse_list_forgiving() };
+                        // (:not() takes a plain selector list: an unknown
+                        // pseudo-class makes the whole selector invalid.)
+                        if lname == "not" && sub.unknown_pseudo {
+                            self.unknown_pseudo = true;
+                        }
                         // The default namespace applies to the subject of a logical
                         // combination only when it has an explicit type or universal.
                         for selector in &mut list {
@@ -835,6 +876,22 @@ impl<'a> SelectorParser<'a> {
                             return None;
                         }
                         Pseudo::Lang(ranges)
+                    }
+                    "heading" => {
+                        // A comma-separated list of integers.
+                        let mut levels = Vec::new();
+                        let mut want_number = true;
+                        for t in inner.iter().filter(|t| !matches!(t, Token::Whitespace)) {
+                            match t {
+                                Token::Number(value) if want_number && value.fract() == 0.0 => { levels.push(*value as i32); want_number = false; }
+                                Token::Comma if !want_number => want_number = true,
+                                _ => return None,
+                            }
+                        }
+                        if want_number {
+                            return None;
+                        }
+                        Pseudo::Heading(levels)
                     }
                     "dir" => {
                         let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
@@ -1518,6 +1575,13 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 None => false,
             },
             Pseudo::Dir(rtl) => is_rtl(doc, node) == *rtl,
+            Pseudo::Heading(levels) => match doc.element(node) {
+                Some(e) if e.ns == rabbithole_dom::Namespace::Html && e.tag.len() == 2 && e.tag.starts_with('h') && (b'1'..=b'6').contains(&e.tag.as_bytes()[1]) => {
+                    let level = (e.tag.as_bytes()[1] - b'0') as i32;
+                    levels.is_empty() || levels.contains(&level)
+                }
+                _ => false,
+            },
             Pseudo::Enabled | Pseudo::Disabled => {
                 let disabled = match el.tag.as_str() {
                     "input" | "button" | "select" | "textarea" | "fieldset" => Some(is_disabled_control(doc, node)),

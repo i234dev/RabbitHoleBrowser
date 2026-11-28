@@ -703,6 +703,9 @@ pub(crate) fn get_html(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
             if info.serializable {
                 open.push_str(" shadowrootserializable=\"\"");
             }
+            if info.manual {
+                open.push_str(" shadowrootslotassignment=\"manual\"");
+            }
             if info.clonable {
                 open.push_str(" shadowrootclonable=\"\"");
             }
@@ -949,12 +952,18 @@ fn e_insert_adjacent_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
 
 fn e_matches(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "matches")?;
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'matches': 1 argument required, but only 0 present."));
+    }
     let s = arg_str(realm, args, 0)?;
     Ok(Value::Bool(node::element_matches(realm, n, &s)?))
 }
 
 fn e_closest(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "closest")?;
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'closest': 1 argument required, but only 0 present."));
+    }
     let s = arg_str(realm, args, 0)?;
     let list = node::parse_selectors(realm, &s)?;
     let found = node::with_selector_scope(n, |doc, state| {
@@ -1758,6 +1767,10 @@ fn input_value_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
         "input" if input_value_mode_is_value(n) => control_value(n).unwrap_or_default(),
         _ => {
             let ty = get_attribute(n, "type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+            if ty == "file" {
+                // "filename" mode: C:\fakepath\ and the first file's name.
+                return Ok(Value::str(&control_value(n).unwrap_or_default()));
+            }
             let v = get_attribute(n, "value").unwrap_or_default();
             if matches!(ty.as_str(), "checkbox" | "radio") && v.is_empty() {
                 "on".into()
@@ -1790,9 +1803,31 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         if n.doc == 0 {
             mark_dirty();
         }
+    } else if tag == "input" && get_attribute(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("file")) {
+        // "filename" mode: only the empty string (which empties the list).
+        if !v.is_empty() {
+            return Err(crate::misc::dom_exception(realm, "InvalidStateError", "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string."));
+        }
+        with_doc(n.doc, |doc| doc.set_control_value(n.node, None));
+        let clear = realm.get_str(this.clone(), "__rhClearFiles")?;
+        if realm.is_callable(&clear) {
+            realm.call(clear, this, &[])?;
+        }
     } else {
         set_attribute(realm, n, "value", Some(&v));
     }
+    Ok(Value::Undefined)
+}
+
+/// `setFileInputValue(input, name)`: the selected files of a file input
+/// changed (`name`: the first file's name, or null for none).
+pub(crate) fn set_file_input_value(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
+    let name = match arg(args, 1).v() {
+        V::Null | V::Undefined => None,
+        _ => Some(arg_str(realm, args, 1)?),
+    };
+    with_doc(n.doc, |doc| doc.set_control_value(n.node, name.map(|f| format!("C:\\fakepath\\{f}")).as_deref()));
     Ok(Value::Undefined)
 }
 
@@ -1911,7 +1946,7 @@ fn input_labels(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
 fn input_select(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "select")?;
     if control_selection_applies(n) {
-        set_control_selection(n, 0, usize::MAX, ControlDirection::None);
+        set_control_selection(realm, n, 0, usize::MAX, ControlDirection::None);
     }
     Ok(Value::Undefined)
 }
@@ -1942,9 +1977,89 @@ fn control_selection_applies(n: NodeRef) -> bool {
     !matches!(ty.as_str(), "hidden" | "email" | "date" | "month" | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button")
 }
 
-fn set_control_selection(n: NodeRef, start: usize, end: usize, direction: ControlDirection) {
-    with_doc(n.doc, |doc| doc.set_control_selection(n.node, start, end, direction));
+/// Set a text control's selection; a change queues `selectionchange` at
+/// the control (HTML "set the selection range").
+fn set_control_selection(realm: &mut Realm, n: NodeRef, start: usize, end: usize, direction: ControlDirection) {
+    let changed = with_doc(n.doc, |doc| {
+        let old = doc.control_selection(n.node);
+        doc.set_control_selection(n.node, start, end, direction);
+        doc.control_selection(n.node) != old
+    });
     if n.doc == 0 { mark_dirty(); }
+    if changed {
+        let first = {
+            let st = state();
+            let mut st = st.borrow_mut();
+            if st.selection_changes.contains(&n) {
+                return;
+            }
+            st.selection_changes.push(n);
+            st.selection_changes.len() == 1
+        };
+        if first {
+            crate::window::queue_task(realm, "selectionchange", fire_selection_changes);
+        }
+    }
+}
+
+/// Task: `selectionchange` (bubbling) at each text control whose selection
+/// changed.
+fn fire_selection_changes(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    let targets = std::mem::take(&mut state().borrow_mut().selection_changes);
+    for n in targets {
+        crate::events::dispatch(realm, crate::host::TargetKey::Node(n), "selectionchange", crate::EventInit { bubbles: true, cancelable: false, detail: None }, true);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `setRangeText(replacement[, start, end[, selectionMode]])` (HTML §4.10.20).
+fn input_set_range_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "setRangeText")?;
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'setRangeText': 1 argument required, but only 0 present."));
+    }
+    require_control_selection(realm, n)?;
+    let replacement = arg_str(realm, args, 0)?;
+    let sel = with_doc(n.doc, |doc| doc.control_selection(n.node));
+    let (mut start, mut end) = if args.len() >= 3 || args.len() == 2 {
+        let start = selection_offset(realm, arg(args, 1))?;
+        let end = selection_offset(realm, arg(args, 2))?;
+        if start > end {
+            return Err(crate::misc::dom_exception(realm, "IndexSizeError", "The provided start value is larger than the end value."));
+        }
+        (start, end)
+    } else {
+        (sel.start, sel.end)
+    };
+    let mode = if args.len() >= 4 { arg_str(realm, args, 3)? } else { "preserve".to_string() };
+    if !matches!(mode.as_str(), "select" | "start" | "end" | "preserve") {
+        return Err(realm.throw_type_error(&format!("Failed to execute 'setRangeText': The provided value '{mode}' is not a valid enum value of type SelectionMode.")));
+    }
+    let value: Vec<u16> = with_doc(n.doc, |doc| {
+        let v = if doc.is_element(n.node, "textarea") && doc.control_value(n.node).is_none() { doc.text_content(n.node) } else { doc.control_value(n.node).unwrap_or("").to_string() };
+        v.encode_utf16().collect()
+    });
+    start = start.min(value.len());
+    end = end.min(value.len());
+    let insert: Vec<u16> = replacement.encode_utf16().collect();
+    let mut next: Vec<u16> = value[..start].to_vec();
+    next.extend_from_slice(&insert);
+    next.extend_from_slice(&value[end..]);
+    let new_value = String::from_utf16_lossy(&next);
+    with_doc(n.doc, |doc| doc.set_control_value(n.node, Some(&new_value)));
+    let new_end = start + insert.len();
+    let (s, e) = match mode.as_str() {
+        "select" => (start, new_end),
+        "start" => (start, start),
+        "end" => (new_end, new_end),
+        _ => {
+            let delta = insert.len() as isize - (end - start) as isize;
+            let adjust = |p: usize, after: usize| if p > end { (p as isize + delta) as usize } else if p > start { after } else { p };
+            (adjust(sel.start, start), adjust(sel.end, new_end))
+        }
+    };
+    set_control_selection(realm, n, s, e, ControlDirection::None);
+    Ok(Value::Undefined)
 }
 
 fn selection_offset(realm: &mut Realm, value: Value) -> JsResult<usize> {
@@ -1985,7 +2100,7 @@ fn input_selection_start_set(realm: &mut Realm, this: Value, args: &[Value]) -> 
     require_control_selection(realm, n)?;
     let start = selection_offset(realm, arg(args, 0))?;
     let old = with_doc(n.doc, |doc| doc.control_selection(n.node));
-    set_control_selection(n, start, old.end.max(start), old.direction);
+    set_control_selection(realm, n, start, old.end.max(start), old.direction);
     Ok(Value::Undefined)
 }
 
@@ -1994,7 +2109,7 @@ fn input_selection_end_set(realm: &mut Realm, this: Value, args: &[Value]) -> Js
     require_control_selection(realm, n)?;
     let end = selection_offset(realm, arg(args, 0))?;
     let old = with_doc(n.doc, |doc| doc.control_selection(n.node));
-    set_control_selection(n, old.start, end, old.direction);
+    set_control_selection(realm, n, old.start, end, old.direction);
     Ok(Value::Undefined)
 }
 
@@ -2003,7 +2118,7 @@ fn input_selection_direction_set(realm: &mut Realm, this: Value, args: &[Value])
     require_control_selection(realm, n)?;
     let direction = selection_direction(&arg_str(realm, args, 0)?);
     let old = with_doc(n.doc, |doc| doc.control_selection(n.node));
-    set_control_selection(n, old.start, old.end, direction);
+    set_control_selection(realm, n, old.start, old.end, direction);
     Ok(Value::Undefined)
 }
 
@@ -2013,7 +2128,7 @@ fn input_set_selection_range(realm: &mut Realm, this: Value, args: &[Value]) -> 
     let start = selection_offset(realm, arg(args, 0))?;
     let end = selection_offset(realm, arg(args, 1))?;
     let direction = if args.len() > 2 { selection_direction(&arg_str(realm, args, 2)?) } else { ControlDirection::None };
-    set_control_selection(n, start, end, direction);
+    set_control_selection(realm, n, start, end, direction);
     Ok(Value::Undefined)
 }
 
@@ -2111,7 +2226,7 @@ fn select_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 
 fn option_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "text")?;
-    Ok(Value::str(with_doc(n.doc, |doc| doc.text_content(n.node)).split_whitespace().collect::<Vec<_>>().join(" ").as_str()))
+    Ok(Value::str(with_doc(n.doc, |doc| doc.text_content(n.node)).split_ascii_whitespace().collect::<Vec<_>>().join(" ").as_str()))
 }
 
 fn option_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -2720,6 +2835,8 @@ pub(crate) fn install(realm: &mut Realm) {
     reflect(realm, base, "href", "href", Reflect::Url);
     reflect(realm, base, "target", "target", Reflect::Str);
     let object = proto("HTMLObjectElement");
+    realm.define_accessor(object, "contentWindow", Some(iframe_content_window), None, ACC);
+    realm.define_accessor(object, "contentDocument", Some(iframe_content_document), None, ACC);
     reflect(realm, object, "data", "data", Reflect::Url);
     reflect(realm, object, "type", "type", Reflect::Str);
     reflect(realm, object, "name", "name", Reflect::Str);
@@ -2805,7 +2922,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(input, "list", Some(node_null), None, ACC);
     realm.define_method(input, "select", 0, input_select);
     realm.define_method(input, "setSelectionRange", 2, input_set_selection_range);
-    realm.define_method(input, "setRangeText", 1, e_noop);
+    realm.define_method(input, "setRangeText", 1, input_set_range_text);
     realm.define_method(input, "checkValidity", 0, input_check_validity);
     realm.define_method(input, "reportValidity", 0, input_check_validity);
     realm.define_method(input, "setCustomValidity", 1, input_set_custom_validity);
@@ -2833,6 +2950,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(ta, "textLength", Some(ta_text_length), None, ACC);
     realm.define_method(ta, "select", 0, input_select);
     realm.define_method(ta, "setSelectionRange", 2, input_set_selection_range);
+    realm.define_method(ta, "setRangeText", 1, input_set_range_text);
     realm.define_method(ta, "checkValidity", 0, input_check_validity);
     realm.define_method(ta, "reportValidity", 0, input_check_validity);
     realm.define_method(ta, "setCustomValidity", 1, input_set_custom_validity);

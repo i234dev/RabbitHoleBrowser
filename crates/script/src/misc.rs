@@ -868,7 +868,7 @@ pub(crate) fn forms_data_set(doc: &Document, form: NodeId) -> (Vec<(String, Stri
                 for o in doc.select_options(n) {
                     if doc.is_option_selected(o) && !doc.option_disabled(o) {
                         let value = doc.attr(o, "value").map(str::to_string)
-                            .unwrap_or_else(|| doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "));
+                            .unwrap_or_else(|| doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
                         fields.push((name.clone(), value));
                     }
                 }
@@ -888,7 +888,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.obj_mut(de).set_proto(Some(error_proto));
     realm.define_method(de, "toString", 0, dom_exception_to_string);
     for (k, v) in [("INDEX_SIZE_ERR", 1.0), ("HIERARCHY_REQUEST_ERR", 3.0), ("NOT_FOUND_ERR", 8.0), ("NOT_SUPPORTED_ERR", 9.0), ("INVALID_STATE_ERR", 11.0), ("SYNTAX_ERR", 12.0), ("ABORT_ERR", 20.0)] {
-        realm.define_property(de, k, Value::Number(v), 0);
+        // WebIDL constants: read-only, enumerable, non-configurable.
+        realm.define_property(de, k, Value::Number(v), rabbithole_js::ENUMERABLE);
     }
     let dp = define_class(realm, "DOMParser", None, dom_parser_ctor);
     realm.define_method(dp, "parseFromString", 2, dom_parser_parse);
@@ -943,8 +944,11 @@ pub(crate) fn install(realm: &mut Realm) {
         }
     }
     let nf = realm.new_object();
-    for (k, v) in [("FILTER_ACCEPT", 1.0), ("FILTER_REJECT", 2.0), ("FILTER_SKIP", 3.0), ("SHOW_ALL", 4294967295.0), ("SHOW_ELEMENT", 1.0), ("SHOW_TEXT", 4.0), ("SHOW_COMMENT", 128.0), ("SHOW_DOCUMENT", 256.0), ("SHOW_DOCUMENT_FRAGMENT", 1024.0)] {
-        realm.define_property(nf, k, Value::Number(v), 0);
+    // The NodeFilter callback interface object and its constants.
+    for (k, v) in [("FILTER_ACCEPT", 1.0), ("FILTER_REJECT", 2.0), ("FILTER_SKIP", 3.0), ("SHOW_ALL", 4294967295.0), ("SHOW_ELEMENT", 1.0), ("SHOW_ATTRIBUTE", 2.0),
+        ("SHOW_TEXT", 4.0), ("SHOW_CDATA_SECTION", 8.0), ("SHOW_ENTITY_REFERENCE", 16.0), ("SHOW_ENTITY", 32.0), ("SHOW_PROCESSING_INSTRUCTION", 64.0),
+        ("SHOW_COMMENT", 128.0), ("SHOW_DOCUMENT", 256.0), ("SHOW_DOCUMENT_TYPE", 512.0), ("SHOW_DOCUMENT_FRAGMENT", 1024.0), ("SHOW_NOTATION", 2048.0)] {
+        realm.define_property(nf, k, Value::Number(v), ENUMERABLE);
     }
     realm.define_global("NodeFilter", Value::Object(nf));
     define_class(realm, "Selection", None, illegal_ctor);

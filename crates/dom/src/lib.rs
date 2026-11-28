@@ -540,7 +540,9 @@ impl Document {
     /// Create an element in namespace `ns` with local name `local` (kept
     /// as given) and an optional prefix.
     pub fn create_element_ns(&mut self, ns: Namespace, prefix: Option<String>, local: &str, attrs: Vec<(String, String)>) -> NodeId {
-        let tag = if ns == Namespace::Html { local.to_ascii_lowercase() } else { local.to_string() };
+        // The local name as given, in every namespace (`createElementNS`,
+        // XML parsing); the HTML parser lower-cases HTML names itself.
+        let tag = local.to_string();
         self.create(NodeData::Element(ElementData { tag, attrs, ns, prefix }))
     }
 
@@ -1096,7 +1098,8 @@ impl Document {
                 (Some(m @ ("open" | "closed")), Some(h)) => {
                     let r = self.attach_shadow(h);
                     let info = ShadowInfo {
-                        open: m == "open", declarative: true, manual: false,
+                        open: m == "open", declarative: true,
+                        manual: self.attr(t, "shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
                         clonable: self.attr(t, "shadowrootclonable").is_some(),
                         serializable: self.attr(t, "shadowrootserializable").is_some(),
                         delegates_focus: self.attr(t, "shadowrootdelegatesfocus").is_some(),

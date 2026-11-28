@@ -362,6 +362,8 @@ impl ScriptHost {
             ran_scripts: HashSet::default(),
             inline_handlers: HashMap::default(),
             observers: Vec::new(),
+            suppress_child_list: false,
+            selection_changes: Vec::new(),
             mutation_records: HashMap::default(),
             pending_observers: Vec::new(),
             observer_links: None,
@@ -682,6 +684,16 @@ impl ScriptHost {
             if let Err(e) = frames::deliver(realm, data, origin, source) {
                 let msg = realm.error_to_string(&e);
                 host::log("error", &format!("Uncaught {msg} (message event)"));
+            }
+        });
+    }
+
+    /// A same-origin document changed a storage area this document shares.
+    pub fn deliver_storage_event(&mut self, env: &mut dyn HostEnv, key: Option<&str>, old: Option<&str>, new: Option<&str>, url: &str, local: bool) {
+        self.enter(env, |realm| {
+            if let Err(e) = window::storage_event(realm, key, old, new, url, local) {
+                let msg = realm.error_to_string(&e);
+                host::log("error", &format!("Uncaught {msg} (storage event)"));
             }
         });
     }

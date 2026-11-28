@@ -62,8 +62,9 @@ pub struct ScriptState {
     /// Page scripts not run yet (load-time scripts run in slices, see
     /// [`Engine::run_page_scripts_for`]).
     pub(crate) pending_scripts: Option<std::collections::VecDeque<crate::ScriptSource>>,
-    /// Session storage for this page's origin (tab-scoped).
-    pub session_storage: HashMap<String, String>,
+    /// Session storage of this top-level page's browsing context, per
+    /// origin (shared with its same-origin frames).
+    pub session_storage: HashMap<String, HashMap<String, String>>,
     /// Answers given to `confirm()` / `prompt()`.
     pub dialog_policy: DialogPolicy,
     /// `<link>` elements whose `load`/`error` event was queued, with the
@@ -91,6 +92,34 @@ impl ScriptState {
     pub fn watchdog_abort_count(&self) -> u64 {
         self.host.as_ref().map_or(0, ScriptHost::watchdog_abort_count)
     }
+}
+
+/// Size limit of one storage area (an origin's local storage, or its
+/// session storage in one browsing context): 5 Mi UTF-16 code units of
+/// keys and values, as in other engines.
+pub const STORAGE_QUOTA: usize = 5 * 1024 * 1024;
+
+fn storage_units(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.encode_utf16().count() }
+}
+
+/// Whether `area` with `key` set to `value` is larger than the quota.
+fn storage_exceeds(area: Option<&HashMap<String, String>>, key: &str, value: &str) -> bool {
+    let added = storage_units(key) + storage_units(value);
+    if added > STORAGE_QUOTA {
+        return true;
+    }
+    let Some(area) = area else { return false };
+    let mut used = 0usize;
+    for (k, v) in area {
+        if k != key {
+            used += storage_units(k) + storage_units(v);
+            if used + added > STORAGE_QUOTA {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Origin-scoped `localStorage`, shared by all pages of an engine and
@@ -153,6 +182,12 @@ impl LocalStorage {
 
     pub fn keys(&self, origin: &str) -> Vec<String> {
         self.data.get(origin).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Whether setting `key` to `value` would take the origin's area past
+    /// [`STORAGE_QUOTA`].
+    pub fn exceeds_quota(&self, origin: &str, key: &str, value: &str) -> bool {
+        storage_exceeds(self.data.get(origin), key, value)
     }
 
     pub fn clear_origin(&mut self, origin: &str) {
@@ -557,28 +592,57 @@ impl HostEnv for EngineEnv<'_> {
         if local {
             self.engine.local_storage.lock().unwrap().get(&self.page.url.origin(), key)
         } else {
-            self.page.script.session_storage.get(key).cloned()
+            self.session_area().get(key).cloned()
         }
     }
     fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>) {
+        let old = self.storage_get(local, key);
+        if old.as_deref() == value {
+            return;
+        }
         if local {
             self.engine.local_storage.lock().unwrap().set(&self.page.url.origin(), key, value);
         } else {
+            let area = self.session_area();
             match value {
                 Some(v) => {
-                    self.page.script.session_storage.insert(key.to_string(), v.to_string());
+                    area.insert(key.to_string(), v.to_string());
                 }
                 None => {
-                    self.page.script.session_storage.remove(key);
+                    area.remove(key);
                 }
             }
         }
+        self.notify_storage(local, Some(key.to_string()), old, value.map(str::to_string));
+    }
+    fn storage_exceeds_quota(&mut self, local: bool, key: &str, value: &str) -> bool {
+        if local {
+            self.engine.local_storage.lock().unwrap().exceeds_quota(&self.page.url.origin(), key, value)
+        } else {
+            storage_exceeds(Some(self.session_area()), key, value)
+        }
+    }
+    fn storage_clear(&mut self, local: bool) {
+        let keys = self.storage_keys(local);
+        if keys.is_empty() {
+            return;
+        }
+        if local {
+            let origin = self.page.url.origin();
+            let mut store = self.engine.local_storage.lock().unwrap();
+            for k in &keys {
+                store.set(&origin, k, None);
+            }
+        } else {
+            self.session_area().clear();
+        }
+        self.notify_storage(local, None, None, None);
     }
     fn storage_keys(&mut self, local: bool) -> Vec<String> {
         if local {
             self.engine.local_storage.lock().unwrap().keys(&self.page.url.origin())
         } else {
-            self.page.script.session_storage.keys().cloned().collect()
+            self.session_area().keys().cloned().collect()
         }
     }
     fn log(&mut self, level: &str, msg: &str) {
@@ -641,6 +705,21 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn frame_exists(&self, id: u64) -> bool {
         id == self.page.frame_id || self.engine.frames.borrow().exists(id)
+    }
+    fn frame_fully_active(&self, id: u64) -> bool {
+        fn active_in(page: &Page, id: u64) -> Option<bool> {
+            for c in &page.frames.children {
+                let connected = page.doc.is_connected(c.node);
+                if c.id == id {
+                    return Some(connected);
+                }
+                if let Some(r) = c.page.as_deref().and_then(|p| active_in(p, id)) {
+                    return Some(r && connected);
+                }
+            }
+            None
+        }
+        id == self.page.frame_id || active_in(self.page, id).unwrap_or(true)
     }
     fn frame_url(&self, id: u64) -> Option<String> {
         if id == self.page.frame_id {
@@ -815,6 +894,34 @@ impl HostEnv for EngineEnv<'_> {
         self.page.doc.focus_editing_host(node);
         self.page.state.focused = node;
         self.page.state.focus_visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);
+    }
+}
+
+impl EngineEnv<'_> {
+    /// This document's session storage area: its top-level browsing
+    /// context's, for its origin.
+    fn session_area(&mut self) -> &mut HashMap<String, String> {
+        let origin = self.page.url.origin();
+        let top: &mut Page = match crate::frames::ancestors().last() {
+            // SAFETY: ancestor pages stay live while their child's script
+            // runs (see `frames::ancestor_page`); the borrow ends with this
+            // host call.
+            Some(&p) => unsafe { &mut *p },
+            None => &mut *self.page,
+        };
+        top.script.session_storage.entry(origin).or_default()
+    }
+
+    /// Queue `storage` events for the other same-origin documents of this
+    /// browsing context tree (HTML "broadcast"); `key` None: cleared.
+    fn notify_storage(&mut self, local: bool, key: Option<String>, old: Option<String>, new: Option<String>) {
+        // (A page without frames has no other document to tell.)
+        if self.page.frames.children.is_empty() && crate::frames::ancestors().is_empty() {
+            return;
+        }
+        let notice = crate::frames::StorageNotice { from: self.page.frame_id, origin: self.page.url.origin(), local, key, old, new, url: self.page.url.to_string() };
+        self.engine.frames.borrow_mut().storage.push(notice);
+        crate::frames::set_mail_pending();
     }
 }
 

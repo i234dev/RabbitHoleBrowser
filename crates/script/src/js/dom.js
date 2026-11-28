@@ -466,7 +466,7 @@
     }
     surroundContents(newParent) {
       const s = this[S];
-      for (const n of partiallyContained(this)) if (n.nodeType !== 3) throw domError("Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.", 'InvalidStateError');
+      for (const n of partiallyContained(this)) if (n.nodeType !== 3 && n.nodeType !== 4) throw domError("Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.", 'InvalidStateError');
       if ([9, 10, 11].includes(newParent.nodeType)) throw domError("Failed to execute 'surroundContents' on 'Range': The node provided is of invalid type.", 'InvalidNodeTypeError');
       const frag = this.extractContents();
       while (newParent.firstChild) newParent.firstChild.remove();
@@ -1613,4 +1613,81 @@
   }
   tag(XSLTProcessor, 'XSLTProcessor');
   define('XSLTProcessor', XSLTProcessor);
+
+  // ------------------------------------------------- @@unscopables
+  // [Unscopable] members of ParentNode / ChildNode (and Element.slot):
+  // hidden from `with` scopes and inline event handlers.
+  for (const [C, names] of [[g.Element, ['after', 'append', 'before', 'prepend', 'remove', 'replaceChildren', 'replaceWith', 'slot']],
+    [g.CharacterData, ['after', 'before', 'remove', 'replaceWith']], [g.DocumentType, ['after', 'before', 'remove', 'replaceWith']],
+    [g.Document, ['append', 'prepend', 'replaceChildren']], [g.DocumentFragment, ['append', 'prepend', 'replaceChildren']]]) {
+    if (!C || Object.prototype.hasOwnProperty.call(C.prototype, Symbol.unscopables)) continue;
+    const list = Object.create(null);
+    for (const n of names) list[n] = true;
+    Object.defineProperty(C.prototype, Symbol.unscopables, { value: list, configurable: true });
+  }
+
+  // ------------------------------------------- namespace lookup (DOM §4.4)
+  {
+    const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+    const XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
+    const nodeTypeOf = Object.getOwnPropertyDescriptor(g.Node.prototype, 'nodeType').get;
+    const typeOf = (node) => {
+      if (g.Attr && node instanceof g.Attr) return 2;
+      try { return nodeTypeOf.call(node); } catch (e) { throw new TypeError('Illegal invocation'); }
+    };
+    const attrsOf = (el) => Array.from(el.attributes);
+    // "Locate a namespace" for `prefix` (null: the default namespace).
+    const locateNamespace = (node, prefix) => {
+      switch (typeOf(node)) {
+        case 1: {
+          if (prefix === 'xml') return XML_NS;
+          if (prefix === 'xmlns') return XMLNS_NS;
+          if (node.namespaceURI !== null && node.prefix === prefix) return node.namespaceURI;
+          for (const a of attrsOf(node)) {
+            if (a.namespaceURI !== XMLNS_NS) continue;
+            if ((a.prefix === 'xmlns' && a.localName === prefix) || (prefix === null && a.prefix === null && a.localName === 'xmlns')) return a.value === '' ? null : a.value;
+          }
+          const parent = node.parentElement;
+          return parent ? locateNamespace(parent, prefix) : null;
+        }
+        case 9: { const root = node.documentElement; return root ? locateNamespace(root, prefix) : null; }
+        case 10: case 11: return null;
+        case 2: { const owner = node.ownerElement; return owner ? locateNamespace(owner, prefix) : null; }
+        default: { const parent = node.parentElement; return parent ? locateNamespace(parent, prefix) : null; }
+      }
+    };
+    // "Locate a namespace prefix" of `ns` for an element.
+    const locatePrefix = (el, ns) => {
+      if (el.namespaceURI === ns && el.prefix !== null) return el.prefix;
+      for (const a of attrsOf(el)) if (a.prefix === 'xmlns' && a.value === ns) return a.localName;
+      const parent = el.parentElement;
+      return parent ? locatePrefix(parent, ns) : null;
+    };
+    const nullable = (v) => (v === undefined || v === null ? null : String(v));
+    method(g.Node, 'lookupNamespaceURI', function lookupNamespaceURI(prefix) {
+      typeOf(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'lookupNamespaceURI' on 'Node': 1 argument required, but only 0 present.");
+      prefix = nullable(prefix);
+      return locateNamespace(this, prefix === '' ? null : prefix);
+    });
+    method(g.Node, 'isDefaultNamespace', function isDefaultNamespace(namespace) {
+      typeOf(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'isDefaultNamespace' on 'Node': 1 argument required, but only 0 present.");
+      namespace = nullable(namespace);
+      return locateNamespace(this, null) === (namespace === '' ? null : namespace);
+    });
+    method(g.Node, 'lookupPrefix', function lookupPrefix(namespace) {
+      const type = typeOf(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'lookupPrefix' on 'Node': 1 argument required, but only 0 present.");
+      namespace = nullable(namespace);
+      if (namespace === null || namespace === '') return null;
+      switch (type) {
+        case 1: return locatePrefix(this, namespace);
+        case 9: { const root = this.documentElement; return root ? locatePrefix(root, namespace) : null; }
+        case 10: case 11: return null;
+        case 2: { const owner = this.ownerElement; return owner ? locatePrefix(owner, namespace) : null; }
+        default: { const parent = this.parentElement; return parent ? locatePrefix(parent, namespace) : null; }
+      }
+    });
+  }
 })();
