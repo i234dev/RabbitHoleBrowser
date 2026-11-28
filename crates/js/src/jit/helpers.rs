@@ -2,7 +2,7 @@
 //!
 //! Native code calls helpers `extern "sysv64" fn(ctx, ...) -> status` (the
 //! System V convention on every x86-64 target, so Windows needs no second
-//! calling convention). Most helpers decode `code.ops[pc]` themselves; calls
+//! calling convention; the platform's C convention on AArch64). Most helpers decode `code.ops[pc]` themselves; calls
 //! and returns receive static operands from the emitter. Each syncs the
 //! frame's `pc` exactly like the interpreter does before anything that
 //! can throw or call, runs the interpreter's own code for the instruction
@@ -14,6 +14,23 @@ use super::*;
 use crate::bytecode::Op;
 use crate::value::Value;
 use crate::vm::Ctl;
+
+/// A function native code calls: `extern "sysv64"` on x86-64, the C
+/// convention (AAPCS64) elsewhere.
+macro_rules! jit_fn {
+    ($(#[$m:meta])* $vis:vis unsafe fn $name:ident($($arg:ident: $t:ty),* $(,)?) $(-> $r:ty)? $body:block) => {
+        #[cfg(target_arch = "x86_64")]
+        $(#[$m])* $vis unsafe extern "sysv64" fn $name($($arg: $t),*) $(-> $r)? $body
+        #[cfg(not(target_arch = "x86_64"))]
+        $(#[$m])* $vis unsafe extern "C" fn $name($($arg: $t),*) $(-> $r)? $body
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($arg:ident: $t:ty),* $(,)?) $(-> $r:ty)? $body:block) => {
+        #[cfg(target_arch = "x86_64")]
+        $(#[$m])* $vis extern "sysv64" fn $name($($arg: $t),*) $(-> $r)? $body
+        #[cfg(not(target_arch = "x86_64"))]
+        $(#[$m])* $vis extern "C" fn $name($($arg: $t),*) $(-> $r)? $body
+    };
+}
 
 /// Context of a native activation (`rbx` in native code).
 #[repr(C)]
@@ -56,7 +73,10 @@ pub(crate) const ST_JUMP: usize = 5;
 
 /// Entry of a compiled function: `(ctx, pc) -> status` (never `ST_NEXT`
 /// or `ST_JUMP`).
+#[cfg(target_arch = "x86_64")]
 pub(crate) type Entry = unsafe extern "sysv64" fn(*mut Ctx, u32) -> usize;
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) type Entry = unsafe extern "C" fn(*mut Ctx, u32) -> usize;
 
 impl Realm {
     /// Run-loop hook at each (re)load of the running frame (`pc` is its
@@ -257,18 +277,21 @@ unsafe fn op_at(ctx: *mut Ctx, pc: u32) -> Op {
     *code.ops.get_unchecked(pc as usize)
 }
 
+jit_fn! {
 /// Generic helper: the instruction at `pc`, completely, as the
 /// interpreter's out-of-line path runs it.
-pub(crate) unsafe extern "sysv64" fn h_exec(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_exec(ctx: *mut Ctx, pc: u32) -> usize {
     guard(ctx, |r, ctx| {
         let c = r.exec_at(pc as usize + 1);
         status(r, ctx, c, pc)
     })
 }
+}
 
+jit_fn! {
 /// The slow path of `IncJumpIfLt*` (`IncR r, r`); native code continues
 /// with the loop test that follows.
-pub(crate) unsafe extern "sysv64" fn h_inc(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_inc(ctx: *mut Ctx, pc: u32) -> usize {
     guard(ctx, |r, ctx| {
         let reg = match op_at(ctx, pc) {
             Op::IncJumpIfLtRK(x, _, _) | Op::IncJumpIfLtRR(x, _, _) => x,
@@ -278,10 +301,12 @@ pub(crate) unsafe extern "sysv64" fn h_inc(ctx: *mut Ctx, pc: u32) -> usize {
         status(r, ctx, c, pc)
     })
 }
+}
 
+jit_fn! {
 /// Safe point at a backward jump or call; `fpc` is the frame pc to sync
 /// (the jump target, or the call's own resume pc).
-pub(crate) unsafe extern "sysv64" fn h_tick(ctx: *mut Ctx, fpc: u32) -> usize {
+pub(crate) unsafe fn h_tick(ctx: *mut Ctx, fpc: u32) -> usize {
     guard(ctx, |r, _| {
         let c = r.tick_slow_jit(fpc as usize);
         match c {
@@ -291,10 +316,12 @@ pub(crate) unsafe extern "sysv64" fn h_tick(ctx: *mut Ctx, fpc: u32) -> usize {
         }
     })
 }
+}
 
+jit_fn! {
 /// `ReturnR`: the emitter passes the source slot directly. Frame teardown
 /// remains shared with the interpreter, including constructors and entry frames.
-pub(crate) unsafe extern "sysv64" fn h_return(ctx: *mut Ctx, slot: u32) -> usize {
+pub(crate) unsafe fn h_return(ctx: *mut Ctx, slot: u32) -> usize {
     guard(ctx, |r, ctx| {
         let v = std::mem::replace(&mut *(*ctx).slots.add(slot as usize), Value::Undefined);
         match r.return_r(v) {
@@ -304,19 +331,23 @@ pub(crate) unsafe extern "sysv64" fn h_return(ctx: *mut Ctx, slot: u32) -> usize
         }
     })
 }
+}
 
+jit_fn! {
 /// `CallR`: static base/argc/cache operands are packed by the emitter instead
 /// of decoding bytecode on every activation. The call implementation, pc
 /// synchronization, unwind status and frame switch remain shared with the VM.
-pub(crate) unsafe extern "sysv64" fn h_call(ctx: *mut Ctx, pc: u32, args: u64) -> usize {
+pub(crate) unsafe fn h_call(ctx: *mut Ctx, pc: u32, args: u64) -> usize {
     guard(ctx, |r, ctx| {
         let c = r.call_r(pc as usize + 1, args as u16, (args >> 16) as u16, (args >> 32) as u16);
         status(r, ctx, c, pc)
     })
 }
+}
 
+jit_fn! {
 /// `NewR`.
-pub(crate) unsafe extern "sysv64" fn h_new(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_new(ctx: *mut Ctx, pc: u32) -> usize {
     guard(ctx, |r, ctx| {
         let (b, argc) = match op_at(ctx, pc) {
             Op::NewR(b, argc) => (b, argc),
@@ -326,14 +357,17 @@ pub(crate) unsafe extern "sysv64" fn h_new(ctx: *mut Ctx, pc: u32) -> usize {
         status(r, ctx, c, pc)
     })
 }
+}
 
+jit_fn! {
 /// Property, global, element, scope and `this` instructions: the run
 /// loop's inline-cache fast paths, then the full instruction.
-pub(crate) unsafe extern "sysv64" fn h_access(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_access(ctx: *mut Ctx, pc: u32) -> usize {
     guard(ctx, |r, ctx| {
         let c = r.step_access(&*(*ctx).code, (*ctx).slots, pc as usize);
         status(r, ctx, c, pc)
     })
+}
 }
 
 /// After a call pushed a frame or a return popped one: the address of the
@@ -415,9 +449,10 @@ unsafe fn fast_access(ctx: *mut Ctx, pc: u32, f: impl FnOnce(&mut Realm, &Functi
     }
 }
 
+jit_fn! {
 /// `AddRR` / `AddRK` of two strings (concatenation); anything else in
 /// full.
-pub(crate) unsafe extern "sysv64" fn h_add(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_add(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |_, code, slots| {
         let (d, a, b) = match *code.ops.get_unchecked(pc as usize) {
             Op::AddRR(d, a, b) => (d, &*slots.add(a as usize), &*slots.add(b as usize)),
@@ -434,9 +469,11 @@ pub(crate) unsafe extern "sysv64" fn h_add(ctx: *mut Ctx, pc: u32) -> usize {
         }
     })
 }
+}
 
+jit_fn! {
 /// `GetGlobalR` hit.
-pub(crate) unsafe extern "sysv64" fn h_get_global(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_get_global(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::GetGlobalR(d, ic) = *code.ops.get_unchecked(pc as usize) else { return false };
         let key = code.constants.get_unchecked(*code.ic_keys.get_unchecked(ic as usize) as usize).as_js_str_unchecked();
@@ -450,9 +487,11 @@ pub(crate) unsafe extern "sysv64" fn h_get_global(ctx: *mut Ctx, pc: u32) -> usi
         }
     })
 }
+}
 
+jit_fn! {
 /// `SetGlobalR` hit.
-pub(crate) unsafe extern "sysv64" fn h_set_global(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_set_global(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::SetGlobalR(s, ic) = *code.ops.get_unchecked(pc as usize) else { return false };
         let val = &*slots.add(s as usize);
@@ -469,9 +508,11 @@ pub(crate) unsafe extern "sysv64" fn h_set_global(ctx: *mut Ctx, pc: u32) -> usi
         }
     })
 }
+}
 
+jit_fn! {
 /// `GetPropR` hit on a data property (own, prototype, primitive, length).
-pub(crate) unsafe extern "sysv64" fn h_get_prop(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_get_prop(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::GetPropR(d, o, ic) = *code.ops.get_unchecked(pc as usize) else { return false };
         let rec = code.ics.get_unchecked(ic as usize).get();
@@ -495,9 +536,11 @@ pub(crate) unsafe extern "sysv64" fn h_get_prop(ctx: *mut Ctx, pc: u32) -> usize
         true
     })
 }
+}
 
+jit_fn! {
 /// `SetPropR` hit on a writable data property or a cached transition.
-pub(crate) unsafe extern "sysv64" fn h_set_prop(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_set_prop(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::SetPropR(o, v, ic) = *code.ops.get_unchecked(pc as usize) else { return false };
         let rec = code.ics.get_unchecked(ic as usize).get();
@@ -514,6 +557,7 @@ pub(crate) unsafe extern "sysv64" fn h_set_prop(ctx: *mut Ctx, pc: u32) -> usize
             }
         }
     })
+}
 }
 
 /// The scope `depth` levels up the running frame's scope chain (`None`:
@@ -533,8 +577,9 @@ fn scope_up(r: &Realm, depth: u16) -> Option<&crate::heap::ScopeData> {
     }
 }
 
+jit_fn! {
 /// `GetLocalR`: a closure variable (no JavaScript runs, nothing throws).
-pub(crate) unsafe extern "sysv64" fn h_get_local(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_get_local(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::GetLocalR(d, depth, s) = *code.ops.get_unchecked(pc as usize) else { return false };
         let Some(v) = scope_up(r, depth).and_then(|sd| sd.slots.get(s as usize)) else { return false };
@@ -543,9 +588,11 @@ pub(crate) unsafe extern "sysv64" fn h_get_local(ctx: *mut Ctx, pc: u32) -> usiz
         true
     })
 }
+}
 
+jit_fn! {
 /// `SetLocalR`: store into a closure variable.
-pub(crate) unsafe extern "sysv64" fn h_set_local(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_set_local(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::SetLocalR(v, depth, s) = *code.ops.get_unchecked(pc as usize) else { return false };
         let val = (*slots.add(v as usize)).undef_if_empty();
@@ -575,9 +622,11 @@ pub(crate) unsafe extern "sysv64" fn h_set_local(ctx: *mut Ctx, pc: u32) -> usiz
         }
     })
 }
+}
 
+jit_fn! {
 /// `DefinePropR` adding a property through a cached transition.
-pub(crate) unsafe extern "sysv64" fn h_define_prop(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_define_prop(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::DefinePropR(o, v, ic) = *code.ops.get_unchecked(pc as usize) else { return false };
         let rec = code.ics.get_unchecked(ic as usize).get();
@@ -595,9 +644,11 @@ pub(crate) unsafe extern "sysv64" fn h_define_prop(ctx: *mut Ctx, pc: u32) -> us
         }
     })
 }
+}
 
+jit_fn! {
 /// `StoreCompletionR` (script completion value).
-pub(crate) unsafe extern "sysv64" fn h_store_completion(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_store_completion(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::StoreCompletionR(s) = *code.ops.get_unchecked(pc as usize) else { return false };
         let v = (*slots.add(s as usize)).clone();
@@ -606,9 +657,11 @@ pub(crate) unsafe extern "sysv64" fn h_store_completion(ctx: *mut Ctx, pc: u32) 
         true
     })
 }
+}
 
+jit_fn! {
 /// `GetElemR` on arrays / typed arrays / strings with an index in range.
-pub(crate) unsafe extern "sysv64" fn h_get_elem(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_get_elem(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::GetElemR(d, o, k) = *code.ops.get_unchecked(pc as usize) else { return false };
         let (obj, key) = (&*slots.add(o as usize), &*slots.add(k as usize));
@@ -633,9 +686,11 @@ pub(crate) unsafe extern "sysv64" fn h_get_elem(ctx: *mut Ctx, pc: u32) -> usize
         true
     })
 }
+}
 
+jit_fn! {
 /// `SetElemR` on arrays / typed arrays with an index in range.
-pub(crate) unsafe extern "sysv64" fn h_set_elem(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_set_elem(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::SetElemR(o, k, v) = *code.ops.get_unchecked(pc as usize) else { return false };
         let val = (*slots.add(v as usize)).clone();
@@ -651,11 +706,13 @@ pub(crate) unsafe extern "sysv64" fn h_set_elem(ctx: *mut Ctx, pc: u32) -> usize
         }
     })
 }
+}
 
+jit_fn! {
 /// `NewObject` and `MakeClosure`: stack instructions that push a new
 /// object (no JavaScript runs, nothing throws), without the generic
 /// instruction dispatch.
-pub(crate) unsafe extern "sysv64" fn h_alloc_op(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_alloc_op(ctx: *mut Ctx, pc: u32) -> usize {
     guard(ctx, |r, ctx| {
         let code: &FunctionCode = &*(*ctx).code;
         let fi = r.frames.len() - 1;
@@ -674,12 +731,14 @@ pub(crate) unsafe extern "sysv64" fn h_alloc_op(ctx: *mut Ctx, pc: u32) -> usize
         ST_NEXT
     })
 }
+}
 
+jit_fn! {
 /// `ForInNext` (a stack instruction: the iterator on top is replaced by
 /// the next key and the done flag) while the enumerated object keeps the
 /// shape its keys were collected with (no key can have been deleted) or
 /// the keys are exhausted; anything else in full.
-pub(crate) unsafe extern "sysv64" fn h_for_in_next(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_for_in_next(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Some(&depth) = code.depths.get(pc as usize) else { return false };
         let sp = code.nregs as usize + depth as usize;
@@ -713,34 +772,42 @@ pub(crate) unsafe extern "sysv64" fn h_for_in_next(ctx: *mut Ctx, pc: u32) -> us
         true
     })
 }
+}
 
+jit_fn! {
 /// ToBoolean of a value native code could not decide (strings, objects,
 /// BigInts): 0 or 1. Pure (no JavaScript runs).
-pub(crate) unsafe extern "sysv64" fn h_truthy(ctx: *mut Ctx, bits: u64) -> u32 {
+pub(crate) unsafe fn h_truthy(ctx: *mut Ctx, bits: u64) -> u32 {
     let r = &*(*ctx).realm;
     // SAFETY: `bits` is a live value of a frame slot (borrowed, not owned).
     let v = std::mem::ManuallyDrop::new(Value::from_raw_bits(bits));
     r.to_boolean(&v) as u32
 }
+}
 
+jit_fn! {
 /// Strict equality of two values native code could not decide: 0 or 1.
-pub(crate) unsafe extern "sysv64" fn h_strict_eq(ctx: *mut Ctx, a: u64, b: u64) -> u32 {
+pub(crate) unsafe fn h_strict_eq(ctx: *mut Ctx, a: u64, b: u64) -> u32 {
     let r = &*(*ctx).realm;
     let a = std::mem::ManuallyDrop::new(Value::from_raw_bits(a));
     let b = std::mem::ManuallyDrop::new(Value::from_raw_bits(b));
     r.strict_equals(&a, &b) as u32
 }
-
-/// Release the last reference of a string or BigInt (native code found
-/// its count at 1 and restored it). Pure: no JavaScript runs.
-pub(crate) unsafe extern "sysv64" fn h_drop(bits: u64) {
-    drop(Value::from_raw_bits(bits));
 }
 
+jit_fn! {
+/// Release the last reference of a string or BigInt (native code found
+/// its count at 1 and restored it). Pure: no JavaScript runs.
+pub(crate) unsafe fn h_drop(bits: u64) {
+    drop(Value::from_raw_bits(bits));
+}
+}
+
+jit_fn! {
 /// Loose equality of two values native code could not decide, when it
 /// runs no JavaScript: 0 or 1; 2 when it might (objects or booleans
 /// against other types, conversions): the full instruction decides.
-pub(crate) unsafe extern "sysv64" fn h_loose_eq(ctx: *mut Ctx, a: u64, b: u64) -> u32 {
+pub(crate) unsafe fn h_loose_eq(ctx: *mut Ctx, a: u64, b: u64) -> u32 {
     use crate::value::V;
     let r = &*(*ctx).realm;
     let a = std::mem::ManuallyDrop::new(Value::from_raw_bits(a));
@@ -755,14 +822,16 @@ pub(crate) unsafe extern "sysv64" fn h_loose_eq(ctx: *mut Ctx, a: u64, b: u64) -
         _ => 2,
     }
 }
+}
 
 thread_local! {
     /// `typeof` results, shared (no allocation per `typeof`).
     static TYPEOF: [Value; 8] = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|s| Value::String(crate::value::JsStr::intern(s)));
 }
 
+jit_fn! {
 /// `UnR` typeof (pure): anything else in full.
-pub(crate) unsafe extern "sysv64" fn h_unr(ctx: *mut Ctx, pc: u32) -> usize {
+pub(crate) unsafe fn h_unr(ctx: *mut Ctx, pc: u32) -> usize {
     fast_access(ctx, pc, |r, code, slots| {
         let Op::UnR(3, d, s) = *code.ops.get_unchecked(pc as usize) else { return false };
         let t = r.type_of(&*slots.add(s as usize));
@@ -782,13 +851,18 @@ pub(crate) unsafe extern "sysv64" fn h_unr(ctx: *mut Ctx, pc: u32) -> usize {
         true
     })
 }
-
-/// `x % y` for numbers (pure).
-pub(crate) extern "sysv64" fn h_mod(x: f64, y: f64) -> f64 {
-    crate::vm::js_mod(x, y)
 }
 
+jit_fn! {
+/// `x % y` for numbers (pure).
+pub(crate) fn h_mod(x: f64, y: f64) -> f64 {
+    crate::vm::js_mod(x, y)
+}
+}
+
+jit_fn! {
 /// `x ** y` for numbers (pure).
-pub(crate) extern "sysv64" fn h_pow(x: f64, y: f64) -> f64 {
+pub(crate) fn h_pow(x: f64, y: f64) -> f64 {
     crate::vm::js_pow(x, y)
+}
 }

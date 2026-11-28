@@ -111,9 +111,9 @@ impl Drop for ExecMem {
 }
 
 /// Is native code generation possible on this target (x86-64 Linux,
-/// macOS without hardened runtime, Windows)?
+/// macOS without hardened runtime, Windows; AArch64 macOS and Linux)?
 pub const fn supported() -> bool {
-    cfg!(all(target_arch = "x86_64", any(unix, windows)))
+    memory_supported()
 }
 
 /// Can [`ExecMem`] map code on this target (independently of whether an
