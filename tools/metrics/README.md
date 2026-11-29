@@ -24,18 +24,22 @@ changing the page or its generator.
 The build uses Rust's standard library and embeds only the resulting table,
 not the complete baseline files. It requires no Python or network requests.
 
-The Speedometer row comes from the [0.1.28 record](../../docs/benchmarks/speedometer-2026-11-18-v0.1.28.md)
-on source `fb184d8`, measured on 2026-11-18: eight runs per JIT mode of the
-release build, mean scores 3.141 with the JIT (the default since 0.1.21) and
-3.103 without. The earlier [0.1.18 record](../../docs/benchmarks/performance-2026-11-15-v0.1.18.md)
+The Speedometer row uses the [0.2.56 paired run](../../docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
+against 0.2.55. The [0.1.28 record](../../docs/benchmarks/speedometer-2026-11-18-v0.1.28.md)
+still records its eight runs per JIT mode from 2026-11-18, with mean scores
+3.141 with the JIT and 3.103 without. The earlier [0.1.18 record](../../docs/benchmarks/performance-2026-11-15-v0.1.18.md)
 (2.102 / 2.082) stays as measured. The microbenchmark row keeps its 0.1.18
 context: all 27 cases are reported individually, including `array_map` at
 0.990x; no overall micro speedup is aggregated. The directed CSS row is only 33 selected controls, run on bootstrap
 source `37cb93d` with CSS code identical to final 0.1.18; it is not a new global
 CSS/WPT result. These rows retain their measured 0.1.18 context in later builds.
 
-The [complete test262 run](../../docs/benchmarks/test262-2026-11-18-v0.1.34.md)
-was measured on source `fe3d71e` (0.1.34 JavaScript code) on 2026-11-18; the
+The CSS pixel-test row uses the
+[0.2.56 reftest run](../../docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md).
+The test262, html5lib, WebAssembly, URL and Acid rows use the
+[0.2.56 conformance run](../../docs/benchmarks/conformance-2026-11-29-v0.2.56.md).
+The [0.1.34 test262 run](../../docs/benchmarks/test262-2026-11-18-v0.1.34.md)
+records source `fe3d71e` on 2026-11-18. The
 [0.1.11 run](../../docs/benchmarks/test262-2026-11-14-v0.1.11.json) on `baca2a7`
 stays as measured. The [functional framework checks](../../docs/benchmarks/frameworks-2026-11-14-v0.1.11.json)
 on source `b88c8ff`. Each retains its original date and conditions; a later build

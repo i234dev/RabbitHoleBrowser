@@ -2,12 +2,12 @@
 dir css/CSS2 5887 6232
 dir css/compositing 36 60
 dir css/css-align 37 64
-dir css/css-backgrounds 637 718
+dir css/css-backgrounds 639 718
 dir css/css-borders 42 123
 dir css/css-box 42 42
 dir css/css-cascade 41 51
 dir css/css-color 311 311
-dir css/css-conditional 156 172
+dir css/css-conditional 157 172
 dir css/css-contain 352 435
 dir css/css-display 180 223
 dir css/css-flexbox 910 1027
@@ -427,8 +427,6 @@ fail css/css-backgrounds/animations/background-color-animation-custom-property.h
 fail css/css-backgrounds/animations/background-color-animation-custom-timing-function-reverse.html
 fail css/css-backgrounds/animations/background-color-animation-pseudo-element.html
 fail css/css-backgrounds/animations/background-color-animation-with-blur.html
-fail css/css-backgrounds/background-attachment-fixed-inline-002.html
-fail css/css-backgrounds/background-attachment-fixed-inline-scrolled.html
 fail css/css-backgrounds/background-attachment-fixed-inside-transform-1.html
 fail css/css-backgrounds/background-attachment-local-hidden.html
 fail css/css-backgrounds/background-attachment-local/attachment-local-clipping-color-6.html
@@ -609,7 +607,6 @@ fail css/css-conditional/container-queries/container-units-sharing-via-rule-node
 fail css/css-conditional/container-queries/first-letter-outside-size-container.html
 fail css/css-conditional/container-queries/inline-size-bfc-floats.html
 fail css/css-conditional/container-queries/multiple-conditions-001.html
-fail css/css-conditional/container-queries/pseudo-elements-010.html
 fail css/css-conditional/container-queries/query-style-color.html
 fail css/css-contain/contain-body-overflow-002.html
 fail css/css-contain/contain-content-004.html
