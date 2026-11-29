@@ -1,17 +1,17 @@
 {
-  "browser_version": "0.2.53",
-  "source_revision_before_documentation_commit": "cbf9f2ca352cade09f5153d02a5cb08ac5ec2dcc",
-  "binary": "CI artifact browser-ubuntu-latest-cbf9f2ca352cade09f5153d02a5cb08ac5ec2dcc (run 46140350581)",
+  "browser_version": "0.2.54",
+  "source_revision_before_documentation_commit": "06b04e43c6691c6923a14afbd35943800255d31e",
+  "binary": "CI artifact browser-ubuntu-latest-06b04e43c6691c6923a14afbd35943800255d31e (run 46192922733)",
   "profile": "ci",
   "jit": "on (default)",
   "viewport_css_px": [
     1100,
     780
   ],
-  "captured_utc": "2026-11-28T11:55:58+00:00",
-  "binary_sha256": "217e7f7ad7b87ad6cfbe31862775bafb44b80fbdf349e68925727bf647c67781",
-  "png_sha256": "d6909d3499c1a399969d63e19f0d05188ccb3b73670d64d95d5d2d866ab829b4",
+  "captured_utc": "2026-11-28T22:08:00+00:00",
+  "binary_sha256": "804f42bd925a803c2e4761feefde48baf179d17b3d22f9d670f613ee77395d6f",
+  "png_sha256": "a938880c0b936dfbe8d9ec492177f3ee8daa4e15e62022510d003130ca0c5409",
   "performance_measurement": false,
   "scope": "Internal about:home screenshot from the browser CLI. Compatibility/performance rows retain their own measurement source and date; this capture is not a fresh benchmark.",
-  "root_visual_review": "v0.2.53 badge; test262 46,017/46,064 dated 2026-11-18; CSS 16,578/19,627, DOM 62,903/65,775 and WPT 1,943,677/2,118,802 dated 2026-11-27 (0.2.50 measurements; 0.2.53 re-ran CSS reftests without differences); no clipping of header/table at viewport width."
+  "root_visual_review": "v0.2.54 badge; test262 46,017/46,064 dated 2026-11-18; CSS 16,844/19,627 dated 2026-11-28 (0.2.54 measurement); DOM 62,903/65,775 and WPT 1,943,677/2,118,802 dated 2026-11-27 (0.2.50 measurements; 0.2.54 re-ran the full WPT run, see docs/benchmarks/css-2026-11-28-v0.2.54.md); no clipping of header/table at viewport width."
 }
