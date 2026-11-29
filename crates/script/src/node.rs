@@ -711,25 +711,19 @@ pub(crate) fn is_js_mime(ty: &str) -> bool {
     )
 }
 
-/// Prepare a dynamically connected script for execution.
+/// Execute a `<script>` element (inline or external) now.
 pub(crate) fn run_script_element(realm: &mut Realm, n: NodeRef) {
-    run_script_element_with(realm, n, ScriptInsertion::Dynamic)
+    run_script_element_with(realm, n, false)
 }
 
-/// Run a script whose text came from a parser. The parser can wait for
-/// an external script or let its download complete in the background.
-pub(crate) fn run_parser_script_element(realm: &mut Realm, n: NodeRef, blocking: bool) {
-    let insertion = if blocking { ScriptInsertion::ParserBlocking } else { ScriptInsertion::ParserAsync };
-    run_script_element_with(realm, n, insertion)
+/// [`run_script_element`] for a parser-blocking script of a
+/// script-created parser: an external script is fetched synchronously
+/// and runs before parsing goes on.
+pub(crate) fn run_script_element_sync(realm: &mut Realm, n: NodeRef) {
+    run_script_element_with(realm, n, true)
 }
 
-enum ScriptInsertion {
-    Dynamic,
-    ParserBlocking,
-    ParserAsync,
-}
-
-fn run_script_element_with(realm: &mut Realm, n: NodeRef, insertion: ScriptInsertion) {
+fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     if n.doc != 0 {
         return;
     }
@@ -745,10 +739,13 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, insertion: ScriptInser
     if !with_doc(0, |doc| doc.script_started.insert(n.node)) {
         return;
     }
-    let (ty, src, inline, nomodule) = with_doc(0, |doc| {
+    let (ty, src, inline, nomodule, check_svg_text) = with_doc(0, |doc| {
         let ty = doc.attr(n.node, "type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
         let src = doc.attr(n.node, "src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        (ty, src, doc.text_content(n.node), doc.attr(n.node, "nomodule").is_some())
+        let svg = doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg);
+        let inline = if svg { doc.child_text_content(n.node) } else { doc.text_content(n.node) };
+        let check_svg_text = svg && !inline.is_empty() && !doc.matches_parsed_svg_script_text(n.node, &inline);
+        (ty, src, inline, doc.attr(n.node, "nomodule").is_some(), check_svg_text)
     });
     let is_module = ty == "module";
     let is_js = ty.is_empty()
@@ -775,7 +772,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, insertion: ScriptInser
             let req = with_env(|env| rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(env.document_url()));
             // Like browsers, download injected scripts without blocking the
             // inserting script; they run when the download completes.
-            if let Some(rx) = if matches!(insertion, ScriptInsertion::ParserBlocking) { None } else { with_env(|env| env.fetch_background(req.clone())) } {
+            if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
                 state().borrow_mut().pending_script_fetches.push((n, url.to_string(), is_module, rx));
                 return;
             }
@@ -791,10 +788,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, insertion: ScriptInser
         }
         None => {
             let url = with_env(|env| env.document_url().to_string());
-            let inline = if matches!(insertion, ScriptInsertion::Dynamic)
-                && !inline.is_empty()
-                && with_doc(0, |doc| doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg))
-            {
+            let inline = if check_svg_text {
                 // SVG uses the generic Node.textContent setter. Check its
                 // text here, before executing the script.
                 match trusted_script_value(realm, Value::str(&inline), "SVGScriptElement text")

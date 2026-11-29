@@ -300,6 +300,8 @@ pub struct Document {
     /// fragment parser or a parser without scripting, or already run);
     /// copied when the element is cloned or imported.
     pub script_started: std::collections::HashSet<NodeId>,
+    /// SVG script text supplied by the document parser.
+    parsed_svg_script_text: HashMap<NodeId, String>,
     /// Assigning srcdoc starts a new navigation even if its text is unchanged.
     /// The frame synchronizer consumes assignments once per turn.
     pub pending_srcdoc: std::collections::HashSet<NodeId>,
@@ -423,6 +425,7 @@ impl Document {
             cdata: std::collections::HashSet::new(),
             pi_targets: HashMap::new(),
             script_started: std::collections::HashSet::new(),
+            parsed_svg_script_text: HashMap::new(),
             pending_srcdoc: Default::default(),
             quirks_mode: QuirksMode::NoQuirks,
             is_html: true,
@@ -1568,6 +1571,28 @@ impl Document {
             }
         }
         out
+    }
+
+    /// Concatenated text of direct text children.
+    pub fn child_text_content(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        for child in self.children(id) {
+            if let NodeData::Text(text) = &self.node(child).data {
+                out.push_str(text);
+            }
+        }
+        out
+    }
+
+    pub fn remember_parsed_svg_script_text(&mut self, id: NodeId) {
+        let text = self.child_text_content(id);
+        if !text.is_empty() {
+            self.parsed_svg_script_text.insert(id, text);
+        }
+    }
+
+    pub fn matches_parsed_svg_script_text(&self, id: NodeId, text: &str) -> bool {
+        self.parsed_svg_script_text.get(&id).is_some_and(|parsed| parsed == text)
     }
 
     /// First element in document order with the given tag.

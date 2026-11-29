@@ -283,7 +283,7 @@ fn pump(realm: &mut Realm, d: u32, ap: &Shared) {
                     ScriptKind::Deferred => {
                         ap.borrow_mut().deferred.push(node);
                     }
-                    ScriptKind::Async => crate::node::run_parser_script_element(realm, NodeRef { doc: d, node }, false),
+                    ScriptKind::Async => crate::node::run_script_element(realm, NodeRef { doc: d, node }),
                     ScriptKind::Blocking if ap.borrow().nesting > 0 => {
                         // Run by the outermost invocation, after the
                         // script that wrote it returns.
@@ -311,7 +311,7 @@ fn run_parser_script(realm: &mut Realm, d: u32, ap: &Shared, node: NodeId) {
         a.parser.push_insertion_point_here();
         a.nesting += 1;
     }
-    crate::node::run_parser_script_element(realm, NodeRef { doc: d, node }, true);
+    crate::node::run_script_element_sync(realm, NodeRef { doc: d, node });
     let mut a = ap.borrow_mut();
     a.nesting -= 1;
     a.parser.pop_insertion_point();
@@ -414,7 +414,7 @@ fn finish(realm: &mut Realm, d: u32, ap: &Shared) {
         crate::events::dispatch(realm, crate::host::TargetKey::Node(NodeRef::main(Document::ROOT)), "readystatechange", crate::EventInit::simple(false, false), true);
     }
     for s in deferred {
-        crate::node::run_parser_script_element(realm, NodeRef { doc: d, node: s }, true);
+        crate::node::run_script_element_sync(realm, NodeRef { doc: d, node: s });
     }
     if kind == ParserKind::ScriptCreated {
         crate::window::queue_task(realm, "DOMContentLoaded", task_dom_content_loaded);
@@ -726,7 +726,7 @@ fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>)
                     with_doc(d, |doc| doc.script_started.remove(&node));
                 }
                 if run_scripts && connected && d == 0 {
-                    crate::node::run_parser_script_element(realm, NodeRef { doc: d, node }, true);
+                    crate::node::run_script_element_sync(realm, NodeRef { doc: d, node });
                 } else if d == 0 {
                     state().borrow_mut().ran_scripts.insert(node);
                 }
