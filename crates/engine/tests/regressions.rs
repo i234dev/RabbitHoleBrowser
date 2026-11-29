@@ -1709,3 +1709,34 @@ fn editing_history_shares_commands_and_uncancelled_keyboard_default() {
     e.key_input(&mut page,"z","KeyZ",true,Modifiers { shift: true, ..mods });
     assert_eq!(eval(&e,&mut page,"[ed.innerHTML,...events].join('|')"), "B|historyRedo:true|historyRedo:true|historyRedo");
 }
+
+#[test]
+fn editing_history_restores_typed_pasted_and_deleted_contenteditable_text() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div contenteditable=plaintext-only id=ed>a</div>");
+    eval(&e, &mut page, "ed.focus();getSelection().collapse(ed.firstChild,1)");
+    let ctrl = Modifiers { ctrl: true, ..Default::default() };
+    e.key_input(&mut page, "b", "KeyB", true, Modifiers::default());
+    e.clipboard_key_default(&mut page, "v", ctrl, Some("😀")).expect("paste handled");
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab😀");
+    e.key_input(&mut page, "Backspace", "Backspace", true, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab");
+    e.key_input(&mut page, "z", "KeyZ", true, ctrl);
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab😀");
+    assert_eq!(eval(&e, &mut page, "document.execCommand('undo')+'|'+ed.textContent"), "true|ab");
+    assert_eq!(eval(&e, &mut page, "document.execCommand('undo')+'|'+ed.textContent"), "true|a");
+    e.key_input(&mut page, "z", "KeyZ", true, Modifiers { meta: true, shift: true, ..Default::default() });
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab");
+}
+
+#[test]
+fn editing_history_shares_headless_control_typing_and_script_commands() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<textarea id=area>abcd</textarea>");
+    eval(&e, &mut page, "area.focus();area.setSelectionRange(1,3,'backward')");
+    e.key_input(&mut page, "X", "KeyX", true, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "[area.value,area.selectionStart,area.selectionEnd].join('|')"), "aXd|2|2");
+    assert_eq!(eval(&e, &mut page, "document.execCommand('undo')+'|'+[area.value,area.selectionStart,area.selectionEnd,area.selectionDirection].join('|')"), "true|abcd|1|3|backward");
+    e.key_input(&mut page, "y", "KeyY", true, Modifiers { ctrl: true, ..Default::default() });
+    assert_eq!(eval(&e, &mut page, "area.value"), "aXd");
+}

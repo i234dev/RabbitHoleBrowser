@@ -631,7 +631,7 @@ impl ScriptHost {
 
     pub fn replay_edit(&mut self, env: &mut dyn HostEnv, target: NodeId, redo: bool) -> bool {
         self.enter(env, |realm| {
-            let changed = natives::replay_edit(host::NodeRef { doc: 0, node: target }, redo);
+            let changed = natives::replay_edit(realm, host::NodeRef { doc: 0, node: target }, redo);
             shadow::flush(realm);
             changed
         })

@@ -2219,7 +2219,7 @@
 
   function userEdit(host, cmd, value) {
     const doc = host.ownerDocument, state = context(doc), t = target(doc);
-    if (state.executing || !t || t.host !== host) return false;
+    if (state.executing || !t || (t.control || t.host) !== host) return false;
     state.userEdit = state.executing = true;
     state.changed = false;
     try {
