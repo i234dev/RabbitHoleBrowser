@@ -213,7 +213,17 @@ impl<'a> Builder<'a> {
         let mut root = LayoutBox::new(BoxKind::Block, html, style);
         root.bfc_root = true;
         let children = match html {
-            Some(h) => self.build_children(h, &root.style, false),
+            Some(h) => {
+                // The root element's own `::before` / `::after`.
+                let before = self.build_pseudo(h, PseudoElement::Before, false);
+                let mut children = self.build_children(h, &root.style, false);
+                let after = self.build_pseudo(h, PseudoElement::After, false);
+                if let Some(bf) = before {
+                    children.insert(0, bf);
+                }
+                children.extend(after);
+                children
+            }
             None => Vec::new(),
         };
         let children = self.fix_misparented(children, &root.style, false);

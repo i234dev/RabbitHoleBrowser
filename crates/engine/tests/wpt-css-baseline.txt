@@ -1,5 +1,5 @@
 # WPT reftest baseline: per-directory pass/total, then failing tests.
-dir css/CSS2 5863 6232
+dir css/CSS2 5871 6232
 dir css/compositing 36 60
 dir css/css-align 37 64
 dir css/css-backgrounds 637 718
@@ -7,12 +7,12 @@ dir css/css-borders 42 123
 dir css/css-box 42 42
 dir css/css-cascade 41 51
 dir css/css-color 311 311
-dir css/css-conditional 157 172
-dir css/css-contain 342 435
+dir css/css-conditional 156 172
+dir css/css-contain 345 435
 dir css/css-display 179 223
-dir css/css-flexbox 894 1027
+dir css/css-flexbox 896 1027
 dir css/css-fonts 267 387
-dir css/css-grid 1488 1763
+dir css/css-grid 1510 1763
 dir css/css-images 440 482
 dir css/css-masking 271 384
 dir css/css-nesting 13 17
@@ -24,7 +24,7 @@ dir css/css-text-decor 285 339
 dir css/css-transforms 756 794
 dir css/css-ui 927 962
 dir css/css-values 120 192
-dir css/css-writing-modes 968 1162
+dir css/css-writing-modes 1038 1162
 dir css/filter-effects 285 370
 dir css/selectors 212 229
 fail css/CSS2/abspos/abspos-containing-block-initial-004a.xht
@@ -127,8 +127,6 @@ fail css/CSS2/css1/c5525-fltmrgn-000.xht
 fail css/CSS2/css21-errata/s-11-1-1b-002.html
 fail css/CSS2/css21-errata/s-11-1-1b-003.html
 fail css/CSS2/css21-errata/s-11-1-1b-004.html
-fail css/CSS2/csswg-issues/submitted/css2.1/abspos-non-replaced-width-margin-000.xht
-fail css/CSS2/csswg-issues/submitted/css2.1/abspos-replaced-width-margin-000.xht
 fail css/CSS2/floats-clear/adjoining-float-before-clearance.html
 fail css/CSS2/floats-clear/adjoining-float-nested-forced-clearance-002.html
 fail css/CSS2/floats-clear/adjoining-float-nested-forced-clearance.html
@@ -204,7 +202,6 @@ fail css/CSS2/generated-content/content-029.xht
 fail css/CSS2/generated-content/content-032.xht
 fail css/CSS2/generated-content/content-033.xht
 fail css/CSS2/generated-content/content-056.xht
-fail css/CSS2/generated-content/content-152.xht
 fail css/CSS2/generated-content/content-174.xht
 fail css/CSS2/generated-content/content-175.xht
 fail css/CSS2/generated-content/content-177.xht
@@ -276,7 +273,6 @@ fail css/CSS2/normal-flow/width-applies-to-006.xht
 fail css/CSS2/pagination/float-page-break-inside-avoid-2-print.html
 fail css/CSS2/pagination/float-page-break-inside-avoid-8-print.html
 fail css/CSS2/positioning/absolute-non-replaced-max-height-011.xht
-fail css/CSS2/positioning/absolute-non-replaced-width-005.xht
 fail css/CSS2/positioning/absolute-non-replaced-width-027.xht
 fail css/CSS2/positioning/absolute-replaced-height-006.xht
 fail css/CSS2/positioning/absolute-replaced-height-013.xht
@@ -290,14 +286,10 @@ fail css/CSS2/positioning/absolute-replaced-width-048.xht
 fail css/CSS2/positioning/absolute-replaced-width-055.xht
 fail css/CSS2/positioning/absolute-replaced-width-062.xht
 fail css/CSS2/positioning/absolute-replaced-width-069.xht
-fail css/CSS2/positioning/absolute-replaced-width-071.xht
 fail css/CSS2/positioning/absolute-replaced-width-076.xht
 fail css/CSS2/positioning/abspos-inline-007.xht
 fail css/CSS2/positioning/abspos-overflow-010.xht
-fail css/CSS2/positioning/position-relative-010.xht
 fail css/CSS2/positioning/position-relative-035.xht
-fail css/CSS2/positioning/position-relative-038.xht
-fail css/CSS2/positioning/relpos-calcs-006.xht
 fail css/CSS2/positioning/toogle-abspos-on-relpos-inline-child.html
 fail css/CSS2/selectors/attribute-value-selector-007.html
 fail css/CSS2/selectors/attribute-value-selector-010.html
@@ -451,6 +443,8 @@ fail css/css-backgrounds/animations/background-color-animation-custom-property.h
 fail css/css-backgrounds/animations/background-color-animation-custom-timing-function-reverse.html
 fail css/css-backgrounds/animations/background-color-animation-pseudo-element.html
 fail css/css-backgrounds/animations/background-color-animation-with-blur.html
+fail css/css-backgrounds/background-attachment-fixed-inline-002.html
+fail css/css-backgrounds/background-attachment-fixed-inline-scrolled.html
 fail css/css-backgrounds/background-attachment-fixed-inside-transform-1.html
 fail css/css-backgrounds/background-attachment-local-hidden.html
 fail css/css-backgrounds/background-attachment-local/attachment-local-clipping-color-6.html
@@ -484,12 +478,10 @@ fail css/css-backgrounds/background-clip/clip-text-stacking-context-child.html
 fail css/css-backgrounds/background-clip/clip-text-text-decorations.html
 fail css/css-backgrounds/background-clip/clip-text-text-emphasis.html
 fail css/css-backgrounds/background-color-clip.html
-fail css/css-backgrounds/background-color-root-propagation-003.html
 fail css/css-backgrounds/background-image-007.html
 fail css/css-backgrounds/background-image-centered-with-border-radius.html
 fail css/css-backgrounds/background-image-first-letter.html
 fail css/css-backgrounds/background-image-first-line.html
-fail css/css-backgrounds/background-image-shared-stylesheet.html
 fail css/css-backgrounds/background-origin-008.html
 fail css/css-backgrounds/background-origin/origin-border-box_with_radius.html
 fail css/css-backgrounds/background-origin/origin-padding-box_with_radius.html
@@ -633,11 +625,10 @@ fail css/css-conditional/container-queries/container-units-sharing-via-rule-node
 fail css/css-conditional/container-queries/first-letter-outside-size-container.html
 fail css/css-conditional/container-queries/inline-size-bfc-floats.html
 fail css/css-conditional/container-queries/multiple-conditions-001.html
+fail css/css-conditional/container-queries/pseudo-elements-010.html
 fail css/css-conditional/container-queries/query-style-color.html
 fail css/css-contain/contain-body-overflow-002.html
-fail css/css-contain/contain-body-w-m-004.html
 fail css/css-contain/contain-content-004.html
-fail css/css-contain/contain-html-w-m-004.html
 fail css/css-contain/contain-inline-size-intrinsic.html
 fail css/css-contain/contain-inline-size-vertical-rl-.html
 fail css/css-contain/contain-layout-017.html
@@ -713,7 +704,6 @@ fail css/css-contain/content-visibility/content-visibility-058.html
 fail css/css-contain/content-visibility/content-visibility-073.html
 fail css/css-contain/content-visibility/content-visibility-094.html
 fail css/css-contain/content-visibility/content-visibility-095.html
-fail css/css-contain/content-visibility/content-visibility-099.html
 fail css/css-contain/content-visibility/content-visibility-animation-and-scroll.html
 fail css/css-contain/content-visibility/content-visibility-auto-svg-text.html
 fail css/css-contain/content-visibility/content-visibility-canvas.html
@@ -883,8 +873,6 @@ fail css/css-flexbox/multiline-shrink-to-fit.html
 fail css/css-flexbox/overflow-auto-001.html
 fail css/css-flexbox/overflow-auto-005.html
 fail css/css-flexbox/percentage-heights-008.html
-fail css/css-flexbox/percentage-padding-003.html
-fail css/css-flexbox/percentage-padding-004.html
 fail css/css-flexbox/percentage-size-subitems-001.html
 fail css/css-flexbox/scrollbars-auto.html
 fail css/css-flexbox/scrollbars-no-margin.html
@@ -1069,10 +1057,7 @@ fail css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-lr-007.htm
 fail css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-rl-005.html
 fail css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-rl-006.html
 fail css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-rl-007.html
-fail css/css-grid/grid-definition/grid-auto-repeat-aspect-ratio-002.html
-fail css/css-grid/grid-definition/grid-auto-repeat-dynamic-001.html
 fail css/css-grid/grid-definition/grid-auto-repeat-dynamic-002.html
-fail css/css-grid/grid-definition/grid-auto-repeat-dynamic-003.html
 fail css/css-grid/grid-definition/grid-template-rows-fit-content-001.html
 fail css/css-grid/grid-item-percentage-quirk-001.html
 fail css/css-grid/grid-item-percentage-quirk-002.html
@@ -1194,7 +1179,6 @@ fail css/css-grid/grid-lanes/subgrid/grid-lanes-subgridded-to-grid/track-sizing/
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/baseline/row-grid-lanes-item-baseline-subgrid-002.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/column-subgrid-abs-pos-002.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/column/grid-lanes-subgrid-001a.html
-fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/column/independent-formatting-context.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/gap/column-subgrid-grid-gap-013.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/gap/column-subgrid-grid-gap-015.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/gap/row-subgrid-grid-gap-013.html
@@ -1205,7 +1189,6 @@ fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/line-names/ro
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/line-names/row-line-names-008.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/line-names/row-line-names-010.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/row-subgrid-abs-pos-002.html
-fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/row/independent-formatting-context.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/track-sizing/column-auto-placed-subgrid-inherited-tracks-001.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/track-sizing/column-auto-placed-subgrid-inherited-tracks-002.html
 fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/track-sizing/column-auto-placed-subgrid-inherited-tracks-003.html
@@ -1229,29 +1212,15 @@ fail css/css-grid/grid-lanes/subgrid/grid-subgridded-to-grid-lanes/track-sizing/
 fail css/css-grid/grid-lanes/tentative/intrinsic-sizing/grid-lanes-baseline-alignment-affects-intrinsic-size-002.html
 fail css/css-grid/grid-lanes/tentative/intrinsic-sizing/grid-lanes-baseline-alignment-affects-intrinsic-size-003.html
 fail css/css-grid/grid-lanes/tentative/intrinsic-sizing/grid-lanes-baseline-alignment-affects-intrinsic-size-005.html
-fail css/css-grid/grid-lanes/tentative/item-placement/column-fill-reverse-definite-size-001.html
-fail css/css-grid/grid-lanes/tentative/item-placement/column-fill-reverse-definite-size-002.html
-fail css/css-grid/grid-lanes/tentative/item-placement/column-fill-reverse-indefinite-size-001.html
-fail css/css-grid/grid-lanes/tentative/item-placement/column-fill-reverse-track-reverse-definite-size-001.html
-fail css/css-grid/grid-lanes/tentative/item-placement/column-fill-reverse-track-reverse-indefinite-size-001.html
 fail css/css-grid/grid-lanes/tentative/item-placement/column-reverse-dense-packing-001.html
 fail css/css-grid/grid-lanes/tentative/item-placement/column-reverse-dense-packing-multi-span-002.html
 fail css/css-grid/grid-lanes/tentative/item-placement/column-reverse-dense-packing-multi-span-006.html
-fail css/css-grid/grid-lanes/tentative/item-placement/row-fill-reverse-definite-size-001.html
-fail css/css-grid/grid-lanes/tentative/item-placement/row-fill-reverse-definite-size-002.html
-fail css/css-grid/grid-lanes/tentative/item-placement/row-fill-reverse-indefinite-size-001.html
-fail css/css-grid/grid-lanes/tentative/item-placement/row-fill-reverse-track-reverse-definite-size-001.html
-fail css/css-grid/grid-lanes/tentative/item-placement/row-fill-reverse-track-reverse-indefinite-size-001.html
 fail css/css-grid/grid-lanes/tentative/item-placement/row-reverse-dense-packing-001.html
 fail css/css-grid/grid-lanes/tentative/item-placement/row-reverse-dense-packing-multi-span-001.html
 fail css/css-grid/grid-lanes/tentative/item-placement/row-reverse-dense-packing-multi-span-002.html
-fail css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-004.html
-fail css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-006.html
 fail css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-021.html
 fail css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-022.html
 fail css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-026.html
-fail css/css-grid/grid-lanes/track-sizing/auto-repeat/intrinsic-auto-repeat/column-auto-repeat-auto-007.html
-fail css/css-grid/grid-lanes/track-sizing/auto-repeat/intrinsic-auto-repeat/column-auto-repeat-auto-008.html
 fail css/css-grid/grid-lanes/track-sizing/auto-repeat/intrinsic-auto-repeat/column-auto-repeat-auto-012.html
 fail css/css-grid/grid-lanes/track-sizing/auto-repeat/intrinsic-auto-repeat/column-auto-repeat-auto-017.html
 fail css/css-grid/grid-lanes/track-sizing/auto-repeat/intrinsic-auto-repeat/column-auto-repeat-auto-018.html
@@ -1269,8 +1238,6 @@ fail css/css-grid/grid-lanes/track-sizing/auto-repeat/row-auto-repeat-020.html
 fail css/css-grid/grid-lanes/track-sizing/auto-repeat/row-auto-repeat-024.html
 fail css/css-grid/grid-lanes/track-sizing/grid-lanes-fr-rows-indefinite-001.html
 fail css/css-grid/grid-model/grid-floats-no-intrude-002.html
-fail css/css-grid/grid-model/grid-item-first-line-001.html
-fail css/css-grid/grid-model/grid-item-first-line-002.html
 fail css/css-grid/grid-overflow-001.html
 fail css/css-grid/grid-with-dynamic-img.html
 fail css/css-grid/grid-with-orthogonal-child-within-flexbox.html
@@ -1284,7 +1251,6 @@ fail css/css-grid/stretch-grid-item-text-input-overflow.html
 fail css/css-grid/subgrid/abs-pos-002.html
 fail css/css-grid/subgrid/grid-gap-007.html
 fail css/css-grid/subgrid/grid-gap-008.html
-fail css/css-grid/subgrid/independent-formatting-context.html
 fail css/css-grid/subgrid/item-percentage-height-001.html
 fail css/css-grid/subgrid/line-names-005.html
 fail css/css-grid/subgrid/line-names-012.html
@@ -2478,24 +2444,9 @@ fail css/css-values/urls/referrer-policy/unsafe-url/url-image-referrer-policy-sa
 fail css/css-values/viewport-page-print.html
 fail css/css-values/viewport-units-scrollbars-auto-vhw-001.html
 fail css/css-values/viewport-units-writing-mode-font-size.html
-fail css/css-writing-modes/abs-pos-border-offset-003.html
 fail css/css-writing-modes/abs-pos-non-replaced-icb-vlr-033.xht
 fail css/css-writing-modes/abs-pos-non-replaced-icb-vrl-032.xht
-fail css/css-writing-modes/abs-pos-non-replaced-vlr-093.xht
-fail css/css-writing-modes/abs-pos-non-replaced-vlr-095.xht
-fail css/css-writing-modes/abs-pos-non-replaced-vlr-097.xht
-fail css/css-writing-modes/abs-pos-non-replaced-vrl-092.xht
-fail css/css-writing-modes/abs-pos-non-replaced-vrl-094.xht
-fail css/css-writing-modes/abs-pos-non-replaced-vrl-096.xht
 fail css/css-writing-modes/abs-pos-with-replaced-child.html
-fail css/css-writing-modes/available-size-001.html
-fail css/css-writing-modes/available-size-003.html
-fail css/css-writing-modes/available-size-005.html
-fail css/css-writing-modes/available-size-011.html
-fail css/css-writing-modes/available-size-012.html
-fail css/css-writing-modes/available-size-013.html
-fail css/css-writing-modes/available-size-014.html
-fail css/css-writing-modes/available-size-018.html
 fail css/css-writing-modes/available-size-020.html
 fail css/css-writing-modes/available-size-021.html
 fail css/css-writing-modes/available-size-022.html
@@ -2503,10 +2454,6 @@ fail css/css-writing-modes/available-size-023.html
 fail css/css-writing-modes/bidi-embed-005.html
 fail css/css-writing-modes/bidi-embed-006.html
 fail css/css-writing-modes/bidi-plaintext-br-001.html
-fail css/css-writing-modes/block-flow-direction-slr-058.xht
-fail css/css-writing-modes/block-flow-direction-srl-057.xht
-fail css/css-writing-modes/block-flow-direction-vlr-018.xht
-fail css/css-writing-modes/block-flow-direction-vrl-017.xht
 fail css/css-writing-modes/block-flow-direction-vrl-026.xht
 fail css/css-writing-modes/block-override-004.html
 fail css/css-writing-modes/block-override-isolate-004.html
@@ -2525,48 +2472,14 @@ fail css/css-writing-modes/ch-units-vrl-003.html
 fail css/css-writing-modes/ch-units-vrl-004.html
 fail css/css-writing-modes/ch-units-vrl-005.html
 fail css/css-writing-modes/ch-units-vrl-006.html
-fail css/css-writing-modes/ch-units-vrl-007.html
-fail css/css-writing-modes/ch-units-vrl-008.html
 fail css/css-writing-modes/different-block-flow-dir-001.xht
 fail css/css-writing-modes/different-block-flow-dir-002.xht
 fail css/css-writing-modes/direction-upright-001.html
 fail css/css-writing-modes/direction-upright-002.html
-fail css/css-writing-modes/dynamic-offset-rtl-002.html
-fail css/css-writing-modes/dynamic-offset-vrl-rtl-002.html
 fail css/css-writing-modes/forms/checkbox-appearance-native-vertical-lr-baseline.optional.html
 fail css/css-writing-modes/forms/checkbox-appearance-native-vertical-rl-baseline.optional.html
-fail css/css-writing-modes/forms/color-input-appearance-none-horizontal.optional.html
-fail css/css-writing-modes/forms/color-input-appearance-none-vertical.optional.html
-fail css/css-writing-modes/forms/meter-appearance-native-horizontal-rtl.optional.html
-fail css/css-writing-modes/forms/meter-appearance-native-horizontal.optional.html
-fail css/css-writing-modes/forms/meter-appearance-native-sideways-lr-rtl.optional.html
-fail css/css-writing-modes/forms/meter-appearance-native-sideways-lr.optional.html
-fail css/css-writing-modes/forms/meter-appearance-native-vertical-rtl.optional.html
-fail css/css-writing-modes/forms/meter-appearance-native-vertical.optional.html
-fail css/css-writing-modes/forms/progress-appearance-native-sideways-lr-rtl.optional.html
-fail css/css-writing-modes/forms/progress-appearance-native-sideways-lr.optional.html
-fail css/css-writing-modes/forms/progress-appearance-native-vertical-rtl.optional.html
-fail css/css-writing-modes/forms/progress-appearance-native-vertical.optional.html
-fail css/css-writing-modes/forms/progress-appearance-none-horizontal-rtl.optional.html
-fail css/css-writing-modes/forms/progress-appearance-none-horizontal.optional.html
-fail css/css-writing-modes/forms/progress-appearance-none-sideways-lr-rtl.optional.html
-fail css/css-writing-modes/forms/progress-appearance-none-sideways-lr.optional.html
-fail css/css-writing-modes/forms/progress-appearance-none-vertical-rtl.optional.html
-fail css/css-writing-modes/forms/progress-appearance-none-vertical.optional.html
 fail css/css-writing-modes/forms/radio-appearance-native-vertical-lr-baseline.optional.html
 fail css/css-writing-modes/forms/radio-appearance-native-vertical-rl-baseline.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-native-horizontal-rtl.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-native-sideways-lr-rtl.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-native-sideways-lr.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-native-vertical-rtl.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-none-horizontal-rtl.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-none-sideways-lr-rtl.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-none-sideways-lr.optional.html
-fail css/css-writing-modes/forms/range-input-appearance-none-vertical-rtl.optional.html
-fail css/css-writing-modes/line-box-direction-slr-056.xht
-fail css/css-writing-modes/line-box-direction-srl-055.xht
-fail css/css-writing-modes/line-box-direction-vlr-016.xht
-fail css/css-writing-modes/line-box-direction-vrl-015.xht
 fail css/css-writing-modes/logical-props-003.html
 fail css/css-writing-modes/logical-props-004.html
 fail css/css-writing-modes/normal-flow-overconstrained-vlr-003.xht
@@ -2575,12 +2488,6 @@ fail css/css-writing-modes/ortho-htb-alongside-vrl-floats-002.xht
 fail css/css-writing-modes/ortho-htb-alongside-vrl-floats-006.xht
 fail css/css-writing-modes/ortho-htb-alongside-vrl-floats-010.xht
 fail css/css-writing-modes/ortho-htb-alongside-vrl-floats-014.xht
-fail css/css-writing-modes/overconstrained-rel-pos-rtl-top-bottom-vlr-007.xht
-fail css/css-writing-modes/overconstrained-rel-pos-rtl-top-bottom-vrl-006.xht
-fail css/css-writing-modes/percent-padding-vlr-003.xht
-fail css/css-writing-modes/percent-padding-vlr-007.xht
-fail css/css-writing-modes/percent-padding-vrl-002.xht
-fail css/css-writing-modes/percent-padding-vrl-006.xht
 fail css/css-writing-modes/percentage-padding-in-shrink-to-fit.html
 fail css/css-writing-modes/sideways-inline-004.html
 fail css/css-writing-modes/sizing-orthog-htb-in-vlr-003.xht
@@ -2618,12 +2525,6 @@ fail css/css-writing-modes/sizing-orthog-vrl-in-htb-020.xht
 fail css/css-writing-modes/sizing-orthog-vrl-in-htb-021.xht
 fail css/css-writing-modes/slr-alongside-vlr-floats.html
 fail css/css-writing-modes/srl-alongside-vrl-floats.html
-fail css/css-writing-modes/table-cell-001.html
-fail css/css-writing-modes/table-cell-002.html
-fail css/css-writing-modes/table-cell-align-001.html
-fail css/css-writing-modes/table-cell-align-002.html
-fail css/css-writing-modes/table-cell-align-003.html
-fail css/css-writing-modes/table-cell-align-004.html
 fail css/css-writing-modes/table-cell-align-005.html
 fail css/css-writing-modes/table-cell-align-006.html
 fail css/css-writing-modes/table-cell-valign-001.html
@@ -2654,7 +2555,6 @@ fail css/css-writing-modes/text-combine-upright-value-digits4-001.html
 fail css/css-writing-modes/text-combine-upright-value-digits4-002.html
 fail css/css-writing-modes/text-shadow-orientation-upright-001.html
 fail css/css-writing-modes/text-shadow-sideways-001.html
-fail css/css-writing-modes/two-levels-of-orthogonal-flows-fixed.html
 fail css/css-writing-modes/two-levels-of-orthogonal-flows.html
 fail css/css-writing-modes/vertical-alignment-slr-041.xht
 fail css/css-writing-modes/vertical-alignment-srl-040.xht
@@ -2668,10 +2568,6 @@ fail css/css-writing-modes/wm-propagation-001.html
 fail css/css-writing-modes/wm-propagation-body-033.html
 fail css/css-writing-modes/wm-propagation-body-037.html
 fail css/css-writing-modes/wm-propagation-body-042.html
-fail css/css-writing-modes/wm-propagation-body-044.html
-fail css/css-writing-modes/wm-propagation-body-047.html
-fail css/css-writing-modes/wm-propagation-body-049.html
-fail css/css-writing-modes/wm-propagation-body-054.html
 fail css/filter-effects/animation/css-backdrop-filters-animation-displacement.html
 fail css/filter-effects/animation/css-filters-animation-opacity.html
 fail css/filter-effects/backdrop-filter-backdrop-root-backdrop-filter.html

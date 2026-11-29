@@ -158,8 +158,9 @@ pub(super) fn requests(b: &LayoutBox) -> (bool,bool) {
         return b.children.first().map_or((false,false),|inner| {let (columns,rows)=requests(inner);(rows,columns)});
     }
     // Layout and paint containment make the grid independent (CSS Contain
-    // §3.2/§3.4): a contained `subgrid` behaves as a standalone grid.
-    if b.formatting!=Formatting::Grid||b.style.contain_layout||b.style.contain_paint {return (false,false);}
+    // §3.2/§3.4): a contained `subgrid` behaves as a standalone grid. Size
+    // query containers have layout containment (CSS Conditional 5 §6.1).
+    if b.formatting!=Formatting::Grid||b.style.contain_layout||b.style.contain_paint||b.style.container_size||b.style.container_inline {return (false,false);}
     let requested=|list:&[TrackListItem]| matches!(list.first(),Some(TrackListItem::Subgrid{..}));
     (requested(&b.style.grid_template_columns),requested(&b.style.grid_template_rows))
 }
@@ -253,9 +254,9 @@ pub(super) fn local_names(spec:&[SubgridLineNames], count:usize)->Vec<Vec<String
     result.resize_with(count,Vec::new);result
 }
 
-pub(super) fn tracks(b:&LayoutBox,rows:bool,avail:Option<f32>,gap:f32)->TrackList {
+pub(super) fn tracks(b:&LayoutBox,rows:bool,avail:Option<f32>,gap:f32,cb:(Option<f32>,Option<f32>))->TrackList {
     let list=if rows {&b.style.grid_template_rows} else {&b.style.grid_template_columns};
-    let Some(inherited)=shared(b,rows) else {return super::expand_tracks_for(&b.style,rows,list,avail,gap);};
+    let Some(inherited)=shared(b,rows) else {return super::expand_tracks_for(&b.style,rows,list,avail,gap,cb);};
     let mut names=inherited.names.clone();
     let line_count=names.len();
     if let Some(TrackListItem::Subgrid{line_names})=list.first() {
@@ -652,7 +653,7 @@ mod tests {
     fn inherited_positions_keep_parent_lines_and_edge_layers_separate() {
         let parent=parent();let mut b=child();let mut saved=Vec::new();
         install(&mut b,Some(section(&parent,&[0.,150.],0,2,50.,true)),None,300.,&mut saved);
-        let list=tracks(&b,false,None,50.);
+        let list=tracks(&b,false,None,50.,(None,None));
         assert_eq!(positions(&list,50.,None,ContentDistribution::Center).0,[-10.,140.]);
         assert_eq!(gap(&b,false,300.),50.);
         let mut first=item(0,1);let mut last=item(1,2);
@@ -671,14 +672,14 @@ mod tests {
         item_edges(&b,&mut first,25.,0.);item_edges(&b,&mut last,25.,0.);
         assert_eq!((first.edges.margin.left,first.edges.margin.right),(10.,-12.5));
         assert_eq!((last.edges.margin.left,last.edges.margin.right),(-12.5,10.));
-        assert_eq!(positions(&tracks(&b,false,None,25.),25.,None,ContentDistribution::Stretch).0,[-10.,140.]);
+        assert_eq!(positions(&tracks(&b,false,None,25.,(None,None)),25.,None,ContentDistribution::Stretch).0,[-10.,140.]);
     }
 
     #[test]
     fn oversized_edges_do_not_truncate_parent_track_advance() {
         let parent=parent();let mut b=child();let mut style=(*b.style).clone();style.padding.left=Length::Px(155.);b.style=Rc::new(style);
         let mut saved=Vec::new();install(&mut b,Some(section(&parent,&[0.,150.],0,2,50.,true)),None,300.,&mut saved);
-        assert_eq!(positions(&tracks(&b,false,None,50.),50.,None,ContentDistribution::FlexStart).0,[-160.,-10.]);
+        assert_eq!(positions(&tracks(&b,false,None,50.,(None,None)),50.,None,ContentDistribution::FlexStart).0,[-160.,-10.]);
     }
 
     #[test]
@@ -709,7 +710,7 @@ mod tests {
             assert_eq!(standalone_space(&b,false,Some(130.)),GridSpace::Definite(130.));
             assert_eq!(standalone_space(&b,true,None),GridSpace::MaxContent,"the inherited axis itself is not standalone");
             // Propagation through another subgrid retains the source state.
-            let nested=tracks(&b,true,None,0.);
+            let nested=tracks(&b,true,None,0.,(None,None));
             let (starts,_)=positions(&nested,0.,None,ContentDistribution::FlexStart);
             let nested=section(&nested,&starts,0,1,0.,true);
             b.grid_rows=Some(nested);
@@ -794,7 +795,7 @@ mod tests {
     fn nested_sections_carry_the_ancestor_edge_layer_once() {
         let parent=parent();let mut outer=child();let mut saved=Vec::new();
         install(&mut outer,Some(section(&parent,&[0.,150.],0,2,50.,true)),None,300.,&mut saved);
-        let inherited=tracks(&outer,false,None,50.);
+        let inherited=tracks(&outer,false,None,50.,(None,None));
         let (positions,_)=positions(&inherited,50.,None,ContentDistribution::Center);
         let nested=section(&inherited,&positions,0,2,50.,true);
         let mut inner=child();let mut saved=Vec::new();install(&mut inner,Some(nested),None,300.,&mut saved);
@@ -815,7 +816,7 @@ mod tests {
         let parent=parent();let mut outer=child();let mut style=(*outer.style).clone();
         style.column_gap=Length::Px(20.);style.column_gap_normal=false;outer.style=Rc::new(style);
         let mut saved=Vec::new();install(&mut outer,Some(section(&parent,&[0.,150.],0,2,50.,true)),None,300.,&mut saved);
-        let list=tracks(&outer,false,None,20.);let (positions,_)=positions(&list,20.,None,ContentDistribution::Center);
+        let list=tracks(&outer,false,None,20.,(None,None));let (positions,_)=positions(&list,20.,None,ContentDistribution::Center);
         let mut inner=child();let mut saved=Vec::new();install(&mut inner,Some(section(&list,&positions,0,2,20.,true)),None,300.,&mut saved);
         assert_eq!(gap(&inner,false,300.),20.);
         let mut first=item(0,1);let mut last=item(1,2);item_edges(&inner,&mut first,20.,0.);item_edges(&inner,&mut last,20.,0.);
@@ -902,7 +903,7 @@ mod tests {
         let parent=parent();let mut b=child();let mut saved=Vec::new();
         install(&mut b,Some(section(&parent,&[0.,150.],0,2,50.,true)),None,300.,&mut saved);
         assert_eq!(largest_automatic_layer(&b,false,50.,1,&[0,1]),Some((10.,10.)));
-        let list=tracks(&b,false,None,50.);let mut hypothetical=item(1,2);
+        let list=tracks(&b,false,None,50.,(None,None));let mut hypothetical=item(1,2);
         hypothetical.edges.margin.left=10.;hypothetical.edges.margin.right=10.;
         let source=sizing_section(&list,1,2,50.,true);
         let AxisInheritance::Tracks(axis)=item_layer_source(source,&hypothetical,&ComputedStyle::initial(),false,0.) else {panic!("missing source")};

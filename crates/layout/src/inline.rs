@@ -811,6 +811,21 @@ impl<'a> Layouter<'a> {
             strut.above = half;
             strut.below = half;
         }
+        // `::first-line` with its own line height or font: the first line's
+        // strut is that of the pseudo-element (CSS Pseudo 4 §2.1).
+        let mut later_strut = None;
+        if let Some(fl) = b.node.filter(|_| self.ctx.styles.any_first_line).and_then(|n| self.ctx.styles.pseudo(n, rabbithole_css::PseudoElement::FirstLine)) {
+            if fl.line_height != cstyle.line_height || fl.font_size != cstyle.font_size || fl.line_height_tight != cstyle.line_height_tight {
+                let fl = fl.clone();
+                let mut first = self.text_metrics(&fl);
+                if cstyle.central_baseline() {
+                    let half = (first.above + first.below) / 2.0;
+                    first.above = half;
+                    first.below = half;
+                }
+                later_strut = Some(std::mem::replace(&mut strut, first));
+            }
+        }
         let indent = cstyle.text_indent.resolve_or_zero(cb.width);
         let clips = cstyle.overflow_x.clips() || cstyle.overflow_y.clips();
         let ellipsis = cstyle.text_overflow != TextOverflow::Clip && clips;
@@ -865,6 +880,7 @@ impl<'a> Layouter<'a> {
                 content_w: cb.width,
                 cb_h: cb.height,
                 strut,
+                later_strut,
                 lines: &mut lines,
                 cur: Line::default(),
                 pending_floats: Vec::new(),
@@ -1059,6 +1075,9 @@ struct InlineLayout<'l, 'a> {
     content_w: f32,
     cb_h: Option<f32>,
     strut: TextMetrics,
+    /// The block's own strut, after a first line with a `::first-line`
+    /// strut.
+    later_strut: Option<TextMetrics>,
     lines: &'l mut Vec<LineBox>,
     cur: Line,
     pending_floats: Vec<usize>,
@@ -3222,6 +3241,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             fragments,
         });
         self.first_line = false;
+        if let Some(s) = self.later_strut.take() {
+            self.strut = s;
+        }
         self.after_forced = forced;
         if forced {
             self.group += 1;
