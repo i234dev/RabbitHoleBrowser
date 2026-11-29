@@ -1425,6 +1425,9 @@ fn set_phase_target(realm: &mut Realm, eid: ObjectId, phase: u8, current: Value,
 fn run_inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, eid: ObjectId, ty: &str) -> bool {
     let ev = Value::Object(eid);
     let Some(h) = inline_handler(realm, key, current, ty) else { return false };
+    if crate::agent::multi_realm(realm) && crate::agent::callback_inactive(realm, &h) {
+        return false;
+    }
     // Each listener of a top-level dispatch is a watchdog task of its own.
     realm.begin_task();
     let r = realm.call(h, current.clone(), &[ev]);
@@ -1481,13 +1484,8 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             ran |= run_inline_handler(realm, key, current, eid, ty);
             continue;
         }
-        if shared {
-            if let V::Object(f) = l.callback.v() {
-                let r = realm.function_realm(f).unwrap_or(realm.current_realm);
-                if r != realm.current_realm && !crate::agent::realm_fully_active(realm, r) {
-                    continue;
-                }
-            }
+        if shared && crate::agent::callback_inactive(realm, &l.callback) {
+            continue;
         }
         if l.once {
             remove_listener(realm, key, ty, &l.callback, l.capture);

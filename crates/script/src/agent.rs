@@ -207,6 +207,40 @@ fn around_foreign_native(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> 
     }
 }
 
+/// The realm an object was created in, as far as it can be told: a
+/// function's own realm, else the realm whose `Object.prototype` or
+/// `Function.prototype` its prototype chain reaches (the running realm
+/// when neither tells).
+pub(crate) fn object_realm(realm: &mut Realm, mut o: rabbithole_js::ObjectId) -> u16 {
+    if realm.obj(o).is_callable() {
+        if let Ok(r) = realm.function_realm(o) {
+            return r;
+        }
+    }
+    for _ in 0..10_000 {
+        for r in 0..realm.realm_count() as u16 {
+            let i = realm.realm_intrinsics(r);
+            if i.object_proto == o || i.function_proto == o {
+                return r;
+            }
+        }
+        match realm.obj(o).proto {
+            Some(p) => o = p,
+            None => break,
+        }
+    }
+    realm.current_realm
+}
+
+/// Is the callback object `v` of a realm whose document is no longer fully
+/// active (WebIDL "call a user object's operation" / "invoke a callback
+/// function" do nothing then)? Only asked with several realms.
+pub(crate) fn callback_inactive(realm: &mut Realm, v: &Value) -> bool {
+    let rabbithole_js::V::Object(o) = v.v() else { return false };
+    let r = object_realm(realm, o);
+    r != realm.current_realm && !realm_fully_active(realm, r)
+}
+
 /// Is the document of realm `index` fully active (still the document of
 /// a frame whose element is in its parent's document)?
 pub(crate) fn realm_fully_active(realm: &Realm, index: u16) -> bool {
