@@ -17,6 +17,7 @@ mod editing;
 mod feeds;
 mod focus;
 mod font_scopes;
+mod keyboard_scroll;
 mod popups;
 mod selection;
 mod service_workers;

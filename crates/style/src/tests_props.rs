@@ -1250,3 +1250,14 @@ fn outline_offset_inset_is_minus_the_outline_width() {
     let s = one("outline: 5px solid; outline-offset: inset; outline-offset: 2px");
     assert_eq!(s.used_outline_offset(), 2.0);
 }
+
+#[test]
+fn overscroll_and_scroll_behavior_are_computed() {
+    let s = one("overscroll-behavior: contain none; scroll-behavior: smooth");
+    assert_eq!((s.overscroll_x, s.overscroll_y, s.scroll_smooth), (Overscroll::Contain, Overscroll::None, true));
+    let s = one("overscroll-behavior: none; overscroll-behavior-x: auto");
+    assert_eq!((s.overscroll_x, s.overscroll_y), (Overscroll::Auto, Overscroll::None));
+    let (doc, tree) = styled("<div><p>x</p></div>", "div {overscroll-behavior-y: contain; scroll-behavior: smooth}");
+    assert_eq!(style_of(&doc, &tree, "p").overscroll_y, Overscroll::Auto);
+    assert!(!style_of(&doc, &tree, "p").scroll_smooth);
+}

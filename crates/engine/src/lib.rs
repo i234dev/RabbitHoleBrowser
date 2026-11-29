@@ -18,6 +18,7 @@ mod service_worker_navigation;
 pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
+pub mod keyscroll;
 pub mod pointer;
 mod resources;
 mod present;
@@ -1346,6 +1347,9 @@ pub struct Page {
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
+    /// Smooth keyboard scrolls in progress and when the next step is due.
+    pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
+    pub(crate) scroll_animation_due: f64,
     /// The scroll anchor selected in the last clean layout (CSS Scroll
     /// Anchoring), invalidated when the page scrolls.
     pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
@@ -1695,6 +1699,8 @@ impl Engine {
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
+            scroll_animations: Vec::new(),
+            scroll_animation_due: 0.0,
             scroll_anchor: None,
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,

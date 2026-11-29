@@ -33,7 +33,6 @@ const SCRIPT_SLICE: Duration = Duration::from_millis(50);
 const IDLE_GC_STEP: Duration = Duration::from_millis(4);
 /// Pointer travel (device px) that turns a press into a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
-const LINE_SCROLL: f32 = 40.0;
 /// Minimum interval between `scroll` events (one per frame).
 const SCROLL_EVENT_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -186,6 +185,10 @@ struct Worker {
     inspect: Option<NodeId>,
     sent_hover: (&'static str, Option<Url>),
     sent_state: PageState,
+    /// Whether keyboard scrolling starts in an inner scroller, for the
+    /// (scroll target, layout generation) it was computed for.
+    inner_scroll_target: bool,
+    inner_scroll_key: Option<(Option<NodeId>, u64)>,
     sent_title: String,
     sent_favicon: usize,
     /// Handles the cookie-consent dialog of the current page.
@@ -244,6 +247,8 @@ impl Worker {
             inspect: None,
             sent_hover: ("default", None),
             sent_state: PageState::default(),
+            inner_scroll_target: false,
+            inner_scroll_key: None,
             sent_title: String::new(),
             sent_favicon: 0,
             consent: None,
@@ -418,10 +423,16 @@ impl Worker {
         let images_loading = page.images_in_flight() > 0;
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
         let (wheel_listeners, wheel_blocking) = self.engine.wheel_listeners(page);
+        let key = (page.pointer.scroll_target, page.incr.generation());
+        if self.inner_scroll_key != Some(key) {
+            self.inner_scroll_key = Some(key);
+            self.inner_scroll_target = page.keyboard_scroll_target_is_inner();
+        }
         if !lines.is_empty() {
             self.send(FromContent::Console(lines));
         }
-        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some(), has_selection: self.has_selection(), wheel_listeners, wheel_blocking };
+        let inner_scroll_target = self.inner_scroll_target;
+        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some(), has_selection: self.has_selection(), wheel_listeners, wheel_blocking, inner_scroll_target };
         if state != self.sent_state {
             self.sent_state = state;
             self.send(FromContent::State(state));
@@ -1130,11 +1141,6 @@ impl Worker {
         self.scroll = (x, y);
         self.dirty = true;
         self.send(FromContent::ScrollTo { x, y });
-    }
-
-    fn scroll_by(&mut self, dx: f32, dy: f32) {
-        let (x, y) = self.scroll;
-        self.set_scroll(x + dx, y + dy);
     }
 
     /// Ensure a document rect is visible (vertically).
@@ -2274,11 +2280,18 @@ impl Worker {
         self.dirty = true;
     }
 
+    /// Keyboard scrolling (the engine picks the scroll target: focused
+    /// or last pressed element, its scroll containers, the viewport).
+    fn key_scroll(&mut self, k: &KeyInput) {
+        let (key, mods) = (k.key.clone(), k.mods);
+        if self.page_op(|engine, page| engine.keyboard_scroll(page, &key, mods)).unwrap_or(false) {
+            self.dirty = true;
+        }
+    }
+
     fn page_key(&mut self, k: &KeyInput) {
         let ctrl = k.mods.ctrl || k.mods.meta;
         let shift = k.mods.shift;
-        let vh = self.view.viewport.height;
-        let page_step = (vh - LINE_SCROLL).max(LINE_SCROLL);
         // Shift+arrows extend the document selection by characters (or
         // words with Ctrl), like caret browsing.
         if shift && matches!(k.key.as_str(), "ArrowLeft" | "ArrowRight") {
@@ -2291,22 +2304,15 @@ impl Worker {
             }
         }
         match k.key.as_str() {
-            "ArrowDown" => self.scroll_by(0.0, LINE_SCROLL),
-            "ArrowUp" => self.scroll_by(0.0, -LINE_SCROLL),
-            "ArrowLeft" => self.scroll_by(-LINE_SCROLL, 0.0),
-            "ArrowRight" => self.scroll_by(LINE_SCROLL, 0.0),
-            "PageDown" => self.scroll_by(0.0, page_step),
-            "PageUp" => self.scroll_by(0.0, -page_step),
+            "ArrowDown" | "ArrowUp" | "ArrowLeft" | "ArrowRight" | "PageDown" | "PageUp" | "Home" | "End" => self.key_scroll(k),
             " " => {
                 let focused_checkbox = self.focus.filter(|&n| self.page.as_ref().map(|p| matches!(p.control_kind(n), ControlKind::Checkbox | ControlKind::Radio)).unwrap_or(false));
                 if let Some(n) = focused_checkbox {
                     self.toggle_control_with_events(n);
                 } else {
-                    self.scroll_by(0.0, if shift { -page_step } else { page_step });
+                    self.key_scroll(k);
                 }
             }
-            "Home" => self.set_scroll(0.0, 0.0),
-            "End" => self.set_scroll(0.0, f32::MAX),
             "Backspace" => self.send(FromContent::History(if shift { 1 } else { -1 })),
             "Tab" => self.focus_next(!shift),
             "Enter" => {

@@ -1440,6 +1440,15 @@ pub enum TextDecorationStyle {
     Wavy,
 }
 
+/// `overscroll-behavior` on one axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overscroll {
+    #[default]
+    Auto,
+    Contain,
+    None,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerEvents {
     Auto,
@@ -1982,6 +1991,12 @@ pub struct ComputedStyle {
     /// `overflow-anchor: none`: the box and its contents are never chosen
     /// as a scroll anchor.
     pub overflow_anchor_none: bool,
+    /// `overscroll-behavior-x` / `-y` (physical axes; the logical
+    /// longhands map to them for horizontal writing modes).
+    pub overscroll_x: Overscroll,
+    pub overscroll_y: Overscroll,
+    /// `scroll-behavior: smooth`.
+    pub scroll_smooth: bool,
     /// `contain`: paint / layout / size containment.
     pub contain_paint: bool,
     pub contain_layout: bool,
@@ -2303,6 +2318,9 @@ impl ComputedStyle {
             content_visibility_hidden: false,
             cv_contain: 0,
             overflow_anchor_none: false,
+            overscroll_x: Overscroll::Auto,
+            overscroll_y: Overscroll::Auto,
+            scroll_smooth: false,
             contain_paint: false,
             contain_layout: false,
             contain_size: false,
