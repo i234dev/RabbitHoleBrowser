@@ -7110,10 +7110,15 @@ commands["delete"] = {
             getSelection().collapse(node, offset);
             getActiveRange().setEnd(node, offset);
 
-            // "Call extend(node, offset − 1) on the context object's
-            // Selection."
-            getSelection().extend(node, offset - 1);
-            getActiveRange().setStart(node, offset - 1);
+            // Backspace over a supplementary character removes both
+            // UTF-16 code units. Element offsets still count children.
+            var previous = offset - 1;
+            if (node.nodeType == Node.TEXT_NODE && offset >= 2
+            && node.data.codePointAt(offset - 2) > 0xffff) {
+                previous--;
+            }
+            getSelection().extend(node, previous);
+            getActiveRange().setStart(node, previous);
 
             // "Delete the selection."
             deleteSelection();
@@ -7742,8 +7747,8 @@ commands.forwarddelete = {
         // "If node is a Text node and offset is not node's length:"
         if (node.nodeType == Node.TEXT_NODE
         && offset != getNodeLength(node)) {
-            // "Let end offset be offset plus one."
-            var endOffset = offset + 1;
+            // Delete one code point, including a surrogate pair.
+            var endOffset = offset + (node.data.codePointAt(offset) > 0xffff ? 2 : 1);
 
             // "While end offset is not node's length and the end offsetth
             // element of node's data has general category M when interpreted
