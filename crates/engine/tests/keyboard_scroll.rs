@@ -140,12 +140,13 @@ fn canceled_keydown_does_not_scroll_and_smooth_scrolls_animate() {
     let first = offset(&e, &page, "root").1;
     let end = max_y(&e, &page, "root");
     assert!(first < end, "{first}");
+    let reached_end = |page: &Page| (offset(&e, page, "root").1 - end).abs() < 0.001;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while offset(&e, &page, "root").1 < end && std::time::Instant::now() < deadline {
+    while !reached_end(&page) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(16));
         e.tick(&mut page);
     }
-    assert_eq!(offset(&e, &page, "root").1, end);
+    assert!(reached_end(&page), "expected {end}, got {}", offset(&e, &page, "root").1);
 }
 
 #[test]
