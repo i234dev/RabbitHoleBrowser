@@ -74,6 +74,19 @@ fn arithmetic() {
 }
 
 #[test]
+fn moved_numbers_at_join_points() {
+    // `c` takes `a + b` on one path and `b` on the other: after the join,
+    // the two slots must not be read from one register (AArch64 number
+    // cache), and later writes to either must not show through the other.
+    check(
+        "function f(a, b) { var c = (a + b) || b; b++; return [b, c] }
+         function g(a, b) { var c = b; if (a) c = a * 2; c += 1; return [b, c] }
+         var r = []; for (var i = 0; i < 30; i++) r.push(f(i, i * 1.5), g(i & 1, i)); String(r.slice(-4))",
+        "43,70,28,29,44.5,72.5,29,3",
+    );
+}
+
+#[test]
 fn nan_canonicalization() {
     // Float64Array exposes arbitrary NaN payloads; arithmetic on them must
     // never produce a bit pattern in the tag space.

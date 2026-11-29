@@ -1,14 +1,14 @@
 //! Interpreter micro-benchmarks: `cargo run --release -p rabbithole-js --example perf [filter]`
 //!
 //! Every case runs in a fresh realm; the best of three runs is reported.
-//! On Linux the thread CPU time is measured (robust on a loaded machine);
-//! elsewhere wall-clock time.
+//! On Linux and macOS the thread CPU time is measured (robust on a loaded
+//! machine); elsewhere wall-clock time.
 #[global_allocator]
 static ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
 
 use rabbithole_js::Realm;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn now_ms() -> f64 {
     #[repr(C)]
     struct Timespec {
@@ -20,11 +20,12 @@ fn now_ms() -> f64 {
     }
     let mut t = Timespec { sec: 0, nsec: 0 };
     // CLOCK_THREAD_CPUTIME_ID
-    unsafe { clock_gettime(3, &mut t) };
+    let clock = if cfg!(target_os = "macos") { 16 } else { 3 };
+    unsafe { clock_gettime(clock, &mut t) };
     t.sec as f64 * 1000.0 + t.nsec as f64 / 1e6
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn now_ms() -> f64 {
     thread_local!(static START: std::time::Instant = std::time::Instant::now());
     START.with(|s| s.elapsed().as_secs_f64() * 1000.0)
