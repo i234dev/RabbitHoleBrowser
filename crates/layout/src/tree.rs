@@ -1149,10 +1149,9 @@ impl LayoutTree {
     /// needs a rebuild (fixed backgrounds).
     pub fn depends_on_page_scroll(&self) -> bool {
         fn walk(b: &LayoutBox) -> bool {
-            if b.style.background_layers.iter().any(|l| l.fixed) {
-                return true;
-            }
-            b.children.iter().any(walk)
+            b.style.background_layers.iter().any(|l| l.fixed)
+                || b.items.iter().any(|item| matches!(item, InlineItem::Open { style, .. } if style.background_layers.iter().any(|l| l.fixed)))
+                || b.children.iter().any(walk)
         }
         walk(&self.root)
     }

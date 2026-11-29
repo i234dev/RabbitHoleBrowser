@@ -575,6 +575,10 @@ impl Engine {
         if damaged || incr.layout_full || !incr.box_dirty.is_empty() {
             incr.layout_dirty = true;
             incr.dl_dirty = true;
+        } else if page.doc.selection().is_some_and(|selection| !selection.is_collapsed()) || !page.doc.custom_highlights().is_empty() {
+            // Highlight pseudo styles are resolved at paint time and can
+            // change even when the restyle leaves element styles identical.
+            incr.dl_dirty = true;
         }
         let uses_unloaded = std::mem::take(&mut page.incr.uses_unloaded_family);
         self.load_added_fonts(page, uses_unloaded);
