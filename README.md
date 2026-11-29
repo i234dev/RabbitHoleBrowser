@@ -35,7 +35,9 @@ See the [JIT design and status](docs/jit-design.md).
 Version 0.2.56 also adds keyboard scrolling, improves grid and orthogonal layout,
 and narrows restyles after changes to selectors and web fonts. Stylesheets and
 fonts requested during page load are available to load-time scripts. Requests
-after the load event can finish in the background.
+after the load event can finish in the background. CSS reftests reach 17,066
+of 19,627. The full Speedometer 3.1 run measured 0.992× versus the previous release on the same machine.
+[Measurement](docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
 
 Version 0.2.55 makes layout independent of its history: incremental results
 match a full recomputation on 12 public sites while hovering and scrolling
@@ -326,16 +328,16 @@ CSSOM, and bounded legacy frameset geometry. Directed visual checks passed
 
 | Suite | Result | Notes |
 |---|---|---|
-| **test262** (ECMAScript) | **99.90 %** (46,017 / 46,064 run) | 2026-11-18, 0.1.34 JavaScript code `fe3d71e`, JIT on, 8 workers, profile ci; **99.93 % excluding Intl**, ECMA-402 98.6 %; multi-agent `Atomics` and `Intl.NumberFormat` v3 tests included; [measurement](docs/benchmarks/test262-2026-11-18-v0.1.34.md) and `crates/js/tests/test262_baseline.txt` |
+| **test262** (ECMAScript) | **99.99 %** (46,060 / 46,064 run) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT; 1,200 / 1,200 eligible Intl cases. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | **WPT testharness** (web APIs: DOM, HTML, Encoding, Fetch, WebCrypto, editing, CSSOM, …) | **91.7 %** (1,943,677 / 2,118,802 subtests, 38,226 pages) | 2026-11-27, 0.2.50 engine `ea1b94b4`, WPT `831baf28`, natively discovered browser pages (1,946 wptserve variants not run); 0.2.48 had 89.8 % of 1,757,131 (pages that now complete add subtests), 0.2.45 87.4 % and 0.1.44 44.0 %; [measurement](docs/benchmarks/wpt-2026-11-27-v0.2.50.md) and `tools/wpt/` |
-| **WPT CSS reftests** (pixel comparison) | **85.9 %** (16,853 / 19,627) | 2026-11-28, 0.2.55 source `87f2df61` (0.2.54: 16,844); color 98.7 %, box 95.2 %, transforms 95.0 %, CSS2 94.1 %, css-ui 95.4 %, images 91.3 %, flexbox 86.6 %, grid 84.4 %; any-match rule for multiple references; [measurement](docs/benchmarks/css-2026-11-28-v0.2.54.md) and `crates/engine/tests/wpt-css-baseline.txt` |
-| **WebAssembly spec testsuite** | **99.99 %** (66,747 / 66,757) | every proposal at 100 % except two outdated threads/descriptor cases |
-| html5lib tree construction | 1,935 / 1,945 | |
-| WHATWG URL tests | 899 / 899 (+ 278 / 278 setters) | |
-| Acid2 | **0 pixels** different from the reference | |
-| Acid3 | 96 / 100 | |
+| **WPT CSS reftests** (pixel comparison) | **87.0 %** (17,066 / 19,627) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`, 8 workers with automatic mouse actions. CSS Box, CSS Color and Selectors pass every reftest in their directories. [Measurement](docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md) |
+| **WebAssembly spec testsuite** | **100 %** (66,757 / 66,757) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, corpus `92a3d806`, profile ci, `spec_full`. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+| html5lib tree construction | 1,945 / 1,945 | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`; 1,939 parser cases and 6 with script execution. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+| WHATWG URL tests | 899 / 899 (+ 278 / 278 setters) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`, profile ci. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+| Acid2 | **0 pixels** different from the reference | 2026-11-29, 0.2.56 candidate `51dc6a1c`, committed fixtures, both JIT modes, profile ci. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+| Acid3 | 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`, numbered testharness cases. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | Framework suite (React 18/19, Vue 3, Svelte 5, Lit 3, Preact, Solid, Alpine, htmx, jQuery) | 66 / 66 in both modes | functional DOM/input checks on 2026-11-14 (Europe/Madrid), v0.1.11 source `b88c8ff`, WSL2/Linux x86-64; JIT off/on with threshold 0 and incremental-GC stress, profile ci; [measurement](docs/benchmarks/frameworks-2026-11-14-v0.1.11.json), not a timing benchmark |
-| Speedometer 3.1 | **3.141** with the JIT (default); 3.103 without (mean scores) | 2026-11-18, v0.1.28 source `fb184d8`; 8 runs/mode, 20 workloads × 3 iterations, headless release/Rust 1.99.1, i7-12700H/WSL2 x86-64/CPU 0; on 0.1.18 the same setup gave 2.102 / 2.082. [Record and scope](docs/benchmarks/speedometer-2026-11-18-v0.1.28.md) |
+| Speedometer 3.1 | **0.992×** vs published 0.2.55 (median, 1 of 8 pairs) | 2026-11-29, candidate `51dc6a1c`, corpus `1386415be8fe`; 8 alternating pairs, 20 workloads × 3 iterations, aligned headless release, default JIT, i7-12700H/WSL2 x86-64/CPU 8. [Measurement](docs/benchmarks/speedometer-2026-11-29-v0.2.56.md) |
 | JavaScript microbenchmarks | 27 cases, 432 observations | 2026-11-15, same v0.1.18 source and release/CPU conditions; individual medians/ranges, no aggregate speedup. `array_map` is **0.990×**. [All cases](docs/benchmarks/performance-2026-11-15-v0.1.18.md#individual-javascript-microbenchmarks) |
 | Directed CSS pixel controls | 33 / 33 | 2026-11-15, bootstrap source `37cb93d`, profile ci; CSS code identical to final 0.1.18. 31 WPT cases and 2 local controls; no fresh global CSS/WPT percentage. [Scope](docs/benchmarks/performance-2026-11-15-v0.1.18.md#directed-css-controls) |
 
