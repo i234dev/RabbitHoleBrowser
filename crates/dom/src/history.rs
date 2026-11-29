@@ -309,20 +309,38 @@ impl Document {
         }
     }
 
-    pub fn can_replay_edit(&self, host: NodeId, redo: bool) -> bool {
-        let Some(s) = &self.history.stacks else { return false };
-        let stack = if redo { &s.redo } else { &s.undo };
-        stack.back().is_some_and(|e| e.host == host && self.is_connected(host)) && self.history.pending.is_none()
+    fn history_entry(&self, redo: bool) -> Option<(usize, &Entry)> {
+        if self.history.pending.is_some() {
+            return None;
+        }
+        let stacks = self.history.stacks.as_ref()?;
+        let stack = if redo { &stacks.redo } else { &stacks.undo };
+        stack.iter().enumerate().rev().find_map(|(i, entry)| {
+            self.is_connected(entry.host).then_some((i, entry.as_ref()))
+        })
+    }
+
+    /// The latest connected editing target in document order of operations,
+    /// with its transaction epoch to recheck after a cancellable event.
+    pub fn edit_history_step(&self, redo: bool) -> Option<(NodeId, u64)> {
+        self.history_entry(redo).map(|(_, entry)| (entry.host, entry.epoch))
+    }
+
+    #[cfg(test)]
+    fn can_replay_edit(&self, host: NodeId, redo: bool) -> bool {
+        self.edit_history_step(redo).is_some_and(|(node, _)| node == host)
     }
 
     /// Validate every operation before applying the first one. The bindings
     /// publish observer records between steps without holding a DOM borrow.
     pub fn prepare_edit_replay(&mut self, host: NodeId, redo: bool) -> Option<EditReplay> {
-        if !self.can_replay_edit(host, redo) {
+        let (index, entry) = self.history_entry(redo)?;
+        if entry.host != host {
             return None;
         }
         let stacks = self.history.stacks.as_mut()?;
         let stack = if redo { &mut stacks.redo } else { &mut stacks.undo };
+        stack.truncate(index + 1);
         let entry = stack.pop_back()?;
         let mut scratch = Preflight::default();
         let valid = (0..entry.changes.len()).all(|i| {

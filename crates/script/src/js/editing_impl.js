@@ -1115,11 +1115,18 @@
     if (!host || host !== editingHost(range.endContainer)) return null;
     return { sel, range, host };
   }
+  function historyTarget(doc, redo) {
+    const host = N.editingHistory(doc, 'target', redo);
+    if (!host) return null;
+    if (host.localName === 'input' || host.localName === 'textarea') {
+      return host.selectionStart !== null && !host.readOnly && !host.matches(':disabled') ? host : null;
+    }
+    return editingHost(host) === host ? host : null;
+  }
   function enabled(cmd, t) {
     if (preferences.has(cmd)) return !t?.control || t.control.isContentEditable;
     if (cmd === 'selectall') return true;
     if (!t) return false;
-    if (cmd === 'undo' || cmd === 'redo') return N.editingHistory(t.control || t.host, 'canReplay', cmd === 'redo');
     if (cmd === 'copy' || cmd === 'cut') return t.control ? t.control.type !== 'password' &&
       t.control.selectionStart !== t.control.selectionEnd : !t.range.collapsed;
     if (textCommands.has(cmd) || cmd === 'inserthtml') return true;
@@ -1646,13 +1653,14 @@
     }
   }
   function execute(doc, state, cmd, value) {
-    const t = target(doc), host = t?.control || t?.host;
     if (cmd === 'undo' || cmd === 'redo') {
+      const host = historyTarget(doc, cmd === 'redo');
       if (!host || !N.editingHistory(host, 'replay', cmd === 'redo')) return false;
       state.typing = null;
       input(host, cmd === 'undo' ? 'historyUndo' : 'historyRedo');
       return true;
     }
+    const t = target(doc), host = t?.control || t?.host;
     if (!host || cmd === 'copy' || cmd === 'cut') return perform(doc, state, cmd, value, t);
     if (preferences.has(cmd) || cmd === 'selectall') {
       N.editingHistory(host, 'break');
@@ -2247,6 +2255,7 @@
     queryCommandEnabled(name) {
       context(this);
       const cmd = command(name, arguments.length);
+      if (cmd === 'undo' || cmd === 'redo') return !!historyTarget(this, cmd === 'redo');
       return supported(cmd) && enabled(cmd, target(this));
     },
     queryCommandState(name) {
