@@ -273,7 +273,7 @@ fn has_unknown(sel: &crate::selector::Selector) -> bool {
 fn selector_supported(toks: &[Token]) -> bool {
     let mut p = SelectorParser::new(toks);
     match p.parse_list() {
-        Some(list) => list.len() == 1 && !list.iter().any(has_unknown),
+        Some(list) => list.len() == 1 && !list.iter().any(|s| has_unknown(s) || crate::selector::has_invalid_after_part(s)),
         None => false,
     }
 }

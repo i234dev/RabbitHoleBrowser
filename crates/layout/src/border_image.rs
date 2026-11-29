@@ -22,7 +22,7 @@ pub(crate) fn paint_border_image(list: &mut DisplayList, geom: &BoxGeometry, bi:
     let pixelated = style.image_rendering_pixelated;
     let source = match &bi.source {
         BackgroundImage::None => return false,
-        BackgroundImage::Url(u) => match images.get(u) {
+        BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => match images.get(u) {
             Some(img) if !img.broken => Source::Raster(crate::background::oriented(img, style)),
             _ => return false,
         },

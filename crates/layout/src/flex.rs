@@ -80,6 +80,16 @@ impl ItemEdges {
 /// Resolve a size property (`width`/`height`/`min-*`/`max-*`) to an inner
 /// (content-box) size in px. `avail` is the containing block size in that
 /// axis (None = indefinite: percentages behave as `auto`).
+/// The passes of a flex layout with `visibility: collapse` items (§9.4
+/// step 8).
+enum CollapsePass<'a> {
+    None,
+    /// The first pass: collects (child, strut size) of the collapsed items.
+    Measure(&'a mut Vec<(usize, f32)>),
+    /// The second pass, without the collapsed items.
+    Struts(&'a [(usize, f32)]),
+}
+
 pub(crate) fn resolve_size(l: Length, avail: Option<f32>, border_box: bool, pb: f32) -> Option<f32> {
     let v = match l {
         Length::Px(v) => v,
@@ -217,6 +227,21 @@ pub(crate) fn is_scroll_container(style: &ComputedStyle) -> bool {
 impl<'a> Layouter<'a> {
     /// Lay out the flex items of `b`; returns the content height.
     pub(crate) fn layout_flex(&mut self, b: &mut LayoutBox, cb: &Cb) -> f32 {
+        if !b.children.iter().any(|c| c.style.visibility_collapse && c.flow != Flow::Absolute) {
+            return self.layout_flex_pass(b, cb, &mut CollapsePass::None);
+        }
+        // §9.4 step 8 (visibility: collapse): lay out once to learn the
+        // cross size of each collapsed item's line, its strut, then again
+        // without the collapsed items, whose lines are at least as tall as
+        // their struts.
+        let limits = self.flex_limits;
+        let mut struts = Vec::new();
+        self.layout_flex_pass(b, cb, &mut CollapsePass::Measure(&mut struts));
+        self.flex_limits = limits;
+        self.layout_flex_pass(b, cb, &mut CollapsePass::Struts(&struts))
+    }
+
+    fn layout_flex_pass(&mut self, b: &mut LayoutBox, cb: &Cb, pass: &mut CollapsePass) -> f32 {
         // Items pulled over each other by negative margins paint
         // atomically, like inline blocks (CSS Flexbox §5).
         b.grid_items_overlap = crate::grid::negative_item_margins(b);
@@ -274,6 +299,10 @@ impl<'a> Layouter<'a> {
                 Flow::Absolute => {
                     c.static_pos = (content_x, content_y);
                     c.static_align = None;
+                }
+                // Collapsed items are left out of the second pass.
+                _ if c.style.visibility_collapse && matches!(pass, CollapsePass::Struts(_)) => {
+                    c.translate(content_x - c.rect.x, content_y - c.rect.y);
                 }
                 _ => order.push((c.style.order, i)),
             }
@@ -402,6 +431,22 @@ impl<'a> Layouter<'a> {
             line_metrics.push([lc, max_asc, last_below]);
         }
 
+        // A line holding a collapsed item is at least as tall as its strut.
+        // (A collapsed item has no main size: it joins the line of the
+        // item before it.)
+        if let CollapsePass::Struts(struts) = pass {
+            let mut full: Vec<(i32, usize)> = b.children.iter().enumerate().filter(|(_, c)| c.flow != Flow::Absolute).map(|(i, c)| (c.style.order, i)).collect();
+            full.sort_by_key(|&(o, i)| (o, i));
+            for &(s, size) in struts.iter() {
+                let Some(at) = full.iter().position(|&(_, i)| i == s) else { continue };
+                let prev = full[..at].iter().rev().find(|&&(_, i)| !b.children[i].style.visibility_collapse).map(|&(_, i)| i);
+                let li = prev.and_then(|p| lines.iter().position(|r| ids[r.clone()].iter().any(|&k| items[k].idx == p))).unwrap_or(0);
+                if let Some(m) = line_metrics.get_mut(li) {
+                    m[0] = m[0].max(size);
+                }
+            }
+        }
+
         // §9.6 align-content: distribute free cross space between lines.
         let n_lines = lines.len();
         let total_cross: f32 = line_metrics.iter().map(|m| m[0]).sum::<f32>() + gap_cross * (n_lines.saturating_sub(1)) as f32;
@@ -439,6 +484,9 @@ impl<'a> Layouter<'a> {
         for (li, r) in lines.iter().enumerate() {
             let line = &ids[r.clone()];
             let lc = line_metrics[li][0];
+            if let CollapsePass::Measure(struts) = pass {
+                struts.extend(line.iter().map(|&i| items[i].idx).filter(|&c| b.children[c].style.visibility_collapse).map(|c| (c, lc)));
+            }
             // Main axis.
             let sum_outer: f32 = line.iter().map(|&i| items[i].outer_main(axis)).sum::<f32>() + gap_main * (line.len().saturating_sub(1)) as f32;
             let container_main = avail_main.unwrap_or(sum_outer);
@@ -1126,7 +1174,8 @@ impl<'a> Layouter<'a> {
         let balanced_count = style.flex_line_count.filter(|_| row && wraps && style.flex_wrap_balance);
         let mut contributions: Vec<f32> = Vec::new();
         for c in &mut b.children {
-            if !c.is_in_flow() {
+            // (Collapsed items take no main size, nor gaps.)
+            if !c.is_in_flow() || (row && c.style.visibility_collapse) {
                 continue;
             }
             let ex = crate::intrinsic::extras_px(&c.style);

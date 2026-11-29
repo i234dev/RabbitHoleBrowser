@@ -1221,7 +1221,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // containing block lies outside a non-positioned root.
         let mut deferred: Vec<Deferred<'t>> = Vec::new();
         let mut order = 0usize;
-        let (flow_clips, abs_clips) = if root.clips && !root.rect.is_empty() && !std::ptr::eq(root, self.root) {
+        let (flow_clips, abs_clips) = if root.clips && !std::ptr::eq(root, self.root) {
             let pr = self.overflow_clip_rect(root);
             let abs = if root.is_positioned() || root.transform_matrix().is_some() { vec![pr] } else { Vec::new() };
             (vec![pr], abs)
@@ -1459,16 +1459,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 });
                 if Self::is_pseudo_stacking(c) {
                     let mut inner = clips;
-                    if c.clips && !c.rect.is_empty() {
+                    if c.clips {
                         inner.push(self.overflow_clip_rect(c));
                     }
                     let before = out.len();
                     self.collect_hoisted(c, c.padding_rect(), out, order, &inner, &inner);
-                    if c.clips && !c.rect.is_empty() {
+                    if c.clips {
                         self.clip_deferred_by_pieces(c, &mut out[before..], inner.len() - 1);
                     }
                 }
-            } else if c.clips && !c.rect.is_empty() {
+            } else if c.clips {
                 // A non-positioned clipping box clips in-flow (relative,
                 // sticky, stacking) descendants but not absolutely
                 // positioned ones (their containing block is outside it).
@@ -1536,12 +1536,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             } else if deferred {
                 if Self::is_pseudo_stacking(c) {
                     let mut inner = clips.to_vec();
-                    if c.clips && !c.rect.is_empty() {
+                    if c.clips {
                         inner.push(self.overflow_clip_rect(c));
                     }
                     self.collect_hoisted(c, c.padding_rect(), out, order, &inner, &inner);
                 }
-            } else if c.clips && !c.rect.is_empty() {
+            } else if c.clips {
                 let mut fc = flow_clips.to_vec();
                 fc.push(self.overflow_clip_rect(c));
                 self.collect_hoisted(c, cb_for_children, out, order, &fc, abs_clips);
@@ -1584,7 +1584,15 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn paint_phase(&mut self, b: &'t LayoutBox, phase: Phase) {
         if phase == Phase::Content {
             if let Some(m) = &b.marker {
-                if b.style.visibility != Visibility::Hidden {
+                if let Some(img) = m.image.as_ref().filter(|_| b.style.visibility != Visibility::Hidden) {
+                    self.list.push(DisplayItem::Image {
+                        rect: Rect::new(m.x, m.baseline - m.height, m.width, m.height),
+                        src: Rect::new(0.0, 0.0, img.width as f32, img.height as f32),
+                        image: img.clone(),
+                        opacity: 1.0,
+                        pixelated: b.style.image_rendering_pixelated,
+                    });
+                } else if b.style.visibility != Visibility::Hidden {
                     self.list.push(DisplayItem::Text {
                         x: m.x,
                         y: m.baseline,
@@ -1610,7 +1618,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 }
             }
         }
-        let clip = b.clips && !b.rect.is_empty();
+        let clip = b.clips;
         let saved_scope = if clip { Some(self.push_clip(b)) } else { None };
         // `border-shape` also shapes the overflow clip.
         let shape_clip = clip && b.style.border_shape.is_some() && self.push_border_shape(b, box_radii(b), false);
@@ -2399,6 +2407,40 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             opacity: 1.0,
             pixelated: b.style.image_rendering_pixelated,
         });
+        if self.list.selection.is_some() {
+            self.paint_replaced_selection(b, shown);
+        }
+    }
+
+    /// A replaced element inside the selection is shown selected: its
+    /// `::selection` background (else the default highlight) tints it.
+    #[cold]
+    fn paint_replaced_selection(&mut self, b: &LayoutBox, rect: Rect) {
+        let (Some(sel), Some(node)) = (self.list.selection, b.node) else { return };
+        if b.style.user_select == rabbithole_style::UserSelect::None {
+            return;
+        }
+        let doc = self.ctx.doc;
+        let Some(parent) = doc.parent(node) else { return };
+        let Some(idx) = doc.children(parent).position(|c| c == node) else { return };
+        let before = rabbithole_dom::BoundaryPoint { node: parent, offset: idx };
+        let after = rabbithole_dom::BoundaryPoint { node: parent, offset: idx + 1 };
+        if doc.compare_points(sel.start, before) == std::cmp::Ordering::Greater || doc.compare_points(after, sel.end) == std::cmp::Ordering::Greater {
+            return;
+        }
+        let styled = self.sel.as_ref().and_then(|h| h.overlays.iter().rev().find(|o| o.is_selection)).and_then(|o| o.styles).and_then(|s| s.get(node));
+        let color = match styled {
+            Some(h) => match h.background {
+                Some(c) => c,
+                None => return,
+            },
+            None => rabbithole_style::highlight::default_selection_colors().0,
+        };
+        if color.is_transparent() {
+            return;
+        }
+        let tint = Color { a: (color.a as u16 / 2) as u8, ..color };
+        self.list.push(DisplayItem::Rect { rect, color: tint, radius: 0.0 });
     }
 
     // --------------------------------------------------------------- lines

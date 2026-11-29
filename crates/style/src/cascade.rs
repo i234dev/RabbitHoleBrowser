@@ -7,7 +7,7 @@ use crate::props::{self, ApplyCtx};
 use crate::values::{self, ColorValue, LengthContext};
 use crate::{FontFace, FontSource, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{Compound, Pseudo, Selector, SelectorMatcher, Specificity};
-use rabbithole_css::selector::{is_host_selector, is_slotted_selector, matches_slotted};
+use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted};
 use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, Declaration, PseudoElement, StyleRule, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::collections::HashMap;
@@ -31,9 +31,13 @@ enum Rank {
     UaNormal = 0,
     ShadowNormal = 1,
     AuthorNormal = 2,
-    AuthorImportant = 3,
-    ShadowImportant = 4,
-    UaImportant = 5,
+    /// `::part()` rules of the host's tree, the outer context of the
+    /// part's own rules: they win over them, unless both are important.
+    PartNormal = 3,
+    PartImportant = 4,
+    AuthorImportant = 5,
+    ShadowImportant = 6,
+    UaImportant = 7,
 }
 
 pub(crate) struct IndexedRule {
@@ -85,6 +89,9 @@ pub(crate) struct RuleIndex {
     host: Vec<usize>,
     /// `::slotted(...)` rules (applied to elements assigned to slots).
     slotted: Vec<usize>,
+    /// `::part(...)` rules (applied to parts of shadow trees of hosts in
+    /// this scope).
+    part: Vec<usize>,
 }
 
 /// Every matching subject must have at least one of these keys. A missing
@@ -150,6 +157,10 @@ impl RuleIndex {
                 });
                 if is_slotted_selector(sel) {
                     self.slotted.push(idx);
+                    continue;
+                }
+                if is_part_selector(sel) {
+                    self.part.push(idx);
                     continue;
                 }
                 if is_host_selector(sel) {
@@ -608,13 +619,32 @@ pub(crate) fn compute_element<'a>(
         let ix = scopes.for_scope(Some(root));
         for &hi in &ix.host {
             let r = &ix.rules[hi];
-            if cx.matcher.matches(&r.selector, node) && r.container_matches(doc, node, cx) {
+            if cx.matcher.matches_host_rule(&r.selector, node) && r.container_matches(doc, node, cx) {
                 need_attrs |= r.uses_attr;
                 rollback |= r.uses_rollback;
                 rules.push((ix as *const RuleIndex as usize | 1, hi as u32));
                 for d in r.decls.iter() {
                     let rank = if d.important { Rank::ShadowImportant } else { Rank::ShadowNormal };
                     matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: hi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element });
+                }
+            }
+        }
+    }
+    // `::part()` rules of the tree of the host whose shadow tree holds
+    // this element.
+    if doc.element(node).is_some_and(|e| e.attr("part").is_some()) {
+        if let Some(host) = doc.containing_shadow_root(node).and_then(|r| doc.shadow_host(r)) {
+            let ix = scopes.for_scope(doc.containing_shadow_root(host));
+            for &pi in &ix.part {
+                let r = &ix.rules[pi];
+                if matches_part(cx.matcher, &r.selector, doc, node, host) && r.container_matches(doc, node, cx) {
+                    need_attrs |= r.uses_attr;
+                    rollback |= r.uses_rollback;
+                    rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
+                    for d in r.decls.iter() {
+                        let rank = if d.important { Rank::PartImportant } else { Rank::PartNormal };
+                        matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element });
+                    }
                 }
             }
         }
@@ -941,7 +971,7 @@ fn layer_index(m: &Matched) -> u32 {
         return 0x10000;
     }
     let key = m.specificity.0 >> 16;
-    if matches!(m.rank, Rank::AuthorImportant | Rank::ShadowImportant | Rank::UaImportant) {
+    if matches!(m.rank, Rank::AuthorImportant | Rank::PartImportant | Rank::ShadowImportant | Rank::UaImportant) {
         0xFFFF - key
     } else {
         key
@@ -1031,6 +1061,7 @@ fn roll_back(local: &mut Vec<Matched>) {
         Rank::UaNormal | Rank::UaImportant => 0,
         Rank::ShadowNormal | Rank::ShadowImportant => 1,
         Rank::AuthorNormal | Rank::AuthorImportant => 2,
+        Rank::PartNormal | Rank::PartImportant => 3,
     };
     let mut removed = vec![false; local.len()];
     // `all: revert[-layer]` rolls back every property it wins for: the
@@ -1219,11 +1250,12 @@ fn apply_declarations(
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
     for (name, value, base) in &resolved {
-        if matches!(*name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
+        if matches!(*name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
             let ctx = ApplyCtx { len, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut style, parent, &ctx);
         }
     }
+    crate::values::set_scheme_dark(style.color_scheme_dark);
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
     // `border-*-color` is not inherited; its initial value is currentcolor.
@@ -1232,7 +1264,7 @@ fn apply_declarations(
     style.border_color = Edges::all(style.color);
     style.border_width = Edges::all(3.0);
     for (i, (name, value, base)) in resolved.iter().enumerate() {
-        if matches!(*name, "font-size" | "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
+        if matches!(*name, "font-size" | "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
             continue;
         }
         let ctx = ApplyCtx { len, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
@@ -1354,8 +1386,8 @@ fn apply_declarations(
     }
     // Properties declared `!important` win over animations (CSS Cascade 4
     // §6.1): remembered for the animation overlay of animated elements.
-    if !style.animations.is_empty() && local.iter().any(|m| m.rank >= Rank::AuthorImportant) {
-        let names: Vec<String> = local.iter().filter(|m| m.rank >= Rank::AuthorImportant).map(|m| m.decl.name.clone()).collect();
+    if !style.animations.is_empty() && local.iter().any(|m| m.rank >= Rank::PartImportant) {
+        let names: Vec<String> = local.iter().filter(|m| m.rank >= Rank::PartImportant).map(|m| m.decl.name.clone()).collect();
         style.important = Some(Rc::new(names));
     }
     style
@@ -2548,7 +2580,9 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "list-style" => {
             to.list_style_type = from.list_style_type;
             to.list_style_position = from.list_style_position;
+            to.list_style_image = from.list_style_image.clone();
         }
+        "list-style-image" => to.list_style_image = from.list_style_image.clone(),
         "list-style-type" => to.list_style_type = from.list_style_type,
         "list-style-position" => to.list_style_position = from.list_style_position,
         "overflow" => {
@@ -2558,7 +2592,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "overflow-x" => to.overflow_x = from.overflow_x,
         "overflow-clip-margin" => to.overflow_clip_margin = from.overflow_clip_margin,
         "overflow-y" => to.overflow_y = from.overflow_y,
-        "visibility" => to.visibility = from.visibility,
+        "visibility" => {
+            to.visibility = from.visibility;
+            to.visibility_collapse = from.visibility_collapse;
+        }
         "z-index" => to.z_index = from.z_index,
         "cursor" => to.cursor = from.cursor,
         "flex" | "-webkit-flex" | "-ms-flex" => {
@@ -3075,12 +3112,26 @@ fn display_of(comps: &[&[Token]]) -> Option<Display> {
     if idents.len() == 2 && idents.iter().any(|i| i == "run-in") && idents.iter().any(|i| i == "flow") {
         return Some(Display::Block);
     }
-    // Two-value syntax: <outer> <inner>
+    // Multi-keyword syntax: <display-outside> || <display-inside>, with
+    // `list-item` beside an outer and a flow inner; each kind at most once.
+    let (mut outers, mut inners, mut items) = (0, 0, 0);
+    for i in &idents {
+        match i.as_str() {
+            "block" | "inline" | "run-in" => outers += 1,
+            "flow" | "flow-root" | "table" | "flex" | "grid" | "grid-lanes" | "ruby" | "math" => inners += 1,
+            "list-item" => items += 1,
+            _ => return None,
+        }
+    }
+    if idents.len() > 3 || outers > 1 || inners > 1 || items > 1 || (items == 1 && idents.iter().any(|i| !matches!(i.as_str(), "block" | "inline" | "run-in" | "flow" | "flow-root" | "list-item"))) {
+        return None;
+    }
     let outer_inline = idents.iter().any(|i| i == "inline");
     let inner = idents.iter().find(|i| matches!(i.as_str(), "flow" | "flow-root" | "flex" | "grid" | "grid-lanes" | "table" | "list-item"));
     Some(match (outer_inline, inner.map(|s| if s == "grid-lanes" { "grid" } else { s.as_str() })) {
         (true, Some("flow")) => Display::Inline,
         (true, Some("flow-root")) => Display::InlineBlock,
+        (false, Some("flow-root")) => Display::FlowRoot,
         (true, Some("flex")) => Display::InlineFlex,
         (true, Some("grid")) => Display::InlineGrid,
         (true, Some("table")) => Display::InlineTable,
@@ -4160,11 +4211,21 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         "list-style" => {
             let mut ty = None;
             let mut pos = None;
-            let mut none_seen = false;
+            let mut none_seen = 0;
+            let mut image = None;
             for c in &comps {
+                if values::ident(c).is_none() && image.is_none() {
+                    match props::background::parse_image(c, style.color, ctx) {
+                        Some(i) if i != BackgroundImage::None => {
+                            image = Some(i);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(kw) = values::ident(c) {
                     match kw.as_str() {
-                        "none" => none_seen = true,
+                        "none" => none_seen += 1,
                         "inside" => pos = Some(ListStylePosition::Inside),
                         "outside" => pos = Some(ListStylePosition::Outside),
                         k => match list_style_type(k) {
@@ -4177,8 +4238,18 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     return;
                 }
             }
-            style.list_style_type = ty.unwrap_or(if none_seen { ListStyleType::None } else { ListStyleType::Disc });
+            // `none` sets the type when an image is given, else the type
+            // when another `none` or the type is missing.
+            style.list_style_type = ty.unwrap_or(if none_seen > 0 && (image.is_some() || none_seen > 1 || ty.is_none()) { ListStyleType::None } else { ListStyleType::Disc });
             style.list_style_position = pos.unwrap_or(ListStylePosition::Outside);
+            style.list_style_image = image.map(std::rc::Rc::new);
+        }
+        "list-style-image" => {
+            match props::background::parse_image(c0, style.color, ctx) {
+                Some(BackgroundImage::None) => style.list_style_image = None,
+                Some(i) if comps.len() == 1 => style.list_style_image = Some(std::rc::Rc::new(i)),
+                _ => {}
+            }
         }
         "list-style-type" => {
             if let Some(kw) = values::ident(c0) {
@@ -4230,6 +4301,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     "hidden" | "collapse" => Visibility::Hidden,
                     _ => return,
                 };
+                style.visibility_collapse = kw == "collapse";
             }
         }
         "z-index" => {

@@ -1,20 +1,32 @@
-# Opt-in WPT mouse actions
+# WPT mouse actions
 
-`wpt_reftest --mouse-actions` enables a small testdriver backend for WPT
-reftests. The default runner and ordinary browser pages retain their existing
-behavior. This is not a WebDriver implementation or a product web API.
+`wpt_reftest` includes a small testdriver backend for WPT reftests. This is
+not a WebDriver implementation or a product web API; ordinary browser pages
+keep their behavior.
+
+Profiles (the run header and summary print `mouse-actions=<profile>`; keep it
+with source/runner hashes when recording results, and never present results of
+different profiles as the same):
+
+- `auto` (default): the backend runs only in tests that load
+  `testdriver-actions.js` and drive the mouse alone (their source has no
+  `keyDown`, `keyUp`, `scroll(`, `Wheel` or `<iframe`). Every other test runs
+  exactly as with `--no-mouse-actions`. The reftest baseline
+  (`crates/engine/tests/wpt-css-baseline.txt`) uses this profile.
+- `--mouse-actions`: the backend runs in every test (unsupported input or
+  frames are harness ERRORs, see below).
+- `--no-mouse-actions`: no backend; `testdriver-vendor.js` is served as the
+  corpus' empty file.
 
 The WPT HTTP server serves an embedded vendor backend only at
-`/resources/testdriver-vendor.js`, and only in the opt-in mode. It requires the
-corpus file to exist and be empty; an existing nonempty vendor causes an explicit
-setup error. No corpus file is rewritten. Both the run header and summary print
-the automation mode; keep that mode with source/runner hashes when recording
-results. Raw and opt-in results must not be presented as the same profile.
+`/resources/testdriver-vendor.js`, and not with `--no-mouse-actions`. It
+requires the corpus file to exist and be empty; an existing nonempty vendor
+causes an explicit setup error. No corpus file is rewritten.
 
 Example (run only when the coordinator schedules the build/runtime):
 
 ```sh
-wpt_reftest --wpt /path/to/wpt --mouse-actions --jobs 1 --mem-kb 1200000 \
+wpt_reftest --wpt /path/to/wpt --jobs 1 --mem-kb 1200000 \
   --filter remove-hovered-element css/selectors
 ```
 

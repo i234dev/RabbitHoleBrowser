@@ -63,13 +63,24 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                         let style = list_style(args.get(2).and_then(|a| a.first().copied()));
                         items.push(ContentItem::Counters(n, sep, style));
                     }
-                    "image-set" | "-webkit-image-set" | "linear-gradient" | "radial-gradient" | "var" => {}
+                    "image-set" | "-webkit-image-set" => match super::background::parse_image(c, rabbithole_gfx::Color::BLACK, ctx) {
+                        Some(BackgroundImage::Url(u)) => items.push(ContentItem::Url(u)),
+                        Some(BackgroundImage::ScaledUrl(u, r)) => items.push(ContentItem::ScaledUrl(u, r)),
+                        Some(_) => {}
+                        None => return None,
+                    },
+                    "linear-gradient" | "radial-gradient" | "var" => {}
                     _ => return None,
                 }
             }
         }
     }
     Some(Content::Items(items))
+}
+
+/// Is the content list one image?
+pub fn is_single_image(c: &Content) -> bool {
+    matches!(c, Content::Items(items) if matches!(items.as_slice(), [ContentItem::Url(_) | ContentItem::ScaledUrl(..)]))
 }
 
 fn parse_counters(comps: &[&[Token]], default: i32) -> Option<Vec<(String, i32)>> {
@@ -96,11 +107,13 @@ fn parse_counters(comps: &[&[Token]], default: i32) -> Option<Vec<(String, i32)>
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     match name {
         "content" => {
-            if !ctx.pseudo {
-                return true;
-            }
-            if let Some(c) = parse_content(comps, ctx) {
-                style.content = c;
+            match parse_content(comps, ctx) {
+                Some(c) if ctx.pseudo => style.content = c,
+                // On an element, a single image replaces its contents
+                // (CSS Content 3 §2); `normal` / `none` keep them.
+                Some(c @ Content::Items(_)) if is_single_image(&c) => style.content = c,
+                Some(Content::Normal | Content::None) => style.content = Content::Normal,
+                _ => {}
             }
         }
         "counter-reset" | "counter-set" => {

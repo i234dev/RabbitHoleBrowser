@@ -724,3 +724,47 @@ fn cloned_inline_boxes_get_their_edges_on_every_line() {
         assert!(edges.0 && edges.1 && close(edges.2, 0.0), "line {l}: {edges:?} {}", t.dump());
     }
 }
+
+#[test]
+fn first_line_background_wraps_the_first_line() {
+    let fx = Fx::new("<div id=d style='width:60px'>aaa bbb ccc ddd</div>", "body { margin: 0 } div::first-line { background: rgb(255, 192, 203) }");
+    let t = fx.layout();
+    let d = box_of(&fx, &t, "d");
+    assert!(d.lines.len() > 1, "{}", t.dump());
+    let bg = |l: usize| d.lines[l].fragments.iter().find_map(|f| match &f.kind { crate::tree::FragmentKind::InlineBox { style, .. } => Some((style.background_color, f.rect)), _ => None });
+    let (color, rect) = bg(0).expect("a first-line background");
+    assert_eq!(color, rabbithole_gfx::Color::rgb(255, 192, 203));
+    assert!(rect.w > 0.0 && rect.h > 0.0, "{rect:?}");
+    assert!(bg(1).is_none());
+}
+
+#[test]
+fn ltr_text_ending_in_a_neutral_reorders_in_rtl_paragraphs() {
+    let fx = Fx::new("<div id=d dir=rtl style='width:300px;text-align:left'>abc.</div>", "body { margin: 0 }");
+    let t = fx.layout();
+    let d = box_of(&fx, &t, "d");
+    let texts: Vec<(String, f32)> = d.lines[0].fragments.iter().filter_map(|f| match &f.kind { crate::tree::FragmentKind::Text { text, .. } => Some((text.trim_start_matches(['\u{202D}', '\u{202E}']).to_string(), f.rect.x)), _ => None }).collect();
+    let dot = texts.iter().find(|(s, _)| s == ".").expect("the period apart");
+    let abc = texts.iter().find(|(s, _)| s == "abc").expect("the letters apart");
+    assert!(dot.1 < abc.1, "{texts:?}");
+}
+
+#[test]
+fn vertical_align_does_not_move_a_blocks_own_text() {
+    let fx = Fx::new("<div id=a style='vertical-align: 30px'>x</div><div id=b>x</div>", "body { margin: 0 }");
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").h, fx.rect(&t, "b").h), "{}", t.dump());
+}
+
+#[test]
+fn collapsed_flex_items_are_struts() {
+    // The collapsed item takes no main size (nor gaps) but keeps its line
+    // as tall as it.
+    let fx = Fx::new(
+        "<div id=f style='display:flex;gap:10px;align-items:flex-start'><div id=a style='width:20px;height:10px'></div><div id=c style='visibility:collapse;width:30px;height:40px'></div><div id=b style='width:20px;height:10px'></div></div>",
+        "body { margin: 0 }",
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "b").x, 30.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "f").h, 40.0), "{}", t.dump());
+}

@@ -244,6 +244,13 @@ fn letter_range(text: &str, ws: WhiteSpace) -> Extent {
     }
     let Some((li, lc)) = letter else { return Extent::Punct(start, text.len()) };
     let mut end = li + lc.len_utf8();
+    // A regional indicator pair is one grapheme (a flag).
+    let regional = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    if regional(lc) {
+        if let Some(n) = text[end..].chars().next().filter(|&n| regional(n)) {
+            end += n.len_utf8();
+        }
+    }
     // Combining marks of the letter, then following punctuation.
     let rest = &text[end..];
     let mut in_marks = true;
@@ -292,6 +299,7 @@ mod tests {
         assert_eq!(letter_range("x !", WhiteSpace::Normal), Extent::Letter(0, 1));
         // Combining marks stay with their letter.
         assert_eq!(letter_range("e\u{301}t", WhiteSpace::Normal), Extent::Letter(0, 3));
+        assert_eq!(letter_range("\u{1F1EC}\u{1F1E7} UK", WhiteSpace::Normal), Extent::Letter(0, 8));
     }
 }
 
@@ -300,6 +308,12 @@ mod tests {
 /// is inherited from `b` takes the pseudo-element's color.
 pub(crate) fn apply_first_line_color(b: &mut LayoutBox, fl: &ComputedStyle) {
     let origin = b.style.color;
+    let font_size = b.style.font_size;
+    if fl.background_color.a > 0 || fl.background_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None)) {
+        if let Some(line) = first_line_mut(b) {
+            add_first_line_background(line, fl, font_size);
+        }
+    }
     if fl.color == origin {
         return;
     }
@@ -322,6 +336,44 @@ pub(crate) fn apply_first_line_color(b: &mut LayoutBox, fl: &ComputedStyle) {
             }
         }
     }
+}
+
+/// The background of `::first-line`, which wraps the line's content like
+/// an inline box: from the leftmost to the rightmost fragment, as tall as
+/// the text of the block's own font, painted under the line's content.
+fn add_first_line_background(line: &mut crate::tree::LineBox, fl: &ComputedStyle, font_size: f32) {
+    use crate::tree::{Fragment, FragmentKind};
+    let mut x: Option<(f32, f32)> = None;
+    let mut y: Option<(f32, f32)> = None;
+    let mut any_y: Option<(f32, f32)> = None;
+    let grow = |r: &mut Option<(f32, f32)>, a: f32, b: f32| *r = Some(r.map_or((a, b), |(lo, hi)| (lo.min(a), hi.max(b))));
+    for f in &line.fragments {
+        if f.rect.w <= 0.0 && !matches!(f.kind, FragmentKind::InlineBox { .. }) {
+            continue;
+        }
+        grow(&mut x, f.rect.x, f.rect.x + f.rect.w);
+        if let FragmentKind::Text { size, .. } = &f.kind {
+            grow(&mut any_y, f.rect.y, f.rect.y + f.rect.h);
+            if (*size - font_size).abs() < 0.01 {
+                grow(&mut y, f.rect.y, f.rect.y + f.rect.h);
+            }
+        }
+    }
+    let (Some((x0, x1)), Some((y0, y1))) = (x, y.or(any_y)) else { return };
+    let mut style = fl.clone();
+    style.border_width = rabbithole_style::Edges::all(0.0);
+    style.padding = rabbithole_style::Edges::all(rabbithole_style::Length::Px(0.0));
+    style.box_shadow = Default::default();
+    style.outline_width = 0.0;
+    style.position = rabbithole_style::Position::Static;
+    style.opacity = 1.0;
+    line.fragments.insert(0, Fragment {
+        rect: rabbithole_gfx::Rect::new(x0, y0, x1 - x0, y1 - y0),
+        baseline: line.baseline,
+        node: None,
+        inert: true,
+        kind: FragmentKind::InlineBox { style: std::rc::Rc::new(style), left_edge: true, right_edge: true },
+    });
 }
 
 /// `style` (of an inline box on the first line) with `color` and the
