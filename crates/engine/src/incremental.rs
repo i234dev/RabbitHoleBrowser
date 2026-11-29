@@ -264,6 +264,12 @@ impl IncrementalState {
         self.canvas = CanvasSync::Unknown;
     }
 
+    /// Paint inputs outside styles and layout changed (fonts in their
+    /// block period): rebuild the display list.
+    pub(crate) fn invalidate_display_list(&mut self) {
+        self.dl_dirty = true;
+    }
+
     pub(crate) fn mark_display_list_clean(&mut self) {
         self.dl_dirty = false;
         self.stats.display_lists += 1;
@@ -364,17 +370,25 @@ impl Engine {
         let side = side_sheet_signature(&page.doc);
         let side_changed = std::mem::replace(&mut page.incr.side_sheets, side) != side;
         let touched = log.overflow || log.entries.iter().any(|m| touches_sheets(&page.doc, m));
+        // Stylesheets fetched in the background arrived.
+        let arrived = std::mem::take(&mut page.resources.sheets_arrived);
         let mut sheets_changed = false;
-        if side_changed || touched {
+        if side_changed || touched || arrived {
             // Only the sheets outside the tree changed (adopted sheets,
             // shadow roots attached): collect again without hashing every
             // `<style>` of the document first; the stored signature then
             // matches no real one, so the next tree change collects again.
-            let sig = if touched { stylesheet_signature(&page.doc) } else { page.sheet_signature ^ 1 };
-            if sig != page.sheet_signature {
+            let sig = if touched || arrived { stylesheet_signature(&page.doc) } else { page.sheet_signature ^ 1 };
+            if sig != page.sheet_signature || arrived {
                 sheets_changed = true;
                 page.sheet_signature = sig;
-                page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url);
+                // Linked sheets not fetched yet load in the background and
+                // apply when they arrive (they do not block this restyle).
+                let mut deferred = Vec::new();
+                page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, &mut deferred);
+                if !deferred.is_empty() {
+                    self.start_css_loads(page, deferred);
+                }
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Only shadow-root sheets changed (components attached or
                 // adopted sheets): keep the engine, restyle those hosts.

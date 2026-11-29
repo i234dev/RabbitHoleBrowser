@@ -193,6 +193,10 @@ pub struct FontContext {
     /// Face → outline data for grid-fitted rasterization (None: rasterize
     /// with fontdue, unfitted).
     hint_faces: Rc<RefCell<HashMap<usize, Option<Rc<crate::glyph_raster::HintFace>>>>>,
+    /// Lower-cased families whose web fonts are loading in their
+    /// `font-display` block period: text asking for them first is laid out
+    /// with the fallback but painted invisible.
+    blocked: RefCell<Vec<String>>,
 }
 
 impl Default for FontContext {
@@ -330,6 +334,7 @@ impl FontContext {
             shaping: Default::default(),
             color_cache: Rc::new(RefCell::new(HashMap::new())),
             hint_faces: Rc::new(RefCell::new(HashMap::new())),
+            blocked: RefCell::new(Vec::new()),
         };
         // Bundled faces are parsed on first use (`try_face`): fontdue builds
         // every glyph outline when parsing, and a page usually needs one or
@@ -384,7 +389,31 @@ impl FontContext {
             shaping: self.shaping.clone(),
             color_cache: self.color_cache.clone(),
             hint_faces: self.hint_faces.clone(),
+            blocked: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Set the families in their `font-display` block period (lower-cased).
+    pub fn set_blocked_families(&self, families: Vec<String>) {
+        *self.blocked.borrow_mut() = families;
+    }
+
+    /// Some family is in its block period.
+    pub fn has_blocked_families(&self) -> bool {
+        !self.blocked.borrow().is_empty()
+    }
+
+    /// Is text with this `font-family` list painted invisible (its first
+    /// family is a web font in its block period)?
+    pub fn family_list_blocked(&self, families: &[String]) -> bool {
+        let blocked = self.blocked.borrow();
+        if blocked.is_empty() {
+            return false;
+        }
+        families.first().is_some_and(|f| {
+            let f = f.trim().trim_matches(|c| c == '"' || c == '\'');
+            blocked.iter().any(|b| b.eq_ignore_ascii_case(f))
+        })
     }
 
     /// O(1) revision for caches owned by this view. Scope identity still

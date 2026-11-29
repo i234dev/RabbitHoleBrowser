@@ -1072,6 +1072,11 @@ impl Engine {
         // Images first: install finished background loads, fire their
         // events and advance animations.
         let mut images_changed = self.poll_images(page);
+        // Stylesheets and web fonts that arrived (or font block periods
+        // that ended).
+        if self.poll_resources(page) {
+            images_changed = true;
+        }
         let mut img_out = ScriptOutcome::default();
         if images_changed {
             self.relayout_only(page);
@@ -1496,6 +1501,9 @@ impl Page {
         };
         if let Some(a) = self.anim.next_due() {
             due = Some(due.map(|d| d.min(a)).unwrap_or(a));
+        }
+        if let Some(r) = self.resources.due() {
+            due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
         if !self.script.link_events.is_empty() || self.script.scroll_event_pending {
             due = Some(0.0);
