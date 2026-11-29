@@ -436,6 +436,18 @@ fn compression_format(realm: &mut Realm, v: &Value) -> JsResult<u8> {
     }
 }
 
+/// `__rhNative.realmGlobalOf(v)`: the global object of the realm `v` was
+/// created in, as far as its prototype chain tells (a function's own realm;
+/// an object whose chain reaches a realm's `Object.prototype` or
+/// `Function.prototype`), else the running realm's.
+fn realm_global_of(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let r = match crate::host::arg(args, 0).v() {
+        rabbithole_js::V::Object(o) => crate::agent::object_realm(realm, o),
+        _ => realm.current_realm,
+    };
+    Ok(Value::Object(realm.realm_global(r)))
+}
+
 /// `__rhNative.fullyActive()`: is the running realm's document fully active
 /// (always, unless it is a removed frame's realm sharing an agent)?
 fn fully_active(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -677,6 +689,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "incumbentWindow", 0, incumbent_window);
     realm.define_method(o, "nodeKind", 1, node_kind);
     realm.define_method(o, "fullyActive", 0, fully_active);
+    realm.define_method(o, "realmGlobalOf", 1, realm_global_of);
     realm.define_method(o, "postFromIncumbent", 3, post_from_incumbent);
     let dedicated_or_shared = {
         let state = state();

@@ -1131,6 +1131,15 @@
     try {
       const r = typeof st.filter === 'function' ? st.filter.call(undefined, node) : st.filter.acceptNode(node);
       return Number(r);
+    } catch (e) {
+      // Calling a callback interface of another realm (a same-origin
+      // frame's object) fails with that realm's TypeError (WebIDL: prepare
+      // to run script with the callback's realm).
+      if (e instanceof TypeError && st.filter !== null && typeof st.filter === 'object') {
+        const other = N.realmGlobalOf(st.filter);
+        if (other !== g && typeof other.TypeError === 'function') throw new other.TypeError(e.message);
+      }
+      throw e;
     } finally { st.active = false; }
   }
   class TreeWalker {
