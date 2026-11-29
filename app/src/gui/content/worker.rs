@@ -436,7 +436,15 @@ impl Worker {
             self.send(FromContent::Loading(None));
         }
         if self.dirty && self.active {
-            self.paint();
+            // "Update the rendering": observers see this frame's layout and
+            // what their callbacks change is in the frame painted now.
+            if let Some(page) = self.page.as_mut() {
+                let out = self.engine.update_rendering(page);
+                self.apply_outcome(out);
+            }
+            if self.page.is_some() {
+                self.paint();
+            }
         }
     }
 

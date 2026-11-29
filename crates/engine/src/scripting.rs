@@ -1044,10 +1044,39 @@ impl Engine {
         self.tick_tasks(page, None).1
     }
 
+    /// HTML "update the rendering" before painting a frame: the Resize /
+    /// Intersection observer steps run against the current layout (when
+    /// observers are active and something changed), and what their
+    /// callbacks change is restyled, so the painted frame never shows the
+    /// state before them. Embedders call this right before painting.
+    pub fn update_rendering(&self, page: &mut Page) -> ScriptOutcome {
+        let Some(mut host) = page.script.host.take() else {
+            return ScriptOutcome::default();
+        };
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        let ran = {
+            let mut env = EngineEnv { engine: self, page };
+            let ran = host.update_rendering(&mut env, now);
+            host.realm().set_deadline(None);
+            ran
+        };
+        page.script.host = Some(host);
+        if ran {
+            self.settle(page, false)
+        } else {
+            ScriptOutcome::default()
+        }
+    }
+
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
         // Images first: install finished background loads, fire their
         // events and advance animations.
         let mut images_changed = self.poll_images(page);
+        // Stylesheets and web fonts that arrived (or font block periods
+        // that ended).
+        if self.poll_resources(page) {
+            images_changed = true;
+        }
         let mut img_out = ScriptOutcome::default();
         if images_changed {
             self.relayout_only(page);
@@ -1472,6 +1501,9 @@ impl Page {
         };
         if let Some(a) = self.anim.next_due() {
             due = Some(due.map(|d| d.min(a)).unwrap_or(a));
+        }
+        if let Some(r) = self.resources.due() {
+            due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
         if !self.script.link_events.is_empty() || self.script.scroll_event_pending {
             due = Some(0.0);
