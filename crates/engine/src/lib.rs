@@ -159,6 +159,11 @@ pub struct LoadedFont {
     pub data: Arc<Vec<u8>>,
 }
 
+/// A face's descriptors (what tells its registration apart).
+fn face_key(f: &FontFace) -> String {
+    format!("{:?}", (f.family.to_ascii_lowercase(), f.weight, f.italic, f.stretch, &f.unicode_range, f.sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>()))
+}
+
 /// Faces picked for loading with their font URLs, and the CORS /
 /// integrity requirements of those URLs.
 struct FontPick {
@@ -180,7 +185,7 @@ pub(crate) struct FontFetch {
 /// The document's `@font-face` rules as CSS-connected `FontFace`s for
 /// `document.fonts`: loaded when the face was fetched and decoded, else
 /// unloaded (faces no text uses are not fetched).
-fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont]) -> Vec<rabbithole_dom::CssFontFace> {
+fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont], registered: &HashSet<String>) -> Vec<rabbithole_dom::CssFontFace> {
     let percent = |(lo, hi): (u16, u16)| if lo == hi { format!("{lo}%") } else { format!("{lo}% {hi}%") };
     faces
         .iter()
@@ -195,7 +200,7 @@ fn css_font_faces(faces: &[FontFace], loaded: &[LoadedFont]) -> Vec<rabbithole_d
             },
             display: f.display.clone(),
             url: f.sources.first().map(|s| s.url.clone()).unwrap_or_default(),
-            status: if loaded.iter().any(|l| l.face == *f) { "loaded" } else { "unloaded" },
+            status: if loaded.iter().any(|l| l.face == *f) || registered.contains(&face_key(f)) { "loaded" } else { "unloaded" },
         })
         .collect()
 }
@@ -492,7 +497,7 @@ impl Loader {
         if debug {
             eprintln!("[load] scripts {:?}", t.elapsed());
         }
-        let css_font_faces = css_font_faces(&styles.font_faces, &fonts);
+        let css_font_faces = css_font_faces(&styles.font_faces, &fonts, &HashSet::new());
         drop(styles);
         let mut doc = doc;
         doc.css_font_faces = css_font_faces;
@@ -962,10 +967,16 @@ impl Loader {
     /// text uses them yet (rules added by scripts, which canvases and
     /// later styles may use).
     fn load_fonts_for(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>) -> Vec<LoadedFont> {
+        self.load_fonts_skipping(doc, styles, also, &|_| false)
+    }
+
+    /// [`Loader::load_fonts_for`] leaving out the faces `skip` holds
+    /// (registered already: they do not use up the font budget).
+    fn load_fonts_skipping(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool) -> Vec<LoadedFont> {
         if styles.font_faces.is_empty() {
             return Vec::new();
         }
-        let pick = self.pick_fonts(doc, styles, also);
+        let pick = self.pick_fonts(doc, styles, also, skip);
         let picked = pick.picked.clone();
         let (_, fetch) = self.cached_fonts(pick);
         self.fetch_fonts_into_cache(&fetch);
@@ -978,7 +989,7 @@ impl Loader {
 
     /// The faces of the `@font-face` rules to load for the page (see
     /// [`Loader::load_fonts`]) with their font URLs.
-    fn pick_fonts(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>) -> FontPick {
+    fn pick_fonts(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool) -> FontPick {
         // Only fetch families that some element actually asks for. (Styles
         // mostly repeat their neighbours' family lists: skip repeats.)
         let mut used: HashSet<String> = HashSet::new();
@@ -1060,6 +1071,9 @@ impl Loader {
             if !forced && (!used.contains(&family) || !covers(&face.unicode_range)) {
                 continue;
             }
+            if skip(face) {
+                continue;
+            }
             // Prefer woff2, then woff, then ttf/otf; skip eot/svg.
             let mut best: Option<(u8, &str)> = None;
             for src in &face.sources {
@@ -1128,11 +1142,11 @@ impl Loader {
     /// [`Loader::load_fonts_for`] without waiting for the network: the
     /// faces whose fonts are cached, and the fetch of the others (to run in
     /// the background).
-    pub(crate) fn load_fonts_deferred(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>) -> (Vec<LoadedFont>, FontFetch) {
+    pub(crate) fn load_fonts_deferred(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>, skip: &dyn Fn(&FontFace) -> bool) -> (Vec<LoadedFont>, FontFetch) {
         if styles.font_faces.is_empty() {
             return (Vec::new(), FontFetch::default());
         }
-        self.cached_fonts(self.pick_fonts(doc, styles, also))
+        self.cached_fonts(self.pick_fonts(doc, styles, also, skip))
     }
 
     /// Fetch fonts into the cache (CORS and integrity checked).
@@ -1593,12 +1607,20 @@ impl Engine {
         page.incr.set_known_families(current);
         let loaded = if first {
             Vec::new()
+        } else if !page.resources.background {
+            // Still loading: fetched at once (they delay `load`).
+            let bound = Loader { initiator: Some(page.url.clone()), ..self.loader.clone() };
+            let also: HashSet<String> = fresh_families.into_iter().chain(page.resources.waiting_families().cloned()).chain(page.resources.requested.iter().cloned()).collect();
+            let registered = page.incr.registered_faces();
+            bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)))
         } else {
             // Families still waiting for their fonts stay picked (their
             // faces register once the fonts arrive).
             let mut also = fresh_families;
             also.extend(page.resources.waiting_families().cloned());
-            let (mut loaded, fetch) = self.loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also));
+            also.extend(page.resources.requested.iter().cloned());
+            let registered = page.incr.registered_faces();
+            let (mut loaded, fetch) = self.loader.load_fonts_deferred(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)));
             // `font-display: fallback` / `optional` past their swap period.
             loaded.retain(|f| !page.resources.given_up.contains(&f.face.family.to_ascii_lowercase()));
             if !fetch.urls.is_empty() {
@@ -1612,6 +1634,7 @@ impl Engine {
         for f in &loaded {
             let key = format!("{:?}", (f.face.family.to_ascii_lowercase(), f.face.weight, f.face.italic, f.face.stretch, &f.face.unicode_range, f.data.len()));
             if page.incr.register_web_font(key) {
+                page.incr.note_registered_face(face_key(&f.face));
                 let ids = page.fonts.add_font_face_with_metrics(&f.face.family, f.face.weight, f.face.italic, f.face.stretch, f.face.unicode_range.as_deref(), f.face.metric_overrides, &f.data);
                 if !f.face.feature_settings.is_empty() {
                     for id in ids {
@@ -1622,8 +1645,13 @@ impl Engine {
                 added_families.insert(f.face.family.to_ascii_lowercase());
             }
         }
+        // Requested families stop taking part once their faces are in (the
+        // font budget of later picks is for faces still to load).
+        if !added_families.is_empty() {
+            page.resources.requested.retain(|f| !added_families.contains(f));
+        }
         if !first {
-            page.doc.css_font_faces = css_font_faces(&page.styles.font_faces, &loaded);
+            page.doc.css_font_faces = css_font_faces(&page.styles.font_faces, &loaded, &page.incr.registered_faces());
         }
         let unloaded: HashSet<String> = page.styles.font_faces.iter()
             .filter(|f| !page.doc.css_font_faces.iter().any(|c| c.family == f.family && c.status == "loaded"))

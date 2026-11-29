@@ -61,6 +61,14 @@ pub struct ResourceLoads {
     pub(crate) sheets_arrived: bool,
     /// Engine clock origin (for due times).
     clock: Option<Instant>,
+    /// The window `load` event was dispatched: stylesheets and fonts the
+    /// page needs from now on load in the background. (Before, they load
+    /// at once: resources requested during loading delay `load`, which
+    /// scripts and tests wait for to measure.)
+    pub(crate) background: bool,
+    /// Families `document.fonts.load()` asked for: their faces load even
+    /// when no text uses them.
+    pub(crate) requested: HashSet<String>,
 }
 
 impl Default for ResourceLoads {
@@ -77,6 +85,8 @@ impl Default for ResourceLoads {
             blocked: Vec::new(),
             sheets_arrived: false,
             clock: None,
+            background: false,
+            requested: HashSet::new(),
         }
     }
 }

@@ -57,6 +57,11 @@ pub struct IncrementalState {
     font_faces_seen: Option<u64>,
     /// Web fonts registered in the page's font context.
     web_fonts: HashSet<String>,
+    /// Faces registered by `load_added_fonts` (see `face_key`).
+    registered_faces: HashSet<String>,
+    /// Fonts were added during a style flush: the elements naming them are
+    /// restyled before that flush returns (see [`IncrementalState::fonts_added`]).
+    fonts_restyle: bool,
     /// Families of `@font-face` rules whose fonts are not loaded (no text
     /// used them yet): a restyled element using one loads them.
     unloaded_families: HashSet<String>,
@@ -137,6 +142,15 @@ impl IncrementalState {
         self.web_fonts.insert(key)
     }
 
+    /// Faces (by descriptors and sources) registered after the page loaded.
+    pub(crate) fn registered_faces(&self) -> HashSet<String> {
+        self.registered_faces.clone()
+    }
+
+    pub(crate) fn note_registered_face(&mut self, key: String) {
+        self.registered_faces.insert(key);
+    }
+
     pub(crate) fn known_families(&self) -> HashSet<String> {
         self.known_families.clone()
     }
@@ -163,6 +177,7 @@ impl IncrementalState {
         self.fonts_seen = Some(fonts.selection_generation());
         self.box_dirty.extend(affected.iter().copied());
         se.restyle_elements(affected);
+        self.fonts_restyle = true;
         self.layout_dirty = true;
         self.dl_dirty = true;
         self.clear_rects();
@@ -416,10 +431,14 @@ impl Engine {
                 page.sheet_signature = sig;
                 // Linked sheets not fetched yet load in the background and
                 // apply when they arrive (they do not block this restyle).
-                let mut deferred = Vec::new();
-                page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, &mut deferred);
-                if !deferred.is_empty() {
-                    self.start_css_loads(page, deferred);
+                if page.resources.background {
+                    let mut deferred = Vec::new();
+                    page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, &mut deferred);
+                    if !deferred.is_empty() {
+                        self.start_css_loads(page, deferred);
+                    }
+                } else {
+                    page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url);
                 }
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Only shadow-root sheets changed (components attached or
@@ -647,6 +666,11 @@ impl Engine {
         }
         if !restyled_bases.is_empty() && !anim_full {
             self.refresh_animation_bases(page, &restyled_bases);
+        }
+        // Fonts added by this flush: restyle what names them now, before
+        // layout uses the new fonts with styles computed for the old ones.
+        if std::mem::take(&mut page.incr.fonts_restyle) {
+            self.flush_style(page);
         }
     }
 

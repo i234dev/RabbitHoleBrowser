@@ -1,5 +1,5 @@
-//! Stylesheets and web fonts added by scripts after the first render load
-//! in the background (over loopback HTTP with slow responses): the restyle
+//! Stylesheets and web fonts added by scripts after the window's load event
+//! are fetched in the background (over loopback HTTP with gated responses). The restyle
 //! that finds them does not wait for the network, sheets apply when they
 //! arrive and fonts follow `font-display`.
 
@@ -9,21 +9,45 @@ use rabbithole_engine::{Engine, Page, Viewport};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// path → (content type, body, delay before answering)
-type Routes = HashMap<String, (String, Vec<u8>, u64)>;
+/// path → (content type, body, gated: answered only once the gate opens)
+type Routes = HashMap<String, (String, Vec<u8>, bool)>;
+
+/// Holds back the answers of gated routes until opened (so tests check
+/// what happens while a request is pending without relying on timing).
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    fn open(&self) {
+        let (open, changed) = self.0.as_ref();
+        *open.lock().unwrap() = true;
+        changed.notify_all();
+    }
+
+    fn wait(&self) -> bool {
+        let (open, changed) = self.0.as_ref();
+        let (open, _) = changed
+            .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(30), |open| !*open)
+            .unwrap();
+        *open
+    }
+}
 
 /// A loopback HTTP server answering each request on its own thread.
-fn serve(routes: Routes) -> String {
+fn serve(routes: Routes) -> (String, Gate) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let routes = Arc::new(routes);
+    let gate = Gate::default();
+    let held = gate.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let routes = routes.clone();
+            let gate = held.clone();
             std::thread::spawn(move || {
                 stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -38,21 +62,23 @@ fn serve(routes: Routes) -> String {
                     }
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap().to_string();
-                let (status, mime, body, delay) = match routes.get(&path) {
-                    Some((m, b, d)) => (200, m.as_str(), b.as_slice(), *d),
-                    None => (404, "text/plain", &b"not found"[..], 0),
+                let (status, mime, body, gated) = match routes.get(&path) {
+                    Some((m, b, g)) => (200, m.as_str(), b.as_slice(), *g),
+                    None => (404, "text/plain", &b"not found"[..], false),
                 };
-                std::thread::sleep(Duration::from_millis(delay));
+                if gated && !gate.wait() {
+                    return;
+                }
                 let _ = write!(stream, "HTTP/1.1 {status} OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(body);
             });
         }
     });
-    origin
+    (origin, gate)
 }
 
-fn route(routes: &mut Routes, path: &str, mime: &str, body: impl Into<Vec<u8>>, delay: u64) {
-    routes.insert(path.into(), (mime.into(), body.into(), delay));
+fn route(routes: &mut Routes, path: &str, mime: &str, body: impl Into<Vec<u8>>, gated: bool) {
+    routes.insert(path.into(), (mime.into(), body.into(), gated));
 }
 
 fn open(origin: &str) -> (Engine, Page) {
@@ -65,10 +91,11 @@ fn open(origin: &str) -> (Engine, Page) {
     (engine, page)
 }
 
-/// Run the page's tasks until `done` holds (or a timeout).
-fn run_until(engine: &Engine, page: &mut Page, ms: u64, done: impl Fn(&Page) -> bool) {
-    let deadline = Instant::now() + Duration::from_millis(ms);
-    while Instant::now() < deadline && !done(page) {
+/// Run the page's tasks until `done` holds.
+fn run_until(engine: &Engine, page: &mut Page, done: impl Fn(&Page) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done(page) {
+        assert!(Instant::now() < deadline, "timed out waiting for page resources");
         let _ = engine.tick(page);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -85,24 +112,22 @@ fn painted(page: &Page, needle: &str) -> bool {
 #[test]
 fn script_inserted_stylesheet_loads_in_the_background() {
     let mut routes = Routes::new();
-    route(&mut routes, "/", "text/html", r#"<!doctype html><body><div id="t" style="height:10px">box</div></body>"#, 0);
-    route(&mut routes, "/late.css", "text/css", "@import url(more.css); #t { width: 123px }", 400);
-    route(&mut routes, "/more.css", "text/css", "#t { min-height: 45px }", 100);
-    let origin = serve(routes);
+    route(&mut routes, "/", "text/html", r#"<!doctype html><body><div id="t" style="height:10px">box</div></body>"#, false);
+    route(&mut routes, "/late.css", "text/css", "@import url(more.css); #t { width: 123px }", true);
+    route(&mut routes, "/more.css", "text/css", "#t { min-height: 45px }", false);
+    let (origin, gate) = serve(routes);
     let (engine, mut page) = open(&origin);
-    let t0 = Instant::now();
+    // The server holds the sheet back while the insertion and layout finish.
     eval(
         &engine,
         &mut page,
         "window.loaded = 0; const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'late.css'; l.onload = () => window.loaded++; document.head.appendChild(l); document.getElementById('t').offsetWidth; ''",
     );
     engine.relayout_only(&mut page);
-    // The insertion and the layout it forced did not wait for the sheet.
-    assert!(t0.elapsed() < Duration::from_millis(300), "blocked for {:?}", t0.elapsed());
     assert!(page.resources_in_flight());
     assert_eq!(eval(&engine, &mut page, "String(document.getElementById('t').offsetWidth)"), "784");
-    run_until(&engine, &mut page, 5000, |p| !p.resources_in_flight());
-    run_until(&engine, &mut page, 500, |_| false);
+    gate.open();
+    run_until(&engine, &mut page, |p| !p.resources_in_flight());
     assert_eq!(eval(&engine, &mut page, "String(document.getElementById('t').offsetWidth)"), "123");
     assert_eq!(eval(&engine, &mut page, "String(document.getElementById('t').offsetHeight)"), "45", "imported sheet applies");
     assert_eq!(eval(&engine, &mut page, "String(window.loaded)"), "1", "load event");
@@ -111,11 +136,13 @@ fn script_inserted_stylesheet_loads_in_the_background() {
     }
 }
 
-fn font_page(display: &str, delay: u64) -> (Engine, Page) {
+/// A page whose script adds `@font-face { font-family: 'Late Font' }` with
+/// `display`; the font is held back until the gate opens.
+fn font_page(display: &str) -> (Engine, Page, Gate) {
     let mut routes = Routes::new();
-    route(&mut routes, "/", "text/html", r#"<!doctype html><body><p><span id="p" style="font: 20px 'Late Font', sans-serif">Hello wide world</span></p><p>Other text</p><div id="ch" style="font: 20px 'Late Font'; width: 10ch">x</div></body>"#, 0);
-    route(&mut routes, "/late.ttf", "font/ttf", include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf").to_vec(), delay);
-    let origin = serve(routes);
+    route(&mut routes, "/", "text/html", r#"<!doctype html><body><p><span id="p" style="font: 20px 'Late Font', sans-serif">Hello wide world</span></p><p>Other text</p><div id="ch" style="font: 20px 'Late Font'; width: 10ch">x</div></body>"#, false);
+    route(&mut routes, "/late.ttf", "font/ttf", include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf").to_vec(), true);
+    let (origin, gate) = serve(routes);
     let (engine, mut page) = open(&origin);
     eval(
         &engine,
@@ -123,7 +150,7 @@ fn font_page(display: &str, delay: u64) -> (Engine, Page) {
         &format!("const s = document.createElement('style'); s.textContent = \"@font-face {{ font-family: 'Late Font'; src: url(late.ttf); font-display: {display} }}\"; document.head.appendChild(s); ''"),
     );
     engine.relayout_only(&mut page);
-    (engine, page)
+    (engine, page, gate)
 }
 
 fn text_width(engine: &Engine, page: &mut Page) -> String {
@@ -132,9 +159,8 @@ fn text_width(engine: &Engine, page: &mut Page) -> String {
 
 #[test]
 fn block_font_hides_its_text_until_it_arrives() {
-    let t0 = Instant::now();
-    let (engine, mut page) = font_page("block", 500);
-    assert!(t0.elapsed() < Duration::from_millis(450), "blocked for {:?}", t0.elapsed());
+    // (Returns although the font is held back: nothing waited for it.)
+    let (engine, mut page, gate) = font_page("block");
     assert!(page.resources_in_flight());
     // Block period: laid out with the fallback, painted invisible; other
     // text shows.
@@ -143,7 +169,8 @@ fn block_font_hides_its_text_until_it_arrives() {
     let fallback = text_width(&engine, &mut page);
     let ch = eval(&engine, &mut page, "String(document.getElementById('ch').offsetWidth)");
     let before = page.incr.stats.clone();
-    run_until(&engine, &mut page, 5000, |p| !p.resources_in_flight());
+    gate.open();
+    run_until(&engine, &mut page, |p| !p.resources_in_flight());
     assert!(painted(&page, "Hello"), "text shows once its font arrived");
     // Only the text naming the family is restyled and laid out again.
     assert_eq!(page.incr.stats.style_full, before.style_full, "no full restyle when the font arrives");
@@ -157,21 +184,55 @@ fn block_font_hides_its_text_until_it_arrives() {
 
 #[test]
 fn swap_font_shows_the_fallback_then_swaps() {
-    let (engine, mut page) = font_page("swap", 300);
+    let (engine, mut page, gate) = font_page("swap");
+    assert!(page.resources_in_flight());
     assert!(painted(&page, "Hello"), "swap: no block period");
     let fallback = text_width(&engine, &mut page);
-    run_until(&engine, &mut page, 5000, |p| !p.resources_in_flight());
+    gate.open();
+    run_until(&engine, &mut page, |p| !p.resources_in_flight());
     assert_ne!(text_width(&engine, &mut page), fallback);
 }
 
 #[test]
 fn optional_font_arriving_late_is_not_used() {
-    let (engine, mut page) = font_page("optional", 600);
+    let (engine, mut page, gate) = font_page("optional");
+    assert!(page.resources_in_flight());
     let fallback = text_width(&engine, &mut page);
-    // The short block period ends: the fallback shows.
-    run_until(&engine, &mut page, 1000, |p| painted(p, "Hello"));
-    assert!(painted(&page, "Hello"));
-    run_until(&engine, &mut page, 5000, |p| !p.resources_in_flight());
-    run_until(&engine, &mut page, 200, |_| false);
+    // The short block (and swap) period ends: the fallback shows.
+    run_until(&engine, &mut page, |p| painted(p, "Hello"));
+    // Only then does the font arrive.
+    gate.open();
+    run_until(&engine, &mut page, |p| !p.resources_in_flight());
     assert_eq!(text_width(&engine, &mut page), fallback, "no swap after the swap period");
+}
+
+/// Before the window `load` event, fonts and sheets the page asks for load
+/// at once (they delay `load`): scripts measuring during loading (as
+/// tests do) see them applied.
+#[test]
+fn resources_requested_during_loading_apply_before_load() {
+    let mut routes = Routes::new();
+    route(
+        &mut routes,
+        "/",
+        "text/html",
+        r#"<!doctype html><style>@font-face { font-family: 'Late Font'; src: url(late.ttf) }</style><body><script>
+           const s = document.createElement('span'); s.id = 'p'; s.style.font = '20px sans-serif'; s.textContent = 'Hello wide world';
+           document.body.appendChild(s);
+           window.fallback = s.getBoundingClientRect().width;
+           s.style.fontFamily = "'Late Font', sans-serif";
+           window.early = s.getBoundingClientRect().width;
+           const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'late.css'; document.head.appendChild(l);
+           window.addEventListener('load', () => { window.atLoad = getComputedStyle(document.body).marginLeft; });
+         </script></body>"#,
+        false,
+    );
+    route(&mut routes, "/late.ttf", "font/ttf", include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf").to_vec(), false);
+    route(&mut routes, "/late.css", "text/css", "body { margin-left: 33px }", false);
+    let (origin, _gate) = serve(routes);
+    let (engine, mut page) = open(&origin);
+    let early = eval(&engine, &mut page, "String(window.early)");
+    assert_ne!(early, eval(&engine, &mut page, "String(window.fallback)"));
+    assert_eq!(early, text_width(&engine, &mut page), "measured with the web font");
+    assert_eq!(eval(&engine, &mut page, "window.atLoad"), "33px", "the sheet applied before load");
 }

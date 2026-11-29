@@ -65,8 +65,13 @@
       const st = this[S];
       if (st.status !== 'unloaded') return st.loaded;
       st.status = 'loading';
-      fontSet && fontSet[S].faces.has(this) && setLoading();
+      if (fontSet && fontSet[S].faces.has(this)) {
+        setLoading();
+        N.loadFontFamilies([st.family.replace(/^['"]|['"]$/g, '')]);
+      }
       g.fetch(st.cssUrl).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }).then(() => {
+        if (fontSet && fontSet[S].faces.has(this)) return engineIdle();
+      }).then(() => {
         st.status = 'loaded';
         st.resolve(this);
         loadedOne(this, true);
@@ -92,7 +97,11 @@
     constructor(initialFaces = []) { super(); hidden(this, S, { faces: new Set(initialFaces), status: 'loaded', loading: new Set(), loadedFaces: [], failedFaces: [], ready: Promise.resolve(this) }); }
     get size() { return this[S].faces.size; }
     get status() { return this[S].status; }
-    get ready() { return this[S].ready; }
+    get ready() {
+      // Fonts the engine still loads in the background count as loading.
+      if (N.fontLoadsPending && (N.flushStyles && N.flushStyles(), N.fontLoadsPending())) return Promise.all([this[S].ready, engineIdle()]).then(() => this);
+      return this[S].ready;
+    }
     add(f) { if (!(f instanceof FontFace)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."); this[S].faces.add(f); if (f[S].status === 'loading') setLoading(); syncFaces(); return this; }
     // CSS-connected faces belong to their @font-face rules (CSS Font
     // Loading §2.2): delete() and clear() leave them in place.
@@ -109,8 +118,10 @@
       if (!families) return Promise.reject(new SyntaxError(`Failed to execute 'load' on 'FontFaceSet': Could not resolve '${font}' as a font.`));
       // Rules inserted since the last style update take part.
       if (N.flushStyles) N.flushStyles();
+      // The engine loads (and applies) the families' faces too.
+      if (N.loadFontFamilies) N.loadFontFamilies(families);
       const matches = matching(this, families, text);
-      return Promise.all(matches.map((f) => f.load())).then(() => matches);
+      return Promise.all(matches.map((f) => f.load())).then(engineIdle).then(() => matches);
     }
     check(font, text = ' ') {
       const families = parseFontFamilies(font);
@@ -140,6 +151,18 @@
       out.push([lo, hi]);
     }
     return out;
+  }
+  // Resolves once the engine has no web font (or stylesheet) loading in the
+  // background.
+  function engineIdle() {
+    return new Promise((res) => {
+      const check = () => {
+        if (N.flushStyles) N.flushStyles();
+        if (!N.fontLoadsPending || !N.fontLoadsPending()) res();
+        else setTimeout(check, 10);
+      };
+      check();
+    });
   }
   // The document's @font-face rules as CSS-connected faces, listed first.
   let cssAdded = false;
