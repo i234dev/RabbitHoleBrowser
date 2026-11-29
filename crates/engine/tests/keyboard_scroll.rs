@@ -147,3 +147,24 @@ fn canceled_keydown_does_not_scroll_and_smooth_scrolls_animate() {
     }
     assert_eq!(offset(&e, &page, "root").1, end);
 }
+
+#[test]
+fn a_container_clipping_the_key_axis_passes_the_scroll_on() {
+    let html = r#"<!doctype html><html><head><style>
+    body { margin: 0 }
+    #parent { width: 200px; height: 200px; overflow: scroll }
+    #parent > .content { width: 400px; height: 400px; display: flex }
+    .scroller { width: 100px; height: 100px; flex-shrink: 0 }
+    .content { width: 200px; height: 200px }
+    #x { overflow-x: scroll; overflow-y: clip; overscroll-behavior-y: contain }
+    </style></head><body>
+    <div id=parent><div class=content><div id=x class=scroller><div class=content></div></div></div></div>
+    </body></html>"#;
+    let (e, mut page) = load(false, html);
+    e.pointer_down(&mut page, 50.0, 50.0, 0, Modifiers::default());
+    press(&e, &mut page, "ArrowDown", 1);
+    assert_eq!(offset(&e, &page, "x"), (0.0, 0.0));
+    assert_eq!(offset(&e, &page, "parent").1, 40.0);
+    press(&e, &mut page, "ArrowRight", 1);
+    assert_eq!(offset(&e, &page, "x").0, 40.0);
+}

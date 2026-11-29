@@ -115,7 +115,12 @@ impl Engine {
                 break;
             }
             let Some(b) = page.layout.box_of(&page.doc, n) else { continue };
-            if !b.user_scrollable() {
+            // Only a container that scrolls on the key's axis takes part:
+            // one clipping that axis neither scrolls nor stops the chain
+            // there, whatever its overscroll-behavior.
+            use rabbithole_style::Overflow::{Auto, Scroll};
+            let axis_overflow = if vertical { b.style.overflow_y } else { b.style.overflow_x };
+            if !b.scroll_container || !matches!(axis_overflow, Auto | Scroll) {
                 continue;
             }
             let overscroll = if vertical { b.style.overscroll_y } else { b.style.overscroll_x };
