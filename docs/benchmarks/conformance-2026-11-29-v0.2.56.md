@@ -34,3 +34,21 @@ The Ubuntu CI runner from `3829c6fc` also compared the interpreter with
 the JIT on 100,000 generated programs using `jitdiff --fuzz 100000 --seed 1`.
 It reported zero differences, including the 9,921 programs that ended with
 an uncaught exception.
+
+## Workspace CI after the Trusted Types follow-up
+
+On 29 November 2026 the validation workflow for `ff1d27ce` passed on all
+three platforms. Each platform reported zero failures, 14 ignored tests
+and identical per-test results with JIT off and forced on under incremental
+GC stress. The CI workflow retained the release executables and their
+validation logs. [CI run 46272405278](https://github.com/i234dev/RabbitHoleBrowser/actions/runs/46272405278)
+
+| Platform | Tests passed in each mode | Browser executable SHA-256 |
+|---|---:|---|
+| Linux x86-64 | 2,461 | `ddabb24bc885364c54d0ffa3c657914ec9655e44137b743783c4bef9da1ccb15` |
+| macOS arm64 | 2,456 | `811af4f9a8f2d83bb8983ca39d81ae8c62343674c9b9fa90e9639a36cacb50cb` |
+| Windows x86-64 | 2,470 | `8f99b8a85494bd04d51856dc375a6678116d1f1d8dade01241a9562158fa4749` |
+
+All seven CI archive digests matched the workflow metadata. The downloaded
+Linux executable reported 0.2.56 through `--version` and `about:home`. The
+Windows executable's import table showed zero separate C runtime imports.
