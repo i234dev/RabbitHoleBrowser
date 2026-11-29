@@ -640,6 +640,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "fetchText", 1, fetch_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);
+    realm.define_method(o, "setFileInputValue", 2, crate::element::set_file_input_value);
+    realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
     realm.define_method(o, "documentNode", 0, document_root);
     let dedicated_or_shared = {
         let state = state();

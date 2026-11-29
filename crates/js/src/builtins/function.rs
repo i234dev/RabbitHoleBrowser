@@ -205,7 +205,14 @@ pub fn create_dynamic_function(realm: &mut Realm, args: &[Value], kind: &str) ->
     if !params_ok || !body_ok || !whole_ok {
         return Err(realm.new_error("SyntaxError", "Invalid function parameters or body"));
     }
-    let code = realm.compile_escaped(&src, "Function", false, true)?;
+    // The function is named "anonymous" (and shows so in its source
+    // text) but, unlike a named function expression, binds no such name.
+    let mut program = crate::parser::parse_program(&src, false).map_err(|e| realm.new_error("SyntaxError", &e.message))?;
+    if let Some(crate::ast::StmtKind::Expr(crate::ast::Expr { kind: crate::ast::ExprKind::Function(f), .. })) = program.body.first_mut().map(|s| &mut s.kind) {
+        std::rc::Rc::make_mut(f).self_binding = false;
+    }
+    let code = crate::compiler::compile_program_with(&program, "Function", &src, true).map_err(|e| realm.new_error("SyntaxError", &e.message))?;
+    realm.adopt_code(&code);
     let nt = realm.new_target();
     let proto = if nt.is_object() {
         let fallback = match kind {

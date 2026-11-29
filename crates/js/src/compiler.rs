@@ -123,6 +123,13 @@ pub struct LazyScope {
 /// the function's variable environment.
 pub const EVAL_VARS: &str = "%evalvars";
 
+/// A process-unique number for the names of the hidden bindings holding
+/// `with` and eval-var objects (nested functions look them up by name).
+fn unique_scope_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl EvalSite {
     /// Private names (without `#`) of the classes enclosing the call.
     pub fn private_names(&self) -> Vec<crate::ast::Name> {
@@ -1055,7 +1062,7 @@ impl Compiler {
     /// [obj] -> [value] for a `with` binding found on `w`'s object
     /// (GetBindingValue; eval-var objects are plain declarative storage).
     fn emit_with_get(&mut self, w: &str, i: u32) {
-        if w == EVAL_VARS {
+        if w.starts_with(EVAL_VARS) {
             self.emit_ic(|ic| Op::GetProp(i, ic));
         } else {
             self.emit(Op::WithGet(i));
@@ -1110,7 +1117,7 @@ impl Compiler {
             let ends = self.emit_with_dispatch(name, &chain, &mut |c, w, i| {
                 c.emit_get_var(w);
                 c.emit(Op::Swap);
-                if w == EVAL_VARS {
+                if w.starts_with(EVAL_VARS) {
                     c.emit_ic(|ic| Op::SetProp(i, ic));
                 } else {
                     c.emit(Op::WithSet(i));
@@ -1374,7 +1381,7 @@ impl Compiler {
 
     fn annexb_block(stmts: &[Stmt], stack: &mut Vec<Vec<String>>, out: &mut Vec<(String, usize)>) {
         for s in stmts {
-            if let StmtKind::FunctionDecl(f) = &s.kind {
+            if let Some(f) = Self::declared_function(s) {
                 if f.is_async || f.is_generator {
                     continue;
                 }
@@ -1440,7 +1447,9 @@ impl Compiler {
                 stack.pop();
             }
             StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } | StmtKind::With { body, .. } => Self::annexb_stmt(body, stack, out),
-            StmtKind::Labeled { body, .. } => Self::annexb_sub(body, stack, out),
+            // A labelled function declaration is a declaration of the
+            // enclosing statement list (handled there).
+            StmtKind::Labeled { body, .. } if Self::declared_function(body).is_none() => Self::annexb_sub(body, stack, out),
             StmtKind::Try { block, handler, finalizer } => {
                 Self::annexb_block(block, stack, out);
                 if let Some((param, body)) = handler.as_deref() {
@@ -1463,7 +1472,7 @@ impl Compiler {
                 // The case clauses share one block scope.
                 for c in cases {
                     for s in &c.body {
-                        if let StmtKind::FunctionDecl(f) = &s.kind {
+                        if let Some(f) = Self::declared_function(s) {
                             if let (false, false, Some(n)) = (f.is_async, f.is_generator, &f.name) {
                                 if !stack.iter().any(|set| set.iter().any(|x| x == &**n)) {
                                     out.push((n.to_string(), Rc::as_ptr(f) as usize));
@@ -1513,6 +1522,11 @@ impl Compiler {
                     Some(n) => out.push((n.to_string(), BindKind::Function)),
                     None => out.push((DEFAULT_EXPORT_BINDING.to_string(), BindKind::Function)),
                 },
+                StmtKind::Labeled { .. } if block_functions => {
+                    if let Some(n) = Self::declared_function(s).and_then(|f| f.name.as_ref()) {
+                        out.push((n.to_string(), BindKind::Function));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1533,6 +1547,16 @@ impl Compiler {
         Ok(())
     }
 
+    /// The function a declaration statement declares, through labels
+    /// (`l: function f() {}` declares `f` like `function f() {}`).
+    fn declared_function(s: &Stmt) -> Option<&Rc<Function>> {
+        match &s.kind {
+            StmtKind::FunctionDecl(f) => Some(f),
+            StmtKind::Labeled { body, .. } => Self::declared_function(body),
+            _ => None,
+        }
+    }
+
     fn hoist_functions(&mut self, stmts: &[Stmt]) -> CResult<()> {
         for s in stmts {
             let s = match &s.kind {
@@ -1540,7 +1564,7 @@ impl Compiler {
                 StmtKind::Export(ExportDecl::DefaultDecl(d)) => d,
                 _ => s,
             };
-            if let StmtKind::FunctionDecl(f) = &s.kind {
+            if let Some(f) = Self::declared_function(s) {
                 // Anonymous `export default function () {}` is named
                 // "default" but bound to the hidden `*default*` slot.
                 let name = f.name.as_deref().unwrap_or(DEFAULT_EXPORT_BINDING).to_string();
@@ -1619,7 +1643,7 @@ impl Compiler {
             self.check_duplicates(&lex, &vars)?;
             let mut funcs: Vec<JsStr> = Vec::new();
             for s in program.body.iter() {
-                if let StmtKind::FunctionDecl(f) = &s.kind {
+                if let Some(f) = Self::declared_function(s) {
                     if let Some(n) = &f.name {
                         let n = JsStr::new(n);
                         funcs.retain(|x| x != &n);
@@ -1686,10 +1710,7 @@ impl Compiler {
         let lex = Self::collect_lexical(body, false);
         let funcs: Vec<Rc<Function>> = body
             .iter()
-            .filter_map(|s| match &s.kind {
-                StmtKind::FunctionDecl(f) => Some(f.clone()),
-                _ => None,
-            })
+            .filter_map(|s| Self::declared_function(s).cloned())
             .collect();
         let mut var_like = vars.clone();
         for f in &funcs {
@@ -1826,12 +1847,15 @@ impl Compiler {
     fn emit_declare_eval_var(&mut self, name: &str) {
         let mut node = self.outer.clone();
         while let Some(n) = node {
-            if n.names.contains_key(name) && !n.is_script && n.materialized {
+            // B.3.4: a simple catch parameter (a parameter binding in a
+            // block scope) does not stop the var from being instantiated.
+            let catch_param = !n.is_function && n.names.get(name).is_some_and(|&(_, k)| k == BindKind::Param);
+            if n.names.contains_key(name) && !n.is_script && n.materialized && !catch_param {
                 return;
             }
             if n.is_function || n.is_script {
-                if n.with_name.is_some() {
-                    self.emit_get_var(EVAL_VARS);
+                if let Some(w) = n.with_name.clone() {
+                    self.emit_get_var(&w);
                     let i = self.const_str(name);
                     self.emit(Op::DeclareEvalVar(i));
                     return;
@@ -1994,10 +2018,13 @@ impl Compiler {
         if eval_vars {
             // Sloppy direct eval may declare vars here: they live on an
             // object consulted before enclosing scopes.
-            let loc = self.declare(EVAL_VARS, BindKind::Hidden);
+            // Each function's object has a name of its own: a nested
+            // function with its own eval must still reach this one.
+            let name = format!("{EVAL_VARS}{}", unique_scope_id());
+            let loc = self.declare(&name, BindKind::Hidden);
             self.emit(Op::NewEvalVars);
             self.emit_init_loc(loc);
-            self.fs().scopes[0].with_name = Some(EVAL_VARS.to_string());
+            self.fs().scopes[0].with_name = Some(name);
         }
 
         // Parameters.
@@ -2131,7 +2158,10 @@ impl Compiler {
         };
         // An `arguments` object referenced from nested arrows must live in
         // the heap scope: declare it now, before the scope layout is fixed.
-        if !f.is_arrow && crate::captures::is_captured(&self.fs_ref().captured, "arguments") && !self.fs_ref().scopes[0].names.contains_key("arguments") {
+        // So must one a legacy `f.arguments` read may return (see
+        // `Realm::legacy_function_property`).
+        let legacy_args = !f.is_arrow && !self.fs_ref().flags.is_strict && self.fs_ref().captured.contains(crate::captures::LEGACY_ARGS);
+        if !f.is_arrow && (legacy_args || crate::captures::is_captured(&self.fs_ref().captured, "arguments")) && !self.fs_ref().scopes[0].names.contains_key("arguments") {
             let loc = self.declare("arguments", BindKind::Hidden);
             self.fs().arguments_loc = Some(loc);
             self.fs().flags.uses_arguments = true;
@@ -2321,9 +2351,9 @@ impl Compiler {
                 }
             }
             if n.is_function || n.is_script {
-                if n.with_name.is_some() {
+                if let Some(w) = n.with_name.clone() {
                     // The caller's eval-var object.
-                    self.emit_get_var(EVAL_VARS);
+                    self.emit_get_var(&w);
                     self.emit(Op::Swap);
                     let i = self.const_str(name);
                     self.emit_ic(|ic| Op::SetProp(i, ic));
@@ -2481,9 +2511,9 @@ impl Compiler {
                 self.emit(Op::ToObject);
                 // The object lives in a hidden heap binding of the body's
                 // scope, so closures created inside the body see it too.
-                let fs = self.fs();
-                fs.hidden_counter += 1;
-                let hidden = format!("%with{}", fs.hidden_counter);
+                // Named uniquely: nested functions reach it by name (see
+                // `with_chain`), past their own `with` objects.
+                let hidden = format!("%with{}", unique_scope_id());
                 let mat = self.push_block_scope_with(&[(hidden.clone(), BindKind::Var)], true);
                 self.emit_init_var(&hidden)?;
                 self.fs().scopes.last_mut().unwrap().with_name = Some(hidden);
@@ -3989,7 +4019,7 @@ impl Compiler {
                 let chain = self.with_chain(n);
                 let ends = self.emit_with_dispatch(n, &chain, &mut |c, w, i| {
                     c.emit_get_var(w);
-                    if w == EVAL_VARS {
+                    if w.starts_with(EVAL_VARS) {
                         // A var created by direct eval: a plain call.
                         c.emit_ic(|ic| Op::GetProp(i, ic));
                         c.emit(Op::Undefined);
@@ -4518,6 +4548,23 @@ impl Compiler {
                     return self.emit_ref_set_keep(n);
                 }
             }
+            if let Pattern::Identifier(n) = target {
+                // Strict PutValue on a reference resolved before the value:
+                // an unresolvable global stays an error even if evaluating
+                // the value creates it.
+                if self.fs_ref().flags.is_strict && crate::ast::may_create_binding(value) && matches!(self.resolve(n), Resolved::Global) && self.with_chain(n).is_empty() {
+                    let i = self.const_str(n);
+                    self.emit(Op::HasGlobal(i));
+                    self.compile_expr_named(value, Some(n))?;
+                    self.emit(Op::Swap);
+                    let resolvable = self.emit(Op::JumpIfTrue(0));
+                    let m = self.const_str(&format!("{} is not defined", n));
+                    self.emit(Op::ThrowConst(0, m));
+                    self.patch_jump(resolvable);
+                    self.emit(Op::Dup);
+                    return self.compile_pattern_store(target, false);
+                }
+            }
             let name = pattern_name(target);
             self.compile_expr_named(value, name)?;
             self.emit(Op::Dup);
@@ -4895,7 +4942,7 @@ impl Compiler {
                 ClassMember::Field { key, value, is_static } => {
                     if let PropertyKey::Computed(k) = key {
                         // evaluate key now into hidden slot
-                        self.compile_expr(k)?;
+                        self.compile_class_computed_key(k)?;
                         self.emit(Op::ToPropertyKey);
                         let slot_name = computed_field_slots[computed_i].clone();
                         computed_i += 1;
@@ -5020,7 +5067,7 @@ impl Compiler {
                 Some(s)
             }
             PropertyKey::Computed(e) => {
-                self.compile_expr(e)?;
+                self.compile_class_computed_key(e)?;
                 self.emit(Op::ToPropertyKey);
                 None
             }
@@ -5029,6 +5076,31 @@ impl Compiler {
                 Some(format!("#{}", n))
             }
         })
+    }
+
+    /// A class element's computed key, as strict code (see
+    /// [`crate::ast::strict_class_key`]).
+    fn compile_class_computed_key(&mut self, e: &Expr) -> CResult<()> {
+        if self.fs_ref().flags.is_strict || !crate::ast::strict_class_key(e) {
+            return self.compile_expr(e);
+        }
+        let f = Rc::new(Function {
+            name: None,
+            params: vec![],
+            body: FunctionBody::Expr(Box::new(e.clone())),
+            is_arrow: true,
+            is_async: false,
+            is_generator: false,
+            strict: true,
+            pos: e.pos,
+            span: (0, 0),
+            self_binding: false,
+        });
+        let idx = self.compile_function_rc(&f, None)?;
+        self.emit(Op::MakeClosure(idx));
+        self.emit(Op::Undefined);
+        self.emit(Op::Call(0, crate::bytecode::NO_DESC));
+        Ok(())
     }
 
     fn emit_static_field(&mut self, slot_name: Option<&str>, key: &PropertyKey, value: &Option<Expr>) -> CResult<()> {

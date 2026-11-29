@@ -1014,7 +1014,38 @@ pub fn parse_date(s: &str) -> f64 {
         // Minus zero is not a valid extended year (and not a loose date).
         return f64::NAN;
     }
+    if numeric_date_then_t(s) {
+        // `YYYY-M-DTHH:MM` and the like: the `T` form must be ISO
+        // (as in SpiderMonkey; the loose form takes a space instead).
+        return f64::NAN;
+    }
     parse_loose(s).unwrap_or(f64::NAN)
+}
+
+/// `[+-]digits-d{1,2}-d{1,2}` directly followed by `T`.
+fn numeric_date_then_t(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i - start
+    };
+    if digits(&mut i) == 0 {
+        return false;
+    }
+    for _ in 0..2 {
+        if b.get(i) != Some(&b'-') {
+            return false;
+        }
+        i += 1;
+        if !(1..=2).contains(&digits(&mut i)) {
+            return false;
+        }
+    }
+    matches!(b.get(i), Some(b'T' | b't'))
 }
 
 fn parse_iso(s: &str) -> Option<f64> {
@@ -1093,13 +1124,11 @@ fn parse_iso(s: &str) -> Option<f64> {
                     let sign = if b[i] == b'-' { -1 } else { 1 };
                     i += 1;
                     let oh = digits(&mut i, 2)?;
-                    let mut om = 0;
+                    // `±HH:mm` or `±HHmm`; a bare `±HH` is no ISO offset.
                     if i < b.len() && b[i] == b':' {
                         i += 1;
-                        om = digits(&mut i, 2)?;
-                    } else if i + 2 <= b.len() {
-                        om = digits(&mut i, 2)?;
                     }
+                    let om = digits(&mut i, 2)?;
                     offset = Some(sign * (oh * 60 + om));
                 }
                 _ => {}

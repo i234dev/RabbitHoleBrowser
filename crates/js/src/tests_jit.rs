@@ -738,7 +738,7 @@ out.join('|')
 "#, "3|6|3:4:5|TypeError|v:101");
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod disable_cached_execution {
     use super::*;
     use crate::heap::ObjectKind;

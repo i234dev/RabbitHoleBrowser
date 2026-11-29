@@ -2952,6 +2952,74 @@ impl Realm {
         }
     }
 
+    /// Legacy `f.caller` / `f.arguments` of a sloppy plain function `f`
+    /// (web reality: other engines answer them as own properties). Only
+    /// while `f` has no own such property and inherits the
+    /// %ThrowTypeError% accessors from %Function.prototype%; `None` leaves
+    /// the read to the ordinary lookup.
+    pub(crate) fn legacy_function_property(&mut self, id: ObjectId, key: &PropertyKey) -> Option<Value> {
+        let PropertyKey::String(k) = key else { return None };
+        let caller = k.eq_str("caller");
+        if !caller && !k.eq_str("arguments") {
+            return None;
+        }
+        let o = self.obj(id);
+        let ObjectKind::Function(c) = &o.kind else { return None };
+        let fl = &c.code.flags;
+        if fl.is_strict || fl.is_arrow || fl.is_async || fl.is_generator || fl.is_method || fl.is_class_constructor {
+            return None;
+        }
+        let fp = self.intrinsics.function_proto;
+        if o.proto != Some(fp) || o.props.get(key).is_some() {
+            return None;
+        }
+        let tte = *self.intrinsics.others.get("ThrowTypeError")?;
+        match self.obj(fp).props.get(key) {
+            Some(p) if p.flags & ACCESSOR != 0 && p.getter_cloned().is_some_and(|g| matches!(g.v(), V::Object(g) if g == tte)) => {}
+            _ => return None,
+        }
+        // The most recent active invocation of `f`.
+        let Some(fi) = self.frames.iter().rposition(|f| f.func == Some(id)) else { return Some(Value::Null) };
+        if caller {
+            // The function that called it, past direct eval code (which
+            // runs as a closure of an arrow body with no source span); null
+            // for script code and for strict, async or generator callers
+            // (as in https://github.com/claudepache/es-legacy-function-reflection).
+            for f in self.frames[..fi].iter().rev() {
+                let code = f.code();
+                if code.flags.is_arrow && code.source_span.is_none() {
+                    continue;
+                }
+                let Some(g) = f.func else { return Some(Value::Null) };
+                let plain = match &self.obj(g).kind {
+                    ObjectKind::Function(c) => !c.code.flags.is_strict && !c.code.flags.is_async && !c.code.flags.is_generator,
+                    _ => false,
+                };
+                return Some(if plain { Value::Object(g) } else { Value::Null });
+            }
+            return Some(Value::Null);
+        }
+        let code = self.frames[fi].code();
+        if let Some(al) = code.arguments_loc {
+            let v = self.read_param(fi, al);
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+        // No arguments object: rebuild one from the actual arguments the
+        // frame keeps, or else from the parameters.
+        let f = &self.frames[fi];
+        let mut args: Vec<Value> = if code.flags.args_direct { self.vstack[f.bottom()..f.bottom() + f.argc as usize].to_vec() } else { code.param_locs.iter().map(|&l| self.read_param(fi, l)).collect() };
+        if let Some(map) = code.arg_map.as_ref() {
+            for (i, a) in args.iter_mut().enumerate() {
+                if let Some(Some(loc)) = map.get(i) {
+                    *a = self.read_param(fi, *loc);
+                }
+            }
+        }
+        Some(self.create_arguments_object(&args, None))
+    }
+
     /// `arguments[key]` read of an `args_direct` frame.
     fn args_get(&mut self, fi: usize, key: Value) -> JsResult<Value> {
         let f = &self.frames[fi];
@@ -3455,6 +3523,12 @@ impl Realm {
                         _ => "undefined",
                     };
                     push!(Value::str(t));
+                }
+                Op::HasGlobal(i) => {
+                    let key = const_key!(i);
+                    let name = key.as_str().unwrap().clone();
+                    let has = self.global_lex.get(&name).is_some() || self.has_property(self.global, &key)?;
+                    push!(Value::Bool(has));
                 }
                 Op::GlobalDeclCheck => {
                     let code = frame!().code;
@@ -4856,6 +4930,19 @@ impl Realm {
         let id = match obj.v() {
             V::Object(id) => id,
             V::Undefined | V::Null => return self.type_error("Cannot convert undefined or null to object"),
+            // A String wrapper's `length` and indices are non-configurable
+            // own properties; other wrappers have none.
+            V::String(st) => {
+                let own = match &key {
+                    PropertyKey::String(k) if k.eq_str("length") => true,
+                    _ => key.as_array_index().is_some_and(|i| (i as usize) < st.len()),
+                };
+                if own && strict {
+                    let k = self.key_display(&key);
+                    return self.type_error(&format!("Cannot delete property '{}' of string", k));
+                }
+                return Ok(!own);
+            }
             _ => return Ok(true),
         };
         let r = self.delete_property(id, &key)?;

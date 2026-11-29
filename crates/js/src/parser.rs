@@ -2226,7 +2226,9 @@ impl<'a> Parser<'a> {
                 },
             });
         }
-        if self.is_ident("await") && (self.ctx.in_async || (self.ctx.is_module && !self.ctx.in_function)) {
+        // Field initializers and static blocks are function boundaries: no
+        // module top-level await there.
+        if self.is_ident("await") && (self.ctx.in_async || (self.ctx.is_module && !self.ctx.in_function && !self.ctx.in_class_body)) {
             self.note_await();
             self.advance()?;
             let operand = self.parse_unary_impl(false)?;

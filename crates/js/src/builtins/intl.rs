@@ -317,8 +317,9 @@ fn collation_key(s: &str, o: &CollatorOptions) -> Vec<(u32, u8, u8)> {
         // Letters sort after punctuation/digits; keep Unicode order within letters.
         let primary = lower as u32;
         out.push((primary, if accented { c as u32 as u8 | 1 } else { 0 }, if is_upper { 1 } else { 0 }));
-        // German phonebook collation: ä, ö, ü sort as ae, oe, ue.
-        if o.collation == "phonebk" && matches!(c, 'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü') {
+        // German phonebook collation: ä, ö, ü sort as ae, oe, ue; the
+        // search collation (CLDR `&AE<<ä<<<Ä`) as their secondary variants.
+        if (o.collation == "phonebk" || (o.usage == "search" && o.locale.lang == "de")) && matches!(c, 'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü') {
             out.push(('e' as u32, 0, 0));
         }
     }
@@ -365,6 +366,10 @@ pub fn collator_compare(a: &str, b: &str, o: &CollatorOptions) -> std::cmp::Orde
         }
     }
     if sens == "variant" {
+        if o.ignore_punctuation {
+            let kept = |s: &str| s.chars().filter(|c| !(c.is_ascii_punctuation() || c.is_whitespace())).collect::<String>();
+            return kept(a).cmp(&kept(b));
+        }
         return a.cmp(b);
     }
     Ordering::Equal
