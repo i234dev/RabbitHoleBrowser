@@ -470,14 +470,36 @@
   const customMessages = new WeakMap();
   const EMAIL = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
   const NUMERIC = ['number', 'range', 'date', 'month', 'week', 'time', 'datetime-local'];
+  // HTML date microsyntax (not Date.parse): any year from 1, a valid month
+  // and day; the result is the time value of that UTC midnight.
+  function dayMs(y, mo, d) {
+    if (y < 1 || mo < 1 || mo > 12 || d < 1) return NaN;
+    const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+    if (d > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1]) return NaN;
+    const t = new Date(0);
+    t.setUTCFullYear(y, mo - 1, d);
+    return t.getTime();
+  }
   function numValue(type, v) {
     if (v === '') return NaN;
     switch (type) {
-      case 'date': { const t = Date.parse(v + 'T00:00:00Z'); return /^\d{4,}-\d\d-\d\d$/.test(v) ? t : NaN; }
-      case 'month': { const m = /^(\d{4,})-(\d\d)$/.exec(v); return m ? (+m[1] - 1970) * 12 + (+m[2] - 1) : NaN; }
-      case 'week': { const m = /^(\d{4,})-W(\d\d)$/.exec(v); return m ? Date.UTC(+m[1], 0, 1) + (+m[2] - 1) * 604800000 : NaN; }
-      case 'time': { const m = /^(\d\d):(\d\d)(?::(\d\d(?:\.\d+)?))?$/.exec(v); return m ? (+m[1] * 3600 + +m[2] * 60 + +(m[3] || 0)) * 1000 : NaN; }
-      case 'datetime-local': { const t = Date.parse(v.replace(' ', 'T') + 'Z'); return Number.isFinite(t) ? t : NaN; }
+      case 'date': { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(v); return m ? dayMs(+m[1], +m[2], +m[3]) : NaN; }
+      case 'month': { const m = /^(\d{4,})-(\d\d)$/.exec(v); return m && +m[1] > 0 && +m[2] >= 1 && +m[2] <= 12 ? (+m[1] - 1970) * 12 + (+m[2] - 1) : NaN; }
+      case 'week': {
+        const m = /^(\d{4,})-W(\d\d)$/.exec(v);
+        if (!m || +m[1] < 1 || +m[2] < 1) return NaN;
+        // A year has 53 ISO weeks when it starts on a Thursday, or on a
+        // Wednesday in a leap year.
+        const y = +m[1], jan1 = new Date(dayMs(y, 1, 1)).getUTCDay(), leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+        if (+m[2] > (jan1 === 4 || (leap && jan1 === 3) ? 53 : 52)) return NaN;
+        return Date.UTC(y, 0, 1) + (+m[2] - 1) * 604800000;
+      }
+      case 'time': { const m = /^(\d\d):(\d\d)(?::(\d\d(?:\.\d{1,3})?))?$/.exec(v); return m && +m[1] <= 23 && +m[2] <= 59 && +(m[3] || 0) < 60 ? (+m[1] * 3600 + +m[2] * 60 + +(m[3] || 0)) * 1000 : NaN; }
+      case 'datetime-local': {
+        const m = /^(\d{4,})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(v);
+        if (!m || +m[4] > 23 || +m[5] > 59 || +(m[6] || 0) > 59) return NaN;
+        return dayMs(+m[1], +m[2], +m[3]) + ((+m[4] * 60 + +m[5]) * 60 + +(m[6] || 0)) * 1000 + +((m[7] || '0') + '00').slice(0, 3);
+      }
       default: { const t = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(v.trim()) ? parseFloat(v) : NaN; return t; }
     }
   }
