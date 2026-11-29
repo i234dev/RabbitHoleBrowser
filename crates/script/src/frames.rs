@@ -59,9 +59,24 @@ pub(crate) fn install(realm: &mut Realm) {
     }
 }
 
+/// The realm (index in this agent) of the document of frame `id`, when
+/// that document shares this agent (see [`crate::agent`]).
+pub(crate) fn shared_realm(realm: &mut Realm, id: u64) -> Option<u16> {
+    if crate::agent::table(realm).is_none() || id == crate::agent::active().frame {
+        return None;
+    }
+    let serial = with_env(|env| env.frame_realm(id))?;
+    let index = crate::agent::entry_index(realm, serial)?;
+    crate::agent::realm_attached(realm, serial).then_some(index)
+}
+
 /// The document of frame `id` as a node of this realm (same-origin
-/// frames), or null.
+/// frames), or null. A frame sharing this agent: its realm's own wrapper
+/// of its document.
 pub(crate) fn frame_document_value(realm: &mut Realm, id: u64) -> Value {
+    if let Some(index) = shared_realm(realm, id) {
+        return realm.in_realm(index, |r| crate::host::wrap(r, crate::host::NodeRef::main(rabbithole_dom::Document::ROOT)));
+    }
     if id >= crate::host::FRAME_DOC as u64 || with_env(|env| env.frame_document(id).is_none()) {
         return Value::Null;
     }
@@ -83,6 +98,12 @@ pub(crate) fn window_for(realm: &mut Realm, id: Option<u64>) -> JsResult<Value> 
         Some(id) => api_call(realm, "windowFor", &[Value::Number(id as f64)]),
         None => Ok(Value::Null),
     }
+}
+
+/// `postMessage` from the running realm to frame `args[0]` (message,
+/// targetOrigin, transfer follow).
+pub(crate) fn post_to_frame(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
+    api_call(realm, "postToFrame", args)
 }
 
 /// Deliver a message posted by another frame: a `MessageEvent` on window.
@@ -203,6 +224,12 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let what = realm.to_rust_string(arg(args, 1))?;
     Ok(match what.as_str() {
         "self" => Value::Number(id as f64),
+        // The global of a frame whose realm shares this agent (its
+        // WindowProxy), or null: other frames get a cross-realm proxy.
+        "shared" => match shared_realm(realm, id) {
+            Some(index) => Value::Object(realm.realm_global(index)),
+            None => Value::Null,
+        },
         "parent" => id_value(with_env(|env| env.frame_parent(id))),
         "top" => {
             let mut cur = id;

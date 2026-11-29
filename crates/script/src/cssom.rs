@@ -661,7 +661,7 @@ pub(crate) fn style_object(realm: &mut Realm, wrapper: ObjectId, n: NodeRef) -> 
     }
     let p = proto("CSSStyleDeclaration");
     let target = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(target, Box::new(n));
+    crate::host::hold_node(realm, target, n);
     realm.set_class_name(target, "CSSStyleDeclaration");
     let proxy = make_proxy(realm, target, &[("get", style_get), ("set", style_set), ("has", style_has), ("ownKeys", style_own_keys)]);
     set_hidden(realm, wrapper, "__style", proxy.clone());
@@ -1408,7 +1408,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     };
     let p = proto("CSSStyleDeclaration");
     let target = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(target, Box::new(n));
+    crate::host::hold_node(realm, target, n);
     realm.set_class_name(target, "CSSStyleDeclaration");
     realm.define_method(target, "getPropertyValue", 1, cs_get_property_value);
     realm.define_method(target, "getPropertyPriority", 1, cs_empty);

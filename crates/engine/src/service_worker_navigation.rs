@@ -110,7 +110,7 @@ impl Engine {
         // The committed document owns its real client before deferred external
         // scripts arrive. Keep this realm when starting those scripts later.
         if page.script.host.is_none() {
-            let host = { let mut env = crate::scripting::EngineEnv { engine: self, page }; rabbithole_script::ScriptHost::new(&mut env) };
+            let host = self.new_script_host(page);
             page.script.host = Some(host);
         }
     }
