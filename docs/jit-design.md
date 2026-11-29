@@ -30,7 +30,9 @@ Desde 0.1.21 el JIT está **activado por defecto** en x86-64: Speedometer 3.1 co
 secciones siguientes que dicen «apagado por defecto» son históricas.
 La selección explícita `--jit=on` / `RABBITHOLE_JIT=on` admite también Windows
 x64 con las tablas de unwind registradas y la retirada diferida descritas al
-final de este documento. No activa el backend ARM64 ni registra código Wasm.
+final de este documento. En AArch64 (macOS y Linux) existe un backend propio
+desde la rama `jit-arm64` (sección «Backend AArch64» al final); no registra
+código Wasm.
 La prueba `jit_cli` ejecuta el binario real en procesos separados, comprueba la
 precedencia del argumento sobre el entorno y exige entradas nativas del probe
 con `on`, ninguna con `off`, y el mismo resultado JavaScript.
@@ -1742,3 +1744,89 @@ rechazaba 469 (las de las suites finales: gráficos −9 %, Perf-Dashboard
 compila 1.340 funciones y no rechaza ninguna. El límite es un tope de mappings
 ejecutables por hilo, no memoria reservada: solo se ocupa lo compilado y se
 libera con las funciones.
+
+## Backend AArch64 (2026-11-28, rama `jit-arm64`)
+
+Objetivo: el mismo compilador base en Apple silicon (y Linux/Android arm64),
+con paridad funcional con x86-64 antes que rendimiento.
+
+- `crates/jit/src/aarch64.rs`: ensamblador A64 (inmediatos `movz/movn/movk`
+  y de máscara, aritmética y lógica, desplazamientos, cargas y
+  almacenamientos con cualquier desplazamiento vía `x17`, pares, dobles,
+  `fjcvtzs`, saltos con fixups y modo «far» para funciones de más de 1 MiB,
+  listados). Las pruebas de codificación comparan con palabras producidas por
+  el ensamblador del sistema (`clang -c` + `otool -t`).
+- Memoria ejecutable: en macOS arm64, `mmap(MAP_JIT)` con
+  `pthread_jit_write_protect_np(0)` mientras se copia (un guard restaura el
+  modo ejecución si el parche entra en pánico) y `sys_icache_invalidate`. En
+  Linux arm64 se mantiene RW → RX con `mprotect` y limpieza de caché
+  `DC CVAU`/`IC IVAU` + `DSB ISH`/`ISB`. El entitlement
+  `com.apple.security.cs.allow-jit` solo hace falta para binarios firmados con
+  hardened runtime.
+- `crates/js/src/jit/emit_a64.rs` replica cada plantilla de `emit.rs` sobre el
+  mismo modelo (todos los valores en el frame, entrada en cualquier frontera
+  de instrucción, cambio de frame sin recursión nativa, mismos helpers y
+  stubs). Registros fijos: `x19` contexto, `x20` slots, `x21` `TAG_MIN`, `x22`
+  `TAG_BIGINT`, `x23` constantes, `x24` el hueco, `x29` frame pointer; `x18`
+  nunca se toca. La tabla de entrada va justo después del salto de despacho.
+  `plan.rs` comparte la clasificación de instrucciones y la validación entre
+  ambos backends; los helpers usan `sysv64` en x86-64 y la convención C en
+  el resto (macro `jit_fn!`).
+- Diferencias deliberadas de rendimiento (mismo resultado): operandos
+  cargados directamente en registros de coma flotante y NaN canonicalizado
+  fuera de línea; ToInt32 con `fjcvtzs` (todo Apple silicon; detectado en
+  Linux); resto entero con `sdiv`/`msub` cuando el dividendo es int32 no
+  negativo y el divisor int32 no nulo; caché de números en `d8`–`d15`
+  (callee-saved) dentro de código lineal, con escritura directa en el frame.
+  Una instrucción alcanzada por salto, tabla de entrada o continuación de un
+  camino lento recarga y comprueba los slots cacheados; si alguno ya no es un
+  número ejecuta una copia de la instrucción compilada sin caché. Antes de
+  cada etiqueta, dos slots que compartían registro tras un `Mov` dejan de
+  compartirlo (en otro camino pueden valer distinto; `jitdiff` lo encontró).
+  `RABBITHOLE_JIT_NO_CACHE=1` compila sin la caché, para bisecar.
+- `cargo check --target aarch64-unknown-linux-gnu` de `rabbithole-jit` y
+  `rabbithole-js` (con pruebas) pasa; falta probar en hardware Linux arm64.
+
+Fallo preexistente encontrado durante la validación (afectaba también a
+x86-64 con el JIT activado por defecto y al intérprete): las entradas
+Rust→JS (`entry_tick`) consumían la cuenta atrás de safe points del run
+loop sin comprobar el watchdog, y un bucle con un número de ticks por
+iteración divisor del intervalo (`for (;;) { nativo que llama a JS; f() }`)
+no llegaba nunca a un safe point completo. Las entradas cuentan ahora por
+separado (rama `jit-interrupt-fix`, 67996d61); las pruebas fijan ellas
+mismas los umbrales (apagado, 0, 2 y el de por defecto).
+
+Validación en un Mac M5 (macOS 27, 2026-11-28):
+
+- `rabbithole-jit` 11/11; `tests_jit` 28/28.
+- `rabbithole-js` y `rabbithole-script` con `RH_GC_STRESS=inc`: 554 pruebas
+  correctas con JIT apagado y con JIT a umbral 0, mismo conjunto; umbral 2
+  igual. `rabbithole-agent --test frameworks`: 66/66 en ambos modos.
+- `jitdiff`: corpus de `perf.rs` y 20.000 programas aleatorios (semilla 1),
+  0 diferencias.
+- test262 con `RABBITHOLE_JIT=on RABBITHOLE_JIT_THRESHOLD=0`, `-j 8`:
+  46.017 pasan, 47 fallan, 7.614 omitidas: 0 regresiones frente a
+  `crates/js/tests/test262_baseline.txt`.
+- x86-64 (Dell, lane a3): `rabbithole-jit` y `rabbithole-js` con JIT apagado
+  y a umbral 0, sin cambios.
+
+Revalidación tras la caché de números y los arreglos (4229a7a2 +
+`jit-interrupt-fix`, 2026-11-29): `rabbithole-js` + `rabbithole-script`
+557 pruebas idénticas con JIT apagado, a umbral 0, a umbral 2 y al de por
+defecto (`RH_GC_STRESS=inc`); `frameworks` 66 en los cuatro modos; test262 a
+umbral 0 y al de por defecto 46.017 / 47 / 7.614, 0 regresiones; `jitdiff`
+100.000 programas aleatorios, 0 diferencias. En x86-64 la misma rama:
+`rabbithole-js` 240 y `rabbithole-script` 302 en los ocho modos (cuatro
+umbrales, con y sin GC stress).
+
+Medidas orientativas de `perf.rs` en el M5 (mismo binario, JIT apagado →
+encendido, mínimo de rondas alternas; máquina compartida con otras
+compilaciones, carga 16–27 en 10 núcleos, así que las cifras varían hasta 2×
+entre tandas; tiempo de CPU del hilo en la última): bucles numéricos
+`hot_7ops` 3,9–4,0×, `hot_bits` 2,3–2,5×, `hot_branchy` 2,4–2,5×,
+`hot_numeric` 1,6–1,8×, `empty_loop` 3–7×; accesos `absent_props` 2,5–2,9×,
+`poly_props` 1,9–2,3×, `props` 1,4–2,1×; llamadas `call_args`/`call_arrow`
+1,5–1,8×; los casos dominados por asignación y builtins (`class_new`,
+`array_map`, `json`, `string_ops`) quedan dentro del ruido. Falta una
+medida en una máquina sin carga.
+
