@@ -1822,10 +1822,18 @@ pub struct ComputedStyle {
     /// Individual transforms and 3D properties (`None`: all initial).
     pub transform3d: Option<Box<Transform3dProps>>,
     pub outline_width: f32,
+    /// `outline-style: auto`: an automatic color takes `accent-color`.
+    pub outline_auto: bool,
+    /// `box-decoration-break: clone`: each fragment gets the whole box's
+    /// borders, padding and backgrounds.
+    pub box_decoration_clone: bool,
     pub outline_style: BorderStyle,
     /// `None` = `invert`/currentcolor
     pub outline_color: Option<Color>,
     pub outline_offset: f32,
+    /// `outline-offset: inset` (CSS UI 4): the outline is drawn inside the
+    /// border edge (an offset of minus the outline width).
+    pub outline_offset_inset: bool,
     /// `filter: opacity()/blur()/grayscale()` — only opacity is applied (multiplied into `opacity`).
     pub backdrop: bool,
     /// SVG presentation properties declared for the element by the page
@@ -2095,6 +2103,15 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// The used `outline-offset` (`inset`: minus the outline width).
+    pub fn used_outline_offset(&self) -> f32 {
+        if self.outline_offset_inset {
+            -self.outline_width
+        } else {
+            self.outline_offset
+        }
+    }
+
     /// Initial values (the root element inherits from this).
     pub fn initial() -> ComputedStyle {
         ComputedStyle {
@@ -2211,9 +2228,12 @@ impl ComputedStyle {
             transform_origin: (Length::Percent(50.0), Length::Percent(50.0)),
             transform3d: None,
             outline_width: 3.0,
+            outline_auto: false,
+            box_decoration_clone: false,
             outline_style: BorderStyle::None,
             outline_color: None,
             outline_offset: 0.0,
+            outline_offset_inset: false,
             backdrop: false,
             svg_props: Vec::new(),
             filters: Vec::new(),

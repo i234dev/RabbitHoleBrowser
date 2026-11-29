@@ -19,6 +19,7 @@ mod vars;
 mod color_spaces;
 pub mod color_calc;
 pub mod color_model;
+pub mod color_profile;
 
 pub use computed::*;
 pub use color_spaces::{alpha_parts, layer_parts, color_to_wide, interpolate as interpolate_color, interpolate_wide, wide_to_color, ComputedColor, ColorInterp, HueMethod, InterpSpace, Wide};
@@ -95,6 +96,8 @@ pub struct StyledTree {
     /// @position-try names belong to the tree scope that owns the sheet.
     pub position_tries: HashMap<NodeId, HashMap<String, Vec<Declaration>>>,
     pub font_faces: Vec<FontFace>,
+    /// `@color-profile` rules: (name, absolute URL of the profile).
+    pub color_profiles: Vec<(String, String)>,
     /// `@keyframes` by name: (offsets, declarations) per frame, raw.
     pub keyframes: HashMap<String, Vec<(Vec<f32>, Vec<Declaration>)>>,
     /// Computed font size of the root element (px).
@@ -133,6 +136,7 @@ impl StyledTree {
             any_motion_path: false,
             position_tries: HashMap::new(),
             font_faces: Vec::new(),
+            color_profiles: Vec::new(),
             keyframes: HashMap::new(),
             root_font_size: 16.0,
         }

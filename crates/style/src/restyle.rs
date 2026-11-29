@@ -821,6 +821,8 @@ pub struct StyleEngine {
     aux_dirty: bool,
     /// `@font-feature-values` by lower-cased family.
     feature_values: Rc<std::collections::HashMap<String, Vec<(String, String, Vec<u32>)>>>,
+    /// `@color-profile` names and URLs (for `color(--name ...)`).
+    color_profiles: Rc<std::collections::HashMap<String, String>>,
     inval: InvalidationMap,
     /// Last `:has()` results per subject (see `HasRule`).
     has_cache: HashMap<(NodeId, u32), bool>,
@@ -905,6 +907,7 @@ impl StyleEngine {
             pending_roots: Vec::new(),
             aux_dirty: false,
             feature_values: Rc::new(std::collections::HashMap::new()),
+            color_profiles: Rc::new(std::collections::HashMap::new()),
             inval,
             has_cache: HashMap::new(),
             env: *env,
@@ -972,6 +975,7 @@ impl StyleEngine {
         self.ready = true;
         self.defined_seen = doc.defined_custom.clone();
         crate::props::text::set_feature_values(self.feature_values.clone());
+        crate::color_profile::set_names(self.color_profiles.clone());
         self.walk(doc, &mut tree, opts, true, &mut Vec::new());
         tree
     }
@@ -981,6 +985,8 @@ impl StyleEngine {
         // Shared styles depend on `@font-feature-values`.
         self.share.clear();
         tree.font_faces = collect_font_faces(author, &self.env, opts);
+        tree.color_profiles = crate::color_profile::collect(author, &self.env, opts);
+        self.color_profiles = Rc::new(tree.color_profiles.iter().cloned().collect());
         let mut fv: std::collections::HashMap<String, Vec<(String, String, Vec<u32>)>> = std::collections::HashMap::new();
         for sheet in author {
             let mut rules = Vec::new();
@@ -993,6 +999,7 @@ impl StyleEngine {
         }
         self.feature_values = Rc::new(fv);
         crate::props::text::set_feature_values(self.feature_values.clone());
+        crate::color_profile::set_names(self.color_profiles.clone());
         tree.keyframes.clear();
         tree.position_tries.clear();
         for sheet in author {
@@ -1094,6 +1101,7 @@ impl StyleEngine {
         }
         let mut changes = Vec::new();
         crate::props::text::set_feature_values(self.feature_values.clone());
+        crate::color_profile::set_names(self.color_profiles.clone());
         let recomputed = self.walk(doc, tree, opts, false, &mut changes);
         RestyleOutcome { full: false, changes, recomputed, flat_changed, previous: Vec::new() }
     }

@@ -2,15 +2,15 @@
 dir css/CSS2 5863 6232
 dir css/compositing 36 60
 dir css/css-align 37 64
-dir css/css-backgrounds 636 718
+dir css/css-backgrounds 637 718
 dir css/css-borders 42 123
-dir css/css-box 40 42
+dir css/css-box 42 42
 dir css/css-cascade 41 51
-dir css/css-color 307 311
+dir css/css-color 311 311
 dir css/css-conditional 157 172
 dir css/css-contain 342 435
 dir css/css-display 179 223
-dir css/css-flexbox 890 1027
+dir css/css-flexbox 894 1027
 dir css/css-fonts 267 387
 dir css/css-grid 1488 1763
 dir css/css-images 440 482
@@ -18,11 +18,11 @@ dir css/css-masking 271 384
 dir css/css-nesting 13 17
 dir css/css-overflow 456 719
 dir css/css-position 170 251
-dir css/css-sizing 424 568
+dir css/css-sizing 431 568
 dir css/css-text 1210 1550
 dir css/css-text-decor 285 339
 dir css/css-transforms 756 794
-dir css/css-ui 918 962
+dir css/css-ui 927 962
 dir css/css-values 120 192
 dir css/css-writing-modes 968 1162
 dir css/filter-effects 285 370
@@ -522,7 +522,6 @@ fail css/css-backgrounds/box-shadow/slice-inline-fragmentation-001.html
 fail css/css-backgrounds/box-shadow/slice-inline-fragmentation-002.html
 fail css/css-backgrounds/box-shadow/slice-inline-fragmentation-003.html
 fail css/css-backgrounds/css3-border-image-source.html
-fail css/css-backgrounds/linear-gradient-currentcolor-first-line.html
 fail css/css-backgrounds/local-attachment-content-box-scroll.html
 fail css/css-backgrounds/local-attachment-flex-column-reverse-scroll.html
 fail css/css-backgrounds/local-attachment-flex-row-reverse-scroll.html
@@ -610,8 +609,6 @@ fail css/css-borders/corner-shape/inner-corner-intersection003.html
 fail css/css-borders/corner-shape/inner-corner-intersection004.html
 fail css/css-borders/tentative/border-radius-side-shorthands/border-radius-side-shorthands-001.html
 fail css/css-borders/tentative/border-radius-side-shorthands/border-radius-side-shorthands-002.html
-fail css/css-box/margin-trim/block-container-block-end-self-collapsing-and-border.html
-fail css/css-box/margin-trim/multicol-spanner-006.html
 fail css/css-cascade/all-prop-001.html
 fail css/css-cascade/all-prop-unset-visited.html
 fail css/css-cascade/import-conditional-002.html
@@ -622,10 +619,6 @@ fail css/css-cascade/scope-part.html
 fail css/css-cascade/scope-pseudo-element.html
 fail css/css-cascade/scope-shadow-sharing.html
 fail css/css-cascade/scope-visited.html
-fail css/css-color/animation/contrast-color-interpolation.html
-fail css/css-color/at-color-profile-001.html
-fail css/css-color/clip-opacity-out-of-flow.html
-fail css/css-color/currentcolor-003.html
 fail css/css-conditional/at-media-002.html
 fail css/css-conditional/at-media-content-003.html
 fail css/css-conditional/at-supports-content-003.html
@@ -818,8 +811,6 @@ fail css/css-flexbox/flex-aspect-ratio-img-column-012.html
 fail css/css-flexbox/flex-container-line-if-empty-vertical-writing-mode.html
 fail css/css-flexbox/flex-container-max-content-001.html
 fail css/css-flexbox/flex-container-min-content-001.html
-fail css/css-flexbox/flex-item-aspect-ratio-svg-use-symbol-001.html
-fail css/css-flexbox/flex-item-aspect-ratio-svg-use-symbol-002.html
 fail css/css-flexbox/flex-item-content-is-min-width-max-content.html
 fail css/css-flexbox/flex-item-min-block-size-intrinsic-max-block-size.html
 fail css/css-flexbox/flex-item-min-width-min-content-max-width.html
@@ -884,7 +875,6 @@ fail css/css-flexbox/gap-007-rtl.html
 fail css/css-flexbox/gap-collapse.html
 fail css/css-flexbox/gap-percentage-wrap.html
 fail css/css-flexbox/inline-flexbox-vertical-rl-image-flexitem-crash-print.html
-fail css/css-flexbox/intrinsic-size/auto-min-size-001.html
 fail css/css-flexbox/intrinsic-size/col-wrap-dynamic.html
 fail css/css-flexbox/intrinsic-size/row-007.html
 fail css/css-flexbox/multiline-column-max-height.html
@@ -905,7 +895,6 @@ fail css/css-flexbox/select-element-zero-height-002.html
 fail css/css-flexbox/stretch-flex-item-checkbox-input.html
 fail css/css-flexbox/stretch-flex-item-radio-input.html
 fail css/css-flexbox/stretch-input-in-column.html
-fail css/css-flexbox/svg-no-natural-size-grandchild.html
 fail css/css-flexbox/svg-root-as-flex-item-003.html
 fail css/css-flexbox/svg-root-as-flex-item-005.html
 fail css/css-flexbox/table-as-item-change-cell.html
@@ -1871,10 +1860,6 @@ fail css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-017.html
 fail css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-020.html
 fail css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-023.html
 fail css/css-sizing/contain-intrinsic-size/contain-intrinsic-size-025.html
-fail css/css-sizing/fit-content-length-percentage-007.html
-fail css/css-sizing/fit-content-length-percentage-008.html
-fail css/css-sizing/fit-content-length-percentage-009.html
-fail css/css-sizing/fit-content-length-percentage-010.html
 fail css/css-sizing/fit-content-length-percentage-011.html
 fail css/css-sizing/fit-content-length-percentage-012.html
 fail css/css-sizing/fit-content-length-percentage-013.html
@@ -1882,7 +1867,6 @@ fail css/css-sizing/fit-content-length-percentage-014.html
 fail css/css-sizing/fit-content-length-percentage-015.html
 fail css/css-sizing/fit-content-length-percentage-016.html
 fail css/css-sizing/fit-content-max-inline-size.tentative.html
-fail css/css-sizing/fit-content-min-inline-size.html
 fail css/css-sizing/float-clearance-with-margin-collapse-and-fit-content-and-padding-percentage-001.html
 fail css/css-sizing/float-clearance-with-margin-collapse-and-fit-content-and-padding-percentage-002.html
 fail css/css-sizing/float-clearance-with-margin-collapse-and-fit-content-and-padding-percentage-003.html
@@ -1912,11 +1896,9 @@ fail css/css-sizing/intrinsic-percent-replaced-035.html
 fail css/css-sizing/intrinsic-percent-replaced-036.html
 fail css/css-sizing/intrinsic-percent-replaced-dynamic-001.html
 fail css/css-sizing/intrinsic-percent-replaced-dynamic-008.html
-fail css/css-sizing/intrinsic-percent-replaced-dynamic-011.html
 fail css/css-sizing/intrinsic-percent-replaced-dynamic-012.html
 fail css/css-sizing/intrinsic-ratio-replaced-box-sizing.html
 fail css/css-sizing/max-content-input-001.html
-fail css/css-sizing/min-content-min-width-000.html
 fail css/css-sizing/nested-flexbox-image-percentage-max-height-computes-as-none.html
 fail css/css-sizing/range-percent-intrinsic-size-1.html
 fail css/css-sizing/range-percent-intrinsic-size-2.html
@@ -2417,15 +2399,6 @@ fail css/css-ui/caret-shape-block-fallback-001.html
 fail css/css-ui/caret-shape-block-zoom.html
 fail css/css-ui/caret-shape-underscore-001.html
 fail css/css-ui/caret-shape-underscore-empty-001.html
-fail css/css-ui/outline-color-002.html
-fail css/css-ui/outline-color-003.html
-fail css/css-ui/outline-color-004.html
-fail css/css-ui/outline-offset-inset-001.html
-fail css/css-ui/outline-offset-inset-002.html
-fail css/css-ui/outline-offset-inset-003.html
-fail css/css-ui/outline-offset-inset-004.html
-fail css/css-ui/outline-offset-inset-005.html
-fail css/css-ui/outline-offset-inset-006.html
 fail css/css-ui/outline-with-padding-001.html
 fail css/css-ui/subpixel-outline-width.tentative.html
 fail css/css-ui/transparent-accent-color-001.html
