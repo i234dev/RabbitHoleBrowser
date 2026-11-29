@@ -5,7 +5,7 @@ use crate::env::with_env;
 use rabbithole_js::V;
 use crate::host::*;
 use rabbithole_css::{selector::{SelectorMatcher, SelectorParser}, Selector, Tokenizer};
-use rabbithole_dom::{Document, NodeData, NodeId};
+use rabbithole_dom::{Document, Namespace, NodeData, NodeId};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value, ENUMERABLE, HIDDEN};
 
 pub const ELEMENT_NODE: f64 = 1.0;
@@ -711,19 +711,25 @@ pub(crate) fn is_js_mime(ty: &str) -> bool {
     )
 }
 
-/// Execute a `<script>` element (inline or external) now.
+/// Prepare a dynamically connected script for execution.
 pub(crate) fn run_script_element(realm: &mut Realm, n: NodeRef) {
-    run_script_element_with(realm, n, false)
+    run_script_element_with(realm, n, ScriptInsertion::Dynamic)
 }
 
-/// [`run_script_element`] for a parser-blocking script of a
-/// script-created parser: an external script is fetched synchronously
-/// and runs before parsing goes on.
-pub(crate) fn run_script_element_sync(realm: &mut Realm, n: NodeRef) {
-    run_script_element_with(realm, n, true)
+/// Run a script whose text came from a parser. The parser can wait for
+/// an external script or let its download complete in the background.
+pub(crate) fn run_parser_script_element(realm: &mut Realm, n: NodeRef, blocking: bool) {
+    let insertion = if blocking { ScriptInsertion::ParserBlocking } else { ScriptInsertion::ParserAsync };
+    run_script_element_with(realm, n, insertion)
 }
 
-fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
+enum ScriptInsertion {
+    Dynamic,
+    ParserBlocking,
+    ParserAsync,
+}
+
+fn run_script_element_with(realm: &mut Realm, n: NodeRef, insertion: ScriptInsertion) {
     if n.doc != 0 {
         return;
     }
@@ -769,7 +775,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             let req = with_env(|env| rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(env.document_url()));
             // Like browsers, download injected scripts without blocking the
             // inserting script; they run when the download completes.
-            if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
+            if let Some(rx) = if matches!(insertion, ScriptInsertion::ParserBlocking) { None } else { with_env(|env| env.fetch_background(req.clone())) } {
                 state().borrow_mut().pending_script_fetches.push((n, url.to_string(), is_module, rx));
                 return;
             }
@@ -783,7 +789,28 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 }
             }
         }
-        None => (inline, with_env(|env| env.document_url().to_string())),
+        None => {
+            let url = with_env(|env| env.document_url().to_string());
+            let inline = if matches!(insertion, ScriptInsertion::Dynamic)
+                && !inline.is_empty()
+                && with_doc(0, |doc| doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg))
+            {
+                // SVG uses the generic Node.textContent setter. Check its
+                // text here, before executing the script.
+                match trusted_script_value(realm, Value::str(&inline), "SVGScriptElement text")
+                    .and_then(|value| realm.to_rust_string(value))
+                {
+                    Ok(source) => source,
+                    Err(error) => {
+                        report_error(realm, &error, &url);
+                        return;
+                    }
+                }
+            } else {
+                inline
+            };
+            (inline, url)
+        }
     };
     let prev = state().borrow().current_script;
     state().borrow_mut().current_script = current_script_for(n, is_module);
@@ -1142,21 +1169,28 @@ fn n_text_content_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     }))
 }
 
+fn trusted_script_value(realm: &mut Realm, value: Value, sink_name: &str) -> JsResult<Value> {
+    let global = Value::Object(realm.global());
+    let sink = realm.get_str(global.clone(), "__rhTrustedScriptSink")?;
+    if sink.is_object() {
+        return realm.call(sink, global, &[value, Value::str(sink_name)]);
+    }
+    Ok(value)
+}
+
 fn n_text_content_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "textContent")?;
-    let (is_char, is_leaf, is_script) = with_doc(n.doc, |doc| match doc.node(n.node).data {
+    let (is_char, is_leaf, is_html_script) = with_doc(n.doc, |doc| match &doc.node(n.node).data {
         NodeData::Text(_) | NodeData::Comment(_) => (true, false, false),
         NodeData::Document | NodeData::Doctype(_) => (false, true, false),
-        _ => (false, false, doc.is_element(n.node, "script")),
+        NodeData::Element(e) => (false, false, e.ns == Namespace::Html && e.tag == "script"),
     });
-    let mut value = arg(args, 0);
-    if is_script {
-        let global = Value::Object(realm.global());
-        let sink = realm.get_str(global.clone(), "__rhTrustedScriptSink")?;
-        if sink.is_object() {
-            value = realm.call(sink, global, &[value, Value::str("HTMLScriptElement textContent")])?;
-        }
-    }
+    let value = arg(args, 0);
+    let value = if is_html_script {
+        trusted_script_value(realm, value, "HTMLScriptElement textContent")?
+    } else {
+        value
+    };
     let v = match value.v() {
         V::Null | V::Undefined => String::new(),
         _ => realm.to_rust_string(value)?,
