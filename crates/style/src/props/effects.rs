@@ -508,8 +508,12 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "outline-offset" => {
-            if let Some(v) = super::px(c0, ctx) {
+            if values::is_ident(c0, "inset") {
+                style.outline_offset = 0.0;
+                style.outline_offset_inset = true;
+            } else if let Some(v) = super::px(c0, ctx) {
                 style.outline_offset = v;
+                style.outline_offset_inset = false;
             }
         }
         "transform" => {

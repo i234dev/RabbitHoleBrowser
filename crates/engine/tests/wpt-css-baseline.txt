@@ -22,7 +22,7 @@ dir css/css-sizing 431 568
 dir css/css-text 1210 1550
 dir css/css-text-decor 285 339
 dir css/css-transforms 756 794
-dir css/css-ui 921 962
+dir css/css-ui 927 962
 dir css/css-values 120 192
 dir css/css-writing-modes 968 1162
 dir css/filter-effects 285 370
@@ -2399,12 +2399,6 @@ fail css/css-ui/caret-shape-block-fallback-001.html
 fail css/css-ui/caret-shape-block-zoom.html
 fail css/css-ui/caret-shape-underscore-001.html
 fail css/css-ui/caret-shape-underscore-empty-001.html
-fail css/css-ui/outline-offset-inset-001.html
-fail css/css-ui/outline-offset-inset-002.html
-fail css/css-ui/outline-offset-inset-003.html
-fail css/css-ui/outline-offset-inset-004.html
-fail css/css-ui/outline-offset-inset-005.html
-fail css/css-ui/outline-offset-inset-006.html
 fail css/css-ui/outline-with-padding-001.html
 fail css/css-ui/subpixel-outline-width.tentative.html
 fail css/css-ui/transparent-accent-color-001.html
