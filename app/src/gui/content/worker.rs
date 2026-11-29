@@ -415,8 +415,8 @@ impl Worker {
         wait.map(|ms| Duration::from_micros((ms * 1000.0) as u64))
     }
 
-    /// Run timers and image polling when due (`woken`: the wait for the
-    /// due time ran out; image polls always report a time slightly ahead).
+    /// Run due timers and polls. On a timed wakeup, allow for frame,
+    /// stylesheet and font polling deadlines that move with the clock.
     fn tick_if_due(&mut self, woken: bool) {
         let Some(page) = self.page.as_mut() else { return };
         let Some(due) = page.next_script_due() else { return };
