@@ -1,11 +1,11 @@
-//! Stylesheets and web fonts added by scripts after the window's load event
-//! are fetched in the background (over loopback HTTP with gated responses). The restyle
-//! that finds them does not wait for the network, sheets apply when they
-//! arrive and fonts follow `font-display`.
+//! Images, stylesheets and web fonts added after the window's load event
+//! are fetched in the background (over loopback HTTP with gated responses).
+//! The restyle that finds them does not wait for the network, sheets apply
+//! when they arrive and fonts follow `font-display`.
 
 use rabbithole_engine::layout::DisplayItem;
 use rabbithole_engine::net::Url;
-use rabbithole_engine::{Engine, Page, Viewport};
+use rabbithole_engine::{gfx::Canvas, Engine, Page, Viewport};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -107,6 +107,65 @@ fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
 
 fn painted(page: &Page, needle: &str) -> bool {
     page.display_list.items.iter().any(|i| matches!(i, DisplayItem::Text { text, .. } if text.contains(needle)))
+}
+
+#[test]
+fn idle_same_origin_frame_paints_images_and_dispatches_events() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/warm.png", "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), false);
+    route(&mut routes, "/late.png", "image/png", include_bytes!("fixtures/images/blue_40x20.png").to_vec(), true);
+    route(&mut routes, "/broken.png", "image/png", "invalid PNG", true);
+    let (origin, gate) = serve(routes);
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(
+        r#"<!doctype html><body style="margin:0">
+        <img src="/warm.png" style="position:absolute;left:120px">
+        <iframe id="frame" style="display:block;border:0;width:100px;height:60px" srcdoc="
+          <body style='margin:0'>
+          <script>
+          var events = [];
+          function addImage(name) {
+              const image = document.createElement('img');
+              image.style.display = 'block';
+              image.onload = () => events.push(name + ':load');
+              image.onerror = () => events.push(name + ':error');
+              image.src = '/' + name + '.png';
+              document.body.appendChild(image);
+          }
+          </script>"></iframe>"#,
+        Url::parse(&origin).unwrap(),
+        Viewport { width: 160.0, height: 80.0 },
+    );
+    run_until(&engine, &mut page, |p| !p.frames_loading() && p.next_script_due().is_none());
+    let in_flight = |p: &Page| p.frames.children[0].page.as_ref().unwrap().images_in_flight();
+    let pixel = |p: &Page, x: usize, y: usize| {
+        let mut canvas = Canvas::new(160, 80);
+        engine.render(p, &mut canvas, 0.0, 0.0);
+        canvas.data[y * 160 + x]
+    };
+
+    // The top-level document has primed the cache. A new image in the
+    // idle frame must still receive its load event.
+    assert_eq!(pixel(&page, 125, 5), 0xff0000);
+    eval(&engine, &mut page, "var f = document.getElementById('frame').contentWindow; f.addImage('warm'); ''");
+    assert_eq!(in_flight(&page), 0);
+    run_until(&engine, &mut page, |p| p.next_script_due().is_none());
+    assert_eq!(eval(&engine, &mut page, "f.events.join()"), "warm:load");
+    assert_eq!(pixel(&page, 5, 5), 0xff0000);
+
+    eval(&engine, &mut page, "f.addImage('late'); f.addImage('broken'); ''");
+    std::thread::sleep(Duration::from_millis(30));
+    engine.tick(&mut page);
+    assert_eq!(in_flight(&page), 2);
+    assert_eq!(pixel(&page, 5, 15), 0xffffff);
+    gate.open();
+    // No frame timer, input or geometry change will force a tick. The
+    // outstanding images must be enough to schedule their own delivery.
+    run_until(&engine, &mut page, |p| p.next_script_due().is_none());
+    assert_eq!(in_flight(&page), 0);
+    assert_eq!(pixel(&page, 5, 15), 0x0000ff);
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, "Array.from(f.events).sort().join()"), "broken:error,late:load,warm:load");
 }
 
 #[test]
