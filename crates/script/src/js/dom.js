@@ -14,6 +14,22 @@
   // Nodes of every realm of the agent (same-origin frames), not only this one's.
   const nodeKind = N.nodeKind;
   const isNode = (v) => nodeKind(v) !== 0 || v instanceof g.Node;
+  // A DOMException another realm's DOM method threw for this realm's API
+  // (a Range of this realm acting on a frame's nodes) is this realm's: the
+  // algorithm runs in the API's realm.
+  const ownRealmError = (e) => (e !== null && typeof e === 'object' && !(e instanceof g.DOMException) && Object.prototype.toString.call(e) === '[object DOMException]') ? domError(e.message, e.name) : e;
+  // Methods that create objects in their receiver's realm (DOM: nodes are
+  // created in their node document's realm): called with a receiver of
+  // another realm of the agent, run that realm's method. NO: not another.
+  const NO = {};
+  function inRealmOf(self, iface, name, args) {
+    if (self === null || typeof self !== 'object') return NO;
+    const other = N.realmGlobalOf(self);
+    if (other === g) return NO;
+    const C = other[iface];
+    const f = C && C.prototype[name];
+    return typeof f === 'function' ? Reflect.apply(f, self, args) : NO;
+  }
   // A Range of another realm of the agent.
   const isForeignRange = (v) => v !== null && typeof v === 'object' && Object.prototype.toString.call(v) === '[object Range]';
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
@@ -115,13 +131,15 @@
   acc(AttrC, 'childNodes', function () { return Object.setPrototypeOf([], g.NodeList.prototype); }, undefined, true);
   if (g.Document) {
     method(g.Document, 'createAttribute', function (name) {
+      const elsewhere = inRealmOf(this, 'Document', 'createAttribute', arguments);
+      if (elsewhere !== NO) return elsewhere;
       name = String(name);
       if (!/^[^\0\t\n\f\r \/=>]+$/.test(name)) throw domError(`The localName provided ('${name}') contains an invalid character.`, 'InvalidCharacterError');
       const a = Object.create(AttrC.prototype);
       hidden(a, S, { el: null, name: name.toLowerCase(), value: '' });
       return a;
     }, true);
-    method(g.Document, 'createAttributeNS', function (ns, qname) { const a = Object.create(AttrC.prototype); hidden(a, S, { el: null, name: String(qname), value: '' }); return a; }, true);
+    method(g.Document, 'createAttributeNS', function (ns, qname) { const elsewhere = inRealmOf(this, 'Document', 'createAttributeNS', arguments); if (elsewhere !== NO) return elsewhere; const a = Object.create(AttrC.prototype); hidden(a, S, { el: null, name: String(qname), value: '' }); return a; }, true);
   }
   const E = g.Element;
   method(E, 'getAttributeNode', function (name) { name = String(name).toLowerCase(); return this.hasAttribute(name) ? attrNode(this, name) : null; }, true);
@@ -197,12 +215,16 @@
   class DOMImplementation {
     constructor() { ILLEGAL(); }
     createDocumentType(name, publicId, systemId) {
+      const elsewhere = inRealmOf(this, 'DOMImplementation', 'createDocumentType', arguments);
+      if (elsewhere !== NO) return elsewhere;
       name = String(name);
       // DOM "valid doctype name".
       if (/[\0\t\n\f\r >]/.test(name)) throw domError(`Failed to execute 'createDocumentType' on 'DOMImplementation': The qualified name provided ('${name}') contains the invalid name-start character.`, 'InvalidCharacterError');
       return N.createDoctype(this[S], name, String(publicId), String(systemId));
     }
     createDocument(ns, qname, doctype) {
+      const elsewhere = inRealmOf(this, 'DOMImplementation', 'createDocument', arguments);
+      if (elsewhere !== NO) return elsewhere;
       // DOM §4.5.1: an XML document with the doctype and the element.
       if (arguments.length < 2) throw new TypeError(`Failed to execute 'createDocument' on 'DOMImplementation': 2 arguments required, but only ${arguments.length} present.`);
       const d = N.createXMLDocument(ns === null || ns === undefined ? '' : String(ns));
@@ -214,6 +236,8 @@
       return d;
     }
     createHTMLDocument(title) {
+      const elsewhere = inRealmOf(this, 'DOMImplementation', 'createHTMLDocument', arguments);
+      if (elsewhere !== NO) return elsewhere;
       const d = new g.DOMParser().parseFromString('<!doctype html><html><head></head><body></body></html>', 'text/html');
       if (title !== undefined) { const t = d.createElement('title'); t.textContent = String(title); d.head.appendChild(t); }
       return d;
@@ -462,11 +486,11 @@
       let ref = null, parent;
       if (text) {
         parent = s.sc.parentNode;
-        N.checkRangeInsertion(parent, node, s.sc);
+        try { N.checkRangeInsertion(parent, node, s.sc); } catch (e) { throw ownRealmError(e); }
         ref = s.sc.splitText(s.so);
       } else { parent = s.sc; ref = s.sc.childNodes[s.so] || null; }
       if (ref === node) ref = node.nextSibling;
-      parent.insertBefore(node, ref);
+      try { parent.insertBefore(node, ref); } catch (e) { throw ownRealmError(e); }
       if (this.collapsed) { s.ec = parent; s.eo = (ref ? index(ref) : parent.childNodes.length); }
     }
     surroundContents(newParent) {
