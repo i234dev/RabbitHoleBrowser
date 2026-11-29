@@ -224,6 +224,10 @@ pub struct Marker {
     /// Absolute baseline y.
     pub baseline: f32,
     pub width: f32,
+    /// A `list-style-image` marker: the image, drawn `width` x `height`
+    /// with its bottom on the baseline (`text` is then empty).
+    pub image: Option<std::sync::Arc<rabbithole_gfx::Image>>,
+    pub height: f32,
 }
 
 /// A user-scrollable box found by [`LayoutTree::scroll_container_at`].
@@ -286,6 +290,8 @@ pub struct LayoutBox {
     pub marker: Option<Marker>,
     /// Marker text computed at build time (before positioning).
     pub marker_text: Option<Rc<str>>,
+    /// Outside `list-style-image` marker (loaded) of a list item.
+    pub marker_image: Option<std::sync::Arc<rabbithole_gfx::Image>>,
     /// Baseline offset from `rect.y` (for inline-block alignment), if known.
     pub baseline: Option<f32>,
     /// The children whose baselines are a flex or grid container's (first,
@@ -459,6 +465,7 @@ impl LayoutBox {
             ratio_only: false,
             marker: None,
             marker_text: None,
+            marker_image: None,
             baseline: None,
             flex_baselines: [FLEX_BASELINE_UNSET; 2],
             flex_measure: None,

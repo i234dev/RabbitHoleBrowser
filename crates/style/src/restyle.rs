@@ -503,13 +503,15 @@ impl InvalidationMap {
                 | Pseudo::ReadWrite
                 | Pseudo::Valid
                 | Pseudo::Invalid
+                | Pseudo::UserValid
+                | Pseudo::UserInvalid
                 | Pseudo::InRange
                 | Pseudo::OutOfRange
                 | Pseudo::Default
                 | Pseudo::Modal
                 | Pseudo::Open => {
                     let rel = if matches!(p, Pseudo::Valid | Pseudo::Invalid | Pseudo::Indeterminate | Pseudo::Default) { rel | R_HAS } else { rel };
-                    for a in ["value", "checked", "placeholder", "required", "readonly", "disabled", "type", "min", "max", "selected", "data-rh-indeterminate", "data-rh-custom-validity", "open", "contenteditable"] {
+                    for a in ["value", "checked", "placeholder", "required", "readonly", "disabled", "type", "min", "max", "selected", "data-rh-indeterminate", "data-rh-custom-validity", "data-rh-user-validity", "open", "contenteditable"] {
                         add_attr_dep(&mut self.attrs, a, rel, subject);
                     }
                 }
@@ -1036,7 +1038,8 @@ impl Marks<'_> {
             if self.global {
                 return;
             }
-            cur = self.doc.parent(a);
+            // (A shadow host's `:host:has()` looks into its shadow tree.)
+            cur = self.doc.parent(a).and_then(|p| if self.doc.is_shadow_root(p) { self.doc.shadow_host(p) } else { Some(p) });
         }
     }
 
@@ -1239,7 +1242,13 @@ fn state_chain(doc: &Document, node: Option<NodeId>) -> Vec<NodeId> {
     let mut current = node.filter(|&node| node < doc.nodes.len());
     while let Some(node) = current {
         chain.push(node);
-        // Shadow-including ancestors (as `:hover` / `:focus-within` match).
+        // Flat tree ancestors (as `:hover` / `:focus-within` match).
+        if !doc.shadow_roots.is_empty() {
+            if let Some(slot) = doc.assigned_slot(node) {
+                current = Some(slot);
+                continue;
+            }
+        }
         current = doc.parent(node).map(|p| if doc.shadow_roots.is_empty() { p } else { doc.shadow_host(p).unwrap_or(p) });
     }
     chain

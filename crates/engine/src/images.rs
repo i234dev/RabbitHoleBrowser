@@ -635,14 +635,21 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
     if out.len() >= 64 {
         return;
     }
+    if let Some(image) = b.style.list_style_image.as_deref().filter(|_| b.style.display == rabbithole_style::Display::ListItem && !b.rect.intersect(view).is_empty()) {
+        image.for_each_url(&mut |u| {
+            if !have.contains_key(u) && !out.contains(u) {
+                out.push(u.clone());
+            }
+        });
+    }
     if !(b.style.background_layers.is_empty() && b.style.mask_layers.is_empty() && b.style.border_image.is_none()) && (!b.rect.intersect(view).is_empty()) {
         let border = b.style.border_image.as_deref().map(|bi| &bi.source);
         for image in b.style.background_layers.iter().chain(b.style.mask_layers.iter()).map(|l| &l.image).chain(border) {
-            if let rabbithole_style::BackgroundImage::Url(u) = image {
+            image.for_each_url(&mut |u| {
                 if !have.contains_key(u) && !out.contains(u) {
                     out.push(u.clone());
                 }
-            }
+            });
         }
     }
     for c in &b.children {

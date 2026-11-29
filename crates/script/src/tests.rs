@@ -2161,3 +2161,19 @@ fn observer_lifetime_microtask_order() {
         Promise.resolve().then(() => console.log('second promise'));
     "#), ["first promise", "id,class", "second promise", "title"]);
 }
+
+#[test]
+fn submitting_an_invalid_form_sets_user_validity_and_stops() {
+    let (mut env, mut host) = setup("<form id=f><input id=a required><input id=b><button id=s>go</button></form><form id=g novalidate><input required><button id=t>go</button></form>");
+    let out = run(&mut env, &mut host, r#"
+        let invalid = 0;
+        document.getElementById('a').addEventListener('invalid', () => invalid++);
+        document.getElementById('f').addEventListener('submit', () => console.log('submit event'));
+        document.getElementById('s').click();
+        console.log(invalid, document.querySelectorAll(':user-invalid').length, document.querySelectorAll(':user-valid').length);
+        document.getElementById('t').click();
+    "#);
+    assert_eq!(out, vec!["1 1 1".to_string()]);
+    // Only the novalidate form was submitted.
+    assert_eq!(env.submitted.len(), 1);
+}

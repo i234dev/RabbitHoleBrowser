@@ -543,6 +543,34 @@ fn image_set_picks_supported_1x() {
 }
 
 #[test]
+fn part_rules_reach_named_parts_of_the_hosts_shadow_tree() {
+    use rabbithole_gfx::Color;
+    let mut doc = rabbithole_html::parse("<html><body><div id=host></div><div id=other></div></body></html>");
+    let host = doc.element_by_id("host").unwrap();
+    let root = doc.attach_shadow(host);
+    let a = doc.create_element("div", vec![("part".into(), "label big".into())]);
+    let b = doc.create_element("div", vec![("part".into(), "label".into())]);
+    let c = doc.create_element("div", vec![]);
+    doc.append_child(root, a);
+    doc.append_child(root, b);
+    doc.append_child(root, c);
+    let doc_sheet = parse_stylesheet("#host::part(label) { color: rgb(0, 128, 0) } #host::part(big label) { margin-left: 4px } #other::part(label) { color: rgb(255, 0, 0) !important }");
+    let mut shadow_sheet = parse_stylesheet("div { color: rgb(0, 0, 255); margin-left: 1px }");
+    shadow_sheet.shadow_scopes = vec![root];
+    let state = MatchState::default();
+    let opts = StyleOptions { state: &state, resolve_url: &|_, r| Some(r.to_string()), document_base: "https://t.test/" };
+    let tree = style_tree_with(&doc, &[doc_sheet, shadow_sheet], &env(), &opts);
+    // The outer rule beats the part's own rules.
+    assert_eq!(tree.get(a).unwrap().color, Color::rgb(0, 128, 0));
+    assert_eq!(tree.get(a).unwrap().margin.left, Length::Px(4.0));
+    assert_eq!(tree.get(b).unwrap().color, Color::rgb(0, 128, 0));
+    assert_eq!(tree.get(b).unwrap().margin.left, Length::Px(1.0));
+    assert_eq!(tree.get(c).unwrap().color, Color::rgb(0, 0, 255));
+    // The host itself is not a part.
+    assert_ne!(tree.get(host).unwrap().color, Color::rgb(0, 128, 0));
+}
+
+#[test]
 fn shadow_tree_scoping_host_and_slotted() {
     use rabbithole_gfx::Color;
     let mut doc = rabbithole_html::parse("<html><body><x-card id=host><span class=t slot=title>T</span><em>body</em></x-card><p class=inner>doc p</p></body></html>");
@@ -1260,4 +1288,30 @@ fn overscroll_and_scroll_behavior_are_computed() {
     let (doc, tree) = styled("<div><p>x</p></div>", "div {overscroll-behavior-y: contain; scroll-behavior: smooth}");
     assert_eq!(style_of(&doc, &tree, "p").overscroll_y, Overscroll::Auto);
     assert!(!style_of(&doc, &tree, "p").scroll_smooth);
+}
+
+#[test]
+fn display_multi_keyword_is_validated_and_order_is_an_integer() {
+    assert_eq!(one("display: flex inline-flex").display, Display::Block);
+    assert_eq!(one("display: inline flex").display, Display::InlineFlex);
+    assert_eq!(one("display: block flow-root").display, Display::FlowRoot);
+    assert_eq!(one("display: inline inline").display, Display::Block);
+    assert_eq!(one("order: 1.5").order, 0);
+    assert_eq!(one("order: 3").order, 3);
+    let s = one("visibility: collapse");
+    assert!(s.visibility_collapse && s.visibility == Visibility::Hidden);
+}
+
+#[test]
+fn image_values_keep_resolution_fallbacks_and_cross_fades() {
+    let s = one("background-image: image-set(url(a.png) 0.5x)");
+    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("a.png".into(), 0.5));
+    let s = one("background-image: image-set(url(a.png) 0x)");
+    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("a.png".into(), 0.0));
+    let s = one("background-image: image(\"a.png\", \"b.png\")");
+    assert!(matches!(&s.background_layers[0].image, BackgroundImage::Fallback(l) if l.len() == 2));
+    let s = one("background-image: cross-fade(50% red, url(b.png))");
+    assert!(matches!(&s.background_layers[0].image, BackgroundImage::CrossFade(l) if l.len() == 2 && l[0].1 == Some(50.0) && l[1].1.is_none()));
+    let s = one("width: calc(1px / 0)");
+    assert_eq!(s.width, Length::Px(1e9));
 }

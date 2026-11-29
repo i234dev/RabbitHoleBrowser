@@ -84,7 +84,7 @@ impl<'a> Builder<'a> {
             Content::Items(items) => items.clone(),
             _ => return None,
         };
-        if items.iter().any(|i| !matches!(i, ContentItem::String(_) | ContentItem::Attr(_) | ContentItem::Url(_))) {
+        if items.iter().any(|i| !matches!(i, ContentItem::String(_) | ContentItem::Attr(_) | ContentItem::Url(_) | ContentItem::ScaledUrl(..))) {
             self.used_counters.set(true);
             self.ops.set(self.ops.get() + 1);
         }
@@ -121,9 +121,10 @@ impl<'a> Builder<'a> {
                 ContentItem::CloseQuote => text.push_str(&self.quotes.borrow_mut().close(&style.quotes)),
                 ContentItem::NoOpenQuote => self.quotes.borrow_mut().no_open(),
                 ContentItem::NoCloseQuote => self.quotes.borrow_mut().no_close(),
-                ContentItem::Url(url) => {
+                ContentItem::Url(url) | ContentItem::ScaledUrl(url, _) => {
                     flush_text(&mut text, &mut children);
-                    if let Some(img) = self.ctx.background_images.get(url) {
+                    let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };
+                    if let Some(img) = self.ctx.background_images.get(url).and_then(|i| at_resolution(i, res)) {
                         // An image of the content list is an anonymous inline
                         // replaced box: the pseudo-element's own outer display
                         // (block when floated or positioned) must not make it
@@ -136,7 +137,7 @@ impl<'a> Builder<'a> {
                             Rc::new(s)
                         };
                         let mut b = LayoutBox::new(BoxKind::Image, Some(node), image_style);
-                        b.image = Some(crate::background::oriented(img, &style));
+                        b.image = Some(crate::background::oriented(&img, &style));
                         b.bfc_root = true;
                         children.push(b);
                     }
@@ -443,6 +444,25 @@ impl<'a> Builder<'a> {
         // Failed, unsized images represent their alt as non-replaced text.
         // Keep the element around that text, so inline fragments, hit tests
         // and :hover belong to the image rather than its parent.
+        // `content: <image>` replaces the element's contents.
+        if let Content::Items(items) = &style.content {
+            if let [item @ (ContentItem::Url(url) | ContentItem::ScaledUrl(url, _))] = items.as_slice() {
+                let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };
+                let mut b = LayoutBox::new(BoxKind::Image, Some(node), style.clone());
+                b.image = self.ctx.background_images.get(url).and_then(|i| at_resolution(i, res)).map(|i| crate::background::oriented(&i, &style));
+                b.bfc_root = true;
+                b.flow = match style.position {
+                    Position::Absolute | Position::Fixed => Flow::Absolute,
+                    _ => match style.float {
+                        Float::Left => Flow::FloatLeft,
+                        Float::Right => Flow::FloatRight,
+                        Float::None => Flow::InFlow,
+                    },
+                };
+                out.push(b);
+                return;
+            }
+        }
         if REPLACED.contains(&tag) && !object_fallback && image_alt.is_none() {
             if let Some(b) = self.build_replaced(node, tag, &style) {
                 out.push(b);
@@ -530,8 +550,15 @@ impl<'a> Builder<'a> {
             // collapsed borders read them from the cascaded style).
             b.style = Rc::new(without_box_edges(&style));
         }
+        // A loaded `list-style-image` replaces the marker text: outside, a
+        // marker image; inside, an inline image before the contents.
+        let mut inside_marker_image = None;
         if style.display == Display::ListItem {
-            b.marker_text = list_marker_text(doc, node, &style);
+            match self.list_marker_image(&style) {
+                Some(img) if style.list_style_position == rabbithole_style::ListStylePosition::Inside => inside_marker_image = Some(img),
+                Some(img) => b.marker_image = Some(img),
+                None => b.marker_text = list_marker_text(doc, node, &style),
+            }
         }
 
         // Form controls get synthesized text content. Generated content
@@ -550,6 +577,14 @@ impl<'a> Builder<'a> {
             _ => false,
         };
         let no_generated = no_generated || style.content_visibility_hidden || image_alt.is_some();
+        let marker_box = inside_marker_image.map(|img| {
+            let mut s = rabbithole_style::ComputedStyle::inherit_from(&style);
+            s.display = Display::Inline;
+            let mut m = LayoutBox::new(BoxKind::Image, Some(node), Rc::new(s));
+            m.image = Some(img);
+            m.bfc_root = true;
+            m
+        });
         let before = if no_generated { None } else { self.build_pseudo(node, PseudoElement::Before, kind == BoxKind::TableRow) };
         let mut children = match tag {
             "input" => self.build_input(node, &style),
@@ -600,6 +635,10 @@ impl<'a> Builder<'a> {
         self.counters.borrow_mut().leave();
         if let Some(bf) = before {
             children.insert(0, bf);
+        }
+        // (The `::marker` comes before `::before`.)
+        if let Some(m) = marker_box {
+            children.insert(0, m);
         }
         // A run-in is the first inline box of the block it runs into.
         let run_in = if self.run_ins.borrow().is_empty() { None } else { self.run_ins.borrow_mut().remove(&node) };
@@ -1570,6 +1609,20 @@ fn list_numbers(doc: &Document, parent: NodeId) -> Rc<HashMap<NodeId, i64>> {
     })
 }
 
+impl Builder<'_> {
+    /// The loaded image of a list item's `list-style-image` (URL images; at
+    /// their `image-set()` resolution).
+    fn list_marker_image(&self, style: &ComputedStyle) -> Option<std::sync::Arc<rabbithole_gfx::Image>> {
+        let (url, res) = match style.list_style_image.as_deref()? {
+            rabbithole_style::BackgroundImage::Url(u) => (u, 1.0),
+            rabbithole_style::BackgroundImage::ScaledUrl(u, r) => (u, *r),
+            _ => return None,
+        };
+        let img = self.ctx.background_images.get(url).filter(|i| !i.broken)?;
+        at_resolution(img, res).map(|i| crate::background::oriented(&i, style))
+    }
+}
+
 fn list_marker_text(doc: &Document, node: NodeId, style: &ComputedStyle) -> Option<Rc<str>> {
     let t = match style.list_style_type {
         ListStyleType::None => return None,
@@ -1594,4 +1647,15 @@ fn list_marker_text(doc: &Document, node: NodeId, style: &ComputedStyle) -> Opti
     Some(Rc::from(format!("{s}.").as_str()))
 }
 
-
+/// An image at a resolution (dppx): its natural size divided by it (None
+/// for zero, an infinite size).
+fn at_resolution(img: &std::sync::Arc<rabbithole_gfx::Image>, res: f32) -> Option<std::sync::Arc<rabbithole_gfx::Image>> {
+    if (res - 1.0).abs() < 1e-6 {
+        return Some(img.clone());
+    }
+    if res <= 0.0 || !res.is_finite() {
+        return None;
+    }
+    let (w, h) = img.natural_size();
+    Some(std::sync::Arc::new((**img).clone().with_natural_size((w / res).round() as u32, (h / res).round() as u32)))
+}

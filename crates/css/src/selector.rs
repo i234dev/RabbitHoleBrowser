@@ -73,6 +73,11 @@ pub enum Pseudo {
     ReadWrite,
     Valid,
     Invalid,
+    /// `:user-valid` / `:user-invalid`: `:valid` / `:invalid` controls
+    /// whose user validity is set (the user interacted with them or tried
+    /// to submit their form).
+    UserValid,
+    UserInvalid,
     InRange,
     OutOfRange,
     Default,
@@ -108,6 +113,10 @@ pub enum Pseudo {
     /// cascade matches these rules against slotted elements; ordinary
     /// matching never matches them.
     Slotted(Vec<Selector>),
+    /// `::part(<ident>+)` on the compound that selects the shadow host. The
+    /// cascade matches these rules against elements of the host's shadow
+    /// tree whose `part` attribute holds every name.
+    Part(Vec<String>),
     /// `:defined` (custom elements once upgraded; every other element).
     Defined,
     /// Something we never match (unknown pseudo-classes/elements).
@@ -355,6 +364,7 @@ fn add_compound_specificity(c: &Compound, s: &mut Specificity) {
                 }
             }
             Pseudo::Where(_) => {}
+            Pseudo::Part(_) => s.2 += 1,
             Pseudo::Never => s.1 += 1,
             _ => s.1 += 1,
         }
@@ -490,11 +500,17 @@ impl<'a> SelectorParser<'a> {
             compounds.push(c);
             combinators.push(comb);
         }
-        // A pseudo-element is only allowed on the rightmost compound.
+        // A pseudo-element (`::part()` too) is only allowed on the
+        // rightmost compound; after `::part()`, `:has()` is invalid.
         let n = compounds.len();
         for (i, c) in compounds.iter().enumerate() {
             if c.pseudo_element.is_some() && i != n - 1 {
                 return None;
+            }
+            if let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) {
+                if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| matches!(p, Pseudo::Has(_) | Pseudo::Part(_))) {
+                    return None;
+                }
             }
         }
         let pseudo_element = compounds.last_mut().and_then(|c| c.pseudo_element.take());
@@ -732,6 +748,8 @@ impl<'a> SelectorParser<'a> {
                     "read-write" | "-moz-read-write" => Pseudo::ReadWrite,
                     "valid" => Pseudo::Valid,
                     "invalid" => Pseudo::Invalid,
+                    "user-valid" => Pseudo::UserValid,
+                    "user-invalid" => Pseudo::UserInvalid,
                     "in-range" => Pseudo::InRange,
                     "out-of-range" => Pseudo::OutOfRange,
                     "default" => Pseudo::Default,
@@ -739,8 +757,8 @@ impl<'a> SelectorParser<'a> {
                     "scope" => Pseudo::Scope,
                     "modal" => Pseudo::Modal,
                     "popover-open" => Pseudo::PopoverOpen,
-                    "fullscreen" | "-webkit-full-screen" | "picture-in-picture" | "autofill" | "-webkit-autofill" | "user-invalid"
-                    | "user-valid" | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
+                    "fullscreen" | "-webkit-full-screen" | "picture-in-picture" | "autofill" | "-webkit-autofill"
+                    | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
                     | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
                     | "active-view-transition" | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
                     "-webkit-any-link" | "-moz-any-link" => Pseudo::AnyLink,
@@ -793,6 +811,17 @@ impl<'a> SelectorParser<'a> {
                     if lname == "slotted" {
                         let mut sub = self.subparser(inner);
                         return Some(PseudoParse::Class(Pseudo::Slotted(sub.parse_list_forgiving())));
+                    }
+                    if lname == "part" {
+                        let mut names = Vec::new();
+                        for t in inner {
+                            match t {
+                                Token::Ident(n) => names.push(n.to_string()),
+                                Token::Whitespace => {}
+                                _ => return None,
+                            }
+                        }
+                        return (!names.is_empty()).then_some(PseudoParse::Class(Pseudo::Part(names)));
                     }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
@@ -1149,13 +1178,20 @@ pub struct MatchState {
 }
 
 impl MatchState {
-    /// Is `node` `ancestor` or one of its shadow-including ancestors (a
-    /// shadow host contains what its shadow tree contains)?
+    /// Is `node` `ancestor` or one of its flat tree ancestors (a shadow
+    /// host contains what its shadow tree contains, a slot the nodes
+    /// assigned to it)?
     fn is_or_contains(doc: &Document, ancestor: Option<NodeId>, node: NodeId) -> bool {
         let Some(mut cur) = ancestor else { return false };
         loop {
             if cur == node {
                 return true;
+            }
+            if !doc.shadow_roots.is_empty() {
+                if let Some(slot) = doc.assigned_slot(cur) {
+                    cur = slot;
+                    continue;
+                }
             }
             match doc.parent(cur) {
                 Some(p) if doc.shadow_roots.is_empty() => cur = p,
@@ -1197,6 +1233,9 @@ pub struct SelectorMatcher<'d, 's> {
     /// Inside `:not()` / `:has()`: every link counts as unvisited, so
     /// these cannot reveal the history (Selectors 4 §10.2).
     unvisited: Cell<bool>,
+    /// Matching the host part of a `::part()` rule: `::part()` itself
+    /// holds (its names were checked on the part).
+    part_host: Cell<bool>,
     #[cfg(test)]
     rank_builds: Cell<usize>,
 }
@@ -1244,7 +1283,7 @@ struct NthRanks { indices: HashMap<NodeId, i32>, count: i32 }
 impl<'d, 's> SelectorMatcher<'d, 's> {
     pub fn new(doc: &'d Document, state: &'d MatchState) -> Self {
         Self { doc, state, nth: RefCell::new(HashMap::new()), cached_nodes: Cell::new(0), selectors: PhantomData,
-            class_bits: None, unvisited: Cell::new(false),
+            class_bits: None, unvisited: Cell::new(false), part_host: Cell::new(false),
             #[cfg(test)] rank_builds: Cell::new(0) }
     }
 
@@ -1264,6 +1303,11 @@ impl<'d, 's> SelectorMatcher<'d, 's> {
 
     pub fn matches(&self, selector: &'s Selector, node: NodeId) -> bool {
         match_from(selector, selector.compounds.len() - 1, self.doc, node, self.state, self)
+    }
+
+    /// [`matches_host_rule`] with this matcher's caches.
+    pub fn matches_host_rule(&self, selector: &'s Selector, host: NodeId) -> bool {
+        selector.compounds.len() == 1 && match_featureless_host(&selector.compounds[0], self.doc, host, self.state, self)
     }
 
     fn nth_index(&self, list: &'s [Selector], node: NodeId, backwards: bool) -> Option<i32> {
@@ -1317,14 +1361,15 @@ fn match_from<'s>(sel: &'s Selector, idx: usize, doc: &Document, node: NodeId, s
         Combinator::Child => match element_parent(doc, node) {
             // Crossing from a shadow tree to its host: only `:host`
             // compounds can match the (featureless) host.
-            Some((p, crossed)) => (!crossed || compound_is_host(&sel.compounds[idx - 1])) && match_from(sel, idx - 1, doc, p, state, matcher),
+            Some((p, true)) => idx == 1 && match_featureless_host(&sel.compounds[0], doc, p, state, matcher),
+            Some((p, false)) => match_from(sel, idx - 1, doc, p, state, matcher),
             None => false,
         },
         Combinator::Descendant => {
             let mut cur = element_parent(doc, node);
             while let Some((p, crossed)) = cur {
                 if crossed {
-                    return compound_is_host(&sel.compounds[idx - 1]) && match_from(sel, idx - 1, doc, p, state, matcher);
+                    return idx == 1 && match_featureless_host(&sel.compounds[0], doc, p, state, matcher);
                 }
                 if match_from(sel, idx - 1, doc, p, state, matcher) {
                     return true;
@@ -1362,7 +1407,94 @@ fn element_parent(doc: &Document, node: NodeId) -> Option<(NodeId, bool)> {
 }
 
 fn compound_is_host(c: &Compound) -> bool {
-    c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_)))
+    c.pseudos.iter().any(|p| match p {
+        Pseudo::Host(_) | Pseudo::HostContext(_) => true,
+        Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Not(l) => l.iter().any(|s| s.compounds.len() == 1 && compound_is_host(&s.compounds[0])),
+        _ => false,
+    })
+}
+
+/// Does a compound of a shadow tree's rule match its host, which is
+/// featureless there (Selectors 4 §3.6.1)? Only `:host`, `:host()`,
+/// `:host-context()`, logical combinations of them and `:has()` beside
+/// them can match it.
+fn match_featureless_host<'s>(c: &'s Compound, doc: &Document, host: NodeId, state: &MatchState, matcher: &SelectorMatcher<'_, 's>) -> bool {
+    doc.shadow_root(host).is_some() && featureless_compound(c, doc, host, state, matcher) == Some(true)
+}
+
+/// `:host-context()`: an inclusive shadow-including ancestor of the host
+/// matches one of the arguments.
+fn host_context_matches<'s>(list: &'s [Selector], doc: &Document, host: NodeId, matcher: &SelectorMatcher<'_, 's>) -> bool {
+    let mut cur = Some(host);
+    while let Some(n) = cur {
+        if doc.element(n).map(|e| !e.tag.starts_with('#')).unwrap_or(false) && list.iter().any(|s| matcher.matches(s, n)) {
+            return true;
+        }
+        cur = doc.shadow_including_parent(n);
+    }
+    false
+}
+
+/// `featureless_compound` of a selector argument: complex selectors need
+/// the host's tree, which a shadow tree's rules cannot see.
+fn featureless_selector<'s>(sel: &'s Selector, doc: &Document, host: NodeId, state: &MatchState, matcher: &SelectorMatcher<'_, 's>) -> Option<bool> {
+    if sel.compounds.len() != 1 || sel.pseudo_element.is_some() {
+        return None;
+    }
+    featureless_compound(&sel.compounds[0], doc, host, state, matcher)
+}
+
+/// Whether the featureless host matches the compound; `None` when the
+/// compound cannot match a featureless element at all (it has features
+/// such as a type, class or attribute, or nothing that selects a host),
+/// which no negation turns into a match.
+fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state: &MatchState, matcher: &SelectorMatcher<'_, 's>) -> Option<bool> {
+    if c.tag.is_some() || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() {
+        return None;
+    }
+    let mut hostish = false;
+    let mut ok = true;
+    for p in &c.pseudos {
+        match p {
+            Pseudo::Host(list) => {
+                hostish = true;
+                ok &= list.is_empty() || list.iter().any(|s| matcher.matches(s, host));
+            }
+            Pseudo::HostContext(list) => {
+                hostish = true;
+                ok &= host_context_matches(list, doc, host, matcher);
+            }
+            Pseudo::Is(list) | Pseudo::Where(list) => {
+                let rs: Vec<Option<bool>> = list.iter().map(|s| featureless_selector(s, doc, host, state, matcher)).collect();
+                if rs.contains(&Some(true)) {
+                } else if rs.contains(&Some(false)) {
+                    ok = false;
+                } else {
+                    return None;
+                }
+                hostish = true;
+            }
+            Pseudo::Not(list) => {
+                let rs: Vec<Option<bool>> = list.iter().map(|s| featureless_selector(s, doc, host, state, matcher)).collect();
+                if rs.contains(&None) {
+                    return None;
+                }
+                ok &= !rs.contains(&Some(true));
+                hostish = true;
+            }
+            Pseudo::Has(list) => {
+                // Relative to the host, the shadow tree holds its descendants.
+                let root = doc.shadow_root(host)?;
+                ok &= list.iter().any(|(comb, sel)| match comb {
+                    Combinator::Child => doc.child_elements(root).any(|ch| matcher.matches(sel, ch)),
+                    Combinator::Descendant => doc.descendants(root).skip(1).any(|d| matcher.matches(sel, d)),
+                    _ => false,
+                });
+            }
+            _ => return None,
+        }
+    }
+    hostish.then_some(ok)
 }
 
 /// Does `sel` (a rule of a shadow tree whose last compound carries
@@ -1389,7 +1521,54 @@ pub fn matches_slotted(sel: &Selector, doc: &Document, node: NodeId, slot: NodeI
 /// Is this selector's subject a shadow host (`:host...` in its last
 /// compound)?
 pub fn is_host_selector(sel: &Selector) -> bool {
-    sel.compounds.last().map(compound_is_host).unwrap_or(false)
+    sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_))))
+}
+
+/// Does a `:host` rule of `host`'s shadow tree (see [`is_host_selector`])
+/// match the host? There the host is featureless and has no ancestors.
+pub fn matches_host_rule(sel: &Selector, doc: &Document, host: NodeId, state: &MatchState) -> bool {
+    SelectorMatcher::new(doc, state).matches_host_rule(sel, host)
+}
+
+/// Does a selector use, after `::part()`, a logical combination whose
+/// arguments are not pseudo-classes alone (`::part(x):is(ul)`)? Those
+/// arguments cannot match the part: forgiving lists drop them, and
+/// `@supports selector()` reports the selector unsupported.
+pub fn has_invalid_after_part(sel: &Selector) -> bool {
+    sel.compounds.iter().any(|c| {
+        let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) else { return false };
+        c.pseudos[at + 1..].iter().any(|p| match p {
+            Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Not(l) => l.iter().any(|s| {
+                s.compounds.len() != 1 || s.compounds.iter().any(|k| k.tag.is_some() || k.id.is_some() || !k.classes.is_empty() || !k.attrs.is_empty())
+            }),
+            _ => false,
+        })
+    })
+}
+
+/// Is this a `::part()` selector (in its last compound)?
+pub fn is_part_selector(sel: &Selector) -> bool {
+    sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Part(_))))
+}
+
+/// Does a `::part()` rule (see [`is_part_selector`]) match `node`, an
+/// element of `host`'s shadow tree? Its `part` attribute must hold every
+/// name, and the rest of the selector must match the host.
+pub fn matches_part<'s>(matcher: &SelectorMatcher<'_, 's>, sel: &'s Selector, doc: &Document, node: NodeId, host: NodeId) -> bool {
+    let Some(parts) = doc.attr(node, "part") else { return false };
+    let Some(names) = sel.compounds.last().and_then(|c| c.pseudos.iter().find_map(|p| match p {
+        Pseudo::Part(n) => Some(n),
+        _ => None,
+    })) else {
+        return false;
+    };
+    if !names.iter().all(|n| parts.split_ascii_whitespace().any(|p| p == n)) {
+        return false;
+    }
+    let saved = matcher.part_host.replace(true);
+    let r = match_from(sel, sel.compounds.len() - 1, doc, host, matcher.state, matcher);
+    matcher.part_host.set(saved);
+    r
 }
 
 /// Is this a `::slotted()` selector?
@@ -1622,6 +1801,12 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 };
                 candidate && (invalid == matches!(p, Pseudo::Invalid))
             }
+            Pseudo::UserValid | Pseudo::UserInvalid => {
+                el.attr(USER_VALIDITY_ATTR).is_some()
+                    && matches!(el.tag.as_str(), "input" | "textarea" | "select")
+                    && is_validation_candidate(doc, node)
+                    && (is_invalid_control(doc, node) == matches!(p, Pseudo::UserInvalid))
+            }
             Pseudo::InRange | Pseudo::OutOfRange => match range_state(doc, node) {
                 Some(out) => out == matches!(p, Pseudo::OutOfRange),
                 None => false,
@@ -1656,21 +1841,9 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             },
             Pseudo::Visited => !matcher.unvisited.get() && matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some() && state.visited.contains(&node),
             Pseudo::Host(list) => doc.shadow_root(node).is_some() && (list.is_empty() || list.iter().any(|s| matcher.matches(s, node))),
-            Pseudo::HostContext(list) => {
-                doc.shadow_root(node).is_some() && {
-                    let mut cur = Some(node);
-                    let mut found = false;
-                    while let Some(n) = cur {
-                        if doc.element(n).map(|e| !e.tag.starts_with('#')).unwrap_or(false) && list.iter().any(|s| matcher.matches(s, n)) {
-                            found = true;
-                            break;
-                        }
-                        cur = doc.shadow_including_parent(n);
-                    }
-                    found
-                }
-            }
+            Pseudo::HostContext(list) => doc.shadow_root(node).is_some() && host_context_matches(list, doc, node, matcher),
             Pseudo::Slotted(_) => false,
+            Pseudo::Part(_) => matcher.part_host.get(),
             Pseudo::Defined => doc.is_defined(node),
             Pseudo::Never => false,
         };
@@ -1787,6 +1960,15 @@ fn range_state(doc: &Document, node: NodeId) -> Option<bool> {
     }
     let Some(v) = parse_num(doc.control_value(node)) else { return Some(false) };
     Some((t == "number" && min.is_some_and(|m| v < m)) || (t == "number" && max.is_some_and(|m| v > m)))
+}
+
+/// The internal attribute marking a control's user validity as set.
+pub const USER_VALIDITY_ATTR: &str = "data-rh-user-validity";
+
+/// Does the control suffer from a constraint violation (a validation
+/// candidate that is not valid)?
+pub fn control_is_invalid(doc: &Document, node: NodeId) -> bool {
+    is_validation_candidate(doc, node) && is_invalid_control(doc, node)
 }
 
 fn is_invalid_control(doc: &Document, node: NodeId) -> bool {
@@ -1968,6 +2150,60 @@ mod tests {
         let state = MatchState { focused: Some(inner), hovered: Some(inner), ..MatchState::default() };
         assert!(matches_with(&parse(":focus-within")[0], &doc, host, &state));
         assert!(matches_with(&parse(":hover")[0], &doc, host, &state));
+    }
+
+    #[test]
+    fn focus_within_follows_the_flat_tree_through_slots() {
+        let mut doc = rabbithole_html::parse("<div id=host><i id=f></i></div>");
+        let host = doc.element_by_id("host").unwrap();
+        let focused = doc.element_by_id("f").unwrap();
+        let root = doc.attach_shadow(host);
+        let wrap = doc.create_element("div", Vec::new());
+        let other = doc.create_element("div", Vec::new());
+        doc.append_child(root, other);
+        doc.append_child(root, wrap);
+        let slot = doc.create_element("slot", Vec::new());
+        doc.append_child(wrap, slot);
+        let state = MatchState { focused: Some(focused), ..MatchState::default() };
+        assert!(matches_with(&parse(":focus-within")[0], &doc, wrap, &state));
+        assert!(!matches_with(&parse(":focus-within")[0], &doc, other, &state));
+        assert!(matches_with(&parse(":focus-within")[0], &doc, host, &state));
+    }
+
+    #[test]
+    fn shadow_host_is_featureless_in_its_shadow_tree() {
+        let mut doc = rabbithole_html::parse("<div id=host class=host></div>");
+        let host = doc.element_by_id("host").unwrap();
+        let root = doc.attach_shadow(host);
+        let inner = doc.create_element("p", vec![("class".into(), "t".into())]);
+        doc.append_child(root, inner);
+        let state = MatchState::default();
+        let host_rule = |s: &str| matches_host_rule(&parse(s)[0], &doc, host, &state);
+        assert!(host_rule(":host") && host_rule(":host:host") && host_rule(":host(.host)") && host_rule(":is(:host)"));
+        assert!(!host_rule("div:host") && !host_rule("*:host") && !host_rule(":host.host") && !host_rule(":host:not(body)"));
+        assert!(host_rule(":host:has(.t)") && !host_rule(":has(.t)") && !host_rule(":host:has(> div)"));
+        let m = |s: &str| matches(&parse(s)[0], &doc, inner);
+        assert!(m(":host .t") && m(":host > .t") && m(":is(:host, aside) .t") && m(":not(:not(:host)) .t"));
+        assert!(!m("div:host .t") && !m(":not(aside) .t") && !m(":not(.foo:host) .t") && !m(":is(:host.host) .t"));
+        assert!(!m("body :host .t") && !m(":not(:host > .foo) .t"));
+    }
+
+    #[test]
+    fn part_selectors_parse_and_validate() {
+        let p = |s: &str| SelectorParser::new(&Tokenizer::tokenize(s)).parse_list();
+        assert!(p("::part(a b):hover").is_some() && p(":lang(en)::part(a)").is_some());
+        assert!(p("::part(a) + ::part(b)").is_none() && p("::part(a):has(b)").is_none() && p("::part()").is_none());
+        assert!(has_invalid_after_part(&p("::part(a):is(ul)").unwrap()[0]));
+        assert!(!has_invalid_after_part(&p("::part(a):is(:focus)").unwrap()[0]));
+    }
+
+    #[test]
+    fn user_valid_and_invalid_need_user_validity() {
+        let doc = rabbithole_html::parse("<form><input id=a required><input id=b required data-rh-user-validity><input id=c data-rh-user-validity></form>");
+        let m = |sel: &str, id: &str| matches(&parse(sel)[0], &doc, doc.element_by_id(id).unwrap());
+        assert!(m(":invalid", "a") && !m(":user-invalid", "a") && !m(":user-valid", "a"));
+        assert!(m(":user-invalid", "b") && !m(":user-valid", "b"));
+        assert!(m(":user-valid", "c") && !m(":user-invalid", "c"));
     }
 
     #[test]

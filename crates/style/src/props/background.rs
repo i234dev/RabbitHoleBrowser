@@ -98,7 +98,7 @@ fn parse_interpolation(toks: &[&[Token]], i: &mut usize) -> Option<crate::ColorI
 /// Gradients interpolate legacy sRGB colors in sRGB and anything else in
 /// Oklab unless they say otherwise (CSS Images 4 §3.1, CSS Color 4 §12.1).
 fn default_interpolation(stops: &[GradientStop]) -> crate::ColorInterp {
-    if stops.iter().any(|s| s.wide.is_some()) {
+    if stops.iter().any(|s| s.wide.is_some() || s.components.is_some()) {
         crate::ColorInterp { space: crate::InterpSpace::Oklab, hue: crate::HueMethod::Shorter }
     } else {
         crate::ColorInterp::default()
@@ -331,41 +331,82 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
         if f.ends_with("image-set") {
             return parse_image_set_value(c, current, ctx);
         }
-        if f == "image" {
-            // image([<url> | <string>]? , <color>?): the first image, else a
-            // solid color image (no natural size).
+        if f == "light-dark" {
+            // light-dark(<image>, <image>): by the element's color scheme.
             let args = super::fn_args(c);
-            for arg in &args {
-                if let [t] = arg.as_slice() {
-                    if let Some(u) = crate::cascade::url_of(t) {
-                        return Some(BackgroundImage::Url(ctx.url(&u)));
-                    }
-                    if let [Token::String(s)] = t {
-                        return Some(BackgroundImage::Url(ctx.url(s)));
-                    }
+            let [light, dark] = args.as_slice() else { return None };
+            let ([light], [dark]) = (light.as_slice(), dark.as_slice()) else { return None };
+            let (light, dark) = (parse_image(light, current, ctx)?, parse_image(dark, current, ctx)?);
+            return Some(if crate::values::scheme_dark() { dark } else { light });
+        }
+        if f == "image" {
+            // image(<image-src>#?, <color>?): the first image that loads,
+            // else a solid color image (no natural size).
+            let args = super::fn_args(c);
+            let mut list = Vec::new();
+            for (k, arg) in args.iter().enumerate() {
+                let [t] = arg.as_slice() else { return None };
+                if let Some(u) = crate::cascade::url_of(t) {
+                    list.push(BackgroundImage::Url(ctx.url(&u)));
+                } else if let [Token::String(s)] = t {
+                    list.push(BackgroundImage::Url(ctx.url(s)));
+                } else if let Some(col) = color(t, current).filter(|_| k + 1 == args.len()) {
+                    list.push(solid_image(col));
+                } else {
+                    return None;
                 }
             }
-            if let Some(col) = args.last().filter(|a| a.len() == 1).and_then(|a| color(a[0], current)) {
-                let stop = GradientStop { color: col, position: None, hint: false, wide: None, components: None };
-                return Some(BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 1), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() });
-            }
-            return None;
+            return match list.len() {
+                0 => None,
+                1 => list.pop(),
+                _ => Some(BackgroundImage::Fallback(list)),
+            };
         }
         if f == "cross-fade" {
+            // cross-fade(<cf-image>#) with <cf-image> = <image> | <color>
+            // and an optional percentage on either side.
+            let mut list = Vec::new();
             for arg in super::fn_args(c) {
+                let mut image = None;
+                let mut pct = None;
                 for t in arg {
-                    if let Some(u) = crate::cascade::url_of(t) {
-                        return Some(BackgroundImage::Url(ctx.url(&u)));
-                    }
-                    if let [Token::String(s)] = t {
-                        return Some(BackgroundImage::Url(ctx.url(s)));
+                    let percent = |tok: &Token| match tok {
+                        Token::Percentage(p) => Some(*p),
+                        _ => None,
+                    };
+                    let p = match t {
+                        [Token::Percentage(p)] => Some((0.0..=100.0).contains(p).then_some(*p)),
+                        [Token::Function(f), ..] if ["calc", "min", "max", "clamp"].iter().any(|n| f.eq_ignore_ascii_case(n)) => {
+                            Some(super::math_value(t, &percent).map(|p| if p.is_nan() { 0.0 } else { p.clamp(0.0, 100.0) }))
+                        }
+                        _ => None,
+                    };
+                    if let Some(p) = p {
+                        if pct.is_some() {
+                            return None;
+                        }
+                        pct = Some(p?);
+                    } else if image.is_none() {
+                        image = Some(match color(t, current) {
+                            Some(col) => BackgroundImage::Solid(col, crate::ComputedColor::parse(t)),
+                            None => parse_image(t, current, ctx).filter(|i| *i != BackgroundImage::None)?,
+                        });
+                    } else {
+                        return None;
                     }
                 }
+                list.push((image?, pct));
             }
-            return Some(BackgroundImage::None);
+            return (!list.is_empty()).then_some(BackgroundImage::CrossFade(list));
         }
     }
     None
+}
+
+/// A solid color image (no natural size).
+fn solid_image(col: Color) -> BackgroundImage {
+    let stop = GradientStop { color: col, position: None, hint: false, wide: None, components: None };
+    BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 1), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() }
 }
 
 /// `image-set()` as an image: candidates are URLs, strings or gradients
@@ -403,15 +444,17 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
                 },
                 _ => None,
             };
+            // A negative resolution is invalid; a negative calculation
+            // clamps to zero.
             let r = match t {
-                [tok @ Token::Dimension(..)] => Some(resolution(tok)),
+                [tok @ Token::Dimension(..)] => Some(resolution(tok).filter(|r| *r >= 0.0)),
                 [Token::Function(f), ..] if f.eq_ignore_ascii_case("calc") || f.eq_ignore_ascii_case("min") || f.eq_ignore_ascii_case("max") || f.eq_ignore_ascii_case("clamp") => {
-                    Some(super::math_value(t, &resolution))
+                    Some(super::math_value(t, &resolution).map(|r| if r.is_nan() { 0.0 } else { r.max(0.0) }))
                 }
                 _ => None,
             };
             if let Some(r) = r {
-                let Some(r) = r.filter(|r| *r > 0.0) else { return None };
+                let Some(r) = r else { return None };
                 if res.is_some() {
                     return None;
                 }
@@ -438,7 +481,11 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
             fallback = Some((res, image));
         }
     }
-    Some(best.or(fallback).map(|(_, i)| i).unwrap_or(BackgroundImage::None))
+    Some(match best.or(fallback) {
+        Some((r, BackgroundImage::Url(u))) if (r - 1.0).abs() > 1e-6 => BackgroundImage::ScaledUrl(u, r),
+        Some((_, i)) => i,
+        None => BackgroundImage::None,
+    })
 }
 
 /// `image-set()`: drop candidates whose `type()` we cannot decode, then
@@ -681,7 +728,7 @@ fn parse_layer<'a>(layer: &[&'a [Token]], current: Color, ctx: &ApplyCtx) -> Opt
 
 fn sync_compat(style: &mut ComputedStyle) {
     style.background_image = style.background_layers.iter().find_map(|l| match &l.image {
-        BackgroundImage::Url(u) => Some(u.clone()),
+        BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => Some(u.clone()),
         _ => None,
     });
 }

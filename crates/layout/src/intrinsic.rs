@@ -102,7 +102,7 @@ impl<'a> Layouter<'a> {
                 (w, w)
             }
         } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && !style.writing_mode.is_vertical()))
-            && !matches!(style.display, rabbithole_style::Display::Inline)
+            && size_containment_applies(&style)
             && b.kind != BoxKind::Image
         {
             let w = style.contain_intrinsic_width.unwrap_or(0.0);
@@ -126,7 +126,8 @@ impl<'a> Layouter<'a> {
             // A percentage width makes a replaced element compressible: no
             // min-content contribution (CSS Sizing 3 §5.2.2).
             // (Not for a vertical one, whose width is its block size.)
-            if (style.width.has_percent() || style.max_width.has_percent()) && !style.writing_mode.is_vertical() {
+            // (An intrinsic min-width, the element's own content size, stays.)
+            if (style.width.has_percent() || style.max_width.has_percent()) && !style.writing_mode.is_vertical() && !style.min_width.is_intrinsic() {
                 (0.0, w)
             } else {
                 (w, w)
@@ -479,4 +480,11 @@ impl<'a> Layouter<'a> {
         b.pieces = Some(pieces);
         (min, max)
     }
+}
+
+/// Does size containment apply to a box of this style? It has no effect on
+/// non-atomic inlines, tables and internal table boxes (CSS Contain 2 §3.1).
+pub(crate) fn size_containment_applies(style: &rabbithole_style::ComputedStyle) -> bool {
+    use rabbithole_style::Display as D;
+    !matches!(style.display, D::Inline | D::Table | D::InlineTable | D::TableCell | D::TableRow | D::TableRowGroup | D::TableHeaderGroup | D::TableFooterGroup | D::TableColumn | D::TableColumnGroup)
 }

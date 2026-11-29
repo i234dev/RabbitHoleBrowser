@@ -25,6 +25,16 @@ fn image(image: &BackgroundImage) -> String {
     let (kind, stops, repeating, interp) = match image {
         BackgroundImage::None => return "none".into(),
         BackgroundImage::Url(url) => return format!("url({})", tokens_to_css(&[Token::String(url.clone())])),
+        BackgroundImage::ScaledUrl(url, res) => return format!("image-set(url({}) {}dppx)", tokens_to_css(&[Token::String(url.clone())]), number(*res)),
+        BackgroundImage::Fallback(list) => return format!("image({})", list.iter().map(|i| super::images::image(i)).collect::<Vec<_>>().join(", ")),
+        BackgroundImage::CrossFade(list) => {
+            let parts: Vec<String> = list.iter().map(|(i, p)| match p {
+                Some(p) => format!("{} {}%", super::images::image(i), number(*p)),
+                None => super::images::image(i),
+            }).collect();
+            return format!("cross-fade({})", parts.join(", "));
+        }
+        BackgroundImage::Solid(c, components) => return components.as_ref().map_or_else(|| color_css(*c), |c| c.to_css()),
         BackgroundImage::LinearGradient { direction, stops, repeating, interp } => {
             match direction {
                 GradientDirection::Angle(a) if (*a - std::f32::consts::PI).abs() > f32::EPSILON => prelude.push(degrees(*a)),
@@ -64,7 +74,7 @@ fn image(image: &BackgroundImage) -> String {
             ("conic", stops, repeating, interp)
         }
     };
-    let default = if stops.iter().any(|s| s.wide.is_some()) { InterpSpace::Oklab } else { InterpSpace::Srgb };
+    let default = if stops.iter().any(|s| s.wide.is_some() || s.components.is_some()) { InterpSpace::Oklab } else { InterpSpace::Srgb };
     if interp.space != default || interp.hue != HueMethod::Shorter {
         prelude.push(interpolation(*interp));
     }
@@ -73,6 +83,11 @@ fn image(image: &BackgroundImage) -> String {
     args.extend(stops.iter().map(stop));
     let prefix = if *repeating { "repeating-" } else { "" };
     format!("{prefix}{kind}-gradient({})",args.join(", "))
+}
+
+fn number(v: f32) -> String {
+    let r = (v as f64 * 1e6).round() / 1e6;
+    format!("{r}")
 }
 
 fn interpolation(interp: ColorInterp) -> String {
