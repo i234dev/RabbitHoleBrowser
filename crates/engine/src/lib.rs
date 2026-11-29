@@ -133,6 +133,9 @@ pub struct Loader {
     /// (frames do; top-level views show XML sources as text).
     /// `application/xhtml+xml` and `image/svg+xml` are always XML.
     pub xml_documents: bool,
+    /// The encoding of a same-origin parent document: a frame's document
+    /// that declares none inherits it (HTML encoding sniffing).
+    pub inherited_encoding: Option<&'static str>,
     caches: Arc<Mutex<Caches>>,
 }
 
@@ -266,6 +269,7 @@ impl Default for Loader {
             prefetch_images: true,
             defer_scripts: false,
             xml_documents: false,
+            inherited_encoding: None,
             caches: Arc::new(Mutex::new(Caches::default())),
         }
     }
@@ -333,7 +337,7 @@ impl Loader {
             doc.character_set = encoding.to_string();
             self.load_document(doc, url, viewport)
         } else if ct.starts_with("text/html") || ct.starts_with("application/xhtml") || ct.is_empty() {
-            let (html, encoding) = rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref());
+            let (html, encoding) = rabbithole_net::charset::decode_document(&resp.body, resp.charset.as_deref(), self.inherited_encoding);
             let mut p = self.load_html(&html, url, viewport);
             p.doc.character_set = encoding.to_string();
             p
@@ -344,13 +348,22 @@ impl Loader {
             );
             self.load_html(&html, url, viewport)
         } else if ct.starts_with("text/") || ct.contains("json") || ct.contains("xml") || ct.contains("javascript") {
-            let text = decode_text(&resp.body, resp.charset.as_deref());
+            // (JSON is always UTF-8.)
+            let json = essence.ends_with("json");
+            let (text, encoding) = if json {
+                let body = resp.body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&resp.body);
+                (String::from_utf8_lossy(body).into_owned(), "UTF-8")
+            } else {
+                rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref())
+            };
             let html = format!(
                 "<html><head><title>{}</title></head><body><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">{}</pre></body></html>",
                 escape_html(&url.to_string()),
                 escape_html(&text)
             );
-            self.load_html(&html, url, viewport)
+            let mut p = self.load_html(&html, url, viewport);
+            p.doc.character_set = encoding.to_string();
+            p
         } else {
             let html = format!(
                 "<html><head><title>Download</title></head><body><h1>Cannot display this content</h1><p><code>{}</code> ({} bytes) is of type <code>{}</code>.</p></body></html>",

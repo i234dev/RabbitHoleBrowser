@@ -313,6 +313,9 @@ impl Parser {
             return ParseStatus::Finished;
         }
         std::mem::swap(doc, &mut self.tb.doc);
+        if !self.tb.live_root {
+            self.tb.doc.scripting = self.tb.scripting;
+        }
         if std::mem::take(&mut self.tb.mode_reset_pending) {
             self.tb.merge_floor = self.tb.doc.node_count();
             if self.tb.stream_container.is_some() && self.tb.open.is_empty() {
@@ -442,6 +445,8 @@ struct TreeBuilder {
     head: Option<NodeId>,
     form: Option<NodeId>,
     frameset_ok: bool,
+    /// The frameset-ok flag after each open template's start tag.
+    template_frameset_ok: Vec<bool>,
     scripting: bool,
     foster: bool,
     pending_table_text: Vec<String>,
@@ -482,7 +487,7 @@ struct TreeBuilder {
 impl TreeBuilder {
     fn new(scripting: bool) -> TreeBuilder {
         TreeBuilder {
-            doc: Document::new(),
+            doc: { let mut d = Document::new(); d.scripting = scripting; d },
             open: Vec::new(),
             afe: Vec::new(),
             mode: Mode::Initial,
@@ -491,6 +496,7 @@ impl TreeBuilder {
             head: None,
             form: None,
             frameset_ok: true,
+            template_frameset_ok: Vec::new(),
             scripting,
             foster: false,
             pending_table_text: Vec::new(),
@@ -921,9 +927,20 @@ impl TreeBuilder {
         }
         let self_closing = tag.self_closing;
         let is_script = tag.name == "script";
+        let is_svg = ns == Namespace::Svg;
         let el = self.insert_element(&tag, ns);
         if is_script && (self.fragment || !self.scripting) {
             self.doc.script_started.insert(el);
+        } else if is_script && is_svg {
+            // An SVG script runs at its end tag (or self-closing start tag):
+            // one the parser never closes does not run.
+            if self_closing {
+                if self.pause_on_scripts {
+                    self.pending_script = Some(el);
+                }
+            } else {
+                self.doc.script_started.insert(el);
+            }
         }
         // "Adjust foreign attributes": xlink:*, xml:* and xmlns get their
         // namespaces.
@@ -1037,7 +1054,9 @@ impl TreeBuilder {
             if !self.node_in_scope(fe) {
                 return true;
             }
-            let furthest = self.open[fe_stack + 1..].iter().position(|&n| self.is_special(n)).map(|i| fe_stack + 1 + i);
+            // (A `<select>` is not a furthest block: formatting end tags
+            // inside one close up to the formatting element.)
+            let furthest = self.open[fe_stack + 1..].iter().position(|&n| self.is_special(n) && !self.is_html(n, "select")).map(|i| fe_stack + 1 + i);
             let Some(fb_index) = furthest else {
                 self.pop_until_node(fe);
                 if let Some(i) = self.afe_index(fe) {
@@ -1251,7 +1270,14 @@ impl TreeBuilder {
                         return;
                     }
                     if self.el(node).0.to_ascii_lowercase() == name {
+                        let svg_script = name == "script" && idx == self.open.len() - 1 && self.is_ns(node, Namespace::Svg) && self.scripting && !self.fragment;
                         self.pop_until_node(node);
+                        if svg_script {
+                            self.doc.script_started.remove(&node);
+                            if self.pause_on_scripts {
+                                self.pending_script = Some(node);
+                            }
+                        }
                         return;
                     }
                     idx -= 1;
@@ -1310,8 +1336,13 @@ impl TreeBuilder {
             Tok::Comment(c) => self.insert_comment(c, Some((Document::ROOT, None))),
             Tok::Doctype(d) => {
                 let data = DoctypeData { name: d.name.clone().unwrap_or_default(), public_id: d.public_id.clone().unwrap_or_default(), system_id: d.system_id.clone().unwrap_or_default() };
-                let n = self.doc.create(NodeData::Doctype(data.clone()));
-                self.doc.append_child(Document::ROOT, n);
+                // (A Document that script gave a doctype or an element
+                // child takes no doctype.)
+                let occupied = self.doc.children(Document::ROOT).any(|c| matches!(self.doc.node(c).data, NodeData::Doctype(_) | NodeData::Element(_)));
+                if !occupied {
+                    let n = self.doc.create(NodeData::Doctype(data.clone()));
+                    self.doc.append_child(Document::ROOT, n);
+                }
                 self.doc.quirks_mode = doctype_quirks(&d);
                 self.mode = Mode::BeforeHtml;
             }
@@ -1323,6 +1354,14 @@ impl TreeBuilder {
         }
     }
 
+    /// Insert the document element, unless script already gave the
+    /// Document an element child (then it stays out of the tree).
+    fn append_root_element(&mut self, el: NodeId) {
+        if !self.doc.children(Document::ROOT).any(|c| matches!(self.doc.node(c).data, NodeData::Element(_))) {
+            self.doc.append_child(Document::ROOT, el);
+        }
+    }
+
     fn before_html(&mut self, tok: Tok) {
         match tok {
             Tok::Doctype(_) => {}
@@ -1330,14 +1369,14 @@ impl TreeBuilder {
             Tok::Chars(ref s) if is_ws_str(s) => {}
             Tok::Start(ref t) if t.name == "html" => {
                 let el = self.create_element(t, Namespace::Html);
-                self.doc.append_child(Document::ROOT, el);
+                self.append_root_element(el);
                 self.open.push(el);
                 self.mode = Mode::BeforeHead;
             }
             Tok::End(ref n) if !matches!(n.as_str(), "head" | "body" | "html" | "br") => {}
             _ => {
                 let el = self.doc.create_element("html", vec![]);
-                self.doc.append_child(Document::ROOT, el);
+                self.append_root_element(el);
                 self.open.push(el);
                 self.mode = Mode::BeforeHead;
                 self.reprocess(tok);
@@ -1401,8 +1440,14 @@ impl TreeBuilder {
                 self.mode = Mode::AfterHead;
             }
             Tok::Start(ref t) if t.name == "template" => {
+                // A template in the body stops a later frameset; one in the
+                // head does not, and neither does its contents (the flag
+                // is restored at its end tag).
+                if self.open.len() >= 2 && self.is_html(self.open[1], "body") {
+                    self.frameset_ok = false;
+                }
+                self.template_frameset_ok.push(self.frameset_ok);
                 self.afe.push(Afe::Marker);
-                self.frameset_ok = false;
                 self.mode = Mode::InTemplate;
                 self.template_modes.push(Mode::InTemplate);
                 self.insert_template(t);
@@ -1415,6 +1460,9 @@ impl TreeBuilder {
                 self.pop_until("template");
                 self.clear_afe_to_marker();
                 self.template_modes.pop();
+                if let Some(ok) = self.template_frameset_ok.pop() {
+                    self.frameset_ok = ok;
+                }
                 self.reset_insertion_mode();
             }
             Tok::Start(ref t) if t.name == "head" => {}
@@ -2410,10 +2458,12 @@ fn doctype_quirks(d: &Doctype) -> QuirksMode {
     let data = DoctypeData { name: d.name.clone().unwrap_or_default(), public_id: d.public_id.clone().unwrap_or_default(), system_id: d.system_id.clone().unwrap_or_default() };
     let public = data.public_id.to_ascii_lowercase();
     let html401 = public.starts_with("-//w3c//dtd html 4.01 frameset//") || public.starts_with("-//w3c//dtd html 4.01 transitional//");
-    if d.system_id.is_none() && html401 {
+    // An empty system identifier counts as missing (whatwg/html#12023).
+    let system_missing = d.system_id.as_deref().is_none_or(str::is_empty);
+    if system_missing && html401 {
         return QuirksMode::Quirks;
     }
-    if d.system_id.is_some() && html401 {
+    if !system_missing && html401 {
         // Limited quirks when a system identifier is present.
         let system_id = if data.system_id.is_empty() { "-".to_string() } else { data.system_id.clone() };
         let q = quirks_mode_for(&DoctypeData { system_id, ..data.clone() }, d.force_quirks);
@@ -2425,6 +2475,27 @@ fn doctype_quirks(d: &Doctype) -> QuirksMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_system_identifier_counts_as_missing() {
+        let q = |src: &str| parse(src).quirks_mode;
+        assert_eq!(q("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"\">"), QuirksMode::Quirks);
+        assert_eq!(q("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">"), QuirksMode::Quirks);
+        assert_eq!(q("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"x\">"), QuirksMode::LimitedQuirks);
+    }
+
+    #[test]
+    fn noscript_and_void_serialization() {
+        // Scripting enabled: <noscript> text serializes as is.
+        let doc = parse_with_scripting("<p></p><noscript><&></noscript><br>", true);
+        let body = doc.body().unwrap();
+        assert_eq!(doc.serialize(body, false), "<p></p><noscript><&></noscript><br>");
+        let br = doc.find_element("br").unwrap();
+        assert_eq!(doc.serialize(br, false), "");
+        let doc = parse("<p></p><noscript><b>&amp;</b></noscript>");
+        let body = doc.body().unwrap();
+        assert_eq!(doc.serialize(body, false), "<p></p><noscript><b>&amp;</b></noscript>");
+    }
 
     #[test]
     fn implied_structure() {

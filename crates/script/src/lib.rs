@@ -745,8 +745,9 @@ impl ScriptHost {
         self.enter(env, |realm| {
             state().borrow_mut().ready_state = "complete";
             events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "readystatechange", EventInit::simple(false, false), true);
-            events::dispatch(realm, TargetKey::Window, "load", EventInit::simple(false, false), true);
-            events::dispatch(realm, TargetKey::Window, "pageshow", EventInit::simple(false, false), true);
+            events::dispatch_window_for_document(realm, "load", EventInit::simple(false, false));
+            // (`pageshow` bubbles and is cancelable: whatwg/html#6794.)
+            events::dispatch_window_for_document(realm, "pageshow", EventInit::simple(true, true));
             realm.begin_task();
             realm.run_jobs();
         });

@@ -1797,7 +1797,7 @@ fn e_style_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 fn anchor_url(n: NodeRef) -> Option<rabbithole_net::Url> {
     let href = get_attribute(n, "href")?;
     let enc = with_doc(n.doc, |doc| rabbithole_net::encoding::Encoding::for_label(&doc.character_set)).unwrap_or(rabbithole_net::encoding::Encoding::UTF_8);
-    rabbithole_net::url::parse_with_encoding(href.trim(), Some(&base_url()), enc)
+    rabbithole_net::url::parse_with_encoding(href.trim_matches(|c: char| c <= ' '), Some(&base_url()), enc)
 }
 
 fn a_href_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

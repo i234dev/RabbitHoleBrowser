@@ -2317,7 +2317,25 @@ xhr_getter!(xhr_ready_state, |d: &XhrData| Value::Number(d.ready_state as f64));
 xhr_getter!(xhr_status, |d: &XhrData| Value::Number(d.status as f64));
 xhr_getter!(xhr_status_text, |d: &XhrData| Value::str(&d.status_text));
 xhr_getter!(xhr_response_url, |d: &XhrData| Value::str(&d.response_url));
-xhr_getter!(xhr_response_text, |d: &XhrData| Value::str(&String::from_utf8_lossy(&d.body)));
+xhr_getter!(xhr_response_text, |d: &XhrData| Value::str(&xhr_text(d)));
+
+/// The XHR text response: decoded with a byte order mark's encoding, else
+/// the Content-Type charset, else UTF-8.
+fn xhr_text(d: &XhrData) -> String {
+    use rabbithole_net::encoding::{bom_sniff, Encoding};
+    if let Some((enc, n)) = bom_sniff(&d.body) {
+        return enc.decode_without_bom(&d.body[n..]);
+    }
+    let ct = d.response_headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()).unwrap_or("");
+    let charset = ct.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim().eq_ignore_ascii_case("charset").then(|| v.trim().trim_matches('"'))
+    });
+    match charset.and_then(Encoding::for_label) {
+        Some(enc) if enc != Encoding::UTF_8 => enc.decode_without_bom(&d.body),
+        _ => String::from_utf8_lossy(&d.body).into_owned(),
+    }
+}
 
 fn xhr_response(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
@@ -2333,13 +2351,66 @@ fn xhr_response(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
         }
         "arraybuffer" => Ok(make_array_buffer(realm, body)),
         "blob" => Ok(make_blob(realm, body, "")),
-        "document" => Ok(Value::Null),
-        _ => Ok(Value::str(&String::from_utf8_lossy(&body))),
+        "document" => xhr_document(realm, o, true),
+        _ => Ok(Value::str(&xhr_text(realm.host_data::<XhrData>(o).unwrap()))),
     }
 }
 
-fn xhr_response_xml(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Null)
+fn xhr_response_xml(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let o = xhr_of(realm, &this)?;
+    let rt = realm.get_str(this.clone(), "responseType")?;
+    let rt = realm.to_rust_string(rt)?;
+    match rt.as_str() {
+        "" | "document" => xhr_document(realm, o, rt == "document"),
+        _ => Err(crate::misc::dom_exception(realm, "InvalidStateError", "Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document'.")),
+    }
+}
+
+/// The response document (XHR "document response"): HTML only for
+/// `responseType = "document"`, XML for XML MIME types; decoded with the
+/// Content-Type charset, else the declared one, else UTF-8. Kept so that
+/// repeated reads return the same document.
+fn xhr_document(realm: &mut Realm, o: ObjectId, html_allowed: bool) -> JsResult<Value> {
+    let cached = crate::host::get_hidden(realm, o, "__responseDocument");
+    if cached.is_object() {
+        return Ok(cached);
+    }
+    let d = realm.host_data::<XhrData>(o).unwrap();
+    if d.ready_state != 4 || d.status == 0 {
+        return Ok(Value::Null);
+    }
+    let ct = d.response_headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
+    let essence = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let charset = ct.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim().eq_ignore_ascii_case("charset").then(|| v.trim().trim_matches('"').to_string())
+    });
+    let html = essence == "text/html";
+    let xml = matches!(essence.as_str(), "text/xml" | "application/xml") || essence.ends_with("+xml") || essence.is_empty();
+    if !(xml || html && html_allowed) {
+        return Ok(Value::Null);
+    }
+    let body = d.body.clone();
+    let url = d.response_url.clone();
+    use rabbithole_net::encoding::Encoding;
+    let declared = charset.as_deref().and_then(Encoding::for_label);
+    let encoding = declared
+        .or_else(|| if html { rabbithole_net::sniff_meta_charset(&body).as_deref().and_then(Encoding::for_label) } else { None })
+        .or_else(|| rabbithole_net::encoding::bom_sniff(&body).map(|(e, _)| e))
+        .unwrap_or(Encoding::UTF_8);
+    let text = match rabbithole_net::encoding::bom_sniff(&body) {
+        Some((e, n)) => e.decode_without_bom(&body[n..]),
+        None => encoding.decode_without_bom(&body),
+    };
+    let mut doc = if html { rabbithole_html::parse(&text) } else { rabbithole_html::xml::parse_xml(&text) };
+    doc.url = Some(url);
+    doc.character_set = encoding.name().to_string();
+    doc.content_type = if html { "text/html".into() } else if essence.is_empty() { "application/xml".into() } else { essence };
+    let v = crate::document::new_aux_document_from(realm, doc);
+    if let V::Object(_) = v.v() {
+        crate::host::set_hidden(realm, o, "__responseDocument", v.clone());
+    }
+    Ok(v)
 }
 
 // ---------------------------------------------------------------- install

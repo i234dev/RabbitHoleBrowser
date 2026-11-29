@@ -25,7 +25,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
 /// Most frames one document hosts, and deepest nesting.
-const MAX_FRAMES_PER_PAGE: usize = 16;
+const MAX_FRAMES_PER_PAGE: usize = 64;
 const MAX_DEPTH: u32 = 4;
 /// Largest frame raster (device pixels per side).
 const MAX_RASTER: f32 = 4096.0;
@@ -741,6 +741,10 @@ impl Engine {
                         });
                     }
                     FrameSource::Url(url) => {
+                        // A same-origin child inherits the encoding.
+                        if url.origin() == page.url.origin() {
+                            loader.inherited_encoding = rabbithole_net::encoding::Encoding::for_label(&page.doc.character_set).map(|e| e.name()).filter(|n| !n.starts_with("UTF-16"));
+                        }
                         let req = Request::get(url).with_referer(page.url.clone());
                         std::thread::spawn(move || {
                             let _ = tx.send(loader.load_request(&req, vp).map_err(|e| e.to_string()));

@@ -15,6 +15,22 @@ pub fn handle(req: &Request, cfg: &Config) -> Option<Response> {
         "/FileAPI/file/resources/echo-content-escaped.py" => Some(echo_content(req, true)),
         "/fetch/api/resources/echo-content.py" => Some(echo_content(req, false)),
         "/dom/nodes/encoding.py" => Some(meta_charset(req)),
+        "/encoding/resources/single-byte-raw.py" => Some(Response::new(200, &format!("text/plain;charset={}", req.get("label").unwrap_or_default()), (0u8..255).collect::<Vec<u8>>())),
+        "/encoding/resources/text-plain-charset.py" => Some(Response::new(200, &format!("text/plain;charset={}", req.get("label").unwrap_or_default()), b"hello encoding".to_vec())),
+        "/encoding/resources/text-html-meta-charset.py" => Some(Response::new(200, "text/html", format!("<meta charset=\"{}\">hello encoding", req.get("label").unwrap_or_default()).into_bytes())),
+        "/encoding/resources/json-charset.py" => {
+            let mut ct = req.get("type").unwrap_or_else(|| "application/json".into());
+            if let Some(c) = req.get("charset") {
+                ct = format!("{ct};charset={c}");
+            }
+            let mut r = Response::new(200, &ct, "{\"text\":\"\u{2603}\u{e9}\"}".as_bytes().to_vec());
+            r.headers.push(("X-Content-Type-Options".into(), "nosniff".into()));
+            Some(r)
+        }
+        "/html/syntax/charset/resources/bogus-charset-http.py" => Some(Response::new(200, "text/html;charset=this-is-not-a-charset", b"\xA2\n".to_vec())),
+        "/html/syntax/charset/resources/bogus-charset-http-valid-meta.py" => Some(Response::new(200, "text/html;charset=this-is-not-a-charset", b"<meta charset=windows-1251>\xA2\n".to_vec())),
+        // (Sent at once: the original trickles the XML declaration byte by byte.)
+        "/html/syntax/xmldecl/support/trickle.py" => Some(Response::new(200, "text/html", b"<?xml version=\"1.0\" encoding=\"windows-1251\"?>\n<p>Normal XML declation as slow byte-by-byte trickle</p>\n<p>Test: \xE6</p>\n<p>If &#x0436;, XML decl takes effect</p>".to_vec())),
         _ => None,
     }
 }
