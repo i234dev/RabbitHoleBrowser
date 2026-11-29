@@ -896,3 +896,27 @@ fn stretch_height_fills_the_containing_block() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "a").rect.h, 180.0);
 }
+
+#[test]
+fn grid_lanes_negative_margin_does_not_regress_the_running_position() {
+    let fx = Fx::new(
+        "<div id=g><div style='height:50px'></div><div style='height:50px'></div><div style='height:50px'></div><div id=a style='height:50px;margin-top:-100px'></div><div id=b style='height:50px'></div></div>",
+        "body { margin: 0 } #g { display: grid-lanes; grid-template-columns: 50px; fit-tolerance: 0 }",
+    );
+    let t = fx.layout();
+    let g = fx.by_id(&t, "g").content_rect.y;
+    assert_near!(fx.by_id(&t, "a").rect.y - g, 50.0);
+    assert_near!(fx.by_id(&t, "b").rect.y - g, 150.0);
+}
+
+#[test]
+fn grid_auto_repeat_counts_a_percentage_minimum_of_the_containing_block() {
+    // Grid2 §7.2.3.2: with an indefinite size, as few repetitions as fill
+    // the minimum size, here 60% of the containing block's 100px.
+    let fx = Fx::new(
+        "<div style='width:100px;height:100px'><div id=g></div></div>",
+        "body { margin: 0 } #g { display: inline-grid; height: 100px; min-width: 60%; grid-template-columns: repeat(auto-fill, 50px) }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "g").rect.w, 100.0);
+}

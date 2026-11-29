@@ -393,6 +393,9 @@ pub struct LayoutBox {
     /// A wrapper holding a horizontal-in-vertical composition
     /// (`text-combine-upright`): squeezed into 1em.
     pub(crate) wm_tcy: bool,
+    /// A wrapper holding the contents of a table cell whose writing mode
+    /// is orthogonal to its table's (the cell stays a table part).
+    pub(crate) wm_cell: bool,
     /// Its inline content has an inline box aligned by `top` / `bottom` /
     /// `text-*` / `middle` (set with the pieces).
     pub(crate) aligned_inline: bool,
@@ -432,6 +435,9 @@ pub(crate) enum WmKind {
     Reflect,
     /// 90° counter-clockwise (horizontal in `vertical-rl`).
     Ccw,
+    /// The block axis reversed, the inline axis kept (`vertical-rl` in
+    /// `vertical-lr` and the reverse): no transposition.
+    Flip,
 }
 
 impl LayoutBox {
@@ -493,6 +499,7 @@ impl LayoutBox {
             counter_io: None,
             wm_wrapper: false,
             wm_tcy: false,
+            wm_cell: false,
             aligned_inline: false,
             fallback_text: false,
             ruby: 0,

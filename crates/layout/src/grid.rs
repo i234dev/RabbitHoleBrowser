@@ -300,7 +300,7 @@ fn expand_tracks(list: &[TrackListItem], avail: Option<f32>, gap: f32) -> TrackL
 /// automatic repetitions fit a definite maximum size, else repeat as few
 /// times as fill a definite minimum size (including one transferred by an
 /// aspect ratio) (Grid2 §7.2.3.2).
-fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], avail: Option<f32>, gap: f32) -> TrackList {
+fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], avail: Option<f32>, gap: f32, cb: (Option<f32>, Option<f32>)) -> TrackList {
     if avail.is_some() || !list.iter().any(|it| matches!(it, TrackListItem::Repeat { count: None, .. })) {
         return expand_tracks(list, avail, gap);
     }
@@ -311,12 +311,14 @@ fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], 
     };
     let content = |v: f32, rows: bool| if style.box_sizing == BoxSizing::BorderBox { (v - pb(style, rows)).max(0.0) } else { v };
     let (max, min, other_min) = if rows { (style.max_height, style.min_height, style.min_width) } else { (style.max_width, style.min_width, style.min_height) };
-    if let Length::Px(v) = max {
+    // (Percentages of the containing block when it is known.)
+    let (own_cb, other_cb) = if rows { (cb.1, cb.0) } else { (cb.0, cb.1) };
+    if let Some(v) = max.resolve_definite(own_cb) {
         return expand_tracks(list, Some(content(v, rows)), gap);
     }
-    let min = match (min, style.aspect_ratio, other_min) {
-        (Length::Px(v), _, _) => Some(content(v, rows)),
-        (_, Some(r), Length::Px(v)) if r > 0.0 => Some(if rows { content(v, false) / r } else { content(v, true) * r }),
+    let min = match (min.resolve_definite(own_cb), style.aspect_ratio, other_min.resolve_definite(other_cb)) {
+        (Some(v), _, _) => Some(content(v, rows)),
+        (_, Some(r), Some(v)) if r > 0.0 => Some(if rows { content(v, false) / r } else { content(v, true) * r }),
         _ => None,
     };
     let Some(min) = min.filter(|&m| m > 0.0) else {
@@ -1604,8 +1606,8 @@ impl<'a> Layouter<'a> {
     /// Build tracks, resolve placements (§8) and collapse auto-fit tracks.
     #[allow(clippy::too_many_arguments)]
     fn place_items(&mut self, b: &mut LayoutBox, style: &ComputedStyle, avail_w: Option<f32>, avail_h: Option<f32>, col_gap: f32, row_gap: f32, content_x: f32, content_y: f32) -> (Vec<GridItem>, TrackList, TrackList) {
-        let mut cols = subgrid::tracks(b,false,avail_w,col_gap);
-        let mut rows = subgrid::tracks(b,true,avail_h,row_gap);
+        let mut cols = subgrid::tracks(b,false,avail_w,col_gap,self.repeat_cb);
+        let mut rows = subgrid::tracks(b,true,avail_h,row_gap,self.repeat_cb);
         let sized_cols = cols.tracks.len();
         let sized_rows = rows.tracks.len();
         // Named areas → implicit line names (§7.3).

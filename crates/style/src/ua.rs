@@ -115,11 +115,11 @@ input[type=checkbox i], input[type=radio i] {
 }
 input[type=radio i] { margin: 3px 3px 0 5px; }
 input[type=range i] {
-  box-sizing: border-box; width: 129px; height: 16px; margin: 2px; padding: 0; border: none;
+  box-sizing: border-box; inline-size: 129px; block-size: 16px; margin: 2px; padding: 0; border: none;
   background-color: transparent; color: #101010; cursor: default;
 }
 input[type=color i] {
-  box-sizing: border-box; width: 50px; height: 27px; padding: 1px 2px; border: 1px solid #767676;
+  box-sizing: border-box; inline-size: 50px; block-size: 27px; padding-block: 1px; padding-inline: 2px; border: 1px solid #767676;
   background-color: #efefef; cursor: default;
 }
 input[type=file i] { width: auto; padding: 0; border: none; background-color: transparent; color: inherit; cursor: default; }
@@ -158,9 +158,9 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offs
 label { cursor: default; }
 optgroup, option { display: block; }
 select option { display: none; }
-progress, meter { display: inline-block; box-sizing: border-box; height: 1em; vertical-align: -0.2em; appearance: auto; }
-progress { width: 10em; }
-meter { width: 5em; }
+progress, meter { display: inline-block; box-sizing: border-box; block-size: 1em; vertical-align: -0.2em; appearance: auto; }
+progress { inline-size: 10em; }
+meter { inline-size: 5em; }
 
 /* ---- embedded content ---- */
 img, video, audio, canvas, embed, iframe, svg, math, picture, source { display: inline-block; }

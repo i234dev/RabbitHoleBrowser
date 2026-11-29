@@ -85,6 +85,14 @@ pub(crate) struct Layouter<'a> {
     /// height but not a definite base for its children's percentages (a
     /// column item flexed in a container with an indefinite height).
     pub(crate) forced_height_indefinite: bool,
+    /// Orthogonal flows (CSS Writing Modes 4 §7.3.1): the content block
+    /// size of the nearest ancestor scroll container, when it has a fixed
+    /// height or max-height (raised by its min-height), the available
+    /// space of orthogonal boxes whose containing block size is indefinite.
+    pub(crate) ortho_scroller: Option<f32>,
+    /// The same from the containing block of the boxes being laid out: its
+    /// max-height (raised by its min-height) when its height is indefinite.
+    pub(crate) ortho_cb_max: Option<f32>,
     /// Flex: same-size relayouts of stretched items (for definite
     /// percentage bases) in progress.
     pub(crate) definite_relayouts: u32,
@@ -92,6 +100,13 @@ pub(crate) struct Layouter<'a> {
     /// block of the box being measured (percentage heights of replaced
     /// elements and aspect-ratio boxes resolve against it).
     pub(crate) intrinsic_cb_h: Option<f32>,
+    /// Intrinsic sizing: the containing block width of the box whose width
+    /// is being computed (taken by the next measured box: the percentage
+    /// min/max widths of a grid container count its automatic repetitions).
+    pub(crate) intrinsic_cb_w: Option<f32>,
+    /// The containing block (width, height) of the grid container whose
+    /// tracks are being built, when known (percentage min/max sizes).
+    pub(crate) repeat_cb: (Option<f32>, Option<f32>),
     /// The (min, max)-content widths of the box whose width is being
     /// computed, when its min/max-width uses intrinsic sizes.
     pub(crate) width_intrinsic: Option<(f32, f32)>,
@@ -144,6 +159,9 @@ pub(crate) struct Layouter<'a> {
     /// The containing block of the block children being laid out is
     /// right-to-left (over-constrained margins resolve by its direction).
     cb_rtl: bool,
+    /// The containing block of the absolutely positioned boxes being laid
+    /// out is right-to-left (over-constrained insets resolve by it).
+    abs_cb_rtl: bool,
     /// Line clamping of a block container in progress (`line-clamp`
     /// counts the lines of its block descendants in the same formatting
     /// context).
@@ -413,8 +431,12 @@ impl<'a> Layouter<'a> {
             forced_content_height: None,
             flex_limits: None,
             forced_height_indefinite: false,
+            ortho_scroller: None,
+            ortho_cb_max: None,
             definite_relayouts: 0,
             intrinsic_cb_h: None,
+            intrinsic_cb_w: None,
+            repeat_cb: (None, None),
             width_intrinsic: None,
             intrinsic_cb_used: false,
             intrinsic_forced_h: None,
@@ -434,6 +456,7 @@ impl<'a> Layouter<'a> {
             anchor_areas: Default::default(),
             center_blocks: false,
             cb_rtl: false,
+            abs_cb_rtl: false,
             clamp: None,
             grid_work: Default::default(),
             grid_publication: Default::default(),
@@ -586,7 +609,7 @@ impl<'a> Layouter<'a> {
             self.layout_abs_descendants(&mut root, icb);
         }
         let root_definite = height_definite(&root, true);
-        self.apply_relative(&mut root, vp_w, Some(vp_h), root_definite);
+        self.apply_relative(&mut root, vp_w, Some(vp_h), root_definite, false);
         if self.ctx.styles.any_motion_path { crate::motion::apply(&root, Rect::new(0.0, 0.0, vp_w, vp_h)); }
         let (max_r, max_b) = bounds(&root);
         doc_h = doc_h.max(max_b);
@@ -707,6 +730,20 @@ impl<'a> Layouter<'a> {
             }
             _ => false,
         }
+    }
+
+    /// [`Self::intrinsic_in`] of a box whose width is computed in a
+    /// containing block `cbw` wide.
+    fn intrinsic_for_width(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>) -> (f32, f32) {
+        self.intrinsic_cb_w = Some(cbw);
+        let r = self.intrinsic_in(b, cb_h);
+        self.intrinsic_cb_w = None;
+        r
+    }
+
+    /// The root element or the body: their overflow belongs to the viewport.
+    fn is_root_or_body(&self, b: &LayoutBox) -> bool {
+        b.node.is_some_and(|n| Some(n) == self.ctx.doc.html_element() || Some(n) == self.ctx.doc.body())
     }
 
     fn top_collapsible(&self, b: &LayoutBox, cbw: f32) -> bool {
@@ -890,6 +927,7 @@ impl<'a> Layouter<'a> {
             // containing block, which the cache entry does not record.
             && !(flex_limits.is_some() && (style.min_height.has_percent() || style.max_height.has_percent()));
         let had_cache = prev_cache.is_some();
+        let entry_ortho = self.ortho_scroller;
         // Laid out last with only another definite height: remember what the
         // contents were, to prove below whether the height changes them.
         let alt_candidate = prev_cache
@@ -911,6 +949,7 @@ impl<'a> Layouter<'a> {
                 // that also published them: the geometry is the same.
                 && (c.grid_publication || !self.grid_publication.enabled())
                 && c.inner_w == inner_cb.width
+                && c.ortho_scroller == entry_ortho
                 && (c.inner_h == inner_cb.height || c.alt_h == Some(inner_cb.height))
                 && c.top_collapsible == top_collapsible
                 && c.bottom_collapsible == bottom_collapsible
@@ -946,11 +985,24 @@ impl<'a> Layouter<'a> {
             let grid_layouts = self.grid_layouts;
             b.contents_fp.set(None);
             self.flex_limits = flex_limits;
+            let saved_ortho = (self.ortho_scroller, self.ortho_cb_max);
+            // (Anonymous blocks are transparent to it.)
+            if b.kind != BoxKind::AnonymousBlock {
+                self.ortho_cb_max = None;
+            }
+            if explicit_h.is_none() && !style.max_height.is_auto() {
+                let (mn, mx) = self.height_limits(&style, cb.height, pb_v);
+                self.ortho_cb_max = mx.is_finite().then_some(mx.max(mn));
+            }
+            if crate::flex::is_scroll_container(&style) && !self.is_root_or_body(b) {
+                self.ortho_scroller = explicit_h.or(self.ortho_cb_max);
+            }
             let content_h = if b.bfc_root {
                 self.layout_contents(b, &inner_cb, &mut local_bfc, top_collapsible, bottom_collapsible)
             } else {
                 self.layout_contents(b, &inner_cb, bfc, top_collapsible, bottom_collapsible)
             };
+            (self.ortho_scroller, self.ortho_cb_max) = saved_ortho;
             let float_extent = if b.bfc_root && !local_bfc.is_empty() { Some(local_bfc.max_bottom() - content_y) } else { None };
             let escaped = bfc.relative_since(floats_before, origin);
             // Same contents and results as with the previous height: either
@@ -968,6 +1020,7 @@ impl<'a> Layouter<'a> {
                 grid_publication: self.grid_publication.enabled() || (self.grid_layouts == grid_layouts && !self.grid_publication.in_grid_probe()),
                 inner_w: inner_cb.width,
                 inner_h: inner_cb.height,
+                ortho_scroller: entry_ortho,
                 top_collapsible,
                 bottom_collapsible,
                 content_h,
@@ -1465,7 +1518,7 @@ impl<'a> Layouter<'a> {
             self.intrinsic_cb_h = saved;
             r
         } else {
-            self.intrinsic_in(b, cb_h)
+            self.intrinsic_for_width(b, cbw, cb_h)
         };
         let saved = self.width_intrinsic.replace(sizes);
         let r = self.compute_width_inner(b, cbw, cb_h, pb_h, ml, mr, mode);
@@ -1530,7 +1583,7 @@ impl<'a> Layouter<'a> {
         let mut ratio_limits: Option<(f32, f32)> = None;
         // Intrinsic sizing keywords.
         if style.width.is_intrinsic() {
-            let (min, max) = self.intrinsic_in(b, cb_h);
+            let (min, max) = self.intrinsic_for_width(b, cbw, cb_h);
             let ml0 = ml.unwrap_or(0.0);
             let mr0 = mr.unwrap_or(0.0);
             let avail = (cbw - ml0 - mr0 - pb_h).max(0.0);
@@ -1552,7 +1605,7 @@ impl<'a> Layouter<'a> {
                     // keeps the contents' min-content width.
                     let mut w = to_w(h.clamp(h_min, h_max));
                     if style.min_width.is_auto() && !crate::flex::is_scroll_container(&style) {
-                        w = w.max(self.intrinsic_in(b, cb_h).0);
+                        w = w.max(self.intrinsic_for_width(b, cbw, cb_h).0);
                     }
                     specified = Some(self.clamp_width(&style, w, cbw, pb_h));
                 } else {
@@ -1567,7 +1620,7 @@ impl<'a> Layouter<'a> {
             && b.kind == BoxKind::Block
             && abs_align_fraction(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some()
         {
-            let (min, max) = self.intrinsic_in(b, cb_h);
+            let (min, max) = self.intrinsic_for_width(b, cbw, cb_h);
             let avail = (cbw - ml.unwrap_or(0.0) - mr.unwrap_or(0.0) - pb_h).max(0.0);
             specified = Some(self.clamp_width(&style, shrink_to_fit(min, max, avail), cbw, pb_h));
         }
@@ -1578,7 +1631,7 @@ impl<'a> Layouter<'a> {
                 let w = match specified {
                     Some(w) => w,
                     None => {
-                        let (min, max) = self.intrinsic_in(b, cb_h);
+                        let (min, max) = self.intrinsic_for_width(b, cbw, cb_h);
                         let avail = (cbw - ml - mr - pb_h).max(0.0);
                         let w = shrink_to_fit(min, max, avail);
                         let w = ratio_limits.map(|(lo, hi)| w.min(hi).max(lo)).unwrap_or(w);
@@ -2002,8 +2055,10 @@ impl<'a> Layouter<'a> {
     /// descendants `b` is the containing block of.
     pub(crate) fn layout_abs_descendants_of(&mut self, b: &mut LayoutBox, cb: Rect) {
         let saved = std::mem::replace(&mut self.fixed_cb, b.style.establishes_fixed_containing_block());
+        let saved_rtl = std::mem::replace(&mut self.abs_cb_rtl, b.style.direction == rabbithole_style::Direction::Rtl);
         self.layout_abs_descendants(b, cb);
         self.fixed_cb = saved;
+        self.abs_cb_rtl = saved_rtl;
     }
 
     pub(crate) fn layout_abs_descendants(&mut self, b: &mut LayoutBox, cb: Rect) -> bool {
@@ -2275,9 +2330,15 @@ impl<'a> Layouter<'a> {
         let sized_h = !style.height.is_auto() || c.kind == BoxKind::Image || ratio.is_some();
         let x = if let (Some(l), Some(r), true) = (l, r, sized_w) {
             let free = cb.w - l - r - c.rect.w;
+            // Over-constrained: `left` is ignored in a right-to-left
+            // containing block (CSS 2.1 §10.3.7), as is the margin on the
+            // end side that would turn negative.
+            let rtl = self.abs_cb_rtl;
             match (style.margin.left.is_auto(), style.margin.right.is_auto()) {
+                (true, true) if rtl && free < 0.0 => cb.right() - r - c.rect.w,
                 (true, true) => cb.x + l + (free / 2.0).max(0.0),
                 (true, false) => cb.x + l + free - mr,
+                (false, false) if rtl => cb.right() - r - mr - c.rect.w,
                 _ => cb.x + l + ml,
             }
         } else if let Some(l) = l {
@@ -2370,7 +2431,9 @@ impl<'a> Layouter<'a> {
     /// Apply relative offsets (CSS 2.1 §9.4.3) below and at `b`. Returns
     /// whether anything moved. Clipping boxes whose contents moved measure
     /// their scrollable overflow again (relative offsets count in it).
-    fn apply_relative(&mut self, b: &mut LayoutBox, cbw: f32, cbh: Option<f32>, definite: bool) -> bool {
+    /// `cb_rtl`: the containing block is right-to-left (`right` wins over
+    /// `left`, CSS 2.1 §9.4.3).
+    fn apply_relative(&mut self, b: &mut LayoutBox, cbw: f32, cbh: Option<f32>, definite: bool, cb_rtl: bool) -> bool {
         let (iw, ih) = (b.content_rect.w, b.content_rect.h);
         let mut moved = false;
         if !b.reused_layout {
@@ -2391,9 +2454,10 @@ impl<'a> Layouter<'a> {
             } else {
                 (definite || items).then_some(ih)
             };
+            let rtl = b.style.direction == rabbithole_style::Direction::Rtl;
             for i in 0..b.children.len() {
                 let d = items || height_definite(&b.children[i], definite);
-                moved |= self.apply_relative(&mut b.children[i], iw, inner_h, d);
+                moved |= self.apply_relative(&mut b.children[i], iw, inner_h, d, rtl);
             }
             if moved && b.clips {
                 self.refresh_scroll_extent(b);
@@ -2402,12 +2466,8 @@ impl<'a> Layouter<'a> {
         let mut want = (0.0, 0.0);
         if b.style.position == Position::Relative {
             let s = &b.style;
-            let dx = s
-                .inset
-                .left
-                .resolve(cbw)
-                .or_else(|| s.inset.right.resolve(cbw).map(|v| -v))
-                .unwrap_or(0.0);
+            let (left, right) = (s.inset.left.resolve(cbw), s.inset.right.resolve(cbw).map(|v| -v));
+            let dx = if cb_rtl { right.or(left) } else { left.or(right) }.unwrap_or(0.0);
             let vertical = |l: Length| match cbh {
                 Some(h) => l.resolve(h),
                 None if l.has_percent() => None,

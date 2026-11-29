@@ -140,6 +140,10 @@ pub(crate) fn widget(b: &LayoutBox, ctx: &LayoutContext) -> Option<Widget> {
     let accent = style.accent_color.filter(|c| c.a > 0).map(|c| c.with_alpha(255)).unwrap_or(ACCENT);
     let off = disabled(doc, node);
     let r = b.rect;
+    // Values grow from the inline-start side (CSS Writing Modes 4 §2.1):
+    // the right in `direction: rtl` (vertical boxes are painted in their
+    // transposed logical space, where the inline axis is horizontal too).
+    let rtl = style.direction == rabbithole_style::Direction::Rtl;
     if r.w <= 0.0 || r.h <= 0.0 {
         return None;
     }
@@ -155,8 +159,8 @@ pub(crate) fn widget(b: &LayoutBox, ctx: &LayoutContext) -> Option<Widget> {
             match ty.as_str() {
                 "checkbox" if auto => Some(Widget::Replace(checkbox(r, doc, node, accent, off))),
                 "radio" if auto => Some(Widget::Replace(radio(r, doc.is_checked(node), accent, off))),
-                "range" if auto => Some(Widget::Overlay(range(b, doc, node, accent, off))),
-                "range" => Some(Widget::Overlay(css_thumb(b, doc, node, ctx.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).map(|s| &**s), accent))),
+                "range" if auto => Some(Widget::Overlay(range(b, doc, node, accent, off, rtl))),
+                "range" => Some(Widget::Overlay(css_thumb(b, doc, node, ctx.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).map(|s| &**s), accent, rtl))),
                 "color" if auto => Some(Widget::Overlay(color_well(b, doc, node))),
                 "date" | "datetime-local" | "month" | "week" | "time" if auto => Some(Widget::Overlay(calendar_icon(b, &ty, style.color))),
                 _ => None,
@@ -170,9 +174,9 @@ pub(crate) fn widget(b: &LayoutBox, ctx: &LayoutContext) -> Option<Widget> {
             Some(Widget::Overlay(select_arrow(b, if off { faded(style.color) } else { style.color })))
         }
         "textarea" if style.resize != rabbithole_style::Resize::None => Some(Widget::Overlay(resize_grip(b))),
-        "progress" if auto => Some(Widget::Replace(progress(r, doc, node, accent))),
-        "progress" => Some(Widget::Overlay(css_progress(b, doc, node, ctx.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).map(|s| &**s)))),
-        "meter" if auto => Some(Widget::Replace(meter(r, doc, node))),
+        "progress" if auto => Some(Widget::Replace(progress(r, doc, node, accent, rtl))),
+        "progress" => Some(Widget::Overlay(css_progress(b, doc, node, ctx.styles.pseudo(node, rabbithole_css::PseudoElement::Marker).map(|s| &**s), rtl))),
+        "meter" if auto => Some(Widget::Replace(meter(r, doc, node, rtl))),
         _ => None,
     }
 }
@@ -229,12 +233,13 @@ fn num_attr(doc: &Document, node: NodeId, name: &str) -> Option<f32> {
     doc.attr(node, name).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite())
 }
 
-fn range(b: &LayoutBox, doc: &Document, node: NodeId, accent: Color, off: bool) -> Vec<DisplayItem> {
+fn range(b: &LayoutBox, doc: &Document, node: NodeId, accent: Color, off: bool, rtl: bool) -> Vec<DisplayItem> {
     let min = num_attr(doc, node, "min").unwrap_or(0.0);
     let max = num_attr(doc, node, "max").unwrap_or(100.0).max(min);
     let value = doc.control_value(node).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(min + (max - min) / 2.0);
     let t = if max > min { ((value - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
     let c = b.content_rect;
+    let t = if rtl { 1.0 - t } else { t };
     let vertical = c.h > c.w * 1.5;
     let thumb = 16.0f32.min(if vertical { c.w } else { c.h }).max(8.0);
     let track_h = (thumb / 2.0).max(4.0);
@@ -255,7 +260,7 @@ fn range(b: &LayoutBox, doc: &Document, node: NodeId, accent: Color, off: bool) 
         out.push(rect(track, TRACK, track_h / 2.0));
         out.push(ring(track, 1.0, TRACK_BORDER, track_h / 2.0));
         let tx = c.x + thumb / 2.0 + t * (c.w - thumb);
-        let filled = Rect::new(track.x, track.y, tx - track.x, track.h);
+        let filled = if rtl { Rect::new(tx, track.y, track.right() - tx, track.h) } else { Rect::new(track.x, track.y, tx - track.x, track.h) };
         out.push(rect(filled, fill, track_h / 2.0));
         out.push(rect(Rect::new(tx - thumb / 2.0, cy - thumb / 2.0, thumb, thumb), fill, thumb / 2.0));
     }
@@ -280,9 +285,10 @@ fn px_len(l: rabbithole_style::Length, of: f32) -> Option<f32> {
 /// The thumb of a slider without native appearance: its
 /// `::-webkit-slider-thumb` box (or a 16px accent disc), centered on the
 /// track.
-fn css_thumb(b: &LayoutBox, doc: &Document, node: NodeId, thumb: Option<&rabbithole_style::ComputedStyle>, accent: Color) -> Vec<DisplayItem> {
+fn css_thumb(b: &LayoutBox, doc: &Document, node: NodeId, thumb: Option<&rabbithole_style::ComputedStyle>, accent: Color, rtl: bool) -> Vec<DisplayItem> {
     let c = b.content_rect;
     let t = range_fraction(doc, node);
+    let t = if rtl { 1.0 - t } else { t };
     let (w, h) = match thumb {
         Some(s) => (px_len(s.width, c.w).unwrap_or(16.0), px_len(s.height, c.h).unwrap_or(16.0)),
         None => (16.0, 16.0),
@@ -313,7 +319,7 @@ fn css_thumb(b: &LayoutBox, doc: &Document, node: NodeId, thumb: Option<&rabbith
 /// The value of a progress bar without native appearance: its
 /// `::-webkit-progress-value` background (green by default) over the
 /// element's own CSS box.
-fn css_progress(b: &LayoutBox, doc: &Document, node: NodeId, value_style: Option<&rabbithole_style::ComputedStyle>) -> Vec<DisplayItem> {
+fn css_progress(b: &LayoutBox, doc: &Document, node: NodeId, value_style: Option<&rabbithole_style::ComputedStyle>, rtl: bool) -> Vec<DisplayItem> {
     let p = b.padding_rect();
     let max = num_attr(doc, node, "max").filter(|m| *m > 0.0).unwrap_or(1.0);
     let Some(v) = num_attr(doc, node, "value").map(|v| v.clamp(0.0, max)) else { return Vec::new() };
@@ -327,13 +333,14 @@ fn css_progress(b: &LayoutBox, doc: &Document, node: NodeId, value_style: Option
         let radii = b.style.resolved_radii(b.rect.w, b.rect.h);
         out.push(DisplayItem::PushClipRounded(p, radii));
         let vr = value_style.map(|s| s.resolved_radii(w, p.h)).unwrap_or([(0.0, 0.0); 4]);
-        out.push(DisplayItem::RectRadii { rect: Rect::new(p.x, p.y, w, p.h), radii: vr, paint: Paint::Solid(color) });
+        let x = if rtl { p.right() - w } else { p.x };
+        out.push(DisplayItem::RectRadii { rect: Rect::new(x, p.y, w, p.h), radii: vr, paint: Paint::Solid(color) });
         out.push(DisplayItem::PopClip);
     }
     out
 }
 
-fn progress(r: Rect, doc: &Document, node: NodeId, accent: Color) -> Vec<DisplayItem> {
+fn progress(r: Rect, doc: &Document, node: NodeId, accent: Color, rtl: bool) -> Vec<DisplayItem> {
     let max = num_attr(doc, node, "max").filter(|m| *m > 0.0).unwrap_or(1.0);
     let value = num_attr(doc, node, "value").map(|v| v.clamp(0.0, max));
     let radius = (r.h / 2.0).min(4.0);
@@ -343,7 +350,7 @@ fn progress(r: Rect, doc: &Document, node: NodeId, accent: Color) -> Vec<Display
             let w = r.w * v / max;
             if w > 0.0 {
                 out.push(DisplayItem::PushClipRounded(r, [(radius, radius); 4]));
-                out.push(rect(Rect::new(r.x, r.y, w, r.h), accent, 0.0));
+                out.push(rect(Rect::new(if rtl { r.right() - w } else { r.x }, r.y, w, r.h), accent, 0.0));
                 out.push(DisplayItem::PopClip);
             }
         }
@@ -351,14 +358,15 @@ fn progress(r: Rect, doc: &Document, node: NodeId, accent: Color) -> Vec<Display
             // Indeterminate: a segment of the bar (a static frame of
             // Blink's animation).
             out.push(DisplayItem::PushClipRounded(r, [(radius, radius); 4]));
-            out.push(rect(Rect::new(r.x + r.w * 0.1, r.y, r.w * 0.3, r.h), accent, 0.0));
+            let x = if rtl { r.right() - r.w * 0.4 } else { r.x + r.w * 0.1 };
+            out.push(rect(Rect::new(x, r.y, r.w * 0.3, r.h), accent, 0.0));
             out.push(DisplayItem::PopClip);
         }
     }
     out
 }
 
-fn meter(r: Rect, doc: &Document, node: NodeId) -> Vec<DisplayItem> {
+fn meter(r: Rect, doc: &Document, node: NodeId, rtl: bool) -> Vec<DisplayItem> {
     let min = num_attr(doc, node, "min").unwrap_or(0.0);
     let max = num_attr(doc, node, "max").unwrap_or(1.0).max(min);
     let value = num_attr(doc, node, "value").unwrap_or(0.0).clamp(min, max);
@@ -380,7 +388,7 @@ fn meter(r: Rect, doc: &Document, node: NodeId) -> Vec<DisplayItem> {
     let w = if max > min { r.w * (value - min) / (max - min) } else { 0.0 };
     if w > 0.0 {
         out.push(DisplayItem::PushClipRounded(r, [(radius, radius); 4]));
-        out.push(rect(Rect::new(r.x, r.y, w, r.h), color, 0.0));
+        out.push(rect(Rect::new(if rtl { r.right() - w } else { r.x }, r.y, w, r.h), color, 0.0));
         out.push(DisplayItem::PopClip);
     }
     out
