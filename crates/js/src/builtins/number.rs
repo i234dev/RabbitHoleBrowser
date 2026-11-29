@@ -322,7 +322,7 @@ fn is_safe_integer(_realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
 // ---------------------------------------------------------------- Boolean
 
 fn boolean_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let b = arg(args, 0).truthy();
+    let b = realm.to_boolean(&arg(args, 0));
     if realm.is_construct_call() {
         let default = realm.intrinsics.boolean_proto;
         let proto = realm.proto_from_new_target_checked(default)?;

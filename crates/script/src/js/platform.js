@@ -503,7 +503,7 @@
   tag(BarProp, 'BarProp');
   define('BarProp', BarProp);
   for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) replaceableWindowValue(k, make(BarProp));
-  class External { constructor() { ILLEGAL(); } AddSearchProvider() {} IsSearchProviderInstalled() { return 0; } }
+  class External { constructor() { ILLEGAL(); } AddSearchProvider() {} IsSearchProviderInstalled() {} }
   tag(External, 'External');
   define('External', External);
   const external = make(External);
@@ -678,9 +678,62 @@
     return a;
   });
 
+  // ------------------------------------------- CSS Typed OM (read-only)
+  // `element.computedStyleMap()`: computed values as CSSStyleValues
+  // (keywords and single numeric values reify as such, the rest keep
+  // their serialization).
+  class CSSStyleValue {
+    constructor() { ILLEGAL(); }
+    toString() { return this[S].text; }
+  }
+  class CSSKeywordValue extends CSSStyleValue {
+    constructor(value) { const v = String(value); if (!/^-?[_a-zA-Z\u0080-\uffff][-_a-zA-Z0-9\u0080-\uffff]*$/.test(v)) throw new TypeError('Invalid keyword'); const o = Object.create(new.target.prototype); hidden(o, S, { text: v }); return o; }
+    get value() { return this[S].text; }
+  }
+  class CSSNumericValue extends CSSStyleValue {}
+  class CSSUnitValue extends CSSNumericValue {
+    constructor(value, unit) { const n = +value; if (!Number.isFinite(n)) throw new TypeError('Invalid value'); const u = String(unit).toLowerCase(); const o = Object.create(new.target.prototype); hidden(o, S, { value: n, unit: u, text: null }); return o; }
+    get value() { return this[S].value; }
+    get unit() { return this[S].unit; }
+    toString() { const st = this[S]; return st.text !== null ? st.text : st.value + (st.unit === 'number' ? '' : st.unit === 'percent' ? '%' : st.unit); }
+  }
+  const reify = (text) => {
+    let m = /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z]+|%)?$/i.exec(text);
+    if (m) { const o = Object.create(CSSUnitValue.prototype); hidden(o, S, { value: +m[1], unit: !m[2] ? 'number' : m[2] === '%' ? 'percent' : m[2].toLowerCase(), text }); return o; }
+    if (/^-?[_a-zA-Z][-_a-zA-Z0-9]*$/.test(text)) { const o = Object.create(CSSKeywordValue.prototype); hidden(o, S, { text }); return o; }
+    const o = Object.create(CSSStyleValue.prototype); hidden(o, S, { text }); return o;
+  };
+  class StylePropertyMapReadOnly {
+    constructor() { ILLEGAL(); }
+    get(property) {
+      const p = String(property).trim();
+      const name = p.startsWith('--') ? p : p.toLowerCase();
+      const text = N.typedComputedValue(this[S].el, name);
+      if (text === null) { if (name.startsWith('--')) return undefined; throw new TypeError(`Invalid property ${p}`); }
+      return text === '' && name.startsWith('--') ? undefined : reify(text);
+    }
+    getAll(property) { const v = this.get(property); return v === undefined ? [] : [v]; }
+    has(property) { return this.get(property) !== undefined; }
+    get size() { return this[S].el.isConnected ? g.getComputedStyle(this[S].el).length : 0; }
+    *entries() { const cs = g.getComputedStyle(this[S].el); for (let i = 0; i < cs.length; i++) { const v = this.get(cs[i]); if (v !== undefined) yield [cs[i], [v]]; } }
+    *keys() { for (const [k] of this.entries()) yield k; }
+    *values() { for (const [, v] of this.entries()) yield v; }
+    forEach(cb, thisArg) { for (const [k, v] of this.entries()) cb.call(thisArg, v, k, this); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  for (const [C, n] of [[CSSStyleValue, 'CSSStyleValue'], [CSSKeywordValue, 'CSSKeywordValue'], [CSSNumericValue, 'CSSNumericValue'], [CSSUnitValue, 'CSSUnitValue'], [StylePropertyMapReadOnly, 'StylePropertyMapReadOnly']]) { tag(C, n); define(n, C); }
+  if (g.Element && N.typedComputedValue) {
+    method(g.Element, 'computedStyleMap', function computedStyleMap() {
+      if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation');
+      return make(StylePropertyMapReadOnly, { el: this });
+    });
+  }
+
   // Legacy document colors / misc.
   for (const [k, attr] of [['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'], ['alinkColor', 'alink'], ['bgColor', 'bgcolor']]) {
-    acc(g.Document, k, function () { return (this.body && this.body.getAttribute(attr)) || ''; }, function (v) { if (this.body) this.body.setAttribute(attr, v === null ? '' : v); });
+    // Only a <body> body reflects these (a <frameset> body does not).
+    const bodyOf = (d) => { const b = d.body; return b && b.localName === 'body' && b.namespaceURI === 'http://www.w3.org/1999/xhtml' ? b : null; };
+    acc(g.Document, k, function () { const b = bodyOf(this); return (b && b.getAttribute(attr)) || ''; }, function (v) { const b = bodyOf(this); if (b) b.setAttribute(attr, v === null ? '' : v); });
   }
   acc(g.Document, 'applets', function () { return Object.setPrototypeOf([], g.HTMLCollection.prototype); });
   acc(g.Document, 'lastModified', function () { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; });

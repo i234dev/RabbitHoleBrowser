@@ -708,6 +708,8 @@ pub fn parse_length_opts(c: &[Token], allow_unitless: bool) -> Option<LengthValu
                 "calc" | "-webkit-calc" | "-moz-calc" => {
                     let inner = strip_function(c);
                     match eval_sum(&components(inner)) {
+                        // A `calc()` of numbers is a number, not a length.
+                        Some(lin) if lin.is_number && !(lin.num == 0.0 || allow_unitless) => None,
                         Some(lin) => Some(LengthValue::Calc(lin)),
                         // Nested min()/max()/clamp(): keep the tree.
                         None => {
@@ -768,6 +770,32 @@ fn strip_function(c: &[Token]) -> &[Token] {
     } else {
         c
     }
+}
+
+thread_local! {
+    /// The element being styled belongs to a quirks-mode document.
+    static QUIRKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Styling in a quirks-mode document (its declarations accept the
+/// unitless length and hashless hex color quirks) until dropped.
+pub struct QuirksScope(bool);
+
+impl QuirksScope {
+    pub fn enter(quirks: bool) -> QuirksScope {
+        QuirksScope(QUIRKS.with(|q| q.replace(quirks)))
+    }
+}
+
+impl Drop for QuirksScope {
+    fn drop(&mut self) {
+        QUIRKS.with(|q| q.set(self.0));
+    }
+}
+
+/// Whether the element being styled belongs to a quirks-mode document.
+pub fn quirks_mode() -> bool {
+    QUIRKS.with(|q| q.get())
 }
 
 thread_local! {

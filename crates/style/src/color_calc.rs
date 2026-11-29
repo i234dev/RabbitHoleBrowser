@@ -137,6 +137,12 @@ fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
                 ident_constant(k).map(Calc::Num)
             }
         }
+        // Tree-counting functions (integers known per element) stay
+        // symbolic: they serialize as written.
+        [Token::Function(f), rest @ ..] if !top && (f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count"))
+            && matches!(rest.iter().filter(|t| !matches!(t, Token::Whitespace)).collect::<Vec<_>>().as_slice(), [Token::CloseParen]) => {
+            Some(Calc::Key(format!("{}()", f.to_ascii_lowercase())))
+        }
         [Token::OpenParen, ..] if !top => {
             let inner = match c {
                 [_, inner @ .., Token::CloseParen] => inner,

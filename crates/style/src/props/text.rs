@@ -715,6 +715,20 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             _ if values::is_ident(c0, "auto") => style.hyphenate_character = None,
             _ => return true,
         },
+        // `text-size-adjust: auto | none | <percentage [0,∞]>`.
+        "text-size-adjust" => {
+            if comps.len() != 1 { return true; }
+            style.text_size_adjust = match values::ident(c0).as_deref() {
+                Some("auto") => None,
+                Some("none") => Some(100.0),
+                Some(_) => return true,
+                None => match values::parse_length(c0) {
+                    Some(values::LengthValue::Percent(p)) if p >= 0.0 => Some(p),
+                    Some(values::LengthValue::Calc(l)) if values::Lin { percent: 0.0, num: 0.0, ..l } == values::Lin::default() => Some(l.percent.max(0.0)),
+                    _ => return true,
+                },
+            };
+        }
         "text-decoration-skip-ink" => {
             style.text_decoration_skip_ink = match values::ident(c0).as_deref() {
                 Some("auto") => 0,
@@ -761,7 +775,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             };
         }
         "text-rendering" | "font-stretch"
-        | "font-optical-sizing" | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
+        | "font-optical-sizing" | "font-smoothing" | "word-spacing-x"
         | "ruby-align" | "text-spacing" | "hanging-punctuation" | "initial-letter"
         | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color"
         | "-webkit-tap-highlight-color" | "-webkit-touch-callout" | "text-decoration-skip" => {}

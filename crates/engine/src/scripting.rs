@@ -398,6 +398,10 @@ impl HostEnv for EngineEnv<'_> {
         self.with_frame_layout(frame, read).unwrap_or(false)
     }
     fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>> {
+        if self.page.script.dom_dirty && self.page.incr.has_containers() {
+            // Container query sizes (and `cq*` units) come from layout.
+            self.ensure_layout();
+        }
         let r = if self.page.script.dom_dirty {
             // The DOM changed: compute just this element's chain instead of
             // restyling and re-laying out the whole document (scripts often
@@ -417,6 +421,9 @@ impl HostEnv for EngineEnv<'_> {
             // next geometry query or paint.
             self.page.script.dom_dirty = true;
             return self.page.styles.get(node).cloned().or(r);
+        }
+        if let Some(s) = self.engine.unvisited_style(self.page, node) {
+            return Some(s);
         }
         if r.is_some() {
             return r;

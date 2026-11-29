@@ -631,6 +631,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.mark_gc_safe(o, "editingInput");
     realm.define_method(o, "editingImpl", 1, editing_impl);
     realm.define_method(o, "computedValue", 2, crate::cssom::computed_value_native);
+    realm.define_method(o, "typedComputedValue", 2, crate::cssom::typed_computed_value_native);
     realm.define_method(o, "exSize", 1, crate::cssom::ex_size_native);
     realm.define_method(o, "domEpoch", 1, crate::cssom::dom_epoch_native);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);

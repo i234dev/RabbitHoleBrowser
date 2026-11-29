@@ -317,9 +317,42 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
 
 /// Parse a `<bg-image>` component: `none`, `url()`, a gradient, or
 /// `image-set()`/`-webkit-image-set()` (first url).
+/// The image of `image(<color>)`: a solid color, with no natural size.
+pub fn solid_image(color: Color) -> BackgroundImage {
+    let stop = GradientStop { color, position: None, hint: false, wide: None, components: None };
+    BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 0), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() }
+}
+
+/// The branch of `light-dark(<image> | none, <image> | none)` for the
+/// element's used color scheme (`None` when `c` is not one).
+pub fn light_dark_branch(c: &[Token]) -> Option<Option<&[Token]>> {
+    let [Token::Function(f), ..] = c else { return None };
+    if !f.eq_ignore_ascii_case("light-dark") { return None; }
+    let args = super::fn_args(c);
+    let pick = match args.as_slice() {
+        [a, b] if a.len() == 1 && b.len() == 1 => if crate::color_spaces::dark_scheme() { b[0] } else { a[0] },
+        _ => return Some(None),
+    };
+    Some(Some(pick))
+}
+
 pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     if values::is_ident(c, "none") {
         return Some(BackgroundImage::None);
+    }
+    if let Some(branch) = light_dark_branch(c) {
+        // `none` in light-dark() is `image(transparent)`; both branches
+        // must be images.
+        let branch = branch?;
+        let args = super::fn_args(c);
+        let image = |b: &[Token]| -> Option<BackgroundImage> {
+            if values::is_ident(b, "none") { return Some(solid_image(Color::TRANSPARENT)); }
+            if values::ident(b).is_some() || crate::values::parse_color_component(b).is_some() { return None; }
+            parse_image(b, current, ctx)
+        };
+        let other = if std::ptr::eq(branch, args[0][0]) { args[1][0] } else { args[0][0] };
+        image(other)?;
+        return image(branch);
     }
     if let Some(u) = crate::cascade::url_of(c) {
         return Some(BackgroundImage::Url(ctx.url(&u)));
@@ -347,7 +380,7 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
             }
             if let Some(col) = args.last().filter(|a| a.len() == 1).and_then(|a| color(a[0], current)) {
                 let stop = GradientStop { color: col, position: None, hint: false, wide: None, components: None };
-                return Some(BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 1), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() });
+                return Some(solid_image(col));
             }
             return None;
         }

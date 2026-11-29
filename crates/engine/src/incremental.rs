@@ -150,6 +150,11 @@ impl IncrementalState {
 
 impl IncrementalState {
     /// The style engine of the current styles (after a style flush).
+    /// Some element was styled as a query container.
+    pub(crate) fn has_containers(&self) -> bool {
+        self.has_containers
+    }
+
     pub(crate) fn style_engine(&self) -> Option<&StyleEngine> {
         self.style.as_ref()
     }
@@ -320,6 +325,33 @@ impl Engine {
         let s = self.unrendered_style_uncached(page, node);
         page.incr.unrendered.borrow_mut().insert(node, s.clone());
         s
+    }
+
+    /// The style of an element inside a visited link as script sees it:
+    /// computed as if every link were unvisited (`:visited` styles only
+    /// affect painting), `None` when no visited link contains `node`.
+    pub fn unvisited_style(&self, page: &Page, node: NodeId) -> Option<std::rc::Rc<rabbithole_style::ComputedStyle>> {
+        if page.state.visited.is_empty() {
+            return None;
+        }
+        let mut cur = Some(node);
+        let mut inside = false;
+        while let Some(n) = cur {
+            if page.state.visited.contains(&n) {
+                inside = true;
+                break;
+            }
+            cur = page.doc.parent(n);
+        }
+        if !inside {
+            return None;
+        }
+        let se = page.incr.style.as_ref()?;
+        let base_str = page.base_url.to_string();
+        let state = rabbithole_css::MatchState { visited: Default::default(), ..page.state.clone() };
+        let opts = StyleOptions { state: &state, resolve_url: &|base, raw| resolve_url(base, raw), document_base: &base_str };
+        let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        se.style_chain_from(&page.doc, &opts, node, None)
     }
 
     fn unrendered_style_uncached(&self, page: &Page, node: NodeId) -> Option<std::rc::Rc<rabbithole_style::ComputedStyle>> {

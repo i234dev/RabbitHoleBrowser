@@ -202,7 +202,7 @@
     'scroll-snap-type scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering ' +
     'stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity ' +
     'stroke-width tab-size table-layout text-align text-align-last text-anchor text-decoration text-decoration-color text-decoration-line ' +
-    'text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position ' +
+    'text-decoration-skip-ink text-decoration-style text-decoration-thickness text-size-adjust text-emphasis text-emphasis-color text-emphasis-position ' +
     'text-emphasis-style text-indent text-justify text-overflow text-rendering text-shadow text-transform text-underline-offset ' +
     'text-underline-position text-wrap top touch-action transform transform-box transform-origin transform-style translate user-select ' +
     'vector-effect vertical-align visibility white-space widows orphans width word-break word-spacing word-wrap x y z-index zoom ' +

@@ -33,6 +33,13 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                 _ => return None,
             },
             [Token::Url(u)] => items.push(ContentItem::Url(ctx.url(u))),
+            _ if super::background::light_dark_branch(c).is_some() => {
+                // An image per color scheme (`none` draws nothing).
+                let branch = super::background::light_dark_branch(c).flatten()?;
+                if values::is_ident(branch, "none") { continue; }
+                let u = crate::cascade::url_of(branch)?;
+                items.push(ContentItem::Url(ctx.url(&u)));
+            }
             _ => {
                 let name = super::fn_name(c)?;
                 let args = super::fn_args(c);
@@ -96,9 +103,8 @@ fn parse_counters(comps: &[&[Token]], default: i32) -> Option<Vec<(String, i32)>
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     match name {
         "content" => {
-            if !ctx.pseudo {
-                return true;
-            }
+            // (Elements keep their value for CSSOM; only pseudo-elements
+            // generate boxes from it.)
             if let Some(c) = parse_content(comps, ctx) {
                 style.content = c;
             }

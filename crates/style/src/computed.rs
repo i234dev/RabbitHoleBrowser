@@ -881,7 +881,8 @@ pub struct GradientStop {
 pub enum GradientDirection {
     /// Angle in radians, 0 = to top, clockwise (CSS convention).
     Angle(f32),
-    /// `to left top` etc. as (horizontal, vertical) in -1/0/1.
+    /// `to left top` etc. as (horizontal, vertical) in -1/0/1; (0, 0)
+    /// marks the solid color image of `image(<color>)`.
     Corner(i8, i8),
 }
 
@@ -1717,6 +1718,9 @@ pub struct ComputedStyle {
     pub hyphenate_character: Option<std::rc::Rc<str>>,
     /// `text-decoration-skip-ink` (inherited): 0 auto, 1 none, 2 all.
     pub text_decoration_skip_ink: u8,
+    /// `text-size-adjust` (inherited): `None` = `auto`, else the
+    /// percentage (`none` computes to 100%).
+    pub text_size_adjust: Option<f32>,
     /// The content language (inherited, from `lang` attributes): one of
     /// the `LANG_*` codes, 0 when none of them.
     pub lang: u8,
@@ -2056,6 +2060,10 @@ pub struct ComputedStyle {
     pub image_orientation_none: bool,
     /// `accent-color` (`None` = auto). Inherited.
     pub accent_color: Option<Color>,
+    /// `caret-color` (`None` = auto). Inherited.
+    pub caret_color: Option<Color>,
+    /// `list-style-image` (`None` = none). Inherited.
+    pub list_style_image: Option<std::rc::Rc<BackgroundImage>>,
     /// `color-scheme` includes `dark` (and not `light` first): native
     /// controls use dark colors. Inherited.
     pub color_scheme_dark: bool,
@@ -2146,6 +2154,7 @@ impl ComputedStyle {
             hyphens: 1,
             hyphenate_character: None,
             text_decoration_skip_ink: 0,
+            text_size_adjust: None,
             lang: 0,
             text_align_webkit_center: false,
             text_decoration: TextDecoration::default(),
@@ -2317,6 +2326,8 @@ impl ComputedStyle {
             image_rendering_pixelated: false,
             image_orientation_none: false,
             accent_color: None,
+            caret_color: None,
+            list_style_image: None,
             color_scheme_dark: false,
             content: Content::Normal,
             counter_reset: Vec::new(),
@@ -2380,6 +2391,7 @@ impl ComputedStyle {
             hyphens: parent.hyphens,
             hyphenate_character: parent.hyphenate_character.clone(),
             text_decoration_skip_ink: parent.text_decoration_skip_ink,
+            text_size_adjust: parent.text_size_adjust,
             lang: parent.lang,
             // `text-decoration-line` is not inherited; the decorations it
             // draws propagate through `applied_decorations`.
@@ -2428,6 +2440,8 @@ impl ComputedStyle {
             image_rendering_pixelated: parent.image_rendering_pixelated,
             image_orientation_none: parent.image_orientation_none,
             accent_color: parent.accent_color,
+            caret_color: parent.caret_color,
+            list_style_image: parent.list_style_image.clone(),
             color_scheme_dark: parent.color_scheme_dark,
             quotes: parent.quotes.clone(),
             pointer_events: parent.pointer_events,
@@ -2483,6 +2497,7 @@ impl ComputedStyle {
             && self.hyphens == o.hyphens
             && self.hyphenate_character == o.hyphenate_character
             && self.text_decoration_skip_ink == o.text_decoration_skip_ink
+            && self.text_size_adjust == o.text_size_adjust
             && self.lang == o.lang
             && self.applied_decorations == o.applied_decorations
             && self.text_underline_offset == o.text_underline_offset
@@ -2526,6 +2541,8 @@ impl ComputedStyle {
             && self.image_rendering_pixelated == o.image_rendering_pixelated
             && self.image_orientation_none == o.image_orientation_none
             && self.accent_color == o.accent_color
+            && self.caret_color == o.caret_color
+            && self.list_style_image == o.list_style_image
             && self.color_scheme_dark == o.color_scheme_dark
             && self.quotes == o.quotes
             && self.pointer_events == o.pointer_events

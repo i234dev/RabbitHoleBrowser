@@ -440,7 +440,11 @@ impl Abs {
             }
             let mut v = self.c[i];
             if Some(i) == self.space.hue_index() {
-                v = normalize_hue(v);
+                v = if v.is_finite() { normalize_hue(v) } else { 0.0 };
+            } else if v.is_infinite() {
+                // (An infinite chroma stays infinite.)
+                s.push_str(if v > 0.0 { "calc(infinity)" } else { "calc(-infinity)" });
+                continue;
             }
             s.push_str(&fmt(v));
             if percent && i != 0 {
@@ -1016,6 +1020,19 @@ impl Spec {
         }
     }
 
+    /// The computed form of a color whose value depends on `currentcolor`:
+    /// `light-dark()` resolved for the color scheme, `currentcolor` kept.
+    pub fn select_scheme(&self, dark: bool) -> Spec {
+        match self {
+            Spec::LightDark(light, d) => if dark { d.select_scheme(dark) } else { light.select_scheme(dark) },
+            Spec::Relative { func, space, origin, comps, alpha } => Spec::Relative { func: *func, space: *space, origin: Box::new(origin.select_scheme(dark)), comps: comps.clone(), alpha: alpha.clone() },
+            Spec::Mix { method, items } => Spec::Mix { method: *method, items: items.iter().map(|(c, p)| (c.select_scheme(dark), p.clone())).collect() },
+            Spec::Contrast(c) => Spec::Contrast(Box::new(c.select_scheme(dark))),
+            Spec::Alpha(c, a) => Spec::Alpha(Box::new(c.select_scheme(dark)), a.clone()),
+            other => other.clone(),
+        }
+    }
+
     /// Whether this is a plain legacy color (named, hex, legacy-function
     /// without missing components): its computed value is an 8-bit color.
     pub fn is_simple_legacy(&self) -> bool {
@@ -1119,7 +1136,7 @@ impl Spec {
                 }
                 mix(&colors, space, hue)
             }
-            Spec::LightDark(light, _) => light.resolve(current),
+            Spec::LightDark(light, dark) => if cs::dark_scheme() { dark.resolve(current) } else { light.resolve(current) },
             Spec::Contrast(c) => {
                 let c = c.resolve(current)?;
                 let lin = c.linear().map(|v| v.clamp(0.0, 1.0));
@@ -1402,8 +1419,14 @@ pub fn interpolate(a: &Abs, b: &Abs, t: f64, method: cs::HueMethod) -> Abs {
 /// lightness and hue until the clipped color is within a just-noticeable
 /// difference.
 pub fn gamut_map_srgb(c: &Abs) -> V3 {
+    gamut_map(c, Space::Srgb)
+}
+
+/// Components in the RGB `space` (sRGB, Display P3, ...) of a color, by
+/// the CSS gamut mapping algorithm (CSS Color 4 §13.2).
+pub fn gamut_map(c: &Abs, space: Space) -> V3 {
     // (Missing components are zero for painting: no carrying forward.)
-    let srgb = from_linear(Space::Srgb, c.linear());
+    let srgb = from_linear(space, c.linear());
     let inside = |v: &V3| v.iter().all(|x| (-1e-6..=1.0 + 1e-6).contains(x));
     if inside(&srgb) {
         return srgb.map(|v| v.clamp(0.0, 1.0));
@@ -1419,9 +1442,9 @@ pub fn gamut_map_srgb(c: &Abs) -> V3 {
     const JND: f64 = 0.02;
     const EPSILON: f64 = 0.0001;
     let clip = |v: V3| v.map(|x| x.clamp(0.0, 1.0));
-    let to_srgb = |l: V3| from_linear(Space::Srgb, to_linear(Space::Oklch, l));
+    let to_srgb = |l: V3| from_linear(space, to_linear(Space::Oklch, l));
     let delta_eok = |a: V3, b: V3| {
-        let (x, y) = (cs::linear_to_oklab(decode(a)), cs::linear_to_oklab(decode(b)));
+        let (x, y) = (cs::linear_to_oklab(to_linear(space, a)), cs::linear_to_oklab(to_linear(space, b)));
         ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2)).sqrt()
     };
     let clipped = clip(srgb);
@@ -1546,6 +1569,23 @@ mod tests {
         for (x, y) in a.iter().zip(&e) {
             assert!((x - y).abs() < 0.011, "{actual} vs {expected}");
         }
+    }
+
+    #[test]
+    fn tree_counting_functions_stay_symbolic() {
+        assert_eq!(specified("alpha(from green / calc(sibling-index() * 0.2))"), "alpha(from green / calc(0.2 * sibling-index()))");
+    }
+
+    #[test]
+    fn infinite_and_out_of_range_components() {
+        assert_eq!(computed("lch(50 calc(infinity) 0)"), "lch(50 calc(infinity) 0)");
+        assert_eq!(computed("oklch(0.5 calc(infinity) 0)"), "oklch(0.5 calc(infinity) 0)");
+        assert_eq!(computed("lch(50 calc(-infinity) 0)"), "lch(50 0 0)");
+        assert_eq!(computed("lch(50 10 calc(infinity))"), "lch(50 10 0)");
+        close(&computed("color-mix(in lch, oklch(0 0.2 0))"), "lch(-0.00996014 2.6503948 1.20369565)");
+        close(&computed("color-mix(in oklch, lch(0 20 180))"), "oklch(-0.05666101 0.26412556 175.27132911)");
+        close(&computed("color(from color(rec2020 0.25 0.5 0.75) srgb r g b)"), "color(srgb -0.328686 0.491201 0.76185)");
+        close(&computed("color(from color(srgb 0.25 0.5 0.75) rec2020 r g b)"), "color(rec2020 0.420493 0.518024 0.741381)");
     }
 
     #[test]

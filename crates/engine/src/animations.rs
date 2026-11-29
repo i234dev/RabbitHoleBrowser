@@ -128,6 +128,7 @@ enum Prop {
     BorderTopRightRadius,
     BorderBottomRightRadius,
     BorderBottomLeftRadius,
+    TextSizeAdjust,
 }
 
 const ALL: &[Prop] = &[
@@ -228,6 +229,7 @@ const ALL: &[Prop] = &[
     Prop::BorderTopRightRadius,
     Prop::BorderBottomRightRadius,
     Prop::BorderBottomLeftRadius,
+    Prop::TextSizeAdjust,
 ];
 
 impl Prop {
@@ -304,6 +306,7 @@ impl Prop {
             Prop::ColumnFill => "column-fill",
             Prop::ColumnSpan => "column-span",
             Prop::ColumnHeight => "column-height",
+            Prop::TextSizeAdjust => "text-size-adjust",
             Prop::ColumnWrap => "column-wrap",
             Prop::ColumnGap => "column-gap",
             Prop::Orphans => "orphans",
@@ -497,6 +500,8 @@ fn get(s: &ComputedStyle, p: Prop) -> Val {
         ColumnFill => Val::Keyword(s.column_fill_auto as u8),
         ColumnSpan => Val::Keyword(s.column_span_all as u8),
         ColumnHeight => Val::OptPx(s.column_height),
+        // `auto` (None) is discrete; percentages interpolate (non-negative).
+        TextSizeAdjust => Val::OptPx(s.text_size_adjust),
         ColumnWrap => Val::Keyword(s.column_wrap),
         ColumnGap => Val::Tolerance((!s.column_gap_normal).then_some(s.column_gap)),
         Orphans => Val::Count(Some(s.orphans as u32)),
@@ -561,6 +566,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.column_count = *n;
             s.multicol = s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some();
         }
+        (TextSizeAdjust, Val::OptPx(p)) => s.text_size_adjust = p.map(|p| p.max(0.0)),
         (ColumnWidth, Val::OptPx(w)) => {
             s.column_width = w.map(|w| w.max(0.0));
             s.multicol = s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some();
@@ -1300,7 +1306,9 @@ fn interpolate_colors(a: &Val, b: &Val, t: f32) -> Val {
         let alpha = lerp(pa, qa, t).clamp(0.0, 1.0);
         let ch = |x: u8, y: u8| {
             let v = lerp(f32::from(x) * pa, f32::from(y) * qa, t);
-            (if alpha > 0.0 { v / alpha } else { 0.0 }).round().clamp(0.0, 255.0) as u8
+            // (Halves round up: a tiny bias absorbs the error of the
+            // float progress, e.g. 0.3 * 165 giving 49.4999.)
+            (if alpha > 0.0 { v / alpha } else { 0.0 } + 1e-3).round().clamp(0.0, 255.0) as u8
         };
         return Val::C(Color { r: ch(p.r, q.r), g: ch(p.g, q.g), b: ch(p.b, q.b), a: (alpha * 255.0).round() as u8 });
     }
