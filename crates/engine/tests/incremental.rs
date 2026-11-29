@@ -47,11 +47,11 @@ fn visited_links_follow_subtree_removals_and_base_changes() {
     assert!(page.state.visited.contains(&visited));
 
     let shadow = page.doc.attach_shadow(host);
-    page.doc.append_child(shadow, links);
+    page.doc.insert_before(shadow, links, None);
     engine.restyle(&mut page);
     assert!(!page.state.visited.contains(&visited));
 
-    page.doc.append_child(container, links);
+    page.doc.insert_before(container, links, None);
     engine.restyle(&mut page);
     assert!(page.state.visited.contains(&visited));
 
