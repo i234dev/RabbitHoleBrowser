@@ -672,7 +672,23 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, ctor: &Value
     state().borrow_mut().ce_constructing = Some(n);
     let result = realm.construct(ctor.clone(), &[], ctor.clone());
     state().borrow_mut().ce_constructing = None;
-    let el = wrap(realm, n);
+    let mut el = wrap(realm, n);
+    // The constructor must produce this very element (HTML "upgrade" /
+    // "create an element"): another object is a TypeError. (Its wrapper
+    // follows the element when the constructor adopted it elsewhere.)
+    let mut n = n;
+    let result = match result {
+        Ok(v) if realm.same_value(&v, &el) => Ok(v),
+        Ok(v) => match node_of(realm, &v) {
+            Some(moved) if moved != n && state().borrow().ce_upgraded.contains(&moved) => {
+                n = moved;
+                el = v.clone();
+                Ok(v)
+            }
+            _ => Err(realm.throw_type_error("Failed to construct custom element: the constructor did not return the element.")),
+        },
+        r => r,
+    };
     match result {
         Ok(_) => {
             state().borrow_mut().ce_upgraded.insert(n);
@@ -721,8 +737,21 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, ctor: &Value
                 st.ce_constructing = None;
             }
             with_doc(n.doc, |doc| doc.defined_custom.remove(&n.node));
-            let msg = realm.error_to_string(&e);
-            with_env(|env| env.log("error", &format!("Uncaught {msg} (custom element constructor)")));
+            // A failed autonomous custom element is an HTMLUnknownElement.
+            if with_doc(n.doc, |doc| doc.attr(n.node, "is").is_none()) {
+                if let V::Object(o) = el.v() {
+                    let p = proto("HTMLUnknownElement");
+                    realm.obj_mut(o).set_proto(Some(p));
+                }
+            }
+            // Report the exception (window `error` event).
+            let report = realm.get_str(Value::Object(realm.global()), "reportError").unwrap_or(Value::Undefined);
+            if realm.is_callable(&report) {
+                let _ = realm.call(report, Value::Undefined, &[e]);
+            } else {
+                let msg = realm.error_to_string(&e);
+                with_env(|env| env.log("error", &format!("Uncaught {msg} (custom element constructor)")));
+            }
         }
     }
     el

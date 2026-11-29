@@ -2123,6 +2123,9 @@ fn forbidden_method(method: &str) -> bool {
 fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
     if args.len() < 2 { return Err(realm.throw_type_error("open requires a method and URL")); }
+    if get_hidden(realm, o, "__responseDocument").is_object() {
+        set_hidden(realm, o, "__responseDocument", Value::Undefined);
+    }
     let method = byte_string(realm, args, 0)?;
     let url = arg_str(realm, args, 1)?;
     if !rabbithole_net::mime::is_http_token(&method) {
@@ -2299,8 +2302,53 @@ fn xhr_get_all_response_headers(realm: &mut Realm, this: Value, _: &[Value]) -> 
     Ok(Value::str(&s))
 }
 
-fn xhr_override_mime(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn xhr_override_mime(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let o = xhr_of(realm, &this)?;
+    let mime = arg_str(realm, args, 0)?;
+    set_hidden(realm, o, "__overrideMime", Value::str(&mime));
     Ok(Value::Undefined)
+}
+
+/// The XHR response as a document (`responseXML`, `response` with
+/// responseType "document"): XML MIME types parse as XML, HTML only for
+/// responseType "document"; otherwise null. The same document is returned
+/// on every access.
+fn xhr_document(realm: &mut Realm, this: &Value, html_allowed: bool) -> JsResult<Value> {
+    let o = xhr_of(realm, this)?;
+    let cached = get_hidden(realm, o, "__responseDocument");
+    if cached.is_object() {
+        return Ok(cached);
+    }
+    let (done, body, content_type, url) = {
+        let d = realm.host_data::<XhrData>(o).unwrap();
+        let ct = d.response_headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
+        (d.ready_state == 4, d.body.clone(), ct, d.response_url.clone())
+    };
+    if !done {
+        return Ok(Value::Null);
+    }
+    let over = get_hidden(realm, o, "__overrideMime");
+    let mime = if over.is_undefined() { content_type } else { realm.to_rust_string(over)? };
+    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let xml = essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml");
+    let doc = if xml {
+        let text = rabbithole_net::decode_text(&body, None);
+        let mut doc = rabbithole_html::xml::parse_xml(&text);
+        doc.is_html = false;
+        doc.content_type = essence;
+        doc
+    } else if html_allowed && essence == "text/html" {
+        let mut doc = rabbithole_html::parse(&rabbithole_net::decode_text(&body, None));
+        doc.content_type = essence;
+        doc
+    } else {
+        return Ok(Value::Null);
+    };
+    let mut doc = doc;
+    doc.url = Some(url);
+    let v = crate::document::new_aux_document_from(realm, doc);
+    set_hidden(realm, o, "__responseDocument", v.clone());
+    Ok(v)
 }
 
 macro_rules! xhr_getter {
@@ -2333,13 +2381,18 @@ fn xhr_response(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
         }
         "arraybuffer" => Ok(make_array_buffer(realm, body)),
         "blob" => Ok(make_blob(realm, body, "")),
-        "document" => Ok(Value::Null),
+        "document" => xhr_document(realm, &this, true),
         _ => Ok(Value::str(&String::from_utf8_lossy(&body))),
     }
 }
 
-fn xhr_response_xml(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Null)
+fn xhr_response_xml(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let rt = realm.get_str(this.clone(), "responseType")?;
+    let rt = realm.to_rust_string(rt)?;
+    if !rt.is_empty() && rt != "document" {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document'."));
+    }
+    xhr_document(realm, &this, rt == "document")
 }
 
 // ---------------------------------------------------------------- install

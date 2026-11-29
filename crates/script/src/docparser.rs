@@ -256,7 +256,7 @@ fn pump(realm: &mut Realm, d: u32, ap: &Shared) {
         }
         let before = with_doc(d, |doc| doc.node_count());
         let status = with_doc(d, |doc| ap.borrow_mut().parser.run(doc));
-        after_parse_slice(realm, d, before);
+        after_parse_slice(realm, d, before, true);
         match status {
             ParseStatus::NeedInput => break,
             ParseStatus::Script(node) => {
@@ -349,7 +349,9 @@ fn classify(d: u32, node: NodeId) -> ScriptKind {
 
 /// Nodes the parser created in the last slice: custom element reactions
 /// and mutation records for the ones it inserted under existing nodes.
-fn after_parse_slice(realm: &mut Realm, d: u32, before: usize) {
+/// `sync_custom`: a document.write parser, which creates custom elements
+/// synchronously (streams sanitize first and upgrade afterwards).
+fn after_parse_slice(realm: &mut Realm, d: u32, before: usize, sync_custom: bool) {
     let groups: Vec<(NodeId, Vec<NodeId>)> = with_doc(d, |doc| {
         let after = doc.node_count();
         let mut groups: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
@@ -377,6 +379,10 @@ fn after_parse_slice(realm: &mut Realm, d: u32, before: usize) {
     }
     if d == 0 {
         mark_dirty();
+    }
+    if d == 0 && sync_custom {
+        let after = with_doc(d, |doc| doc.node_count());
+        crate::shadow::parser_created_elements(realm, (before..after).collect());
     }
 }
 
@@ -702,7 +708,7 @@ fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>)
             let mut s = s.borrow_mut();
             with_doc(d, |doc| s.parser.run(doc))
         };
-        after_parse_slice(realm, d, before_slice);
+        after_parse_slice(realm, d, before_slice, false);
         match status {
             ParseStatus::Script(node) => {
                 let connected = with_doc(d, |doc| doc.is_connected(node));
