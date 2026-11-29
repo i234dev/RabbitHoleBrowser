@@ -10,9 +10,21 @@
 //! operands from the frame and writes its result back, so any instruction
 //! boundary is a valid entry or exit point.
 //!
-//! Scratch registers: `x0`..`x11` within a template, `x16` for call targets
+//! Scratch registers: `x0`..`x12` within a template, `x16` for call targets
 //! and memory operands of comparisons, `x17` for the assembler's own
-//! expansions (large offsets and immediates). `x18` is never touched.
+//! expansions (large offsets and immediates), `d0`..`d2` for doubles. `x18`
+//! is never touched.
+//!
+//! Number cache: within straight-line code, `d8`..`d15` (callee-saved, so
+//! helper calls keep them) hold the values of recently read or written
+//! slots known to be numbers. Slots are still written through, so the frame
+//! stays exact at every boundary; the cache only saves loads and tag checks.
+//! An instruction reached other than by falling through (a jump, the entry
+//! table, a slow path's continuation) enters at its label, where an
+//! out-of-line block reloads the cached slots and continues at the
+//! fall-through point; if one of them no longer holds a number, an
+//! out-of-line copy of the instruction compiled without the cache runs
+//! instead and continues at the next instruction's label.
 //!
 //! Native code never copies or overwrites a reference-counted value
 //! (strings, BigInts) without adjusting its count; JavaScript constants are
@@ -46,7 +58,6 @@ const IC_HOLDER_SHAPE: i32 = std::mem::offset_of!(crate::bytecode::PropIc, holde
 const IC_MID: i32 = std::mem::offset_of!(crate::bytecode::PropIc, mid) as i32;
 const IC_MID_SHAPE: i32 = std::mem::offset_of!(crate::bytecode::PropIc, mid_shape) as i32;
 const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
-const SIGN: u64 = 0x8000_0000_0000_0000;
 const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// Offsets from `TAG_MIN` of the special values.
 const NULL: i64 = 1;
@@ -83,10 +94,18 @@ enum Stub {
     Call { from: Label, pc: usize, args: u64 },
     /// `ReturnR` through `h_return` (never continues in line).
     Return { from: Label, slot: u16 },
-    /// A NaN result in `d0`: replace it by the canonical NaN (a quieted
+    /// A NaN result in `reg`: replace it by the canonical NaN (a quieted
     /// signaling NaN could fall in the tag space), then continue.
-    Canon { from: Label, resume: Label },
+    Canon { from: Label, resume: Label, reg: u8 },
+    /// Entry of an instruction whose fall-through point expects cached
+    /// slots: reload them and continue at `fast`; when one no longer holds
+    /// a number, run a copy of the instruction compiled without the cache.
+    Reload { from: Label, fast: Label, regs: Vec<(u16, u8)>, pc: usize },
 }
+
+/// First and last number cache registers.
+const CACHE_FIRST: u8 = 8;
+const CACHE_LAST: u8 = 15;
 
 struct Gen<'a> {
     a: Asm,
@@ -101,6 +120,13 @@ struct Gen<'a> {
     lay: Option<super::layout::Layout>,
     /// Frame and closure layout for native calls and returns.
     cl: Option<super::layout::CallLayout>,
+    /// Number cache: (slot, register, last use).
+    cache: Vec<(u16, u8, u32)>,
+    stamp: u32,
+    /// Cache registers the current instruction reads (not to be evicted).
+    pinned: u32,
+    /// Slot whose new value the current instruction left in the cache.
+    produced: Option<u16>,
 }
 
 /// Calls with more arguments than this take `h_call`.
@@ -109,6 +135,124 @@ const MAX_INLINE_ARGS: u16 = 8;
 impl Gen<'_> {
     fn lbl(&self, pc: usize) -> Label {
         self.labels[pc]
+    }
+
+    /// The cache register holding slot `s`.
+    fn cached(&mut self, s: u16) -> Option<u8> {
+        self.stamp += 1;
+        let st = self.stamp;
+        let e = self.cache.iter_mut().find(|e| e.0 == s)?;
+        e.2 = st;
+        self.pinned |= 1 << e.1;
+        Some(e.1)
+    }
+
+    /// A cache register to (re)use: a free one, else the least recently
+    /// used one not read by the current instruction (its slots leave the
+    /// cache).
+    fn pick(&mut self) -> u8 {
+        let free = (CACHE_FIRST..=CACHE_LAST).find(|r| self.pinned & (1 << r) == 0 && !self.cache.iter().any(|e| e.1 == *r));
+        let r = match free {
+            Some(r) => r,
+            None => {
+                let pinned = self.pinned;
+                self.cache.iter().filter(|e| pinned & (1 << e.1) == 0).min_by_key(|e| e.2).map(|e| e.1).expect("a cache register")
+            }
+        };
+        self.cache.retain(|e| e.1 != r);
+        r
+    }
+
+    /// A cache register for slot `s` about to be loaded.
+    fn alloc(&mut self, s: u16) -> u8 {
+        self.cache.retain(|e| e.0 != s);
+        let r = self.pick();
+        self.stamp += 1;
+        self.cache.push((s, r, self.stamp));
+        self.pinned |= 1 << r;
+        r
+    }
+
+    /// The register for the new value of slot `d` (written last by the
+    /// instruction): its own register when no other slot shares it.
+    fn result(&mut self, d: u16) -> u8 {
+        self.produced = Some(d);
+        self.stamp += 1;
+        if let Some(i) = self.cache.iter().position(|e| e.0 == d) {
+            let r = self.cache[i].1;
+            if self.cache.iter().filter(|e| e.1 == r).count() == 1 {
+                self.cache[i].2 = self.stamp;
+                return r;
+            }
+            self.cache.remove(i);
+        }
+        let r = self.pick();
+        self.cache.push((d, r, self.stamp));
+        r
+    }
+
+    /// Slot `d` now holds the value of cache register `r` too.
+    fn alias(&mut self, d: u16, r: u8) {
+        self.produced = Some(d);
+        self.cache.retain(|e| e.0 != d);
+        self.stamp += 1;
+        self.cache.push((d, r, self.stamp));
+    }
+
+    fn invalidate(&mut self, d: u16) {
+        self.cache.retain(|e| e.0 != d);
+    }
+
+    /// A number operand in a register: slot `s`'s cache register, or the
+    /// slot loaded into one (jumping to `slow` unless it is a number).
+    fn num(&mut self, s: u16, slow: Label) -> u8 {
+        if let Some(r) = self.cached(s) {
+            return r;
+        }
+        let r = self.alloc(s);
+        self.load_num_d(r, T, s, slow);
+        r
+    }
+
+    /// Store number register `r` into slot `d`, canonicalizing a NaN out
+    /// of line first when `canon`.
+    fn store_num(&mut self, r: u8, d: u16, slow: Label, canon: bool) {
+        if canon {
+            self.canon_d(r);
+        }
+        self.store_d(r, d, slow);
+    }
+
+    /// Replace a NaN in `r` by the canonical NaN (out of line).
+    fn canon_d(&mut self, r: u8) {
+        let (from, resume) = (self.a.label(), self.a.label());
+        self.a.fcmp(r, r);
+        self.a.b_cond(VS, from);
+        self.a.bind(resume);
+        self.stubs.push(Stub::Canon { from, resume, reg: r });
+    }
+
+    /// `d0` = `ra`, `d1` = `rb` (arguments of `h_mod` / `h_pow`).
+    fn args_d0_d1(&mut self, ra: u8, rb: u8) {
+        if rb == D0 && ra == D1 {
+            self.a.fmov_dd(D2, D0);
+            self.a.fmov_dd(D0, D1);
+            self.a.fmov_dd(D1, D2);
+            return;
+        }
+        if rb == D0 {
+            self.a.fmov_dd(D1, D0);
+            if ra != D0 {
+                self.a.fmov_dd(D0, ra);
+            }
+            return;
+        }
+        if ra != D0 {
+            self.a.fmov_dd(D0, ra);
+        }
+        if rb != D1 {
+            self.a.fmov_dd(D1, rb);
+        }
     }
 
     fn lds(&mut self, r: u8, s: u16) {
@@ -248,14 +392,6 @@ impl Gen<'_> {
         true
     }
 
-    /// Canonicalize the number bits in `x0` (a NaN pattern in the tag space
-    /// becomes the canonical NaN).
-    fn canon(&mut self) {
-        self.a.mov_imm(X1, CANON_NAN);
-        self.a.cmp(X0, TAGMIN);
-        self.a.csel(W::X64, X0, X0, X1, LO);
-    }
-
     /// Store `x0` (an owned value) into slot `d`, releasing the old value.
     /// Without inline reference counts, a counted old value takes `slow`
     /// (which redoes the whole instruction) instead. Must end the
@@ -301,17 +437,6 @@ impl Gen<'_> {
         self.a.stx(X17, scratch, -16);
     }
 
-    /// Store the number in `d0` into slot `d` (canonicalizing a NaN out
-    /// of line).
-    fn store_d0(&mut self, d: u16, slow: Label) {
-        let (from, resume) = (self.a.label(), self.a.label());
-        self.a.fcmp(D0, D0);
-        self.a.b_cond(VS, from);
-        self.a.bind(resume);
-        self.stubs.push(Stub::Canon { from, resume });
-        self.store_d(D0, d, slow);
-    }
-
     /// Store the number in `dn` (not a NaN in the tag space) into slot `d`,
     /// releasing the old value as [`Gen::store`] does.
     fn store_d(&mut self, dn: u8, d: u16, slow: Label) {
@@ -329,10 +454,10 @@ impl Gen<'_> {
     /// `x % y` of two numbers in `d0` / `d1` into `d0`: integer division
     /// when `x` is a non-negative int32 and `y` a non-zero int32 (the
     /// remainder is exact and has `x`'s sign, so +0 stays +0), `fmod`
-    /// otherwise. `x0` holds the bits of `x` ([`Gen::operands`]).
-    /// Clobbers `x0`..`x2`, `d2`.
+    /// otherwise. Clobbers `x0`..`x2`, `d2`.
     fn modulo(&mut self) {
         let (call, done) = (self.a.label(), self.a.label());
+        self.a.fmov_xd(X0, D0);
         self.a.tbz(true, X0, 63, call);
         self.a.fcvtzs_w(X0, D0);
         self.a.scvtf_w(D2, X0);
@@ -394,11 +519,11 @@ impl Gen<'_> {
         self.a.b(no);
     }
 
-    /// Numeric comparison of `d0` (a) and `d1` (b): the condition under
+    /// Numeric comparison of `ra` (a) and `rb` (b): the condition under
     /// which the relation holds (false when unordered). `rel` 0 `<`, 1
     /// `<=`, 2 `>`, 3 `>=`.
-    fn compare(&mut self, rel: u8) -> u8 {
-        self.a.fcmp(D0, D1);
+    fn compare(&mut self, rel: u8, ra: u8, rb: u8) -> u8 {
+        self.a.fcmp(ra, rb);
         match rel {
             0 => MI,
             1 => LS,
@@ -407,23 +532,25 @@ impl Gen<'_> {
         }
     }
 
-    /// Load operands `a` (slot) and `b` (slot or constant) as numbers into
-    /// d0 / d1, or jump to `slow`. `false`: `b` is a constant that is not
-    /// a number (the instruction always takes the slow path).
-    fn operands(&mut self, a: u16, b: Result<u16, u32>, slow: Label) -> bool {
+    /// Operands `a` (slot) and `b` (slot or constant) as numbers in
+    /// registers, or a jump to `slow`. `None`: `b` is a constant that is
+    /// not a number (the instruction always takes the slow path).
+    fn operands(&mut self, a: u16, b: Result<u16, u32>, slow: Label) -> Option<(u8, u8)> {
         match b {
             Ok(b) => {
-                self.load_num_d(D0, X0, a, slow);
-                self.load_num_d(D1, X1, b, slow);
+                let ra = self.num(a, slow);
+                let rb = self.num(b, slow);
+                Some((ra, rb))
             }
             Err(k) => {
-                if !self.load_knum(D1, k) {
-                    return false;
+                if !self.code.constants[k as usize].is_number() {
+                    return None;
                 }
-                self.load_num_d(D0, X0, a, slow);
+                let ra = self.num(a, slow);
+                self.load_knum(D1, k);
+                Some((ra, D1))
             }
         }
-        true
     }
 
     fn arith(&mut self, pc: usize, op: Option<FOp>, d: u16, a: u16, b: Result<u16, u32>) {
@@ -433,34 +560,54 @@ impl Gen<'_> {
         } else {
             self.exec_slow(pc)
         };
-        if !self.operands(a, b, slow) {
+        let Some((ra, rb)) = self.operands(a, b, slow) else {
             self.a.b(slow);
             return;
-        }
+        };
         match op {
-            Some(op) => self.a.fop(op, D0, D0, D1),
-            None => self.modulo(),
+            Some(op) => {
+                let r = self.result(d);
+                self.a.fop(op, r, ra, rb);
+                self.store_num(r, d, slow, true);
+            }
+            None => {
+                self.args_d0_d1(ra, rb);
+                self.modulo();
+                let r = self.result(d);
+                self.a.fmov_dd(r, D0);
+                self.store_num(r, d, slow, true);
+            }
         }
-        self.store_d0(d, slow);
     }
 
     fn bitop(&mut self, pc: usize, kd: u8, d: u16, a: u16, b: Result<u16, u32>) {
         use rabbithole_jit::aarch64::Op as A;
         let slow = self.exec_slow(pc);
-        if !self.operands(a, b, slow) {
+        let Some((ra, rb)) = self.operands(a, b, slow) else {
             self.a.b(slow);
             return;
-        }
+        };
         match kd {
-            0 => self.a.fop(FOp::Add, D0, D0, D1),
-            1 => self.a.fop(FOp::Sub, D0, D0, D1),
-            2 => self.a.fop(FOp::Mul, D0, D0, D1),
-            3 => self.a.fop(FOp::Div, D0, D0, D1),
-            4 => self.modulo(),
-            11 => self.a.call_abs(h_pow as *const () as usize, "h_pow"),
+            0..=3 => {
+                let op = [FOp::Add, FOp::Sub, FOp::Mul, FOp::Div][kd as usize];
+                let r = self.result(d);
+                self.a.fop(op, r, ra, rb);
+                self.store_num(r, d, slow, true);
+            }
+            4 | 11 => {
+                self.args_d0_d1(ra, rb);
+                if kd == 4 {
+                    self.modulo();
+                } else {
+                    self.a.call_abs(h_pow as *const () as usize, "h_pow");
+                }
+                let r = self.result(d);
+                self.a.fmov_dd(r, D0);
+                self.store_num(r, d, slow, true);
+            }
             5..=10 => {
-                self.to_int32(X0, D0, slow);
-                self.to_int32(X1, D1, slow);
+                self.to_int32(X0, ra, slow);
+                self.to_int32(X1, rb, slow);
                 match kd {
                     5 => self.a.alu(W::W32, A::And, X0, X0, X1, Shift::Lsl, 0),
                     6 => self.a.alu(W::W32, A::Orr, X0, X0, X1, Shift::Lsl, 0),
@@ -469,21 +616,17 @@ impl Gen<'_> {
                     9 => self.a.shift_reg(W::W32, Shift::Asr, X0, X0, X1),
                     _ => self.a.shift_reg(W::W32, Shift::Lsr, X0, X0, X1),
                 }
+                let r = self.result(d);
                 if kd == 10 {
-                    self.a.ucvtf_w(D0, X0);
+                    self.a.ucvtf_w(r, X0);
                 } else {
-                    self.a.scvtf_w(D0, X0);
+                    self.a.scvtf_w(r, X0);
                 }
                 // never a NaN
-                self.store_d(D0, d, slow);
-                return;
+                self.store_d(r, d, slow);
             }
-            _ => {
-                self.a.b(slow);
-                return;
-            }
+            _ => self.a.b(slow),
         }
-        self.store_d0(d, slow);
     }
 
     /// `x0` = slot `a`, `x1` = slot or constant `b`.
@@ -518,23 +661,23 @@ impl Gen<'_> {
             self.a.bind(generic);
             self.eq_generic(kd < 6, eq, ne, slow);
         } else {
-            if !self.operands(a, b, slow) {
+            let Some((ra, rb)) = self.operands(a, b, slow) else {
                 self.a.b(slow);
                 return;
-            }
+            };
             match kd {
                 0..=3 => {
-                    let cc = self.compare(kd);
+                    let cc = self.compare(kd, ra, rb);
                     self.a.b_cond(cc, yes);
                     self.a.b(no);
                 }
                 6 => {
-                    self.a.fcmp(D0, D1);
+                    self.a.fcmp(ra, rb);
                     self.a.b_cond(EQ, yes);
                     self.a.b(no);
                 }
                 _ => {
-                    self.a.fcmp(D0, D1);
+                    self.a.fcmp(ra, rb);
                     self.a.b_cond(NE, yes);
                     self.a.b(no);
                 }
@@ -593,11 +736,11 @@ impl Gen<'_> {
     /// holds (JumpIf*), false when it does not (JumpUnless*).
     fn cmp_jump(&mut self, pc: usize, rel: u8, jump_when: bool, a: u16, b: Result<u16, u32>, t: u32) {
         let slow = self.exec_slow(pc);
-        if !self.operands(a, b, slow) {
+        let Some((ra, rb)) = self.operands(a, b, slow) else {
             self.a.b(slow);
             return;
-        }
-        let cc = self.compare(rel);
+        };
+        let cc = self.compare(rel, ra, rb);
         // NaN: the relation is false (unordered fails mi/ls/gt/ge).
         self.jump_if(if jump_when { cc } else { invert(cc) }, pc, t as usize);
     }
@@ -629,6 +772,12 @@ impl Gen<'_> {
     /// `checked` throws on `Empty` through the helper).
     fn mov(&mut self, pc: usize, d: u16, s: u16, empty: bool, checked: bool) {
         let slow = self.exec_slow(pc);
+        if let Some(r) = self.cached(s) {
+            // a number: copied as is
+            self.store_d(r, d, slow);
+            self.alias(d, r);
+            return;
+        }
         self.lds(X0, s);
         if self.rc {
             self.retain_if_counted(X0, X1);
@@ -909,13 +1058,19 @@ impl Gen<'_> {
         self.a.b_cond(NE, slow);
         // x9 = the index: a number with an exact 64-bit integer value
         // (negative ones fail the unsigned bounds check).
-        self.lds(X1, k);
-        self.a.cmp(X1, TAGMIN);
-        self.a.b_cond(HS, slow);
-        self.a.fmov_dx(D0, X1);
-        self.a.fcvtzs(X9, D0);
+        let ri = match self.cached(k) {
+            Some(r) => r,
+            None => {
+                self.lds(X1, k);
+                self.a.cmp(X1, TAGMIN);
+                self.a.b_cond(HS, slow);
+                self.a.fmov_dx(D0, X1);
+                D0
+            }
+        };
+        self.a.fcvtzs(X9, ri);
         self.a.scvtf(D1, X9);
-        self.a.fcmp(D0, D1);
+        self.a.fcmp(ri, D1);
         self.a.b_cond(NE, slow);
         self.cmp_x_mem(X9, X0, l.array_elems_len);
         self.a.b_cond(HS, slow);
@@ -1534,6 +1689,10 @@ impl Gen<'_> {
                     } else {
                         self.a.b(slow);
                     }
+                } else if self.code.constants[c as usize].is_number() {
+                    let r = self.result(d);
+                    self.a.ldr(Sz::D, r, CONSTS, koff(c));
+                    self.store_d(r, d, slow);
                 } else {
                     self.a.ldx(X0, CONSTS, koff(c));
                     self.store(d, slow);
@@ -1561,13 +1720,19 @@ impl Gen<'_> {
             Op::CmpRK(kd, d, a, c) => self.cmp(pc, kd, d, a, Err(c as u32)),
             Op::IncR(d, s) | Op::DecR(d, s) => {
                 let slow = self.exec_slow(pc);
-                self.load_num_d(D0, X0, s, slow);
+                let ra = self.num(s, slow);
                 self.a.fmov_one(D1);
-                self.a.fop(if matches!(op, Op::IncR(..)) { FOp::Add } else { FOp::Sub }, D0, D0, D1);
-                self.store_d0(d, slow);
+                let r = self.result(d);
+                self.a.fop(if matches!(op, Op::IncR(..)) { FOp::Add } else { FOp::Sub }, r, ra, D1);
+                self.store_num(r, d, slow, true);
             }
             Op::ToNumericR(d, s) => {
                 let slow = self.exec_slow(pc);
+                if let Some(r) = self.cached(s) {
+                    self.store_d(r, d, slow);
+                    self.alias(d, r);
+                    return;
+                }
                 self.load_num(X0, s, slow);
                 self.store(d, slow);
             }
@@ -1575,22 +1740,22 @@ impl Gen<'_> {
                 let slow = self.exec_slow(pc);
                 match k {
                     0 => {
-                        self.load_num(X0, s, slow);
-                        self.a.logic_imm(W::X64, rabbithole_jit::aarch64::Op::Eor, X0, X0, SIGN);
-                        self.canon();
-                        self.store(d, slow);
+                        let ra = self.num(s, slow);
+                        let r = self.result(d);
+                        self.a.fneg(r, ra);
+                        self.store_num(r, d, slow, true);
                     }
                     1 | 5 => {
                         self.load_num(X0, s, slow);
                         self.store(d, slow);
                     }
                     2 => {
-                        self.load_num(X0, s, slow);
-                        self.a.fmov_dx(D0, X0);
-                        self.to_int32(X0, D0, slow);
+                        let ra = self.num(s, slow);
+                        self.to_int32(X0, ra, slow);
                         self.a.mvn_w(X0, X0);
-                        self.a.scvtf_w(D0, X0);
-                        self.store_d0(d, slow);
+                        let r = self.result(d);
+                        self.a.scvtf_w(r, X0);
+                        self.store_d(r, d, slow);
                     }
                     3 => self.type_of(pc, d, s),
                     _ => self.a.b(slow),
@@ -1661,30 +1826,26 @@ impl Gen<'_> {
             Op::IncJumpIfLtRR(r, _, t) | Op::IncJumpIfLtRK(r, _, t) => {
                 let next = self.lbl(pc + 1);
                 let slow = self.slow(h_inc as *const () as usize, "h_inc", pc, next);
-                match op {
-                    Op::IncJumpIfLtRR(_, b, _) => {
-                        self.load_num_d(D1, X1, b, slow);
-                    }
+                let rb = match op {
+                    Op::IncJumpIfLtRR(_, b, _) => self.num(b, slow),
                     Op::IncJumpIfLtRK(_, c, _) => {
                         if !self.load_knum(D1, c as u32) {
                             self.a.b(slow);
                             return;
                         }
+                        D1
                     }
                     _ => unreachable!(),
-                }
-                self.load_num_d(D0, X0, r, slow);
+                };
+                let ra = self.num(r, slow);
                 self.a.fmov_one(D2);
-                self.a.fop(FOp::Add, D0, D0, D2);
+                let rr = self.result(r);
+                self.a.fop(FOp::Add, rr, ra, D2);
                 // The old value was a number: overwrite freely.
-                let (from, resume) = (self.a.label(), self.a.label());
-                self.a.fcmp(D0, D0);
-                self.a.b_cond(VS, from);
-                self.a.bind(resume);
-                self.stubs.push(Stub::Canon { from, resume });
-                self.a.str(Sz::D, D0, SLOTS, soff(r));
+                self.canon_d(rr);
+                self.a.str(Sz::D, rr, SLOTS, soff(r));
                 // n < lim: loop; else (or NaN) skip the entry test that follows.
-                self.a.fcmp(D0, D1);
+                self.a.fcmp(rr, rb);
                 let exit = self.lbl(pc + 2);
                 self.a.b_cond(PL, exit);
                 self.jump(pc, t as usize);
@@ -1903,11 +2064,31 @@ impl Gen<'_> {
                 self.a.call_abs(h_return as *const () as usize, "h_return");
                 self.a.b(self.status);
             }
-            Stub::Canon { from, resume } => {
+            Stub::Canon { from, resume, reg } => {
                 self.a.bind(from);
                 self.a.mov_imm(T, CANON_NAN);
-                self.a.fmov_dx(D0, T);
+                self.a.fmov_dx(reg, T);
                 self.a.b(resume);
+            }
+            Stub::Reload { from, fast, regs, pc } => {
+                self.a.bind(from);
+                let plain = self.a.label();
+                for (s, r) in regs {
+                    self.load_num_d(r, T, s, plain);
+                }
+                self.a.b(fast);
+                // The instruction without the cache.
+                self.a.bind(plain);
+                let op = self.code.ops[pc];
+                self.cache.clear();
+                self.pinned = 0;
+                self.produced = None;
+                self.emit(pc, op);
+                self.cache.clear();
+                if falls_through(&op) {
+                    let next = self.lbl(pc + 1);
+                    self.a.b(next);
+                }
             }
             Stub::Release { from, reg, resume } => {
                 // Last reference: leave the count at one and let Rust free it.
@@ -1928,6 +2109,56 @@ impl Gen<'_> {
     }
 }
 
+/// Can the number cache flow into `op` (its templates read cached
+/// registers or leave the cache exact)? Such an instruction is compiled
+/// twice when the cache is not empty there (see the module comment), so
+/// large templates that do not read numbers stay out.
+fn cache_flows_into(op: &Op) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // RABBITHOLE_JIT_NO_CACHE=1: compile without the number cache (bisection).
+    if *OFF.get_or_init(|| std::env::var_os("RABBITHOLE_JIT_NO_CACHE").is_some()) {
+        return false;
+    }
+    matches!(
+        op,
+        Op::Mov(..) | Op::MovRaw(..) | Op::MovChecked(..) | Op::LoadK(..) | Op::CheckInit(..) | Op::Nop | Op::Debugger
+            | Op::AddRR(..) | Op::SubRR(..) | Op::MulRR(..) | Op::DivRR(..) | Op::ModRR(..)
+            | Op::AddRK(..) | Op::SubRK(..) | Op::MulRK(..) | Op::DivRK(..) | Op::ModRK(..)
+            | Op::BinRR(..) | Op::BinRK(..) | Op::CmpRR(..) | Op::CmpRK(..)
+            | Op::IncR(..) | Op::DecR(..) | Op::ToNumericR(..) | Op::NotR(..)
+            | Op::UnR(0 | 1 | 2 | 5, ..)
+            | Op::GetElemR(..) | Op::SetElemR(..)
+            | Op::Jump(..) | Op::IncJumpIfLtRR(..) | Op::IncJumpIfLtRK(..)
+            | Op::JumpUnlessLtRR(..) | Op::JumpUnlessLtEqRR(..) | Op::JumpUnlessGtRR(..) | Op::JumpUnlessGtEqRR(..)
+            | Op::JumpUnlessLtRK(..) | Op::JumpUnlessLtEqRK(..) | Op::JumpUnlessGtRK(..) | Op::JumpUnlessGtEqRK(..)
+            | Op::JumpIfLtRR(..) | Op::JumpIfLtEqRR(..) | Op::JumpIfGtRR(..) | Op::JumpIfGtEqRR(..)
+            | Op::JumpIfLtRK(..) | Op::JumpIfLtEqRK(..) | Op::JumpIfGtRK(..) | Op::JumpIfGtEqRK(..)
+            | Op::JumpIfStrictEqRR(..) | Op::JumpIfStrictNotEqRR(..) | Op::JumpIfStrictEqRK(..) | Op::JumpIfStrictNotEqRK(..)
+            | Op::JumpIfTrueR(..) | Op::JumpIfFalseR(..)
+            | Op::JumpIfNullishR(..) | Op::JumpIfNotNullishR(..) | Op::JumpIfUndefinedR(..) | Op::JumpIfNotUndefinedR(..)
+    )
+}
+
+/// Does execution continue with the next instruction after `op` (in
+/// code order)?
+fn falls_through(op: &Op) -> bool {
+    !matches!(op, Op::Jump(..) | Op::ReturnR(..) | Op::IncJumpIfLtRR(..) | Op::IncJumpIfLtRK(..))
+}
+
+/// The slot an instruction the cache flows into writes, if any.
+fn written_slot(op: &Op) -> Option<u16> {
+    match *op {
+        Op::Mov(d, _) | Op::MovRaw(d, _) | Op::MovChecked(d, _) | Op::LoadK(d, _) => Some(d),
+        Op::AddRR(d, ..) | Op::SubRR(d, ..) | Op::MulRR(d, ..) | Op::DivRR(d, ..) | Op::ModRR(d, ..) => Some(d),
+        Op::AddRK(d, ..) | Op::SubRK(d, ..) | Op::MulRK(d, ..) | Op::DivRK(d, ..) | Op::ModRK(d, ..) => Some(d),
+        Op::BinRR(_, d, ..) | Op::BinRK(_, d, ..) | Op::CmpRR(_, d, ..) | Op::CmpRK(_, d, ..) => Some(d),
+        Op::IncR(d, _) | Op::DecR(d, _) | Op::ToNumericR(d, _) | Op::UnR(_, d, _) | Op::NotR(d, _) => Some(d),
+        Op::IncJumpIfLtRR(r, ..) | Op::IncJumpIfLtRK(r, ..) => Some(r),
+        Op::GetElemR(d, ..) | Op::GetPropR(d, ..) | Op::GetGlobalR(d, _) | Op::GetLocalR(d, ..) | Op::LoadThis(d) => Some(d),
+        _ => None,
+    }
+}
+
 /// Does the CPU implement `fjcvtzs` (FEAT_JSCVT: every Apple silicon
 /// core; detected elsewhere)?
 fn jscvt() -> bool {
@@ -1944,11 +2175,11 @@ fn jscvt() -> bool {
 
 /// Offset of the inner entry (past the shared prologue) in every
 /// function's code.
-pub(super) const INNER_ENTRY: usize = 32;
+pub(super) const INNER_ENTRY: usize = 48;
 
 /// Frame of every compiled function: `fp`/`lr` and the callee-saved
 /// registers it uses (16-byte aligned).
-const FRAME: i32 = 64;
+const FRAME: i32 = 128;
 
 fn emit_prologue(a: &mut Asm) {
     let start = a.pos();
@@ -1959,6 +2190,10 @@ fn emit_prologue(a: &mut Asm) {
     a.stp(X19, X20, SP, 16);
     a.stp(X21, X22, SP, 32);
     a.stp(X23, X24, SP, 48);
+    a.stp_d(8, 9, SP, 64);
+    a.stp_d(10, 11, SP, 80);
+    a.stp_d(12, 13, SP, 96);
+    a.stp_d(14, 15, SP, 112);
     a.mov(CTX, X0);
     a.mov_imm(TAGMIN, TAG_MIN);
     a.mov_imm(RCMIN, TAG_BIGINT);
@@ -1970,6 +2205,10 @@ fn emit_prologue(a: &mut Asm) {
 
 fn emit_epilogue(a: &mut Asm) {
     a.comment(|| "epilogue".into());
+    a.ldp_d(14, 15, SP, 112);
+    a.ldp_d(12, 13, SP, 96);
+    a.ldp_d(10, 11, SP, 80);
+    a.ldp_d(8, 9, SP, 64);
     a.ldp(X23, X24, SP, 48);
     a.ldp(X21, X22, SP, 32);
     a.ldp(X19, X20, SP, 16);
@@ -2030,18 +2269,54 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
     let rc = super::rc_inline();
     let lay = if rc { super::layout::get() } else { None };
     let cl = if lay.is_some() { super::layout::call_layout() } else { None };
-    let mut g = Gen { a, code, labels, stubs: Vec::new(), status, rc, lay, cl };
+    let mut g = Gen { a, code, labels, stubs: Vec::new(), status, rc, lay, cl, cache: Vec::new(), stamp: 0, pinned: 0, produced: None };
     for (pc, op) in code.ops.iter().enumerate() {
-        g.a.bind(g.labels[pc]);
+        let carry = cache_flows_into(op);
+        if !carry {
+            g.cache.clear();
+        }
+        // An instruction entered from elsewhere reloads each cached slot
+        // into its register: two slots sharing one (a move) may hold
+        // different values on another path, so only one keeps it.
+        g.cache.sort_by_key(|e| std::cmp::Reverse(e.2));
+        let mut seen = 0u32;
+        g.cache.retain(|e| {
+            let fresh = seen & (1 << e.1) == 0;
+            seen |= 1 << e.1;
+            fresh
+        });
+        if g.cache.is_empty() {
+            g.a.bind(g.labels[pc]);
+        } else {
+            let fast = g.a.label();
+            let regs = g.cache.iter().map(|e| (e.0, e.1)).collect();
+            g.stubs.push(Stub::Reload { from: g.labels[pc], fast, regs, pc });
+            g.a.bind(fast);
+        }
         if g.a.listing_enabled() {
             g.a.comment(|| format!("{pc}: {op:?}"));
         }
+        g.pinned = 0;
+        g.produced = None;
         g.emit(pc, *op);
+        if let Some(d) = written_slot(op) {
+            if g.produced != Some(d) {
+                g.invalidate(d);
+            }
+        }
+        if !carry || !falls_through(op) {
+            // nothing falls through with known contents
+            g.cache.clear();
+        }
     }
     // Defensive: execution never reaches here (validated).
     g.a.brk(0);
-    // Out-of-line paths.
+    // Out-of-line paths (which may add more).
+    loop {
     let stubs = std::mem::take(&mut g.stubs);
+    if stubs.is_empty() {
+        break;
+    }
     for s in stubs {
         if g.a.listing_enabled() {
             let what = match &s {
@@ -2052,10 +2327,12 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
                 Stub::Call { pc, .. } => format!("stub h_call {pc}"),
                 Stub::Return { .. } => "stub h_return".to_string(),
                 Stub::Canon { .. } => "stub canonical NaN".to_string(),
+                Stub::Reload { pc, .. } => format!("stub reload {pc}"),
             };
             g.a.comment(|| what);
         }
         g.emit_stub(s);
+    }
     }
     let mut a = g.a;
     // Non-zero status: an address is the new last frame's native code

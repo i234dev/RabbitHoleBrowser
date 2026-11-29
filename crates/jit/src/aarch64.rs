@@ -815,6 +815,17 @@ impl Asm {
         self.put(0xA8C0_0000 | imm << 15 | (b as u32) << 10 | (base as u32) << 5 | a as u32, || format!("ldp {}, {}, [{}], #{off}", xn(a), xn(b), xsp(base)));
     }
 
+    /// `stp da, db, [base, #off]` (doubles; `off` a multiple of 8).
+    pub fn stp_d(&mut self, a: u8, b: u8, base: u8, off: i32) {
+        let imm = ((off / 8) as u32) & 0x7f;
+        self.put(0x6D00_0000 | imm << 15 | (b as u32) << 10 | (base as u32) << 5 | a as u32, || format!("stp d{a}, d{b}, [{}, #{off}]", xsp(base)));
+    }
+    /// `ldp da, db, [base, #off]`
+    pub fn ldp_d(&mut self, a: u8, b: u8, base: u8, off: i32) {
+        let imm = ((off / 8) as u32) & 0x7f;
+        self.put(0x6D40_0000 | imm << 15 | (b as u32) << 10 | (base as u32) << 5 | a as u32, || format!("ldp d{a}, d{b}, [{}, #{off}]", xsp(base)));
+    }
+
     // ------------------------------------------------------------ floating point
 
     /// `fmov dd, xn`
@@ -1066,6 +1077,9 @@ mod tests {
         assert_eq!(enc(|a| a.msub(W::W32, X0, X2, X1, X0)), [0x1b018040]); // msub w0, w2, w1, w0
         assert_eq!(enc(|a| a.fmov_one(D2)), [0x1e6e1002]); // fmov d2, #1.0
         assert_eq!(enc(|a| a.fjcvtzs(X0, D0)), [0x1e7e0000]); // fjcvtzs w0, d0
+        assert_eq!(enc(|a| a.stp_d(8, 9, SP, 64)), [0x6d0427e8]); // stp d8, d9, [sp, #64]
+        assert_eq!(enc(|a| a.ldp_d(14, 15, SP, 112)), [0x6d473fee]); // ldp d14, d15, [sp, #112]
+        assert_eq!(enc(|a| a.fmov_dd(8, D0)), [0x1e604008]); // fmov d8, d0
         assert_eq!(enc(|a| a.br(X16)), [0xd61f0200]); // br x16
         assert_eq!(enc(|a| a.blr(X16)), [0xd63f0200]); // blr x16
         assert_eq!(enc(|a| a.ret()), [0xd65f03c0]); // ret
