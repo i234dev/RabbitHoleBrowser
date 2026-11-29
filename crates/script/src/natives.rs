@@ -282,6 +282,45 @@ fn editing_author_white_space(realm: &mut Realm, _this: Value, args: &[Value]) -
     Ok(Value::Bool((n.doc == 0 || frame.is_some()) && with_env(|env| env.author_white_space(frame, n.node))))
 }
 
+/// The lazy editor brackets only its default DOM action. Input listeners run
+/// after commit and can start later edits without joining this transaction.
+fn editing_history(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let host = this_node(realm, &arg(args, 0), "editingHistory")?;
+    let operation = arg_str(realm, args, 1)?;
+    let flag = realm.to_boolean(&arg(args, 2));
+    if operation == "replay" { return Ok(Value::Bool(replay_edit(realm, host, flag))); }
+    Ok(Value::Bool(with_doc(host.doc, |doc| match operation.as_str() {
+        "begin" => doc.begin_edit(host.node, flag),
+        "end" => { doc.end_edit(); true }
+        "canReplay" => doc.can_replay_edit(host.node, flag),
+        "break" => { doc.break_edit_group(); true }
+        _ => false,
+    })))
+}
+
+pub(crate) fn replay_edit(realm: &mut Realm, host: NodeRef, redo: bool) -> bool {
+    use rabbithole_dom::EditMutation;
+    let Some(mut replay) = with_doc(host.doc, |d| d.prepare_edit_replay(host.node, redo)) else { return false };
+    let reference = |node| NodeRef { doc: host.doc, node };
+    while let Some(change) = with_doc(host.doc, |d| replay.advance(d)) {
+        match change {
+            EditMutation::Children { parent, child, added, siblings } => {
+                let child = vec![reference(child)];
+                let (added, removed) = if added { (child, vec![]) } else { (vec![], child) };
+                crate::node::record_child_list_at(realm, reference(parent), added, removed, siblings);
+            }
+            EditMutation::Text { node, old } => crate::node::record_character_data(realm, reference(node), Some(old)),
+            EditMutation::Attribute { node, name, old, new } => {
+                crate::shadow::on_attribute(reference(node), &name, old.clone(), new.as_deref());
+                crate::node::record_attribute(realm, reference(node), &name, old);
+            }
+            EditMutation::Other => {}
+        }
+    }
+    if host.doc == 0 { mark_dirty(); }
+    with_doc(host.doc, |d| replay.finish(d))
+}
+
 /// Notify the editing host after execCommand actually changed its contents.
 fn editing_input(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let target = this_node(realm, &arg(args, 0), "editingInput")?;
@@ -644,6 +683,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.mark_gc_safe(o, "editingPlaintext");
     realm.define_method(o, "editingAuthorWhiteSpace", 1, editing_author_white_space);
     realm.mark_gc_safe(o, "editingAuthorWhiteSpace");
+    realm.define_method(o, "editingHistory", 3, editing_history);
+    realm.mark_gc_safe(o, "editingHistory");
     realm.define_method(o, "editingInput", 3, editing_input);
     realm.mark_gc_safe(o, "editingInput");
     realm.define_method(o, "editingImpl", 1, editing_impl);

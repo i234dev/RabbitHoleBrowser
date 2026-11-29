@@ -908,6 +908,7 @@ impl HostEnv for EngineEnv<'_> {
     }
 
     fn focus_node(&mut self, node: Option<NodeId>) {
+        if self.page.state.focused != node { self.page.doc.break_edit_group(); }
         self.page.doc.focus_editing_host(node);
         self.page.state.focused = node;
         self.page.state.focus_visible = node.map(|n| self.page.focus_should_be_visible(n)).unwrap_or(false);

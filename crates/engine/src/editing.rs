@@ -57,9 +57,47 @@ impl Engine {
         Some(self.settle(page, false))
     }
 
+    /// The active control or editing host eligible for a history gesture.
+    fn history_host(&self, page: &Page) -> Option<usize> {
+        let n = page.state.focused?;
+        if matches!(page.doc.tag(n), Some("input" | "textarea")) {
+            return (page.doc.supports_control_selection(n)
+                && !crate::pointer::is_disabled_control(&page.doc, n)
+                && page.doc.attr(n, "readonly").is_none()).then_some(n);
+        }
+        page.doc.editing_host(n)
+    }
+
+    fn history_gesture(&self, page: &mut Page, redo: bool) -> Option<ScriptOutcome> {
+        let target = self.history_host(page)?;
+        if !page.doc.can_replay_edit(target, redo) { return Some(ScriptOutcome::default()); }
+        let identity = page.doc.weak_identity();
+        let op = if redo { "historyRedo" } else { "historyUndo" };
+        self.ensure_script_host(page);
+        let mut out = self.dispatch_event(page, target, "beforeinput", input_event_init(op, None, true));
+        if !out.default_prevented && out.navigation.is_none() && identity.is_for(&page.doc) &&
+            self.history_host(page) == Some(target) {
+            if let Some(mut host) = page.script.host.take() {
+                host.realm().begin_task();
+                let changed = host.replay_edit(&mut EngineEnv { engine: self, page }, target, redo);
+                host.realm().set_deadline(None);
+                page.script.host = Some(host);
+                if changed { out.merge(self.dispatch_event(page, target, "input", input_event_init(op, None, false))); }
+            }
+        }
+        Some(out)
+    }
+
     /// Called after keydown. A handled key consumes the GUI default even
     /// if a beforeinput listener prevents the edit or moves focus away.
     pub fn editable_key_default(&self, page: &mut Page, key: &str, mods: Modifiers) -> Option<ScriptOutcome> {
+        if (mods.ctrl || mods.meta) && !mods.alt {
+            match key {
+                "z" | "Z" => return self.history_gesture(page, mods.shift),
+                "y" | "Y" if !mods.shift => return self.history_gesture(page, true),
+                _ => {}
+            }
+        }
         let focused = page.state.focused?;
         if matches!(page.doc.tag(focused), Some("input" | "textarea" | "select" | "button")) { return None; }
         let target = page.doc.editing_host(focused)?;
@@ -76,6 +114,32 @@ impl Engine {
             k if !shortcut && k.chars().count() == 1 && !k.chars().any(char::is_control) => ("inserttext", "insertText", Some(k)),
             _ => return None,
         };
+        self.edit_host_text(page, focused, target, command, input_type, text)
+    }
+
+    /// Default typing inside frames and in headless input. The GUI's native
+    /// control buffer supplies its own text mutations.
+    pub(crate) fn frame_control_key_default(&self, page: &mut Page, target: usize, key: &str) -> Option<ScriptOutcome> {
+        if !page.doc.supports_control_selection(target) { return None; }
+        let (command, input_type, text) = match key {
+            "Backspace" => ("delete", "deleteContentBackward", None),
+            "Delete" => ("forwarddelete", "deleteContentForward", None),
+            "Enter" if page.doc.is_element(target, "textarea") => ("insertlinebreak", "insertLineBreak", None),
+            value if value.chars().count() == 1 && !value.chars().any(char::is_control) => ("inserttext", "insertText", Some(value)),
+            _ => return None,
+        };
+        if self.history_host(page) != Some(target) { return Some(ScriptOutcome::default()); }
+        let identity = page.doc.weak_identity();
+        self.ensure_script_host(page);
+        let mut out = self.dispatch_event(page, target, "beforeinput", input_event_init(input_type, text, true));
+        if !out.default_prevented && out.navigation.is_none() && identity.is_for(&page.doc)
+            && self.history_host(page) == Some(target) {
+            out.merge(self.apply_user_edit(page, target, command, input_type, text));
+        }
+        Some(out)
+    }
+
+    fn edit_host_text(&self, page: &mut Page, focused: usize, target: usize, command: &str, input_type: &str, text: Option<&str>) -> Option<ScriptOutcome> {
         let Some(selection) = page.doc.selection() else { return Some(ScriptOutcome::default()); };
         if [selection.start, selection.end].iter().any(|p| page.doc.editing_host(p.node) != Some(target)) {
             return Some(ScriptOutcome::default());
@@ -101,7 +165,12 @@ impl Engine {
         if out.default_prevented || out.navigation.is_some() || page.state.focused != Some(focused) || page.doc.editing_host(focused) != Some(target) {
             return Some(out);
         }
-        let mut host = page.script.host.take()?;
+        out.merge(self.apply_user_edit(page, target, command, input_type, text));
+        Some(out)
+    }
+
+    fn apply_user_edit(&self, page: &mut Page, target: usize, command: &str, input_type: &str, text: Option<&str>) -> ScriptOutcome {
+        let Some(mut host) = page.script.host.take() else { return ScriptOutcome::default(); };
         let changed = {
             let mut env = EngineEnv { engine: self, page };
             host.realm().begin_task();
@@ -112,11 +181,10 @@ impl Engine {
         };
         page.script.host = Some(host);
         if changed {
-            out.merge(self.dispatch_event(page, target, "input", input_event_init(input_type, text, false)));
+            self.dispatch_event(page, target, "input", input_event_init(input_type, text, false))
         } else {
-            out.merge(self.settle(page, false));
+            self.settle(page, false)
         }
-        Some(out)
     }
 
     /// Like other browsers, a deletion's target range covers the collapsible

@@ -1080,7 +1080,7 @@
   const textCommands = new Set(['inserttext', 'delete', 'forwarddelete']);
   const richCommands = new Set(['createlink', 'unlink', 'indent', 'outdent', 'removeformat', 'inserthtml', 'insertimage', 'inserthorizontalrule', 'insertlinebreak', 'insertparagraph']);
   function supported(cmd) {
-    return blockCommand(cmd) || valueFormats.has(cmd) || formats.has(cmd) || preferences.has(cmd) || textCommands.has(cmd) || richCommands.has(cmd) || cmd === 'selectall' || cmd === 'copy' || cmd === 'cut';
+    return cmd === 'undo' || cmd === 'redo' || blockCommand(cmd) || valueFormats.has(cmd) || formats.has(cmd) || preferences.has(cmd) || textCommands.has(cmd) || richCommands.has(cmd) || cmd === 'selectall' || cmd === 'copy' || cmd === 'cut';
   }
   function editingHost(node) {
     let el = node?.nodeType === 1 ? node : node?.parentElement;
@@ -1119,6 +1119,7 @@
     if (preferences.has(cmd)) return !t?.control || t.control.isContentEditable;
     if (cmd === 'selectall') return true;
     if (!t) return false;
+    if (cmd === 'undo' || cmd === 'redo') return N.editingHistory(t.control || t.host, 'canReplay', cmd === 'redo');
     if (cmd === 'copy' || cmd === 'cut') return t.control ? t.control.type !== 'password' &&
       t.control.selectionStart !== t.control.selectionEnd : !t.range.collapsed;
     if (textCommands.has(cmd) || cmd === 'inserthtml') return true;
@@ -1129,6 +1130,7 @@
 
   function input(host, inputType, data = null) {
     const state = contexts.get(host.ownerDocument);
+    finishEdit(state);
     if (state?.userEdit) { state.changed = true; return; }
     N.editingInput(host, inputType, data);
   }
@@ -1637,8 +1639,32 @@
     if (caret.firstChild?.nodeType === 3) sel.collapse(caret.firstChild, 0);
     else sel.collapse(caret, 0);
   }
+  function finishEdit(state) {
+    if (state?.transaction) {
+      N.editingHistory(state.transaction, 'end');
+      state.transaction = null;
+    }
+  }
   function execute(doc, state, cmd, value) {
-    const t = target(doc);
+    const t = target(doc), host = t?.control || t?.host;
+    if (cmd === 'undo' || cmd === 'redo') {
+      if (!host || !N.editingHistory(host, 'replay', cmd === 'redo')) return false;
+      state.typing = null;
+      input(host, cmd === 'undo' ? 'historyUndo' : 'historyRedo');
+      return true;
+    }
+    if (!host || cmd === 'copy' || cmd === 'cut') return perform(doc, state, cmd, value, t);
+    if (preferences.has(cmd) || cmd === 'selectall') {
+      N.editingHistory(host, 'break');
+      return perform(doc, state, cmd, value, t);
+    }
+    const owner = N.editingHistory(host, 'begin', cmd === 'inserttext' && !!value);
+    if (owner) state.transaction = host;
+    try { return perform(doc, state, cmd, value, t); }
+    finally { if (owner) finishEdit(state); }
+  }
+
+  function perform(doc, state, cmd, value, t) {
     if (preferences.has(cmd) && !enabled(cmd, t)) return false;
     if (cmd === 'stylewithcss' || cmd === 'usecss') {
       state.css = (value.toLowerCase() !== 'false') === (cmd === 'stylewithcss');
@@ -2167,8 +2193,11 @@
       }
       if (paste && control.maxLength >= 0) inserted = inserted.slice(0, Math.max(0, control.maxLength - control.value.length + end - start));
       if (start === end && !inserted) return true;
-      control.value = control.value.slice(0, start) + inserted + control.value.slice(end);
-      control.setSelectionRange(start + inserted.length, start + inserted.length);
+      const owner = N.editingHistory(host, 'begin', false);
+      try {
+        control.value = control.value.slice(0, start) + inserted + control.value.slice(end);
+        control.setSelectionRange(start + inserted.length, start + inserted.length);
+      } finally { if (owner) N.editingHistory(host, 'end'); }
     } else {
       if (paste && !text && live.range.collapsed || !paste && live.range.collapsed) return true;
       const state = context(doc);
@@ -2176,8 +2205,12 @@
       // command. The normal edit still supplies the DOM and caret behavior.
       const prior = state.userEdit;
       state.userEdit = true;
-      try { execute(doc, state, paste ? 'inserttext' : 'delete', paste ? text : ''); }
-      finally { state.userEdit = prior; }
+      const owner = N.editingHistory(host, 'begin', false);
+      try { perform(doc, state, paste ? 'inserttext' : 'delete', paste ? text : '', live); }
+      finally {
+        if (owner) N.editingHistory(host, 'end');
+        state.userEdit = prior;
+      }
     }
     if (!paste) N.editingStoreClipboard(text, html);
     N.editingClipboardEvent(host, 'input', type, payload, data);
@@ -2186,7 +2219,7 @@
 
   function userEdit(host, cmd, value) {
     const doc = host.ownerDocument, state = context(doc), t = target(doc);
-    if (state.executing || !t || t.host !== host) return false;
+    if (state.executing || !t || (t.control || t.host) !== host) return false;
     state.userEdit = state.executing = true;
     state.changed = false;
     try {
