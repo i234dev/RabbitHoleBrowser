@@ -346,6 +346,9 @@ pub struct Document {
     /// The document's URL when it differs from its browsing context's
     /// (documents made by `DOMParser` take their creator's URL).
     pub url: Option<String>,
+    /// The base URL used when no `<base>` element applies (a clone keeps
+    /// its source's computed base URL).
+    pub fallback_base: Option<String>,
     /// Elements painted above the document, in opening order.
     pub top_layer: Vec<NodeId>,
     open_popovers: HashMap<NodeId, Option<NodeId>>,
@@ -438,6 +441,7 @@ impl Document {
             content_type: "text/html".to_string(),
             attr_namespaces: HashMap::new(),
             url: None,
+            fallback_base: None,
             top_layer: Vec::new(),
             open_popovers: HashMap::new(),
             explicit_popover_targets: HashMap::new(),

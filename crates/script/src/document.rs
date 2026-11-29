@@ -317,7 +317,7 @@ fn d_create_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
         doc.create_element(&tag.to_ascii_lowercase(), attrs)
     });
     // Defined custom elements are created by running their constructor.
-    if let Some(def) = crate::shadow::definition_for(NodeRef { doc: d, node }) {
+    if let Some(def) = (d == 0).then(|| crate::shadow::definition_for(NodeRef { doc: d, node })).flatten() {
         let el = crate::host::upgrade_custom_element(realm, NodeRef { doc: d, node }, &def.ctor);
         crate::shadow::flush(realm);
         return Ok(el);

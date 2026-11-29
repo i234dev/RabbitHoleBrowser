@@ -262,6 +262,8 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
             }
         }
     }
+    // adoptedCallback runs before the insertion's connectedCallback.
+    crate::shadow::queue_adopted(&moves);
     NodeRef { doc: target_doc, node: copied }
 }
 
@@ -1291,13 +1293,14 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
     } else {
         with_doc(n.doc, |doc| doc.url.clone())
     };
-    let Some(url) = doc_url.and_then(|u| rabbithole_net::Url::parse_absolute(&u)).filter(|u| u.scheme != "about") else {
-        return base_url();
-    };
     let href = with_doc(n.doc, |doc| doc.descendants(Document::ROOT).find(|&e| doc.element(e).map(|el| el.tag == "base" && el.ns == rabbithole_dom::Namespace::Html && el.attr("href").is_some()).unwrap_or(false)).and_then(|e| doc.attr(e, "href").map(|s| s.to_string())));
+    let fallback = with_doc(n.doc, |doc| doc.fallback_base.clone()).and_then(|u| rabbithole_net::Url::parse_absolute(&u));
+    let Some(url) = doc_url.and_then(|u| rabbithole_net::Url::parse_absolute(&u)).filter(|u| u.scheme != "about") else {
+        return fallback.unwrap_or_else(base_url);
+    };
     match href.and_then(|h| url.join(h.trim())) {
         Some(b) => b,
-        None => url,
+        None => fallback.unwrap_or(url),
     }
 }
 
@@ -1526,6 +1529,37 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'cloneNode' on 'Node': ShadowRoot nodes are not clonable."));
     }
     let deep = realm.to_boolean(&arg(args, 0));
+    if n.node == Document::ROOT {
+        // A document clones into a new document (without a browsing
+        // context) of the same type.
+        let copy = with_doc(n.doc, |src| {
+            let mut t = Document::new();
+            t.is_html = src.is_html;
+            t.content_type = src.content_type.clone();
+            t.character_set = src.character_set.clone();
+            t.quirks_mode = src.quirks_mode;
+            t.url = src.url.clone();
+            if deep {
+                for c in src.children(Document::ROOT).collect::<Vec<_>>() {
+                    let copy = t.import_subtree(src, c);
+                    t.append_child(Document::ROOT, copy);
+                }
+            }
+            t
+        });
+        let mut copy = copy;
+        if copy.url.is_none() {
+            if n.doc == 0 {
+                copy.url = Some(with_env(|env| env.document_url().to_string()));
+            } else if n.doc & crate::host::FRAME_DOC != 0 {
+                copy.url = with_env(|env| env.frame_url((n.doc & !crate::host::FRAME_DOC) as u64));
+            }
+        }
+        // (Its base URL is the source's, <base> included, until a <base> of
+        // its own applies.)
+        copy.fallback_base = Some(node_base_url(n).to_string());
+        return Ok(crate::document::new_aux_document_from(realm, copy));
+    }
     let copy = with_doc(n.doc, |doc| doc.clone_subtree(n.node, deep));
     let copy = NodeRef { doc: n.doc, node: copy };
     copy_scripts_started(n, copy);

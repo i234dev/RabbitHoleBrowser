@@ -20,6 +20,8 @@ pub enum CeReaction {
     Upgrade(NodeRef),
     Connected(NodeRef),
     Disconnected(NodeRef),
+    /// Moved from document `.1` to document `.2` (document ids).
+    Adopted(NodeRef, u32, u32),
     Attr(NodeRef, String, Option<String>, Option<String>),
 }
 
@@ -30,6 +32,8 @@ pub struct CeDefinition {
     pub ctor: Value,
     pub extends: Option<String>,
     pub observed: Vec<String>,
+    /// `static disabledFeatures` contains "shadow": no attachShadow().
+    pub disable_shadow: bool,
 }
 
 #[derive(Default)]
@@ -51,6 +55,8 @@ pub struct ShadowState {
     pub slotchange_listened: bool,
     /// Slots signalled since the last delivery, in order.
     pub signal_slots: Vec<NodeRef>,
+    /// DOM "element definition is running".
+    pub defining: bool,
 }
 
 fn sstate<R>(f: impl FnOnce(&mut ShadowState) -> R) -> R {
@@ -72,7 +78,11 @@ pub(crate) fn shadow_info(root: NodeRef) -> Option<ShadowInfo> {
 /// The definition that applies to element `n` (autonomous by tag, or a
 /// customized built-in through `is`).
 pub(crate) fn definition_for(n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
-    let (tag, is) = with_doc(n.doc, |doc| (doc.tag(n.node).map(|t| t.to_string()), doc.attr(n.node, "is").map(|t| t.to_ascii_lowercase())));
+    // (Only HTML elements are custom elements.)
+    let (tag, is) = with_doc(n.doc, |doc| match doc.element(n.node) {
+        Some(e) if e.ns == rabbithole_dom::Namespace::Html => (Some(e.tag.clone()), doc.attr(n.node, "is").map(|t| t.to_ascii_lowercase())),
+        _ => (None, None),
+    });
     let tag = tag?;
     sstate(|s| {
         if let Some(d) = s.definitions.get(&tag) {
@@ -95,8 +105,10 @@ fn any_definitions() -> bool {
     sstate(|s| !s.definitions.is_empty())
 }
 
+/// Connected to its document (the main one, a frame's, or one created by
+/// script: custom element callbacks run in all of them).
 fn is_connected(n: NodeRef) -> bool {
-    n.doc == 0 && with_doc(0, |doc| doc.is_connected(n.node))
+    with_doc(n.doc, |doc| doc.is_connected(n.node))
 }
 
 /// Elements of the shadow-including subtree rooted at `n`.
@@ -126,7 +138,9 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
         }
         for a in added {
             for e in subtree_elements(*a) {
-                if definition_for(e).is_some() {
+                // (Elements of documents without a browsing context are not
+                // upgraded there; those already upgraded get callbacks.)
+                if (e.doc == 0 && definition_for(e).is_some()) || state().borrow().ce_upgraded.contains(&e) {
                     q.push(CeReaction::Connected(e));
                 }
             }
@@ -247,8 +261,53 @@ pub(crate) fn on_attribute(n: NodeRef, name: &str, old: Option<String>, new: Opt
 
 /// Queue upgrade reactions for defined custom elements in a fresh clone
 /// (`cloneNode` / `importNode` create elements that upgrade right away).
-pub(crate) fn queue_upgrades(n: NodeRef) {
+pub(crate) fn queue_adopted(moves: &[(NodeRef, NodeRef)]) {
+    let q: Vec<CeReaction> = {
+        let st = state();
+        let st = st.borrow();
+        moves.iter().filter(|(_, to)| st.ce_upgraded.contains(to)).map(|(from, to)| CeReaction::Adopted(*to, from.doc, to.doc)).collect()
+    };
+    if !q.is_empty() {
+        sstate(|s| s.ce_queue.extend(q));
+    }
+}
+
+/// Custom elements a script-created parser (`document.write`) just made:
+/// the parser creates them synchronously, before their children arrive
+/// (HTML "create an element for the token"), so each is constructed and
+/// connected in tree order with its parsed children set aside meanwhile.
+pub(crate) fn parser_created_elements(realm: &mut Realm, nodes: Vec<NodeId>) {
     if !any_definitions() {
+        return;
+    }
+    let customs: Vec<NodeRef> = nodes.into_iter().map(NodeRef::main).filter(|&n| definition_for(n).is_some() && is_connected(n)).collect();
+    for n in customs {
+        let Some(def) = definition_for(n) else { continue };
+        sstate(|s| s.ce_queue.retain(|r| !matches!(r, CeReaction::Connected(m) | CeReaction::Upgrade(m) if *m == n)));
+        let kids: Vec<NodeId> = with_doc(0, |doc| {
+            let kids: Vec<NodeId> = doc.children(n.node).collect();
+            for &k in &kids {
+                doc.detach(k);
+            }
+            kids
+        });
+        let el = crate::host::upgrade_custom_element(realm, n, &def.ctor);
+        if state().borrow().ce_upgraded.contains(&n) && is_connected(n) {
+            call_callback(realm, &el, "connectedCallback", &[]);
+        }
+        with_doc(0, |doc| {
+            for k in kids {
+                if doc.parent(k).is_none() {
+                    doc.append_child(n.node, k);
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn queue_upgrades(n: NodeRef) {
+    // (Documents without a browsing context have no registry.)
+    if !any_definitions() || n.doc != 0 {
         return;
     }
     let mut q = Vec::new();
@@ -289,7 +348,7 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                         continue;
                     }
                     let Some(def) = definition_for(n) else { continue };
-                    let el = crate::host::upgrade_custom_element(realm, n, &def.ctor);
+                    let el = if n.doc == 0 { crate::host::upgrade_custom_element(realm, n, &def.ctor) } else { wrap(realm, n) };
                     if !state().borrow().ce_upgraded.contains(&n) {
                         continue;
                     }
@@ -301,6 +360,15 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                     }
                     let el = wrap(realm, n);
                     call_callback(realm, &el, "disconnectedCallback", &[]);
+                }
+                CeReaction::Adopted(n, from, to) => {
+                    if !state().borrow().ce_upgraded.contains(&n) {
+                        continue;
+                    }
+                    let el = wrap(realm, n);
+                    let old_doc = wrap(realm, NodeRef { doc: from, node: rabbithole_dom::Document::ROOT });
+                    let new_doc = wrap(realm, NodeRef { doc: to, node: rabbithole_dom::Document::ROOT });
+                    call_callback(realm, &el, "adoptedCallback", &[old_doc, new_doc]);
                 }
                 CeReaction::Attr(n, name, old, new) => {
                     let Some(def) = definition_for(n) else { continue };
@@ -379,6 +447,9 @@ fn e_attach_shadow(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     };
     if !with_doc(n.doc, |doc| doc.can_host_shadow(n.node)) {
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", &format!("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow")));
+    }
+    if definition_for(n).is_some_and(|d| d.disable_shadow) {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'attachShadow' on 'Element': Shadow root is disabled for this custom element."));
     }
     // A declarative shadow root (`<template shadowrootmode>`) of the same
     // mode is taken over: emptied and returned.
@@ -691,32 +762,73 @@ fn sr_get_animations(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<V
 fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let ctor = arg(args, 1);
-    if !valid_custom_element_name(&name) {
-        return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to execute 'define' on 'CustomElementRegistry': \"{name}\" is not a valid custom element name")));
-    }
+    // HTML "define" in specification order.
     if !realm.is_constructor(&ctor) {
         return Err(realm.throw_type_error("Failed to execute 'define' on 'CustomElementRegistry': The provided callback is not a constructor."));
+    }
+    if !valid_custom_element_name(&name) {
+        return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to execute 'define' on 'CustomElementRegistry': \"{name}\" is not a valid custom element name")));
     }
     let dup = sstate(|s| s.definitions.contains_key(&name) || s.definitions.values().any(|d| realm.strict_equals(&d.ctor, &ctor)));
     if dup {
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", &format!("Failed to execute 'define' on 'CustomElementRegistry': the name \"{name}\" has already been used with this registry")));
     }
     let extends = dict_str(realm, &arg(args, 2), "extends")?.map(|e| e.to_ascii_lowercase());
-    // Callbacks are looked up on the prototype at define time per spec; we
-    // look them up at call time (equivalent unless the prototype is
-    // mutated afterwards). observedAttributes is read once now.
-    let observed_v = realm.get_str(ctor.clone(), "observedAttributes")?;
-    let mut observed = Vec::new();
-    if observed_v.is_object() {
-        let len = realm.get_str(observed_v.clone(), "length")?;
-        let len = realm.to_number(len)? as usize;
-        for i in 0..len.min(1024) {
-            let v = realm.get_str(observed_v.clone(), &i.to_string())?;
-            observed.push(realm.to_rust_string(v)?.to_ascii_lowercase());
+    if let Some(ext) = &extends {
+        if valid_custom_element_name(ext) || crate::host::element_class(ext, false).0 == "HTMLUnknownElement" {
+            return Err(crate::misc::dom_exception(realm, "NotSupportedError", &format!("Failed to execute 'define' on 'CustomElementRegistry': \"{ext}\" is not a valid element to extend")));
         }
     }
+    if sstate(|s| s.defining) {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': an element definition is running."));
+    }
+    sstate(|s| s.defining = true);
+    let read = (|| -> JsResult<(Vec<String>, bool)> {
+        let prototype = realm.get_str(ctor.clone(), "prototype")?;
+        if !prototype.is_object() {
+            return Err(realm.throw_type_error("Failed to execute 'define' on 'CustomElementRegistry': The prototype of the constructor is not an object."));
+        }
+        let mut has_attribute_changed = false;
+        for cb in ["connectedCallback", "disconnectedCallback", "connectedMoveCallback", "adoptedCallback", "attributeChangedCallback"] {
+            let v = realm.get_str(prototype.clone(), cb)?;
+            if !v.is_undefined() && !realm.is_callable(&v) {
+                return Err(realm.throw_type_error(&format!("Failed to execute 'define' on 'CustomElementRegistry': The '{cb}' callback is not a function.")));
+            }
+            if cb == "attributeChangedCallback" && !v.is_undefined() {
+                has_attribute_changed = true;
+            }
+        }
+        let mut observed = Vec::new();
+        if has_attribute_changed {
+            let observed_v = realm.get_str(ctor.clone(), "observedAttributes")?;
+            if !observed_v.is_undefined() {
+                for v in realm.iterate_to_vec(observed_v)? {
+                    observed.push(realm.to_rust_string(v)?);
+                }
+            }
+        }
+        let mut disable_shadow = false;
+        let disabled = realm.get_str(ctor.clone(), "disabledFeatures")?;
+        if !disabled.is_undefined() {
+            for v in realm.iterate_to_vec(disabled)? {
+                disable_shadow |= realm.to_rust_string(v)? == "shadow";
+            }
+        }
+        let fa = realm.get_str(ctor.clone(), "formAssociated")?;
+        if realm.to_boolean(&fa) {
+            for cb in ["formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"] {
+                let v = realm.get_str(prototype.clone(), cb)?;
+                if !v.is_undefined() && !realm.is_callable(&v) {
+                    return Err(realm.throw_type_error(&format!("Failed to execute 'define' on 'CustomElementRegistry': The '{cb}' callback is not a function.")));
+                }
+            }
+        }
+        Ok((observed, disable_shadow))
+    })();
+    sstate(|s| s.defining = false);
+    let (observed, disable_shadow) = read?;
     root_value(realm, &ctor);
-    let def = CeDefinition { name: name.clone(), ctor: ctor.clone(), extends: extends.clone(), observed };
+    let def = CeDefinition { name: name.clone(), ctor: ctor.clone(), extends: extends.clone(), observed, disable_shadow };
     sstate(|s| {
         s.definitions.insert(name.clone(), std::rc::Rc::new(def));
     });
