@@ -330,3 +330,58 @@ close to the 0.46 % from the earlier identical-binary control.
 | Published 0.2.54 | `fe5be15a000f1b5573aa2fab91d4255b6336ad0d` | `252cd2638da933f5c150f6945888d0db495dbb356b5a6bec0e1abc631b9e5b8b` |
 | Published 0.2.55 | `0789695f7dfef11b591d1f5ee9c84fc85a259e32` | `b4b4238c49e0f823c6ba4cd2a4bcc75e8a68a5b48433eaf37b4af1e2f66ff65e` |
 | Candidate 0.2.56 | `24c72aa635fda00e53d3c2ea05c72a8a169c9abe` | `25d143ff92e346d53d11cfc22b6632417062e403f94c35cf7ab0514b997af971` |
+
+## Focused optimization experiments
+
+From 20:04:23 to 20:08:08 Europe/Madrid on 29 November 2026, eight rotating
+Dell rounds compared three isolated changes with the unchanged candidate.
+The aligned `release` builds used native JIT, logical CPU 8 and three
+iterations per invocation. The eight Speedometer 3.1 workloads from corpus
+`1386415be8fe` were JavaScript ES5, JavaScript ES6 Webpack Complex DOM,
+React Complex DOM, Svelte Complex DOM, Web Components, Lit Complex DOM,
+Preact Complex DOM and Vue. After one warm-up per binary, all eight
+measured rounds were included. All 73 process checks found zero active
+compilers in WSL.
+
+| Change | Revision | Median ratio vs. unchanged | Faster rounds |
+|---|---|---:|---:|
+| Borrow child-list data during DOM notifications | `e2478ccb` | 0.98463× | 2 of 8 |
+| Reuse two buffers for inline text layout | `61635d39` | 0.97354× | 2 of 8 |
+| Reuse parent state during style invalidation | `1b5bc607` | 0.98623× | 0 of 8 |
+
+A fresh aligned build of the unchanged source from `0afa67b0` produced
+the same executable `.text` section as the reference `24c72aa6` build.
+Its `.text` SHA-256 was `5b2d67828d4b005b82d3c613805a8998a74faca1c1930b77197dd2a19710e483`.
+These three changes remain outside the candidate.
+
+### Phase CPU samples
+
+From 20:08:11 to 20:09:15, the same Dell sampled `task-clock:u` on CPU 8
+at 1,999 Hz during two rotating runs each of `0789695f` and `24c72aa6`.
+Each run used 12 iterations across six focused workloads. JavaScript console
+markers bracketed the synchronous and asynchronous phases. The sample
+estimates below average 24 intervals per version and give sampled user CPU
+time per interval. They locate work to investigate. The counts at this
+sampling frequency have limited precision for individual symbols.
+
+| Asynchronous phase | Published CPU (ms) | Candidate CPU (ms) | Sampled work to investigate |
+|---|---:|---:|---|
+| JavaScript ES5 `DeletingAllItems` | 0.980 | 1.126 | Style invalidation and layout damage |
+| React Complex DOM `DeletingAllItems` | 4.877 | 5.065 | Visited-link rescans and deferred paint |
+| Web Components `Adding100Items` | 5.815 | 6.232 | Hashing internal numeric node IDs |
+
+### Experiments after phase sampling
+
+The Dell repeated the eight-workload comparison from 20:19:20 to 20:23:06.
+The build lanes remained locked, JIT was enabled and all 73 process checks
+found zero active compilers. The sibling CPU was at most 0.323 % busy.
+
+| Change | Revision | Median ratio vs. unchanged | Faster rounds |
+|---|---|---:|---:|
+| Avoid redundant deferred-paint clip copies | `2e7492de` | 0.97921× | 2 of 8 |
+| Reuse event-handler lookup keys | `e5144eca` | 0.98796× | 1 of 8 |
+| Avoid scanning removed subtrees for visited links | `56654f06` | 1.00359× | 5 of 8 |
+
+The visited-link experiment scored 1.01231× in the JavaScript ES5 delete
+async phase and 1.01143× in the React Complex DOM delete async phase.
+These focused comparisons recorded five and four faster rounds respectively.
