@@ -853,30 +853,25 @@ impl Document {
     }
 
     fn write_control_value(&mut self, id: NodeId, value: Option<&str>, update_history: bool) {
-        let old = self.control_value(id).map(|s| s.to_string());
+        let previous_dirty = self.control_values.get(&id).map(String::as_str);
+        if previous_dirty == value {
+            return;
+        }
+        let old = self.control_value(id).map(str::to_owned);
         if update_history && self.history.pending.is_some() {
-            let previous_dirty = self.control_values.get(&id);
-            if previous_dirty.map(String::as_str) != value {
-                let default = self.default_control_text(id);
-                let before = previous_dirty.map(String::as_str).unwrap_or(&default);
-                self.history.pending.as_mut().unwrap().text(id, before, value.unwrap_or(&default), Some((previous_dirty.is_some(), value.is_some())));
+            let default = self.default_control_text(id);
+            let before = previous_dirty.unwrap_or(&default);
+            self.history.pending.as_mut().unwrap().text(id, before, value.unwrap_or(&default), Some((previous_dirty.is_some(), value.is_some())));
+        } else if update_history && self.history.has_stacks() {
+            if previous_dirty.is_none() && value.is_some_and(|text| text == self.default_control_text(id)) {
+                self.history.mark_control_dirty(id);
+            } else {
+                self.history.forget_control(id);
             }
         }
         match value {
-            Some(v) => {
-                if self.control_values.get(&id).map(|s| s.as_str()) == Some(v) {
-                    return;
-                }
-                self.control_values.insert(id, v.to_string());
-            }
-            None => {
-                if self.control_values.remove(&id).is_none() {
-                    return;
-                }
-            }
-        }
-        if update_history && self.history.pending.is_none() {
-            self.history.forget_control(id);
+            Some(v) => { self.control_values.insert(id, v.to_owned()); }
+            None => { self.control_values.remove(&id); }
         }
         self.record(Mutation::Attr { node: id, name: "value".into(), old });
     }
