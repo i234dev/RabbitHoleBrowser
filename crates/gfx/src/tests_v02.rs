@@ -537,6 +537,12 @@ fn tiled_images() {
     let p = px(&c, 10, 10);
     assert!(p.r > 200 && p.g < 60, "{p:?}");
     assert_eq!(px(&c, 20, 20), Color::WHITE);
+    // Thousands of tiles still cover the whole area.
+    let one = crate::image::Image::new(1, 1, vec![0, 128, 0, 255]);
+    let mut c = Canvas::new(200, 200);
+    c.draw_image_tiled(&one, Rect::new(0.0, 0.0, 200.0, 200.0), Point::new(0.0, 0.0), (1.0, 1.0), true, true, 1.0);
+    assert_eq!(px(&c, 199, 199), Color::rgb(0, 128, 0));
+    assert_eq!(px(&c, 0, 150), Color::rgb(0, 128, 0));
     // Region draws a sub-rectangle
     let mut c = Canvas::new(10, 10);
     c.draw_image_region(&img, Rect::new(1.0, 0.0, 1.0, 1.0), Rect::new(0.0, 0.0, 10.0, 10.0), 1.0);

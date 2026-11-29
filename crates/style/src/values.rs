@@ -264,20 +264,22 @@ impl Lin {
         }
     }
     fn scale(self, f: f32) -> Lin {
+        // Absent terms stay absent when scaled by an infinity.
+        let m = |v: f32| if v == 0.0 { 0.0 } else { v * f };
         Lin {
-            num: self.num * f,
-            px: self.px * f,
-            em: self.em * f,
-            rem: self.rem * f,
-            percent: self.percent * f,
-            vw: self.vw * f,
-            vh: self.vh * f,
-            vmin: self.vmin * f,
-            vmax: self.vmax * f,
-            ch: self.ch * f,
-            ex: self.ex * f,
-            ic: self.ic * f,
-            lh: self.lh * f,
+            num: m(self.num),
+            px: m(self.px),
+            em: m(self.em),
+            rem: m(self.rem),
+            percent: m(self.percent),
+            vw: m(self.vw),
+            vh: m(self.vh),
+            vmin: m(self.vmin),
+            vmax: m(self.vmax),
+            ch: m(self.ch),
+            ex: m(self.ex),
+            ic: m(self.ic),
+            lh: m(self.lh),
             is_number: self.is_number,
         }
     }
@@ -434,7 +436,9 @@ fn expr_product(comps: &[&[Token]], i: &mut usize, query: AnchorParser) -> Optio
             }
             [Token::Delim('/')] => {
                 *i += 1;
-                let d = expr_unit(comps, i, query)?.is_number().filter(|d| *d != 0.0)?;
+                // Division by zero gives an infinity (or NaN), which the
+                // value's range clamps (CSS Values 4 §10.9).
+                let d = expr_unit(comps, i, query)?.is_number()?;
                 acc = match acc.is_number() {
                     Some(a) => Expr::Leaf(Lin { num: a / d, is_number: true, ..Lin::default() }),
                     None => Expr::Scale(Box::new(acc), 1.0 / d),
@@ -519,12 +523,16 @@ impl LengthValue {
             LengthValue::Lh(v) => Length::Px(v * ctx.lh),
             LengthValue::Auto => Length::Auto,
             LengthValue::Calc(lin) => {
-                if lin.has_percent() && lin.px_part(ctx) != 0.0 {
-                    Length::Calc(lin.px_part(ctx), lin.percent)
+                // Infinite results (`calc(1px / 0)`) clamp to a large
+                // finite length, NaN to zero (CSS Values 4 §10.9).
+                let finite = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(-1e9, 1e9) };
+                let (px, percent) = (finite(lin.px_part(ctx)), finite(lin.percent));
+                if lin.has_percent() && px != 0.0 {
+                    Length::Calc(px, percent)
                 } else if lin.has_percent() {
-                    Length::Percent(lin.percent)
+                    Length::Percent(percent)
                 } else {
-                    Length::Px(lin.px_part(ctx))
+                    Length::Px(px)
                 }
             }
             LengthValue::Tree(e) => {
@@ -874,7 +882,7 @@ fn eval_product(comps: &[&[Token]], i: &mut usize) -> Option<Lin> {
             [Token::Delim('/')] => {
                 *i += 1;
                 let rhs = eval_unit(comps, i)?;
-                if !rhs.is_number || rhs.num == 0.0 {
+                if !rhs.is_number {
                     return None;
                 }
                 acc = acc.scale(1.0 / rhs.num);
@@ -1091,6 +1099,20 @@ pub fn set_current_color(c: Option<Color>) {
 /// The current color while a cascade applies declarations.
 pub fn current_color() -> Option<Color> {
     CURRENT_COLOR.with(|v| v.get())
+}
+
+thread_local! {
+    /// The used color scheme of the element whose declarations are being
+    /// applied is dark (for `light-dark()` images).
+    static SCHEME_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_scheme_dark(dark: bool) {
+    SCHEME_DARK.with(|v| v.set(dark));
+}
+
+pub fn scheme_dark() -> bool {
+    SCHEME_DARK.with(|v| v.get())
 }
 
 /// A color value with `currentcolor` replaced by the current color, when

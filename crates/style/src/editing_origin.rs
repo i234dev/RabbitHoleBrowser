@@ -46,7 +46,7 @@ fn winner(doc: &Document, node: NodeId, cx: &MatchCtx, component: &str) -> Optio
         let ix = cx.scopes.for_scope(Some(root));
         for &i in &ix.host {
             let r = &ix.rules[i];
-            if r.selector.pseudo_element.is_none() && cx.matcher.matches(&r.selector, node) && r.container_matches(doc, node, cx) {
+            if r.selector.pseudo_element.is_none() && cx.matcher.matches_host_rule(&r.selector, node) && r.container_matches(doc, node, cx) {
                 sheet(r, i as u32 + 1, true);
             }
         }

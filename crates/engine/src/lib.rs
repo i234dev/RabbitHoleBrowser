@@ -845,15 +845,22 @@ impl Loader {
         let mut consider = |s: &rabbithole_style::ComputedStyle| {
             let border = s.border_image.as_deref().map(|b| &b.source);
             for image in s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border) {
-                if let rabbithole_style::BackgroundImage::Url(u) = image {
+                image.for_each_url(&mut |u| {
                     if seen.insert(u.clone()) {
                         keys.push(u.clone());
                     }
-                }
+                });
+            }
+            if let Some(image) = s.list_style_image.as_deref().filter(|_| s.display == rabbithole_style::Display::ListItem) {
+                image.for_each_url(&mut |u| {
+                    if seen.insert(u.clone()) {
+                        keys.push(u.clone());
+                    }
+                });
             }
             if let rabbithole_style::Content::Items(items) = &s.content {
                 for it in items {
-                    if let rabbithole_style::ContentItem::Url(u) = it {
+                    if let rabbithole_style::ContentItem::Url(u) | rabbithole_style::ContentItem::ScaledUrl(u, _) = it {
                         if seen.insert(u.clone()) {
                             keys.push(u.clone());
                         }
@@ -2238,7 +2245,11 @@ fn highlight_styles(doc: &Document, styles: &rabbithole_style::StyledTree, incr:
     };
     let mut out = rabbithole_style::highlight::PaintHighlights::default();
     if let Some(sel) = sel {
-        let elements = originating(&mut std::iter::once((sel.start, sel.end)));
+        let mut elements = originating(&mut std::iter::once((sel.start, sel.end)));
+        // Selected replaced elements are tinted with their own style.
+        elements.extend(doc.replaced_in_range(sel.start, sel.end));
+        elements.sort_unstable();
+        elements.dedup();
         out.selection = Some(se.selection_styles(doc, &opts, styles, &elements));
     }
     // Painting order: priority, then registration order (later on top).
@@ -2296,7 +2307,7 @@ enum DiscoveryGroup {
     Mask,
     /// `border-image*` and `border`, which resets it.
     BorderImage,
-    /// `list-style*`: kept only when nothing is left out.
+    /// `list-style*`, for `list-style-image`.
     ListStyle,
 }
 
@@ -2379,6 +2390,8 @@ fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 7]> 
     keep[G::Background as usize] = res[G::Background as usize] || background_attr;
     keep[G::Mask as usize] = res[G::Mask as usize];
     keep[G::BorderImage as usize] = res[G::BorderImage as usize];
+    // (`list-style-image` markers.)
+    keep[G::ListStyle as usize] = res[G::ListStyle as usize];
     // Generated content is looked at for its images and, with web fonts,
     // its characters; it decides whether `::before` / `::after` (and
     // their backgrounds) exist.
@@ -2410,8 +2423,9 @@ fn discovered(doc: &Document, styles: &StyledTree) -> Vec<String> {
         for (n, s) in list.iter().enumerate() {
             let Some(s) = s else { continue };
             let border = s.border_image.as_deref().map(|b| &b.source);
-            let images: Vec<String> = s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border).filter(|i| matches!(i, rabbithole_style::BackgroundImage::Url(_))).map(|i| format!("{i:?}")).collect();
-            let content = if fonts || matches!(&s.content, rabbithole_style::Content::Items(items) if items.iter().any(|i| matches!(i, rabbithole_style::ContentItem::Url(_)))) { format!("{:?}", s.content) } else { String::new() };
+            let list = s.list_style_image.as_deref().filter(|_| s.display == rabbithole_style::Display::ListItem);
+            let images: Vec<String> = s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list).filter(|i| i.has_url()).map(|i| format!("{i:?}")).collect();
+            let content = if fonts || matches!(&s.content, rabbithole_style::Content::Items(items) if items.iter().any(|i| matches!(i, rabbithole_style::ContentItem::Url(_) | rabbithole_style::ContentItem::ScaledUrl(..)))) { format!("{:?}", s.content) } else { String::new() };
             let families = if fonts { format!("{:?}", s.font_family_list) } else { String::new() };
             if !images.is_empty() || !content.is_empty() || !families.is_empty() {
                 out.push(format!("{kind} {n} {images:?} {content} {families}"));

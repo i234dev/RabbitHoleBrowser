@@ -2191,6 +2191,24 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
+    /// Is item `idx` inside an inline element (an unmatched Open before it)?
+    #[cold]
+    fn in_inline_element(&self, idx: usize) -> bool {
+        if idx == MARKER_ITEM || idx >= self.items.len() {
+            return false;
+        }
+        let mut depth = 0usize;
+        for j in (0..idx).rev() {
+            match &self.items[j] {
+                InlineItem::Close => depth += 1,
+                InlineItem::Open { .. } if depth == 0 => return true,
+                InlineItem::Open { .. } => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Inline elements (item indices, outermost first) enclosing item `idx`
     /// that have a `unicode-bidi` other than `normal`.
     fn bidi_chain(&self, idx: usize) -> Vec<usize> {
@@ -2249,6 +2267,11 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let ltr_runs = base_rtl && {
             let has_l = self.cur.frags.iter().any(|f| classes(f, &|c| c == BidiClass::L));
             (self.cur.frags.len() > 1 && has_l)
+                // Left-to-right text with neutrals after its last letter at
+                // the end of the paragraph: those go right to left ("abc."
+                // reads ".abc"). (Levels are resolved per line: elsewhere the
+                // paragraph's letters after the line would hold them.)
+                || (has_l && self.final_flush && self.cur.frags.iter().any(|f| matches!(&f.kind, PFKind::Text { text, .. } if ltr_text_outer_neutrals(text).1)))
                 || (!has_l
                     && self.cur.frags.iter().any(|f| classes(f, &|c| matches!(c, BidiClass::EN | BidiClass::AN)))
                     && self.cur.frags.iter().any(|f| classes(f, &|c| !matches!(c, BidiClass::EN | BidiClass::AN))))
@@ -2903,7 +2926,15 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     let flip = |v: f32| if line_over_bottom { -v } else { v };
                     let group = if groups.is_empty() { None } else { self.in_inline.get(*item).and_then(|g| groups.iter().find(|x| x.0 == *g)).copied() };
                     let (mut mode, mut rel) = (0, 0.0);
-                    let shift = match (group, style.vertical_align) {
+                    // `vertical-align` (not inherited) moves text inside an
+                    // inline element; text of the block itself (whose style
+                    // it shares) stays on the baseline.
+                    let va = match style.vertical_align {
+                        VerticalAlign::Baseline => VerticalAlign::Baseline,
+                        v if self.in_inline_element(*item) => v,
+                        _ => VerticalAlign::Baseline,
+                    };
+                    let shift = match (group, va) {
                         (Some((_, gmode, raise, _, _, cg)), _) => {
                             mode = gmode;
                             rel = c - cg;
@@ -3020,6 +3051,11 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 extra_h = extra_h.max(fm.above + fm.below);
             }
             fms.push(fm);
+        }
+        // Backgrounds in tree order: an inline element's under those of the
+        // elements inside it (which close, and push theirs, first).
+        if self.cur.bg.windows(2).any(|w| w[0].item > w[1].item) {
+            self.cur.bg.sort_by_key(|bg| bg.item);
         }
         for bg in &self.cur.bg {
             let style = self.style(bg.item).clone();

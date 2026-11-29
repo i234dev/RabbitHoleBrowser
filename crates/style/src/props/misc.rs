@@ -644,7 +644,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             style.container_inline = inline;
             note_container(inline);
         }
-        "list-style-image" | "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
+        "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
         | "scroll-padding-top" | "scroll-margin-bottom" | "scroll-margin-left" | "scroll-margin-right" | "scrollbar-width"
         | "scrollbar-color" | "scrollbar-gutter" | "column-gap-x"
         | "caret-color"

@@ -75,6 +75,17 @@ pub(crate) fn needs_bidi(text: &str) -> bool {
     text.chars().any(|c| (c as u32) >= 0x590 && matches!(class(c), R | AL | AN | RLE | RLO | LRE | LRO | RLI | LRI | FSI | PDF | PDI))
 }
 
+/// Does left-to-right text hold something other than whitespace before
+/// its first (`.0`) or after its last (`.1`) left-to-right letter? At the
+/// start or end of a right-to-left paragraph those characters do not join
+/// the letters' run.
+pub(crate) fn ltr_text_outer_neutrals(text: &str) -> (bool, bool) {
+    let (Some(a), Some(b)) = (text.chars().position(|c| class(c) == L), text.chars().rev().position(|c| class(c) == L)) else { return (false, false) };
+    let n = text.chars().count();
+    let neutral = |c: char| !matches!(class(c), WS | S | B | BN);
+    (text.chars().take(a).any(neutral), text.chars().skip(n - b).any(neutral))
+}
+
 /// P2/P3: the direction of the first strong character (skipping isolates);
 /// `None` when there is none.
 pub(crate) fn first_strong(chars: &[char]) -> Option<bool> {
@@ -536,6 +547,14 @@ mod tests {
         let lv = resolve_levels(&s, 0);
         assert_eq!(&lv[1..4], &[1, 1, 1]);
         assert_eq!(visual_order(&[0, 1, 1, 1, 0]), vec![0, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn outer_neutrals_of_ltr_text() {
+        assert_eq!(ltr_text_outer_neutrals("abc."), (false, true));
+        assert_eq!(ltr_text_outer_neutrals("(abc"), (true, false));
+        assert_eq!(ltr_text_outer_neutrals(" abc, def "), (false, false));
+        assert_eq!(ltr_text_outer_neutrals("..."), (false, false));
     }
 
     #[test]

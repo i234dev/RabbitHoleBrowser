@@ -954,6 +954,44 @@ impl Canvas {
             end_y = area.bottom();
         }
         let max_tiles = 4096;
+        // Many small tiles (a 1x1 image over a large box): draw blocks of
+        // tiles copied once into a larger image instead.
+        let (nx, ny) = (((end_x - start_x) / tile.0).ceil().max(1.0), ((end_y - start_y) / tile.1).ceil().max(1.0));
+        let block;
+        let (image, src, tile) = if nx * ny > max_tiles as f32 && !image.is_animated() {
+            let kx = (nx / 48.0).ceil().max(1.0) as u32;
+            let ky = (ny / 48.0).ceil().max(1.0) as u32;
+            let (w, h) = (image.width, image.height);
+            if (w as u64 * kx as u64) * (h as u64 * ky as u64) <= 4 << 20 {
+                let px = image.pixels();
+                let (bw, bh) = (w * kx, h * ky);
+                let mut rgba = Vec::with_capacity(bw as usize * bh as usize * 4);
+                for y in 0..bh {
+                    let row = &px[((y % h) * w * 4) as usize..((y % h + 1) * w * 4) as usize];
+                    for _ in 0..kx {
+                        rgba.extend_from_slice(row);
+                    }
+                }
+                block = Image::new(bw, bh, rgba);
+                (&block, Rect::new(0.0, 0.0, bw as f32, bh as f32), (tile.0 * kx as f32, tile.1 * ky as f32))
+            } else {
+                (image, src, tile)
+            }
+        } else {
+            (image, src, tile)
+        };
+        if repeat_x {
+            end_x = area.right();
+        }
+        if repeat_y {
+            end_y = area.bottom();
+        }
+        if !repeat_x {
+            end_x = start_x + tile.0;
+        }
+        if !repeat_y {
+            end_y = start_y + tile.1;
+        }
         let mut count = 0;
         let mut y = start_y;
         while y < end_y && count < max_tiles {

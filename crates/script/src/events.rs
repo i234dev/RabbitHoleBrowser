@@ -1914,8 +1914,13 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if pre.kind == Activation::Reset {
                 let _ = realm.invoke(fw, "reset", &[]);
             } else if n.doc == 0 {
-                let r = dispatch(realm, TargetKey::Node(NodeRef::main(f)), "submit", EventInit::simple(true, true), true);
-                if !r.default_prevented {
+                let form = NodeRef::main(f);
+                if !begin_submission_events(form) {
+                    return;
+                }
+                let go = prepare_submission(realm, form, Some(n.node)) && !dispatch(realm, TargetKey::Node(form), "submit", EventInit::simple(true, true), true).default_prevented;
+                end_submission_events(form);
+                if go {
                     with_env(|env| env.submit_form(f, Some(n.node)));
                 }
             }
@@ -1982,6 +1987,66 @@ fn dispatch_composed(realm: &mut Realm, key: TargetKey, ty: &str, init: EventIni
 
 /// The form owner of a form-associated element: its `form` attribute's
 /// target, else its nearest form ancestor.
+thread_local! {
+    /// Forms firing submission events (`invalid`, `submit`): a submission
+    /// started from their handlers does nothing (HTML "firing submission
+    /// events" flag).
+    static FIRING_SUBMISSION: std::cell::RefCell<Vec<(u32, NodeId)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Set the form's firing-submission-events flag; false when it is set.
+pub(crate) fn begin_submission_events(form: NodeRef) -> bool {
+    FIRING_SUBMISSION.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.contains(&(form.doc, form.node)) {
+            return false;
+        }
+        f.push((form.doc, form.node));
+        true
+    })
+}
+
+pub(crate) fn end_submission_events(form: NodeRef) {
+    FIRING_SUBMISSION.with(|f| f.borrow_mut().retain(|&e| e != (form.doc, form.node)));
+}
+
+/// The start of form submission from a submit button or `requestSubmit()`
+/// (HTML "submit" steps 6.2-6.4): every control of the form gets its user
+/// validity set, then, unless the form or submitter opts out, interactive
+/// validation fires `invalid` at the invalid controls and stops the
+/// submission when there are any. Returns whether to continue.
+pub(crate) fn prepare_submission(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) -> bool {
+    let (controls, novalidate) = with_doc(form.doc, |doc| {
+        let root = doc.tree_root(form.node);
+        let controls: Vec<NodeId> = doc
+            .descendants(root)
+            .filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea" | "button")) && form_owner(doc, d) == Some(form.node))
+            .collect();
+        let novalidate = doc.attr(form.node, "novalidate").is_some() || submitter.is_some_and(|s| doc.attr(s, "formnovalidate").is_some());
+        (controls, novalidate)
+    });
+    let mut changed = false;
+    with_doc(form.doc, |doc| {
+        for &c in &controls {
+            if doc.attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR).is_none() {
+                doc.set_attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR, Some(""));
+                changed = true;
+            }
+        }
+    });
+    if changed && form.doc == 0 {
+        mark_dirty();
+    }
+    if novalidate {
+        return true;
+    }
+    let invalid: Vec<NodeId> = with_doc(form.doc, |doc| controls.iter().copied().filter(|&c| rabbithole_css::selector::control_is_invalid(doc, c)).collect());
+    for &c in &invalid {
+        dispatch(realm, TargetKey::Node(NodeRef { doc: form.doc, node: c }), "invalid", EventInit::simple(false, true), true);
+    }
+    invalid.is_empty()
+}
+
 fn form_owner(doc: &Document, n: NodeId) -> Option<NodeId> {
     if let Some(id) = doc.attr(n, "form") {
         let root = doc.tree_root(n);

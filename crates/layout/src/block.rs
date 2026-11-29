@@ -1040,7 +1040,7 @@ impl<'a> Layouter<'a> {
             Some(e) if matches!(b.formatting, Formatting::Table) || b.kind == BoxKind::TableCell => e.max(content_h),
             Some(e) => e,
             // Size containment: laid out as if empty.
-            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline => style.contain_intrinsic_height.unwrap_or(0.0),
+            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline && crate::intrinsic::size_containment_applies(&style) => style.contain_intrinsic_height.unwrap_or(0.0),
             None => content_h,
         };
         // The ratio-dependent automatic block size still has a content
@@ -1063,7 +1063,7 @@ impl<'a> Layouter<'a> {
             }
             // So is an empty list item with an outside marker: the marker
             // makes a line box.
-            if h < 0.5 && b.marker_text.is_some() && b.lines.is_empty() && style.list_style_position == rabbithole_style::ListStylePosition::Outside && !b.children.iter().any(|c| c.is_in_flow()) {
+            if h < 0.5 && (b.marker_text.is_some() || b.marker_image.is_some()) && b.lines.is_empty() && style.list_style_position == rabbithole_style::ListStylePosition::Outside && !b.children.iter().any(|c| c.is_in_flow()) {
                 let font = self.font_for(&style);
                 h = style.line_height.unwrap_or_else(|| self.ctx.fonts.normal_line_height(font, style.font_size));
             }
@@ -2514,6 +2514,9 @@ impl<'a> Layouter<'a> {
         // The marker of a previous layout must not place this one (the
         // first baseline of a box without lines is its marker's).
         b.marker = None;
+        if let Some(img) = b.marker_image.clone() {
+            return self.place_image_marker(b, img);
+        }
         let text = match &b.marker_text {
             Some(t) => t.clone(),
             None => return,
@@ -2545,7 +2548,26 @@ impl<'a> Layouter<'a> {
             x: line_x - width - gap,
             baseline,
             width,
+            image: None,
+            height: 0.0,
         });
+    }
+
+    /// An outside `list-style-image` marker: the image at its natural size
+    /// before the first line, its bottom on the first baseline.
+    fn place_image_marker(&mut self, b: &mut LayoutBox, img: std::sync::Arc<rabbithole_gfx::Image>) {
+        let style = b.style.clone();
+        let font = self.font_for(&style);
+        let size = style.font_size;
+        let (w, h) = img.natural_size();
+        let baseline = b.first_baseline().unwrap_or_else(|| {
+            let m = self.ctx.fonts.line_metrics(font, size);
+            let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
+            b.content_rect.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent
+        });
+        let gap = size * 0.45;
+        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or(b.content_rect.x);
+        b.marker = Some(Marker { text: std::rc::Rc::from(""), font, size, color: style.color, x: line_x - w - gap, baseline, width: w, image: Some(img), height: h });
     }
 }
 

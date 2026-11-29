@@ -373,8 +373,15 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             }
         }
         "order" => {
-            if let Some(n) = values::number(c0) {
-                style.order = n as i32;
+            // An <integer>: a literal number with a fraction is invalid;
+            // calculations round.
+            match c0 {
+                [Token::Number(n)] if n.fract() != 0.0 => {}
+                _ => {
+                    if let Some(n) = values::number(c0) {
+                        style.order = n.round() as i32;
+                    }
+                }
             }
         }
         "gap" => {

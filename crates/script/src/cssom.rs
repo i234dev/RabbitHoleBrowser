@@ -1004,7 +1004,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             Position::Sticky => "sticky",
         }
         .to_string(),
-        "visibility" => if s.visibility == rabbithole_style::Visibility::Hidden { "hidden".into() } else { "visible".into() },
+        "visibility" => if s.visibility_collapse { "collapse".into() } else if s.visibility == rabbithole_style::Visibility::Hidden { "hidden".into() } else { "visible".into() },
         "opacity" => format!("{}", s.opacity),
         "color" => s.color_components.as_ref().map_or_else(|| color_css(s.color), |c| c.to_css()),
         "background-color" => s.background_color_components.as_ref().map_or_else(|| color_css(s.background_color), |c| c.to_css()),
