@@ -38,6 +38,11 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
     });
     crate::shadow::on_attribute(n, &name, old.clone(), value);
     crate::media::note_attribute(n, &name);
+    if let Some(ty) = name.strip_prefix("on") {
+        // A new content attribute value replaces the compiled (or
+        // deactivated) handler.
+        state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
+    }
     node::record_attribute(realm, n, &name, old);
     if n.doc == 0 {
         mark_dirty();
