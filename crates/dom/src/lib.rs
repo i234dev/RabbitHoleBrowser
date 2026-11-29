@@ -1173,7 +1173,7 @@ impl Document {
             return None;
         }
         let r = self.tree_root(id);
-        self.is_shadow_root(r).then_some(r)
+        (r != Self::ROOT && self.is_shadow_root(r)).then_some(r)
     }
 
     /// Parent in the shadow-including tree: a shadow root's parent is its
@@ -1214,6 +1214,10 @@ impl Document {
     pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
         let parent = self.nodes[id].parent?;
         let root = self.shadow_root(parent)?;
+        self.assigned_slot_in(id, root)
+    }
+
+    fn assigned_slot_in(&self, id: NodeId, root: NodeId) -> Option<NodeId> {
         if !self.is_slottable(id) {
             return None;
         }
@@ -1223,7 +1227,13 @@ impl Document {
     /// Nodes assigned to `slot` (empty when it is not in a shadow tree or
     /// is not the first slot of its name).
     pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
-        let Some(root) = self.containing_shadow_root(slot) else { return Vec::new() };
+        if self.shadow_hosts.is_empty() {
+            return Vec::new();
+        }
+        let root = self.tree_root(slot);
+        if root == Self::ROOT {
+            return Vec::new();
+        }
         let Some(host) = self.shadow_host(root) else { return Vec::new() };
         let name = self.attr(slot, "name").unwrap_or("");
         if self.find_slot(root, name) != Some(slot) {
@@ -1240,7 +1250,7 @@ impl Document {
             if let Some(root) = self.shadow_root(id) {
                 return self.children(root).collect();
             }
-            if self.is_element(id, "slot") && self.containing_shadow_root(id).is_some() {
+            if self.is_element(id, "slot") {
                 let assigned = self.assigned_nodes(id);
                 if !assigned.is_empty() {
                     return assigned;
@@ -1276,11 +1286,15 @@ impl Document {
         if self.shadow_roots.is_empty() {
             return Some(parent);
         }
-        if self.shadow_roots.contains_key(&parent) {
-            return self.assigned_slot(id);
+        if let Some(root) = self.shadow_root(parent) {
+            return self.assigned_slot_in(id, root);
         }
-        if let Some(h) = self.shadow_host(parent) {
-            return Some(h);
+        // Shadow roots are parentless in the raw tree. Ordinary parents
+        // and the document node can skip the reverse-map lookup.
+        if parent != Self::ROOT && self.nodes[parent].parent.is_none() {
+            if let Some(h) = self.shadow_host(parent) {
+                return Some(h);
+            }
         }
         Some(parent)
     }
@@ -1295,9 +1309,10 @@ impl Document {
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
             out.push(n);
-            let kids: Vec<NodeId> = self.children(n).collect();
-            for &k in kids.iter().rev() {
+            let mut child = self.nodes[n].last_child;
+            while let Some(k) = child {
                 stack.push(k);
+                child = self.nodes[k].prev_sibling;
             }
             if let Some(r) = self.shadow_root(n) {
                 stack.push(r);
@@ -1845,8 +1860,14 @@ mod tests {
         assert_eq!(d.flat_children(s_title), vec![title]);
         assert_eq!(d.flat_parent(title), Some(s_title));
         assert_eq!(d.flat_parent(header), Some(host));
+        assert_eq!(d.flat_parent(s_title), Some(header));
+        assert_eq!(d.containing_shadow_root(title), None);
         assert_eq!(d.flat_parent(unassigned), None);
         assert!(d.is_shadow_including_inclusive_ancestor(html, s_title));
+        assert_eq!(
+            d.shadow_including_descendants(host),
+            vec![host, root, header, s_title, s_default, fallback, title, text, unassigned],
+        );
         // With nothing assigned, a slot renders its fallback content.
         d.detach(text);
         assert_eq!(d.flat_children(s_default), vec![fallback]);
