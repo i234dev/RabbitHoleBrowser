@@ -398,6 +398,9 @@ fn d_create_text_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
 }
 
 fn d_create_cdata_section(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, d_create_cdata_section) {
+        return r;
+    }
     let d = this_doc(realm, &this)?;
     if args.is_empty() {
         return Err(realm.throw_type_error("Failed to execute 'createCDATASection' on 'Document': 1 argument required, but only 0 present."));
@@ -489,6 +492,9 @@ fn d_create_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
 }
 
 fn d_create_attribute(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, d_create_attribute) {
+        return r;
+    }
     let _ = this_doc(realm, &this)?;
     let name = arg_str(realm, args, 0)?.to_ascii_lowercase();
     let a = object_from(realm, vec![("name", Value::str(&name)), ("value", Value::str("")), ("nodeName", Value::str(&name)), ("nodeValue", Value::str("")), ("specified", Value::Bool(true))]);

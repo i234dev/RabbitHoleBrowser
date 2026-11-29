@@ -14,6 +14,8 @@
   // Nodes of every realm of the agent (same-origin frames), not only this one's.
   const nodeKind = N.nodeKind;
   const isNode = (v) => nodeKind(v) !== 0 || v instanceof g.Node;
+  // A Range of another realm of the agent.
+  const isForeignRange = (v) => v !== null && typeof v === 'object' && Object.prototype.toString.call(v) === '[object Range]';
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -857,13 +859,13 @@
     }
     addRange(range) {
       selArgs(arguments, 1, 'addRange');
-      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (!(range instanceof Range || isForeignRange(range))) throw new TypeError("Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.");
       if (!inDoc(this[S], range.startContainer) || selRange(this[S])) return;
       setSel(this[S], range, false);
     }
     removeRange(range) {
       selArgs(arguments, 1, 'removeRange');
-      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (!(range instanceof Range || isForeignRange(range))) throw new TypeError("Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.");
       if (selRange(this[S]) !== range) throw domError("Failed to execute 'removeRange' on 'Selection': The given range isn't in document.", 'NotFoundError');
       setSel(this[S], null);
     }

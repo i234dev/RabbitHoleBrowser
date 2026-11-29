@@ -792,7 +792,14 @@ impl HostEnv for EngineEnv<'_> {
             anc.script.dom_dirty = true;
             return Some(&mut anc.doc);
         }
-        let child = crate::frames::find_frame_page_mut(self.page, id)?;
+        let own = self.page.frame_id;
+        let child = if crate::frames::find_frame_page_mut(self.page, id).is_some() {
+            crate::frames::find_frame_page_mut(self.page, id)?
+        } else {
+            // A frame below this document running detached right now (its
+            // realm shares the agent of the script calling here).
+            crate::frames::detached_page(id).filter(|p| p.frame_id != own)?
+        };
         if crate::frames::page_origin(child) != origin {
             return None;
         }
@@ -955,6 +962,9 @@ impl HostEnv for EngineEnv<'_> {
             if !ran {
                 return false;
             }
+            // Restyle the frame (and start the loads its script requested)
+            // on this document's next sync.
+            let _ = crate::frames::find_frame_page_mut(self.page, frame);
             nav = started;
         }
         if let Some(url) = nav {

@@ -52,6 +52,33 @@ thread_local! {
     static ANCESTORS: std::cell::RefCell<Vec<*mut Page>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Child pages detached from their owner while they run (see
+    /// [`Engine::with_child`]), innermost last: a realm sharing the agent
+    /// of such a page reaches its document here.
+    static DETACHED: std::cell::RefCell<Vec<*mut Page>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A page detached while it runs (or a frame below one) with frame id `id`.
+///
+/// # Safety
+/// As for [`ancestor_page`]: the pointers are live while their page runs
+/// detached; the returned borrow is used within the current host call.
+pub(crate) fn detached_page(id: u64) -> Option<&'static mut Page> {
+    let pages: Vec<*mut Page> = DETACHED.with(|d| d.borrow().iter().rev().copied().collect());
+    for p in pages {
+        // SAFETY: see above.
+        let page = unsafe { &mut *p };
+        if page.frame_id == id {
+            return Some(page);
+        }
+        if let Some(found) = find_frame_page_mut(page, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Keeps a page on the ancestor stack while one of its child frames runs.
 pub(crate) struct AncestorGuard;
 
@@ -321,6 +348,16 @@ impl Engine {
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         let r = {
             let _g = AncestorGuard::push(page);
+            DETACHED.with(|d| d.borrow_mut().push(&mut *child as *mut Page));
+            struct Pop;
+            impl Drop for Pop {
+                fn drop(&mut self) {
+                    DETACHED.with(|d| {
+                        d.borrow_mut().pop();
+                    });
+                }
+            }
+            let _p = Pop;
             f(&mut child)
         };
         if let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) {

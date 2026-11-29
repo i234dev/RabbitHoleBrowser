@@ -252,6 +252,11 @@ fn loc_reload(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
     }
     // A reload is never a fragment navigation, even with a fragment.
     let u = current_url();
+    // Reloading an about:blank document (an iframe's initial one, whose
+    // own navigation may still be pending, e.g. lazy loading) leaves it.
+    if u.scheme == "about" && u.path == "blank" {
+        return Ok(Value::Undefined);
+    }
     with_env(|env| env.navigate(u, true));
     Ok(Value::Undefined)
 }
