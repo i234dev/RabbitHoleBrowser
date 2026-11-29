@@ -23,6 +23,29 @@ impl Clone for History {
 }
 
 impl History {
+    pub(super) fn has_stacks(&self) -> bool {
+        self.stacks.is_some()
+    }
+
+    // Assigning a pristine control's current value still sets its dirty
+    // flag. The adjacent undo/redo steps must agree with that state.
+    pub(super) fn mark_control_dirty(&mut self, host: NodeId) {
+        let Some(stacks) = &mut self.stacks else { return };
+        for (stack, redo) in [(&mut stacks.undo, false), (&mut stacks.redo, true)] {
+            let change = stack.iter_mut().rev().filter(|entry| entry.host == host).find_map(|entry| {
+                let same_control = |change: &&mut Change| matches!(change, Change::Control { node, .. } if *node == host);
+                if redo {
+                    entry.changes.iter_mut().find(same_control)
+                } else {
+                    entry.changes.iter_mut().rev().find(same_control)
+                }
+            });
+            if let Some(Change::Control { was_dirty, is_dirty, .. }) = change {
+                *(if redo { was_dirty } else { is_dirty }) = true;
+            }
+        }
+    }
+
     pub(super) fn forget_control(&mut self, host: NodeId) {
         if let Some(stacks) = &mut self.stacks {
             stacks.undo.retain(|entry| entry.host != host);
@@ -814,6 +837,23 @@ mod tests {
         doc.set_control_value(first, Some("script"));
         assert!(!doc.can_replay_edit(first, false));
         assert_eq!(doc.control_value(second), Some("script"));
+    }
+
+    #[test]
+    fn assigning_the_original_value_after_undo_preserves_redo_and_dirty_state() {
+        let mut doc = Document::new();
+        let control = doc.create_element("input", vec![("value".into(), "initial".into())]);
+        doc.append_child(Document::ROOT, control);
+        assert!(doc.begin_edit(control, true));
+        doc.set_control_value(control, Some("typed"));
+        doc.end_edit();
+        assert!(doc.replay_edit(control, false));
+        doc.set_control_value(control, Some("initial"));
+        assert!(doc.replay_edit(control, true));
+        assert_eq!(doc.control_value(control), Some("typed"));
+        assert!(doc.replay_edit(control, false));
+        doc.set_attr(control, "value", Some("new default"));
+        assert_eq!(doc.control_value(control), Some("initial"));
     }
 
     #[test]
