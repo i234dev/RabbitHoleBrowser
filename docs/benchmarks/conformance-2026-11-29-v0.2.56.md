@@ -52,3 +52,14 @@ validation logs. [CI run 46272405278](https://github.com/i234dev/RabbitHoleBrows
 All seven CI archive digests matched the workflow metadata. The downloaded
 Linux executable reported 0.2.56 through `--version` and `about:home`. The
 Windows executable's import table showed zero separate C runtime imports.
+
+## Release preparation repeat
+
+On 29 November 2026, revision `35e603785f6716dc1d4d3e24808f6804ab75b12a`
+repeated the pinned test262, WebAssembly and HTML suites on the Dell with
+Rust 1.99.1 and the Cargo `ci` profile. The test262 interpreter and
+forced-JIT runs reported 46,060 of 46,064 eligible cases, with 7,614
+skipped and zero changes against the recorded baseline in either mode.
+The full WebAssembly spec suite passed 66,757 of 66,757. HTML tree
+construction passed 1,939 of 1,939 parser cases and six of six scripted
+cases.

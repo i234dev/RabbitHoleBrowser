@@ -1,17 +1,17 @@
 {
-  "browser_version": "0.2.55",
-  "source_revision_before_documentation_commit": "64335c1b3bd308801265c3679e0a72da33408467",
-  "binary": "CI artifact browser-ubuntu-latest-64335c1b3bd308801265c3679e0a72da33408467 (run 46221507241)",
-  "profile": "ci",
+  "browser_version": "0.2.56",
+  "source_revision_before_documentation_commit": "35e603785f6716dc1d4d3e24808f6804ab75b12a",
+  "binary": "CI artifact browser-ubuntu-latest-35e603785f6716dc1d4d3e24808f6804ab75b12a (run 46306126513)",
+  "profile": "release",
   "jit": "on (default)",
+  "binary_sha256": "bfda420bb1b0e9d26bbd785fad1c90c89656912f69c90e07fad5a48ed8a323a1",
+  "performance_measurement": false,
   "viewport_css_px": [
     1100,
     780
   ],
-  "captured_utc": "2026-11-29T04:03:35+00:00",
-  "binary_sha256": "f09b93c73e2c141560a2a1d98896096830582372781ee9fc0764b5cba0318a01",
-  "png_sha256": "f7aec8d5d75174223b1dd55fb467125a121763e5f5bf4b029260fc0954408048",
-  "performance_measurement": false,
-  "scope": "Internal about:home screenshot from the browser CLI. Compatibility/performance rows retain their own measurement source and date; this capture is not a fresh benchmark.",
-  "root_visual_review": "v0.2.55 badge; test262 46,017/46,064 dated 2026-11-18; CSS 16,853/19,627 dated 2026-11-28 (0.2.55 measurement); DOM 62,903/65,775 and WPT 1,943,677/2,118,802 dated 2026-11-27 (0.2.50 measurements); no clipping of header/table at viewport width."
+  "captured_utc": "2026-11-29T20:38:46+00:00",
+  "scope": "Internal about:home screenshot. The compatibility and performance rows retain their recorded sources and dates.",
+  "visual_review": "0.2.56 badge and readable table header; CSS 17,066/19,627, DOM 64,583/65,775 and WPT 1,948,419/2,119,767 in the visible area, dated 29 November 2026.",
+  "png_sha256": "8e4cc9031fc69d49004c028a50055cac130d7354650c53c9d0851d880452c40f"
 }

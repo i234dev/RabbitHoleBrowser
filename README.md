@@ -13,9 +13,10 @@ It can be used three ways:
 
 ![about:home rendered by RabbitHole](docs/about-home.png)
 
-![Wikipedia rendered by RabbitHole](docs/wikipedia.png)
+![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
 
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
+[Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Capture details](docs/wikipedia.capture.json)
 
 ## Status (v0.2.56)
 
