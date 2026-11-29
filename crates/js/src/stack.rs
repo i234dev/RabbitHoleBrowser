@@ -25,9 +25,12 @@ pub fn current_sp() -> usize {
 
 /// Bounds `(low, high)` of the current thread's stack, if the platform
 /// can tell.
-#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+))]
 pub fn thread_stack_bounds() -> Option<(usize, usize)> {
-    // pthread_attr_t is 56 (x86_64) / 64 (aarch64) bytes; over-allocate.
+    // The size of pthread_attr_t varies across libc implementations.
     #[repr(C, align(16))]
     struct Attr([u8; 256]);
     extern "C" {
@@ -81,7 +84,12 @@ pub fn thread_stack_bounds() -> Option<(usize, usize)> {
     }
 }
 
-#[cfg(not(any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "android",
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+    target_os = "windows",
+    target_os = "macos"
+)))]
 pub fn thread_stack_bounds() -> Option<(usize, usize)> {
     None
 }
