@@ -1278,6 +1278,9 @@ impl TreeBuilder {
                         return;
                     }
                     if self.el(node).0.to_ascii_lowercase() == name {
+                        if name == "script" && self.scripting && !self.fragment && self.is_ns(node, Namespace::Svg) {
+                            self.doc.remember_parsed_svg_script_text(node);
+                        }
                         self.pop_until_node(node);
                         return;
                     }
