@@ -195,6 +195,11 @@ pub trait HostEnv {
     fn frame_id(&self) -> u64 {
         0
     }
+    /// Does this document still have its browsing context? (False once
+    /// its frame element left the parent's document.)
+    fn has_browsing_context(&self) -> bool {
+        true
+    }
     /// Parent frame of frame `id` (None for a top-level window).
     fn frame_parent(&self, _id: u64) -> Option<u64> {
         None

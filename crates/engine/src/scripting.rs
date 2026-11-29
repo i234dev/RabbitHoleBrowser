@@ -297,7 +297,11 @@ impl HostEnv for EngineEnv<'_> {
         let doc = &self.page.doc;
         if let Some(head) = doc.head() {
             if let Some(b) = doc.children(head).find(|&c| doc.is_element(c, "base") && doc.attr(c, "href").is_some()) {
-                if let Some(u) = doc.attr(b, "href").and_then(|h| self.page.url.join(h.trim())) {
+                // (An about:blank or srcdoc document resolves it against its
+                // fallback base URL, its creator's; data: and javascript:
+                // base URLs are ignored.)
+                let fallback = if self.page.url.scheme == "about" { &self.page.base_url } else { &self.page.url };
+                if let Some(u) = doc.attr(b, "href").and_then(|h| fallback.join(h.trim())).filter(|u| !matches!(u.scheme.as_str(), "data" | "javascript")) {
                     return u;
                 }
             }
@@ -709,6 +713,18 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_id(&self) -> u64 {
         self.page.frame_id
     }
+    fn has_browsing_context(&self) -> bool {
+        if self.page.frame_depth == 0 {
+            return true;
+        }
+        let Some(&parent) = crate::frames::ancestors().first() else { return true };
+        // SAFETY: see `frames::ancestor_page`; only read here.
+        let parent = unsafe { &*parent };
+        match parent.frames.children.iter().find(|c| c.id == self.page.frame_id) {
+            Some(c) => parent.doc.is_connected(c.node),
+            None => true,
+        }
+    }
     fn frame_parent(&self, id: u64) -> Option<u64> {
         self.engine.frames.borrow().parent(id)
     }
@@ -900,27 +916,54 @@ impl HostEnv for EngineEnv<'_> {
         if frame == self.page.frame_id {
             return false;
         }
+        // A navigation the frame's realm starts from another frame's script
+        // (`frame.contentWindow.location.href = ...`) is a navigation of
+        // that frame, as through `navigate_frame`.
+        fn own_navigation(page: &mut Page, before: bool) -> Option<Url> {
+            if before {
+                return None;
+            }
+            page.script.pending_navigation.take().map(|n| n.request.url)
+        }
+        let nav;
         if let Some(anc) = crate::frames::ancestor_page(frame) {
             if !holds(anc) {
                 return false;
             }
-            let mut env = EngineEnv { engine: self.engine, page: anc };
-            f(&mut env);
-            return true;
-        }
-        let mut ran = false;
-        let engine = self.engine;
-        engine.with_frame(self.page, frame, &mut |child| {
-            if holds(child) {
-                {
-                    let mut env = EngineEnv { engine, page: child };
-                    f(&mut env);
-                }
-                child.script.dom_dirty = true;
-                ran = true;
+            let before = anc.script.pending_navigation.is_some();
+            {
+                let mut env = EngineEnv { engine: self.engine, page: anc };
+                f(&mut env);
             }
-        });
-        ran
+            nav = own_navigation(anc, before);
+        } else {
+            let mut ran = false;
+            let mut started = None;
+            let engine = self.engine;
+            engine.with_frame(self.page, frame, &mut |child| {
+                if holds(child) {
+                    let before = child.script.pending_navigation.is_some();
+                    {
+                        let mut env = EngineEnv { engine, page: child };
+                        f(&mut env);
+                    }
+                    child.script.dom_dirty = true;
+                    started = own_navigation(child, before);
+                    ran = true;
+                }
+            });
+            if !ran {
+                return false;
+            }
+            nav = started;
+        }
+        if let Some(url) = nav {
+            if !self.engine.replace_pending_frame_navigation(self.page, frame, &url) {
+                self.engine.frames.borrow_mut().navigations.push((frame, url));
+                crate::frames::set_mail_pending();
+            }
+        }
+        true
     }
     fn document_load_complete(&mut self) {
         self.page.script.load_complete = true;

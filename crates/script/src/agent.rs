@@ -207,6 +207,21 @@ fn around_foreign_native(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> 
     }
 }
 
+/// Is the document of realm `index` fully active (still the document of
+/// a frame whose element is in its parent's document)?
+pub(crate) fn realm_fully_active(realm: &Realm, index: u16) -> bool {
+    let Some(e) = table(realm).and_then(|t| t.entries.get(index as usize)).and_then(Option::as_ref) else { return true };
+    if !e.attached {
+        return false;
+    }
+    let frame = e.frame;
+    if frame == active().frame {
+        crate::env::with_env(|env| env.has_browsing_context())
+    } else {
+        crate::env::with_env(|env| env.frame_fully_active(frame))
+    }
+}
+
 /// Is `serial` the realm of an attached document in the running agent?
 pub(crate) fn realm_attached(realm: &Realm, serial: u64) -> bool {
     table(realm).is_some_and(|t| t.entries.iter().flatten().any(|e| e.serial == serial && e.attached))
@@ -260,6 +275,9 @@ impl HostEnv for DetachedEnv<'_> {
     }
     fn frame_id(&self) -> u64 {
         u64::MAX
+    }
+    fn has_browsing_context(&self) -> bool {
+        false
     }
     fn frame_exists(&self, _id: u64) -> bool {
         false
@@ -371,8 +389,31 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
 /// document (one wrapper per node in the agent; see `owner_of`).
 pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
     let Some(count) = table(realm).map(|t| t.entries.len()) else { return };
+    // A node keeps the realm it was created in: one moving to a document of
+    // another realm before any script saw it gets its wrapper (from its
+    // creation realm) now.
+    for &(from, to) in moves {
+        let (Some((src, src_ref)), Some((dst, _))) = (owner_of(realm, from), owner_of(realm, to)) else { continue };
+        if src == dst {
+            continue;
+        }
+        let wrapped = table(realm).and_then(|t| t.entries[src].as_ref()).is_none_or(|e| e.state.try_borrow().map_or(true, |st| st.wrappers.contains_key(&src_ref)));
+        if !wrapped {
+            realm.in_realm(src as u16, |r| {
+                crate::host::wrap(r, src_ref);
+            });
+        }
+    }
     for &(from, to) in moves {
         let Some((dest, dest_ref)) = owner_of(realm, to) else { continue };
+        // Custom element state (upgraded, failed, its definition) follows.
+        let ce_names = crate::host::with_doc(to.doc, |doc| match doc.element(to.node) {
+            Some(e) if e.ns == rabbithole_dom::Namespace::Html => Some((e.tag.clone(), doc.attr(to.node, "is").map(|t| t.to_ascii_lowercase()))),
+            _ => None,
+        });
+        let mut upgraded = false;
+        let mut failed = false;
+        let mut definition = None;
         let mut wrapper = None;
         let mut listeners = Vec::new();
         let mut counts = Vec::new();
@@ -384,6 +425,20 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
             let Ok(mut st) = state.try_borrow_mut() else { continue };
             if let Some(obj) = st.wrappers.remove(&from_e) {
                 wrapper = Some(obj);
+            }
+            if st.ce_upgraded.remove(&from_e) {
+                upgraded = true;
+                if definition.is_none() {
+                    if let Some((tag, is)) = &ce_names {
+                        definition = crate::shadow::definition_in(&st.shadow, from_e, tag, is.as_deref());
+                    }
+                }
+            }
+            if let Some(d) = st.shadow.foreign_defs.remove(&from_e) {
+                definition = Some(d);
+            }
+            if st.ce_failed.remove(&from_e) {
+                failed = true;
             }
             let key = TargetKey::Node(from_e);
             if let Some(l) = st.listeners.remove(&key) {
@@ -410,6 +465,19 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
                 *h = HeldNode { node: dest_ref, serial };
             }
             st.wrappers.insert(dest_ref, obj);
+        }
+        if upgraded {
+            st.ce_upgraded.insert(dest_ref);
+            if let Some(d) = definition {
+                // (The destination realm's registry may define the same
+                // name differently: the element keeps its own definition.)
+                if !st.shadow.definitions.get(&d.name).is_some_and(|own| std::rc::Rc::ptr_eq(own, &d)) {
+                    st.shadow.foreign_defs.insert(dest_ref, d);
+                }
+            }
+        }
+        if failed {
+            st.ce_failed.insert(dest_ref);
         }
         let key = TargetKey::Node(dest_ref);
         if !listeners.is_empty() {

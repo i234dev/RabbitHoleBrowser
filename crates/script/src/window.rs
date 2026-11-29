@@ -23,6 +23,13 @@ fn current_url() -> Url {
 
 // ------------------------------------------------------------- Location
 
+/// The document of the running realm has no browsing context any more (a
+/// removed frame's realm, see `crate::agent`): Location setters and
+/// methods do nothing.
+fn no_browsing_context() -> bool {
+    !with_env(|env| env.has_browsing_context())
+}
+
 fn loc_get(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     let which = native_data::<String>(realm).expect("component");
     let u = current_url();
@@ -30,12 +37,15 @@ fn loc_get(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if no_browsing_context() {
+        return Ok(Value::Undefined);
+    }
     let which = native_data::<String>(realm).expect("component");
     let v = arg_str(realm, args, 0)?;
     let mut u = current_url();
     match which.as_str() {
         "href" => {
-            match base_url().join(&v) {
+            match crate::host::in_entry_realm(realm, base_url).join(&v) {
                 Some(nu) => navigate_to(realm, nu, false),
                 None => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to set the 'href' property on 'Location': '{v}' is not a valid URL."))),
             }
@@ -215,22 +225,31 @@ fn record_url_change(realm: &mut Realm, url: &str, replace: bool, value: Value) 
 }
 
 fn loc_assign(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if no_browsing_context() {
+        return Ok(Value::Undefined);
+    }
     let v = arg_str(realm, args, 0)?;
-    if let Some(u) = current_url().join(&v) {
+    if let Some(u) = crate::host::in_entry_realm(realm, current_url).join(&v) {
         navigate_to(realm, u, false);
     }
     Ok(Value::Undefined)
 }
 
 fn loc_replace(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if no_browsing_context() {
+        return Ok(Value::Undefined);
+    }
     let v = arg_str(realm, args, 0)?;
-    if let Some(u) = current_url().join(&v) {
+    if let Some(u) = crate::host::in_entry_realm(realm, current_url).join(&v) {
         navigate_to(realm, u, true);
     }
     Ok(Value::Undefined)
 }
 
 fn loc_reload(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    if no_browsing_context() {
+        return Ok(Value::Undefined);
+    }
     // A reload is never a fragment navigation, even with a fragment.
     let u = current_url();
     with_env(|env| env.navigate(u, true));
@@ -251,8 +270,11 @@ pub(crate) fn location_getter(_realm: &mut Realm, _this: Value, _: &[Value]) -> 
 }
 
 fn location_setter(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if no_browsing_context() {
+        return Ok(Value::Undefined);
+    }
     let v = arg_str(realm, args, 0)?;
-    if let Some(u) = current_url().join(&v) {
+    if let Some(u) = crate::host::in_entry_realm(realm, current_url).join(&v) {
         navigate_to(realm, u, false);
     }
     Ok(Value::Undefined)

@@ -1459,6 +1459,12 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             None => Vec::new(),
         }
     };
+    // Several realms (same-origin frames): listeners of a document that is
+    // no longer fully active, and callbacks of such a realm, do not run.
+    let shared = (!snapshot.is_empty() || !capture) && crate::agent::multi_realm(realm);
+    if shared && !crate::agent::realm_fully_active(realm, realm.current_realm) {
+        return false;
+    }
     // Content-attribute handlers (`onclick="..."`) come first when no IDL
     // handler marker has been registered yet.
     if !capture && !snapshot.iter().any(|l| l.is_handler) {
@@ -1474,6 +1480,14 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
         if l.is_handler {
             ran |= run_inline_handler(realm, key, current, eid, ty);
             continue;
+        }
+        if shared {
+            if let V::Object(f) = l.callback.v() {
+                let r = realm.function_realm(f).unwrap_or(realm.current_realm);
+                if r != realm.current_realm && !crate::agent::realm_fully_active(realm, r) {
+                    continue;
+                }
+            }
         }
         if l.once {
             remove_listener(realm, key, ty, &l.callback, l.capture);
