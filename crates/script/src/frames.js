@@ -23,6 +23,7 @@
     'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
     'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent', 'escape', 'unescape', 'NaN', 'Infinity', 'undefined',
     'Iterator']);
+  const objectToString = Object.prototype.toString;
   const sameOrigin = (id) => info(id, 'document', 0) !== null;
 
   function cloneError(what) {
@@ -420,6 +421,11 @@
   // structuredClone with the same algorithm as postMessage.
   Object.defineProperty(g, 'structuredClone', {
     value: function structuredClone(value, options = {}) {
+      // Called on another window of this agent (a same-origin frame's):
+      // the clone belongs to that window's realm.
+      if (this !== undefined && this !== null && this !== g && objectToString.call(this) === '[object Window]' && typeof this.structuredClone === 'function') {
+        return Reflect.apply(this.structuredClone, this, arguments);
+      }
       const packet = pack(value, options == null ? undefined : options.transfer);
       return deserialize(packet.d, packet.ports);
     },

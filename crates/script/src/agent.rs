@@ -378,6 +378,22 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
             return Some((i, NodeRef::main(n.node)));
         }
     }
+    if n.doc != 0 && n.doc & FRAME_DOC == 0 {
+        // A document made by script (DOMParser, createHTMLDocument): its
+        // nodes belong to the realm whose wrapper of that document exists.
+        if let Some(aux) = crate::host::AuxiliaryDocument::lookup(n.doc) {
+            for (i, e) in t.entries.iter().enumerate() {
+                let Some(e) = e else { continue };
+                let Ok(st) = e.state.try_borrow() else { continue };
+                if let Some(pos) = st.extra_docs.iter().position(|d| *d == aux) {
+                    let doc = pos as u32 + 1;
+                    if st.wrappers.contains_key(&NodeRef { doc, node: rabbithole_dom::Document::ROOT }) {
+                        return Some((i, NodeRef { doc, node: n.node }));
+                    }
+                }
+            }
+        }
+    }
     let me = active().serial;
     let i = t.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.serial == me))?;
     Some((i, n))
@@ -492,18 +508,19 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
     }
 }
 
-/// Run `native` for `this` in the realm whose state keeps `this`'s node
-/// (see `owner_of`) when that is not the running realm: listeners of a
-/// node live with its wrapper, whichever realm's `addEventListener` was
-/// called. None when the running realm is the owner.
+/// Run `native` for `this` in the realm of `this`'s node wrapper (whose
+/// state keeps the node's listeners, and whose documents the node belongs
+/// to) when that is not the running realm: `addEventListener` of another
+/// realm stores listeners with the node; Document factory methods create
+/// nodes in the node document's realm (DOM "create a node"), not in the
+/// realm of the method. None when the running realm is the wrapper's.
 pub(crate) fn in_node_realm(realm: &mut Realm, this: &Value, args: &[Value], native: fn(&mut Realm, Value, &[Value]) -> rabbithole_js::JsResult<Value>) -> Option<rabbithole_js::JsResult<Value>> {
     let id = crate::host::host_obj(realm, this)?;
     let held = *realm.host_data::<HeldNode>(id)?;
     if held.serial == active().serial || !multi_realm(realm) {
         return None;
     }
-    let n = crate::host::node_data(realm, id)?;
-    let (owner, _) = owner_of(realm, n)?;
+    let owner = table(realm)?.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.serial == held.serial && (e.attached || e.retired.is_some())))?;
     if owner == realm.current_realm as usize {
         return None;
     }

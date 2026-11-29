@@ -436,6 +436,12 @@ fn compression_format(realm: &mut Realm, v: &Value) -> JsResult<u8> {
     }
 }
 
+/// `__rhNative.fullyActive()`: is the running realm's document fully active
+/// (always, unless it is a removed frame's realm sharing an agent)?
+fn fully_active(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(!crate::agent::multi_realm(realm) || crate::agent::realm_fully_active(realm, realm.current_realm)))
+}
+
 /// `__rhNative.nodeKind(v)`: the node type of `v` when it is a node of any
 /// realm of this agent (a realm-independent `instanceof Node`), else 0.
 fn node_kind(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -670,6 +676,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "documentNode", 0, document_root);
     realm.define_method(o, "incumbentWindow", 0, incumbent_window);
     realm.define_method(o, "nodeKind", 1, node_kind);
+    realm.define_method(o, "fullyActive", 0, fully_active);
     realm.define_method(o, "postFromIncumbent", 3, post_from_incumbent);
     let dedicated_or_shared = {
         let state = state();

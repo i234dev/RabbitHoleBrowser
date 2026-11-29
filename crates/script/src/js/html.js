@@ -999,6 +999,9 @@
     // decode(): settles with the element's load / error.
     method(g.HTMLImageElement, 'decode', function decode() {
       const img = this;
+      // A document that is no longer fully active (its frame was removed)
+      // decodes nothing.
+      if (!N.fullyActive()) return Promise.reject(domError('The source image cannot be decoded.', 'EncodingError'));
       if (img.complete) return img.naturalWidth || !img.getAttribute('src') ? Promise.resolve() : Promise.reject(domError('The source image cannot be decoded.', 'EncodingError'));
       return new Promise((resolve, reject) => {
         img.addEventListener('load', () => resolve(), { once: true });
