@@ -66,6 +66,9 @@ pub(crate) struct LayoutCache {
     pub grid_publication: bool,
     pub inner_w: f32,
     pub inner_h: Option<f32>,
+    /// The orthogonal-flow available space inherited from an ancestor
+    /// scroll container when the contents were laid out.
+    pub ortho_scroller: Option<f32>,
     pub top_collapsible: bool,
     pub bottom_collapsible: bool,
     /// The box's content-box origin when its contents were laid out
