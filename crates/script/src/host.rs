@@ -837,7 +837,7 @@ pub(crate) fn base_url() -> rabbithole_net::Url {
 }
 
 pub(crate) fn resolve_url(href: &str) -> Option<rabbithole_net::Url> {
-    base_url().join(href.trim())
+    base_url().join(href.trim_matches(|c: char| c <= ' '))
 }
 
 /// Call `f` and route an exception to the error log instead of propagating.

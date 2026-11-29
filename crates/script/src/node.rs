@@ -976,17 +976,19 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
 /// flag and quirks mode. Returns the parsed document and the node whose
 /// children are the fragment's nodes.
 fn parse_fragment_for(ctx: NodeRef, context: &str, html: &str) -> Result<(Document, rabbithole_dom::NodeId), String> {
-    let (ns, quirks, is_html) = with_doc(ctx.doc, |doc| {
+    let (ns, quirks, is_html, inert) = with_doc(ctx.doc, |doc| {
         let ns = match doc.element(ctx.node) {
             Some(e) if e.tag != "#fragment" && e.tag != "#shadow-root" => e.ns.clone(),
             _ => rabbithole_dom::Namespace::Html,
         };
-        (ns, doc.quirks_mode, doc.is_html)
+        // Template contents belong to an inert document without scripting.
+        let inert = (ns == rabbithole_dom::Namespace::Html && context == "template") || doc.in_template_contents(ctx.node);
+        (ns, doc.quirks_mode, doc.is_html, inert)
     });
     if !is_html {
         return parse_xml_fragment(ctx, html);
     }
-    Ok(rabbithole_html::parse_fragment_in(html, context, ns, scripting_doc(ctx.doc), quirks))
+    Ok(rabbithole_html::parse_fragment_in(html, context, ns, scripting_doc(ctx.doc) && !inert, quirks))
 }
 
 /// The XML fragment parsing algorithm: the markup inside an element that

@@ -340,6 +340,9 @@ pub struct Document {
     pub character_set: String,
     /// The document's content type (`document.contentType`).
     pub content_type: String,
+    /// Scripting is enabled for the document (it was parsed with scripting
+    /// on): `<noscript>` text serializes as is.
+    pub scripting: bool,
     /// Namespaces of namespaced attributes, keyed by (element, qualified
     /// name as stored in `ElementData::attrs`); absent means no namespace.
     pub attr_namespaces: HashMap<(NodeId, String), String>,
@@ -353,6 +356,11 @@ pub struct Document {
     /// Elements by attribute value and class, for queries.
     lookup: index::LookupIndex,
 }
+
+/// HTML void elements (serialized without children or end tag).
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr",
+];
 
 /// A CSS-connected `FontFace`: its descriptors serialized as CSS and its
 /// load status (`"unloaded"`, `"loaded"` or `"error"`).
@@ -435,6 +443,7 @@ impl Document {
             option_states: HashMap::new(),
             media_ui: HashMap::new(),
             character_set: "UTF-8".to_string(),
+            scripting: false,
             content_type: "text/html".to_string(),
             attr_namespaces: HashMap::new(),
             url: None,
@@ -1334,6 +1343,19 @@ impl Document {
         self.nodes.len()
     }
 
+    /// Whether `id` is inside a template element's contents (whose
+    /// document is inert: no scripting).
+    pub fn in_template_contents(&self, id: NodeId) -> bool {
+        if self.template_contents.is_empty() {
+            return false;
+        }
+        let mut root = id;
+        while let Some(p) = self.nodes[root].parent {
+            root = p;
+        }
+        root != id && self.template_contents.values().any(|&f| f == root) || self.template_contents.values().any(|&f| f == id)
+    }
+
     /// Serialize a subtree back to HTML (for `innerHTML`/`outerHTML`).
     pub fn serialize(&self, id: NodeId, include_self: bool) -> String {
         self.serialize_with_shadows(id, include_self, None)
@@ -1344,6 +1366,10 @@ impl Document {
     /// shadowrootmode=...>` start tag to put it in (`getHTML()`).
     pub fn serialize_with_shadows(&self, id: NodeId, include_self: bool, shadows: Option<&dyn Fn(NodeId) -> Option<(NodeId, String)>>) -> String {
         let mut out = String::new();
+        // The children of a void element serialize as nothing.
+        if !include_self && self.element(id).is_some_and(|e| e.ns == Namespace::Html && VOID_ELEMENTS.contains(&e.tag.as_str())) {
+            return out;
+        }
         if include_self {
             self.serialize_into(id, &mut out, shadows);
         } else {
@@ -1366,9 +1392,9 @@ impl Document {
 
     /// The HTML fragment serialization algorithm (HTML §13.3) for one node.
     fn serialize_into(&self, id: NodeId, out: &mut String, shadows: Option<&dyn Fn(NodeId) -> Option<(NodeId, String)>>) {
-        const VOID: &[&str] = &[
-            "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr",
-        ];
+        const VOID: &[&str] = VOID_ELEMENTS;
+        // Raw text parents (`<noscript>` when scripting is enabled).
+        let raw_parent = |e: &ElementData, node: NodeId| e.ns == Namespace::Html && (matches!(e.tag.as_str(), "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext") || (self.scripting && e.tag == "noscript" && !self.in_template_contents(node)));
         fn escape(s: &str, out: &mut String, attr: bool) {
             for c in s.chars() {
                 match c {
@@ -1396,7 +1422,17 @@ impl Document {
                 out.push_str(&tag);
                 for (k, v) in &e.attrs {
                     out.push(' ');
-                    out.push_str(k);
+                    // Attributes in the XML, XMLNS and XLink namespaces
+                    // serialize with their conventional prefix.
+                    let ns = if self.attr_namespaces.is_empty() { None } else { self.attr_namespaces.get(&(id, k.clone())) };
+                    let local = k.rsplit(':').next().unwrap_or(k);
+                    match ns.map(String::as_str) {
+                        Some("http://www.w3.org/XML/1998/namespace") => { out.push_str("xml:"); out.push_str(local); }
+                        Some("http://www.w3.org/2000/xmlns/") if local == "xmlns" => out.push_str("xmlns"),
+                        Some("http://www.w3.org/2000/xmlns/") => { out.push_str("xmlns:"); out.push_str(local); }
+                        Some("http://www.w3.org/1999/xlink") => { out.push_str("xlink:"); out.push_str(local); }
+                        _ => out.push_str(k),
+                    }
                     out.push_str("=\"");
                     escape(v, out, true);
                     out.push('"');
@@ -1406,7 +1442,7 @@ impl Document {
                 if html && VOID.contains(&e.tag.as_str()) {
                     return;
                 }
-                let raw = html && matches!(e.tag.as_str(), "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext");
+                let raw = raw_parent(e, id);
                 if let Some(f) = shadows {
                     if let Some((root, open)) = f(id) {
                         out.push_str(&open);
@@ -1435,7 +1471,7 @@ impl Document {
                 // the element itself is not part of the output (`innerHTML`
                 // of a `<script type=text/template>`, which templating
                 // libraries read back).
-                let raw = self.nodes[id].parent.and_then(|p| self.element(p)).map(|e| e.ns == Namespace::Html && matches!(e.tag.as_str(), "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext")).unwrap_or(false);
+                let raw = self.nodes[id].parent.and_then(|p| self.element(p).map(|e| raw_parent(e, p))).unwrap_or(false);
                 if raw {
                     out.push_str(t);
                 } else {

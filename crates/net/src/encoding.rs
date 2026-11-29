@@ -837,7 +837,22 @@ fn rev_shift_jis() -> &'static HashMap<u32, usize> {
 
 fn rev_gb18030() -> &'static HashMap<u32, usize> {
     static M: OnceLock<HashMap<u32, usize>> = OnceLock::new();
-    M.get_or_init(|| reverse16(OFF_GB18030, 23940, |_| false))
+    M.get_or_init(|| {
+        let mut m = reverse16(OFF_GB18030, 23940, |_| false);
+        // GB18030-2022: the private use code points that used to stand for
+        // these characters encode as them.
+        const PUA: [(u32, u32); 18] = [
+            (0xE78D, 0xFE10), (0xE78E, 0xFE12), (0xE78F, 0xFE11), (0xE790, 0xFE13), (0xE791, 0xFE14), (0xE792, 0xFE15),
+            (0xE793, 0xFE16), (0xE794, 0xFE17), (0xE795, 0xFE18), (0xE796, 0xFE19), (0xE81E, 0x9FB4), (0xE826, 0x9FB5),
+            (0xE82B, 0x9FB6), (0xE82C, 0x9FB7), (0xE832, 0x9FB8), (0xE843, 0x9FB9), (0xE854, 0x9FBA), (0xE864, 0x9FBB),
+        ];
+        for (pua, cp) in PUA {
+            if let Some(&p) = m.get(&cp) {
+                m.entry(pua).or_insert(p);
+            }
+        }
+        m
+    })
 }
 
 fn rev_euckr() -> &'static HashMap<u32, usize> {
@@ -1171,6 +1186,9 @@ mod tests {
         assert_eq!(e("shift_jis", "あ"), vec![0x82, 0xA0]);
         assert_eq!(e("euc-jp", "あ¥"), vec![0xA4, 0xA2, 0x5C]);
         assert_eq!(e("gb18030", "\u{80}"), vec![0x81, 0x30, 0x81, 0x30]);
+        // GB18030-2022 private use aliases.
+        assert_eq!(e("gb18030", "\u{E78D}"), vec![0xA6, 0xD9]);
+        assert_eq!(e("gbk", "\u{E864}"), vec![0xFE, 0xA0]);
         assert_eq!(e("gbk", "€"), vec![0x80]);
         assert_eq!(e("iso-2022-jp", "aあb"), vec![b'a', 0x1B, 0x24, 0x42, 0x24, 0x22, 0x1B, 0x28, 0x42, b'b']);
         assert_eq!(e("windows-1252", "é☃"), b"\xe9&#9731;".to_vec());

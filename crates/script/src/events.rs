@@ -1046,6 +1046,18 @@ pub(crate) fn window_value(realm: &mut Realm) -> Value {
 }
 
 /// Dispatch a freshly created event of `event_type` to `key`.
+/// Fire a trusted event at the window with the legacy target override:
+/// its target is the document (`load`, `pageshow`).
+pub(crate) fn dispatch_window_for_document(realm: &mut Realm, event_type: &str, init: EventInit) {
+    if !any_listener_on_path(realm, TargetKey::Window, event_type) {
+        return;
+    }
+    let class = event_class_for(event_type, &init);
+    let eid = create_event(realm, class, event_type, &init, true);
+    let doc = wrap(realm, NodeRef::main(Document::ROOT));
+    dispatch_object(realm, TargetKey::Window, eid, Some(doc));
+}
+
 pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init: EventInit, trusted: bool) -> DispatchResult {
     // Skip entirely when nobody listens (cheap path for hover/move events).
     if !any_listener_on_path(realm, key, event_type) {
@@ -1294,7 +1306,10 @@ pub(crate) fn dispatch_object(realm: &mut Realm, key: TargetKey, eid: ObjectId, 
 
     // An entry whose shadow-adjusted target is itself is "at target"
     // (the target, or a shadow host the event was retargeted to).
-    let at_target = |p: &(TargetKey, Value, Value)| match (p.1.v(), p.2.v()) {
+    // (So is the window when dispatching at it with a legacy target
+    // override: `load` / `pageshow` target the document.)
+    let window_dispatch = matches!(key, TargetKey::Window);
+    let at_target = |p: &(TargetKey, Value, Value)| (window_dispatch && matches!(p.0, TargetKey::Window)) || match (p.1.v(), p.2.v()) {
         (V::Object(a), V::Object(b)) => a == b,
         _ => false,
     };
