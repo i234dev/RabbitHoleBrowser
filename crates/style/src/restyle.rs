@@ -873,6 +873,11 @@ impl Marks<'_> {
     /// `has_scope` checks), so those are checked instead of restyling the
     /// whole subtree when every `:has()` compound has a feature.
     fn apply_has(&mut self, node: NodeId, rel: u8) {
+        if self.has_sib && rel & R_SIB != 0 {
+            // A nested sibling selector can make the mutation target itself
+            // the subject, as in `.a:has(~ :is(.b ~ .c))` when it gains .b.
+            self.has_subject(node, true);
+        }
         if rel & R_DESC != 0 && rel & R_HAS != 0 && rel & R_GLOBAL == 0 && self.has_subjects.is_some() {
             self.has_stale.push((node, true));
             self.has_subtrees.push(node);

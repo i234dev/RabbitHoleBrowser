@@ -119,6 +119,7 @@ pub struct HostState {
     pub ready_state: &'static str,
     pub loading: bool,
     pub current_script: Option<NodeRef>,
+    pub running_module_script: bool,
     pub focused: Option<NodeId>,
     pub extra_docs: Vec<AuxiliaryDocument>,
     pub window: ObjectId,

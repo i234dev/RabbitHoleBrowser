@@ -525,7 +525,9 @@ impl LengthValue {
             LengthValue::Calc(lin) => {
                 // Infinite results (`calc(1px / 0)`) clamp to a large
                 // finite length, NaN to zero (CSS Values 4 §10.9).
-                let finite = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(-1e9, 1e9) };
+                let finite = |v: f32| {
+                    if v.is_nan() { 0.0 } else if v.is_infinite() { 1e9_f32.copysign(v) } else { v }
+                };
                 let (px, percent) = (finite(lin.px_part(ctx)), finite(lin.percent));
                 if lin.has_percent() && px != 0.0 {
                     Length::Calc(px, percent)
