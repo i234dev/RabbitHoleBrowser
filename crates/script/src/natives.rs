@@ -408,6 +408,19 @@ fn flush_styles(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
+/// `fontLoadsPending()`: whether the engine still loads web fonts or
+/// stylesheets in the background.
+fn font_loads_pending(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(with_env(|env| env.font_loads_pending())))
+}
+
+/// `loadFontFamilies(families)`: load the fonts of these families' faces.
+fn load_font_families(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let families = string_list(realm, &arg(args, 0))?;
+    with_env(|env| env.load_font_families(families.into_iter().map(|f| f.to_ascii_lowercase()).collect()));
+    Ok(Value::Undefined)
+}
+
 fn css_font_faces(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
     let faces = with_doc(0, |doc| doc.css_font_faces.clone());
     let mut out = Vec::with_capacity(faces.len());
@@ -598,6 +611,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setScriptFontFaces", 1, set_script_font_faces);
     realm.define_method(o, "cssFontFaces", 0, css_font_faces);
     realm.define_method(o, "flushStyles", 0, flush_styles);
+    realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
+    realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
     realm.define_method(o, "imagePixels", 1, image_pixels);
     realm.define_method(o, "installHandlers", 2, install_handlers);

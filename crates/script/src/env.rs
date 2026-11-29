@@ -33,6 +33,14 @@ pub trait HostEnv {
     fn mark_dom_dirty(&mut self);
     /// Force restyle + layout now (before geometry queries).
     fn ensure_layout(&mut self);
+    /// Web fonts (or stylesheets) the embedder is still loading in the
+    /// background (`document.fonts.ready` waits for them).
+    fn font_loads_pending(&mut self) -> bool {
+        false
+    }
+    /// `document.fonts.load()` asked for these (lower-cased) families:
+    /// load their `@font-face` fonts even when no text uses them yet.
+    fn load_font_families(&mut self, _families: Vec<String>) {}
     /// The document selection as rendered text (`Selection.toString()`),
     /// when the embedder lays the document out.
     fn selection_text(&mut self) -> Option<String> {

@@ -292,6 +292,20 @@ impl HostEnv for EngineEnv<'_> {
     fn mark_dom_dirty(&mut self) {
         self.page.script.dom_dirty = true;
     }
+    fn font_loads_pending(&mut self) -> bool {
+        // Install what arrived meanwhile (scripts poll this while waiting).
+        if self.page.resources_in_flight() {
+            self.engine.poll_resources(self.page);
+        }
+        self.page.resources_in_flight()
+    }
+    fn load_font_families(&mut self, families: Vec<String>) {
+        let fresh = families.into_iter().filter(|f| self.page.resources.requested.insert(f.clone())).count();
+        if fresh > 0 {
+            self.engine.flush_style(self.page);
+            self.engine.load_added_fonts(self.page, true);
+        }
+    }
     fn web_animations(&mut self, registry: &rabbithole_script::WebAnimations) {
         if !self.page.anim.script.as_ref().is_some_and(|r| Rc::ptr_eq(r, registry)) {
             self.page.anim.script = Some(registry.clone());
@@ -858,12 +872,15 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.frame_microtasks(self.page);
     }
     fn document_load_complete(&mut self) {
+        self.ensure_layout();
+        self.page.resources.background = true;
         self.page.script.load_complete = true;
         if self.page.frame_depth > 0 {
             self.page.script.frame_load_pending = true;
         }
     }
     fn document_load_started(&mut self) {
+        self.page.resources.background = false;
         self.page.script.waiting_for_frame_load = false;
         self.page.script.load_complete = false;
         self.page.script.frame_load_pending = false;
@@ -1135,14 +1152,21 @@ impl Engine {
 
     fn finish_window_load(&self, page: &mut Page) -> ScriptOutcome {
         page.script.load_complete = true;
-        let Some(mut host) = page.script.host.take() else { return ScriptOutcome::default() };
+        let Some(mut host) = page.script.host.take() else {
+            page.resources.background = true;
+            return ScriptOutcome::default();
+        };
         {
             let mut env = EngineEnv { engine: self, page };
             host.document_loaded(&mut env);
             host.run_jobs(&mut env);
         }
         page.script.host = Some(host);
-        self.settle(page, false)
+        let out = self.settle(page, false);
+        // From now on stylesheets and fonts load in the background (as
+        // browsers, resources requested before `load` delay it).
+        page.resources.background = page.script.load_complete;
+        out
     }
 
     /// Run due timers, rAF callbacks and microtasks. Call from the UI loop;
