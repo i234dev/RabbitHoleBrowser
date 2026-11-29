@@ -35,9 +35,12 @@ See the [JIT design and status](docs/jit-design.md).
 Version 0.2.56 also adds keyboard scrolling, improves grid and orthogonal layout,
 and narrows restyles after changes to selectors and web fonts. Stylesheets and
 fonts requested during page load are available to load-time scripts. Requests
-after the load event can finish in the background. CSS reftests reach 17,066
-of 19,627. The full Speedometer 3.1 run measured 0.992× versus the previous release on the same machine.
-[Measurement](docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
+after the load event can finish in the background. The `51dc6a1c` snapshot
+passed 17,066 of 19,627 CSS reftests and 1,948,419 of 2,119,767 subtests
+across 38,226 WPT testharness pages. [WPT measurement](docs/benchmarks/wpt-2026-11-29-v0.2.56.md)
+
+The full Speedometer 3.1 control on the Dell measured `ff1d27ce` at 0.995×
+versus the published 0.2.55 binary. [Speedometer measurement](docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
 
 Version 0.2.55 makes layout independent of its history: incremental results
 match a full recomputation on 12 public sites while hovering and scrolling
