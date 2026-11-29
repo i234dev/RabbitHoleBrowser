@@ -22,6 +22,15 @@ impl Clone for History {
     }
 }
 
+impl History {
+    pub(super) fn forget_control(&mut self, host: NodeId) {
+        if let Some(stacks) = &mut self.stacks {
+            stacks.undo.retain(|entry| entry.host != host);
+            stacks.redo.retain(|entry| entry.host != host);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Stacks {
     undo: VecDeque<Box<Entry>>,
@@ -512,9 +521,9 @@ impl Change {
                     let (from, to) = delta.parts(redo);
                     let mut text = doc.history_control_text(*node);
                     text.replace_range(delta.start..delta.start + from.len(), to);
-                    doc.set_control_value(*node, Some(&text));
+                    doc.write_control_value(*node, Some(&text), false);
                 } else {
-                    doc.set_control_value(*node, None);
+                    doc.write_control_value(*node, None, false);
                 }
                 EditMutation::Other
             }
@@ -782,6 +791,29 @@ mod tests {
         assert_eq!(doc.control_selection(host).start, 3);
         doc.replace_identity();
         assert!(!doc.can_replay_edit(host, false));
+    }
+
+    #[test]
+    fn script_value_replacement_discards_only_that_controls_history() {
+        let mut doc = Document::new();
+        let first = doc.create_element("input", vec![]);
+        let second = doc.create_element("textarea", vec![]);
+        for control in [first, second] {
+            doc.append_child(Document::ROOT, control);
+            assert!(doc.begin_edit(control, false));
+            doc.set_control_value(control, Some("typed"));
+            doc.end_edit();
+        }
+        assert!(doc.replay_edit(second, false));
+        doc.set_control_value(second, Some("script"));
+        assert!(!doc.can_replay_edit(second, true));
+        assert!(doc.replay_edit(first, false));
+        assert!(doc.replay_edit(first, true));
+        doc.set_control_value(first, Some("typed"));
+        assert!(doc.can_replay_edit(first, false));
+        doc.set_control_value(first, Some("script"));
+        assert!(!doc.can_replay_edit(first, false));
+        assert_eq!(doc.control_value(second), Some("script"));
     }
 
     #[test]

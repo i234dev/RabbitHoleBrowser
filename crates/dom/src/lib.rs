@@ -849,8 +849,12 @@ impl Document {
     /// Set (`Some`) or clear (`None`, back to the default value) the dirty
     /// value of a form control. Recorded as a change of `value`.
     pub fn set_control_value(&mut self, id: NodeId, value: Option<&str>) {
+        self.write_control_value(id, value, true);
+    }
+
+    fn write_control_value(&mut self, id: NodeId, value: Option<&str>, update_history: bool) {
         let old = self.control_value(id).map(|s| s.to_string());
-        if self.history.pending.is_some() {
+        if update_history && self.history.pending.is_some() {
             let previous_dirty = self.control_values.get(&id);
             if previous_dirty.map(String::as_str) != value {
                 let default = self.default_control_text(id);
@@ -870,6 +874,9 @@ impl Document {
                     return;
                 }
             }
+        }
+        if update_history && self.history.pending.is_none() {
+            self.history.forget_control(id);
         }
         self.record(Mutation::Attr { node: id, name: "value".into(), old });
     }
