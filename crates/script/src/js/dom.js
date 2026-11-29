@@ -11,6 +11,9 @@
   const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
+  // Nodes of every realm of the agent (same-origin frames), not only this one's.
+  const nodeKind = N.nodeKind;
+  const isNode = (v) => nodeKind(v) !== 0 || v instanceof g.Node;
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -296,7 +299,7 @@
   // ------------------------------------------------------- moveBefore
   for (const C of [g.Element, g.Document, g.DocumentFragment]) {
     method(C, 'moveBefore', function (node, child) {
-      if (!(node instanceof g.Node)) throw new TypeError("Failed to execute 'moveBefore': parameter 1 is not of type 'Node'.");
+      if (!isNode(node)) throw new TypeError("Failed to execute 'moveBefore': parameter 1 is not of type 'Node'.");
       if (child !== null && child !== undefined && child.parentNode !== this) throw domError("Failed to execute 'moveBefore': The node before which the new node is to be inserted is not a child of this node.", 'NotFoundError');
       if (node.isConnected !== this.isConnected) throw domError("Failed to execute 'moveBefore': State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.", 'HierarchyRequestError');
       this.insertBefore(node, child ?? null);
@@ -321,7 +324,7 @@
     if (args.length < required) throw new TypeError(`Failed to execute '${method}' on 'Range': ${required} arguments required, but only ${args.length} present.`);
   }
   function rangeNode(node) {
-    if (!(node instanceof g.Node)) throw new TypeError("parameter 1 is not of type 'Node'.");
+    if (!isNode(node)) throw new TypeError("parameter 1 is not of type 'Node'.");
     return node;
   }
   const index = (n) => { let i = 0; while ((n = n.previousSibling)) i++; return i; };
@@ -389,7 +392,7 @@
     const ranges = eventRanges.get(this);
     if (!ranges) return [];
     if (!receiver) return ranges.slice();
-    const root = receiver === g ? document : receiver instanceof g.Node ? nodeRoot.call(receiver) : null;
+    const root = receiver === g ? document : isNode(receiver) ? nodeRoot.call(receiver) : null;
     return ranges.filter(r => nodeRoot.call(r[S].sc) === root && nodeRoot.call(r[S].ec) === root);
   });
 
@@ -756,7 +759,7 @@
     if (offset > nodeLength(node)) throw domError(`Failed to execute '${method}' on 'Selection': There is no child at offset ${offset}.`, 'IndexSizeError');
   }
   function selNode(node, method, pos) {
-    if (!(node instanceof g.Node)) throw new TypeError(`Failed to execute '${method}' on 'Selection': parameter ${pos} is not of type 'Node'.`);
+    if (!isNode(node)) throw new TypeError(`Failed to execute '${method}' on 'Selection': parameter ${pos} is not of type 'Node'.`);
     return node;
   }
   function selArgs(args, required, method) {
@@ -1134,7 +1137,7 @@
     get whatToShow() { return this[S].what; }
     get filter() { return this[S].filter; }
     get currentNode() { return this[S].current; }
-    set currentNode(n) { if (!(n instanceof g.Node)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'."); this[S].current = n; }
+    set currentNode(n) { if (!isNode(n)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'."); this[S].current = n; }
     parentNode() {
       let n = this[S].current;
       while (n && n !== this[S].root) { n = n.parentNode; if (n && acceptNode(this, n) === 1) { this[S].current = n; return n; } }
@@ -1249,13 +1252,13 @@
   define('NodeIterator', NodeIterator);
   const filterOf = (f) => (f === undefined ? null : f);
   method(g.Document, 'createTreeWalker', function (root, what = 0xFFFFFFFF, filter = null) {
-    if (!(root instanceof g.Node)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
+    if (!isNode(root)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
     const w = Object.create(TreeWalker.prototype);
     hidden(w, S, { root, what: what >>> 0, filter: filterOf(filter), current: root, active: false });
     return w;
   }, true);
   method(g.Document, 'createNodeIterator', function (root, what = 0xFFFFFFFF, filter = null) {
-    if (!(root instanceof g.Node)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
+    if (!isNode(root)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
     const it = Object.create(NodeIterator.prototype);
     hidden(it, S, { root, what: what >>> 0, filter: filterOf(filter), ref: N.liveIteratorPosition(root, root, true), cand: N.liveIteratorPosition(root, root, true), active: false });
     return it;
@@ -1570,7 +1573,7 @@
   class XPathExpression {
     constructor() { ILLEGAL(); }
     evaluate(contextNode, type = 0, result = null) {
-      if (!(contextNode instanceof g.Node) && !(contextNode instanceof g.Attr)) throw new TypeError("Failed to execute 'evaluate' on 'XPathExpression': parameter 1 is not of type 'Node'.");
+      if (!isNode(contextNode) && !(contextNode instanceof g.Attr)) throw new TypeError("Failed to execute 'evaluate' on 'XPathExpression': parameter 1 is not of type 'Node'.");
       const v = xeval(this[S].ast, { node: contextNode, pos: 1, size: 1, resolver: this[S].resolver });
       let t = Number(type) >>> 0;
       if (t === 0) t = Array.isArray(v) ? 4 : typeof v === 'number' ? 1 : typeof v === 'string' ? 2 : 3;
@@ -1602,7 +1605,7 @@
   // its transforms produce no result.
   class XSLTProcessor {
     constructor() { const p = Object.create(new.target ? new.target.prototype : XSLTProcessor.prototype); hidden(p, S, { params: new Map(), sheet: null }); return p; }
-    importStylesheet(node) { if (!(node instanceof g.Node)) throw new TypeError("Failed to execute 'importStylesheet' on 'XSLTProcessor': parameter 1 is not of type 'Node'."); this[S].sheet = node; }
+    importStylesheet(node) { if (!isNode(node)) throw new TypeError("Failed to execute 'importStylesheet' on 'XSLTProcessor': parameter 1 is not of type 'Node'."); this[S].sheet = node; }
     transformToFragment() { return null; }
     transformToDocument() { return null; }
     setParameter(ns, name, value) { this[S].params.set(`${ns || ''}|${name}`, value); }

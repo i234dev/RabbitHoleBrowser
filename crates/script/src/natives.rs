@@ -436,6 +436,12 @@ fn compression_format(realm: &mut Realm, v: &Value) -> JsResult<u8> {
     }
 }
 
+/// `__rhNative.nodeKind(v)`: the node type of `v` when it is a node of any
+/// realm of this agent (a realm-independent `instanceof Node`), else 0.
+fn node_kind(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(crate::host::node_of(realm, &crate::host::arg(args, 0)).map_or(0.0, crate::node::node_type)))
+}
+
 /// `__rhNative.incumbentWindow()`, called directly by a JavaScript-implemented
 /// API: the global of the realm that called that API (another realm of a
 /// shared agent, e.g. a parent calling `frame.postMessage`), or this one.
@@ -663,6 +669,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
     realm.define_method(o, "documentNode", 0, document_root);
     realm.define_method(o, "incumbentWindow", 0, incumbent_window);
+    realm.define_method(o, "nodeKind", 1, node_kind);
     realm.define_method(o, "postFromIncumbent", 3, post_from_incumbent);
     let dedicated_or_shared = {
         let state = state();

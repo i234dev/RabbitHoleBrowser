@@ -214,6 +214,12 @@ impl Realm {
         Some(unsafe { f.code.as_ref() }.realm.get())
     }
 
+    /// The realm whose code entered the innermost run loop (HTML's entry
+    /// realm, approximately).
+    pub fn entry_realm(&self) -> u16 {
+        if self.realms.is_empty() { self.current_realm } else { self.entry_realm }
+    }
+
     /// GC roots of the realms that are not running.
     pub(crate) fn trace_realms(&self, out: &mut Vec<ObjectId>) {
         for rec in self.realms.iter().flatten() {

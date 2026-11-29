@@ -952,6 +952,17 @@ pub(crate) fn base_url() -> rabbithole_net::Url {
     with_env(|env| env.base_url())
 }
 
+/// Run `f` (a URL lookup) in the entry realm: Location setters, `assign()`
+/// and `window.open()` parse relative to the script that called them, which
+/// may be another frame's sharing this agent.
+pub(crate) fn in_entry_realm<T>(realm: &mut Realm, f: impl FnOnce() -> T) -> T {
+    let entry = realm.entry_realm();
+    if entry != realm.current_realm && crate::agent::multi_realm(realm) {
+        return realm.in_realm(entry, |_| f());
+    }
+    f()
+}
+
 pub(crate) fn resolve_url(href: &str) -> Option<rabbithole_net::Url> {
     base_url().join(href.trim())
 }
