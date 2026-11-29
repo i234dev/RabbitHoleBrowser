@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::dom::{BoundaryPoint, ControlDirection, Document, NodeId};
+use rabbithole_engine::dom::{BoundaryPoint, ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayoutBox};
 use rabbithole_engine::net::{Request, Url};
@@ -43,6 +43,20 @@ struct ControlEdit {
     max_len: Option<usize>,
     /// Value when editing started (`change` fires on blur if it differs).
     initial: String,
+}
+
+impl ControlEdit {
+    fn selection(&self) -> ControlSelection {
+        let (start, end, backward) = self.buf.utf16_selection();
+        let direction = if start == end {
+            ControlDirection::None
+        } else if backward {
+            ControlDirection::Backward
+        } else {
+            ControlDirection::Forward
+        };
+        ControlSelection { start, end, direction }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2004,14 +2018,17 @@ impl Worker {
     /// Push the edit buffer into the DOM.
     fn commit_edit(&mut self, input_type: &str, data: Option<&str>) {
         let Some(edit) = self.edit.as_ref() else { return };
-        let (node, text) = (edit.node, edit.buf.text.clone());
+        let node = edit.node;
+        let ControlSelection { start, end, direction } = edit.selection();
         if let Some(page) = self.page.as_mut() {
-            page.set_control_text(node, &text);
+            let owner = page.doc.supports_control_selection(node) && page.doc.begin_edit(node, input_type == "insertText");
+            page.set_control_text(node, &edit.buf.text);
+            page.doc.set_control_selection(node, start, end, direction);
+            if owner { page.doc.end_edit(); }
             self.engine.restyle(page);
             let (x, y) = self.scroll;
             self.engine.set_page_scroll(page, x, y);
         }
-        self.publish_edit_selection();
         self.dirty = true;
         self.dispatch_to(node, "input", input_event_init(input_type, data, false));
     }
@@ -2033,8 +2050,7 @@ impl Worker {
 
     fn publish_edit_selection(&mut self) {
         let (Some(page), Some(edit)) = (self.page.as_mut(), self.edit.as_ref()) else { return };
-        let (start, end, backward) = edit.buf.utf16_selection();
-        let direction = if start == end { ControlDirection::None } else if backward { ControlDirection::Backward } else { ControlDirection::Forward };
+        let ControlSelection { start, end, direction } = edit.selection();
         page.doc.set_control_selection(edit.node, start, end, direction);
     }
 

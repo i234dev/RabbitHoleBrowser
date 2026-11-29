@@ -1,0 +1,815 @@
+//! Document-owned editing history. Entries contain arena indices, never
+//! references to a document, a script wrapper, or another realm.
+use crate::{ControlSelection, Document, NodeId, SelectionRange};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+const MAX_STEPS: usize = 100;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NODES: usize = 4096;
+
+#[derive(Default)]
+pub(super) struct History {
+    pub(super) pending: Option<Box<Entry>>,
+    stacks: Option<Box<Stacks>>,
+}
+
+// A cloned document is a different editing session, even if its arena
+// initially has the same layout.
+impl Clone for History {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Default)]
+struct Stacks {
+    undo: VecDeque<Box<Entry>>,
+    redo: VecDeque<Box<Entry>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Control(ControlSelection),
+    Dom(Option<SelectionRange>),
+}
+
+impl Selection {
+    fn read(doc: &Document, host: NodeId) -> Self {
+        if matches!(doc.tag(host), Some("input" | "textarea")) {
+            Self::Control(doc.control_selection(host))
+        } else {
+            Self::Dom(doc.selection())
+        }
+    }
+
+    fn restore(self, doc: &mut Document, host: NodeId) {
+        match self {
+            Self::Control(s) => doc.set_control_selection(host, s.start, s.end, s.direction),
+            Self::Dom(Some(s)) => doc.set_selection(s.anchor(), s.focus()),
+            Self::Dom(None) => doc.clear_selection(),
+        }
+    }
+}
+
+// Keep only the changed span, including when a caller replaced the entire
+// string. Work at scalar boundaries so both directions are valid UTF-8.
+struct Replacement {
+    start: usize,
+    old_hash: u64,
+    new_hash: u64,
+    old: String,
+    new: String,
+}
+
+impl Replacement {
+    fn fingerprint(text: &str) -> u64 {
+        let mut hash = DefaultHasher::new();
+        text.hash(&mut hash);
+        hash.finish()
+    }
+
+    fn between(a: &str, b: &str, limit: usize) -> Option<Self> {
+        let mut start = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+        while !a.is_char_boundary(start) || !b.is_char_boundary(start) {
+            start -= 1;
+        }
+        let (original_a, original_b) = (a, b);
+        let (a, b) = (&a[start..], &b[start..]);
+        let mut suffix = a.bytes().rev().zip(b.bytes().rev()).take_while(|(x, y)| x == y).count();
+        while !a.is_char_boundary(a.len() - suffix) || !b.is_char_boundary(b.len() - suffix) {
+            suffix -= 1;
+        }
+        let (old, new) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+        (old.len() + new.len() <= limit).then(|| Self {
+            start,
+            old_hash: Self::fingerprint(original_a),
+            new_hash: Self::fingerprint(original_b),
+            old: old.into(),
+            new: new.into(),
+        })
+    }
+
+    fn parts(&self, redo: bool) -> (&str, &str) {
+        if redo {
+            (&self.old, &self.new)
+        } else {
+            (&self.new, &self.old)
+        }
+    }
+}
+
+enum Change {
+    Child {
+        parent: NodeId,
+        child: NodeId,
+        next: Option<NodeId>,
+        inserted: bool,
+    },
+    Text {
+        node: NodeId,
+        delta: Replacement,
+    },
+    Control {
+        node: NodeId,
+        delta: Replacement,
+        was_dirty: bool,
+        is_dirty: bool,
+    },
+    Attribute {
+        node: NodeId,
+        name: String,
+        old: Option<String>,
+        new: Option<String>,
+    },
+    Namespace {
+        node: NodeId,
+        name: String,
+        old: Option<String>,
+        new: Option<String>,
+    },
+}
+
+pub(super) struct Entry {
+    host: NodeId,
+    before: Selection,
+    after: Selection,
+    generation: u64,
+    epoch: u64,
+    typing: bool,
+    bytes: usize,
+    nodes: usize,
+    overflow: bool,
+    changes: Vec<Change>,
+    locations: Vec<Location>,
+}
+
+impl Entry {
+    fn limit(&self) -> usize {
+        MAX_BYTES.saturating_sub(self.bytes + (std::mem::size_of::<Change>() + std::mem::size_of::<Location>()))
+    }
+
+    fn push(&mut self, change: Change, bytes: usize) {
+        self.bytes += bytes + (std::mem::size_of::<Change>() + std::mem::size_of::<Location>());
+        if self.bytes <= MAX_BYTES && self.nodes <= MAX_NODES {
+            self.changes.push(change);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    pub(super) fn text(&mut self, node: NodeId, old: &str, new: &str, dirty: Option<(bool, bool)>) {
+        if self.overflow {
+            return;
+        }
+        let Some(delta) = Replacement::between(old, new, self.limit()) else {
+            self.overflow = true;
+            return;
+        };
+        let bytes = delta.old.len() + delta.new.len();
+        let change = match dirty {
+            Some((was_dirty, is_dirty)) => Change::Control {
+                node,
+                delta,
+                was_dirty,
+                is_dirty,
+            },
+            None => Change::Text { node, delta },
+        };
+        self.push(change, bytes);
+    }
+
+    pub(super) fn attribute(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        namespace: bool,
+    ) {
+        if self.overflow || old == new {
+            return;
+        }
+        let bytes = name.len() + old.map_or(0, str::len) + new.map_or(0, str::len);
+        if bytes > self.limit() {
+            self.overflow = true;
+            return;
+        }
+        let (name, old, new) = (name.into(), old.map(str::to_owned), new.map(str::to_owned));
+        let change = if namespace {
+            Change::Namespace { node, name, old, new }
+        } else {
+            Change::Attribute { node, name, old, new }
+        };
+        self.push(change, bytes);
+    }
+}
+
+impl Document {
+    /// Begin after the cancellable default action was accepted. Nested
+    /// callers must let the owner close the transaction.
+    pub fn begin_edit(&mut self, host: NodeId, typing: bool) -> bool {
+        if self.history.pending.is_some() || !self.is_connected(host) {
+            return false;
+        }
+        let before = Selection::read(self, host);
+        self.history.pending = Some(Box::new(Entry {
+            host,
+            before,
+            after: before,
+            generation: self.selection_generation(),
+            epoch: self.epoch(),
+            typing,
+            bytes: 0,
+            nodes: 0,
+            overflow: false,
+            changes: Vec::new(),
+            locations: Vec::new(),
+        }));
+        true
+    }
+
+    pub fn end_edit(&mut self) {
+        let Some(mut entry) = self.history.pending.take() else {
+            return;
+        };
+        if entry.overflow {
+            self.history = History::default();
+            return;
+        }
+        if entry.changes.is_empty() {
+            if !entry.typing {
+                self.break_edit_group();
+            }
+            return;
+        }
+        entry.after = Selection::read(self, entry.host);
+        // Recover the location of each operation from the finished tree.
+        // Only touched links and ancestor chains enter this scratch table.
+        let mut view = Preflight::default();
+        for change in entry.changes.iter().rev() {
+            let location = view.location(self, entry.host, change.target());
+            if location.root != entry.host && location.root == Document::ROOT {
+                self.history = History::default();
+                return;
+            }
+            entry.locations.push(location);
+            if let Change::Child {
+                parent,
+                child,
+                next,
+                inserted,
+            } = change
+            {
+                if !view.child(self, *parent, *child, *next, !*inserted) {
+                    self.history = History::default();
+                    return;
+                }
+            }
+        }
+        entry.locations.reverse();
+        let generation = self.selection_generation();
+        let epoch = self.epoch();
+        let stacks = self.history.stacks.get_or_insert_with(Default::default);
+        stacks.redo.clear();
+        let join = stacks.undo.back_mut().filter(|prev| {
+            entry.typing
+                && prev.typing
+                && prev.host == entry.host
+                && prev.after == entry.before
+                && prev.generation == entry.generation
+                && prev.epoch == entry.epoch
+                && prev.bytes + entry.bytes <= MAX_BYTES
+                && prev.nodes + entry.nodes <= MAX_NODES
+        });
+        if let Some(prev) = join {
+            prev.changes.append(&mut entry.changes);
+            prev.locations.append(&mut entry.locations);
+            prev.after = entry.after;
+            prev.generation = generation;
+            prev.epoch = epoch;
+            prev.bytes += entry.bytes;
+            prev.nodes += entry.nodes;
+        } else {
+            entry.generation = generation;
+            entry.epoch = epoch;
+            stacks.undo.push_back(entry);
+        }
+        while stacks.undo.len() > MAX_STEPS
+            || stacks.undo.iter().map(|e| e.bytes).sum::<usize>() > MAX_BYTES
+            || stacks.undo.iter().map(|e| e.nodes).sum::<usize>() > MAX_NODES
+        {
+            stacks.undo.pop_front();
+        }
+    }
+
+    pub fn break_edit_group(&mut self) {
+        if let Some(e) = self.history.stacks.as_mut().and_then(|s| s.undo.back_mut()) {
+            e.typing = false;
+        }
+    }
+
+    pub fn can_replay_edit(&self, host: NodeId, redo: bool) -> bool {
+        let Some(s) = &self.history.stacks else { return false };
+        let stack = if redo { &s.redo } else { &s.undo };
+        stack.back().is_some_and(|e| e.host == host && self.is_connected(host)) && self.history.pending.is_none()
+    }
+
+    /// Validate every operation before applying the first one. The bindings
+    /// publish observer records between steps without holding a DOM borrow.
+    pub fn prepare_edit_replay(&mut self, host: NodeId, redo: bool) -> Option<EditReplay> {
+        if !self.can_replay_edit(host, redo) {
+            return None;
+        }
+        let stacks = self.history.stacks.as_mut()?;
+        let stack = if redo { &mut stacks.redo } else { &mut stacks.undo };
+        let entry = stack.pop_back()?;
+        let mut scratch = Preflight::default();
+        let valid = (0..entry.changes.len()).all(|i| {
+            let index = if redo { i } else { entry.changes.len() - 1 - i };
+            let change = &entry.changes[index];
+            scratch.location(self, host, change.target()) == entry.locations[index] && scratch.check(self, change, redo)
+        });
+        if !valid {
+            let stacks = self.history.stacks.as_mut()?;
+            (if redo { &mut stacks.redo } else { &mut stacks.undo }).clear();
+            return None;
+        }
+        Some(EditReplay {
+            entry,
+            redo,
+            pos: 0,
+            identity: self.weak_identity(),
+        })
+    }
+
+    #[cfg(test)]
+    fn replay_edit(&mut self, host: NodeId, redo: bool) -> bool {
+        let Some(mut replay) = self.prepare_edit_replay(host, redo) else {
+            return false;
+        };
+        while replay.advance(self).is_some() {}
+        replay.finish(self)
+    }
+
+    pub(super) fn history_child(&mut self, parent: NodeId, child: NodeId, next: Option<NodeId>, inserted: bool) {
+        let entry = self.history.pending.as_ref().unwrap();
+        if entry.overflow {
+            return;
+        }
+        let retained = self.descendants(child).take(MAX_NODES + 1 - entry.nodes).count();
+        let entry = self.history.pending.as_mut().unwrap();
+        entry.nodes += retained;
+        entry.push(
+            Change::Child {
+                parent,
+                child,
+                next,
+                inserted,
+            },
+            0,
+        );
+    }
+
+    fn history_control_text(&self, node: NodeId) -> String {
+        self.control_values.get(&node).cloned().unwrap_or_else(|| self.default_control_text(node))
+    }
+}
+
+/// Mutations produced by a replay step. The bindings use the same observer
+/// and custom-element notification functions as a direct DOM operation.
+pub enum EditMutation {
+    Children {
+        parent: NodeId,
+        child: NodeId,
+        added: bool,
+        siblings: Option<(Option<NodeId>, Option<NodeId>)>,
+    },
+    Text {
+        node: NodeId,
+        old: String,
+    },
+    Attribute {
+        node: NodeId,
+        name: String,
+        old: Option<String>,
+        new: Option<String>,
+    },
+    Other,
+}
+
+pub struct EditReplay {
+    entry: Box<Entry>,
+    redo: bool,
+    pos: usize,
+    identity: crate::DocumentWeak,
+}
+
+impl EditReplay {
+    pub fn advance(&mut self, doc: &mut Document) -> Option<EditMutation> {
+        if self.pos >= self.entry.changes.len() || !self.identity.is_for(doc) {
+            return None;
+        }
+        let i = if self.redo {
+            self.pos
+        } else {
+            self.entry.changes.len() - 1 - self.pos
+        };
+        self.pos += 1;
+        Some(self.entry.changes[i].apply(doc, self.redo))
+    }
+
+    pub fn finish(mut self, doc: &mut Document) -> bool {
+        if self.pos != self.entry.changes.len() || !self.identity.is_for(doc) {
+            return false;
+        }
+        let sel = if self.redo { self.entry.after } else { self.entry.before };
+        sel.restore(doc, self.entry.host);
+        self.entry.typing = false;
+        let stacks = doc.history.stacks.get_or_insert_with(Default::default);
+        (if self.redo { &mut stacks.undo } else { &mut stacks.redo }).push_back(self.entry);
+        true
+    }
+}
+
+impl Change {
+    fn target(&self) -> NodeId {
+        match self {
+            Self::Child { parent, .. } => *parent,
+            Self::Text { node, .. }
+            | Self::Control { node, .. }
+            | Self::Attribute { node, .. }
+            | Self::Namespace { node, .. } => *node,
+        }
+    }
+
+    fn apply(&self, doc: &mut Document, redo: bool) -> EditMutation {
+        match self {
+            Self::Child {
+                parent,
+                child,
+                next,
+                inserted,
+            } => {
+                let added = *inserted == redo;
+                let siblings = if added {
+                    doc.insert_before(*parent, *child, *next);
+                    None
+                } else {
+                    let siblings = (doc.prev_sibling(*child), doc.next_sibling(*child));
+                    doc.detach(*child);
+                    Some(siblings)
+                };
+                EditMutation::Children { parent: *parent, child: *child, added, siblings }
+            }
+            Self::Text { node, delta } => {
+                let current = doc.char_data(*node).unwrap();
+                let offset = current[..delta.start].encode_utf16().count();
+                let (from, to) = delta.parts(redo);
+                let old = doc
+                    .replace_data(*node, offset, from.encode_utf16().count(), to)
+                    .unwrap();
+                EditMutation::Text { node: *node, old }
+            }
+            Self::Control {
+                node,
+                delta,
+                was_dirty,
+                is_dirty,
+            } => {
+                let dirty = if redo { is_dirty } else { was_dirty };
+                if *dirty {
+                    let (from, to) = delta.parts(redo);
+                    let mut text = doc.history_control_text(*node);
+                    text.replace_range(delta.start..delta.start + from.len(), to);
+                    doc.set_control_value(*node, Some(&text));
+                } else {
+                    doc.set_control_value(*node, None);
+                }
+                EditMutation::Other
+            }
+            Self::Attribute { node, name, old, new } => {
+                let html = doc.is_html;
+                doc.is_html = false; // name already has its stored case
+                doc.set_attr(*node, name, if redo { new } else { old }.as_deref());
+                doc.is_html = html;
+                let (old, new) = if redo { (old, new) } else { (new, old) };
+                EditMutation::Attribute {
+                    node: *node,
+                    name: name.clone(),
+                    old: old.clone(),
+                    new: new.clone(),
+                }
+            }
+            Self::Namespace { node, name, old, new } => {
+                doc.set_attr_namespace(*node, name, if redo { new } else { old }.as_deref());
+                EditMutation::Other
+            }
+        }
+    }
+}
+
+// Simulate touched fields before the first real mutation. Script can have
+// removed an anchor or edited text since the entry was made.
+#[derive(Default)]
+struct Preflight<'a> {
+    links: HashMap<NodeId, Links>,
+    strings: HashMap<(NodeId, bool), String>,
+    dirty: HashMap<NodeId, bool>,
+    attrs: HashMap<(NodeId, &'a str, bool), Option<&'a str>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Location {
+    parent: Option<NodeId>,
+    root: NodeId,
+}
+
+#[derive(Clone, Copy)]
+struct Links {
+    parent: Option<NodeId>,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+    last: Option<NodeId>,
+}
+
+impl<'a> Preflight<'a> {
+    fn links(&mut self, doc: &Document, node: NodeId) -> &mut Links {
+        self.links.entry(node).or_insert_with(|| {
+            let n = doc.node(node);
+            Links {
+                parent: n.parent,
+                prev: n.prev_sibling,
+                next: n.next_sibling,
+                last: n.last_child,
+            }
+        })
+    }
+
+    fn location(&self, doc: &Document, host: NodeId, node: NodeId) -> Location {
+        let parent_of = |n: NodeId| self.links.get(&n).map_or_else(|| doc.parent(n), |link| link.parent);
+        let mut root = node;
+        while root != host {
+            let Some(parent) = parent_of(root) else { break };
+            root = parent;
+        }
+        Location {
+            parent: parent_of(node),
+            root,
+        }
+    }
+
+    fn child(&mut self, doc: &Document, parent: NodeId, child: NodeId, next: Option<NodeId>, inserting: bool) -> bool {
+        let c = *self.links(doc, child);
+        if next.is_some_and(|n| self.links(doc, n).parent != Some(parent)) {
+            return false;
+        }
+        let prev = if inserting {
+            if c.parent.is_some() {
+                return false;
+            }
+            let mut p = Some(parent);
+            while let Some(n) = p {
+                if n == child {
+                    return false;
+                }
+                p = self.links(doc, n).parent;
+            }
+            match next {
+                Some(n) => self.links(doc, n).prev,
+                None => self.links(doc, parent).last,
+            }
+        } else {
+            if c.parent != Some(parent) || c.next != next {
+                return false;
+            }
+            c.prev
+        };
+        if let Some(n) = prev {
+            self.links(doc, n).next = if inserting { Some(child) } else { next };
+        }
+        let left = if inserting { Some(child) } else { prev };
+        if let Some(n) = next {
+            self.links(doc, n).prev = left;
+        } else {
+            self.links(doc, parent).last = left;
+        }
+        let c = self.links(doc, child);
+        c.parent = inserting.then_some(parent);
+        c.prev = if inserting { prev } else { None };
+        c.next = if inserting { next } else { None };
+        true
+    }
+
+    fn check(&mut self, doc: &'a Document, change: &'a Change, redo: bool) -> bool {
+        match change {
+            Change::Child {
+                parent,
+                child,
+                next,
+                inserted,
+            } => self.child(doc, *parent, *child, *next, *inserted == redo),
+            Change::Text { node, delta } | Change::Control { node, delta, .. } => {
+                let control = matches!(change, Change::Control { .. });
+                if let Change::Control {
+                    was_dirty, is_dirty, ..
+                } = change
+                {
+                    let dirty = self
+                        .dirty
+                        .entry(*node)
+                        .or_insert_with(|| doc.control_values.contains_key(node));
+                    if *dirty != if redo { *was_dirty } else { *is_dirty } {
+                        return false;
+                    }
+                    *dirty = if redo { *is_dirty } else { *was_dirty };
+                    // Clearing the dirty value reveals the current default.
+                    // A script may have changed it independently of the edit.
+                    let result_hash = if redo { delta.new_hash } else { delta.old_hash };
+                    if !*dirty && Replacement::fingerprint(&doc.default_control_text(*node)) != result_hash {
+                        return false;
+                    }
+                }
+                let text = self.strings.entry((*node, control)).or_insert_with(|| {
+                    if control {
+                        doc.history_control_text(*node)
+                    } else {
+                        doc.char_data(*node).unwrap_or_default().into()
+                    }
+                });
+                let (from, to) = delta.parts(redo);
+                if Replacement::fingerprint(text) != if redo { delta.old_hash } else { delta.new_hash } {
+                    return false;
+                }
+                let range = delta.start..delta.start + from.len();
+                if text.get(range.clone()) != Some(from) {
+                    return false;
+                }
+                text.replace_range(range, to);
+                true
+            }
+            Change::Attribute { node, name, old, new } | Change::Namespace { node, name, old, new } => {
+                let ns = matches!(change, Change::Namespace { .. });
+                let v = self.attrs.entry((*node, name, ns)).or_insert_with(|| {
+                    if ns {
+                        doc.attr_namespace(*node, name)
+                    } else {
+                        doc.attr(*node, name)
+                    }
+                });
+                let (from, to) = if redo { (old, new) } else { (new, old) };
+                if *v != from.as_deref() {
+                    return false;
+                }
+                *v = to.as_deref();
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BoundaryPoint, ControlDirection, Mutation};
+
+    fn editor() -> (Document, NodeId, NodeId) {
+        let mut doc = Document::new();
+        let host = doc.create_element("div", vec![]);
+        doc.append_child(Document::ROOT, host);
+        let node = doc.create_text("a😀b");
+        doc.append_child(host, node);
+        let caret = BoundaryPoint { node, offset: 3 };
+        doc.set_selection(caret, caret);
+        (doc, host, node)
+    }
+
+    #[test]
+    fn undo_and_redo_restore_nodes_selection_attributes_and_restyle_log() {
+        let (mut doc, host, node) = editor();
+        let link = doc.create_element("a", vec![]);
+        doc.append_child(host, link);
+        doc.set_attr(link, "x:href", Some("old"));
+        doc.set_attr_namespace(link, "x:href", Some("urn:x"));
+        doc.track_mutations(true);
+        assert!(doc.begin_edit(host, false));
+        doc.set_attr(link, "x:href", None);
+        doc.replace_data(node, 1, 2, "ē");
+        doc.insert_before(link, node, None);
+        let caret = BoundaryPoint { node, offset: 2 };
+        doc.set_selection(caret, caret);
+        doc.end_edit();
+        doc.take_mutations();
+        assert!(doc.replay_edit(host, false));
+        assert_eq!(doc.parent(node), Some(host));
+        assert_eq!(doc.next_sibling(node), Some(link));
+        assert_eq!(doc.char_data(node), Some("a😀b"));
+        assert_eq!(doc.selection().unwrap().anchor().offset, 3);
+        assert_eq!(doc.attr(link, "x:href"), Some("old"));
+        assert_eq!(doc.attr_namespace(link, "x:href"), Some("urn:x"));
+        assert!(doc.take_mutations().entries.contains(&Mutation::Text { node }));
+        assert!(doc.replay_edit(host, true));
+        assert_eq!(doc.parent(node), Some(link));
+        assert_eq!(doc.char_data(node), Some("aēb"));
+        assert_eq!(doc.selection().unwrap().anchor(), caret);
+        assert_eq!(doc.attr(link, "x:href"), None);
+    }
+
+    #[test]
+    fn invalidated_earlier_operation_never_partially_undoes_a_later_one() {
+        let (mut doc, host, node) = editor();
+        doc.begin_edit(host, false);
+        doc.set_text(node, "changed");
+        doc.set_attr(host, "class", Some("edited"));
+        doc.end_edit();
+        doc.set_text(node, "external");
+        doc.track_mutations(true);
+        assert!(!doc.replay_edit(host, false));
+        assert!(!doc.has_mutations());
+        assert_eq!(doc.attr(host, "class"), Some("edited"));
+    }
+
+    #[test]
+    fn control_dirty_state_grouping_and_session_lifetime() {
+        let mut doc = Document::new();
+        let host = doc.create_element("textarea", vec![]);
+        let initial = doc.create_text("a");
+        doc.append_child(Document::ROOT, host);
+        doc.append_child(host, initial);
+        for (i, text) in ["ab", "abc"].iter().enumerate() {
+            doc.begin_edit(host, true);
+            doc.set_control_value(host, Some(text));
+            doc.set_control_selection(host, i + 2, i + 2, ControlDirection::None);
+            doc.end_edit();
+        }
+        assert!(!doc.clone().can_replay_edit(host, false));
+        assert!(doc.replay_edit(host, false));
+        assert!(!doc.control_values.contains_key(&host));
+        assert_eq!(doc.text_content(host), "a");
+        assert!(!doc.can_replay_edit(host, false));
+        assert!(doc.replay_edit(host, true));
+        assert_eq!(doc.control_value(host), Some("abc"));
+        assert_eq!(doc.control_selection(host).start, 3);
+        doc.replace_identity();
+        assert!(!doc.can_replay_edit(host, false));
+    }
+
+    #[test]
+    fn changing_a_controls_default_invalidates_undo_to_the_pristine_value() {
+        let mut doc = Document::new();
+        let host = doc.create_element("input", vec![("value".into(), "initial".into())]);
+        doc.append_child(Document::ROOT, host);
+        assert!(doc.begin_edit(host, true));
+        doc.set_control_value(host, Some("typed"));
+        doc.end_edit();
+        doc.set_attr(host, "value", Some("external"));
+        assert!(!doc.replay_edit(host, false));
+        assert_eq!(doc.control_value(host), Some("typed"));
+    }
+
+    #[test]
+    fn moving_an_edited_node_to_another_host_invalidates_replay() {
+        let (mut doc, host, node) = editor();
+        doc.begin_edit(host, true);
+        doc.set_text(node, "change");
+        doc.end_edit();
+        let other = doc.create_element("section", vec![]);
+        doc.append_child(Document::ROOT, other);
+        doc.insert_before(other, node, None);
+        assert!(!doc.replay_edit(host, false));
+        assert_eq!(doc.char_data(node), Some("change"));
+    }
+
+    #[test]
+    fn dropping_pages_releases_detached_node_histories_each_cycle() {
+        for _ in 0..128 {
+            let (mut doc, host, node) = editor();
+            let identity = doc.weak_identity();
+            doc.begin_edit(host, false);
+            doc.detach(node);
+            doc.end_edit();
+            assert!(doc.can_replay_edit(host, false));
+            drop(doc);
+            assert!(identity.0.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn new_edits_drop_redo_and_oversize_edits_release_history() {
+        let (mut doc, host, node) = editor();
+        for value in ["a", "b"] {
+            doc.begin_edit(host, false);
+            doc.set_text(node, value);
+            doc.end_edit();
+        }
+        assert!(doc.replay_edit(host, false));
+        doc.begin_edit(host, false);
+        doc.set_text(node, "c");
+        doc.end_edit();
+        assert!(!doc.can_replay_edit(host, true));
+        doc.begin_edit(host, false);
+        doc.set_text(node, &"x".repeat(MAX_BYTES + 1));
+        doc.end_edit();
+        assert!(!doc.can_replay_edit(host, false));
+    }
+}

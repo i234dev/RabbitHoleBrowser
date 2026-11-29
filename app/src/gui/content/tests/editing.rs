@@ -191,3 +191,30 @@ fn handler_selection_changes_survive_value_sync_and_next_input() {
     key(&h, "x", true, None);
     check(&h, &rx, "area.value==='sample'&&area.selectionStart===0&&area.selectionEnd===6");
 }
+
+#[test]
+fn native_text_control_history_restores_values_and_selections() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, r#"<!doctype html><input id=field value=abcd><textarea id=area>abcd</textarea>"#);
+    wait_for(&rx, 1, Duration::from_secs(20), is_frame).expect("first frame");
+    for id in ["field", "area"] {
+        eval(&h, &rx, &format!("window.edit=document.getElementById('{id}');edit.focus();edit.setSelectionRange(1,3,'backward')"));
+        key(&h, "X", false, None);
+        key(&h, "Y", false, None);
+        key(&h, "v", true, Some("😀"));
+        check(&h, &rx, "edit.value==='aXY😀d'&&edit.selectionStart===5");
+        key(&h, "Backspace", false, None);
+        check(&h, &rx, "edit.value==='aXYd'&&document.queryCommandEnabled('undo')");
+        check(&h, &rx, "document.execCommand('undo')&&edit.value==='aXY😀d'");
+        key(&h, "z", true, None);
+        check(&h, &rx, "edit.value==='aXYd'&&edit.selectionStart===3");
+        key(&h, "z", true, None);
+        check(&h, &rx, "edit.value==='abcd'&&edit.selectionStart===1&&edit.selectionEnd===3&&edit.selectionDirection==='backward'");
+        check(&h, &rx, "document.execCommand('redo')&&edit.value==='aXYd'&&edit.selectionStart===3");
+        key(&h, "y", true, None);
+        check(&h, &rx, "edit.value==='aXY😀d'&&edit.selectionStart===5");
+        key(&h, "Delete", false, None);
+        check(&h, &rx, "edit.value==='aXY😀'&&!document.queryCommandEnabled('redo')");
+    }
+}

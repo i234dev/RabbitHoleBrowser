@@ -6,11 +6,13 @@
 use std::collections::HashMap;
 use std::fmt;
 
+mod history;
 mod index;
 mod live;
 mod select;
 mod selection;
 mod xmlser;
+pub use history::{EditMutation, EditReplay};
 pub use selection::{CustomHighlight, DocSelection, HighlightRange, SelectionRange};
 pub use xmlser::{XML_NS, XMLNS_NS};
 pub use live::{BoundaryPoint, IteratorPosition};
@@ -262,6 +264,7 @@ impl DocumentWeak {
 #[derive(Clone)]
 pub struct Document {
     identity: DocumentIdentity,
+    history: history::History,
     pub nodes: Vec<Node>,
     /// Incremented on every mutation made through the `Document` API.
     epoch: u64,
@@ -403,6 +406,7 @@ impl Document {
     pub fn new() -> Self {
         Document {
             identity: DocumentIdentity::new(),
+            history: history::History::default(),
             nodes: vec![Node {
                 parent: None,
                 first_child: None,
@@ -460,7 +464,10 @@ impl Document {
 
     /// document.open replaces an incarnation while retaining the arena/Realm.
     /// Ordinary DOM mutations preserve this identity.
-    pub fn replace_identity(&mut self) { self.identity = DocumentIdentity::new(); }
+    pub fn replace_identity(&mut self) {
+        self.identity = DocumentIdentity::new();
+        self.history = history::History::default();
+    }
 
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -617,6 +624,7 @@ impl Document {
             None => self.nodes[parent].first_child = Some(child),
         }
         self.nodes[parent].last_child = Some(child);
+        if self.history.pending.is_some() { self.history_child(parent, child, None, true); }
         self.record(Mutation::Children { parent, child });
         self.select_tree_changed(parent, child, true);
     }
@@ -724,6 +732,7 @@ impl Document {
         c.parent = None;
         c.prev_sibling = None;
         c.next_sibling = None;
+        if self.history.pending.is_some() { self.history_child(parent, child, next, false); }
         self.record(Mutation::Children { parent, child });
         self.select_tree_changed(parent, child, false);
     }
@@ -755,6 +764,7 @@ impl Document {
                     Some(p) => self.nodes[p].next_sibling = Some(child),
                     None => self.nodes[parent].first_child = Some(child),
                 }
+                if self.history.pending.is_some() { self.history_child(parent, child, Some(r), true); }
                 self.record(Mutation::Children { parent, child });
                 self.select_tree_changed(parent, child, true);
             }
@@ -787,6 +797,28 @@ impl Document {
         self.control_values.get(&id).map(|s| s.as_str()).or_else(|| self.attr(id, "value"))
     }
 
+    pub fn supports_control_selection(&self, id: NodeId) -> bool {
+        match self.tag(id) {
+            Some("textarea") => true,
+            Some("input") => {
+                let ty = self.attr(id, "type").unwrap_or_default().to_ascii_lowercase();
+                // Unknown input types use the text state.
+                !matches!(ty.as_str(), "hidden" | "email" | "date" | "month" | "week" | "time"
+                    | "datetime-local" | "number" | "range" | "color" | "checkbox" | "radio"
+                    | "file" | "submit" | "image" | "reset" | "button")
+            }
+            _ => false,
+        }
+    }
+
+    fn default_control_text(&self, id: NodeId) -> String {
+        if self.is_element(id, "textarea") {
+            self.text_content(id)
+        } else {
+            self.attr(id, "value").unwrap_or_default().to_owned()
+        }
+    }
+
     fn control_text_length(&self, id: NodeId) -> usize {
         if self.is_element(id, "textarea") && self.control_value(id).is_none() {
             self.text_content(id).encode_utf16().count()
@@ -807,13 +839,25 @@ impl Document {
     /// Set a control selection without changing its value or DOM ranges.
     pub fn set_control_selection(&mut self, id: NodeId, start: usize, end: usize, direction: ControlDirection) {
         let end = end.min(self.control_text_length(id));
-        self.control_selections.insert(id, ControlSelection { start: start.min(end), end, direction });
+        let selection = ControlSelection { start: start.min(end), end, direction };
+        let previous = self.control_selections.insert(id, selection);
+        if previous.unwrap_or_default() != selection && self.history.pending.is_none() {
+            self.break_edit_group();
+        }
     }
 
     /// Set (`Some`) or clear (`None`, back to the default value) the dirty
     /// value of a form control. Recorded as a change of `value`.
     pub fn set_control_value(&mut self, id: NodeId, value: Option<&str>) {
         let old = self.control_value(id).map(|s| s.to_string());
+        if self.history.pending.is_some() {
+            let previous_dirty = self.control_values.get(&id);
+            if previous_dirty.map(String::as_str) != value {
+                let default = self.default_control_text(id);
+                let before = previous_dirty.map(String::as_str).unwrap_or(&default);
+                self.history.pending.as_mut().unwrap().text(id, before, value.unwrap_or(&default), Some((previous_dirty.is_some(), value.is_some())));
+            }
+        }
         match value {
             Some(v) => {
                 if self.control_values.get(&id).map(|s| s.as_str()) == Some(v) {
@@ -972,6 +1016,10 @@ impl Document {
 
     /// Record the namespace of attribute `qname` of `id` (None: no namespace).
     pub fn set_attr_namespace(&mut self, id: NodeId, qname: &str, ns: Option<&str>) {
+        if self.history.pending.is_some() {
+            let old = self.attr_namespace(id, qname).map(str::to_owned);
+            self.history.pending.as_mut().unwrap().attribute(id, qname, old.as_deref(), ns.filter(|s| !s.is_empty()), true);
+        }
         match ns.filter(|n| !n.is_empty()) {
             Some(n) => {
                 self.attr_namespaces.insert((id, qname.to_string()), n.to_string());
@@ -1026,7 +1074,10 @@ impl Document {
                     let old = el.attrs[i].1.clone();
                     el.attrs.retain(|(k, _)| *k != name);
                     if !self.attr_namespaces.is_empty() {
-                        self.attr_namespaces.remove(&(id, name.clone()));
+                        let removed = self.attr_namespaces.remove(&(id, name.clone()));
+                        if let Some(entry) = &mut self.history.pending {
+                            entry.attribute(id, &name, removed.as_deref(), None, true);
+                        }
                     }
                     Some(old)
                 }
@@ -1036,25 +1087,14 @@ impl Document {
         if name == "popover" && self.popover_open(id) && old.as_deref().map(Self::popover_mode) != value.map(Self::popover_mode) {
             self.set_popover_open(id, false);
         }
+        if let Some(entry) = &mut self.history.pending {
+            entry.attribute(id, &name, old.as_deref(), value, false);
+        }
         self.select_attribute_changed(id, &name, old.is_some(), value.is_some());
         if self.lookup.active() {
             self.lookup.attr_changed(id, &name, old.as_deref(), value);
         }
         self.record(Mutation::Attr { node: id, name, old });
-    }
-
-    /// Replace the text of a text node.
-    pub fn set_text(&mut self, id: NodeId, text: &str) {
-        if let NodeData::Text(t) = &mut self.nodes[id].data {
-            if t != text {
-                let old_len = t.encode_utf16().count();
-                *t = text.to_string();
-                self.record(Mutation::Text { node: id });
-                if !self.live_points.is_empty() {
-                    self.live_replace_data(id, 0, old_len, text.encode_utf16().count());
-                }
-            }
-        }
     }
 
     /// Is the node attached to the document (reachable from the root,

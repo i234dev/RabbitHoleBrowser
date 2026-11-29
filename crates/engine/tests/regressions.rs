@@ -1672,3 +1672,71 @@ fn selector_text_preserves_namespace_matching_and_quoted_attribute_spaces() {
     })()"#);
     assert_eq!(result, ".x > b|*[*|key='a  b'] / *|*.x > span / #a > span:is(.x)");
 }
+
+#[test]
+fn editing_history_shares_commands_and_uncancelled_keyboard_default() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div contenteditable id=ed><b>A</b>B</div>");
+    let output = eval(&e, &mut page, r#"(()=>{
+        const ed=document.querySelector('#ed'), keep=ed.firstChild, s=getSelection();
+        window.events=[];
+        ed.focus();
+        keep.marker=41;
+        keep.addEventListener('click',()=>keep.marker++);
+        s.setBaseAndExtent(ed,0,ed,1);
+        document.execCommand('delete');
+        const deleted=ed.innerHTML;
+        const enabled=document.queryCommandEnabled('undo');
+        const observer=new MutationObserver(()=>{});
+        observer.observe(ed,{subtree:true,childList:true});
+        const undone=document.execCommand('undo');
+        const sawNode=observer.takeRecords().some(r=>Array.from(r.addedNodes).includes(keep));
+        observer.disconnect();
+        keep.click();
+        ed.addEventListener('beforeinput',e=>{
+          events.push(e.inputType+':'+e.isTrusted);
+          if(window.cancelHistory)e.preventDefault();
+        });
+        ed.addEventListener('input', e=>events.push(e.inputType));
+        return [deleted,enabled,undone,sawNode,ed.firstChild===keep,keep.marker,ed.innerHTML].join('|');
+    })()"#);
+    assert_eq!(output, "B|true|true|true|true|42|<b>A</b>B");
+    let mods = Modifiers { ctrl: true, ..Default::default() };
+    eval(&e, &mut page, "window.cancelHistory=true");
+    e.key_input(&mut page,"y","KeyY",true,mods);
+    assert_eq!(eval(&e,&mut page,"ed.innerHTML"), "<b>A</b>B");
+    eval(&e, &mut page, "window.cancelHistory=false");
+    e.key_input(&mut page,"z","KeyZ",true,Modifiers { shift: true, ..mods });
+    assert_eq!(eval(&e,&mut page,"[ed.innerHTML,...events].join('|')"), "B|historyRedo:true|historyRedo:true|historyRedo");
+}
+
+#[test]
+fn editing_history_restores_typed_pasted_and_deleted_contenteditable_text() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div contenteditable=plaintext-only id=ed>a</div>");
+    eval(&e, &mut page, "ed.focus();getSelection().collapse(ed.firstChild,1)");
+    let ctrl = Modifiers { ctrl: true, ..Default::default() };
+    e.key_input(&mut page, "b", "KeyB", true, Modifiers::default());
+    e.clipboard_key_default(&mut page, "v", ctrl, Some("😀")).expect("paste handled");
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab😀");
+    e.key_input(&mut page, "Backspace", "Backspace", true, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab");
+    e.key_input(&mut page, "z", "KeyZ", true, ctrl);
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab😀");
+    assert_eq!(eval(&e, &mut page, "document.execCommand('undo')+'|'+ed.textContent"), "true|ab");
+    assert_eq!(eval(&e, &mut page, "document.execCommand('undo')+'|'+ed.textContent"), "true|a");
+    e.key_input(&mut page, "z", "KeyZ", true, Modifiers { meta: true, shift: true, ..Default::default() });
+    assert_eq!(eval(&e, &mut page, "ed.textContent"), "ab");
+}
+
+#[test]
+fn editing_history_shares_headless_control_typing_and_script_commands() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<textarea id=area>abcd</textarea>");
+    eval(&e, &mut page, "area.focus();area.setSelectionRange(1,3,'backward')");
+    e.key_input(&mut page, "X", "KeyX", true, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "[area.value,area.selectionStart,area.selectionEnd].join('|')"), "aXd|2|2");
+    assert_eq!(eval(&e, &mut page, "document.execCommand('undo')+'|'+[area.value,area.selectionStart,area.selectionEnd,area.selectionDirection].join('|')"), "true|abcd|1|3|backward");
+    e.key_input(&mut page, "y", "KeyY", true, Modifiers { ctrl: true, ..Default::default() });
+    assert_eq!(eval(&e, &mut page, "area.value"), "aXd");
+}
