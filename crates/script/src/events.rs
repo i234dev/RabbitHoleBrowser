@@ -834,6 +834,64 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
     }
 }
 
+/// HTML "erase all event listeners and handlers" for document `d` (its
+/// shadow-including inclusive descendants and, for this realm's own
+/// document, the window): every listener is removed at once (also from a
+/// dispatch in progress) and event handlers are deactivated.
+pub(crate) fn erase_listeners_and_handlers(realm: &mut Realm, d: u32) {
+    let mut keys: Vec<TargetKey> = with_doc(d, |doc| doc.shadow_including_descendants(rabbithole_dom::Document::ROOT)).into_iter().map(|node| TargetKey::Node(NodeRef { doc: d, node })).collect();
+    if d == 0 {
+        keys.push(TargetKey::Window);
+    }
+    let mut unrooted = Vec::new();
+    let mut handler_objects = Vec::new();
+    let mut attributes = Vec::new();
+    {
+        let st = state();
+        let mut st = st.borrow_mut();
+        for key in &keys {
+            if let Some(list) = st.listeners.remove(key) {
+                for l in list {
+                    l.removed.set(true);
+                    if !l.callback.is_null() {
+                        unrooted.push(l.callback);
+                    }
+                }
+            }
+            match key {
+                TargetKey::Node(n) => {
+                    if let Some(&o) = st.wrappers.get(n) {
+                        handler_objects.push(o);
+                    }
+                    attributes.push(*n);
+                }
+                TargetKey::Window => handler_objects.push(realm.global()),
+                TargetKey::Object(_) => {}
+            }
+        }
+        st.listener_counts.retain(|(k, _), _| !keys.contains(k));
+    }
+    for cb in unrooted {
+        unroot_value(realm, &cb);
+    }
+    // IDL handlers (hidden `__on_<type>` properties) become null.
+    for o in handler_objects {
+        let hidden: Vec<PropertyKey> = realm.obj(o).props.keys().into_iter().filter(|k| matches!(k, PropertyKey::String(s) if s.to_rust_string().starts_with("__on_"))).collect();
+        for k in hidden {
+            realm.define_property(o, k, Value::Null, rabbithole_js::HIDDEN);
+        }
+    }
+    // Content attribute handlers are deactivated until the attribute is set.
+    for n in attributes {
+        let types: Vec<String> = with_doc(d, |doc| doc.element(n.node).map(|e| e.attrs.iter().filter_map(|(k, _)| k.strip_prefix("on").map(str::to_string)).collect()).unwrap_or_default());
+        let st = state();
+        let mut st = st.borrow_mut();
+        for ty in types {
+            st.inline_handlers.insert((n, ty), Value::Null);
+        }
+    }
+}
+
 pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &Value, capture: bool) {
     let removed_cb = {
         let st = state();
@@ -1528,7 +1586,8 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     let body = with_doc(n.doc, |doc| doc.attr(n.node, &attr).map(|s| s.to_string()))?;
     let cached = state().borrow().inline_handlers.get(&(n, ty.to_string())).cloned();
     if let Some(c) = cached {
-        return Some(c);
+        // Null: deactivated by document.open until the attribute changes.
+        return (!c.is_null()).then_some(c);
     }
     let src = format!("(function(event) {{\n{body}\n}})");
     match realm.eval(&src, "inline-handler") {
