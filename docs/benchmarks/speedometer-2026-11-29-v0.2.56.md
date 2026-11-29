@@ -164,3 +164,43 @@ Relative to published, the current candidate recorded 0.98963× overall,
 0.97337× in the asynchronous Lit `CompletingAllItems` phase. The candidate
 was slower in all four rounds of both phases. Preact `Adding100Items`
 measured 0.99904× in this VM replay, with two faster rounds.
+
+## Apple Silicon JIT on the MacBook Air M5
+
+From 16:49:46 to 16:54:53 Europe/Madrid on 29 November 2026, an Apple M5
+MacBook Air (Mac17,3, macOS 27.2.1) ran the same full Speedometer 3.1 corpus
+`1386415be8fe`, 20 workloads and three iterations per invocation. Both
+ARM64 headless `shot` binaries used Rust 1.99.1, the Cargo `release`
+profile and loopback HTTP at 1280 × 900. The machine was on AC power. The
+build lock was held throughout and all 55 compiler-process checks returned
+zero. The first run of each configuration was used for warm-up. The eight
+measured rounds rotated the execution order.
+
+A is the published `0789695f` with its interpreter. B and C are the same
+candidate binary from `c46d8a7b`, with the interpreter and native JIT
+respectively. The benchmark used the normal JIT hotness threshold. A
+separate release CLI smoke test with the threshold forced to zero returned
+the expected sum and reported 1,584 entries into native code.
+
+| Round | A (ms) | B (ms) | C (ms) | A/C | B/C |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 83.022 | 83.197 | 77.715 | 1.06829 | 1.07054 |
+| 2 | 83.690 | 83.115 | 77.805 | 1.07564 | 1.06825 |
+| 3 | 83.150 | 83.203 | 77.712 | 1.06998 | 1.07066 |
+| 4 | 83.023 | 83.404 | 77.827 | 1.06676 | 1.07166 |
+| 5 | 83.093 | 83.210 | 78.479 | 1.05879 | 1.06028 |
+| 6 | 83.705 | 82.937 | 77.647 | 1.07802 | 1.06813 |
+| 7 | 83.495 | 83.286 | 77.875 | 1.07217 | 1.06948 |
+| 8 | 82.926 | 83.191 | 77.748 | 1.06660 | 1.07001 |
+
+The candidate with JIT measured **1.06913× versus 0.2.55** and
+**1.06975× versus the candidate interpreter**, with eight faster rounds
+in each comparison. The interpreter-only comparison between versions was
+0.99898×. The largest JIT gains included React Redux (1.26029×), the
+performance dashboard (1.23050×) and React Complex DOM (1.21200×).
+Preact Complex DOM measured 0.95663× with JIT versus the same candidate's
+interpreter. These results describe the native ARM64 macOS run.
+
+Published `shot` SHA-256 `3dabd7b90836431c29b32b8ac9e1ab0e0043d5cfea7c24662a41a7d831c26cfe`.
+Candidate `shot` SHA-256 `65b134c028734a4dc204403f9b01754d1c0b98d6d1eec81f36a969415c82c915`.
+Candidate CLI SHA-256 `3c2383ce3d7b1aa02a37b2a07087702f1732bdf3d59b79f9dcea712b5caab362`.

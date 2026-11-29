@@ -40,7 +40,9 @@ passed 17,066 of 19,627 CSS reftests and 1,948,419 of 2,119,767 subtests
 across 38,226 WPT testharness pages. [WPT measurement](docs/benchmarks/wpt-2026-11-29-v0.2.56.md)
 
 The full Speedometer 3.1 control on the Dell measured `ff1d27ce` at 0.995×
-versus the published 0.2.55 binary. [Speedometer measurement](docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
+versus the published 0.2.55 binary. On the MacBook Air M5, the native JIT
+in `c46d8a7b` measured 1.069× versus 0.2.55 and 1.070× versus its own
+interpreter. [Speedometer measurements](docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
 
 Version 0.2.55 makes layout independent of its history: incremental results
 match a full recomputation on 12 public sites while hovering and scrolling
