@@ -1620,24 +1620,32 @@ fn scroll_anchor_selection_and_shift() {
     // which has nothing inside: #b1 is the anchor.
     let before = Fixture::new(html, &format!("{base} #a{{height:300px}}"));
     let tree = before.layout();
-    let anchor = tree.scroll_anchor((0.0, 400.0)).expect("anchor");
+    let anchor = tree.scroll_anchor((0.0, 400.0), &before.doc, &before.styles, None).expect("anchor");
     assert_eq!(anchor.node, id(&before, "b1"));
     assert_eq!(anchor.rect.y, 300.0);
     // 200px more above it: scroll 200px further.
     let after = Fixture::new(html, &format!("{base} #a{{height:500px}}"));
-    assert_eq!(after.layout().scroll_anchor_shift(&after.doc, &anchor), Some(200.0));
+    assert_eq!(after.layout().scroll_anchor_shift(&after.doc, &after.styles, &anchor), Some(200.0));
     // Nothing moved: no adjustment.
-    assert_eq!(tree.scroll_anchor_shift(&before.doc, &anchor), None);
+    assert_eq!(tree.scroll_anchor_shift(&before.doc, &before.styles, &anchor), None);
     // A script repositioning the anchor suppresses the adjustment.
     let moved = Fixture::new(html, &format!("{base} #a{{height:500px}} #b1{{position:relative;top:10px}}"));
-    assert_eq!(moved.layout().scroll_anchor_shift(&moved.doc, &anchor), None);
+    assert_eq!(moved.layout().scroll_anchor_shift(&moved.doc, &moved.styles, &anchor), None);
     // `overflow-anchor: none` excludes #b and its contents: the first
     // fully visible box after it is #p.
     let none = Fixture::new(html, &format!("{base} #a{{height:300px}} #b{{overflow-anchor:none}}"));
-    assert_eq!(none.layout().scroll_anchor((0.0, 400.0)).map(|a| a.node), Some(id(&none, "p")));
+    assert_eq!(none.layout().scroll_anchor((0.0, 400.0), &none.doc, &none.styles, None).map(|a| a.node), Some(id(&none, "p")));
     // On the root, it turns anchoring off.
     let off = Fixture::new(html, &format!("{base} #a{{height:300px}} html{{overflow-anchor:none}}"));
-    assert!(off.layout().scroll_anchor((0.0, 400.0)).is_none());
+    assert!(off.layout().scroll_anchor((0.0, 400.0), &off.doc, &off.styles, None).is_none());
+    // Nothing is selected at the top of the page.
+    assert!(tree.scroll_anchor((0.0, 0.0), &before.doc, &before.styles, None).is_none());
+    // A visible priority candidate wins; an inline one stands for its
+    // block; one in an excluded subtree is skipped.
+    let pri = Fixture::new("<div id=a></div><div id=b><div id=b1></div></div><div id=c><p id=p><span id=s>x</span></p></div><div id=f style='position:fixed;top:0;height:10px'><input id=i></div>", &format!("{base} #a{{height:300px}}"));
+    let t = pri.layout();
+    assert_eq!(t.scroll_anchor((0.0, 400.0), &pri.doc, &pri.styles, Some(id(&pri, "s"))).map(|a| a.node), Some(id(&pri, "p")));
+    assert_eq!(t.scroll_anchor((0.0, 400.0), &pri.doc, &pri.styles, Some(id(&pri, "i"))).map(|a| a.node), Some(id(&pri, "b1")));
 }
 
 #[test]

@@ -1226,6 +1226,9 @@ pub struct Page {
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,
+    /// The scroll anchor selected in the last clean layout (CSS Scroll
+    /// Anchoring), invalidated when the page scrolls.
+    pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
     /// Image loading after the first layout (lazy, srcset, scripts).
     pub image_state: images::ImageState,
     /// Hover / pressed-button state for pointer events.
@@ -1500,6 +1503,7 @@ impl Engine {
             scroll_anchored: false,
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
+            scroll_anchor: None,
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             image_state: images::ImageState::default(),
@@ -1683,6 +1687,14 @@ impl Engine {
             return;
         }
         page.page_scroll = (x, y);
+        // Scrolling invalidates the scroll anchor; select it again now
+        // when the layout is current (else after the next layout, which
+        // then is not adjusted).
+        page.scroll_anchor = None;
+        page.incr.anchor_fresh = false;
+        if page.incr.layout_current() && !page.doc.has_mutations() {
+            self.select_scroll_anchor(page);
+        }
         if page.incr.depends_on_page_scroll(&page.layout) {
             self.rebuild_display_list(page);
         } else {

@@ -1302,6 +1302,33 @@ fn history_traversal_and_navigation_api() {
 }
 
 #[test]
+fn same_document_traversal_restores_the_saved_scroll_position() {
+    // The entry left by a push keeps its scroll position from before the
+    // new entry's handlers ran; traversing back restores it (unless
+    // scrollRestoration is manual).
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        scrollTo(0, 100);
+        navigation.addEventListener('navigate', (e) => e.intercept({ handler: async () => { scrollTo(0, 1100); } }));
+        window.addEventListener('popstate', () => console.log('popstate', scrollY));
+        navigation.navigate('/go').finished.then(() => {
+          console.log('pushed', scrollY);
+          history.back();
+          setTimeout(() => {
+            console.log('back', scrollY);
+            history.scrollRestoration = 'manual';
+            scrollTo(0, 5);
+            history.forward();
+            setTimeout(() => console.log('forward', scrollY), 0);
+          }, 0);
+        });
+        "#,
+    );
+    assert_eq!(out, vec!["pushed 1100", "popstate 100", "back 100", "popstate 5", "forward 5"]);
+}
+
+#[test]
 fn web_animations_and_font_loading() {
     let out = logs_of(
         "<html><body><div id=d></div></body></html>",

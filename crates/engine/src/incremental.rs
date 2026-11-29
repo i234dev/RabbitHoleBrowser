@@ -114,6 +114,13 @@ pub struct IncrementalState {
     pub video_frame_pending: bool,
     pub(crate) video_timings: Vec<(NodeId, rabbithole_script::FrameTiming)>,
     pub stats: IncrementalStats,
+    /// Some element became or stopped being absolutely positioned since
+    /// the last scroll anchoring step (a suppression trigger).
+    pub(crate) abspos_toggled: bool,
+    /// Layouts done when the scroll anchor was last selected.
+    pub(crate) anchor_layouts: u64,
+    /// The scroll anchor was selected at the current scroll position.
+    pub(crate) anchor_fresh: bool,
 }
 
 impl IncrementalState {
@@ -161,6 +168,11 @@ impl IncrementalState {
     /// Is a layout or display list flush pending?
     pub fn dirty(&self) -> bool {
         self.layout_dirty || self.dl_dirty || self.layout_full
+    }
+
+    /// Layout matches the last style flush.
+    pub(crate) fn layout_current(&self) -> bool {
+        !self.layout_dirty && !self.layout_full
     }
 
     /// Changes whenever styles, layout or the display list were updated.
@@ -470,7 +482,16 @@ impl Engine {
                     }
                     incr.box_dirty.insert(c.node);
                     let display_changed = match (&c.old, &c.new) {
-                        (Some(a), Some(b)) => a.display != b.display || a.position != b.position || a.float != b.float,
+                        (Some(a), Some(b)) => {
+                            // Scroll anchoring suppression trigger: an
+                            // element becomes or stops being absolutely
+                            // positioned.
+                            let abs = |s: &rabbithole_style::ComputedStyle| matches!(s.position, rabbithole_style::Position::Absolute | rabbithole_style::Position::Fixed);
+                            if a.position != b.position && !a.display.is_none() && abs(a) != abs(b) {
+                                incr.abspos_toggled = true;
+                            }
+                            a.display != b.display || a.position != b.position || a.float != b.float
+                        }
                         _ => true,
                     };
                     if display_changed {
@@ -627,7 +648,7 @@ impl Engine {
         self.flush_style(page);
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, script, scroll_anchored, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, .. } = page;
         // Inputs changed outside the style system: images, background
         // images, scroll offsets, viewport.
         let img_ptr = |v: &Arc<rabbithole_gfx::Image>| Arc::as_ptr(v) as *const u8 as usize;
@@ -713,8 +734,6 @@ impl Engine {
         } else {
             incr.stats.layout_incremental += 1;
         }
-        // Scroll anchoring: pick what the reader sees in the old layout.
-        let anchor = if page_scroll.1 > 0.0 { layout.scroll_anchor(*page_scroll) } else { None };
         let prev = std::mem::replace(layout, rabbithole_layout::LayoutTree::empty());
         let t = std::time::Instant::now();
         *layout = rabbithole_layout::layout_incremental(prev, &ctx, &damage);
@@ -733,24 +752,63 @@ impl Engine {
         incr.dl_dirty = true;
         incr.scroll_dep = None;
         incr.clear_rects();
-        // ...and keep it in place when content above it changed size.
-        if let Some(dy) = anchor.and_then(|a| layout.scroll_anchor_shift(doc, &a)) {
-            let max_y = (layout.height - viewport.height).max(0.0);
-            let y = (page_scroll.1 + dy).clamp(0.0, max_y);
-            if y != page_scroll.1 {
-                if debug_enabled() {
-                    eprintln!("[incr] scroll anchoring: {:.0} -> {y:.0}", page_scroll.1);
+    }
+
+    /// CSS Scroll Anchoring at the end of a suppression window (layout is
+    /// up to date; layouts forced by scripts inside a task do not get
+    /// here): scroll by the distance the anchor moved unless a suppression
+    /// trigger applied, then select the anchor again when the layout
+    /// changed or it was invalidated. Nothing to do at the top of the page.
+    fn scroll_anchoring(&self, page: &mut Page) {
+        let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        let toggled = std::mem::take(&mut page.incr.abspos_toggled);
+        if page.page_scroll.1 <= 0.0 {
+            page.scroll_anchor = None;
+            return;
+        }
+        if page.incr.anchor_fresh && page.incr.anchor_layouts == layouts {
+            return;
+        }
+        if let Some(anchor) = page.scroll_anchor.take() {
+            let shift = if toggled { None } else { page.layout.scroll_anchor_shift(&page.doc, &page.styles, &anchor) };
+            if let Some(dy) = shift {
+                let max_y = (page.layout.height - page.viewport.height).max(0.0);
+                let y = (page.page_scroll.1 + dy).clamp(0.0, max_y);
+                if y != page.page_scroll.1 {
+                    if debug_enabled() {
+                        eprintln!("[incr] scroll anchoring: {:.0} -> {y:.0}", page.page_scroll.1);
+                    }
+                    page.page_scroll.1 = y;
+                    page.scroll_anchored = true;
+                    page.script.scroll_event_pending = true;
+                    page.incr.dl_dirty = true;
                 }
-                page_scroll.1 = y;
-                *scroll_anchored = true;
-                script.scroll_event_pending = true;
             }
         }
+        self.select_scroll_anchor(page);
+    }
+
+    /// Select the scroll anchor in the current (clean) layout.
+    pub(crate) fn select_scroll_anchor(&self, page: &mut Page) {
+        page.incr.anchor_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        page.incr.anchor_fresh = true;
+        // Priority candidate: the focused element when text-editable.
+        let focused = page.state.focused.filter(|&n| {
+            let Some(el) = page.doc.element(n) else { return false };
+            let mutable = el.attr("disabled").is_none() && el.attr("readonly").is_none();
+            match el.tag.as_str() {
+                "textarea" => mutable,
+                "input" => mutable && matches!(el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number" | ""),
+                _ => page.doc.editing_host(n).is_some(),
+            }
+        });
+        page.scroll_anchor = page.layout.scroll_anchor(page.page_scroll, &page.doc, &page.styles, focused);
     }
 
     /// Rebuild the display list if layout or paint inputs changed.
     pub fn flush_display_list(&self, page: &mut Page) {
         self.flush_layout(page);
+        self.scroll_anchoring(page);
         if page.incr.dl_dirty {
             self.rebuild_display_list(page);
         }
