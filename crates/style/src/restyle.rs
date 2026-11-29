@@ -216,6 +216,10 @@ struct InvalidationMap {
     /// Some `:has()` argument starts with `+` or `~`: preceding siblings of
     /// a changed element's ancestors are possible subjects.
     has_sib: bool,
+    /// Features of the compounds carrying `:has()` (its possible subjects);
+    /// `has_subjects_all` when some has none.
+    has_subjects: Vec<Feature>,
+    has_subjects_all: bool,
     /// While recording a selector: a feature the element it styles must
     /// have (from its subject compound), or `None` when unknown. A dynamic
     /// state change then restyles only the related elements with it.
@@ -223,12 +227,14 @@ struct InvalidationMap {
 }
 
 /// A simple feature an element must have to match a compound.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 enum Feature {
     Id(String),
     Class(String),
     Tag(String),
     Attr(String),
+    /// An attribute selector with a value (`[class*=x]`, `[type=a]`).
+    AttrValue(rabbithole_css::selector::AttrSelector),
 }
 
 impl Feature {
@@ -243,7 +249,12 @@ impl Feature {
         if let Some(t) = c.tag.as_ref().filter(|t| *t != "*") {
             return Some(Feature::Tag(t.to_ascii_lowercase()));
         }
-        c.attrs.first().map(|a| Feature::Attr(a.name.clone()))
+        let a = c.attrs.first()?;
+        Some(if a.op == rabbithole_css::selector::AttrOp::Exists || a.any_namespace || a.namespace.is_some() {
+            Feature::Attr(a.name.clone())
+        } else {
+            Feature::AttrValue(a.clone())
+        })
     }
 
     /// Could `el` have the feature? (ASCII case-insensitive, a superset of
@@ -254,6 +265,10 @@ impl Feature {
             Feature::Class(c) => el.attr("class").is_some_and(|v| v.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case(c))),
             Feature::Tag(t) => el.tag.eq_ignore_ascii_case(t),
             Feature::Attr(a) => el.attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case(a)),
+            Feature::AttrValue(a) => {
+                let v = el.attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case(&a.name)).map(|(_, v)| v.as_str());
+                rabbithole_css::selector::attr_value_matches(a, v)
+            }
         }
     }
 }
@@ -275,6 +290,9 @@ struct HasRule {
     down: bool,
     side: bool,
     rel: u8,
+    /// `rel` with the features of the rule's subject (what a flip
+    /// restyles).
+    dep: Dep,
 }
 
 impl HasRule {
@@ -521,6 +539,10 @@ impl InvalidationMap {
                 }
                 Pseudo::Has(list) => {
                     self.has_has = true;
+                    match Feature::of(c) {
+                        Some(f) => add_feature(&mut self.has_subjects, &f),
+                        None => self.has_subjects_all = true,
+                    }
                     self.has_outer |= rel;
                     let side = list.iter().any(|(comb, _)| matches!(comb, Combinator::NextSibling | Combinator::SubsequentSibling));
                     self.has_sib |= side;
@@ -544,6 +566,11 @@ impl InvalidationMap {
                             down: list.iter().any(|(comb, _)| matches!(comb, Combinator::Descendant | Combinator::Child)),
                             side,
                             rel,
+                            dep: {
+                                let mut d = Dep::default();
+                                d.add(rel & !R_HAS, self.subject.as_ref());
+                                d
+                            },
                         });
                     }
                     for (_, s) in list {
@@ -601,6 +628,9 @@ struct Dep {
     sib_all: bool,
     desc: Vec<Feature>,
     sib: Vec<Feature>,
+    /// Relations of compounds inside `:has()` arguments (kept apart: see
+    /// [`Marks::apply_has`]).
+    has_rel: u8,
 }
 
 fn add_feature(v: &mut Vec<Feature>, f: &Feature) {
@@ -612,6 +642,10 @@ fn add_feature(v: &mut Vec<Feature>, f: &Feature) {
 impl Dep {
     /// A selector relating with `rel`, whose subject has `subject`.
     fn add(&mut self, rel: u8, subject: Option<&Feature>) {
+        if rel & R_HAS != 0 {
+            self.has_rel |= rel;
+            return;
+        }
         self.rel |= rel;
         match subject {
             Some(f) => {
@@ -631,6 +665,7 @@ impl Dep {
 
     fn merge(&mut self, o: &Dep) {
         self.rel |= o.rel;
+        self.has_rel |= o.has_rel;
         self.desc_all |= o.desc_all;
         self.sib_all |= o.sib_all;
         for f in &o.desc {
@@ -650,6 +685,19 @@ impl StateDeps {
 
     fn is_empty(&self) -> bool {
         self.deps.is_empty()
+    }
+
+    /// The compounds `node` may match that restyle whole subtrees (for
+    /// `RH_DEBUG_INCREMENTAL`).
+    fn explain_all(&self, doc: &Document, node: NodeId) -> Vec<String> {
+        let Some(el) = doc.element(node) else { return Vec::new() };
+        self.deps
+            .iter()
+            .filter(|((tag, id, classes), d)| {
+                (d.desc_all || d.sib_all) && !tag.as_ref().is_some_and(|t| *t != el.tag) && !id.as_ref().is_some_and(|i| el.id() != Some(i.as_str())) && classes.iter().all(|c| el.has_class(c))
+            })
+            .map(|((tag, id, classes), d)| format!("{}{}{} (desc_all {}, sib_all {})", tag.as_deref().unwrap_or("*"), id.as_ref().map(|i| format!("#{i}")).unwrap_or_default(), classes.iter().map(|c| format!(".{c}")).collect::<String>(), d.desc_all, d.sib_all))
+            .collect()
     }
 
     /// Combined dependency of the compounds `node` may match.
@@ -697,6 +745,14 @@ struct Marks<'d> {
     /// results being re-evaluated: (root, root itself included). Their
     /// entries are dropped once marking is done ([`Marks::drop_stale_has`]).
     has_stale: Vec<(NodeId, bool)>,
+    /// Features of every possible `:has()` subject (none: unknown).
+    has_subjects: Option<&'d [Feature]>,
+    /// Subtrees where an element matching a non-last compound of a `:has()`
+    /// argument changed: their `:has()` subjects are checked (see
+    /// [`Marks::check_has_subtrees`]).
+    has_subtrees: Vec<NodeId>,
+    /// `:has()` results that flipped: (subject, index in `has_rules`).
+    has_flips: Vec<(NodeId, usize)>,
 }
 
 impl Marks<'_> {
@@ -803,13 +859,67 @@ impl Marks<'_> {
         }
     }
 
+    /// [`Marks::apply`] for relations of compounds inside `:has()`
+    /// arguments only: a non-last compound matching below `node` can only
+    /// flip the `:has()` of subjects in its subtree (besides the ancestors
+    /// `has_scope` checks), so those are checked instead of restyling the
+    /// whole subtree when every `:has()` compound has a feature.
+    fn apply_has(&mut self, node: NodeId, rel: u8) {
+        if rel & R_DESC != 0 && rel & R_HAS != 0 && rel & R_GLOBAL == 0 && self.has_subjects.is_some() {
+            self.has_stale.push((node, true));
+            self.has_subtrees.push(node);
+            self.apply(node, rel & !R_DESC);
+            return;
+        }
+        self.apply(node, rel);
+    }
+
+    /// Check the possible `:has()` subjects (elements with a feature of a
+    /// compound carrying `:has()`) in the subtrees queued in
+    /// `has_subtrees`: they are restyled, and where a `:has()` relating to
+    /// other elements flipped, those are as well.
+    fn check_has_subtrees(&mut self) {
+        let roots = std::mem::take(&mut self.has_subtrees);
+        let Some(feats) = self.has_subjects else { return };
+        let doc = self.doc;
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        let mut found: Vec<NodeId> = Vec::new();
+        for root in roots {
+            if !doc.is_connected(root) || !seen.insert(root) {
+                continue;
+            }
+            let all = if self.shadow { doc.shadow_including_descendants(root) } else { doc.descendants(root).collect() };
+            for n in all.into_iter().skip(1) {
+                if let Some(el) = doc.element(n) {
+                    if feats.iter().any(|f| f.matches(el)) {
+                        found.push(n);
+                    }
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        for n in found {
+            if self.global {
+                return;
+            }
+            self.has_subject(n, false);
+            if self.has_sib {
+                self.has_subject(n, true);
+            }
+        }
+    }
+
     /// The dynamic state of `node` (`:hover`, ...) flipped and it may match
     /// compounds with dependency `dep`. Descendants / sibling subtrees
     /// restricted to features are queued in `scoped` (see
     /// [`Marks::mark_scoped`]).
     fn apply_state(&mut self, node: NodeId, dep: &Dep, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
+        if dep.has_rel != 0 {
+            self.apply_has(node, dep.has_rel);
+        }
         let rel = dep.rel;
-        if rel & (R_HAS | R_GLOBAL) != 0 {
+        if rel & R_GLOBAL != 0 {
             self.apply(node, rel);
             return;
         }
@@ -893,6 +1003,10 @@ impl Marks<'_> {
                 }
             }
         }
+        if debug_enabled() && found.len() > 200 {
+            let roots: Vec<String> = scoped.iter().map(|(n, fs)| format!("<{}> {:?}", doc.tag(*n).unwrap_or("?"), fs)).take(6).collect();
+            eprintln!("[incr] {} elements restyled for features: {roots:?}", found.len());
+        }
         for n in found {
             self.mark(n, N_SELF);
         }
@@ -946,11 +1060,12 @@ impl Marks<'_> {
             self.has_budget -= 1;
             let now = rabbithole_css::selector::has_list_matches(&rule.list, self.doc, a, self.state);
             let before = self.has_cache.insert((a, i as u32), now);
-            if before != Some(now) && rule.rel & (R_DESC | R_SIB) != 0 && debug_enabled() && (Some(a) == self.doc.html_element() || Some(a) == self.doc.body()) {
+            if before != Some(now) && rule.rel & (R_DESC | R_SIB) != 0 && debug_enabled() {
                 eprintln!("[incr] :has() rule {i} on <{}> {before:?} -> {now} (rel {:#x}, tag {:?} id {:?} classes {:?})", self.doc.tag(a).unwrap_or("?"), rule.rel, rule.tag, rule.id, rule.classes);
             }
             if before != Some(now) {
-                self.apply(a, rule.rel & !R_HAS);
+                // (Restyled once marking is done, with the subject features.)
+                self.has_flips.push((a, i));
             }
         }
     }
@@ -1370,7 +1485,7 @@ impl StyleEngine {
                 self.has_cache.clear();
             }
         }
-        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_stale: Vec::new() };
+        let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subtrees: Vec::new(), has_flips: Vec::new() };
         let mut removed: Vec<NodeId> = Vec::new();
         // Shadow DOM bookkeeping: hosts whose light children changed (slot
         // assignment / fallback content), hosts whose slots changed, and
@@ -1412,7 +1527,7 @@ impl StyleEngine {
         // match flips (none known: their whole subtrees restyle).
         let sd = &inval.structural;
         let sfeats: Vec<Feature> = if structural != 0 { sd.desc.iter().chain(sd.sib.iter()).cloned().collect() } else { Vec::new() };
-        let structural_feats: Option<&[Feature]> = (sd.rel & (R_HAS | R_GLOBAL) == 0 && !sd.desc_all && !sd.sib_all).then_some(&sfeats[..]);
+        let structural_feats: Option<&[Feature]> = ((sd.rel | sd.has_rel) & (R_HAS | R_GLOBAL) == 0 && !sd.desc_all && !sd.sib_all).then_some(&sfeats[..]);
         if structural != 0 {
             for mu in &log.entries {
                 if let Mutation::Children { parent, child } = mu {
@@ -1501,14 +1616,12 @@ impl StyleEngine {
                                 }
                             }
                             if new_state.target_id.is_some() {
-                                dep.rel |= inval.target;
-                                dep.desc_all |= inval.target & R_DESC != 0;
-                                dep.sib_all |= inval.target & R_SIB != 0;
+                                dep.add(inval.target, None);
                             }
                         }
                         _ => {}
                     }
-                    if dep.rel != 0 {
+                    if dep.rel | dep.has_rel != 0 {
                         m.apply_state(node, &dep, &mut scoped);
                     }
                 }
@@ -1615,7 +1728,10 @@ impl StyleEngine {
             for &e in a.iter().filter(|e| !sb.contains(e)).chain(b.iter().filter(|e| !sa.contains(e))) {
                 if doc.is_connected(e) {
                     let dep = deps.relation(doc, e);
-                    if dep.rel != 0 {
+                    if debug_enabled() && (dep.desc_all || dep.sib_all) {
+                        eprintln!("[incr] state change on <{}> restyles whole subtrees: {:?}", doc.tag(e).unwrap_or("?"), deps.explain_all(doc, e));
+                    }
+                    if dep.rel | dep.has_rel != 0 {
                         m.apply_state(e, &dep, &mut scoped);
                     }
                 }
@@ -1727,6 +1843,11 @@ impl StyleEngine {
                 }
             }
             self.defined_seen = doc.defined_custom.clone();
+        }
+        m.check_has_subtrees();
+        for (a, i) in std::mem::take(&mut m.has_flips) {
+            let dep = &inval.has_rules[i].dep;
+            m.apply_state(a, dep, &mut scoped);
         }
         m.mark_scoped(&scoped);
         m.drop_stale_has();
