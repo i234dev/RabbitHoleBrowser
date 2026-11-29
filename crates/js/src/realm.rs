@@ -433,7 +433,7 @@ pub(crate) fn take_post_native() -> bool {
 
 /// CPU time used by the calling thread.
 pub fn thread_cpu_time() -> Option<std::time::Duration> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
     {
         #[repr(C)]
         struct Timespec {
@@ -472,7 +472,7 @@ pub fn thread_cpu_time() -> Option<std::time::Duration> {
         }
         None
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "android", target_arch = "aarch64"), windows)))]
     {
         None
     }
