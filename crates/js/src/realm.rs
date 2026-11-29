@@ -310,6 +310,10 @@ pub struct Realm {
     pub modules: crate::modules::ModuleRegistry,
     /// Countdown to the next GC / watchdog safe point in the VM loop.
     pub(crate) tick: u32,
+    /// Countdown to the next collection check at calls from Rust into
+    /// JavaScript (kept apart from `tick`, whose safe points it must not
+    /// consume).
+    pub(crate) entry_ticks: u32,
     /// How the innermost run loop ended (see `Realm::run_inner`).
     pub(crate) loop_end: Option<crate::interop::JsResult<crate::vm::Exit>>,
     /// Baseline compiler state.
@@ -560,6 +564,7 @@ impl Realm {
             join_stack: Vec::new(),
             modules: Default::default(),
             tick: if std::env::var_os("RH_GC_STRESS").is_some() { 1 } else { crate::vm::TICK_INTERVAL },
+            entry_ticks: if std::env::var_os("RH_GC_STRESS").is_some() { 1 } else { crate::vm::TICK_INTERVAL },
             loop_end: None,
             #[cfg(feature = "jit")]
             jit: Default::default(),

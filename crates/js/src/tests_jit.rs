@@ -216,6 +216,69 @@ fn watchdog_stops_native_loop() {
     eprintln!("native-canary watchdog target={}-{} override_enabled={} entries_before={before} entries_after={entries} watchdog_aborts={aborts}", std::env::consts::OS, std::env::consts::ARCH, realm.jit_enabled());
 }
 
+/// An empty infinite loop (a jump to itself), entered natively at its
+/// first run (threshold 0) and through loop OSR from the interpreter
+/// (threshold 2, a function called once), stops at the deadline.
+#[test]
+fn watchdog_stops_empty_native_loops() {
+    for threshold in [0, 2, 1000] {
+        let mut realm = Realm::new();
+        realm.set_jit(true, threshold);
+        realm.eval("function forever() { while (true) {} } function forFor() { for (;;) {} }", "forever-prepare.js").unwrap();
+        for call in ["forever()", "forFor()"] {
+            let before = realm.jit_entries();
+            let t = std::time::Instant::now();
+            realm.set_deadline(Some(t + std::time::Duration::from_millis(100)));
+            let r = realm.eval(call, "forever.js");
+            let error = realm.root(r.expect_err("the watchdog stops the loop"));
+            realm.set_deadline(None);
+            let message = realm.error_to_string(&error.value());
+            assert!(message.contains("timed out"), "{message}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "{call} at threshold {threshold} took {:?}", t.elapsed());
+            if rabbithole_jit::supported() && threshold <= 2 {
+                assert!(realm.jit_entries() > before, "{call} at threshold {threshold} ran natively");
+            }
+        }
+    }
+}
+
+fn call_back(realm: &mut Realm, _this: crate::value::Value, args: &[crate::value::Value]) -> crate::JsResult<crate::value::Value> {
+    let f = args.first().cloned().unwrap_or(crate::value::Value::Undefined);
+    realm.call(f, crate::value::Value::Undefined, &[])
+}
+
+/// An infinite loop whose body calls native code that calls back into
+/// JavaScript stops at the deadline, whatever share of the safe-point
+/// countdown the callbacks take (bodies with 3 to 7 ticks per iteration;
+/// a period dividing the countdown once let callback entries absorb every
+/// safe point). Each threshold is set here, so the check runs with the JIT
+/// off, compiling everything, entering loops mid-run and at the default.
+#[test]
+fn watchdog_stops_loops_of_native_callbacks() {
+    let bodies = ["callBack(ping)", "callBack(ping); f()", "callBack(ping); f(); f()", "callBack(ping); f(); f(); f()", "callBack(ping); callBack(ping); f(); f()"];
+    for jit in [None, Some(0), Some(2), Some(crate::jit::DEFAULT_THRESHOLD)] {
+        for body in bodies {
+            let mut realm = Realm::new();
+            match jit {
+                Some(t) => realm.set_jit(true, t),
+                None => realm.set_jit(false, 0),
+            }
+            let g = realm.global();
+            realm.define_method(g, "callBack", 1, call_back);
+            realm.eval(&format!("function ping() {{}} function f() {{}} function spin() {{ for (;;) {{ {body}; }} }}"), "callback-prepare.js").unwrap();
+            eprintln!("watchdog callback loop: {body} with {jit:?}");
+            let t = std::time::Instant::now();
+            realm.set_deadline(Some(t + std::time::Duration::from_millis(50)));
+            let r = realm.eval("spin()", "callback.js");
+            let error = realm.root(r.expect_err("the watchdog stops the loop"));
+            realm.set_deadline(None);
+            let message = realm.error_to_string(&error.value());
+            assert!(message.contains("timed out"), "{message}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "{body} with {jit:?} took {:?}", t.elapsed());
+        }
+    }
+}
+
 // Unlike general differential checks, these record entry at the native host
 // callback and after its reentrant JS call. Windows uses only the existing
 // validation override; Options::on remains blocked there.
