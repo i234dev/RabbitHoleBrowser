@@ -634,16 +634,27 @@ pub(crate) fn compute_element<'a>(
     // this element.
     if doc.element(node).is_some_and(|e| e.attr("part").is_some()) {
         if let Some(host) = doc.containing_shadow_root(node).and_then(|r| doc.shadow_host(r)) {
-            let ix = scopes.for_scope(doc.containing_shadow_root(host));
-            for &pi in &ix.part {
-                let r = &ix.rules[pi];
-                if matches_part(cx.matcher, &r.selector, doc, node, host) && r.container_matches(doc, node, cx) {
-                    need_attrs |= r.uses_attr;
-                    rollback |= r.uses_rollback;
-                    rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
-                    for d in r.decls.iter() {
-                        let rank = if d.important { Rank::PartImportant } else { Rank::PartNormal };
-                        matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element });
+            // The host's tree, then (`:host::part()`) the part's own tree.
+            for own_tree in [false, true] {
+                let ix = scopes.for_scope(if own_tree { doc.containing_shadow_root(node) } else { doc.containing_shadow_root(host) });
+                for &pi in &ix.part {
+                    let r = &ix.rules[pi];
+                    if matches_part(cx.matcher, &r.selector, doc, node, host, own_tree) && r.container_matches(doc, node, cx) {
+                        need_attrs |= r.uses_attr;
+                        rollback |= r.uses_rollback;
+                        rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
+                        // Anchor names are tree-scoped: those of the host's
+                        // tree never match the shadow tree's (without
+                        // tree-scoped references, they are left out).
+                        for d in r.decls.iter().filter(|d| own_tree || !matches!(d.name.as_str(), "anchor-scope" | "anchor-name" | "position-anchor")) {
+                            let rank = match (own_tree, d.important) {
+                                (false, false) => Rank::PartNormal,
+                                (false, true) => Rank::PartImportant,
+                                (true, false) => Rank::AuthorNormal,
+                                (true, true) => Rank::AuthorImportant,
+                            };
+                            matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element });
+                        }
                     }
                 }
             }
