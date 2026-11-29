@@ -1107,12 +1107,13 @@ fn scroll_anchoring_keeps_visible_content_in_place() {
     let (engine, mut page) = load(
         r#"<html><head><style>
         body { margin: 0 } div { height: 400px; margin: 0 }
-        .tall { height: 700px }
+        .tall { height: 700px } .gone { display: none } .fixed { position: fixed; top: 0; width: 100px }
         </style></head><body>
         <div id="top"></div><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>
         </body></html>"#,
     );
     let top = id(&page, "top");
+    let a = id(&page, "a");
     let b = id(&page, "b");
     // Reading #b (800..1200) with the viewport at 850.
     engine.set_page_scroll(&mut page, 0.0, 850.0);
@@ -1128,9 +1129,32 @@ fn scroll_anchoring_keeps_visible_content_in_place() {
     engine.restyle(&mut page);
     assert_eq!(page.page_scroll, (0.0, 1150.0));
     assert!(!page.scroll_anchored);
+    // A change undone inside one task (a layout forced in between) moves
+    // nothing at the end of it: no adjustment, no scroll event.
+    page.doc.set_attr(a, "class", Some("gone"));
+    engine.flush_layout(&mut page);
+    page.doc.set_attr(a, "class", None);
+    engine.restyle(&mut page);
+    assert_eq!(page.page_scroll, (0.0, 1150.0));
+    assert!(!page.scroll_anchored);
+    // An element becoming fixed (a script-made sticky header) suppresses
+    // the adjustment.
+    page.doc.set_attr(top, "class", Some("tall fixed"));
+    engine.restyle(&mut page);
+    assert_eq!(page.page_scroll, (0.0, 1150.0));
+    assert!(!page.scroll_anchored);
+    page.doc.set_attr(top, "class", Some("tall"));
+    engine.restyle(&mut page);
+    // A scroll requested while the layout is stale anchors nothing until
+    // the layout catches up (scroll restoration after DOM changes).
+    page.doc.set_attr(top, "class", None);
+    engine.set_page_scroll(&mut page, 0.0, 300.0);
+    engine.restyle(&mut page);
+    assert_eq!(page.page_scroll, (0.0, 300.0));
+    assert!(!std::mem::take(&mut page.scroll_anchored));
     // At the top of the page nothing is anchored.
     engine.set_page_scroll(&mut page, 0.0, 0.0);
-    page.doc.set_attr(top, "class", None);
+    page.doc.set_attr(top, "class", Some("tall"));
     engine.restyle(&mut page);
     assert_eq!(page.page_scroll, (0.0, 0.0));
     // `overflow-anchor: none` on the root turns it off.
@@ -1138,15 +1162,12 @@ fn scroll_anchoring_keeps_visible_content_in_place() {
     let html = page.doc.html_element().unwrap();
     page.doc.set_attr(html, "style", Some("overflow-anchor: none"));
     engine.restyle(&mut page);
-    page.doc.set_attr(top, "class", Some("tall"));
+    page.doc.set_attr(top, "class", None);
     engine.restyle(&mut page);
     assert_eq!(page.page_scroll, (0.0, 850.0));
     assert!(!page.scroll_anchored);
 }
 
-/// A fixed box whose containing block is an ancestor with layout
-/// containment does not move with a relatively positioned box between
-/// them, in a full layout as in an incremental one.
 #[test]
 fn fixed_box_ignores_relative_offset_below_its_containing_block() {
     let (engine, mut page) = load(
