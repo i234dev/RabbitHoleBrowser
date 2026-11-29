@@ -1216,6 +1216,9 @@ pub struct Page {
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
+    /// The scroll anchor selected in the last clean layout (CSS Scroll
+    /// Anchoring), invalidated when the page scrolls.
+    pub(crate) scroll_anchor: Option<rabbithole_layout::ScrollAnchor>,
     /// Image loading after the first layout (lazy, srcset, scripts).
     pub image_state: images::ImageState,
     /// Hover / pressed-button state for pointer events.
@@ -1488,6 +1491,7 @@ impl Engine {
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
+            scroll_anchor: None,
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             image_state: images::ImageState::default(),
@@ -1671,6 +1675,14 @@ impl Engine {
             return;
         }
         page.page_scroll = (x, y);
+        // Scrolling invalidates the scroll anchor; select it again now
+        // when the layout is current (else after the next layout, which
+        // then is not adjusted).
+        page.scroll_anchor = None;
+        page.incr.anchor_fresh = false;
+        if page.incr.layout_current() && !page.doc.has_mutations() {
+            self.select_scroll_anchor(page);
+        }
         if page.incr.depends_on_page_scroll(&page.layout) {
             self.rebuild_display_list(page);
         } else {
