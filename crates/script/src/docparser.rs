@@ -105,6 +105,11 @@ pub(crate) fn foreign_op(realm: &mut Realm, op: crate::DocumentOp) -> crate::Fra
 /// `document.open()` (HTML §8.4.1 "document open steps").
 pub(crate) fn open(realm: &mut Realm, d: u32) -> JsResult<()> {
     if d & FRAME_DOC != 0 {
+        // Listeners this realm added to the frame's nodes go too (the
+        // frame's realm erases its own).
+        if check_dynamic_markup(realm, d, "open").is_ok() {
+            crate::events::erase_listeners_and_handlers(realm, d);
+        }
         if let Some(r) = in_frame(realm, d, crate::DocumentOp::Open) {
             return r;
         }
@@ -124,6 +129,7 @@ pub(crate) fn open(realm: &mut Realm, d: u32) -> JsResult<()> {
     if let Some(ap) = state().borrow_mut().doc_parsers.remove(&d) {
         ap.borrow_mut().parser.abort();
     }
+    crate::events::erase_listeners_and_handlers(realm, d);
     with_doc(d, |doc| doc.replace_identity());
     let root = NodeRef { doc: d, node: Document::ROOT };
     let removed = crate::node::children_of(root);
