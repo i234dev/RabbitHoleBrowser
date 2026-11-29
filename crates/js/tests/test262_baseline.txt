@@ -1,7 +1,8 @@
 # RabbitHole test262 baseline (serialized from measured runner results)
-# Source: b8321563 (JavaScript code of branch conformance-100); date: 2026-11-29; TZ: Europe/Madrid; JIT: on (default); GC: normal; workers: 8.
+# Source: d3292a8e (JavaScript code of branch conformance-100); date: 2026-11-29; TZ: Europe/Madrid; JIT: on (default); GC: normal; workers: 8.
+# The four failures are explained in crates/js/tests/test262_support/mod.rs (time zone, Annex B text).
 commit 2e58f87d8350ad51224617a041c6e041d52f8444
-total 46059 5 7614 99.99
+total 46060 4 7614 99.99
 dir annexB/built-ins 241 0 0
 dir annexB/language 844 1 0
 dir built-ins/AbstractModuleSource 0 0 8
@@ -101,7 +102,7 @@ dir language/expressions 10741 0 415
 dir language/function-code 217 0 0
 dir language/future-reserved-words 55 0 0
 dir language/global-code 42 0 0
-dir language/identifier-resolution 13 1 0
+dir language/identifier-resolution 14 0 0
 dir language/identifiers 268 0 0
 dir language/import 16 0 113
 dir language/keywords 25 0 0
@@ -130,4 +131,3 @@ fail annexB/language/function-code/block-decl-func-skip-arguments.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-10.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-8.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-9.js
-fail language/identifier-resolution/assign-to-global-undefined.js
