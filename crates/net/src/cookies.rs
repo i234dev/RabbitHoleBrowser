@@ -4,6 +4,7 @@
 use crate::url::Url;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +24,13 @@ pub struct Cookie {
     /// `Lax`, `Strict`, `None`, or empty when unspecified (treated as
     /// Lax, like Chrome, with the 2-minute top-level POST allowance).
     pub same_site: String,
+    /// Creation time, Unix seconds (`creation / 1_000_000`).
     pub created: u64,
+    /// Creation stamp in Unix microseconds, strictly increasing within the
+    /// process even when the wall clock steps back (see
+    /// [`creation_stamp`]): orders cookies created in the same second and
+    /// survives replacement, `sync` merges and save/load.
+    pub creation: u64,
     /// CHIPS: `Partitioned` cookies are keyed by the top-level site they
     /// were set under and only sent in that context.
     pub partition_key: Option<String>,
@@ -74,8 +81,49 @@ impl CookieContext {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: wall-clock skew in microseconds (simulates the clock
+    /// stepping back, as NTP or a VM time sync can do).
+    static CLOCK_SKEW_US: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+fn now_us() -> u64 {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_micros() as u64;
+    #[cfg(test)]
+    let t = t.saturating_add_signed(CLOCK_SKEW_US.with(|s| s.get()));
+    t
+}
+
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()
+    now_us() / 1_000_000
+}
+
+/// Last creation stamp handed out or loaded in this process.
+static LAST_CREATION: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh creation stamp (Unix microseconds): the wall clock, but always
+/// greater than every stamp before it, so cookies keep their creation
+/// order (RFC 6265bis §5.8.3) even within one second or when the clock
+/// steps back between two cookies, as Chrome's CookieMonster does.
+fn creation_stamp() -> u64 {
+    let t = now_us();
+    let mut last = LAST_CREATION.load(Ordering::SeqCst);
+    loop {
+        let stamp = t.max(last + 1);
+        match LAST_CREATION.compare_exchange_weak(last, stamp, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return stamp,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
+/// Note a stamp loaded from a cookie file, so cookies created afterwards
+/// sort after it (ignoring stamps more than a day in the future).
+fn observe_creation(stamp: u64) {
+    if stamp <= now_us().saturating_add(86_400_000_000) {
+        LAST_CREATION.fetch_max(stamp, Ordering::SeqCst);
+    }
 }
 
 /// Longest lifetime of a cookie (RFC 6265bis §5.6.1/§5.6.2: 400 days).
@@ -226,6 +274,7 @@ impl Cookie {
             return None;
         }
         let host = url.host.to_ascii_lowercase();
+        let creation = creation_stamp();
         let mut c = Cookie {
             name: name.to_string(),
             // Quotes are part of the value (RFC 6265bis keeps them).
@@ -237,7 +286,8 @@ impl Cookie {
             http_only: false,
             expires: None,
             same_site: String::new(),
-            created: now(),
+            created: creation / 1_000_000,
+            creation,
             partition_key: None,
         };
         let mut partitioned = false;
@@ -426,6 +476,7 @@ impl CookieJar {
             }
             // Keep the original creation time (and so the cookie order).
             cookie.created = self.cookies[i].created;
+            cookie.creation = self.cookies[i].creation;
             self.touched.insert(key_of(&cookie));
             if cookie.is_expired() {
                 self.cookies.remove(i);
@@ -455,7 +506,7 @@ impl CookieJar {
         }
         self.cookies.retain(|c| !c.is_expired());
         while self.cookies.iter().filter(|c| crate::url::site_of(&c.domain) == site).count() > MAX_PER_SITE {
-            let oldest = self.cookies.iter().enumerate().filter(|(_, c)| crate::url::site_of(&c.domain) == site).min_by_key(|(_, c)| c.created).map(|(i, _)| i);
+            let oldest = self.cookies.iter().enumerate().filter(|(_, c)| crate::url::site_of(&c.domain) == site).min_by_key(|(_, c)| (c.created, c.creation)).map(|(i, _)| i);
             match oldest {
                 Some(i) => {
                     let gone = self.cookies.remove(i);
@@ -465,7 +516,7 @@ impl CookieJar {
             }
         }
         while self.cookies.len() > MAX_TOTAL {
-            let oldest = self.cookies.iter().enumerate().min_by_key(|(_, c)| c.created).map(|(i, _)| i).unwrap_or(0);
+            let oldest = self.cookies.iter().enumerate().min_by_key(|(_, c)| (c.created, c.creation)).map(|(i, _)| i).unwrap_or(0);
             let gone = self.cookies.remove(oldest);
             self.touched.insert(key_of(&gone));
         }
@@ -572,8 +623,9 @@ impl CookieJar {
             .filter(|c| !c.secure || secure)
             .filter(|c| keep(c))
             .collect();
-        // Stable: equal paths and times keep the storage order.
-        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.created.cmp(&b.created)));
+        // Creation stamps are unique, so this does not depend on the
+        // storage order (which `sync` merges do not keep).
+        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then((a.created, a.creation).cmp(&(b.created, b.creation))));
         matched
     }
 
@@ -646,7 +698,8 @@ impl CookieJar {
     }
 
     /// The seven Netscape columns. Attributes the format lacks (SameSite,
-    /// creation time) go in a preceding `#RabbitHole-Cookie:` comment that
+    /// creation time in seconds and, as `created_us`, the microsecond
+    /// creation stamp) go in a preceding `#RabbitHole-Cookie:` comment that
     /// other tools ignore; Partitioned cookies are written as a whole
     /// comment line so tools without partitioning never send them.
     fn netscape(&self, session: bool) -> String {
@@ -662,7 +715,7 @@ impl CookieJar {
             }
             let domain = if c.host_only { c.domain.clone() } else { format!(".{}", c.domain) };
             let name = if c.http_only { format!("#HttpOnly_{}", domain) } else { domain };
-            out.push_str(&format!("#RabbitHole-Cookie: samesite={}; created={}\n", if c.same_site.is_empty() { "Unspecified" } else { &c.same_site }, c.created));
+            out.push_str(&format!("#RabbitHole-Cookie: samesite={}; created={}; created_us={}\n", if c.same_site.is_empty() { "Unspecified" } else { &c.same_site }, c.created, c.creation));
             let line = format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 name,
@@ -683,19 +736,22 @@ impl CookieJar {
 
     pub fn from_netscape(text: &str) -> CookieJar {
         let mut jar = CookieJar::new();
-        let mut meta: Option<(String, Option<u64>)> = None;
+        let mut meta: Option<(String, Option<u64>, Option<u64>)> = None;
+        let mut index = 0u64;
         for raw in text.lines() {
             if let Some(m) = raw.strip_prefix("#RabbitHole-Cookie:") {
                 let mut same_site = String::new();
                 let mut created = None;
+                let mut created_us = None;
                 for part in m.split(';') {
                     match part.trim().split_once('=') {
                         Some(("samesite", v)) => same_site = if matches!(v, "Strict" | "Lax" | "None") { v.to_string() } else { String::new() },
                         Some(("created", v)) => created = v.parse::<u64>().ok(),
+                        Some(("created_us", v)) => created_us = v.parse::<u64>().ok(),
                         _ => {}
                     }
                 }
-                meta = Some((same_site, created));
+                meta = Some((same_site, created, created_us));
                 continue;
             }
             let (partition_key, line) = match raw.strip_prefix("#RabbitHole-Partitioned: ").and_then(|r| r.split_once('\t')) {
@@ -709,7 +765,7 @@ impl CookieJar {
             if line.starts_with('#') || line.trim().is_empty() {
                 continue;
             }
-            let (same_site, created) = meta.take().unwrap_or_default();
+            let (same_site, created, created_us) = meta.take().unwrap_or_default();
             let f: Vec<&str> = line.split('\t').collect();
             if f.len() < 7 {
                 continue;
@@ -717,6 +773,12 @@ impl CookieJar {
             let host_only = f[1].eq_ignore_ascii_case("FALSE") && !f[0].starts_with('.');
             // `0` marks a session cookie.
             let expires = f[4].parse::<u64>().ok().filter(|&e| e != 0);
+            let created = created.unwrap_or_else(now);
+            // Files without `created_us` (older versions, other tools):
+            // within a second, the file order, which is the storage order.
+            let creation = created_us.filter(|us| us / 1_000_000 == created).unwrap_or(created * 1_000_000 + index.min(999_999));
+            index += 1;
+            observe_creation(creation);
             let c = Cookie {
                 name: f[5].to_string(),
                 value: f[6..].join("\t"),
@@ -727,7 +789,8 @@ impl CookieJar {
                 http_only,
                 expires,
                 same_site,
-                created: created.unwrap_or_else(now),
+                created,
+                creation,
                 partition_key,
             };
             if !c.is_expired() {
@@ -1024,6 +1087,59 @@ mod tests {
         // Several Set-Cookie headers of one response, all applied in order.
         jar.store_from_headers(&u, &["b=3".into(), "b=4".into()]);
         assert_eq!(jar.header_for(&u).unwrap(), "a=9; b=4");
+    }
+
+    #[test]
+    fn creation_order_survives_a_clock_step_back() {
+        // A cookie from headers, then one from script after the wall clock
+        // stepped back two seconds (seen once on a WSL test machine as
+        // `document.cookie` == "js=2; pref=1").
+        let u = url("https://www.example.com/");
+        let mut jar = CookieJar::new();
+        jar.store_from_headers(&u, &["SID=s; Path=/; Secure; HttpOnly".into(), "pref=1; Path=/".into()]);
+        CLOCK_SKEW_US.with(|s| s.set(-2_000_000));
+        jar.store_from_script(&u, "js=2; path=/");
+        jar.store_from_script(&u, "pref=1; path=/");
+        CLOCK_SKEW_US.with(|s| s.set(0));
+        assert_eq!(jar.script_cookies(&u), "pref=1; js=2");
+        assert_eq!(jar.header_for(&u).unwrap(), "SID=s; pref=1; js=2");
+        let created: Vec<(u64, u64)> = jar.cookies().iter().map(|c| (c.created, c.creation)).collect();
+        assert!(created.windows(2).all(|w| w[0] < w[1]), "creation stamps keep increasing: {created:?}");
+    }
+
+    #[test]
+    fn creation_order_survives_sync_merges_and_old_files() {
+        let dir = std::env::temp_dir().join(format!("rh-cookie-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cookies.txt");
+        let u = url("https://app.example.com/");
+        // Window A stores `a`, then window B (same second) stores `b`; B's
+        // merge appends `a` after `b` in its storage.
+        let mut a = CookieJar::new();
+        a.store_from_headers(&u, &["a=1; Max-Age=999".into()]);
+        let mut b = CookieJar::new();
+        b.store_from_headers(&u, &["b=1; Max-Age=999".into()]);
+        // Same second; `a` first.
+        a.cookies[0].created = 1_700_000_000;
+        a.cookies[0].creation = 1_700_000_000_000_100;
+        b.cookies[0].created = 1_700_000_000;
+        b.cookies[0].creation = 1_700_000_000_000_200;
+        a.sync(&path).unwrap();
+        b.sync(&path).unwrap();
+        assert_eq!(b.cookies().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        let expected = "a=1; b=1";
+        assert_eq!(b.header_for(&u).unwrap(), expected, "merged jar orders by creation, not storage");
+        let back = CookieJar::load(&path).unwrap();
+        assert_eq!(back.header_for(&u).unwrap(), expected, "and so does the saved file");
+        // A file without `created_us` keeps its line order within a second.
+        let old = "#RabbitHole-Cookie: samesite=Lax; created=1700000000\napp.example.com\tFALSE\t/\tFALSE\t9999999999\tz\t1\n\
+                   #RabbitHole-Cookie: samesite=Lax; created=1700000000\napp.example.com\tFALSE\t/\tFALSE\t9999999999\ty\t1\n";
+        let mut jar = CookieJar::from_netscape(old);
+        assert_eq!(jar.header_for(&u).unwrap(), "z=1; y=1");
+        // Cookies created afterwards sort after the loaded ones.
+        jar.store_from_headers(&u, &["x=1".into()]);
+        assert_eq!(jar.header_for(&u).unwrap(), "z=1; y=1; x=1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
