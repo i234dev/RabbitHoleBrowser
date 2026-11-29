@@ -13,6 +13,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::android::activity::AndroidApp;
 
+use super::content::ToContent;
 use super::{App, UiFocus};
 
 static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
@@ -74,6 +75,12 @@ pub struct TouchState {
     samples: Vec<(Instant, f32, f32)>,
     /// Active fling: velocity (physical px/s) and last tick.
     fling: Option<((f32, f32), Instant)>,
+    /// The page scroll position the current drag or fling drives (CSS
+    /// px), or None when it goes through the wheel path (inner scroll
+    /// containers, pages that may cancel wheel events). Kept here rather
+    /// than derived from the tab: the content thread echoes positions
+    /// that lag behind a fast finger.
+    page_pos: Option<(f32, f32)>,
     /// The soft keyboard is shown.
     keyboard: bool,
     /// A tap happened since the last tick (the keyboard only opens in
@@ -81,12 +88,6 @@ pub struct TouchState {
     tapped: Option<Instant>,
     /// Content rect last seen (to notice inset changes).
     rect: Option<(i32, i32, i32, i32)>,
-}
-
-impl TouchState {
-    pub fn busy(&self) -> bool {
-        self.fling.is_some() || self.finger.is_some_and(|f| !f.dragging && !f.consumed)
-    }
 }
 
 /// The part of the window not covered by system bars or the soft
@@ -132,13 +133,14 @@ impl App {
                 if !f.dragging && !f.consumed && ((pos.x - f.start.x).hypot(pos.y - f.start.y) > slop) {
                     f.dragging = true;
                     f.last = f.start;
+                    self.touch.page_pos = self.page_drag_origin(f.start);
                 }
                 if f.dragging && f.on_page {
                     let (dx, dy) = ((pos.x - f.last.x) as f32, (pos.y - f.last.y) as f32);
                     if dx != 0.0 || dy != 0.0 {
                         self.touch.samples.push((now, dx, dy));
                         self.touch.samples.retain(|s| now.duration_since(s.0) < Duration::from_millis(100));
-                        self.wheel_at(f.start, dx, dy);
+                        self.drag_by(f.start, dx, dy);
                     }
                 }
                 f.last = pos;
@@ -182,6 +184,40 @@ impl App {
         }
     }
 
+    /// Where a drag starting at `at` scrolls the page itself from, or
+    /// None when it must go through the wheel path.
+    fn page_drag_origin(&self, at: PhysicalPosition<f64>) -> Option<(f32, f32)> {
+        let css = self.to_css(at)?;
+        let tab = self.tab()?;
+        let over_container = tab.frame.as_ref().map(|f| f.scroll_container_at(css, tab.scroll)).unwrap_or(false);
+        if over_container || tab.state.wheel_blocking {
+            return None;
+        }
+        Some(tab.scroll)
+    }
+
+    /// Move the content under the finger by (dx, dy) physical px.
+    fn drag_by(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
+        let Some((x, y)) = self.touch.page_pos else {
+            return self.wheel_at(at, dx, dy);
+        };
+        let s = self.page_scale();
+        let vp = self.css_viewport();
+        let Some(tab) = self.tab() else { return };
+        let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
+        let next = ((x - dx / s).clamp(0.0, mx.max(0.0)), (y - dy / s).clamp(0.0, my.max(0.0)));
+        let listeners = tab.state.wheel_listeners;
+        self.touch.page_pos = Some(next);
+        self.set_scroll(next.0, next.1);
+        if listeners {
+            // Passive wheel listeners are told, as for a desktop wheel.
+            if let Some(css) = self.to_css(at) {
+                let mods = self.pointer_modifiers();
+                self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx: -dx / s, dy: -dy / s, mods, scrolled: true });
+            }
+        }
+    }
+
     /// A pixel wheel step at `at` (the desktop path: inner scrollers,
     /// wheel listeners, then the page).
     fn wheel_at(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
@@ -200,8 +236,11 @@ impl App {
                 let decay = (-dt / FLING_TAU).exp();
                 let (nvx, nvy) = (vx * decay, vy * decay);
                 let at = self.cursor;
-                self.wheel_at(at, vx * dt, vy * dt);
-                self.touch.fling = if nvx.hypot(nvy) < FLING_MIN { None } else { Some(((nvx, nvy), now)) };
+                let before = self.touch.page_pos;
+                self.drag_by(at, vx * dt, vy * dt);
+                // Stop at the page edges.
+                let stuck = before.is_some() && before == self.touch.page_pos;
+                self.touch.fling = if stuck || nvx.hypot(nvy) < FLING_MIN { None } else { Some(((nvx, nvy), now)) };
             }
         }
         if let Some(mut f) = self.touch.finger {
