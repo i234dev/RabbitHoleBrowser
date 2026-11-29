@@ -2252,9 +2252,12 @@ impl<'a> Layouter<'a> {
                 // A specified width resolves against the whole containing
                 // block; only shrink-to-fit uses the space past an inset.
                 // (`stretch` and other math sizes keep the inset-modified space.)
-                let specified = matches!(style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..))
+                // (A replaced element resolves its sizes, percentages
+                // included, against the whole containing block.)
+                let specified = (matches!(style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..))
                     && !matches!(style.min_width, Length::Math(_)) && !matches!(style.max_width, Length::Math(_))
-                    && c.kind != BoxKind::Image && ratio.is_none() && !table;
+                    && c.kind != BoxKind::Image && ratio.is_none() && !table)
+                    || c.kind == BoxKind::Image;
                 (WidthMode::ShrinkToFit, if specified { cb.w } else { (cb.w - used).max(0.0) })
             }
         };
