@@ -343,6 +343,7 @@ impl ScriptHost {
             wrappers: HashMap::default(),
             child_lists: HashMap::default(),
             protos: HashMap::default(),
+            parsed_selectors: HashMap::default(),
             url_links,
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),

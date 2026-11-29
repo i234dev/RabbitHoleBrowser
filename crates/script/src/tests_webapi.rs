@@ -111,6 +111,29 @@ fn scope_selector_and_dataset_json() {
 }
 
 #[test]
+fn repeated_selector_uses_current_scope_and_tree() {
+    let out = result_of(
+        "<section id=left><button id=a class=active data-state=ready></button></section>\
+         <section id=right><button id=b data-state=ready></button></section>",
+        r#"
+        const left = document.getElementById('left'), right = document.getElementById('right');
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        const src = ':scope > button.active[data-state="ready"]';
+        const result = [left.querySelector(src) === a, right.querySelector(src) === null];
+        a.classList.remove('active');
+        b.classList.add('active');
+        result.push(left.querySelector(src) === null, right.querySelector(src) === b);
+        const match = 'button.active[data-state="ready"]';
+        result.push(b.matches(match), a.closest(match) === null);
+        b.setAttribute('data-state', 'waiting');
+        result.push(!b.matches(match), b.closest(match) === null);
+        window.result = result.join(' ');
+        "#,
+    );
+    assert_eq!(out, "'true true true true true true true true'");
+}
+
+#[test]
 fn shadow_root_basics_and_scoping() {
     let out = result_of(
         "<html><body><div id=host><span class=light>light</span></div></body></html>",
