@@ -35,6 +35,14 @@ In a paired Speedometer 3.1 run on x86-64 on 17 November 2026, the JIT was
 faster in 10 of 10 blocks, with a median of 1.020×.
 [Measurement](docs/benchmarks/speedometer-2026-11-17-jit-default.md) · [JIT design](docs/jit-design.md)
 
+Version 0.2.57 displays images that finish loading in idle same-origin frames
+and delivers their `load` and `error` events in the frame. Native text fields
+and editable content share undo and redo between keyboard shortcuts and
+editing commands, including focus and selection restoration. The cascade
+evaluates parameterless CSS custom functions with tree-scoped names and
+container conditions, including on elements styled through `::part()`.
+Android arm64 builds use the baseline JavaScript JIT by default.
+
 Version 0.2.56 adds scrolling with the arrow keys, Space, Page Up, Page Down,
 Home and End. It corrects grid, flex and vertical layout, inline fixed
 backgrounds during scrolling, and image rendering through `content: url()`.
