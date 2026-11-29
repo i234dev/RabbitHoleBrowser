@@ -46,7 +46,19 @@ impl Selection {
     fn restore(self, doc: &mut Document, host: NodeId) {
         match self {
             Self::Control(s) => doc.set_control_selection(host, s.start, s.end, s.direction),
-            Self::Dom(Some(s)) => doc.set_selection(s.anchor(), s.focus()),
+            Self::Dom(Some(s)) => {
+                let bound = |mut point: crate::BoundaryPoint| {
+                    if point.node != host && !doc.is_ancestor(host, point.node) {
+                        // Script may have removed a selection endpoint that
+                        // the edit itself did not touch.
+                        return crate::BoundaryPoint { node: host, offset: 0 };
+                    }
+                    point.offset = point.offset.min(doc.node_length(point.node));
+                    point
+                };
+                let (anchor, focus) = (bound(s.anchor()), bound(s.focus()));
+                doc.set_selection(anchor, focus);
+            }
             Self::Dom(None) => doc.clear_selection(),
         }
     }
@@ -309,20 +321,38 @@ impl Document {
         }
     }
 
-    pub fn can_replay_edit(&self, host: NodeId, redo: bool) -> bool {
-        let Some(s) = &self.history.stacks else { return false };
-        let stack = if redo { &s.redo } else { &s.undo };
-        stack.back().is_some_and(|e| e.host == host && self.is_connected(host)) && self.history.pending.is_none()
+    fn history_entry(&self, redo: bool) -> Option<(usize, &Entry)> {
+        if self.history.pending.is_some() {
+            return None;
+        }
+        let stacks = self.history.stacks.as_ref()?;
+        let stack = if redo { &stacks.redo } else { &stacks.undo };
+        stack.iter().enumerate().rev().find_map(|(i, entry)| {
+            self.is_connected(entry.host).then_some((i, entry.as_ref()))
+        })
+    }
+
+    /// The latest connected editing target in document order of operations,
+    /// with its transaction epoch to recheck after a cancellable event.
+    pub fn edit_history_step(&self, redo: bool) -> Option<(NodeId, u64)> {
+        self.history_entry(redo).map(|(_, entry)| (entry.host, entry.epoch))
+    }
+
+    #[cfg(test)]
+    fn can_replay_edit(&self, host: NodeId, redo: bool) -> bool {
+        self.edit_history_step(redo).is_some_and(|(node, _)| node == host)
     }
 
     /// Validate every operation before applying the first one. The bindings
     /// publish observer records between steps without holding a DOM borrow.
     pub fn prepare_edit_replay(&mut self, host: NodeId, redo: bool) -> Option<EditReplay> {
-        if !self.can_replay_edit(host, redo) {
+        let (index, entry) = self.history_entry(redo)?;
+        if entry.host != host {
             return None;
         }
         let stacks = self.history.stacks.as_mut()?;
         let stack = if redo { &mut stacks.redo } else { &mut stacks.undo };
+        stack.truncate(index + 1);
         let entry = stack.pop_back()?;
         let mut scratch = Preflight::default();
         let valid = (0..entry.changes.len()).all(|i| {
@@ -752,6 +782,21 @@ mod tests {
         assert_eq!(doc.control_selection(host).start, 3);
         doc.replace_identity();
         assert!(!doc.can_replay_edit(host, false));
+    }
+
+    #[test]
+    fn undo_clamps_a_saved_selection_after_unrelated_text_shrinks() {
+        let (mut doc, host, node) = editor();
+        let other = doc.create_text("long");
+        doc.append_child(host, other);
+        let caret = BoundaryPoint { node: other, offset: 4 };
+        doc.set_selection(caret, caret);
+        assert!(doc.begin_edit(host, false));
+        doc.set_text(node, "changed");
+        doc.end_edit();
+        doc.set_text(other, "x");
+        assert!(doc.replay_edit(host, false));
+        assert_eq!(doc.selection().unwrap().anchor(), BoundaryPoint { node: other, offset: 1 });
     }
 
     #[test]
