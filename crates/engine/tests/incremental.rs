@@ -28,6 +28,39 @@ fn check(engine: &Engine, page: &mut Page, what: &str) {
 }
 
 #[test]
+fn visited_links_follow_subtree_removals_and_base_changes() {
+    let (engine, mut page) = load(
+        r#"<!doctype html><main id="container"><div id="remove"><a href="/other">Other</a></div>
+        <section id="links"><a id="visited" href="?">Visited</a></section><div id="host"></div></main>"#,
+    );
+    let container = id(&page, "container");
+    let remove = id(&page, "remove");
+    let links = id(&page, "links");
+    let visited = id(&page, "visited");
+    let host = id(&page, "host");
+    page.doc.set_attr(visited, "href", Some("./"));
+    engine.restyle(&mut page);
+    assert!(page.state.visited.contains(&visited));
+
+    page.doc.detach(remove);
+    engine.restyle(&mut page);
+    assert!(page.state.visited.contains(&visited));
+
+    let shadow = page.doc.attach_shadow(host);
+    page.doc.append_child(shadow, links);
+    engine.restyle(&mut page);
+    assert!(!page.state.visited.contains(&visited));
+
+    page.doc.append_child(container, links);
+    engine.restyle(&mut page);
+    assert!(page.state.visited.contains(&visited));
+
+    page.base_url = Url::parse("https://example.test/nested/").unwrap();
+    engine.restyle(&mut page);
+    assert!(!page.state.visited.contains(&visited));
+}
+
+#[test]
 fn viewport_scroll_repaints_fixed_inline_backgrounds() {
     let (engine, mut page) = load(
         r#"<!doctype html><style>

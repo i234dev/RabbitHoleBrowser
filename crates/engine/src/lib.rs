@@ -1495,26 +1495,24 @@ impl Engine {
     /// next (after filling `page.scripts` when they were deferred).
     /// Links of `page` whose destination is in the visited history (for
     /// `:visited`), recomputed when the DOM or the history changed.
-    pub(crate) fn update_visited_links(&self, page: &mut Page, log: &rabbithole_dom::MutationLog) {
+    pub(crate) fn update_visited_links(&self, page: &mut Page, log: &rabbithole_dom::MutationLog, base: &str) {
         let visited = self.visited.borrow();
-        let key = (page.doc.epoch(), visited.len(), page.base_url.to_string());
-        if page.incr.visited_key.as_ref() == Some(&key) {
-            return;
+        let epoch = page.doc.epoch();
+        if let Some((old_epoch, count, old_base)) = &mut page.incr.visited_key {
+            if *count == visited.len() && old_base.as_str() == base
+                && (*old_epoch == epoch || !touches_links(&page.doc, log, &page.state.visited))
+            {
+                *old_epoch = epoch;
+                return;
+            }
         }
-        // Same history and base, and the mutations since the last scan
-        // touched no link: the visited links are the same elements.
-        if page.incr.visited_key.as_ref().is_some_and(|(_, n, b)| *n == key.1 && *b == key.2) && !touches_links(&page.doc, log) {
-            page.incr.visited_key = Some(key);
-            return;
-        }
-        let base = page.base_url.clone();
         let mut links = HashSet::new();
         if !visited.is_empty() {
             // Destinations by `href` text, kept while the base URL is the
             // same (most links are unchanged from one restyle to the next).
             let (resolved_base, resolved) = &mut page.incr.link_targets;
-            if *resolved_base != key.2 || resolved.len() > 20_000 {
-                *resolved_base = key.2.clone();
+            if resolved_base.as_str() != base || resolved.len() > 20_000 {
+                base.clone_into(resolved_base);
                 resolved.clear();
             }
             for n in page.doc.descendants(Document::ROOT) {
@@ -1524,7 +1522,7 @@ impl Engine {
                 }
                 let Some(href) = el.attr("href") else { continue };
                 if !resolved.contains_key(href) {
-                    resolved.insert(href.to_string(), base.join(href.trim()).map(|u| u.without_fragment().to_string()));
+                    resolved.insert(href.to_string(), page.base_url.join(href.trim()).map(|u| u.without_fragment().to_string()));
                 }
                 let target = &resolved[href];
                 if target.as_ref().is_some_and(|t| visited.contains(t)) {
@@ -1535,7 +1533,7 @@ impl Engine {
         if *page.state.visited != links {
             page.state.visited = std::sync::Arc::new(links);
         }
-        page.incr.visited_key = Some(key);
+        page.incr.visited_key = Some((epoch, visited.len(), base.to_owned()));
     }
 
     /// Fetch the ICC profiles of the sheets' `@color-profile` rules that
@@ -3119,13 +3117,25 @@ pub(crate) fn scrolling_area(b: &rabbithole_layout::LayoutBox) -> (f32, f32) {
 }
 
 /// Could these mutations add, remove or retarget an `<a>` / `<area>` link?
-fn touches_links(doc: &Document, log: &rabbithole_dom::MutationLog) -> bool {
+fn touches_links(doc: &Document, log: &rabbithole_dom::MutationLog, visited: &HashSet<NodeId>) -> bool {
     use rabbithole_dom::Mutation;
     let is_link = |n: NodeId| doc.element(n).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area"));
+    let mut checked_removed = false;
     log.overflow
         || log.entries.iter().any(|m| match m {
             Mutation::Attr { node, name, .. } => name == "href" && is_link(*node),
-            Mutation::Children { child, .. } => doc.element(*child).is_some() && doc.descendants(*child).any(is_link),
+            Mutation::Children { parent, child } => {
+                if doc.nodes.get(*child).and_then(|node| node.parent) == Some(*parent) {
+                    return doc.element(*child).is_some() && doc.descendants(*child).any(is_link);
+                }
+                if checked_removed {
+                    return false;
+                }
+                checked_removed = true;
+                // Removed subtrees can only invalidate links already in the
+                // set. Check those once against the final document tree.
+                visited.iter().any(|&link| doc.nodes.get(link).is_none() || doc.tree_root(link) != Document::ROOT)
+            }
             Mutation::Text { .. } => false,
             Mutation::Node { .. } => true,
         })
