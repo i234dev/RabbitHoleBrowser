@@ -17,7 +17,7 @@ It can be used three ways:
 
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 
-## Status (v0.2.55)
+## Status (v0.2.56)
 
 RabbitHole is young but already runs real, heavy sites: Google search,
 YouTube (playback with sound and AV1/VP9 video), Wikipedia,
@@ -29,8 +29,13 @@ The JavaScript JIT is **on by default** on x86-64 (Windows and Linux) since
 0.1.21; `--jit=off` or `RABBITHOLE_JIT=off` selects the interpreter. In a
 paired Speedometer 3.1 run on 17 November 2026 it was faster in 10 of 10 blocks,
 median 1.020× ([record](docs/benchmarks/speedometer-2026-11-17-jit-default.md)).
-macOS on Apple silicon has no native backend yet and uses the interpreter. See
-the [JIT design and status](docs/jit-design.md).
+Version 0.2.56 adds a native baseline JIT for AArch64, including Apple silicon.
+See the [JIT design and status](docs/jit-design.md).
+
+Version 0.2.56 also adds keyboard scrolling, improves grid and orthogonal layout,
+and narrows restyles after changes to selectors and web fonts. Stylesheets and
+fonts requested during page load are available to load-time scripts. Requests
+after the load event can finish in the background.
 
 Version 0.2.55 makes layout independent of its history: incremental results
 match a full recomputation on 12 public sites while hovering and scrolling
