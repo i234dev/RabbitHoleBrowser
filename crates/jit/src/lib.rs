@@ -6,11 +6,14 @@
 //! * [`x64::Asm`]: a small x86-64 assembler (the instructions templates
 //!   need, labels with rel32 fixups, and an optional listing with offsets
 //!   and mnemonics for debug dumps; there is no disassembler here).
+//! * [`aarch64::Asm`]: the same for AArch64 (A64 encodings, labels with
+//!   branch fixups, listings).
 //!
 //! The crate has no dependencies and knows nothing about JavaScript or
 //! WebAssembly: each engine owns its templates, helpers and calling
 //! convention (see docs/jit-design.md).
 
+pub mod aarch64;
 pub mod x64;
 
 /// A mapping of native code, executable and not writable. Unmapped on drop.
@@ -52,6 +55,10 @@ impl ExecMem {
             let mem = ExecMem { ptr: p, len, mapped_len };
             #[cfg(test)]
             LIVE_MAPPED_BYTES.with(|n| n.set(n.get() + mapped_len));
+            // Apple silicon: JIT mappings are writable by this thread only
+            // between begin_write and protect (the guard restores execute
+            // mode if the patch panics).
+            let _write = sys::begin_write();
             std::ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
             patch(p, std::slice::from_raw_parts_mut(p, code.len()));
             if !sys::protect(p, mapped_len) {
@@ -104,9 +111,15 @@ impl Drop for ExecMem {
 }
 
 /// Is native code generation possible on this target (x86-64 Linux,
-/// macOS without hardened runtime, Windows)?
+/// macOS without hardened runtime, Windows; AArch64 macOS and Linux)?
 pub const fn supported() -> bool {
-    cfg!(all(target_arch = "x86_64", any(unix, windows)))
+    memory_supported()
+}
+
+/// Can [`ExecMem`] map code on this target (independently of whether an
+/// engine has a code generator for it)?
+pub const fn memory_supported() -> bool {
+    cfg!(any(all(target_arch = "x86_64", any(unix, windows)), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android"))))
 }
 
 /// Linux/Windows: does the process have any writable and executable mapping?
@@ -127,9 +140,15 @@ pub fn has_rwx_mapping() -> Option<bool> {
 mod sys {
     extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
         fn munmap(addr: *mut u8, len: usize) -> i32;
         fn getpagesize() -> i32;
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    extern "C" {
+        fn pthread_jit_write_protect_np(enabled: i32);
+        fn sys_icache_invalidate(start: *mut u8, len: usize);
     }
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
@@ -144,6 +163,20 @@ mod sys {
         // memory-management configuration.
         usize::try_from(unsafe { getpagesize() }).ok().filter(|n| *n != 0)
     }
+
+    /// Apple silicon: code goes in `MAP_JIT` mappings, which each thread
+    /// sees either writable or executable (`pthread_jit_write_protect_np`),
+    /// never both; no protection change is needed.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub unsafe fn alloc(len: usize) -> Option<*mut u8> {
+        const MAP_JIT: i32 = 0x800;
+        let p = mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if p.is_null() || p as isize == -1 {
+            return None;
+        }
+        Some(p)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub unsafe fn alloc(len: usize) -> Option<*mut u8> {
         let p = mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if p.is_null() || p as isize == -1 {
@@ -151,9 +184,67 @@ mod sys {
         }
         Some(p)
     }
-    pub unsafe fn protect(p: *mut u8, len: usize) -> bool {
-        mprotect(p, len, PROT_READ | PROT_EXEC) == 0
+
+    /// While alive, this thread may write its JIT mappings (Apple silicon;
+    /// elsewhere fresh mappings are simply read-write until `protect`).
+    pub struct WriteWindow(());
+    pub unsafe fn begin_write() -> WriteWindow {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        pthread_jit_write_protect_np(0);
+        WriteWindow(())
     }
+    impl Drop for WriteWindow {
+        fn drop(&mut self) {
+            // SAFETY: switches this thread's view of JIT mappings back to
+            // executable (idempotent).
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            unsafe {
+                pthread_jit_write_protect_np(1)
+            };
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub unsafe fn protect(p: *mut u8, len: usize) -> bool {
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(p, len);
+        true
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    pub unsafe fn protect(p: *mut u8, len: usize) -> bool {
+        if mprotect(p, len, PROT_READ | PROT_EXEC) != 0 {
+            return false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        flush_icache(p, len);
+        true
+    }
+
+    /// Make freshly written code visible to instruction fetch on every
+    /// core (clean data cache lines to the point of unification, then
+    /// invalidate the instruction cache lines), like `__clear_cache`.
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+    unsafe fn flush_icache(p: *const u8, len: usize) {
+        use std::arch::asm;
+        let ctr: u64;
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        let dline = 4usize << ((ctr >> 16) & 15);
+        let iline = 4usize << (ctr & 15);
+        let (start, end) = (p as usize, p as usize + len);
+        let mut a = start & !(dline - 1);
+        while a < end {
+            asm!("dc cvau, {}", in(reg) a, options(nostack, preserves_flags));
+            a += dline;
+        }
+        asm!("dsb ish", options(nostack, preserves_flags));
+        let mut a = start & !(iline - 1);
+        while a < end {
+            asm!("ic ivau, {}", in(reg) a, options(nostack, preserves_flags));
+            a += iline;
+        }
+        asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+
     pub unsafe fn free(p: *mut u8, len: usize) {
         munmap(p, len);
     }
@@ -287,6 +378,7 @@ mod sys {
     pub unsafe fn free(p: *mut u8, _len: usize) {
         VirtualFree(p, 0, MEM_RELEASE);
     }
+    pub unsafe fn begin_write() {}
 
     #[cfg(test)]
     mod tests {
@@ -395,6 +487,7 @@ mod sys {
         false
     }
     pub unsafe fn free(_p: *mut u8, _len: usize) {}
+    pub unsafe fn begin_write() {}
 }
 
 #[cfg(test)]
@@ -516,7 +609,109 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "x86_64")))]
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests_aarch64 {
+    use super::aarch64::*;
+    use super::*;
+
+    #[test]
+    fn stub_runs_and_no_rwx() {
+        if !memory_supported() {
+            return;
+        }
+        // mov w0, #0 ; ret  — then a function returning its argument + 7.
+        let mut a = Asm::new(true);
+        a.mov_imm32(X0, 0);
+        a.ret();
+        let m = ExecMem::new(&a.buf, |_, _| {}).expect("map");
+        let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(m.ptr()) };
+        assert_eq!(f(), 0);
+        let mut a = Asm::new(false);
+        a.add_imm(X0, X0, 7);
+        a.ret();
+        let m2 = ExecMem::new(&a.buf, |_, _| {}).expect("map");
+        let g: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(m2.ptr()) };
+        assert_eq!(g(35), 42);
+        if let Some(rwx) = has_rwx_mapping() {
+            assert!(!rwx, "a writable+executable mapping exists");
+        }
+        drop(m);
+        drop(m2);
+    }
+
+    #[test]
+    fn labels_loops_and_reuse_of_freed_memory() {
+        if !memory_supported() {
+            return;
+        }
+        // sum = 0; for i in 0..n { sum += i }  (n in x0), compiled many
+        // times: freed mappings are reused, and stale instructions must
+        // never run (instruction cache maintenance).
+        for k in 0..200u64 {
+            let mut a = Asm::new(true);
+            let (top, done) = (a.label(), a.label());
+            a.mov_imm(X1, k);
+            a.mov_imm(X2, 0);
+            a.bind(top);
+            a.cmp(X2, X0);
+            a.b_cond(HS, done);
+            a.rrr(Op::Add, X1, X1, X2);
+            a.add_imm(X2, X2, 1);
+            a.b(top);
+            a.bind(done);
+            a.mov(X0, X1);
+            a.ret();
+            a.finish_labels().unwrap();
+            assert!(a.listing().unwrap().contains("add x1, x1, x2"));
+            let m = ExecMem::new(&a.buf, |_, _| {}).expect("map");
+            let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(m.ptr()) };
+            assert_eq!(f(10), 45 + k);
+            assert_eq!(f(0), k);
+        }
+    }
+
+    #[test]
+    fn floating_point_and_memory() {
+        if !memory_supported() {
+            return;
+        }
+        // [x0] = [x1] + [x1+8] as f64; returns [x1] < [x1+8]
+        let mut a = Asm::new(false);
+        a.ldr(Sz::D, D0, X1, 0);
+        a.ldr(Sz::D, D1, X1, 8);
+        a.fcmp(D0, D1);
+        a.cset(W::W32, X2, MI);
+        a.fop(FOp::Add, D0, D0, D1);
+        a.fmov_xd(X3, D0);
+        a.stx(X3, X0, 0);
+        a.mov(X0, X2);
+        a.ret();
+        let m = ExecMem::new(&a.buf, |_, _| {}).expect("map");
+        let f: extern "C" fn(*mut f64, *const f64) -> u64 = unsafe { std::mem::transmute(m.ptr()) };
+        let mut out = 0.0;
+        assert_eq!(f(&mut out, [1.5, 2.25].as_ptr()), 1);
+        assert_eq!(out, 3.75);
+        assert_eq!(f(&mut out, [f64::NAN, 2.25].as_ptr()), 0, "unordered is not less");
+    }
+
+    #[test]
+    fn patch_panic_restores_execute_mode() {
+        if !memory_supported() {
+            return;
+        }
+        let r = std::panic::catch_unwind(|| ExecMem::new(&[0; 8], |_, _| panic!("patch failed")));
+        assert!(r.is_err());
+        // The thread can still run generated code.
+        let mut a = Asm::new(false);
+        a.mov_imm32(X0, 9);
+        a.ret();
+        let m = ExecMem::new(&a.buf, |_, _| {}).expect("map");
+        let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(m.ptr()) };
+        assert_eq!(f(), 9);
+    }
+}
+
+#[cfg(all(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[test]
 fn native_backend_is_unavailable() {
     assert!(!supported());

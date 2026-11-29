@@ -1969,6 +1969,64 @@ fn window_attributes_are_accessors() {
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
+/// Storage named properties follow WebIDL legacy platform object rules:
+/// prototype properties shadow stored keys, assignment always stores,
+/// symbols are ordinary properties, IDL arguments are converted.
+#[test]
+fn storage_named_properties() {
+    let (mut env, mut host) = setup("<p>a</p>");
+    let out = run(&mut env, &mut host, r#"
+        const s = localStorage; s.clear();
+        Storage.prototype.x = 'proto';
+        s.x = 'v';
+        console.log(s.x, s.getItem('x'), Object.getOwnPropertyDescriptor(s, 'x'));
+        delete Storage.prototype.x;
+        console.log(s.x, JSON.stringify(Object.getOwnPropertyDescriptor(s, 'x')));
+        Object.defineProperty(s, 'd', { value: { toString() { return 'dv'; } } });
+        console.log(s.getItem('d'), Reflect.defineProperty(s, 'e', { get() {} }));
+        const k = Symbol('k'); s[k] = 'sym';
+        console.log(s[k], s.getItem(String(k.description)), s.length, Object.keys(s).join());
+        Object.defineProperty(s, k, { value: 1, configurable: false });
+        console.log(delete s[k], s[k]);
+        console.log(s.key(0x100000000) !== null, s.key(-1));
+        try { s.getItem(); } catch (e) { console.log(e.name); }
+        try { s.setItem('a'); } catch (e) { console.log(e.name); }
+        delete s.x; console.log('x' in s, s.length);
+    "#);
+    assert_eq!(out, ["proto v undefined", "v {\"value\":\"v\",\"writable\":true,\"enumerable\":true,\"configurable\":true}", "dv false", "sym null 2 d,x", "false 1", "true null", "TypeError", "TypeError", "false 1"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+/// DOM conformance details: ChildNode viable siblings, namespace lookup,
+/// strict selector parsing, getElementsByTagNameNS, mutation record
+/// siblings and replaceChildren's single record.
+#[test]
+fn dom_node_conformance_details() {
+    let (mut env, mut host) = setup("<div id=p><b id=x></b><i id=y></i><u id=z></u></div>");
+    let out = run(&mut env, &mut host, r#"
+        const p = document.getElementById('p'), x = document.getElementById('x'), y = document.getElementById('y'), z = document.getElementById('z');
+        x.after(y, z, 't');
+        console.log(Array.from(p.childNodes).map(n => n.nodeName).join());
+        const e = document.createElementNS('urn:a', 'pre:el');
+        e.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', 'urn:d');
+        console.log(e.lookupNamespaceURI('pre'), e.lookupNamespaceURI(null), e.isDefaultNamespace('urn:d'), e.lookupPrefix('urn:a'), e.lookupNamespaceURI('xml'));
+        for (const sel of [':example', '::example', 'div:not(:nope)']) { try { document.querySelector(sel); console.log('ok'); } catch (err) { console.log(err.name); } }
+        console.log(document.querySelectorAll('[id="x"').length, document.querySelectorAll('::-webkit-scrollbar').length);
+        try { document.querySelector(); } catch (err) { console.log(err.name); }
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); p.append(svg);
+        console.log(document.getElementsByTagNameNS('http://www.w3.org/2000/svg', '*').length, document.getElementsByTagNameNS('*', 'B').length, document.createElementNS('http://www.w3.org/1999/xhtml', 'ABC').localName);
+        const mo = new MutationObserver(() => {});
+        mo.observe(p, { childList: true });
+        y.remove();
+        p.replaceChildren(x);
+        const recs = mo.takeRecords();
+        console.log(recs.length, recs[0].previousSibling.id, recs[0].nextSibling.id, recs[1].removedNodes.length, recs[1].addedNodes[0].id);
+        console.log(Element.prototype[Symbol.unscopables].remove, Node.ELEMENT_NODE, Object.getOwnPropertyDescriptor(Node, 'ELEMENT_NODE').enumerable);
+    "#);
+    assert_eq!(out, ["B,I,U,#text", "urn:a urn:d true pre http://www.w3.org/XML/1998/namespace", "SyntaxError", "SyntaxError", "SyntaxError", "1 0", "TypeError", "1 0 ABC", "2 x z 4 x", "true 1 true"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
 /// Remove the last script reference without allocating more JS objects, so
 /// that a collected object's slot cannot be reused before the assertion.
 fn release_observer_global(host: &mut ScriptHost) -> rabbithole_js::ObjectId {

@@ -87,6 +87,20 @@ pub const UNSUPPORTED_FEATURES: &[&str] = &[
     "tail-call-optimization",
 ];
 
+// Failures expected with the measurement setup (TZ=Europe/Madrid), kept
+// in the baseline:
+// - built-ins/Date/prototype/toISOString/15.9.5.43-0-{8,9,10}.js assume the
+//   local offset near the start of the time range has the sign it has in
+//   1970; the tz database gives Madrid its local mean time (-0:14:44) then
+//   but +1:00 in 1970. They pass with TZ=UTC, America/Los_Angeles or
+//   Asia/Tokyo.
+// - annexB/language/function-code/block-decl-func-skip-arguments.js (2017)
+//   predates the current FunctionDeclarationInstantiation step 32.a, which
+//   checks paramNames, so `{ function arguments() {} }` replaces the
+//   arguments object; staging/sm/lexical-environment/
+//   block-scoped-functions-annex-b-arguments.js and
+//   staging/sm/regress/regress-602621.js test the current text (and pass).
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Status {
     Pass,

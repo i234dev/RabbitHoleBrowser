@@ -58,7 +58,7 @@
   // mixin) live on WorkerGlobalScope.prototype; the global inherits them.
   const WGS_MEMBERS = ['self', 'location', 'navigator', 'importScripts', 'onerror', 'onlanguagechange', 'onoffline', 'ononline', 'onrejectionhandled',
     'onunhandledrejection', 'origin', 'isSecureContext', 'crossOriginIsolated', 'reportError', 'btoa', 'atob', 'setTimeout', 'clearTimeout',
-    'setInterval', 'clearInterval', 'queueMicrotask', 'createImageBitmap', 'structuredClone'];
+    'setInterval', 'clearInterval', 'queueMicrotask', 'createImageBitmap', 'structuredClone', 'crypto'];
   // Operations: required argument counts; a receiver other than the
   // global (or null/undefined, which means it) is a TypeError.
   const WGS_OPS = { importScripts: 0, reportError: 1, btoa: 1, atob: 1, setTimeout: 1, clearTimeout: 0, setInterval: 1, clearInterval: 0,

@@ -342,7 +342,12 @@ impl Loader {
         let xml = matches!(essence.as_str(), "application/xhtml+xml" | "image/svg+xml") || (self.xml_documents && (essence == "text/xml" || essence == "application/xml" || (essence.ends_with("+xml") && essence.starts_with("application/"))));
         let mut page = if xml {
             let (text, encoding) = rabbithole_net::decode_text_with_encoding(&resp.body, resp.charset.as_deref());
-            let mut doc = rabbithole_html::xml::parse_xml(&text);
+            // Bytes invalid in the document's encoding are a fatal error.
+            let mut doc = if rabbithole_net::charset::decodes_cleanly(&resp.body, encoding) {
+                rabbithole_html::xml::parse_xml(&text)
+            } else {
+                rabbithole_html::xml::parser_error_document(&format!("invalid {encoding} byte sequence"))
+            };
             doc.content_type = essence.clone();
             doc.character_set = encoding.to_string();
             self.load_document(doc, url, viewport)
@@ -1213,7 +1218,8 @@ impl Loader {
         let mut out = Vec::new();
         for n in doc.descendants(Document::ROOT) {
             let Some(el) = doc.element(n) else { continue };
-            if el.tag != "script" {
+            // (Only HTML and SVG script elements are scripts.)
+            if el.tag != "script" || !matches!(el.ns, rabbithole_dom::Namespace::Html | rabbithole_dom::Namespace::Svg) {
                 continue;
             }
             let ty = el.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();

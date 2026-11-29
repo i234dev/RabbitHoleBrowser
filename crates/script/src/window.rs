@@ -1045,7 +1045,14 @@ fn win_origin(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
 }
 
 fn win_is_secure(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(crate::service_worker::trustworthy(&current_url())))
+    let url = current_url();
+    // about:blank and about:srcdoc documents are as secure as the origin
+    // they inherit from their creator.
+    if url.scheme == "about" && matches!(url.pathname().as_str(), "blank" | "srcdoc") {
+        let origin = with_env(|env| env.security_origin());
+        return Ok(Value::Bool(Url::parse_absolute(&origin).is_some_and(|o| crate::service_worker::trustworthy(&o))));
+    }
+    Ok(Value::Bool(crate::service_worker::trustworthy(&url)))
 }
 
 fn win_structured_clone(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1093,8 +1100,30 @@ fn storage_this(realm: &mut Realm, this: &Value) -> JsResult<bool> {
     }
 }
 
+fn storage_arity(realm: &mut Realm, args: &[Value], n: usize, method: &str) -> JsResult<()> {
+    if args.len() < n {
+        return Err(realm.throw_type_error(&format!("Failed to execute '{method}' on 'Storage': {n} argument{} required, but only {} present.", if n == 1 { "" } else { "s" }, args.len())));
+    }
+    Ok(())
+}
+
+/// Store `value` under `key`, or throw QuotaExceededError when the area
+/// has no room for it (the area is left unchanged).
+fn storage_store(realm: &mut Realm, local: bool, key: &str, value: &str) -> JsResult<()> {
+    if with_env(|env| env.storage_exceeds_quota(local, key, value)) {
+        let g = Value::Object(realm.global());
+        let ctor = realm.get_str(g, "QuotaExceededError")?;
+        let msg = Value::str(&format!("Failed to set the '{key}' property on 'Storage': Setting the value exceeded the quota."));
+        let err = if ctor.is_object() { realm.construct(ctor.clone(), &[msg], ctor)? } else { crate::misc::dom_exception(realm, "QuotaExceededError", "The quota has been exceeded.") };
+        return Err(err);
+    }
+    with_env(|env| env.storage_set(local, key, Some(value)));
+    Ok(())
+}
+
 fn storage_get_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let local = storage_this(realm, &this)?;
+    storage_arity(realm, args, 1, "getItem")?;
     let k = arg_str(realm, args, 0)?;
     Ok(match with_env(|env| env.storage_get(local, &k)) {
         Some(v) => Value::str(&v),
@@ -1104,14 +1133,16 @@ fn storage_get_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 fn storage_set_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let local = storage_this(realm, &this)?;
+    storage_arity(realm, args, 2, "setItem")?;
     let k = arg_str(realm, args, 0)?;
     let v = arg_str(realm, args, 1)?;
-    with_env(|env| env.storage_set(local, &k, Some(&v)));
+    storage_store(realm, local, &k, &v)?;
     Ok(Value::Undefined)
 }
 
 fn storage_remove_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let local = storage_this(realm, &this)?;
+    storage_arity(realm, args, 1, "removeItem")?;
     let k = arg_str(realm, args, 0)?;
     with_env(|env| env.storage_set(local, &k, None));
     Ok(Value::Undefined)
@@ -1119,17 +1150,16 @@ fn storage_remove_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
 
 fn storage_clear(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let local = storage_this(realm, &this)?;
-    with_env(|env| {
-        for k in env.storage_keys(local) {
-            env.storage_set(local, &k, None);
-        }
-    });
+    with_env(|env| env.storage_clear(local));
     Ok(Value::Undefined)
 }
 
 fn storage_key(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let local = storage_this(realm, &this)?;
-    let i = realm.to_number(arg(args, 0))?.max(0.0) as usize;
+    storage_arity(realm, args, 1, "key")?;
+    // WebIDL `unsigned long`: ToUint32 (modulo 2^32).
+    let n = realm.to_number(arg(args, 0))?;
+    let i = if n.is_finite() { n.trunc().rem_euclid(4294967296.0) as usize } else { 0 };
     let keys = with_env(|env| env.storage_keys(local));
     Ok(keys.get(i).map(|k| Value::str(k)).unwrap_or(Value::Null))
 }
@@ -1139,55 +1169,154 @@ fn storage_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     Ok(Value::Number(with_env(|env| env.storage_keys(local).len()) as f64))
 }
 
-fn storage_proxy_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+// The Storage objects are legacy platform objects with a named getter,
+// setter and deleter and no [LegacyOverrideBuiltIns] (WebIDL §3.9): a
+// stored key is an own property unless the object (its target here) or
+// its prototype chain has a property of that name; symbols and shadowed
+// names behave as on an ordinary object.
+
+/// The target object and the storage area of a trap call.
+fn storage_trap(realm: &mut Realm, args: &[Value]) -> JsResult<(ObjectId, bool)> {
     let local = storage_target(realm, args)?;
-    let target = arg(args, 0);
-    let Some(k) = arg(args, 1).as_str().map(|k| k.to_rust_string()) else { return Ok(Value::Undefined) };
-    // Methods and length come from the target/prototype.
-    let own = realm.get_str(target, &k)?;
-    if !own.is_undefined() {
-        return Ok(own);
+    match arg(args, 0).v() {
+        V::Object(t) => Ok((t, local)),
+        _ => Err(realm.throw_type_error("Illegal invocation")),
     }
-    Ok(match with_env(|env| env.storage_get(local, &k)) {
-        Some(v) => Value::str(&v),
-        None => Value::Undefined,
-    })
+}
+
+/// The named property visibility algorithm: Some(stored key) when `key`
+/// is a supported property name not shadowed by an own or inherited
+/// property.
+fn storage_visible(realm: &mut Realm, target: ObjectId, local: bool, key: &PropertyKey) -> JsResult<Option<String>> {
+    let PropertyKey::String(s) = key else { return Ok(None) };
+    let k = s.to_rust_string();
+    if with_env(|env| env.storage_get(local, &k)).is_none() || realm.get_own_property_any(target, key)?.is_some() {
+        return Ok(None);
+    }
+    if let Some(proto) = realm.get_prototype_of(target)? {
+        if realm.has_property(proto, key)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(k))
+}
+
+fn storage_proxy_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let (target, local) = storage_trap(realm, args)?;
+    let key = realm.to_property_key(arg(args, 1))?;
+    if let Some(k) = storage_visible(realm, target, local, &key)? {
+        if let Some(v) = with_env(|env| env.storage_get(local, &k)) {
+            return Ok(Value::str(&v));
+        }
+    }
+    realm.get_from_object(target, &key, arg(args, 2))
 }
 
 fn storage_proxy_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let local = storage_target(realm, args)?;
-    let k = realm.to_rust_string(arg(args, 1))?;
-    let v = realm.to_rust_string(arg(args, 2))?;
-    with_env(|env| env.storage_set(local, &k, Some(&v)));
-    Ok(Value::Bool(true))
+    let (target, local) = storage_trap(realm, args)?;
+    let key = realm.to_property_key(arg(args, 1))?;
+    let value = arg(args, 2);
+    let receiver = arg(args, 3);
+    // [[Set]] with the object itself as receiver: the named setter, for
+    // any string key (even one shadowed by the prototype).
+    let own_receiver = matches!(receiver.v(), V::Object(r) if matches!(&realm.obj(r).kind, rabbithole_js::ObjectKind::Proxy { target: t, .. } if *t == target));
+    if let (true, PropertyKey::String(s)) = (own_receiver, &key) {
+        let k = s.to_rust_string();
+        let v = realm.to_rust_string(value)?;
+        storage_store(realm, local, &k, &v)?;
+        return Ok(Value::Bool(true));
+    }
+    Ok(Value::Bool(realm.set_on_object(target, key, value, receiver)?))
+}
+
+fn storage_proxy_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let (target, local) = storage_trap(realm, args)?;
+    let key = realm.to_property_key(arg(args, 1))?;
+    let desc = realm.to_prop_desc(arg(args, 2))?;
+    if let PropertyKey::String(s) = &key {
+        if realm.get_own_property_any(target, &key)?.is_none() {
+            // A named property: data descriptors store their value.
+            if desc.is_accessor() {
+                return Ok(Value::Bool(false));
+            }
+            let k = s.to_rust_string();
+            let v = realm.to_rust_string(desc.value.clone().unwrap_or(Value::Undefined))?;
+            storage_store(realm, local, &k, &v)?;
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(realm.define_own_desc(target, key, desc)?))
 }
 
 fn storage_proxy_delete(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let local = storage_target(realm, args)?;
-    let k = realm.to_rust_string(arg(args, 1))?;
-    with_env(|env| env.storage_set(local, &k, None));
-    Ok(Value::Bool(true))
+    let (target, local) = storage_trap(realm, args)?;
+    let key = realm.to_property_key(arg(args, 1))?;
+    if let Some(k) = storage_visible(realm, target, local, &key)? {
+        with_env(|env| env.storage_set(local, &k, None));
+        return Ok(Value::Bool(true));
+    }
+    Ok(Value::Bool(realm.delete_property(target, &key)?))
 }
 
 fn storage_proxy_has(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let local = storage_target(realm, args)?;
-    let k = realm.to_rust_string(arg(args, 1))?;
-    Ok(Value::Bool(with_env(|env| env.storage_get(local, &k)).is_some()))
+    let (target, local) = storage_trap(realm, args)?;
+    let key = realm.to_property_key(arg(args, 1))?;
+    if let PropertyKey::String(s) = &key {
+        if with_env(|env| env.storage_get(local, &s.to_rust_string())).is_some() {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(realm.has_property(target, &key)?))
 }
 
 fn storage_proxy_own_keys(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let local = storage_target(realm, args)?;
-    let keys: Vec<Value> = with_env(|env| env.storage_keys(local)).iter().map(|k| Value::str(k)).collect();
+    let (target, local) = storage_trap(realm, args)?;
+    let own = realm.own_keys(target)?;
+    let mut keys: Vec<Value> = Vec::new();
+    // Visible supported names first, then the ordinary own keys.
+    for k in with_env(|env| env.storage_keys(local)) {
+        let key = PropertyKey::str(&k);
+        if storage_visible(realm, target, local, &key)?.is_some() {
+            keys.push(Value::str(&k));
+        }
+    }
+    for k in own {
+        keys.push(match k {
+            PropertyKey::String(s) => Value::String(s),
+            PropertyKey::Symbol(sym) => Value::Symbol(sym),
+        });
+    }
     Ok(realm.new_array_value(keys))
 }
 
 fn storage_proxy_gopd(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let local = storage_target(realm, args)?;
-    let k = realm.to_rust_string(arg(args, 1))?;
-    match with_env(|env| env.storage_get(local, &k)) {
-        Some(v) => Ok(object_from(realm, vec![("value", Value::str(&v)), ("writable", Value::Bool(true)), ("enumerable", Value::Bool(true)), ("configurable", Value::Bool(true))])),
+    let (target, local) = storage_trap(realm, args)?;
+    let key = realm.to_property_key(arg(args, 1))?;
+    if let Some(k) = storage_visible(realm, target, local, &key)? {
+        if let Some(v) = with_env(|env| env.storage_get(local, &k)) {
+            return Ok(object_from(realm, vec![("value", Value::str(&v)), ("writable", Value::Bool(true)), ("enumerable", Value::Bool(true)), ("configurable", Value::Bool(true))]));
+        }
+    }
+    match realm.get_own_property_any(target, &key)? {
+        Some(p) => Ok(realm.from_property_descriptor(&p)),
         None => Ok(Value::Undefined),
     }
+}
+
+/// Fire a `storage` event at this window: another document changed a
+/// storage area it shares (`key` None: the area was cleared).
+pub(crate) fn storage_event(realm: &mut Realm, key: Option<&str>, old: Option<&str>, new: Option<&str>, url: &str, local: bool) -> JsResult<()> {
+    let g = Value::Object(realm.global());
+    let ctor = realm.get_str(g.clone(), "StorageEvent")?;
+    let area = realm.get_str(g.clone(), if local { "localStorage" } else { "sessionStorage" })?;
+    let opt = |s: Option<&str>| s.map(Value::str).unwrap_or(Value::Null);
+    let init = object_from(realm, vec![("key", opt(key)), ("oldValue", opt(old)), ("newValue", opt(new)), ("url", Value::str(url)), ("storageArea", area)]);
+    let _init_root = realm.root(init.clone());
+    let ev = realm.construct(ctor.clone(), &[Value::str("storage"), init], ctor)?;
+    let _ev_root = realm.root(ev.clone());
+    let dispatch = realm.get_str(g.clone(), "dispatchEvent")?;
+    realm.call(dispatch, g, &[ev])?;
+    Ok(())
 }
 
 fn make_storage(realm: &mut Realm, local: bool) -> Value {
@@ -1195,7 +1324,7 @@ fn make_storage(realm: &mut Realm, local: bool) -> Value {
     let target = realm.new_object_with_proto(Some(p));
     realm.set_host_data(target, Box::new(StorageRef { local }));
     realm.set_class_name(target, "Storage");
-    let v = crate::element::make_proxy(realm, target, &[("get", storage_proxy_get), ("set", storage_proxy_set), ("deleteProperty", storage_proxy_delete), ("has", storage_proxy_has), ("ownKeys", storage_proxy_own_keys), ("getOwnPropertyDescriptor", storage_proxy_gopd)]);
+    let v = crate::element::make_proxy(realm, target, &[("get", storage_proxy_get), ("set", storage_proxy_set), ("defineProperty", storage_proxy_define), ("deleteProperty", storage_proxy_delete), ("has", storage_proxy_has), ("ownKeys", storage_proxy_own_keys), ("getOwnPropertyDescriptor", storage_proxy_gopd)]);
     realm.extra_roots.push(v.clone());
     v
 }

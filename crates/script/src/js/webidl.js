@@ -18,6 +18,8 @@
   // `length` is that count, and a receiver not implementing the interface
   // is rejected (WebIDL overload resolution and receiver checks).
   const REQUIRED = {
+    Event: { initEvent: 1 },
+    CustomEvent: { initCustomEvent: 1 },
     HTMLInputElement: { setCustomValidity: 1, setRangeText: 1, setSelectionRange: 2, stepUp: 0, stepDown: 0, showPicker: 0 },
     HTMLTextAreaElement: { setCustomValidity: 1, setRangeText: 1, setSelectionRange: 2 },
     HTMLSelectElement: { setCustomValidity: 1, add: 1, item: 1, namedItem: 1 },
@@ -93,6 +95,28 @@
     if (typeof C !== 'function') continue;
     for (const [name, n] of Object.entries(ops)) requireArgs(C, iface, name, n, null);
   }
+  // Function lengths: the number of required arguments (WebIDL §3.7.4
+  // "length" of operations; interface objects: their constructor's).
+  const LENGTHS = {
+    'AbortController.prototype.abort': 0, 'AbortSignal.abort': 0, 'Blob.prototype.slice': 0, 'CustomEvent.prototype.initCustomEvent': 1,
+    'DOMImplementation.prototype.createDocument': 2, 'DOMImplementation.prototype.createHTMLDocument': 0, 'DOMTokenList.prototype.add': 0,
+    'DOMTokenList.prototype.remove': 0, 'Document.prototype.importNode': 1, 'Event.prototype.initEvent': 1, 'FileReader.prototype.readAsText': 1,
+    'FileReaderSync.prototype.readAsText': 1, 'MutationObserver.prototype.observe': 1, 'Node.prototype.cloneNode': 0, 'Selection.prototype.modify': 0,
+    'XSLTProcessor.prototype.transformToDocument': 1, 'XSLTProcessor.prototype.transformToFragment': 2,
+    '.alert': 0, '.captureEvents': 0, '.releaseEvents': 0, '.confirm': 0, '.open': 0, '.prompt': 0, '.postMessage': 1,
+  };
+  const CTOR_LENGTHS = { Event: 1, CustomEvent: 1, DragEvent: 1, MutationObserver: 1, ToggleEvent: 1, CommandEvent: 1, NavigateEvent: 2,
+    NavigationCurrentEntryChangeEvent: 2, PageRevealEvent: 1, PageSwapEvent: 1, TrackEvent: 1 };
+  const setLength = (f, n) => { if (typeof f === 'function') try { Object.defineProperty(f, 'length', { value: n, configurable: true }); } catch (e) { /* ignore */ } };
+  for (const [path, n] of Object.entries(LENGTHS)) {
+    const parts = path.split('.');
+    let holder = parts[0] ? g[parts[0]] : g;
+    for (let i = 1; holder && i < parts.length - 1; i++) holder = holder[parts[i]];
+    if (!holder) continue;
+    const d = Object.getOwnPropertyDescriptor(holder, parts[parts.length - 1]);
+    if (d) setLength(d.value, n);
+  }
+  for (const [name, n] of Object.entries(CTOR_LENGTHS)) setLength(g[name], n);
   const fix = (o) => {
     for (const k of Object.getOwnPropertyNames(o)) {
       if (k === 'constructor' || k === 'prototype' || ((k === 'length' || k === 'name') && typeof o === 'function') || k.startsWith('__')) continue;

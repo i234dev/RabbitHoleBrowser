@@ -530,7 +530,12 @@ pub(crate) fn gc_op(fc: &mut FC) -> Result<()> {
             let l = fc.r.u32()?;
             let rt1 = ref_type_imm(fc, flags & 1 != 0)?;
             let rt2 = ref_type_imm(fc, flags & 2 != 0)?;
-            if !fc.cx.tc.ref_sub(rt2, rt1) {
+            if crate::features::current().relaxed_branch_casts {
+                // Custom descriptors: both types need only share a hierarchy.
+                if fc.cx.tc.top(rt1.heap) != fc.cx.tc.top(rt2.heap) {
+                    return invalid("type mismatch: br_on_cast target is in another hierarchy");
+                }
+            } else if !fc.cx.tc.ref_sub(rt2, rt1) {
                 return invalid("type mismatch: br_on_cast target is not a subtype of the source");
             }
             let (types, idx) = fc.label_types_pub(l)?;

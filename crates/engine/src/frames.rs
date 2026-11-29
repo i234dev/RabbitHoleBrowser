@@ -145,6 +145,9 @@ pub struct ChildFrame {
     stale: bool,
     /// Content box size (CSS px) the child is laid out for.
     pub size: (f32, f32),
+    /// The owner (an `<object>` showing an SVG image) paints its image:
+    /// the document is only there for scripts, never painted or hit.
+    script_only: bool,
     /// The child changed: [`Engine::paint_frames`] must look at it.
     dirty: bool,
     /// The child changed since `image` was painted (it is painted again
@@ -194,6 +197,18 @@ pub(crate) struct FrameMessage {
     pub target_origin: String,
 }
 
+/// A storage area changed in document `from` (see
+/// [`Engine::route_frame_messages`]).
+pub(crate) struct StorageNotice {
+    pub from: u64,
+    pub origin: String,
+    pub local: bool,
+    pub key: Option<String>,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub url: String,
+}
+
 #[derive(Debug, Default, Clone)]
 struct FrameEntry {
     parent: Option<u64>,
@@ -210,6 +225,7 @@ pub struct FrameRegistry {
     entries: HashMap<u64, FrameEntry>,
     pub(crate) outbox: Vec<FrameMessage>,
     pub(crate) navigations: Vec<(u64, Url)>,
+    pub(crate) storage: Vec<StorageNotice>,
 }
 
 impl FrameRegistry {
@@ -362,13 +378,15 @@ impl Engine {
         self.with_child(page, i, |c| self.with_frame(c, id, f)).flatten()
     }
 
-    /// Run a same-origin parent's request in the realm of descendant frame
-    /// `id` (see [`rabbithole_script::FrameCall`]). None when the frame is
-    /// cross-origin, gone, or running script itself.
+    /// Run a same-origin request in the realm of frame `id` (see
+    /// [`rabbithole_script::FrameCall`]): a descendant of `page`, or an
+    /// ancestor (or a frame below one) of the page whose script is running
+    /// (`parent.f()` from a child). None when the frame is cross-origin,
+    /// gone, or running script itself.
     pub(crate) fn call_in_frame(&self, page: &mut Page, id: u64, call: rabbithole_script::FrameCall) -> Option<rabbithole_script::FrameReply> {
         let origin = page_origin(page);
         let mut call = Some(call);
-        let r = self.with_frame(page, id, &mut |child: &mut Page| {
+        let mut run = |child: &mut Page| {
             if page_origin(child) != origin {
                 return None;
             }
@@ -386,8 +404,13 @@ impl Engine {
             // Restyled and repainted on the next sync (or layout query).
             child.script.dom_dirty = true;
             Some(reply)
-        })
-        .flatten();
+        };
+        let descendant = page.frames.children.iter().any(|c| c.id == id || c.page.as_ref().is_some_and(|p| find_frame_page(p, id)));
+        let r = if descendant {
+            self.with_frame(page, id, &mut run).flatten()
+        } else {
+            crate::frames::ancestor_page(id).filter(|p| p.frame_id != page.frame_id).and_then(|p| run(p))
+        };
         if r.is_some() {
             TOUCHED.with(|t| {
                 let mut t = t.borrow_mut();
@@ -403,7 +426,7 @@ impl Engine {
     pub(crate) fn frame_microtasks(&self, page: &mut Page) {
         let ids = TOUCHED.with(|t| std::mem::take(&mut *t.borrow_mut()));
         for id in ids {
-            self.with_frame(page, id, &mut |child: &mut Page| {
+            let mut run = |child: &mut Page| {
                 if let Some(mut host) = child.script.host.take() {
                     {
                         let mut env = EngineEnv { engine: self, page: child };
@@ -412,7 +435,12 @@ impl Engine {
                     child.script.host = Some(host);
                     child.script.dom_dirty = true;
                 }
-            });
+            };
+            if self.with_frame(page, id, &mut run).is_none() {
+                if let Some(p) = crate::frames::ancestor_page(id).filter(|p| p.frame_id != page.frame_id) {
+                    run(p);
+                }
+            }
         }
     }
 
@@ -432,6 +460,9 @@ impl Page {
     fn frame_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
         let node = self.node_at_viewport(x, y)?;
         let f = self.frames.get(node)?;
+        if f.script_only {
+            return None;
+        }
         f.page.as_ref()?;
         let r = self.frame_content_rect(node)?;
         let (dx, dy) = (x + self.page_scroll.0, y + self.page_scroll.1);
@@ -558,7 +589,7 @@ impl Engine {
                 let roots = std::iter::once(Document::ROOT).chain(page.doc.connected_shadow_roots());
                 roots
                     .flat_map(|r| page.doc.descendants(r))
-                    .filter(|&n| (matches!(page.doc.tag(n), Some("iframe" | "frame")) || rabbithole_layout::object_shows_document(&page.doc, n)) && !(self.scripting && crate::in_noscript(&page.doc, n)))
+                    .filter(|&n| (matches!(page.doc.tag(n), Some("iframe" | "frame")) || rabbithole_layout::object_shows_document(&page.doc, n) || (self.scripting && rabbithole_layout::object_has_script_document(&page.doc, n))) && !(self.scripting && crate::in_noscript(&page.doc, n)))
                     .take(MAX_FRAMES_PER_PAGE)
                     .collect()
             };
@@ -591,6 +622,7 @@ impl Engine {
                     // document stays until the new one arrives (scripts
                     // keep seeing the initial about:blank document).
                     c.source = source;
+                    c.script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
                     c.replaced_load = false;
                     c.pending = None;
                     c.stale = true;
@@ -601,7 +633,8 @@ impl Engine {
                     changed = true;
                 }
                 None => {
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, size: attr_size(&page.doc, node), dirty: true, unpainted: false, image: None, canvas: None });
+                    let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
                     changed = true;
                 }
             }
@@ -668,7 +701,11 @@ impl Engine {
             if (c.page.is_none() || c.stale) && c.pending.is_none() {
                 c.stale = false;
                 let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
-                let loader = base_loader.clone();
+                let mut loader = base_loader.clone();
+                // A sandboxed iframe without allow-scripts runs no scripts.
+                if page.doc.is_element(c.node, "iframe") && page.doc.attr(c.node, "sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-scripts"))) {
+                    loader.load_scripts = false;
+                }
                 let (tx, rx) = std::sync::mpsc::channel();
                 match c.source.clone() {
                     FrameSource::Blank => {
@@ -757,7 +794,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, size, dirty: true, unpainted: false, image: None, canvas: None });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
         Some(id)
     }
 
@@ -803,6 +840,10 @@ impl Engine {
             if !c.dirty {
                 continue;
             }
+            if c.script_only {
+                c.dirty = false;
+                continue;
+            }
             let Some(child) = c.page.as_mut() else { continue };
             // Layout and the display list stay as current as the parent's
             // (only rasterizing waits).
@@ -826,6 +867,9 @@ impl Engine {
         let mut need_display_list = false;
         for i in 0..page.frames.children.len() {
             let c = &mut page.frames.children[i];
+            if c.script_only {
+                continue;
+            }
             let changed = c.unpainted || c.page.as_ref().is_some_and(|p| frames_unpainted(p));
             if !changed || (only_new && c.image.is_some()) {
                 continue;
@@ -1061,7 +1105,12 @@ impl Engine {
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
         // An `<object>` whose document fails to load (or is an HTTP error)
         // keeps showing its fallback content (HTML §4.8.7).
+        let script_only = page.frames.children[i].script_only;
         if page.doc.is_element(node, "object") && !matches!(&result, Ok(Loaded::Page(p)) if (200..300).contains(&p.status) || p.status == 0) {
+            if script_only {
+                // The image load reports the object's success or failure.
+                return;
+            }
             page.images.insert(node, Arc::new(rabbithole_gfx::Image::broken()));
             page.incr.style_patched(node);
             return;
@@ -1071,7 +1120,7 @@ impl Engine {
             // Downloads and failures show an empty frame.
             _ => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
         };
-        let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "data" | "javascript");
+        let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None } };
         self.frame_context.replace(Some(ctx));
@@ -1106,7 +1155,8 @@ impl Engine {
             self.navigate_frame_node(page, node, nav.request.url);
         }
         // Nested eager frames may still delay this document's window load.
-        if page.script.host.is_some() && !page.frames.children[i].page.as_ref().is_some_and(|p| p.script.waiting_for_frame_load) {
+        // (A script-only document's owner fires `load` for its image.)
+        if !script_only && page.script.host.is_some() && !page.frames.children[i].page.as_ref().is_some_and(|p| p.script.waiting_for_frame_load) {
             let o = self.dispatch_event(page, node, "load", EventInit::simple(false, false));
             out.merge(o);
         }
@@ -1192,13 +1242,17 @@ impl Engine {
     /// tree below (and including) the top-level `page`.
     fn route_frame_messages(&self, page: &mut Page, out: &mut ScriptOutcome) {
         for _ in 0..8 {
-            let (msgs, navs) = {
+            let (msgs, navs, storage) = {
                 let mut reg = self.frames.borrow_mut();
                 MAIL.with(|m| m.set(false));
-                (std::mem::take(&mut reg.outbox), std::mem::take(&mut reg.navigations))
+                (std::mem::take(&mut reg.outbox), std::mem::take(&mut reg.navigations), std::mem::take(&mut reg.storage))
             };
-            if msgs.is_empty() && navs.is_empty() {
+            if msgs.is_empty() && navs.is_empty() && storage.is_empty() {
                 break;
+            }
+            for n in &storage {
+                let o = storage_in_tree(self, page, n);
+                out.merge(o);
             }
             for (id, url) in navs {
                 navigate_in_tree(self, page, id, url);
@@ -1481,6 +1535,42 @@ fn target_origin_ok(target: &Page, m: &FrameMessage) -> bool {
 
 /// Deliver `m` to the page with frame id `m.to` in the tree under `page`;
 /// marks the frames on the way dirty when the target changed.
+/// Fire `storage` in every document of the tree under `page` that shares
+/// the changed area: same origin, not the one that changed it.
+fn storage_in_tree(engine: &Engine, page: &mut Page, n: &StorageNotice) -> ScriptOutcome {
+    let mut out = ScriptOutcome::default();
+    if page.frame_id != n.from && page.url.origin() == n.origin {
+        if let Some(mut host) = page.script.host.take() {
+            {
+                let mut env = EngineEnv { engine, page };
+                host.realm().begin_task();
+                host.deliver_storage_event(&mut env, n.key.as_deref(), n.old.as_deref(), n.new.as_deref(), &n.url, n.local);
+                host.run_jobs(&mut env);
+                host.realm().set_deadline(None);
+            }
+            page.script.host = Some(host);
+            out.merge(engine.settle(page, false));
+        }
+    }
+    for i in 0..page.frames.children.len() {
+        if page.frames.children[i].page.is_none() {
+            continue;
+        }
+        let node = page.frames.children[i].node;
+        if let Some(mut o) = engine.with_child(page, i, |child| storage_in_tree(engine, child, n)) {
+            if o.relayout {
+                page.frames.children[i].dirty = true;
+            }
+            // A handler navigating its own document navigates that frame.
+            if let Some(nav) = o.navigation.take() {
+                engine.navigate_frame_node(page, node, nav.request.url);
+            }
+            out.merge(o);
+        }
+    }
+    out
+}
+
 fn deliver_in_tree(engine: &Engine, page: &mut Page, m: &FrameMessage) -> Option<ScriptOutcome> {
     if page.frame_id == m.to {
         if !target_origin_ok(page, m) || page.script.host.is_none() {

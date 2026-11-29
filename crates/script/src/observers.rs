@@ -110,6 +110,8 @@ fn records_to_js(realm: &mut Realm, recs: Vec<MutationRecord>) -> Value {
         let target = wrap(realm, r.target);
         let added = node::node_list(realm, r.added.clone());
         let removed = node::node_list(realm, r.removed.clone());
+        let previous = r.previous_sibling.map(|n| wrap(realm, n)).unwrap_or(Value::Null);
+        let next = r.next_sibling.map(|n| wrap(realm, n)).unwrap_or(Value::Null);
         let rec = object_from(
             realm,
             vec![
@@ -120,8 +122,8 @@ fn records_to_js(realm: &mut Realm, recs: Vec<MutationRecord>) -> Value {
                 ("attributeName", r.attribute_name.as_deref().map(Value::str).unwrap_or(Value::Null)),
                 ("attributeNamespace", Value::Null),
                 ("oldValue", r.old_value.as_deref().map(Value::str).unwrap_or(Value::Null)),
-                ("previousSibling", Value::Null),
-                ("nextSibling", Value::Null),
+                ("previousSibling", previous),
+                ("nextSibling", next),
             ],
         );
         if let V::Object(id) = rec.v() {

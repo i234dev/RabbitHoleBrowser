@@ -1,7 +1,8 @@
 # RabbitHole test262 baseline (serialized from measured runner results)
-# Source: fe3d71ea04dd08790cc1cfca3f63cda9f4d64f4d (0.1.34 JavaScript code); date: 2026-11-18; TZ: Europe/Madrid; JIT: on (default); GC: normal; workers: 8.
+# Source: d3292a8e (JavaScript code of branch conformance-100); date: 2026-11-29; TZ: Europe/Madrid; JIT: on (default); GC: normal; workers: 8.
+# The four failures are explained in crates/js/tests/test262_support/mod.rs (time zone, Annex B text).
 commit 2e58f87d8350ad51224617a041c6e041d52f8444
-total 46017 47 7614 99.90
+total 46060 4 7614 99.99
 dir annexB/built-ins 241 0 0
 dir annexB/language 844 1 0
 dir built-ins/AbstractModuleSource 0 0 8
@@ -71,24 +72,24 @@ dir built-ins/undefined 8 0 0
 dir intl402 22 0 0
 dir intl402/Array 2 0 0
 dir intl402/BigInt 11 0 0
-dir intl402/Collator 63 2 0
+dir intl402/Collator 65 0 0
 dir intl402/Date 12 0 0
-dir intl402/DateTimeFormat 170 6 70
+dir intl402/DateTimeFormat 176 0 70
 dir intl402/DisplayNames 57 0 0
 dir intl402/DurationFormat 104 0 6
 dir intl402/FallbackSymbol 2 0 0
-dir intl402/Intl 64 1 1
+dir intl402/Intl 65 0 1
 dir intl402/ListFormat 81 0 0
-dir intl402/Locale 108 5 77
+dir intl402/Locale 113 0 77
 dir intl402/Number 7 0 0
 dir intl402/NumberFormat 251 0 0
 dir intl402/PluralRules 53 0 0
-dir intl402/RelativeTimeFormat 77 3 0
+dir intl402/RelativeTimeFormat 80 0 0
 dir intl402/Segmenter 79 0 0
 dir intl402/String 19 0 0
 dir intl402/Temporal 0 0 2040
 dir intl402/TypedArray 1 0 0
-dir language/arguments-object 261 2 0
+dir language/arguments-object 263 0 0
 dir language/asi 102 0 0
 dir language/block-scope 145 0 0
 dir language/comments 52 0 0
@@ -101,7 +102,7 @@ dir language/expressions 10741 0 415
 dir language/function-code 217 0 0
 dir language/future-reserved-words 55 0 0
 dir language/global-code 42 0 0
-dir language/identifier-resolution 13 1 0
+dir language/identifier-resolution 14 0 0
 dir language/identifiers 268 0 0
 dir language/import 16 0 113
 dir language/keywords 25 0 0
@@ -123,53 +124,10 @@ dir staging/built-ins 8 0 0
 dir staging/decorators 0 0 7
 dir staging/explicit-resource-management 53 0 0
 dir staging/set-methods 3 0 0
-dir staging/sm 1381 23 2
+dir staging/sm 1404 0 2
 dir staging/source-phase-imports 0 0 2
 dir staging/top-level-await 1 0 0
 fail annexB/language/function-code/block-decl-func-skip-arguments.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-10.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-8.js
 fail built-ins/Date/prototype/toISOString/15.9.5.43-0-9.js
-fail intl402/Collator/prototype/compare/ignorePunctuation.js
-fail intl402/Collator/usage-de.js
-fail intl402/DateTimeFormat/prototype/format/related-year-zh.js
-fail intl402/DateTimeFormat/prototype/formatRangeToParts/chinese-calendar-dates.js
-fail intl402/DateTimeFormat/prototype/formatRangeToParts/dangi-calendar-dates.js
-fail intl402/DateTimeFormat/prototype/formatToParts/chinese-calendar-dates.js
-fail intl402/DateTimeFormat/prototype/formatToParts/related-year-zh.js
-fail intl402/DateTimeFormat/prototype/formatToParts/related-year.js
-fail intl402/Intl/supportedValuesOf/currencies-accepted-by-DisplayNames.js
-fail intl402/Locale/constructor-apply-options-canonicalizes-twice.js
-fail intl402/Locale/constructor-non-iana-canon.js
-fail intl402/Locale/extensions-grandfathered.js
-fail intl402/Locale/likely-subtags-grandfathered.js
-fail intl402/Locale/prototype/minimize/removing-likely-subtags-first-adds-likely-subtags.js
-fail intl402/RelativeTimeFormat/prototype/formatToParts/pl-pl-style-long.js
-fail intl402/RelativeTimeFormat/prototype/formatToParts/pl-pl-style-narrow.js
-fail intl402/RelativeTimeFormat/prototype/formatToParts/pl-pl-style-short.js
-fail language/arguments-object/10.6-13-a-2.js
-fail language/arguments-object/10.6-13-a-3.js
-fail language/identifier-resolution/assign-to-global-undefined.js
-fail staging/sm/Date/non-iso.js
-fail staging/sm/Function/constructor-binding.js
-fail staging/sm/RegExp/unicode-back-reference.js
-fail staging/sm/class/strictExecution.js
-fail staging/sm/eval/exhaustive-fun-normalcaller-direct-normalcode.js
-fail staging/sm/extensions/arguments-property-access-in-function.js
-fail staging/sm/extensions/function-caller-skips-eval-frames.js
-fail staging/sm/extensions/function-properties.js
-fail staging/sm/fields/await-identifier-module-3.js
-fail staging/sm/lexical-environment/block-scoped-functions-annex-b-label.js
-fail staging/sm/lexical-environment/block-scoped-functions-deprecated-redecl.js
-fail staging/sm/lexical-environment/var-in-catch-body-annex-b-eval.js
-fail staging/sm/regress/regress-554955-2.js
-fail staging/sm/regress/regress-554955-3.js
-fail staging/sm/regress/regress-577648-1.js
-fail staging/sm/regress/regress-577648-2.js
-fail staging/sm/regress/regress-584355.js
-fail staging/sm/regress/regress-586482-1.js
-fail staging/sm/regress/regress-586482-2.js
-fail staging/sm/regress/regress-586482-3.js
-fail staging/sm/regress/regress-586482-4.js
-fail staging/sm/strict/15.5.5.1.js
-fail staging/sm/strict/15.5.5.2.js

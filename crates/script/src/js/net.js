@@ -40,7 +40,6 @@
   Object.setPrototypeOf(File, Blob);
   Object.defineProperty(File, 'length', { value: 2, configurable: true });
   defaults(File, {
-    lastModifiedDate() { return new Date(this.lastModified); },
     webkitRelativePath: '',
   });
   class FileList {
@@ -57,9 +56,15 @@
     const lists = new WeakMap();
     Object.defineProperty(g.HTMLInputElement.prototype, 'files', {
       get() { if (this.type !== 'file') return null; let l = lists.get(this); if (!l) { l = g.__rhFileList([]); lists.set(this, l); } return l; },
-      set(v) { if (this.type === 'file' && v instanceof FileList) lists.set(this, v); },
+      set(v) {
+        if (this.type !== 'file' || !(v instanceof FileList)) return;
+        lists.set(this, v);
+        N.setFileInputValue(this, v.length ? v[0].name : null);
+      },
       configurable: true, enumerable: true,
     });
+    // `value = ''` on a file input empties its list.
+    hidden(g.HTMLInputElement.prototype, '__rhClearFiles', function () { lists.set(this, g.__rhFileList([])); });
     void d;
   }
 
@@ -127,13 +132,23 @@
       if (gen !== st.gen) return;
       readBuffer.call(blob).then((buf) => {
         if (gen !== st.gen) return;
-        const result = packageRead(buf, blob, kind, encoding);
         const loaded = buf.byteLength;
-        if (loaded) fire(fr, 'progress', { lengthComputable: true, loaded, total: loaded });
-        if (gen !== st.gen) return;
-        st.state = 2; st.result = result;
-        fire(fr, 'load', { lengthComputable: true, loaded, total: loaded });
-        if (gen === st.gen) fire(fr, 'loadend', { lengthComputable: true, loaded, total: loaded });
+        const progress = { lengthComputable: true, loaded, total: loaded };
+        // `progress`, then `load` and `loadend`, each in a task of its own
+        // (File API "read operation"): the result appears with `load`.
+        const finish = () => {
+          if (gen !== st.gen) return;
+          st.state = 2; st.result = packageRead(buf, blob, kind, encoding);
+          fire(fr, 'load', progress);
+          // (After the microtasks of the `load` listeners, as between two
+          // event dispatches of a task.)
+          queueMicrotask(() => { if (gen === st.gen && st.state !== 1) fire(fr, 'loadend', progress); });
+        };
+        setTimeout(() => {
+          if (gen !== st.gen) return;
+          if (loaded) fire(fr, 'progress', progress);
+          if (gen === st.gen) setTimeout(finish, 0);
+        }, 0);
       }, (e) => {
         if (gen !== st.gen) return;
         st.state = 2; st.error = domError(String(e && e.message || e), 'NotReadableError');

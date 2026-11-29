@@ -2909,6 +2909,15 @@ impl Machine<'_> {
                 }
             }
         }
+        if self.unicode && len > 0 {
+            // The input is code points: the copy may not split a pair.
+            let lead = |i: usize| (0xD800..0xDC00).contains(&sub[i]);
+            let trail = |i: usize| sub.get(i).is_some_and(|u| (0xDC00..0xE000).contains(u));
+            let end = start + len;
+            if (lead(end - 1) && trail(end)) || (start > 0 && trail(start) && lead(start - 1)) {
+                return None;
+            }
+        }
         Some(if back { start } else { pos + len })
     }
 }
