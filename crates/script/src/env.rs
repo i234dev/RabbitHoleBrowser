@@ -400,6 +400,18 @@ pub(crate) fn with_env<R>(f: impl FnOnce(&mut dyn HostEnv) -> R) -> R {
     foreign_env(env, f)
 }
 
+/// Is an environment of realm `serial` on the stack?
+pub(crate) fn env_on_stack(serial: u64) -> bool {
+    ENV.with(|e| e.borrow().iter().rev().any(|x| x.1 == serial))
+}
+
+/// Run `f` with the innermost environment, if any.
+pub(crate) fn with_top_env<R>(f: impl FnOnce(&mut dyn HostEnv) -> R) -> Option<R> {
+    let ptr = ENV.with(|e| e.borrow().last().map(|x| x.0))?;
+    // SAFETY: as in `with_env`.
+    Some(f(unsafe { &mut *ptr }))
+}
+
 /// [`with_env`] for a realm of a shared agent whose environment is not on
 /// the stack.
 #[cold]
