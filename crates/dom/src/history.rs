@@ -372,13 +372,7 @@ impl Document {
     }
 
     fn history_control_text(&self, node: NodeId) -> String {
-        self.control_values.get(&node).cloned().unwrap_or_else(|| {
-            if self.is_element(node, "textarea") {
-                self.text_content(node)
-            } else {
-                self.attr(node, "value").unwrap_or("").to_owned()
-            }
-        })
+        self.control_values.get(&node).cloned().unwrap_or_else(|| self.default_control_text(node))
     }
 }
 
@@ -389,6 +383,7 @@ pub enum EditMutation {
         parent: NodeId,
         child: NodeId,
         added: bool,
+        siblings: Option<(Option<NodeId>, Option<NodeId>)>,
     },
     Text {
         node: NodeId,
@@ -456,16 +451,16 @@ impl Change {
                 next,
                 inserted,
             } => {
-                if *inserted == redo {
+                let added = *inserted == redo;
+                let siblings = if added {
                     doc.insert_before(*parent, *child, *next);
+                    None
                 } else {
+                    let siblings = (doc.prev_sibling(*child), doc.next_sibling(*child));
                     doc.detach(*child);
-                }
-                EditMutation::Children {
-                    parent: *parent,
-                    child: *child,
-                    added: *inserted == redo,
-                }
+                    Some(siblings)
+                };
+                EditMutation::Children { parent: *parent, child: *child, added, siblings }
             }
             Self::Text { node, delta } => {
                 let current = doc.char_data(*node).unwrap();
@@ -628,6 +623,12 @@ impl<'a> Preflight<'a> {
                         return false;
                     }
                     *dirty = if redo { *is_dirty } else { *was_dirty };
+                    // Clearing the dirty value reveals the current default.
+                    // A script may have changed it independently of the edit.
+                    let result_hash = if redo { delta.new_hash } else { delta.old_hash };
+                    if !*dirty && Replacement::fingerprint(&doc.default_control_text(*node)) != result_hash {
+                        return false;
+                    }
                 }
                 let text = self.strings.entry((*node, control)).or_insert_with(|| {
                     if control {
@@ -751,6 +752,19 @@ mod tests {
         assert_eq!(doc.control_selection(host).start, 3);
         doc.replace_identity();
         assert!(!doc.can_replay_edit(host, false));
+    }
+
+    #[test]
+    fn changing_a_controls_default_invalidates_undo_to_the_pristine_value() {
+        let mut doc = Document::new();
+        let host = doc.create_element("input", vec![("value".into(), "initial".into())]);
+        doc.append_child(Document::ROOT, host);
+        assert!(doc.begin_edit(host, true));
+        doc.set_control_value(host, Some("typed"));
+        doc.end_edit();
+        doc.set_attr(host, "value", Some("external"));
+        assert!(!doc.replay_edit(host, false));
+        assert_eq!(doc.control_value(host), Some("typed"));
     }
 
     #[test]

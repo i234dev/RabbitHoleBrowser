@@ -1475,6 +1475,10 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
         }
         return out;
     }
+    if let Some(edit) = engine.frame_control_key_default(page, focused, key) {
+        out.merge(edit);
+        return out;
+    }
     let mut text = page.control_text(focused);
     let data = match key {
         "Backspace" => {

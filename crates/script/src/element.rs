@@ -2102,10 +2102,7 @@ fn input_check_validity(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult
 }
 
 fn control_selection_applies(n: NodeRef) -> bool {
-    if tag_of(n).as_deref() == Some("textarea") { return true; }
-    let ty = get_attribute(n, "type").unwrap_or_default().to_ascii_lowercase();
-    // Invalid input types fall back to the text state.
-    !matches!(ty.as_str(), "hidden" | "email" | "date" | "month" | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button")
+    with_doc(n.doc, |doc| doc.supports_control_selection(n.node))
 }
 
 /// Set a text control's selection; a change queues `selectionchange` at

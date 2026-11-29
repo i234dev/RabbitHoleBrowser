@@ -288,7 +288,7 @@ fn editing_history(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     let host = this_node(realm, &arg(args, 0), "editingHistory")?;
     let operation = arg_str(realm, args, 1)?;
     let flag = realm.to_boolean(&arg(args, 2));
-    if operation == "replay" { return Ok(Value::Bool(replay_edit(host, flag))); }
+    if operation == "replay" { return Ok(Value::Bool(replay_edit(realm, host, flag))); }
     Ok(Value::Bool(with_doc(host.doc, |doc| match operation.as_str() {
         "begin" => doc.begin_edit(host.node, flag),
         "end" => { doc.end_edit(); true }
@@ -298,21 +298,21 @@ fn editing_history(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     })))
 }
 
-pub(crate) fn replay_edit(host: NodeRef, redo: bool) -> bool {
+pub(crate) fn replay_edit(realm: &mut Realm, host: NodeRef, redo: bool) -> bool {
     use rabbithole_dom::EditMutation;
     let Some(mut replay) = with_doc(host.doc, |d| d.prepare_edit_replay(host.node, redo)) else { return false };
     let reference = |node| NodeRef { doc: host.doc, node };
     while let Some(change) = with_doc(host.doc, |d| replay.advance(d)) {
         match change {
-            EditMutation::Children { parent, child, added } => {
+            EditMutation::Children { parent, child, added, siblings } => {
                 let child = vec![reference(child)];
                 let (added, removed) = if added { (child, vec![]) } else { (vec![], child) };
-                crate::node::record_child_list(reference(parent), added, removed);
+                crate::node::record_child_list_at(realm, reference(parent), added, removed, siblings);
             }
-            EditMutation::Text { node, old } => crate::node::record_character_data(reference(node), Some(old)),
+            EditMutation::Text { node, old } => crate::node::record_character_data(realm, reference(node), Some(old)),
             EditMutation::Attribute { node, name, old, new } => {
                 crate::shadow::on_attribute(reference(node), &name, old.clone(), new.as_deref());
-                crate::node::record_attribute(reference(node), &name, old);
+                crate::node::record_attribute(realm, reference(node), &name, old);
             }
             EditMutation::Other => {}
         }

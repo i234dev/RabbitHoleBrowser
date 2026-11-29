@@ -797,6 +797,28 @@ impl Document {
         self.control_values.get(&id).map(|s| s.as_str()).or_else(|| self.attr(id, "value"))
     }
 
+    pub fn supports_control_selection(&self, id: NodeId) -> bool {
+        match self.tag(id) {
+            Some("textarea") => true,
+            Some("input") => {
+                let ty = self.attr(id, "type").unwrap_or_default().to_ascii_lowercase();
+                // Unknown input types use the text state.
+                !matches!(ty.as_str(), "hidden" | "email" | "date" | "month" | "week" | "time"
+                    | "datetime-local" | "number" | "range" | "color" | "checkbox" | "radio"
+                    | "file" | "submit" | "image" | "reset" | "button")
+            }
+            _ => false,
+        }
+    }
+
+    fn default_control_text(&self, id: NodeId) -> String {
+        if self.is_element(id, "textarea") {
+            self.text_content(id)
+        } else {
+            self.attr(id, "value").unwrap_or_default().to_owned()
+        }
+    }
+
     fn control_text_length(&self, id: NodeId) -> usize {
         if self.is_element(id, "textarea") && self.control_value(id).is_none() {
             self.text_content(id).encode_utf16().count()
@@ -831,7 +853,7 @@ impl Document {
         if self.history.pending.is_some() {
             let previous_dirty = self.control_values.get(&id);
             if previous_dirty.map(String::as_str) != value {
-                let default = if self.is_element(id, "textarea") { self.text_content(id) } else { self.attr(id, "value").unwrap_or("").to_owned() };
+                let default = self.default_control_text(id);
                 let before = previous_dirty.map(String::as_str).unwrap_or(&default);
                 self.history.pending.as_mut().unwrap().text(id, before, value.unwrap_or(&default), Some((previous_dirty.is_some(), value.is_some())));
             }
