@@ -2114,6 +2114,11 @@ impl Gen<'_> {
 /// twice when the cache is not empty there (see the module comment), so
 /// large templates that do not read numbers stay out.
 fn cache_flows_into(op: &Op) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // RABBITHOLE_JIT_NO_CACHE=1: compile without the number cache (bisection).
+    if *OFF.get_or_init(|| std::env::var_os("RABBITHOLE_JIT_NO_CACHE").is_some()) {
+        return false;
+    }
     matches!(
         op,
         Op::Mov(..) | Op::MovRaw(..) | Op::MovChecked(..) | Op::LoadK(..) | Op::CheckInit(..) | Op::Nop | Op::Debugger
@@ -2270,6 +2275,16 @@ fn assemble(code: &FunctionCode, dump: bool, far: bool) -> Result<(Vec<u8>, Opti
         if !carry {
             g.cache.clear();
         }
+        // An instruction entered from elsewhere reloads each cached slot
+        // into its register: two slots sharing one (a move) may hold
+        // different values on another path, so only one keeps it.
+        g.cache.sort_by_key(|e| std::cmp::Reverse(e.2));
+        let mut seen = 0u32;
+        g.cache.retain(|e| {
+            let fresh = seen & (1 << e.1) == 0;
+            seen |= 1 << e.1;
+            fresh
+        });
         if g.cache.is_empty() {
             g.a.bind(g.labels[pc]);
         } else {
