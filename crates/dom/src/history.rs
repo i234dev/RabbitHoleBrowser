@@ -22,6 +22,38 @@ impl Clone for History {
     }
 }
 
+impl History {
+    pub(super) fn has_stacks(&self) -> bool {
+        self.stacks.is_some()
+    }
+
+    // Assigning a pristine control's current value still sets its dirty
+    // flag. The adjacent undo/redo steps must agree with that state.
+    pub(super) fn mark_control_dirty(&mut self, host: NodeId) {
+        let Some(stacks) = &mut self.stacks else { return };
+        for (stack, redo) in [(&mut stacks.undo, false), (&mut stacks.redo, true)] {
+            let change = stack.iter_mut().rev().filter(|entry| entry.host == host).find_map(|entry| {
+                let same_control = |change: &&mut Change| matches!(change, Change::Control { node, .. } if *node == host);
+                if redo {
+                    entry.changes.iter_mut().find(same_control)
+                } else {
+                    entry.changes.iter_mut().rev().find(same_control)
+                }
+            });
+            if let Some(Change::Control { was_dirty, is_dirty, .. }) = change {
+                *(if redo { was_dirty } else { is_dirty }) = true;
+            }
+        }
+    }
+
+    pub(super) fn forget_control(&mut self, host: NodeId) {
+        if let Some(stacks) = &mut self.stacks {
+            stacks.undo.retain(|entry| entry.host != host);
+            stacks.redo.retain(|entry| entry.host != host);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Stacks {
     undo: VecDeque<Box<Entry>>,
@@ -512,9 +544,9 @@ impl Change {
                     let (from, to) = delta.parts(redo);
                     let mut text = doc.history_control_text(*node);
                     text.replace_range(delta.start..delta.start + from.len(), to);
-                    doc.set_control_value(*node, Some(&text));
+                    doc.write_control_value(*node, Some(&text), false);
                 } else {
-                    doc.set_control_value(*node, None);
+                    doc.write_control_value(*node, None, false);
                 }
                 EditMutation::Other
             }
@@ -782,6 +814,46 @@ mod tests {
         assert_eq!(doc.control_selection(host).start, 3);
         doc.replace_identity();
         assert!(!doc.can_replay_edit(host, false));
+    }
+
+    #[test]
+    fn script_value_replacement_discards_only_that_controls_history() {
+        let mut doc = Document::new();
+        let first = doc.create_element("input", vec![]);
+        let second = doc.create_element("textarea", vec![]);
+        for control in [first, second] {
+            doc.append_child(Document::ROOT, control);
+            assert!(doc.begin_edit(control, false));
+            doc.set_control_value(control, Some("typed"));
+            doc.end_edit();
+        }
+        assert!(doc.replay_edit(second, false));
+        doc.set_control_value(second, Some("script"));
+        assert!(!doc.can_replay_edit(second, true));
+        assert!(doc.replay_edit(first, false));
+        assert!(doc.replay_edit(first, true));
+        doc.set_control_value(first, Some("typed"));
+        assert!(doc.can_replay_edit(first, false));
+        doc.set_control_value(first, Some("script"));
+        assert!(!doc.can_replay_edit(first, false));
+        assert_eq!(doc.control_value(second), Some("script"));
+    }
+
+    #[test]
+    fn assigning_the_original_value_after_undo_preserves_redo_and_dirty_state() {
+        let mut doc = Document::new();
+        let control = doc.create_element("input", vec![("value".into(), "initial".into())]);
+        doc.append_child(Document::ROOT, control);
+        assert!(doc.begin_edit(control, true));
+        doc.set_control_value(control, Some("typed"));
+        doc.end_edit();
+        assert!(doc.replay_edit(control, false));
+        doc.set_control_value(control, Some("initial"));
+        assert!(doc.replay_edit(control, true));
+        assert_eq!(doc.control_value(control), Some("typed"));
+        assert!(doc.replay_edit(control, false));
+        doc.set_attr(control, "value", Some("new default"));
+        assert_eq!(doc.control_value(control), Some("initial"));
     }
 
     #[test]
