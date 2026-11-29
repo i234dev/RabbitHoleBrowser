@@ -577,6 +577,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         parents3d: Vec::new(),
         child3d: 0,
         next3d: 0,
+        split_clips: None,
         inline_group: None,
         any_inline_opacity,
         any_inline_outline,
@@ -669,6 +670,11 @@ struct Painter<'l, 't, 'a> {
     child3d: u32,
     /// The 3D parent of the stacking context about to be painted.
     next3d: u32,
+    /// For the group (opacity, mask, blend) about to be painted: the
+    /// ancestors' clips moved inside it, for its in-flow content and the
+    /// descendants they apply to (first), and for its escaping absolutely
+    /// positioned descendants (second).
+    split_clips: Option<(Vec<Rect>, Vec<Rect>)>,
 }
 
 /// Painting phases of the in-flow content of a stacking context.
@@ -689,6 +695,13 @@ struct Deferred<'t> {
     /// Overflow clips (padding boxes) of ancestors between the stacking
     /// context root and this box that apply to it.
     clips: Vec<Rect>,
+    /// For an in-flow box: the clips (of the same ancestors) that apply to
+    /// its absolutely positioned descendants whose containing block is
+    /// outside it, when they differ from `clips`.
+    abs_clips: Option<Vec<Rect>>,
+    /// An absolutely positioned box whose containing block is outside the
+    /// stacking context root (unless the root is positioned).
+    escapes: bool,
     /// Its 3D parent (index + 1 into `Painter::parents3d`, 0 = none).
     p3d: u32,
 }
@@ -854,6 +867,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     /// Paint `root` as a stacking context (CSS 2.1 Appendix E).
     fn paint_stacking_context(&mut self, root: &'t LayoutBox, cb: Rect) {
+        let split = self.split_clips.take();
         // (`url()` filters can paint without any content: feFlood.)
         if root.style.visibility == Visibility::Hidden && root.children.is_empty() && root.lines.is_empty() && !root.style.filters.iter().any(|f| matches!(f, rabbithole_style::FilterOp::Url(_))) {
             return;
@@ -1073,6 +1087,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         let filter_start = (self.list.items.len(), self.list.sticky.len());
         let blends_before = self.blends;
+        self.split_clips = split;
         self.paint_stacking_context_inner(root);
         // `filter`: the painted items move into a filtered group (not
         // around sticky descendants, whose items are patched in place).
@@ -1198,6 +1213,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// The contents of a stacking context in CSS 2.1 Appendix E order
     /// (wrappers already pushed).
     fn paint_stacking_context_inner(&mut self, root: &'t LayoutBox) {
+        let (inner, escaped) = self.split_clips.take().unwrap_or_default();
+        let escapes_root = !(root.is_positioned() || root.transform_matrix().is_some());
 
         // Collect deferred descendants. The root's own overflow clip
         // applies to them, except to absolutely positioned ones whose
@@ -1219,27 +1236,29 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         zero.sort_by_key(|d| d.order);
         positive.sort_by_key(|d| (d.z, d.order));
 
+        // Clips moved inside this group apply to each part they clip.
+        let clips_of = |d: &Deferred<'t>| if d.escapes && escapes_root { &escaped } else { &inner };
         // 1. Background and borders of the root.
         let skip_bg = self.skip_root_bg && std::ptr::eq(root, self.root);
         if root.kind != BoxKind::Text {
-            self.paint_background_and_border(root, skip_bg);
+            self.with_clips(&inner, |p| p.paint_background_and_border(root, skip_bg));
         }
         // 2. Negative z-index stacking contexts.
         for d in negative {
-            self.paint_deferred(d);
+            self.with_clips(clips_of(d), |p| p.paint_deferred(d));
         }
         // 3–5. In-flow content (block backgrounds, floats, inline content).
-        self.paint_contents(root);
+        self.with_clips(&inner, |p| p.paint_contents(root));
         // 6. Positioned descendants with z-index auto / 0, in tree order.
         for d in zero {
-            self.paint_deferred(d);
+            self.with_clips(clips_of(d), |p| p.paint_deferred(d));
         }
         // 7. Positive z-index stacking contexts.
         for d in positive {
-            self.paint_deferred(d);
+            self.with_clips(clips_of(d), |p| p.paint_deferred(d));
         }
         // Outline is painted above everything of the element.
-        self.paint_outline(root);
+        self.with_clips(&inner, |p| p.paint_outline(root));
     }
 
     /// Paint a deferred box inside the overflow clips of its ancestors.
@@ -1259,7 +1278,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.scope = saved;
             return;
         }
-        for r in &d.clips {
+        // A group (opacity, mask, blend) whose absolutely positioned
+        // descendants escape some of its ancestors' clips: those clips move
+        // inside the group, around the content they apply to (the group
+        // still composites as one).
+        let shared = match &d.abs_clips {
+            Some(abs) if Self::forms_group(d.b) && Self::has_escaping_abs(d.b) => d.clips.iter().zip(abs).take_while(|(a, b)| a == b).count(),
+            _ => d.clips.len(),
+        };
+        let outer = &d.clips[..shared];
+        for r in outer {
             self.list.push(DisplayItem::PushClip(*r));
             self.push_scope(HitScope::Clip(*r));
         }
@@ -1271,9 +1299,46 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.nested_port = true;
         }
         self.next3d = d.p3d;
+        if shared < d.clips.len() {
+            let abs = d.abs_clips.as_deref().unwrap_or(&[]);
+            self.split_clips = Some((d.clips[shared..].to_vec(), abs[shared.min(abs.len())..].to_vec()));
+        }
         self.paint_stacking_context(d.b, d.cb);
+        self.split_clips = None;
         (self.sticky_scrollport, self.nested_port) = saved_port;
-        for _ in &d.clips {
+        for _ in outer {
+            self.list.push(DisplayItem::PopClip);
+        }
+        self.scope = saved;
+    }
+
+    /// Does `b` paint as one composited group of its own (where clips
+    /// can move inside without changing the result)?
+    fn forms_group(b: &LayoutBox) -> bool {
+        b.style.filters.is_empty() && b.style.backdrop_filters.is_empty() && (b.style.opacity < 1.0 || b.style.mix_blend_mode != 0)
+    }
+
+    /// Has `b` absolutely positioned descendants whose containing block is
+    /// outside it?
+    fn has_escaping_abs(b: &LayoutBox) -> bool {
+        if b.is_positioned() || b.transform_matrix().is_some() || !b.style.filters.is_empty() {
+            return false;
+        }
+        b.children.iter().any(|c| (c.flow == Flow::Absolute && !c.fixed) || (c.flow != Flow::Absolute && Self::has_escaping_abs(c)))
+    }
+
+    /// Push `clips` (with their hit scopes) for `f`.
+    fn with_clips(&mut self, clips: &[Rect], f: impl FnOnce(&mut Self)) {
+        if clips.is_empty() {
+            return f(self);
+        }
+        let saved = self.scope;
+        for r in clips {
+            self.list.push(DisplayItem::PushClip(*r));
+            self.push_scope(HitScope::Clip(*r));
+        }
+        f(self);
+        for _ in clips {
             self.list.push(DisplayItem::PopClip);
         }
         self.scope = saved;
@@ -1373,7 +1438,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.in_clamped |= c.clamped;
             if c.fixed && c.flow == Flow::Absolute {
                 *order += 1;
-                out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, clips: Vec::new(), p3d: self.child3d });
+                out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
                 continue;
             }
             if deferred {
@@ -1386,6 +1451,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     b: c,
                     cb: cb_rect,
                     clips: clips.clone(),
+                    // The clips of absolutely positioned descendants whose
+                    // containing block is outside it (see `paint_deferred`).
+                    abs_clips: (c.flow != Flow::Absolute && flow_clips != abs_clips).then(|| abs_clips.to_vec()),
+                    escapes: c.flow == Flow::Absolute,
                     p3d: self.child3d,
                 });
                 if Self::is_pseudo_stacking(c) {
@@ -1450,7 +1519,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 if c.style.z_index.unwrap_or(0) != 0 {
                     *order += 1;
                     self.hoisted.insert(c as *const LayoutBox as usize);
-                    out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, clips: Vec::new(), p3d: self.child3d });
+                    out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
                 }
                 continue;
             }
@@ -1462,7 +1531,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     *order += 1;
                     self.hoisted.insert(c as *const LayoutBox as usize);
                     let cb_rect = if c.flow == Flow::Absolute { cb_for_children } else { b.content_rect };
-                    out.push(Deferred { z, order: *order, b: c, cb: cb_rect, clips: clips.to_vec(), p3d: self.child3d });
+                    out.push(Deferred { z, order: *order, b: c, cb: cb_rect, clips: clips.to_vec(), abs_clips: None, escapes: false, p3d: self.child3d });
                 }
             } else if deferred {
                 if Self::is_pseudo_stacking(c) {
@@ -2010,12 +2079,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             return;
         }
         let w = s.outline_width;
-        let off = s.outline_offset;
+        let off = s.used_outline_offset();
         let r = outline_rect(b.rect, w, off);
         if !self.visible(&r) {
             return;
         }
-        let color = s.outline_color.unwrap_or(s.color);
+        let color = s.outline_color.unwrap_or(if s.outline_auto { s.accent_color.unwrap_or(s.color) } else { s.color });
         let radii = box_radii(b);
         let g = |r: f32| (r + off + w).max(0.0);
         let grown: Radii = [(g(radii[0].0), g(radii[0].1)), (g(radii[1].0), g(radii[1].1)), (g(radii[2].0), g(radii[2].1)), (g(radii[3].0), g(radii[3].1))];
@@ -2398,11 +2467,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     continue;
                 }
                 let w = style.outline_width;
-                let r = outline_rect(f.rect, w, style.outline_offset);
+                let r = outline_rect(f.rect, w, style.used_outline_offset());
                 if !self.visible(&r) {
                     continue;
                 }
-                let color = style.outline_color.unwrap_or(style.color);
+                let color = style.outline_color.unwrap_or(if style.outline_auto { style.accent_color.unwrap_or(style.color) } else { style.color });
                 self.list.push(DisplayItem::Border { rect: r, widths: [w; 4], colors: [color; 4], styles: [style.outline_style; 4], radii: [(0.0, 0.0); 4] });
             }
         }

@@ -293,6 +293,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.overflow_anchor_none = kw == "none";
             }
         }
+        "box-decoration-break" | "-webkit-box-decoration-break" => {
+            match values::ident(c0).as_deref() {
+                Some("clone") => style.box_decoration_clone = true,
+                Some("slice") => style.box_decoration_clone = false,
+                _ => {}
+            }
+        }
         "content-visibility" => {
             if let Some(kw) = values::ident(c0) {
                 style.content_visibility_hidden = kw == "hidden";
@@ -608,7 +615,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         | "overscroll-behavior-y" | "scroll-behavior" | "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
         | "scroll-padding-top" | "scroll-margin-bottom" | "scroll-margin-left" | "scroll-margin-right" | "scrollbar-width"
         | "scrollbar-color" | "scrollbar-gutter" | "column-gap-x"
-        | "box-decoration-break" | "caret-color"
+        | "caret-color"
         | "image-orientation" | "print-color-adjust" | "-webkit-print-color-adjust" | "touch-action"
         | "-ms-touch-action" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
         | "view-transition-name"

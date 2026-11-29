@@ -397,6 +397,9 @@ impl Engine {
             self.queue_link_events(page);
         }
         let env = media_env(page.viewport, self.scripting);
+        if (sheets_changed || page.incr.style.is_none()) && self.load_color_profiles(page, &env) {
+            page.incr.style = None;
+        }
         self.update_visited_links(page, &log);
         let base_str = page.base_url.to_string();
         let state = page.state.clone();
