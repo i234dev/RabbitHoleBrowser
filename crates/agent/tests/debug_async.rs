@@ -56,7 +56,6 @@ impl Server {
                     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", image.len(), image);
                     continue;
                 }
-                if path == "/slow" { std::thread::sleep(Duration::from_millis(100)); }
                 let html = if path == "/child-open" {
                     "<!doctype html><p>Child</p><script>setTimeout(()=>{parent.document.open();parent.document.write('<p>Parent replacement</p>');parent.document.close()},10)</script>"
                 } else if path == "/next" || path == "/submit" { "<!doctype html><title>Arrived</title><p>Destination</p>" } else {
