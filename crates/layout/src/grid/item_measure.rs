@@ -115,7 +115,7 @@ mod tests {
         }
         let fonts=FontContext::new();let images=HashMap::new();let backgrounds=HashMap::new();let scrolls=HashMap::new();
         let ctx=crate::LayoutContext{doc:&doc,styles:&styles,fonts:&fonts,images:&images,background_images:&backgrounds,scroll_offsets:&scrolls,viewport_width:800.,viewport_height:600.,page_scroll:(0.,0.)};
-        let mut root=crate::wm::prepare(crate::build::Builder::new(&ctx,None).build_root(),doc.body());
+        let (mut root, _) = crate::wm::prepare(crate::build::Builder::new(&ctx, None).build_root(), doc.body());
         let node=find_mut(&mut root,doc.element_by_id("probe").unwrap()).unwrap();
         assert_zero_strut(node);
         let item=GridItem{idx:0,area:super::super::Area{row:(0,1),col:(0,1)},edges:ItemEdges::new(&node.style,800.),justify:ItemAlign::Normal,align:ItemAlign::FlexStart,column_names:true,row_names:true,parent_lanes_auto:false};
