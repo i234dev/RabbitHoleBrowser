@@ -781,6 +781,9 @@ impl<'a> Layouter<'a> {
 
         let min = match resolve_size(min_prop, avail_main, bb, pb_main) {
             Some(m) => m,
+            // Items of a legacy `-webkit-box` have no automatic minimum
+            // size (Compat §5), except fieldsets (as in browsers).
+            None if min_prop == Length::Auto && b.style.webkit_box && b.children[idx].abs_node().and_then(|n| self.ctx.doc.tag(n)) != Some("fieldset") => 0.0,
             None if min_prop == Length::Auto => {
                 // §4.5 automatic minimum size.
                 if is_scroll_container(&child_style) {
@@ -814,7 +817,9 @@ impl<'a> Layouter<'a> {
             idx,
             edges,
             grow: child_style.flex_grow.max(0.0),
-            shrink: child_style.flex_shrink.max(0.0),
+            // `-webkit-box-flex` (stored as the grow factor, 0 by default)
+            // shrinks legacy box items too.
+            shrink: if b.style.webkit_box { child_style.flex_grow.max(0.0) } else { child_style.flex_shrink.max(0.0) },
             base,
             hyp,
             min,

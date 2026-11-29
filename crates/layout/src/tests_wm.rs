@@ -452,3 +452,14 @@ fn root_element_pseudo_elements_generate_boxes() {
     let p = find(&t.root).unwrap_or_else(|| panic!("no ::before\n{}", t.dump()));
     assert!(close(p.rect.w, 100.0) && close(p.rect.h, 100.0), "{}", t.dump());
 }
+
+#[test]
+fn webkit_box_items_shrink_without_an_automatic_minimum() {
+    let fx = Fx::new(
+        "<div class=b><input id=r type=range></div>",
+        "body { margin: 0 } .b { display: -webkit-inline-box; -webkit-box-orient: vertical; width: 50px; height: 50px } \
+         .b > * { display: block; -webkit-box-flex: 1; writing-mode: vertical-rl; margin: 0; padding: 0; border: 0 }",
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "r").h, 50.0), "{}", t.dump());
+}
