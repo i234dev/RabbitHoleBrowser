@@ -438,3 +438,47 @@ published with eight faster rounds. The combined candidate passed all
 
 The combined Apple Silicon `shot` SHA-256 was
 `32cb24d9ff966204be371d830e18f86711b1c125cf6b08c37b5836d464742eea`.
+
+The Mac also ran the shadow traversal change by itself (`35e7b5ed`)
+from 20:57:17 to 21:02:18 with the same corpus, versions, and native JIT
+conditions. It scored 0.99619× versus the unchanged candidate and
+1.06927× versus published. All 55 process checks recorded zero active
+compilers, and all 34 incremental checks passed. The shadow-only Apple
+Silicon `shot` SHA-256 was
+`cc87e52c4fd23707e8923057d5699ee786e54f230590083578f12198362e2378`.
+
+### Full-corpus Dell comparison of the two finalists
+
+On 29 November 2026 from 20:53:46 to 21:08:02 Europe/Madrid, the Dell
+compared the published 0.2.55, unchanged 0.2.56, shadow traversal alone and
+shadow traversal with the visited-link change. The eight rotating rounds
+used the full Speedometer 3.1 corpus `1386415be8fe`, with three iterations
+per invocation, logical CPU 8 under WSL2, Rust 1.99.1 aligned `release`
+builds and native JIT. Each binary ran once to warm up. All four guarded
+build lanes remained locked. All 73 process checks recorded zero active
+compilers in WSL, and CPU 9 was busy at most 0.084 % during the invocations.
+
+| Comparison | Median ratio | Range | Faster rounds |
+|---|---:|---:|---:|
+| Unchanged 0.2.56 / published 0.2.55 | 0.997252× | 0.982890–1.017593× | 3 of 8 |
+| Shadow only / unchanged 0.2.56 | 1.001642× | 0.993142–1.012044× | 5 of 8 |
+| Shadow only / published 0.2.55 | 0.993316× | 0.986961–1.026368× | 2 of 8 |
+| Combined / unchanged 0.2.56 | 1.001795× | 0.977082–1.015185× | 5 of 8 |
+| Combined / published 0.2.55 | 0.996890× | 0.978377–1.024271× | 3 of 8 |
+
+The combined change measured 1.10266× in the JavaScript ES5 delete async
+phase and 1.01012× in the React Complex DOM delete async phase versus
+unchanged, with six and five faster rounds respectively. The Web
+Components add async phase measured 0.98262× with the combined change
+and 1.01231× with shadow traversal alone. The whole-corpus differences
+were small compared with the spread between individual rounds.
+
+The integration includes the combined change. Its Dell validation passed
+35 incremental, 27 frame and five background-resource tests. The 0.2.55
+and unchanged 0.2.56 runner hashes are listed in the direct three-version
+comparison above. The finalist builds used the following sources.
+
+| Build | Source revision | `shot` SHA-256 |
+|---|---|---|
+| Shadow only | `4a60f3d4fa13e83cfee31a8ea02a45049b3d3e81` | `afb26913480513b92e5022f4e531424f00a8c1387842e98cbf4c39f05380c606` |
+| Combined | `792259a71236627d77e977cccc51cea7590a67e7` | `6414688dade87f351baa103c41a8d11ae08ecec5da676a27f760b5a00d75bc4e` |
