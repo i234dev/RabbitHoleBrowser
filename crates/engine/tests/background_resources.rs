@@ -113,7 +113,7 @@ fn script_inserted_stylesheet_loads_in_the_background() {
 
 fn font_page(display: &str, delay: u64) -> (Engine, Page) {
     let mut routes = Routes::new();
-    route(&mut routes, "/", "text/html", r#"<!doctype html><body><p><span id="p" style="font: 20px 'Late Font', sans-serif">Hello wide world</span></p><p>Other text</p></body>"#, 0);
+    route(&mut routes, "/", "text/html", r#"<!doctype html><body><p><span id="p" style="font: 20px 'Late Font', sans-serif">Hello wide world</span></p><p>Other text</p><div id="ch" style="font: 20px 'Late Font'; width: 10ch">x</div></body>"#, 0);
     route(&mut routes, "/late.ttf", "font/ttf", include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf").to_vec(), delay);
     let origin = serve(routes);
     let (engine, mut page) = open(&origin);
@@ -141,9 +141,15 @@ fn block_font_hides_its_text_until_it_arrives() {
     assert!(!painted(&page, "Hello"), "text in its block period is invisible");
     assert!(painted(&page, "Other"));
     let fallback = text_width(&engine, &mut page);
+    let ch = eval(&engine, &mut page, "String(document.getElementById('ch').offsetWidth)");
+    let before = page.incr.stats.clone();
     run_until(&engine, &mut page, 5000, |p| !p.resources_in_flight());
     assert!(painted(&page, "Hello"), "text shows once its font arrived");
+    // Only the text naming the family is restyled and laid out again.
+    assert_eq!(page.incr.stats.style_full, before.style_full, "no full restyle when the font arrives");
+    assert_eq!(page.incr.stats.layout_full, before.layout_full, "no full layout when the font arrives");
     assert_ne!(text_width(&engine, &mut page), fallback, "the web font replaced the fallback");
+    assert_ne!(eval(&engine, &mut page, "String(document.getElementById('ch').offsetWidth)"), ch, "`ch` follows the web font");
     if let Err(e) = engine.check_incremental(&mut page) {
         panic!("{e}");
     }

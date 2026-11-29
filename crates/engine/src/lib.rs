@@ -966,42 +966,64 @@ impl Loader {
     /// The faces of the `@font-face` rules to load for the page (see
     /// [`Loader::load_fonts`]) with their font URLs.
     fn pick_fonts(&self, doc: &Document, styles: &StyledTree, also: Option<&HashSet<String>>) -> FontPick {
+        // Only fetch families that some element actually asks for. (Styles
+        // mostly repeat their neighbours' family lists: skip repeats.)
+        let mut used: HashSet<String> = HashSet::new();
+        let mut last: Option<&Vec<String>> = None;
+        for s in styles
+            .styles
+            .iter()
+            .flatten()
+            .chain(styles.before.iter().flatten())
+            .chain(styles.after.iter().flatten())
+        {
+            if last.is_some_and(|l| *l == s.font_family_list) {
+                continue;
+            }
+            last = Some(&s.font_family_list);
+            for f in &s.font_family_list {
+                used.insert(f.trim_matches('"').to_ascii_lowercase());
+            }
+        }
         // Characters the page shows (text and generated content), so faces
         // whose `unicode-range` covers none of them are not fetched (font
         // services split each family into a dozen script subsets, which
         // would use up the font budget before icon fonts are reached).
-        let mut used_chars = vec![0u64; 65536 / 64];
+        // Collected only when a face in use has a `unicode-range`.
+        let needs_chars = styles.font_faces.iter().any(|f| f.unicode_range.is_some() && used.contains(&f.family.to_ascii_lowercase()));
+        let mut used_chars = vec![0u64; if needs_chars { 65536 / 64 } else { 0 }];
         let mut astral: HashSet<u32> = HashSet::new();
-        let mut note = |s: &str| {
-            for ch in s.chars() {
-                let c = ch as u32;
-                if c < 65536 {
-                    used_chars[(c / 64) as usize] |= 1 << (c % 64);
-                } else {
-                    astral.insert(c);
-                }
-            }
-        };
-        for n in 0..doc.node_count() {
-            if let rabbithole_dom::NodeData::Text(t) = &doc.node(n).data {
-                note(t);
-            }
-        }
-        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()) {
-            if let rabbithole_style::Content::Items(items) = &s.content {
-                for it in items {
-                    if let rabbithole_style::ContentItem::String(t) = it {
-                        note(t);
+        if needs_chars {
+            let mut note = |s: &str| {
+                for ch in s.chars() {
+                    let c = ch as u32;
+                    if c < 65536 {
+                        used_chars[(c / 64) as usize] |= 1 << (c % 64);
+                    } else {
+                        astral.insert(c);
                     }
                 }
+            };
+            for n in 0..doc.node_count() {
+                match &doc.node(n).data {
+                    rabbithole_dom::NodeData::Text(t) => note(t),
+                    // Form controls show their values and placeholders.
+                    rabbithole_dom::NodeData::Element(el) => {
+                        for a in ["value", "placeholder", "alt"] {
+                            if let Some(v) = el.attr(a) {
+                                note(v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-        }
-        // Form controls show their values and placeholders.
-        for n in 0..doc.node_count() {
-            if let Some(el) = doc.element(n) {
-                for a in ["value", "placeholder", "alt"] {
-                    if let Some(v) = el.attr(a) {
-                        note(v);
+            for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()) {
+                if let rabbithole_style::Content::Items(items) = &s.content {
+                    for it in items {
+                        if let rabbithole_style::ContentItem::String(t) = it {
+                            note(t);
+                        }
                     }
                 }
             }
@@ -1016,19 +1038,6 @@ impl Loader {
                 (lo..=hi).any(|c| used_chars[(c / 64) as usize] & (1 << (c % 64)) != 0)
             })
         };
-        // Only fetch families that some element actually asks for.
-        let mut used: HashSet<String> = HashSet::new();
-        for s in styles
-            .styles
-            .iter()
-            .flatten()
-            .chain(styles.before.iter().flatten())
-            .chain(styles.after.iter().flatten())
-        {
-            for f in &s.font_family_list {
-                used.insert(f.trim_matches('"').to_ascii_lowercase());
-            }
-        }
         let mut picked: Vec<(FontFace, Url)> = Vec::new();
         let mut credentialed: HashSet<String> = HashSet::new();
         let mut integrity: HashMap<String, String> = HashMap::new();
@@ -1543,6 +1552,8 @@ impl Engine {
             loaded
         };
         let mut added = false;
+        let mut added_families: HashSet<String> = HashSet::new();
+        let fonts_before = page.fonts.selection_generation();
         for f in &loaded {
             let key = format!("{:?}", (f.face.family.to_ascii_lowercase(), f.face.weight, f.face.italic, f.face.stretch, &f.face.unicode_range, f.data.len()));
             if page.incr.register_web_font(key) {
@@ -1553,6 +1564,7 @@ impl Engine {
                     }
                 }
                 added = true;
+                added_families.insert(f.face.family.to_ascii_lowercase());
             }
         }
         if !first {
@@ -1563,7 +1575,32 @@ impl Engine {
             .map(|f| f.family.to_ascii_lowercase()).collect();
         page.incr.set_unloaded_families(unloaded);
         if added {
-            page.incr.mark_layout_full();
+            // Only text whose `font-family` names an added family can
+            // change (glyphs, metrics, font-relative units).
+            let names = |list: &Vec<String>| list.iter().any(|f| added_families.contains(&f.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase()));
+            let mut affected: Vec<NodeId> = Vec::new();
+            let mut last: Option<(&Vec<String>, bool)> = None;
+            let st = &page.styles;
+            for n in 0..st.styles.len() {
+                let mut hit = false;
+                for s in [st.styles.get(n), st.before.get(n), st.after.get(n), st.marker.get(n), st.first_letter.get(n), st.first_line.get(n)].into_iter().flatten().flatten() {
+                    let h = match last {
+                        Some((l, h)) if *l == s.font_family_list => h,
+                        _ => {
+                            let h = names(&s.font_family_list);
+                            last = Some((&s.font_family_list, h));
+                            h
+                        }
+                    };
+                    hit |= h;
+                }
+                if hit {
+                    affected.push(n);
+                }
+            }
+            if !page.incr.fonts_added(&page.fonts, fonts_before, affected) {
+                page.incr.mark_layout_full();
+            }
         }
     }
 
