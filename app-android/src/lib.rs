@@ -96,9 +96,6 @@ fn setup_environment(data: &std::path::Path) {
     if std::env::var_os("RABBITHOLE_PROFILE").is_none() {
         std::env::set_var("RABBITHOLE_PROFILE", &profile);
     }
-    // First version: the JavaScript interpreter only (the AArch64
-    // baseline compiler is not validated on Android yet).
-    std::env::set_var("RABBITHOLE_JIT", "off");
     std::env::set_var("HOME", data);
     std::env::set_var("TMPDIR", &tmp);
     log::info!("profile: {}", profile.display());
