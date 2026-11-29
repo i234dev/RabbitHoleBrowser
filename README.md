@@ -42,6 +42,7 @@ editing commands, including focus and selection restoration. The cascade
 evaluates parameterless CSS custom functions with tree-scoped names and
 container conditions, including on elements styled through `::part()`.
 Android arm64 builds use the baseline JavaScript JIT by default.
+[Targeted compatibility checks](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md)
 
 Version 0.2.56 adds scrolling with the arrow keys, Space, Page Up, Page Down,
 Home and End. It corrects grid, flex and vertical layout, inline fixed
