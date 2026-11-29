@@ -42,7 +42,12 @@
 
   for (const k of Object.getOwnPropertyNames(hist)) { if (['pushState', 'replaceState', 'back', 'forward', 'go'].includes(k)) { try { delete hist[k]; } catch (e) {} } }
   const sameDoc = (a, b) => { try { const x = new URL(a), y = new URL(b); x.hash = ''; y.hash = ''; return x.href === y.href; } catch (e) { return false; } };
+  // Scroll position of the entry being left (HTML "persisted user
+  // state"), saved before anything the new entry's handlers change, and
+  // restored when traversing back to it.
+  const saveScroll = (e) => { e[S].scroll = [g.scrollX, g.scrollY]; };
   hidden(H, 'pushState', function pushState(state, unused, url) {
+    saveScroll(entries[index]);
     nativePush(state, unused, url);
     for (const e of entries.splice(index + 1)) e.dispatchEvent(new Event('dispose'));
     const from = entries[index];
@@ -67,9 +72,11 @@
     setTimeout(() => {
       const from = entries[index];
       const oldURL = location.href;
+      saveScroll(from);
       index = target;
       const to = entries[index];
       N.historyTraverse(target - entries.indexOf(from), to[S].histState, to.url);
+      if (to[S].scroll && hist.scrollRestoration !== 'manual') g.scrollTo(to[S].scroll[0], to[S].scroll[1]);
       fireCurrentChange(from, 'traverse');
       g.dispatchEvent(new g.PopStateEvent('popstate', { state: to[S].histState }));
       if (oldURL !== to.url && sameDoc(oldURL, to.url) && new URL(oldURL).hash !== new URL(to.url).hash) g.dispatchEvent(new g.HashChangeEvent('hashchange', { oldURL, newURL: to.url }));
