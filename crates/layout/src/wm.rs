@@ -407,31 +407,36 @@ fn table_internal(parent: &LayoutBox, b: &LayoutBox) -> bool {
 }
 
 /// Find the vertical subtrees below `b` (whose mode is `mode`) and wrap them.
-fn prepare_children(b: &mut LayoutBox, cache: &mut Cache) {
+fn prepare_children(b: &mut LayoutBox, cache: &mut Cache) -> bool {
+    let mut has_orthogonal_flow = false;
     for i in 0..b.children.len() {
         let c = &b.children[i];
         if c.wm_wrapper {
+            has_orthogonal_flow = true;
             continue;
         }
         let vertical = c.style.writing_mode.is_vertical() && !c.style.layout_transposed;
         if vertical && c.kind == BoxKind::TableCell {
             // An orthogonal cell: its contents form the orthogonal flow.
             wrap_cell_contents(&mut b.children[i], cache, WritingMode::HorizontalTb);
+            has_orthogonal_flow = true;
             continue;
         }
         // Images are not turned; table parts cannot leave their table.
         if vertical && !matches!(c.kind, BoxKind::Text | BoxKind::LineBreak | BoxKind::Image) && !table_internal(b, c) {
             let c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
             b.children[i] = wrap(c, cache, false, WritingMode::HorizontalTb);
+            has_orthogonal_flow = true;
         } else if !vertical {
-            prepare_children(&mut b.children[i], cache);
+            has_orthogonal_flow |= prepare_children(&mut b.children[i], cache);
         }
     }
+    has_orthogonal_flow
 }
 
 /// Set up the vertical subtrees of a freshly built box tree; returns the
 /// (possibly wrapped) root.
-pub(crate) fn prepare(root: LayoutBox, body: Option<rabbithole_dom::NodeId>) -> LayoutBox {
+pub(crate) fn prepare(root: LayoutBox, body: Option<rabbithole_dom::NodeId>) -> (LayoutBox, bool) {
     let mut cache = Cache::default();
     let mut root = root;
     // The principal writing mode comes from the body when there is one
@@ -459,10 +464,10 @@ pub(crate) fn prepare(root: LayoutBox, body: Option<rabbithole_dom::NodeId>) -> 
         }
     }
     if root.style.writing_mode.is_vertical() && !root.style.layout_transposed && !root.wm_wrapper {
-        return wrap(root, &mut cache, true, WritingMode::HorizontalTb);
+        return (wrap(root, &mut cache, true, WritingMode::HorizontalTb), true);
     }
-    prepare_children(&mut root, &mut cache);
-    root
+    let has_orthogonal_flow = prepare_children(&mut root, &mut cache) || root.wm_wrapper;
+    (root, has_orthogonal_flow)
 }
 
 impl<'a> Layouter<'a> {

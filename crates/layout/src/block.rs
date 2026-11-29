@@ -93,6 +93,8 @@ pub(crate) struct Layouter<'a> {
     /// The same from the containing block of the boxes being laid out: its
     /// max-height (raised by its min-height) when its height is indefinite.
     pub(crate) ortho_cb_max: Option<f32>,
+    /// The prepared box tree contains an orthogonal flow.
+    has_orthogonal_flow: bool,
     /// Flex: same-size relayouts of stretched items (for definite
     /// percentage bases) in progress.
     pub(crate) definite_relayouts: u32,
@@ -433,6 +435,7 @@ impl<'a> Layouter<'a> {
             forced_height_indefinite: false,
             ortho_scroller: None,
             ortho_cb_max: None,
+            has_orthogonal_flow: false,
             definite_relayouts: 0,
             intrinsic_cb_h: None,
             intrinsic_cb_w: None,
@@ -589,7 +592,8 @@ impl<'a> Layouter<'a> {
         let builder = Builder::new(self.ctx, reuse);
         let mut raw_root = builder.build_root();
         self.anchor_areas.apply_lengths(&mut raw_root);
-        let mut root = crate::wm::prepare(raw_root, self.ctx.doc.body());
+        let (mut root, has_orthogonal_flow) = crate::wm::prepare(raw_root, self.ctx.doc.body());
+        self.has_orthogonal_flow = has_orthogonal_flow;
         let t_build = t0.elapsed();
         let uses_counters = builder.uses_counters();
         let vp_w = self.ctx.viewport_width.max(1.0);
@@ -986,16 +990,18 @@ impl<'a> Layouter<'a> {
             b.contents_fp.set(None);
             self.flex_limits = flex_limits;
             let saved_ortho = (self.ortho_scroller, self.ortho_cb_max);
-            // (Anonymous blocks are transparent to it.)
-            if b.kind != BoxKind::AnonymousBlock {
-                self.ortho_cb_max = None;
-            }
-            if explicit_h.is_none() && !style.max_height.is_auto() {
-                let (mn, mx) = self.height_limits(&style, cb.height, pb_v);
-                self.ortho_cb_max = mx.is_finite().then_some(mx.max(mn));
-            }
-            if crate::flex::is_scroll_container(&style) && !self.is_root_or_body(b) {
-                self.ortho_scroller = explicit_h.or(self.ortho_cb_max);
+            if self.has_orthogonal_flow {
+                // Anonymous blocks inherit the containing block's limit.
+                if b.kind != BoxKind::AnonymousBlock {
+                    self.ortho_cb_max = None;
+                }
+                if explicit_h.is_none() && !style.max_height.is_auto() {
+                    let (mn, mx) = self.height_limits(&style, cb.height, pb_v);
+                    self.ortho_cb_max = mx.is_finite().then_some(mx.max(mn));
+                }
+                if crate::flex::is_scroll_container(&style) && !self.is_root_or_body(b) {
+                    self.ortho_scroller = explicit_h.or(self.ortho_cb_max);
+                }
             }
             let content_h = if b.bfc_root {
                 self.layout_contents(b, &inner_cb, &mut local_bfc, top_collapsible, bottom_collapsible)
