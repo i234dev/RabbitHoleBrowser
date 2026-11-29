@@ -28,6 +28,44 @@ fn check(engine: &Engine, page: &mut Page, what: &str) {
 }
 
 #[test]
+fn viewport_scroll_repaints_fixed_inline_backgrounds() {
+    let (engine, mut page) = load(
+        r#"<!doctype html><style>
+        body { margin: 0; font: 100px/1 sans-serif }
+        span { color: transparent; background: linear-gradient(red 50%, blue 50%) fixed }
+        </style><div style="height:400px"></div><span>Text</span><div style="height:600px"></div>"#,
+    );
+    engine.set_page_scroll(&mut page, 0.0, 350.0);
+    assert_eq!(engine.snapshot(&page).crop(10, 100, 1, 1).rgba, [255, 0, 0, 255]);
+    check(&engine, &mut page, "fixed inline background after scroll");
+}
+
+#[test]
+fn selector_changes_repaint_highlights_without_changing_element_styles() {
+    use rabbithole_engine::dom::{BoundaryPoint, CustomHighlight, HighlightRange};
+
+    let (engine, mut page) = load(
+        r#"<!doctype html><style>
+        #text::highlight(mark) { background-color: red }
+        #text.active::highlight(mark) { background-color: lime }
+        </style><div id="text">Highlighted text</div>"#,
+    );
+    let element = id(&page, "text");
+    let text = page.doc.first_child(element).unwrap();
+    page.doc.set_custom_highlights(vec![CustomHighlight {
+        name: "mark".into(),
+        priority: 0,
+        ranges: vec![HighlightRange::Static(BoundaryPoint { node: text, offset: 0 }, BoundaryPoint { node: text, offset: 11 })],
+    }]);
+    page.doc.set_attr(element, "class", Some("active"));
+    engine.restyle(&mut page);
+    assert!(engine.snapshot(&page).rgba.chunks_exact(4).any(|pixel| pixel == [0, 255, 0, 255]));
+    page.doc.set_attr(element, "class", None);
+    engine.restyle(&mut page);
+    assert!(engine.snapshot(&page).rgba.chunks_exact(4).any(|pixel| pixel == [255, 0, 0, 255]));
+}
+
+#[test]
 fn class_toggles_with_descendant_and_sibling_selectors() {
     let (engine, mut page) = load(
         r#"<html><head><style>
