@@ -32,6 +32,9 @@ pub const BUTTON_SECONDARY: u8 = 2;
 pub struct PointerState {
     /// Element under the pointer (target of the last move).
     pub hover: Option<NodeId>,
+    /// Element of the last press: keyboard scrolling starts there when
+    /// nothing is focused (browsers' "scroll target").
+    pub scroll_target: Option<NodeId>,
     /// Target and button of the press in progress.
     pub down: Option<(NodeId, u8)>,
     /// The open popover related to the initial press (None for an outside press).
@@ -415,6 +418,7 @@ impl Engine {
             return PointerDown::default();
         };
         let document = page.doc.weak_identity();
+        page.pointer.scroll_target = Some(target);
         page.pointer.popover_press = page.doc.related_open_popover(target);
         let disabled = chain(&page.doc, target).into_iter().any(|n| is_disabled_control(&page.doc, n));
         let mut prevented = false;

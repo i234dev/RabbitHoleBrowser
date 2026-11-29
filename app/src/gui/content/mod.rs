@@ -200,6 +200,9 @@ pub struct PageState {
     pub wheel_listeners: bool,
     pub wheel_blocking: bool,
     pub has_selection: bool,
+    /// Keyboard scrolling would start in an inner scroll container (the
+    /// last pressed element is inside one): scroll keys go to the page.
+    pub inner_scroll_target: bool,
 }
 
 /// Messages from a content thread to the UI thread.

@@ -1459,6 +1459,11 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
         out.merge(edit);
         return out;
     }
+    let (scrolled, o) = engine.keyboard_scroll(page, key, m);
+    if scrolled {
+        out.merge(o);
+        return out;
+    }
     if m.ctrl || m.alt || m.meta { return out; }
     let Some(focused) = page.state.focused else { return out };
     if !crate::pointer::is_text_entry(&page.doc, focused) || page.doc.attr(focused, "contenteditable").is_some() {
