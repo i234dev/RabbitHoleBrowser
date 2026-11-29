@@ -358,3 +358,97 @@ fn legacy_clip_of_a_turned_absolute_box_is_physical() {
     }
     assert!(clips.iter().any(|c| close(c.w, 50.0) && close(c.h, 50.0)), "{clips:?}\n{:#?}", list.items);
 }
+
+const SPANS5: &str = "<span style='display:inline-block;vertical-align:top;width:10px;height:30px'></span><span style='display:inline-block;vertical-align:top;width:10px;height:30px'></span><span style='display:inline-block;vertical-align:top;width:10px;height:30px'></span><span style='display:inline-block;vertical-align:top;width:10px;height:30px'></span><span style='display:inline-block;vertical-align:top;width:10px;height:30px'></span>";
+
+#[test]
+fn orthogonal_flow_takes_the_scroll_containers_max_height() {
+    // CSS Writing Modes 4 §7.3.1: with an indefinite containing block
+    // height, the nearest scroll container's fixed max-height (content box)
+    // stands in for the initial containing block.
+    let html = format!("<div style='max-height:100px;overflow:hidden;padding:5px 0'><div><div id=v style='writing-mode:vertical-rl;line-height:0'>{SPANS5}</div></div></div>");
+    let fx = Fx::new(&html, "body { margin: 0 }");
+    let t = fx.layout();
+    let r = fx.rect(&t, "v");
+    assert!(close(r.h, 100.0), "{r:?}\n{}", t.dump());
+    // Without a scroll container: the initial containing block.
+    let html = format!("<div style='max-height:100px;padding:5px 0'><div><div id=v style='writing-mode:vertical-rl;line-height:0'>{SPANS5}</div></div></div>");
+    let fx = Fx::new(&html, "body { margin: 0 }");
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "v").h, 150.0), "{}", t.dump());
+}
+
+#[test]
+fn orthogonal_flow_takes_the_containing_blocks_max_height() {
+    let html = format!("<div style='max-height:100px'><div id=v style='writing-mode:vertical-rl;line-height:0'>{SPANS5}</div></div>");
+    let fx = Fx::new(&html, "body { margin: 0 }");
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "v").h, 100.0), "{}", t.dump());
+}
+
+#[test]
+fn vertical_root_percentage_padding_uses_the_outer_width() {
+    let fx = Fx::new("<div style='width:200px'><div id=v style='writing-mode:vertical-rl;height:50px;padding-left:50%;padding-top:10%'></div></div>", "body { margin: 0 }");
+    let t = fx.layout();
+    let r = fx.rect(&t, "v");
+    // 50% and 10% of the containing block's 200px width.
+    assert!(close(r.w, 100.0) && close(r.h, 70.0), "{r:?}\n{}", t.dump());
+}
+
+#[test]
+fn orthogonal_table_cell_contents_flow_in_the_cells_writing_mode() {
+    let html = format!("<table style='border-spacing:0'><tr><td id=c style='writing-mode:vertical-rl;height:100px;padding:0;line-height:0'>{SPANS5}</td></tr></table>");
+    let fx = Fx::new(&html, "body { margin: 0 }");
+    let t = fx.layout();
+    let r = fx.rect(&t, "c");
+    // Two vertical lines of three and two 30px tall boxes, 10px wide each.
+    assert!(close(r.w, 20.0) && close(r.h, 100.0), "{r:?}\n{}", t.dump());
+}
+
+#[test]
+fn over_constrained_insets_follow_the_containing_blocks_direction() {
+    let fx = Fx::new(
+        "<div id=cb style='position:relative;width:300px;height:100px;direction:rtl'><div id=a style='position:absolute;left:10px;right:20px;width:50px;height:10px'></div></div>\
+         <div id=p style='direction:rtl;width:300px'><div id=r style='position:relative;left:10px;right:20px;height:10px'></div></div>",
+        "body { margin: 0 }",
+    );
+    let t = fx.layout();
+    let (cb, a) = (fx.rect(&t, "cb"), fx.rect(&t, "a"));
+    assert!(close(a.x - cb.x, 230.0), "{a:?}\n{}", t.dump());
+    let (p, r) = (fx.rect(&t, "p"), fx.rect(&t, "r"));
+    assert!(close(r.x - p.x, -20.0), "{r:?}\n{}", t.dump());
+}
+
+#[test]
+fn first_line_line_height_sizes_the_first_line() {
+    let fx = Fx::new("<div id=d style='width:100px'>X</div>", "body { margin: 0 } #d::first-line { line-height: 100px }");
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "d").h, 100.0), "{}", t.dump());
+}
+
+#[test]
+fn opposite_block_flow_direction_reverses_the_block_axis() {
+    let fx = Fx::new(
+        "<div style='writing-mode:vertical-lr;height:100px'><div id=f style='writing-mode:vertical-rl;width:50px'><div id=a style='width:10px'></div><div id=b style='width:10px'></div></div></div>",
+        "body { margin: 0 }",
+    );
+    let t = fx.layout();
+    let (f, a, b) = (fx.rect(&t, "f"), fx.rect(&t, "a"), fx.rect(&t, "b"));
+    assert!(close(f.x, 0.0) && close(f.w, 50.0) && close(f.h, 100.0), "{f:?}\n{}", t.dump());
+    // `vertical-rl`: the first block at the right.
+    assert!(close(a.x, 40.0) && close(b.x, 30.0) && close(a.h, 100.0), "{a:?} {b:?}\n{}", t.dump());
+}
+
+#[test]
+fn root_element_pseudo_elements_generate_boxes() {
+    let fx = Fx::new("<body style='margin:0'><div>x</div></body>", "html::before { content: ''; display: block; height: 100px; width: 100px }");
+    let t = fx.layout();
+    fn find(b: &LayoutBox) -> Option<&LayoutBox> {
+        if b.pseudo.is_some() {
+            return Some(b);
+        }
+        b.children.iter().find_map(find)
+    }
+    let p = find(&t.root).unwrap_or_else(|| panic!("no ::before\n{}", t.dump()));
+    assert!(close(p.rect.w, 100.0) && close(p.rect.h, 100.0), "{}", t.dump());
+}

@@ -88,7 +88,11 @@ fn place(items: &[LaneItem], tracks: &[Track], tol: f32, gap: f32, reverse: bool
             }
         };
         let p = running[s..s + span].iter().cloned().fold(0.0f32, f32::max);
-        let sz = size(i, s).max(0.0);
+        // A negative outer size (negative margins larger than the item)
+        // takes back the gap after it, but never moves the running
+        // position before the item's own start.
+        let outer = size(i, s);
+        let sz = outer.max(0.0);
         // §4.4 step 4: dense packing backfills an earlier skipped space of
         // the same total track size.
         if dense {
@@ -137,7 +141,7 @@ fn place(items: &[LaneItem], tracks: &[Track], tol: f32, gap: f32, reverse: bool
         }
         for t in s..s + span {
             taken[t].push((p, p + sz));
-            running[t] = p + sz + gap;
+            running[t] = p.max(p + outer + gap);
             used[t] = true;
         }
         pos.push(p);
@@ -318,7 +322,7 @@ impl<'a> Layouter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn lanes_setup_with(&mut self, b: &mut LayoutBox, style: &ComputedStyle, rows: bool, avail: Option<f32>, gap: f32, cbw: f32, origin: (f32, f32), sizes: Option<&[f32]>, reps: Option<usize>) -> (TrackList, Vec<LaneItem>, usize) {
         let (list, auto_list) = if rows { (&style.grid_template_rows, &style.grid_auto_rows) } else { (&style.grid_template_columns, &style.grid_auto_columns) };
-        let mut tl = if subgrid::shared(b,rows).is_some() {subgrid::tracks(b,rows,avail,gap)} else {if sizes.is_none()&&reps.is_none() {expand_tracks_for(style,rows,list,avail,gap)} else {expand_tracks_sized(list,avail,gap,sizes,reps)}};
+        let mut tl = if subgrid::shared(b,rows).is_some() {subgrid::tracks(b,rows,avail,gap,self.repeat_cb)} else {if sizes.is_none()&&reps.is_none() {expand_tracks_for(style,rows,list,avail,gap,self.repeat_cb)} else {expand_tracks_sized(list,avail,gap,sizes,reps)}};
         let n_lines = tl.tracks.len() as i32 + 1;
         // Column lanes of an RTL container are mirrored after layout.
         let mirror = !rows && mirrored(b, &tl);

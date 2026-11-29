@@ -196,6 +196,34 @@ fn combine_upright(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
     b.children = children;
 }
 
+/// The contents of the table cell `cell`, whose writing mode is orthogonal
+/// to the space it lives in (`outer`), moved into an orthogonal flow of
+/// their own: an anonymous block with the cell's writing mode, wrapped. The
+/// cell keeps its place (and box) in the table.
+fn wrap_cell_contents(cell: &mut LayoutBox, cache: &mut Cache, outer: WritingMode) {
+    // (The cell's own physical style: the contents' writing mode.)
+    let phys = cell.style.clone();
+    let mut st = ComputedStyle::inherit_from(&phys);
+    st.writing_mode = phys.writing_mode;
+    st.writing_sideways = phys.writing_sideways;
+    st.direction = phys.direction;
+    st.display = Display::Block;
+    st.display_before_blockification = Display::Block;
+    st.text_align = phys.text_align;
+    // (The wrapper takes the cell's `vertical-align`, see
+    // `layout_wm_wrapper`.)
+    st.vertical_align = phys.vertical_align;
+    let mut inner = LayoutBox::new(BoxKind::AnonymousBlock, None, Rc::new(st));
+    inner.formatting = cell.formatting;
+    inner.items = std::mem::take(&mut cell.items);
+    inner.children = std::mem::take(&mut cell.children);
+    inner.built_from = cell.built_from.clone();
+    cell.formatting = Formatting::Block;
+    let mut w = wrap(inner, cache, false, outer);
+    w.wm_cell = true;
+    cell.children.push(w);
+}
+
 /// Transpose a vertical subtree in place (styles of boxes and inline items).
 fn transpose_subtree(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
     if b.items.iter().any(|it| matches!(it, InlineItem::Text { style, .. } if style.text_combine_upright != 0)) {
@@ -219,6 +247,33 @@ fn transpose_subtree(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
         let image = c.kind == BoxKind::Image && !c.style.layout_transposed;
         let orthogonal = image
             || (!c.style.writing_mode.is_vertical() && !c.style.layout_transposed && !matches!(c.kind, BoxKind::Text | BoxKind::LineBreak | BoxKind::Inline) && !table_internal(b, c));
+        if c.kind == BoxKind::TableCell && !c.style.writing_mode.is_vertical() && !c.style.layout_transposed {
+            // An orthogonal cell: its contents form the orthogonal flow.
+            wrap_cell_contents(&mut b.children[i], cache, mode);
+            let cell = &mut b.children[i];
+            cell.style = cache.get(&cell.style, mode);
+            continue;
+        }
+        // A block with the opposite block flow direction (`vertical-rl` in
+        // `vertical-lr`, or the reverse) is laid out in its own logical
+        // space, its block axis reversed. (Not as a flex or grid item: those
+        // layouts take wrappers for orthogonal boxes.)
+        let reversed = matches!((mode, c.style.writing_mode), (WritingMode::VerticalLr, WritingMode::VerticalRl) | (WritingMode::VerticalRl, WritingMode::VerticalLr))
+            && !c.style.layout_transposed
+            && matches!(c.kind, BoxKind::Block | BoxKind::InlineBlock)
+            // (In-flow boxes only: floats and positioned boxes are placed
+            // by their own algorithms.)
+            && c.flow == Flow::InFlow
+            && !table_internal(b, c)
+            && matches!(b.formatting, Formatting::Block | Formatting::Inline)
+            // (Inside a reversed box left in place, its contents keep its
+            // direction.)
+            && b.style.writing_mode == mode;
+        if reversed {
+            let c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
+            b.children[i] = wrap(c, cache, false, mode);
+            continue;
+        }
         if orthogonal {
             let mut c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
             if image {
@@ -292,6 +347,7 @@ fn wrap(mut r: LayoutBox, cache: &mut Cache, is_root: bool, outer: WritingMode) 
         (WritingMode::VerticalRl, WritingMode::HorizontalTb) => WmKind::Ccw,
         (WritingMode::HorizontalTb, WritingMode::SidewaysLr) => WmKind::Ccw,
         (WritingMode::SidewaysLr, WritingMode::HorizontalTb) => WmKind::Cw,
+        (WritingMode::VerticalLr, WritingMode::VerticalRl) | (WritingMode::VerticalRl, WritingMode::VerticalLr) => WmKind::Flip,
         _ => WmKind::Reflect,
     };
     w.flow = r.flow;
@@ -358,6 +414,11 @@ fn prepare_children(b: &mut LayoutBox, cache: &mut Cache) {
             continue;
         }
         let vertical = c.style.writing_mode.is_vertical() && !c.style.layout_transposed;
+        if vertical && c.kind == BoxKind::TableCell {
+            // An orthogonal cell: its contents form the orthogonal flow.
+            wrap_cell_contents(&mut b.children[i], cache, WritingMode::HorizontalTb);
+            continue;
+        }
         // Images are not turned; table parts cannot leave their table.
         if vertical && !matches!(c.kind, BoxKind::Text | BoxKind::LineBreak | BoxKind::Image) && !table_internal(b, c) {
             let c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
@@ -375,14 +436,26 @@ pub(crate) fn prepare(root: LayoutBox, body: Option<rabbithole_dom::NodeId>) -> 
     let mut root = root;
     // The principal writing mode comes from the body when there is one
     // (CSS Writing Modes 3 §8): the root is laid out in it.
-    // Layout, paint or size containment on the root or the body stops it
-    // (CSS Contain 1 §3).
-    let contained = |s: &ComputedStyle| s.contain_layout || s.contain_paint || s.contain_size;
+    // Layout, paint, size or style containment on the root or the body
+    // stops it (CSS Contain 1 §3).
+    let contained = |s: &ComputedStyle| s.contain_layout || s.contain_paint || s.contain_size || s.contain_style;
     if let Some(bs) = root.children.iter().find(|c| c.node.is_some() && c.node == body).map(|c| c.style.clone()) {
         if bs.writing_mode != root.style.writing_mode && !contained(&bs) && !contained(&root.style) && !root.style.layout_transposed && !root.wm_wrapper {
             let mut s = (*root.style).clone();
             s.writing_mode = bs.writing_mode;
             root.style = Rc::new(s);
+        }
+        // `direction` propagates the same way (CSS Writing Modes 4 §8): the
+        // root's anonymous blocks (its own inline content) follow it.
+        if bs.direction != root.style.direction && !contained(&bs) && !contained(&root.style) && !root.style.layout_transposed && !root.wm_wrapper {
+            let mut s = (*root.style).clone();
+            s.direction = bs.direction;
+            root.style = Rc::new(s);
+            for c in root.children.iter_mut().filter(|c| c.kind == BoxKind::AnonymousBlock) {
+                let mut s = (*c.style).clone();
+                s.direction = bs.direction;
+                c.style = Rc::new(s);
+            }
         }
     }
     if root.style.writing_mode.is_vertical() && !root.style.layout_transposed && !root.wm_wrapper {
@@ -397,6 +470,9 @@ impl<'a> Layouter<'a> {
     /// parent) at `top`: the inner box in its logical space, then the
     /// wrapper sized and mapped onto the page.
     pub(crate) fn layout_wm_wrapper(&mut self, w: &mut LayoutBox, cb: &Cb, top: f32, mode: WidthMode, forced_h: Option<f32>) {
+        if w.wm_kind == WmKind::Flip {
+            return self.layout_flip_wrapper(w, cb, top, mode, forced_h);
+        }
         let phys = w.style.clone();
         let cbw = cb.width;
         let m = |l: Length| l.resolve(cbw).unwrap_or(0.0);
@@ -404,12 +480,18 @@ impl<'a> Layouter<'a> {
         let is_root = w.children.first().and_then(|r| r.node).is_some_and(|n| Some(n) == self.ctx.doc.html_element());
         let kind = w.wm_kind;
         let rl = kind == WmKind::Cw;
+        let cell_contents = w.wm_cell;
         let Some(r) = w.children.first_mut() else { return };
         // The available inline size is the wrapper's height available;
         // without a definite one, the initial containing block's size in
         // the orthogonal box's inline axis (CSS Writing Modes 3 §7.3).
         let vp_h = icb_inline_size(self.ctx, &r.style);
-        let avail = if is_root { cb.height.unwrap_or(vp_h) } else { (cb.height.unwrap_or(vp_h) - mt - mb).max(0.0) };
+        // Without a definite containing block height, the containing
+        // block's max-height or the nearest scroll container's fixed size
+        // stands in, when smaller than the initial containing block
+        // (CSS Writing Modes 4 §7.3.1).
+        let indefinite = || self.ortho_cb_max.or(self.ortho_scroller).map_or(vp_h, |v| v.min(vp_h));
+        let avail = if is_root { cb.height.unwrap_or(vp_h) } else { (cb.height.unwrap_or_else(indefinite) - mt - mb).max(0.0) };
         let inline_auto = r.style.width.is_auto();
         let pb_inline = r.style.padding.left.resolve_or_zero(cbw) + r.style.padding.right.resolve_or_zero(cbw) + r.style.border_width.left + r.style.border_width.right;
         let lmode = match mode {
@@ -426,6 +508,8 @@ impl<'a> Layouter<'a> {
                 }
             }
             _ if is_root || !inline_auto => WidthMode::Fill,
+            // The contents of an orthogonal cell fill a definite cell.
+            _ if cell_contents && cb.height.is_some() => WidthMode::Fill,
             _ => WidthMode::ShrinkToFit,
         };
         let forced_block = match mode {
@@ -434,6 +518,18 @@ impl<'a> Layouter<'a> {
         };
         let lcb = Cb { x: 0.0, width: avail, height: Some((cbw - ml - mr).max(0.0)) };
         let mut bfc = Bfc::new();
+        // Percentage paddings refer to the containing block's inline size,
+        // the outer space's width (CSS Box 4 §4.2), not the logical width
+        // of the transposed space.
+        let pad = r.style.padding;
+        let percent_padding = [pad.top, pad.right, pad.bottom, pad.left].iter().any(|l| l.has_percent());
+        let own_style = percent_padding.then(|| {
+            let mut st = (*r.style).clone();
+            let px = |l: Length| Length::Px(l.resolve_or_zero(cbw));
+            st.padding = Edges { top: px(pad.top), right: px(pad.right), bottom: px(pad.bottom), left: px(pad.left) };
+            r.layout_cache = None;
+            std::mem::replace(&mut r.style, Rc::new(st))
+        });
         let mut table_style = None;
         if let Some(h) = forced_block {
             let pb = r.style.padding.top.resolve_or_zero(cbw) + r.style.padding.bottom.resolve_or_zero(cbw) + r.style.border_width.top + r.style.border_width.bottom;
@@ -450,9 +546,16 @@ impl<'a> Layouter<'a> {
         } else {
             self.forced_content_height = None;
         }
+        // The outer space's constraints do not apply to the other axis.
+        let saved_ortho = (self.ortho_scroller.take(), self.ortho_cb_max.take());
         self.layout_block(r, &lcb, 0.0, &mut bfc, lmode);
+        (self.ortho_scroller, self.ortho_cb_max) = saved_ortho;
         self.forced_content_height = None;
         if let Some(st) = table_style {
+            r.style = st;
+            r.layout_cache = None;
+        }
+        if let Some(st) = own_style {
             r.style = st;
             r.layout_cache = None;
         }
@@ -460,13 +563,26 @@ impl<'a> Layouter<'a> {
         let (pw, ph) = (lr.h, lr.w);
         // A combined-upright run wider than its 1em box is squeezed into it.
         let squeeze = if w.wm_tcy { tcy_squeeze(r) } else { None };
-        let x = if is_root && rl { cb.x + cb.width - pw - mr } else { cb.x + ml };
+        let mut x = if is_root && rl { cb.x + cb.width - pw - mr } else { cb.x + ml };
+        // The horizontal contents of a cell in a vertical table: the cell's
+        // `vertical-align` acts in their block axis, the physical vertical
+        // one, which is the table space's inline axis.
+        if cell_contents && phys.layout_transposed {
+            let f = match phys.vertical_align {
+                rabbithole_style::VerticalAlign::Middle => 0.5,
+                rabbithole_style::VerticalAlign::Bottom => 1.0,
+                _ => 0.0,
+            };
+            x += (cbw - ml - mr - pw).max(0.0) * f;
+        }
         let y = top;
         // Logical → physical.
         let mtx: Matrix = match kind {
             WmKind::Cw => [0.0, 1.0, -1.0, 0.0, x + pw + lr.y, y - lr.x],
             WmKind::Reflect => [0.0, 1.0, 1.0, 0.0, x - lr.y, y - lr.x],
             WmKind::Ccw => [0.0, -1.0, 1.0, 0.0, x - lr.y, y + ph + lr.x],
+            // (Laid out by `layout_flip_wrapper`.)
+            WmKind::Flip => [1.0, 0.0, 0.0, 1.0, x - lr.x, y - lr.y],
         };
         let mtx = match squeeze {
             Some(sq) => rabbithole_style::multiply_matrix(mtx, sq),
@@ -483,6 +599,34 @@ impl<'a> Layouter<'a> {
         w.lines.clear();
     }
 
+    /// [`Self::layout_wm_wrapper`] for a block-axis reversal: the inner box
+    /// is laid out in the same axes and mirrored in the block axis (the
+    /// logical y of the space the wrapper lives in).
+    fn layout_flip_wrapper(&mut self, w: &mut LayoutBox, cb: &Cb, top: f32, mode: WidthMode, forced_h: Option<f32>) {
+        let st = w.style.clone();
+        let cbw = cb.width;
+        let m = |l: Length| l.resolve(cbw).unwrap_or(0.0);
+        let (ml, mr, mt, mb) = (m(st.margin.left), m(st.margin.right), m(st.margin.top), m(st.margin.bottom));
+        let Some(r) = w.children.first_mut() else { return };
+        let lcb = Cb { x: 0.0, width: (cbw - ml - mr).max(0.0), height: cb.height };
+        let mut bfc = Bfc::new();
+        self.forced_content_height = forced_h;
+        self.layout_block(r, &lcb, 0.0, &mut bfc, mode);
+        self.forced_content_height = None;
+        // (The inner box keeps its inline offset: self-alignment.)
+        let lr = r.rect;
+        let (x, y) = (cb.x + ml, top);
+        w.wm_transform = Some([1.0, 0.0, 0.0, -1.0, x, y + lr.h + lr.y]);
+        w.rect = Rect::new(x + lr.x, y, lr.w, lr.h);
+        w.content_rect = w.rect;
+        w.margin = Edges { top: mt, right: mr, bottom: mb, left: ml };
+        w.collapsed_bottom_margin = mb;
+        w.bottom_margins = Margins::of(mb).pair();
+        w.baseline = None;
+        w.fixed = st.position == Position::Fixed;
+        w.lines.clear();
+    }
+
     /// Intrinsic widths of a vertical subtree's wrapper: its block size
     /// when laid out in the viewport height.
     pub(crate) fn wm_wrapper_intrinsic(&mut self, w: &mut LayoutBox) -> (f32, f32) {
@@ -491,6 +635,11 @@ impl<'a> Layouter<'a> {
 
     /// The same in a containing block of definite height `cb_h`.
     pub(crate) fn wm_wrapper_intrinsic_in(&mut self, w: &mut LayoutBox, cb_h: Option<f32>) -> (f32, f32) {
+        if w.wm_kind == WmKind::Flip {
+            // (Same axes: the inner box's own intrinsic widths.)
+            let Some(r) = w.children.first_mut() else { return (0.0, 0.0) };
+            return self.intrinsic(r);
+        }
         let _probe = self.grid_publication.probe();
         let margins = w.style.margin.top.resolve_or_zero(0.0) + w.style.margin.bottom.resolve_or_zero(0.0);
         let Some(r) = w.children.first_mut() else { return (0.0, 0.0) };

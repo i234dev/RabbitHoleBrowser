@@ -36,7 +36,14 @@ impl<'a> Layouter<'a> {
     pub(crate) fn intrinsic(&mut self, b: &mut LayoutBox) -> (f32, f32) {
         let _probe = self.grid_publication.probe();
         let forced_h = self.intrinsic_forced_h.take();
-        if forced_h.is_none() {
+        let cb_w = self.intrinsic_cb_w.take();
+        // A grid container whose automatic repetitions count percentage
+        // min/max sizes of its containing block (Grid2 §7.2.3.2).
+        let pct = |l: Length| l.has_percent();
+        let repeat_pct = b.formatting == Formatting::Grid
+            && (pct(b.style.min_width) || pct(b.style.max_width) || pct(b.style.min_height) || pct(b.style.max_height))
+            && b.style.grid_template_columns.iter().chain(b.style.grid_template_rows.iter()).any(|t| matches!(t, rabbithole_style::TrackListItem::Repeat { count: None, .. }));
+        if forced_h.is_none() && !repeat_pct {
             if let Some(c) = b.intrinsic_cache {
                 return c;
             }
@@ -66,6 +73,8 @@ impl<'a> Layouter<'a> {
         let mut reads_outer = forced_h.is_some();
         let saved_cb = std::mem::replace(&mut self.intrinsic_cb_h, own_h);
         let saved_used = std::mem::replace(&mut self.intrinsic_cb_used, false);
+        let saved_repeat = repeat_pct.then(|| std::mem::replace(&mut self.repeat_cb, (cb_w, outer_h)));
+        reads_outer |= repeat_pct;
         let mut result = if b.formatting == Formatting::Table {
             // A table is never narrower than its columns.
             let (min, max) = self.table_intrinsic(b);
@@ -146,6 +155,9 @@ impl<'a> Layouter<'a> {
         };
         let children_read = self.intrinsic_cb_used;
         self.intrinsic_cb_h = saved_cb;
+        if let Some(r) = saved_repeat {
+            self.repeat_cb = r;
+        }
         // Contents that read this box's height depend on the outer height
         // only through a percentage height.
         reads_outer |= children_read && (style.height.has_percent() || b.kind == BoxKind::AnonymousBlock);
@@ -190,7 +202,17 @@ impl<'a> Layouter<'a> {
                             continue;
                         }
                         let ex = extras_px(&c.style);
-                        let (cmin, mut cmax) = self.intrinsic(c);
+                        // A block-level orthogonal flow is laid out in the
+                        // definite height of its containing block when
+                        // there is one (CSS Writing Modes 4 §7.3.1); such a
+                        // result is not cached.
+                        let (cmin, mut cmax) = match self.intrinsic_cb_h.filter(|_| c.wm_wrapper) {
+                            Some(cb_h) => {
+                                self.intrinsic_cb_used = true;
+                                self.wm_wrapper_intrinsic_in(c, Some(cb_h))
+                            }
+                            None => self.intrinsic(c),
+                        };
                         if c.style.display == rabbithole_style::Display::TableCaption {
                             // Captions wrap to the table's width: only their
                             // min-content contributes to the container.
