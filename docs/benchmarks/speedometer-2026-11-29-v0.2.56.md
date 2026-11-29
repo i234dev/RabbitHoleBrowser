@@ -237,3 +237,43 @@ order instead of allocating a child list at each traversal step. It
 measured 1.01838× in the Web Components async phase (five of six faster
 rounds), 0.97285× in the Lit async phase and 0.99845× overall versus the
 unchanged candidate. The experiment remains outside the release candidate.
+
+### Instrumented style passes
+
+From 18:37 to 18:38 Europe/Madrid, the Dell compared instrumented builds of
+published `0789695f` and candidate `8364767a`, with the same corpus, aligned
+`release` builds, default JIT and fixed CPU 8. Four alternating pairs ran
+JavaScript ES5, JavaScript ES6 Webpack Complex DOM, Web Components, Lit
+Complex DOM and Preact Complex DOM with three iterations per invocation.
+The build locks were held during the run. Browser console markers bracketed
+the measured phases. The tracing data describe engine costs within a phase.
+
+| Asynchronous phase | Mutations, both | Restyled elements, both | Invalidation 0.2.55 → candidate | Style tree walk 0.2.55 → candidate |
+|---|---:|---:|---:|---:|
+| Web Components `Adding100Items` | 1,904 | 818 | 0.455 → 0.609 ms | 1.565 → 1.615 ms |
+| Lit `CompletingAllItems` | 208 | 713 | 0.128 → 0.155 ms | 1.653 → 1.610 ms |
+| Preact `Adding100Items` | 202 | 517 | 0.035 → 0.045 ms | 1.458 → 1.495 ms |
+
+The candidate queued a median 201 roots for subject-based selector checks
+in the Web Components phase. Scanning those scopes took 0.108 ms within
+the 0.609 ms invalidation interval. Lit and Preact queued a median of zero
+such roots in these phases. The measurements identify a source of added
+cost in one workload.
+
+An isolated experiment skipped a selector scope when its subtree was already
+marked for full recomputation. The incremental suite passed all 35 tests,
+including a batch insertion and a move involving slotted children. In six
+focused rounds it measured 1.00136× overall versus the unchanged
+`24c72aa6` candidate, 1.03425× in the Lit async phase and 0.99271× in
+the Web Components async phase. The subsequent eight-pair full-corpus run
+from 18:45:20 to 18:51:35 measured 0.99370× versus published `0789695f`,
+with eight slower pairs. The 33 process checks in that run recorded zero
+active compilers. The experiment remains outside the candidate.
+
+A second experiment marked inserted subtrees before processing the mutation
+log so overlapping selector checks could be skipped when they were queued.
+All 35 incremental tests passed. On the same five selected workloads from
+18:55:39 to 18:56:56, six rotating rounds gave 1.00226× overall versus the
+unchanged candidate, with three faster rounds. Web Components async gave
+1.00487× and Preact async gave 0.96960×. The experiment remains outside the
+candidate.
