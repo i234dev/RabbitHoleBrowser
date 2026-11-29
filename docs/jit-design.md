@@ -1829,4 +1829,3 @@ entre tandas; tiempo de CPU del hilo en la última): bucles numéricos
 1,5–1,8×; los casos dominados por asignación y builtins (`class_new`,
 `array_map`, `json`, `string_ops`) quedan dentro del ruido. Falta una
 medida en una máquina sin carga.
-
