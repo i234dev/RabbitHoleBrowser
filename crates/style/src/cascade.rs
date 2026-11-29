@@ -647,6 +647,7 @@ pub(crate) fn compute_element<'a>(
     };
     let is_root = doc.element(node).map(|e| e.tag == "html").unwrap_or(false);
     let slot = control_pseudo_slot(doc, node);
+    let _quirks = crate::values::QuirksScope::enter(doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks);
     need_attrs |= style_attr.iter().any(uses_attr);
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
@@ -1118,6 +1119,13 @@ fn apply_declarations(
             resolved.push((m.decl.name.as_str(), std::borrow::Cow::Borrowed(&m.decl.value), m.base));
         }
     }
+    if crate::values::quirks_mode() {
+        for r in resolved.iter_mut() {
+            if let Some(v) = quirky_value(r.0, &r.1) {
+                r.1 = std::borrow::Cow::Owned(v);
+            }
+        }
+    }
 
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
@@ -1218,6 +1226,20 @@ fn apply_declarations(
     crate::values::set_current_color(Some(parent.color));
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
+    // `color-scheme` before any color: system colors and `light-dark()`
+    // compute with the element's used color scheme.
+    for (name, value, base) in &resolved {
+        if *name == "color-scheme" {
+            let ctx = ApplyCtx { len, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property(name, value, &mut style, parent, &ctx);
+        }
+    }
+    crate::color_spaces::set_dark_scheme(style.color_scheme_dark);
+    if is_root && style.color_scheme_dark && !resolved.iter().any(|(n, _, _)| matches!(*n, "color" | "all")) {
+        // The initial `color` is `CanvasText`.
+        style.color = crate::color_spaces::system_color("canvastext").unwrap_or(style.color);
+        style.color_components = None;
+    }
     for (name, value, base) in &resolved {
         if matches!(*name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
             let ctx = ApplyCtx { len, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
@@ -1269,6 +1291,7 @@ fn apply_declarations(
     }
     crate::values::set_current_color(None);
     crate::color_model::set_current(None);
+    crate::color_spaces::set_dark_scheme(false);
     // `text-align: match-parent` on the root computes to `start`.
     if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(n, v, _)| *n == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {
         style.text_align = TextAlign::Start;
@@ -2297,10 +2320,10 @@ fn is_inherited(name: &str) -> bool {
             | "white-space" | "list-style" | "list-style-type" | "list-style-position" | "visibility" | "cursor"
             | "border-collapse" | "border-spacing" | "direction" | "tab-size" | "word-break" | "overflow-wrap" | "word-wrap"
             | "text-shadow" | "quotes" | "pointer-events" | "user-select" | "font-variant" | "font-variant-caps" | "font-kerning"
-            | "caption-side" | "empty-cells" | "list-style-image" | "text-align-last" | "hyphens" | "font-family-x"
+            | "caption-side" | "empty-cells" | "list-style-image" | "caret-color" | "text-align-last" | "hyphens" | "font-family-x"
             | "accent-color" | "color-scheme" | "font-variation-settings" | "text-emphasis" | "text-emphasis-style"
             | "text-emphasis-color" | "text-emphasis-position" | "ruby-position" | "line-break" | "text-wrap-style" | "text-autospace"
-            | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
+            | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink" | "text-size-adjust"
             | "orphans" | "widows" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
 }
@@ -2462,6 +2485,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-align-last" => to.text_align_last = from.text_align_last,
         "text-justify" => to.text_justify = from.text_justify,
         "text-decoration-skip-ink" => to.text_decoration_skip_ink = from.text_decoration_skip_ink,
+        "text-size-adjust" => to.text_size_adjust = from.text_size_adjust,
         "hyphens" => to.hyphens = from.hyphens,
         "hyphenate-character" => to.hyphenate_character = from.hyphenate_character.clone(),
         "text-decoration" => {
@@ -2548,6 +2572,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "list-style" => {
             to.list_style_type = from.list_style_type;
             to.list_style_position = from.list_style_position;
+            to.list_style_image = from.list_style_image.clone();
         }
         "list-style-type" => to.list_style_type = from.list_style_type,
         "list-style-position" => to.list_style_position = from.list_style_position,
@@ -2824,6 +2849,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "image-rendering" => to.image_rendering_pixelated = from.image_rendering_pixelated,
         "image-orientation" => to.image_orientation_none = from.image_orientation_none,
         "accent-color" => to.accent_color = from.accent_color,
+        "caret-color" => to.caret_color = from.caret_color,
+        "list-style-image" => to.list_style_image = from.list_style_image.clone(),
         "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
         "content" => to.content = from.content.clone(),
         "counter-reset" | "counter-set" => to.counter_reset = from.counter_reset.clone(),
@@ -3508,9 +3535,80 @@ const SVG_PROPS: &[&str] = &[
     "stop-opacity", "clip-rule", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
 ];
 
+/// A color-valued SVG property whose value is a system color or uses
+/// `light-dark()`: the absolute color for the element's color scheme (its
+/// computed value; descendants inherit the color, not the keyword).
+fn svg_scheme_colors(name: &str, value: &[Token]) -> Option<Vec<Token>> {
+    if !matches!(name, "fill" | "stroke" | "stop-color" | "flood-color" | "lighting-color") { return None; }
+    let scheme_dependent = value.iter().any(|t| match t {
+        Token::Ident(k) => crate::color_spaces::system_color(&k.to_ascii_lowercase()).is_some(),
+        Token::Function(f) => f.eq_ignore_ascii_case("light-dark"),
+        _ => false,
+    });
+    if !scheme_dependent { return None; }
+    let comps = values::components(value);
+    let [c] = comps.as_slice() else { return None };
+    match values::parse_color_component(c)? {
+        ColorValue::Color(color) => Some(rabbithole_css::Tokenizer::tokenize(&crate::color_model::legacy_css(color))),
+        ColorValue::CurrentColor => None,
+    }
+}
+
+/// The quirks of a quirks-mode document's declarations (Quirks Mode §3.2,
+/// §3.3): top-level numbers of the listed length properties are pixels,
+/// and hex digits without `#` (an identifier, or an integer or dimension
+/// padded to six digits) are colors of the listed color properties.
+fn quirky_value(name: &str, value: &[Token]) -> Option<Vec<Token>> {
+    let unitless = matches!(name, "background-position" | "border-spacing" | "border-top-width" | "border-right-width" | "border-bottom-width"
+        | "border-left-width" | "border-width" | "bottom" | "font-size" | "height" | "left" | "letter-spacing" | "margin" | "margin-top"
+        | "margin-right" | "margin-bottom" | "margin-left" | "max-height" | "max-width" | "min-height" | "min-width" | "padding" | "padding-top"
+        | "padding-right" | "padding-bottom" | "padding-left" | "right" | "text-indent" | "top" | "vertical-align" | "width" | "word-spacing");
+    let hashless = matches!(name, "background-color" | "border-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" | "color");
+    if !unitless && !hashless {
+        return None;
+    }
+    let hex = |digits: String, pad: bool| -> Option<Token> {
+        let ok = digits.bytes().all(|b| b.is_ascii_hexdigit());
+        if pad && ok && digits.len() <= 6 {
+            return Some(Token::Hash(format!("{digits:0>6}")));
+        }
+        (ok && (digits.len() == 3 || digits.len() == 6)).then(|| Token::Hash(digits))
+    };
+    let integer = |n: f32| (n >= 0.0 && n.fract() == 0.0 && n < 1e7).then(|| format!("{}", n as u32));
+    let mut depth = 0;
+    let mut changed = false;
+    let mut out = Vec::with_capacity(value.len());
+    for t in value {
+        let quirky = if depth > 0 {
+            None
+        } else {
+            match t {
+                Token::Number(n) if unitless => Some(Token::Dimension(*n, "px".into())),
+                Token::Number(n) if hashless => integer(*n).and_then(|d| hex(d, true)),
+                Token::Dimension(n, unit) if hashless => integer(*n).and_then(|d| hex(format!("{d}{unit}"), true)),
+                Token::Ident(s) if hashless => hex(s.clone(), false),
+                _ => None,
+            }
+        };
+        match t {
+            Token::Function(_) | Token::OpenParen => depth += 1,
+            Token::CloseParen => depth -= 1,
+            _ => {}
+        }
+        match quirky {
+            Some(q) => {
+                changed = true;
+                out.push(q);
+            }
+            None => out.push(t.clone()),
+        }
+    }
+    changed.then_some(out)
+}
+
 fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) {
     if SVG_PROPS.contains(&name) || name == "clip-path" || name == "filter" {
-        let v = value.to_vec();
+        let v = svg_scheme_colors(name, value).unwrap_or_else(|| value.to_vec());
         match style.svg_props.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = v,
             None => style.svg_props.push((name.to_string(), v)),
@@ -4145,9 +4243,13 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         "list-style" => {
             let mut ty = None;
             let mut pos = None;
+            let mut image = None;
             let mut none_seen = false;
             for c in &comps {
-                if let Some(kw) = values::ident(c) {
+                if !matches!(c, [Token::String(_)]) && (url_of(c).is_some() || props::fn_name(c).is_some()) {
+                    let Some(img) = props::background::parse_image(c, style.color, ctx) else { return };
+                    image = Some(std::rc::Rc::new(img));
+                } else if let Some(kw) = values::ident(c) {
                     match kw.as_str() {
                         "none" => none_seen = true,
                         "inside" => pos = Some(ListStylePosition::Inside),
@@ -4162,8 +4264,16 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     return;
                 }
             }
-            style.list_style_type = ty.unwrap_or(if none_seen { ListStyleType::None } else { ListStyleType::Disc });
+            style.list_style_type = ty.unwrap_or(if none_seen && image.is_none() { ListStyleType::None } else { ListStyleType::Disc });
             style.list_style_position = pos.unwrap_or(ListStylePosition::Outside);
+            style.list_style_image = image;
+        }
+        "list-style-image" => {
+            if values::is_ident(c0, "none") {
+                style.list_style_image = None;
+            } else if let Some(img) = props::background::parse_image(c0, style.color, ctx).filter(|i| *i != BackgroundImage::None) {
+                style.list_style_image = Some(std::rc::Rc::new(img));
+            }
         }
         "list-style-type" => {
             if let Some(kw) = values::ident(c0) {
@@ -4259,7 +4369,7 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
     ("overflow-x", "scroll"), ("overflow-y", "scroll"), ("box-sizing", "border-box"), ("text-align", "right"),
     ("white-space", "pre"), ("text-transform", "uppercase"), ("font-style", "italic"), ("font-weight", "300"),
     ("flex-direction", "column"), ("flex-wrap", "wrap"), ("border-top-width", "7px"), ("border-top-style", "dotted"),
-    ("border-top-color", "rgb(1, 2, 3)"),
+    ("border-top-color", "rgb(1, 2, 3)"), ("text-size-adjust", "50%"), ("background-image", "url(x)"),
     ("columns", "7px 3 / 7px"), ("column-wrap", "wrap"), ("column-fill", "auto"), ("column-span", "all"), ("column-rule", "7px dotted rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "column"), ("break-inside", "avoid-column"), ("orphans", "7"), ("widows", "7"),
     ("column-gap", "7px"), ("row-gap", "7px"),
@@ -4267,6 +4377,7 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
 
 /// Properties every value of which `SUPPORTS_PROBE` detects.
 const SUPPORTS_CHECKED: &[&str] = &[
+    "text-size-adjust", "background-image",
     "offset-path", "offset-distance", "offset-rotate", "offset-anchor", "offset-position",
     "shape-outside", "shape-margin",
     "display", "position", "float", "clear", "visibility", "margin", "margin-top", "margin-right", "margin-bottom", "margin-left", "padding",
@@ -4307,6 +4418,25 @@ pub fn recognizes_property(name: &str) -> bool {
 pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if name.starts_with("--") {
         return Some(true);
+    }
+    // Tree-counting functions are integers known per element: validate
+    // with a placeholder.
+    let is_tree_fn = |t: &Token| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count"));
+    if value.iter().any(is_tree_fn) {
+        let mut out = Vec::with_capacity(value.len());
+        let mut i = 0;
+        while i < value.len() {
+            if is_tree_fn(&value[i]) {
+                i += 1;
+                while i < value.len() && matches!(value[i], Token::Whitespace) { i += 1; }
+                if !matches!(value.get(i), Some(Token::CloseParen)) { return Some(false); }
+                out.push(Token::Number(1.0));
+            } else {
+                out.push(value[i].clone());
+            }
+            i += 1;
+        }
+        return supports_declaration(name, &out);
     }
     if wide_keyword(value).is_some() {
         return Some(recognizes_property(name));
@@ -4467,6 +4597,7 @@ mod tests {
     use super::*;
     use crate::style_tree;
     use rabbithole_css::parse_stylesheet;
+    use rabbithole_gfx::Color;
 
     fn env() -> MediaEnv {
         MediaEnv { width: 1000.0, height: 800.0, screen: true, scripting: true }
@@ -4482,6 +4613,43 @@ mod tests {
     fn style_of<'a>(doc: &Document, tree: &'a StyledTree, tag: &str) -> &'a ComputedStyle {
         let n = doc.find_element(tag).expect("element");
         tree.get(n).expect("styled")
+    }
+
+    #[test]
+    fn text_size_adjust_parses_inherits_and_validates() {
+        let (doc, t) = styled("<div><p></p></div><span></span><b></b>", "div { text-size-adjust: 150% } span { text-size-adjust: none } b { text-size-adjust: 10px }");
+        assert_eq!(style_of(&doc, &t, "p").text_size_adjust, Some(150.0));
+        assert_eq!(style_of(&doc, &t, "span").text_size_adjust, Some(100.0));
+        assert_eq!(style_of(&doc, &t, "b").text_size_adjust, None);
+        assert_eq!(supports_declaration("text-size-adjust", &rabbithole_css::Tokenizer::tokenize("-1%")), Some(false));
+        assert_eq!(supports_declaration("text-size-adjust", &rabbithole_css::Tokenizer::tokenize("calc(10% * sibling-index())")), Some(true));
+    }
+
+    #[test]
+    fn dark_color_scheme_picks_dark_system_colors_and_light_dark_branches() {
+        let (doc, t) = styled("<div><p></p><i></i></div><span></span>", "div { color-scheme: dark; background-color: Canvas; color: light-dark(red, lime) } i { color-scheme: light dark; background-color: Canvas } span { background-color: Canvas }");
+        let (div, p, i, span) = (style_of(&doc, &t, "div"), style_of(&doc, &t, "p"), style_of(&doc, &t, "i"), style_of(&doc, &t, "span"));
+        assert_eq!(div.background_color, Color::rgb(18, 18, 18));
+        assert_eq!(div.color, Color::rgb(0, 255, 0));
+        // Inherited colors stay the parent's absolute color.
+        assert_eq!(p.color, Color::rgb(0, 255, 0));
+        // The user's preference (light) wins when both are supported.
+        assert_eq!(i.background_color, Color::rgb(255, 255, 255));
+        assert_eq!(span.background_color, Color::rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn quirks_mode_unitless_lengths_and_hashless_colors() {
+        let css = "div { width: 10; margin: 1 2px; color: 00ff00; background-color: abc; height: calc(3) }";
+        let (doc, t) = styled("<div></div>", css);
+        let d = style_of(&doc, &t, "div");
+        assert_eq!((d.width, d.margin.top, d.margin.right), (Length::Px(10.0), Length::Px(1.0), Length::Px(2.0)));
+        assert_eq!((d.color, d.background_color), (Color::rgb(0, 255, 0), Color::rgb(170, 187, 204)));
+        assert!(d.height.is_auto());
+        let (doc, t) = styled("<!DOCTYPE html><div></div>", css);
+        let d = style_of(&doc, &t, "div");
+        assert!(d.width.is_auto());
+        assert_eq!(d.color, Color::BLACK);
     }
 
     #[test]

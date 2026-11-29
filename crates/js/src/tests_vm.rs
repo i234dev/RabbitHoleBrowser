@@ -734,6 +734,10 @@ fn htmldda_objects() {
     let r = realm.eval("var u; [typeof dda, dda == null, dda == undefined, null == dda, dda === undefined, u === dda, !dda, dda ? 1 : 2, dda && 3, dda || 4, typeof {}, !{}].join()", "t.js").unwrap();
     let s = realm.to_string(r).unwrap().to_rust_string();
     assert_eq!(s, "undefined,true,true,true,false,false,true,2,[object Object],4,object,false");
+    // ToBoolean in builtins: Boolean() and predicate callbacks.
+    let r = realm.eval("[Boolean(dda), new Boolean(dda).valueOf(), [1, 2].filter(() => dda).length, [1].some(() => dda), [1].every(() => dda), [1].findIndex(() => dda)].join()", "t.js").unwrap();
+    let s = realm.to_string(r).unwrap().to_rust_string();
+    assert_eq!(s, "false,false,0,false,false,-1");
 }
 
 #[test]

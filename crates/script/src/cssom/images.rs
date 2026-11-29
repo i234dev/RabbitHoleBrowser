@@ -20,11 +20,14 @@ fn position(parts: &mut Vec<String>, (x, y): &(Length, Length)) {
     }
 }
 
-fn image(image: &BackgroundImage) -> String {
+pub(super) fn image(image: &BackgroundImage) -> String {
     let mut prelude = Vec::new();
     let (kind, stops, repeating, interp) = match image {
         BackgroundImage::None => return "none".into(),
         BackgroundImage::Url(url) => return format!("url({})", tokens_to_css(&[Token::String(url.clone())])),
+        BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 0), stops, .. } if !stops.is_empty() => {
+            return format!("image({})", color_css(stops[0].color));
+        }
         BackgroundImage::LinearGradient { direction, stops, repeating, interp } => {
             match direction {
                 GradientDirection::Angle(a) if (*a - std::f32::consts::PI).abs() > f32::EPSILON => prelude.push(degrees(*a)),

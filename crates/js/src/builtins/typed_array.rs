@@ -1366,7 +1366,7 @@ fn ta_every(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let this_arg = arg(args, 1);
     for i in 0..len {
         let v = get_or_undef(realm, &t, i);
-        if !realm.call(f.clone(), this_arg.clone(), &[v, Value::Number(i as f64), this.clone()])?.truthy() {
+        if !{ let res = realm.call(f.clone(), this_arg.clone(), &[v, Value::Number(i as f64), this.clone()])?; realm.to_boolean(&res) } {
             return Ok(Value::Bool(false));
         }
     }
@@ -1379,7 +1379,7 @@ fn ta_some(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let this_arg = arg(args, 1);
     for i in 0..len {
         let v = get_or_undef(realm, &t, i);
-        if realm.call(f.clone(), this_arg.clone(), &[v, Value::Number(i as f64), this.clone()])?.truthy() {
+        if { let res = realm.call(f.clone(), this_arg.clone(), &[v, Value::Number(i as f64), this.clone()])?; realm.to_boolean(&res) } {
             return Ok(Value::Bool(true));
         }
     }
@@ -1419,7 +1419,7 @@ fn ta_filter(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
     let mut kept = Vec::new();
     for i in 0..len {
         let v = get_or_undef(realm, &t, i);
-        if realm.call(f.clone(), this_arg.clone(), &[v.clone(), Value::Number(i as f64), this.clone()])?.truthy() {
+        if { let res = realm.call(f.clone(), this_arg.clone(), &[v.clone(), Value::Number(i as f64), this.clone()])?; realm.to_boolean(&res) } {
             kept.push(v);
         }
     }
@@ -1437,7 +1437,7 @@ fn find_impl(realm: &mut Realm, this: Value, args: &[Value], method: &str, from_
     for j in 0..len {
         let i = if from_end { len - 1 - j } else { j };
         let v = get_or_undef(realm, &t, i);
-        if realm.call(f.clone(), this_arg.clone(), &[v.clone(), Value::Number(i as f64), this.clone()])?.truthy() {
+        if { let res = realm.call(f.clone(), this_arg.clone(), &[v.clone(), Value::Number(i as f64), this.clone()])?; realm.to_boolean(&res) } {
             return Ok(if want_index { Value::Number(i as f64) } else { v });
         }
     }

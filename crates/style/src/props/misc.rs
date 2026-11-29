@@ -325,12 +325,23 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
             }
         }
+        "caret-color" => {
+            if values::is_ident(c0, "auto") {
+                style.caret_color = None;
+            } else if comps.len() == 1 {
+                match values::parse_color_component(c0) {
+                    Some(values::ColorValue::Color(c)) => style.caret_color = Some(c),
+                    Some(values::ColorValue::CurrentColor) => style.caret_color = Some(style.color),
+                    None => {}
+                }
+            }
+        }
         "color-scheme" => {
-            // The first of `light` / `dark` listed is the preferred scheme
-            // (we render light: `dark` alone or first switches controls).
+            // The used scheme is the user's preference (light) when the
+            // element supports it, else `dark` when listed.
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
             if !kws.is_empty() {
-                style.color_scheme_dark = kws.iter().find(|k| *k == "light" || *k == "dark").is_some_and(|k| k == "dark");
+                style.color_scheme_dark = kws.iter().any(|k| k == "dark") && !kws.iter().any(|k| k == "light");
             }
         }
         "appearance" => {
@@ -604,11 +615,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             style.container_inline = inline;
             note_container(inline);
         }
-        "list-style-image" | "overscroll-behavior" | "overscroll-behavior-x"
+        "overscroll-behavior" | "overscroll-behavior-x"
         | "overscroll-behavior-y" | "scroll-behavior" | "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
         | "scroll-padding-top" | "scroll-margin-bottom" | "scroll-margin-left" | "scroll-margin-right" | "scrollbar-width"
         | "scrollbar-color" | "scrollbar-gutter" | "column-gap-x"
-        | "box-decoration-break" | "caret-color"
+        | "box-decoration-break"
         | "image-orientation" | "print-color-adjust" | "-webkit-print-color-adjust" | "touch-action"
         | "-ms-touch-action" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
         | "view-transition-name"

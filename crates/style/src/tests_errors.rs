@@ -16,7 +16,8 @@ fn styled(html: &str, css: &str) -> (Document, StyledTree) {
 }
 
 fn div(css: &str) -> ComputedStyle {
-    let (doc, t) = styled("<div class=parser>x</div>", css);
+    // (Acid2 is a standards-mode document: no unitless length quirk.)
+    let (doc, t) = styled("<!DOCTYPE html><div class=parser>x</div>", css);
     (**t.get(doc.find_element("div").unwrap()).unwrap()).clone()
 }
 

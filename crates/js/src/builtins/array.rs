@@ -702,7 +702,7 @@ fn every(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     for i in 0..len {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
-            if !realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?.truthy() {
+            if !{ let res = realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?; realm.to_boolean(&res) } {
                 return Ok(Value::Bool(false));
             }
         }
@@ -719,7 +719,7 @@ fn some(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     for i in 0..len {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
-            if realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?.truthy() {
+            if { let res = realm.call(f.clone(), t.clone(), &[v, Value::Number(i as f64), Value::Object(id)])?; realm.to_boolean(&res) } {
                 return Ok(Value::Bool(true));
             }
         }
@@ -760,7 +760,7 @@ fn filter(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         if has_i(realm, id, i)? {
             let v = get_i(realm, id, i)?;
             realm.set_native_root(held, v.clone());
-            if realm.call(f.clone(), t.clone(), &[v.clone(), Value::Number(i as f64), Value::Object(id)])?.truthy() {
+            if { let res = realm.call(f.clone(), t.clone(), &[v.clone(), Value::Number(i as f64), Value::Object(id)])?; realm.to_boolean(&res) } {
                 push_result(realm, out, n, v)?;
                 n += 1;
             }
@@ -780,7 +780,7 @@ fn find_impl(realm: &mut Realm, this: Value, args: &[Value], from_end: bool, wan
     while i >= 0 && (i as usize) < len {
         let v = get_i(realm, id, i as usize)?;
         realm.set_native_root(held, v.clone());
-        if realm.call(f.clone(), t.clone(), &[v.clone(), Value::Number(i as f64), Value::Object(id)])?.truthy() {
+        if { let res = realm.call(f.clone(), t.clone(), &[v.clone(), Value::Number(i as f64), Value::Object(id)])?; realm.to_boolean(&res) } {
             return Ok(if want_index { Value::Number(i as f64) } else { v });
         }
         i += if from_end { -1 } else { 1 };

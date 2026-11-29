@@ -304,9 +304,11 @@ fn content_and_counters() {
     let q = doc.find_element("q").unwrap();
     let qb = t.pseudo(q, PseudoElement::Before).expect("q::before");
     assert_eq!(qb.content, Content::Items(vec![ContentItem::OpenQuote]));
-    // `content` is ignored on elements
+    // Elements keep their `content` (for CSSOM) without generating a box
     let (doc, t) = styled("<div>x</div>", "div { content: 'nope' }");
-    assert_eq!(style_of(&doc, &t, "div").content, Content::Normal);
+    let d = doc.find_element("div").unwrap();
+    assert_eq!(style_of(&doc, &t, "div").content, Content::Items(vec![ContentItem::String("nope".into())]));
+    assert!(t.pseudo(d, PseudoElement::Before).is_none());
 }
 
 #[test]

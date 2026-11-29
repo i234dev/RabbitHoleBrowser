@@ -180,10 +180,8 @@ pub(crate) fn predefined_coords(space: &str, linear: Rgb) -> Option<Rgb> {
         "prophoto-rgb" => mul(&TO_PROPHOTO,mul(&D65_TO_D50,xyz())).map(|v| {
             if v.abs() <= 1.0/512.0 { 16.0*v } else { v.signum()*v.abs().powf(1.0/1.8) }
         }),
-        "rec2020" => mul(&TO_REC2020,xyz()).map(|v| {
-            let a = 1.09929682680944;
-            if v.abs() < 0.018053968510807 { 4.5*v } else { v.signum()*(a*v.abs().powf(0.45)-(a-1.0)) }
-        }),
+        // (CSS Color 4 uses the BT.1886 transfer: a pure 2.4 gamma.)
+        "rec2020" => mul(&TO_REC2020,xyz()).map(|v| v.signum()*v.abs().powf(1.0/2.4)),
         _ => return None,
     })
 }
@@ -208,12 +206,7 @@ pub(crate) fn predefined_linear(space: &str, v: Rgb) -> Option<Rgb> {
         ),
         "rec2020" => rgb_space(
             &REC2020_TO_XYZ65,
-            &|x: f64| {
-                let (a, b) = (1.09929682680944, 0.018053968510807);
-                let s = x.signum();
-                let x = x.abs();
-                s * if x < b * 4.5 { x / 4.5 } else { ((x + a - 1.0) / a).powf(1.0 / 0.45) }
-            },
+            &|x: f64| x.signum() * x.abs().powf(2.4),
         ),
         "prophoto-rgb" => {
             let d = |x: f64| {
@@ -233,8 +226,26 @@ pub(crate) fn predefined_linear(space: &str, v: Rgb) -> Option<Rgb> {
     })
 }
 
-/// System colors (CSS Color 4 §6.2) as rendered by Blink in light mode;
-/// the deprecated ones (§6.3) are the same as their replacements.
+thread_local! {
+    /// The used color scheme of the element being styled is dark.
+    static DARK_SCHEME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set whether the element being styled uses a dark color scheme (system
+/// colors and `light-dark()` resolve to their dark values); returns the
+/// previous setting.
+pub fn set_dark_scheme(dark: bool) -> bool {
+    DARK_SCHEME.with(|d| d.replace(dark))
+}
+
+/// The element being styled uses a dark color scheme.
+pub fn dark_scheme() -> bool {
+    DARK_SCHEME.with(|d| d.get())
+}
+
+/// System colors (CSS Color 4 §6.2) as rendered by Blink in the light or
+/// (while styling an element whose used color scheme is dark) dark
+/// scheme; the deprecated ones (§6.3) are the same as their replacements.
 pub fn system_color(name: &str) -> Option<Color> {
     let name = match name {
         "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedshadow" | "threedlightshadow" | "threedhighlight" | "windowframe" => "buttonborder",
@@ -244,6 +255,21 @@ pub fn system_color(name: &str) -> Option<Color> {
         "inactivecaptiontext" => "graytext",
         n => n,
     };
+    if dark_scheme() {
+        let dark = match name {
+            "canvas" => Some(Color::rgb(18, 18, 18)),
+            "canvastext" | "fieldtext" | "buttontext" | "highlighttext" | "selecteditemtext" => Some(Color::rgb(255, 255, 255)),
+            "field" => Some(Color::rgb(59, 59, 59)),
+            "linktext" => Some(Color::rgb(158, 158, 255)),
+            "visitedtext" => Some(Color::rgb(208, 173, 240)),
+            "activetext" => Some(Color::rgb(255, 158, 158)),
+            "buttonface" | "buttonborder" => Some(Color::rgb(107, 107, 107)),
+            "graytext" => Some(Color::rgb(142, 142, 142)),
+            "highlight" | "selecteditem" => Some(Color::rgb(99, 99, 99)),
+            _ => None,
+        };
+        if dark.is_some() { return dark; }
+    }
     Some(match name {
         "canvas" | "field" => Color::rgb(255, 255, 255),
         "canvastext" | "fieldtext" | "buttontext" | "highlighttext" | "selecteditemtext" | "marktext" => Color::rgb(0, 0, 0),

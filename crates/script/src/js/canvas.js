@@ -74,6 +74,41 @@
     }
     return e;
   }
+  // On a display-p3 canvas, colors are stored in Display P3 (gamut mapped
+  // into it); the serialization stays the CSS one.
+  const p3Cache = new Map();
+  function parseColorFor(ctx, v) {
+    const noContext = !ctx[S].el;
+    const e = parseColorCached(v, noContext);
+    if (!e || ctx[S].attrs.colorSpace !== 'display-p3') return e;
+    const key = (noContext ? '\u0001' : '') + String(v);
+    let p = p3Cache.get(key);
+    if (p === undefined) {
+      const c = N.canvasColor(String(v).trim(), noContext, 'display-p3');
+      p = c ? [e[0], Object.freeze(c)] : e;
+      if (p3Cache.size >= 512) p3Cache.clear();
+      p3Cache.set(key, p);
+    }
+    return p;
+  }
+  // Display P3 <-> sRGB pixels (gamma-encoded bytes, per-channel clip).
+  function convertPixels(data, from, to) {
+    if (from === to) return data;
+    const dec = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+    const enc = (v) => { v = Math.min(1, Math.max(0, v)); return Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055)); };
+    const M = from === 'display-p3'
+      ? [1.2249401762805598, -0.22494017628055996, 0, -0.04205695470968816, 1.0420569547096882, 0, -0.019637554590334432, -0.07863604555063189, 1.0982736001409663]
+      : [0.8224619687143623, 0.17753803128563775, 0, 0.033194198850267, 0.966805801149733, 0, 0.017082630893670987, 0.07239744066396346, 0.9105199284423656];
+    const out = new Uint8ClampedArray(data.length);
+    for (let i = 0; i < data.length; i += 4) {
+      const r = dec(data[i]), gg = dec(data[i + 1]), b = dec(data[i + 2]);
+      out[i] = enc(M[0] * r + M[1] * gg + M[2] * b);
+      out[i + 1] = enc(M[3] * r + M[4] * gg + M[5] * b);
+      out[i + 2] = enc(M[6] * r + M[7] * gg + M[8] * b);
+      out[i + 3] = data[i + 3];
+    }
+    return out;
+  }
   function serializeColor(c) {
     const hex = (v) => v.toString(16).padStart(2, '0');
     return c[3] === 1 ? `#${hex(c[0])}${hex(c[1])}${hex(c[2])}` : `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${+c[3].toFixed(3)})`;
@@ -522,7 +557,10 @@
       if (!sw || !sh) throw domError(`Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${!sw ? 'width' : 'height'} is 0.`, 'IndexSizeError');
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
-      return new ImageData(new Uint8ClampedArray(N.canvasGetImageData(surf(this).id, sx, sy, sw, sh)), sw, sh, settings);
+      const space = this[S].attrs.colorSpace === 'display-p3' ? 'display-p3' : 'srgb';
+      const want = settings && settings.colorSpace === 'display-p3' ? 'display-p3' : settings && settings.colorSpace === 'srgb' ? 'srgb' : space;
+      const data = convertPixels(new Uint8ClampedArray(N.canvasGetImageData(surf(this).id, sx, sy, sw, sh)), space, want);
+      return new ImageData(data, sw, sh, { ...(settings || {}), colorSpace: want });
     }
     putImageData(img, dx, dy, dirtyX = 0, dirtyY = 0, dirtyW = img.width, dirtyH = img.height) {
       if (!(img instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
@@ -634,7 +672,7 @@
         if (k === 'shadowBlur') { v = +v; if (v >= 0 && isFinite(v)) st[k] = v; return; }
         if (k === 'lineDashOffset' || k === 'shadowOffsetX' || k === 'shadowOffsetY') { v = +v; if (isFinite(v)) st[k] = v; return; }
         if (k === 'imageSmoothingEnabled') { st[k] = !!v; return; }
-        if (k === 'shadowColor') { const e = parseColorCached(v, !this[S].el); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
+        if (k === 'shadowColor') { const e = parseColorFor(this, v); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
         if (k === 'font') { v = String(v).trim(); if (N.canvasValidFont(v)) st[k] = v; return; }
         st[k] = String(v);
       },
@@ -647,7 +685,7 @@
       set(v) {
         const st = this[S].state;
         if (v instanceof CanvasGradient || v instanceof CanvasPattern) { st[k] = v; return; }
-        const e = parseColorCached(v, !this[S].el);
+        const e = parseColorFor(this, v);
         if (e) { st[k] = e[0]; st[slot] = e[1]; }
       },
       configurable: true, enumerable: true,
