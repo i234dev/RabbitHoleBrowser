@@ -25,12 +25,12 @@ Reddit (infinite scroll), BBC, Hacker News, the Svelte playground (WebAssembly
 bundler in a Worker) and Speedometer 3.1 end to end. Everything below is our own
 code unless noted in [Dependencies](#dependencies).
 
-The JavaScript JIT is **on by default** on x86-64 (Windows and Linux) since
-0.1.21; `--jit=off` or `RABBITHOLE_JIT=off` selects the interpreter. In a
-paired Speedometer 3.1 run on 17 November 2026 it was faster in 10 of 10 blocks,
-median 1.020× ([record](docs/benchmarks/speedometer-2026-11-17-jit-default.md)).
-Version 0.2.56 adds a native baseline JIT for AArch64, including Apple silicon.
-See the [JIT design and status](docs/jit-design.md).
+The JavaScript JIT is **on by default** in desktop builds with a supported
+native backend. Version 0.2.56 adds the AArch64 baseline compiler, including
+Apple silicon. `--jit=off` or `RABBITHOLE_JIT=off` selects the interpreter.
+In a paired Speedometer 3.1 run on x86-64 on 17 November 2026, the JIT was
+faster in 10 of 10 blocks, with a median of 1.020×.
+[Measurement](docs/benchmarks/speedometer-2026-11-17-jit-default.md) · [JIT design](docs/jit-design.md)
 
 Version 0.2.56 also adds keyboard scrolling, improves grid and orthogonal layout,
 and narrows restyles after changes to selectors and web fonts. Stylesheets and
@@ -49,7 +49,9 @@ match a full recomputation on 12 public sites while hovering and scrolling
 scroll anchoring keeps visible content in place while content above it
 loads, consent dialogs with backdrop filters no longer move while scrolling,
 and the script time limit is also checked in loops of native callbacks.
-Speedometer 3.1 0.997× ([record](docs/benchmarks/stability-2026-11-29-v0.2.55.md)).
+The Dell integration snapshot measured 0.997× versus 0.2.54. The published
+revisions measured 0.9968× in the controlled interpreter comparison on the
+MacBook Air M5. [Dell record](docs/benchmarks/stability-2026-11-29-v0.2.55.md) · [Published 0.2.55 release and Mac result](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.55)
 
 Version 0.2.54 passes 16,844 of 19,627 CSS reftests (85.8 %, from 16,578):
 inline elements with opacity, inline margins, root backgrounds, outlines,
@@ -389,8 +391,8 @@ reports agent-task results supplied by the project owner for v0.1.15 on
   interpreter with hidden classes and inline caches, 8-byte NaN-boxed values,
   size-class allocator, mark-and-sweep GC, ES2025 language and standard library
   (including `SharedArrayBuffer`/`Atomics` across threads) and ECMA-402 `Intl`,
-  ES modules, own regular expression engine, and a baseline x86-64 JIT with
-  loop OSR (on by default on x86-64; `--jit=off` disables it).
+  ES modules, own regular expression engine, and a baseline JIT with loop
+  OSR on x86-64 and AArch64. `--jit=off` selects the interpreter.
 - Own WebAssembly engine (`crates/wasm`): validator, interpreter and a
   baseline x86-64 compiler; the `WebAssembly` JS API in pages and workers.
 - Web platform (`crates/script`): the full WebIDL surface of DOM, HTML, CSSOM,
@@ -463,9 +465,9 @@ reports agent-task results supplied by the project owner for v0.1.15 on
   tracks and interoperability with other browsers' media are not available;
   `getUserMedia` reports `NotSupportedError`.
 - No Temporal API; Intl is partial.
-- The JIT gains about 2 % on Speedometer as a whole: most browser time is in
-  layout, memory management, painting and DOM work, not in the JS interpreter.
-  macOS on Apple silicon has no native JIT backend.
+- The historical x86-64 Speedometer run measured a 2.0 % JIT gain across
+  the whole browser workload, which also includes layout, painting, memory
+  management and DOM work. [Measurement](docs/benchmarks/speedometer-2026-11-17-jit-default.md)
 - A same-machine Speedometer comparison with Chrome has not been measured.
   The recorded scores cover the documented headless setup (eight runs per
   mode, three iterations per run).

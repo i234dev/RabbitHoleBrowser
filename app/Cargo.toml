@@ -17,8 +17,7 @@ path = "tests/jit_cli.rs"
 required-features = ["jit"]
 
 [features]
-# The baseline JavaScript compiler is built in, and off at run time
-# unless --jit=on / RABBITHOLE_JIT=on.
+# The baseline JavaScript compiler is enabled by default on supported targets.
 default = ["jit"]
 jit = ["rabbithole-js/jit", "rabbithole-engine/jit", "rabbithole-agent/jit"]
 
