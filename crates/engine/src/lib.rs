@@ -1378,6 +1378,41 @@ impl Engine {
         page.incr.visited_key = Some(key);
     }
 
+    /// Fetch the ICC profiles of the sheets' `@color-profile` rules that
+    /// were not fetched yet (CSS Color 5 §9), like web fonts: `color(--name
+    /// ...)` is invalid until its profile has arrived. True when a usable
+    /// profile was added (styles must be computed again).
+    pub(crate) fn load_color_profiles(&self, page: &Page, env: &MediaEnv) -> bool {
+        if !self.loader.load_fonts {
+            return false;
+        }
+        let base = page.base_url.to_string();
+        let state = MatchState::default();
+        let opts = StyleOptions { state: &state, resolve_url: &|b, raw| resolve_url(b, raw), document_base: &base };
+        let mut urls: Vec<Url> = Vec::new();
+        for (_, u) in rabbithole_style::color_profile::collect(&page.sheets, env, &opts) {
+            if !rabbithole_style::color_profile::is_registered(&u) {
+                if let Some(u) = Url::parse_absolute(&u) {
+                    if !urls.contains(&u) {
+                        urls.push(u);
+                    }
+                }
+            }
+        }
+        if urls.is_empty() {
+            return false;
+        }
+        let mut fetcher = self.loader.fetcher.clone();
+        fetcher.max_body = 4 * 1024 * 1024;
+        let results = fetcher.fetch_many_for(&urls, 4, Destination::Style, Some(&page.url));
+        let mut added = false;
+        for (u, r) in urls.iter().zip(results) {
+            let body = r.ok().filter(|resp| resp.status == 0 || (200..300).contains(&resp.status)).map(|resp| resp.body);
+            added |= rabbithole_style::color_profile::register(&u.to_string(), body.as_deref());
+        }
+        added
+    }
+
     /// Fonts of `@font-face` rules that appeared after the page loaded
     /// (inserted style sheets, CSSOM edits) load like the initial ones.
     pub(crate) fn load_added_fonts(&self, page: &mut Page, uses_unloaded: bool) {
@@ -2296,6 +2331,10 @@ fn rebase_rules(rules: Vec<Rule>, base: &str) -> Vec<Rule> {
             Rule::FontFace(mut d) => {
                 rewrite(&mut d, base);
                 Rule::FontFace(d)
+            }
+            Rule::ColorProfile { name, mut declarations } => {
+                rewrite(&mut declarations, base);
+                Rule::ColorProfile { name, declarations }
             }
             other => other,
         })

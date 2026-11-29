@@ -101,6 +101,9 @@ pub enum Rule {
     },
     /// `@font-face { ... }` descriptors (font-family, src, font-weight, ...).
     FontFace(Vec<Declaration>),
+    /// `@color-profile <name> { ... }` descriptors (`src`, ...); the name
+    /// is a dashed ident (`device-cmyk` is not supported).
+    ColorProfile { name: String, declarations: Vec<Declaration> },
     PositionTry { name: String, declarations: Vec<Declaration> },
     /// `@font-feature-values <family>#` (CSS Fonts 4 §6.9.1): for each
     /// family, (block kind such as `styleset`, value name, numbers).
@@ -309,7 +312,7 @@ impl Stylesheet {
                             walk(rules, env, out);
                         }
                     }
-                    Rule::Import { .. } | Rule::PositionTry { .. } | Rule::FontFace(_) | Rule::Keyframes { .. } | Rule::FontFeatureValues { .. } => {}
+                    Rule::Import { .. } | Rule::PositionTry { .. } | Rule::FontFace(_) | Rule::ColorProfile { .. } | Rule::Keyframes { .. } | Rule::FontFeatureValues { .. } => {}
                 }
             }
         }
@@ -323,6 +326,22 @@ impl Stylesheet {
             for r in rules {
                 match r {
                     Rule::FontFeatureValues { families, values } => out.push((families, values)),
+                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, out),
+                    Rule::Supports { matches: true, rules } => walk(rules, env, out),
+                    _ => {}
+                }
+            }
+        }
+        walk(&self.rules, env, out);
+    }
+
+    /// All `@color-profile` rules (inside active media blocks too):
+    /// (name, descriptors).
+    pub fn color_profiles<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+        fn walk<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+            for r in rules {
+                match r {
+                    Rule::ColorProfile { name, declarations } => out.push((name, declarations)),
                     Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, out),
                     Rule::Supports { matches: true, rules } => walk(rules, env, out),
                     _ => {}
@@ -623,6 +642,15 @@ impl<'a> Parser<'a> {
                                         let mut declarations = self.subparser(inner).parse_declarations();
                                         declarations.retain(|d| !d.important && position_try::DESCRIPTORS.contains(&d.name.as_str()));
                                         rules.push(Rule::PositionTry { name: name.to_string(), declarations });
+                                    }
+                                }
+                                "color-profile" if parent.is_none() => {
+                                    let names: Vec<&Token> = prelude.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                                    if let [Token::Ident(name)] = names.as_slice() {
+                                        if name.starts_with("--") {
+                                            let declarations = self.subparser(inner).parse_declarations();
+                                            rules.push(Rule::ColorProfile { name: name.clone(), declarations });
+                                        }
                                     }
                                 }
                                 "font-face" if parent.is_none() => {

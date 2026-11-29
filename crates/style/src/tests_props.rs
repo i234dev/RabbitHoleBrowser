@@ -1218,3 +1218,26 @@ fn overflow_anchor_is_a_reset_property() {
     assert!(style_of(&doc, &tree, "section").overflow_anchor_none);
     assert!(!one("overflow-anchor: auto").overflow_anchor_none);
 }
+
+#[test]
+fn color_profile_colors_convert_once_loaded() {
+    // sRGB with its red and green colorants swapped (the colorants of the
+    // standard sRGB profile, adapted to D50) and sRGB's parametric curve.
+    let mut para = b"para\0\0\0\0\0\x03\0\0".to_vec();
+    for v in [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] {
+        para.extend(((v * 65536.0f64).round() as i32).to_be_bytes());
+    }
+    let icc = crate::color_profile::tests::profile([[0.3851, 0.7169, 0.0971], [0.4361, 0.2225, 0.0139], [0.1431, 0.0606, 0.7141]], &para);
+    let doc = rabbithole_html::parse("<p>x</p>");
+    let css = "@color-profile --swapped { src: url(swapped-test.icc) } p { color: red; color: color(--swapped 0.6 0 0) }";
+    let state = MatchState::default();
+    let resolve = |_: &str, raw: &str| -> Option<String> { Some(format!("https://example.com/{raw}")) };
+    let opts = StyleOptions { state: &state, resolve_url: &resolve, document_base: "https://example.com/page" };
+    let t = style_tree_with(&doc, &[parse_stylesheet(css)], &env(), &opts);
+    assert_eq!(t.color_profiles, vec![("--swapped".to_string(), "https://example.com/swapped-test.icc".to_string())]);
+    assert_eq!(style_of(&doc, &t, "p").color, rabbithole_gfx::Color::rgb(255, 0, 0), "invalid until the profile is loaded");
+    assert!(crate::color_profile::register("https://example.com/swapped-test.icc", Some(&icc)));
+    let t = style_tree_with(&doc, &[parse_stylesheet(css)], &env(), &opts);
+    let c = style_of(&doc, &t, "p").color;
+    assert!(c.r == 0 && c.b == 0 && (152..=154).contains(&c.g), "{c:?}");
+}
