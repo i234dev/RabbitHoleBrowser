@@ -6,7 +6,7 @@ dir css/css-backgrounds 637 718
 dir css/css-borders 42 123
 dir css/css-box 42 42
 dir css/css-cascade 41 51
-dir css/css-color 310 311
+dir css/css-color 311 311
 dir css/css-conditional 157 172
 dir css/css-contain 342 435
 dir css/css-display 179 223
@@ -619,7 +619,6 @@ fail css/css-cascade/scope-part.html
 fail css/css-cascade/scope-pseudo-element.html
 fail css/css-cascade/scope-shadow-sharing.html
 fail css/css-cascade/scope-visited.html
-fail css/css-color/clip-opacity-out-of-flow.html
 fail css/css-conditional/at-media-002.html
 fail css/css-conditional/at-media-content-003.html
 fail css/css-conditional/at-supports-content-003.html
