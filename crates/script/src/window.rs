@@ -1045,7 +1045,14 @@ fn win_origin(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
 }
 
 fn win_is_secure(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(crate::service_worker::trustworthy(&current_url())))
+    let url = current_url();
+    // about:blank and about:srcdoc documents are as secure as the origin
+    // they inherit from their creator.
+    if url.scheme == "about" && matches!(url.pathname().as_str(), "blank" | "srcdoc") {
+        let origin = with_env(|env| env.security_origin());
+        return Ok(Value::Bool(Url::parse_absolute(&origin).is_some_and(|o| crate::service_worker::trustworthy(&o))));
+    }
+    Ok(Value::Bool(crate::service_worker::trustworthy(&url)))
 }
 
 fn win_structured_clone(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {

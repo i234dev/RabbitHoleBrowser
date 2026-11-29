@@ -273,6 +273,9 @@ pub enum FrameCall {
     /// Call the frame's global function `name` with the arguments (a
     /// structured clone, serialized).
     CallGlobal { name: String, args: String },
+    /// Script elements the parent inserted into the frame's document:
+    /// they run in the frame's realm, in tree order.
+    RunScripts { nodes: Vec<NodeId> },
 }
 
 /// A dynamic markup insertion call on a frame's document.

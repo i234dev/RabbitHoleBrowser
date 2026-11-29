@@ -627,6 +627,17 @@ pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: Nod
         if is_connected(parent) {
             after_insert_connected(realm, &inserted)?;
         }
+    } else if parent.doc & FRAME_DOC != 0 && is_connected(parent) {
+        // Scripts inserted into a same-origin frame's document run there.
+        let scripts: Vec<NodeId> = with_doc(parent.doc, |doc| {
+            inserted.iter().flat_map(|n| doc.shadow_including_descendants(n.node)).filter(|&d| doc.is_element(d, "script")).collect()
+        });
+        if !scripts.is_empty() {
+            let frame = (parent.doc & !FRAME_DOC) as u64;
+            if let Some(crate::FrameReply::Error(m)) = crate::frames::call_frame(frame, crate::FrameCall::RunScripts { nodes: scripts }) {
+                crate::host::log("error", &format!("Uncaught {m}"));
+            }
+        }
     }
     crate::shadow::flush(realm);
     Ok(())
