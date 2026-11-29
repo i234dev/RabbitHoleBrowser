@@ -2740,7 +2740,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.outline_auto = from.outline_auto;
         }
         "outline-color" => to.outline_color = from.outline_color,
-        "outline-offset" => to.outline_offset = from.outline_offset,
+        "outline-offset" => {
+            to.outline_offset = from.outline_offset;
+            to.outline_offset_inset = from.outline_offset_inset;
+        }
         "box-decoration-break" | "-webkit-box-decoration-break" => to.box_decoration_clone = from.box_decoration_clone,
         "text-overflow" => to.text_overflow = from.text_overflow.clone(),
         "word-break" => to.word_break = from.word_break,

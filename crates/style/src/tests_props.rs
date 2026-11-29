@@ -1241,3 +1241,12 @@ fn color_profile_colors_convert_once_loaded() {
     let c = style_of(&doc, &t, "p").color;
     assert!(c.r == 0 && c.b == 0 && (152..=154).contains(&c.g), "{c:?}");
 }
+
+#[test]
+fn outline_offset_inset_is_minus_the_outline_width() {
+    let s = one("outline: 5px solid; outline-offset: inset");
+    assert!(s.outline_offset_inset);
+    assert_eq!(s.used_outline_offset(), -5.0);
+    let s = one("outline: 5px solid; outline-offset: inset; outline-offset: 2px");
+    assert_eq!(s.used_outline_offset(), 2.0);
+}

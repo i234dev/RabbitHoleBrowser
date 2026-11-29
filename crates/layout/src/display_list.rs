@@ -2079,7 +2079,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             return;
         }
         let w = s.outline_width;
-        let off = s.outline_offset;
+        let off = s.used_outline_offset();
         let r = outline_rect(b.rect, w, off);
         if !self.visible(&r) {
             return;
@@ -2467,7 +2467,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     continue;
                 }
                 let w = style.outline_width;
-                let r = outline_rect(f.rect, w, style.outline_offset);
+                let r = outline_rect(f.rect, w, style.used_outline_offset());
                 if !self.visible(&r) {
                     continue;
                 }
