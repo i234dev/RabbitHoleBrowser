@@ -557,6 +557,10 @@
   // `src` changes, <source> insertion and removal from the document reach
   // us through the native mutation hook.
   N.mediaSetMutationHook(function (el, what) {
+    // A media element of another realm of the agent (moved into one of this
+    // realm's documents) keeps its state, and its media element algorithms,
+    // in its own realm.
+    if (N.realmGlobalOf(el) !== g) return;
     const s = st(el);
     if (what === 'src') {
       if (el.hasAttribute('src') || s.networkState !== NETWORK_EMPTY) loadAlgorithm(el);
