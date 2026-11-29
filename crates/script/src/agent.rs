@@ -45,6 +45,7 @@ impl Agent {
         let r = agent.realm_mut();
         r.host_data = Some(Box::new(AgentTable::default()));
         r.on_realm_switch = Some(on_realm_switch);
+        r.foreign_native = Some(around_foreign_native);
         agent
     }
 
@@ -175,6 +176,35 @@ fn on_realm_switch(realm: &mut Realm) {
     let now = Active { serial: e.serial, frame: e.frame, agent: me };
     crate::host::replace_active_state(e.state.clone());
     ACTIVE.with(|a| a.set(now));
+}
+
+/// `Realm::foreign_native`: a native of another realm than its caller's
+/// runs (a parent script calling a frame document's methods, or the other
+/// way around). Its frame's environment is set up once around the whole
+/// call, so the natives it runs in turn (listeners dispatching into the
+/// frame's DOM) find it on the stack instead of asking the engine each
+/// time.
+fn around_foreign_native(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> rabbithole_js::JsResult<Value>) -> rabbithole_js::JsResult<Value> {
+    let now = active();
+    if now.agent != realm as *const Realm || crate::env::env_on_stack(now.serial) {
+        return call(realm);
+    }
+    let ptr = realm as *mut Realm;
+    let mut out = None;
+    crate::env::with_top_env(|outer| {
+        outer.with_frame_env(now.frame, now.serial, &mut |env| {
+            let _g = crate::env::EnvGuard::enter(env, now.serial);
+            // SAFETY: the interpreter that called this hook, suspended
+            // until `call` returns (no other borrow of it is used meanwhile).
+            out = Some(call(unsafe { &mut *ptr }));
+        })
+    });
+    match out {
+        Some(r) => r,
+        // The frame's document is gone (or not reachable): natives fall
+        // back to `with_env`'s own lookup.
+        None => call(realm),
+    }
 }
 
 /// Is `serial` the realm of an attached document in the running agent?

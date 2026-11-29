@@ -263,7 +263,11 @@ impl Realm {
         // catchable JS error here instead of unwinding through the
         // interpreter and killing the thread.
         let mark = self.stack_mark();
-        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(self, this, args))) {
+        let foreign = if frealm != caller_realm { self.foreign_native } else { None };
+        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match foreign {
+            Some(hook) => hook(self, &mut |r| func(r, this.clone(), args)),
+            None => func(self, this, args),
+        })) {
             Ok(r) => r,
             Err(payload) => Err(self.recover_from_panic(&*payload, &mark, id)),
         };
