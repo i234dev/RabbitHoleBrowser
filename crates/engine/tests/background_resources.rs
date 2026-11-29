@@ -121,18 +121,28 @@ fn idle_same_origin_frame_paints_images_and_dispatches_events() {
         r#"<!doctype html><body style="margin:0">
         <img src="/warm.png" style="position:absolute;left:120px">
         <iframe id="frame" style="display:block;border:0;width:100px;height:60px" srcdoc="
-          <body style='margin:0'>
-          <script>
+          <body style='margin:0'><script>
           var events = [];
-          function addImage(name) {
+          function addCachedImage() {
               const image = document.createElement('img');
               image.style.display = 'block';
-              image.onload = () => events.push(name + ':load');
-              image.onerror = () => events.push(name + ':error');
-              image.src = '/' + name + '.png';
+              image.onload = () => events.push('warm:load');
+              image.onerror = () => events.push('warm:error');
+              image.src = '/warm.png';
               document.body.appendChild(image);
           }
-          </script>"></iframe>"#,
+          </script>"></iframe>
+        <script>
+        function addImage(name) {
+            const doc = f.document;
+            const image = doc.createElement('img');
+            image.style.display = 'block';
+            image.setAttribute('onload', `events.push('${name}:load')`);
+            image.setAttribute('onerror', `events.push('${name}:error')`);
+            image.setAttribute('src', '/' + name + '.png');
+            doc.body.appendChild(image);
+        }
+        </script>"#,
         Url::parse(&origin).unwrap(),
         Viewport { width: 160.0, height: 80.0 },
     );
@@ -147,13 +157,14 @@ fn idle_same_origin_frame_paints_images_and_dispatches_events() {
     // The top-level document has primed the cache. A new image in the
     // idle frame must still receive its load event.
     assert_eq!(pixel(&page, 125, 5), 0xff0000);
-    eval(&engine, &mut page, "var f = document.getElementById('frame').contentWindow; f.addImage('warm'); ''");
+    eval(&engine, &mut page, "var f = document.getElementById('frame').contentWindow; f.addCachedImage(); ''");
     assert_eq!(in_flight(&page), 0);
     run_until(&engine, &mut page, |p| p.next_script_due().is_none());
     assert_eq!(eval(&engine, &mut page, "f.events.join()"), "warm:load");
     assert_eq!(pixel(&page, 5, 5), 0xff0000);
 
-    eval(&engine, &mut page, "f.addImage('late'); f.addImage('broken'); ''");
+    // The parent can also create images directly in the child document.
+    eval(&engine, &mut page, "addImage('late'); addImage('broken'); ''");
     std::thread::sleep(Duration::from_millis(30));
     engine.tick(&mut page);
     assert_eq!(in_flight(&page), 2);
