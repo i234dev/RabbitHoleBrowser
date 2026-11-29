@@ -1205,6 +1205,8 @@ fn hover_restyles_only_elements_with_the_subject_feature() {
         .grid:hover .card:hover #only { border: 1px solid }
         .card:focus-within .title { text-decoration: underline }
         .box:hover * { letter-spacing: 1px }
+        .card:hover [class*="adg"] { outline: 1px solid }
+        .card:hover [data-x="1"] { word-spacing: 2px }
         .card .title { display: block }
         </style></head><body><div class="grid" id="g">"#,
     );
@@ -1280,4 +1282,39 @@ fn structural_flips_restyle_only_elements_with_the_subject_feature() {
     let first = page.doc.child_elements(m).next().unwrap();
     page.doc.detach(first);
     check(&engine, &mut page, "first section removed");
+}
+
+/// A `:hover` inside a `:has()` argument, on a compound other than its
+/// last, checks the possible `:has()` subjects below the hovered element
+/// instead of restyling its whole subtree.
+#[test]
+fn hover_inside_has_checks_only_possible_subjects() {
+    let mut html = String::from(
+        r#"<html><head><style>
+        .row:has(.cell:hover .icon) { background: yellow }
+        .list:has(> .row:hover) .count { color: red }
+        li:has(+ li:hover) { margin-left: 2px }
+        .row:hover .icon { color: blue }
+        </style></head><body><div class="list" id="list"><span class="count">n</span>"#,
+    );
+    for i in 0..80 {
+        html.push_str(&format!("<div class=\"row\" id=\"r{i}\"><span class=\"cell\" id=\"c{i}\"><i class=\"icon\">*</i><b>t</b></span><p>Row {i} <em>text</em></p></div>"));
+    }
+    html.push_str("<ul><li id=\"a\">a</li><li id=\"b\">b</li></ul></div></body></html>");
+    let (engine, mut page) = load(&html);
+    let mut costs = Vec::new();
+    for t in ["c3", "c4", "r10", "c79", "b", "a", "c0"] {
+        let n = id(&page, t);
+        let before = page.incr.stats.clone();
+        engine.set_hover(&mut page, Some(n));
+        check(&engine, &mut page, &format!("hover {t}"));
+        costs.push(page.incr.stats.elements_restyled - before.elements_restyled);
+    }
+    let body = page.doc.body().unwrap();
+    engine.set_hover(&mut page, Some(body));
+    check(&engine, &mut page, "hover body");
+    engine.set_hover(&mut page, None);
+    check(&engine, &mut page, "hover none");
+    // (The first move hovers the list from nothing: its rows are checked.)
+    assert!(costs.iter().skip(1).all(|&c| c < 120), "restyled per hover move: {costs:?}");
 }
