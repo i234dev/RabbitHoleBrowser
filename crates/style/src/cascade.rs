@@ -2764,6 +2764,13 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "content-visibility" => to.content_visibility_hidden = from.content_visibility_hidden,
         "overflow-anchor" => to.overflow_anchor_none = from.overflow_anchor_none,
+        "overscroll-behavior" => {
+            to.overscroll_x = from.overscroll_x;
+            to.overscroll_y = from.overscroll_y;
+        }
+        "overscroll-behavior-x" | "overscroll-behavior-inline" => to.overscroll_x = from.overscroll_x,
+        "overscroll-behavior-y" | "overscroll-behavior-block" => to.overscroll_y = from.overscroll_y,
+        "scroll-behavior" => to.scroll_smooth = from.scroll_smooth,
         "margin-trim" => to.margin_trim = from.margin_trim,
         "container-type" | "container" | "container-name" => {
             if prop != "container-name" {
