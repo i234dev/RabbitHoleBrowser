@@ -2185,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-android"
-version = "0.2.53"
+version = "0.2.55"
 dependencies = [
  "android_logger",
  "dirs",
