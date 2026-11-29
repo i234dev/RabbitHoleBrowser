@@ -411,7 +411,8 @@ enum Val {
     Cw(rabbithole_style::color_model::Abs),
     L(Length),
     T(Vec<TransformOp>),
-    V(Visibility),
+    /// `visibility`, and whether it is `collapse` (then `Hidden`).
+    V(Visibility, bool),
     Fl(Vec<FilterOp>),
     Cp(Option<std::sync::Arc<ClipPath>>, bool),
     /// `column-count` (`None` = `auto`, discrete).
@@ -464,7 +465,7 @@ fn get(s: &ComputedStyle, p: Prop) -> Val {
         Translate => Val::T(s.transform3d.as_ref().and_then(|t| t.translate.clone()).into_iter().collect()),
         Rotate => Val::T(s.transform3d.as_ref().and_then(|t| t.rotate.clone()).into_iter().collect()),
         Scale => Val::T(s.transform3d.as_ref().and_then(|t| t.scale.clone()).into_iter().collect()),
-        Visibility => Val::V(s.visibility),
+        Visibility => Val::V(s.visibility, s.visibility_collapse),
         LetterSpacing => Val::F(s.letter_spacing),
         FontSize => Val::F(s.font_size),
         Filter => Val::Fl(s.filters.clone()),
@@ -670,7 +671,10 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 }
             }
         }
-        (Visibility, Val::V(v)) => s.visibility = *v,
+        (Visibility, Val::V(v, collapse)) => {
+            s.visibility = *v;
+            s.visibility_collapse = *collapse && *v == rabbithole_style::Visibility::Hidden;
+        }
         (LetterSpacing, Val::F(f)) => s.letter_spacing = *f,
         (FontSize, Val::F(f)) => {
             s.font_size = f.max(0.0);
@@ -1408,15 +1412,19 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Some(c) => Val::Cp(Some(std::sync::Arc::new(c)), *a_at || *b_at),
             None => discrete(),
         },
-        (Val::V(x), Val::V(y)) => {
+        (Val::V(x, xc), Val::V(y, yc)) => {
+            // Visible in between when either end is visible; `hidden` and
+            // `collapse` otherwise swap discretely.
             if t <= 0.0 {
-                Val::V(*x)
+                Val::V(*x, *xc)
             } else if t >= 1.0 {
-                Val::V(*y)
+                Val::V(*y, *yc)
             } else if *x == Visibility::Visible || *y == Visibility::Visible {
-                Val::V(Visibility::Visible)
+                Val::V(Visibility::Visible, false)
+            } else if t < 0.5 {
+                Val::V(*x, *xc)
             } else {
-                Val::V(*y)
+                Val::V(*y, *yc)
             }
         }
         _ => discrete(),
@@ -2555,7 +2563,10 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
 /// Can `a` and `b` be interpolated (not just swapped at 50%)?
 fn interpolable(a: &Val, b: &Val) -> bool {
     match (a, b) {
-        (Val::F(_), Val::F(_)) | (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) | (Val::V(_), Val::V(_)) => true,
+        // (`visibility` interpolates when one end is visible; `hidden` and
+        // `collapse` are discrete.)
+        (Val::V(x, _), Val::V(y, _)) => *x == rabbithole_style::Visibility::Visible || *y == rabbithole_style::Visibility::Visible,
+        (Val::F(_), Val::F(_)) | (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) => true,
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
@@ -2726,7 +2737,9 @@ mod tests {
         assert_eq!(interpolate(&Val::L(Length::Auto), &Val::L(Length::Px(100.0)), 0.4), Val::L(Length::Auto));
         let t = interpolate(&Val::T(vec![]), &Val::T(vec![TransformOp::Rotate(1.0)]), 0.5);
         assert_eq!(t, Val::T(vec![TransformOp::Rotate(0.5)]));
-        assert_eq!(interpolate(&Val::V(Visibility::Visible), &Val::V(Visibility::Hidden), 0.9), Val::V(Visibility::Visible));
+        assert_eq!(interpolate(&Val::V(Visibility::Visible, false), &Val::V(Visibility::Hidden, false), 0.9), Val::V(Visibility::Visible, false));
+        assert_eq!(interpolate(&Val::V(Visibility::Hidden, true), &Val::V(Visibility::Visible, false), 0.1), Val::V(Visibility::Visible, false));
+        assert_eq!(interpolate(&Val::V(Visibility::Hidden, true), &Val::V(Visibility::Hidden, false), 0.4), Val::V(Visibility::Hidden, true));
         // Mixed units interpolate through calc().
         let t = interpolate(&Val::T(vec![TransformOp::Translate(Length::Px(50.0), Length::Px(0.0))]), &Val::T(vec![TransformOp::Translate(Length::Percent(50.0), Length::Px(0.0))]), 0.5);
         assert_eq!(t, Val::T(vec![TransformOp::Translate(Length::Calc(25.0, 25.0), Length::Px(0.0))]));

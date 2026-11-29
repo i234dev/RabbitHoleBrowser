@@ -1,5 +1,5 @@
 # WPT reftest baseline: per-directory pass/total, then failing tests.
-dir css/CSS2 5879 6232
+dir css/CSS2 5887 6232
 dir css/compositing 36 60
 dir css/css-align 37 64
 dir css/css-backgrounds 637 718
@@ -24,7 +24,7 @@ dir css/css-text-decor 286 339
 dir css/css-transforms 756 794
 dir css/css-ui 927 962
 dir css/css-values 120 192
-dir css/css-writing-modes 1037 1162
+dir css/css-writing-modes 1038 1162
 dir css/filter-effects 285 370
 dir css/selectors 229 229
 fail css/CSS2/abspos/abspos-containing-block-initial-004a.xht
@@ -271,14 +271,6 @@ fail css/CSS2/positioning/absolute-replaced-height-013.xht
 fail css/CSS2/positioning/absolute-replaced-height-020.xht
 fail css/CSS2/positioning/absolute-replaced-height-027.xht
 fail css/CSS2/positioning/absolute-replaced-height-034.xht
-fail css/CSS2/positioning/absolute-replaced-width-027.xht
-fail css/CSS2/positioning/absolute-replaced-width-034.xht
-fail css/CSS2/positioning/absolute-replaced-width-041.xht
-fail css/CSS2/positioning/absolute-replaced-width-048.xht
-fail css/CSS2/positioning/absolute-replaced-width-055.xht
-fail css/CSS2/positioning/absolute-replaced-width-062.xht
-fail css/CSS2/positioning/absolute-replaced-width-069.xht
-fail css/CSS2/positioning/absolute-replaced-width-076.xht
 fail css/CSS2/positioning/abspos-inline-007.xht
 fail css/CSS2/positioning/abspos-overflow-010.xht
 fail css/CSS2/positioning/position-relative-035.xht
@@ -2418,7 +2410,6 @@ fail css/css-writing-modes/ch-units-vrl-003.html
 fail css/css-writing-modes/ch-units-vrl-004.html
 fail css/css-writing-modes/ch-units-vrl-005.html
 fail css/css-writing-modes/ch-units-vrl-006.html
-fail css/css-writing-modes/ch-units-vrl-008.html
 fail css/css-writing-modes/different-block-flow-dir-001.xht
 fail css/css-writing-modes/different-block-flow-dir-002.xht
 fail css/css-writing-modes/direction-upright-001.html

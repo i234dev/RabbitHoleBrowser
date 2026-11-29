@@ -508,7 +508,7 @@ impl<'a> SelectorParser<'a> {
                 return None;
             }
             if let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) {
-                if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| matches!(p, Pseudo::Has(_) | Pseudo::Part(_))) {
+                if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| !allowed_after_part(p, false)) {
                     return None;
                 }
             }
@@ -1482,6 +1482,8 @@ fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state
                 ok &= !rs.contains(&Some(true));
                 hostish = true;
             }
+            // (Checked on the part.)
+            Pseudo::Part(_) if matcher.part_host.get() => {}
             Pseudo::Has(list) => {
                 // Relative to the host, the shadow tree holds its descendants.
                 let root = doc.shadow_root(host)?;
@@ -1537,13 +1539,29 @@ pub fn matches_host_rule(sel: &Selector, doc: &Document, host: NodeId, state: &M
 pub fn has_invalid_after_part(sel: &Selector) -> bool {
     sel.compounds.iter().any(|c| {
         let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) else { return false };
-        c.pseudos[at + 1..].iter().any(|p| match p {
-            Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Not(l) => l.iter().any(|s| {
-                s.compounds.len() != 1 || s.compounds.iter().any(|k| k.tag.is_some() || k.id.is_some() || !k.classes.is_empty() || !k.attrs.is_empty())
-            }),
-            _ => false,
-        })
+        c.pseudos[at + 1..].iter().any(|p| !allowed_after_part(p, true))
     })
+}
+
+/// May a pseudo-class follow `::part()`? Not the structural ones nor those
+/// matching on tree information (CSS Shadow Parts §4.2); `:not()` takes
+/// only allowed arguments. `strict`: the arguments of the forgiving
+/// `:is()` / `:where()` too.
+fn allowed_after_part(p: &Pseudo, strict: bool) -> bool {
+    let compound_ok = |sel: &Selector| {
+        sel.compounds.len() == 1
+            && sel.pseudo_element.is_none()
+            && sel.compounds.iter().all(|k| k.tag.is_none() && k.id.is_none() && k.classes.is_empty() && k.attrs.is_empty() && k.pseudos.iter().all(|q| allowed_after_part(q, strict)))
+    };
+    match p {
+        Pseudo::Root | Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild | Pseudo::FirstOfType | Pseudo::LastOfType | Pseudo::OnlyOfType
+        | Pseudo::Empty | Pseudo::NthChild(..) | Pseudo::NthLastChild(..) | Pseudo::NthChildOf(..) | Pseudo::NthLastChildOf(..)
+        | Pseudo::NthOfType(..) | Pseudo::NthLastOfType(..) | Pseudo::Has(_) | Pseudo::Scope | Pseudo::Host(_) | Pseudo::HostContext(_)
+        | Pseudo::Slotted(_) | Pseudo::Part(_) => false,
+        Pseudo::Not(l) => l.iter().all(compound_ok),
+        Pseudo::Is(l) | Pseudo::Where(l) => !strict || l.iter().all(compound_ok),
+        _ => true,
+    }
 }
 
 /// Is this a `::part()` selector (in its last compound)?
@@ -1554,7 +1572,7 @@ pub fn is_part_selector(sel: &Selector) -> bool {
 /// Does a `::part()` rule (see [`is_part_selector`]) match `node`, an
 /// element of `host`'s shadow tree? Its `part` attribute must hold every
 /// name, and the rest of the selector must match the host.
-pub fn matches_part<'s>(matcher: &SelectorMatcher<'_, 's>, sel: &'s Selector, doc: &Document, node: NodeId, host: NodeId) -> bool {
+pub fn matches_part<'s>(matcher: &SelectorMatcher<'_, 's>, sel: &'s Selector, doc: &Document, node: NodeId, host: NodeId, own_tree: bool) -> bool {
     let Some(parts) = doc.attr(node, "part") else { return false };
     let Some(names) = sel.compounds.last().and_then(|c| c.pseudos.iter().find_map(|p| match p {
         Pseudo::Part(n) => Some(n),
@@ -1565,8 +1583,19 @@ pub fn matches_part<'s>(matcher: &SelectorMatcher<'_, 's>, sel: &'s Selector, do
     if !names.iter().all(|n| parts.split_ascii_whitespace().any(|p| p == n)) {
         return false;
     }
+    // `:host::part()` selects the parts of the rule's own host, from its
+    // shadow tree (where the host is featureless); from the host's tree,
+    // `:host` cannot match the host.
+    let host_rule = sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_))));
+    if host_rule != own_tree {
+        return false;
+    }
     let saved = matcher.part_host.replace(true);
-    let r = match_from(sel, sel.compounds.len() - 1, doc, host, matcher.state, matcher);
+    let r = if own_tree {
+        sel.compounds.len() == 1 && match_featureless_host(&sel.compounds[0], doc, host, matcher.state, matcher)
+    } else {
+        match_from(sel, sel.compounds.len() - 1, doc, host, matcher.state, matcher)
+    };
     matcher.part_host.set(saved);
     r
 }
@@ -2194,6 +2223,9 @@ mod tests {
         assert!(p("::part(a b):hover").is_some() && p(":lang(en)::part(a)").is_some());
         assert!(p("::part(a) + ::part(b)").is_none() && p("::part(a):has(b)").is_none() && p("::part()").is_none());
         assert!(has_invalid_after_part(&p("::part(a):is(ul)").unwrap()[0]));
+        assert!(has_invalid_after_part(&p("::part(a):where(:first-child)").unwrap()[0]));
+        assert!(p("::part(a):first-child").is_none() && p("::part(a):not(:first-child)").is_none() && p("::part(a):host").is_none());
+        assert!(p("::part(a):not(:hover)").is_some());
         assert!(!has_invalid_after_part(&p("::part(a):is(:focus)").unwrap()[0]));
     }
 
