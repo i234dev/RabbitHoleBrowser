@@ -1740,3 +1740,26 @@ fn editing_history_shares_headless_control_typing_and_script_commands() {
     e.key_input(&mut page, "y", "KeyY", true, Modifiers { ctrl: true, ..Default::default() });
     assert_eq!(eval(&e, &mut page, "area.value"), "aXd");
 }
+
+#[test]
+fn editing_history_replays_the_latest_edit_across_focused_controls() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<input id=a><textarea id=b></textarea>");
+    eval(&e, &mut page, r#"
+        a.focus(); document.execCommand('insertText', false, 'A');
+        b.focus(); document.execCommand('insertText', false, 'B');
+        a.focus();
+        window.historyEvents = [];
+        for (const type of ['beforeinput', 'input'])
+          document.addEventListener(type, e => historyEvents.push([type,e.target.id,e.inputType].join(':')));
+    "#);
+    assert_eq!(eval(&e, &mut page, "document.queryCommandEnabled('undo')"), "true");
+    e.key_input(&mut page, "z", "KeyZ", true, Modifiers { ctrl: true, ..Default::default() });
+    assert_eq!(eval(&e, &mut page, "[a.value,b.value,document.activeElement.id,...historyEvents].join('|')"),
+        "A||b|beforeinput:b:historyUndo|input:b:historyUndo");
+    assert_eq!(eval(&e, &mut page, "[document.execCommand('undo'),a.value,b.value,document.activeElement.id].join('|')"),
+        "true|||a");
+    assert_eq!(eval(&e, &mut page, "[document.execCommand('redo'),a.value,b.value,document.activeElement.id].join('|')"),
+        "true|A||a");
+    assert_eq!(eval(&e, &mut page, "b.remove();document.queryCommandEnabled('redo')"), "false");
+}
