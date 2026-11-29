@@ -453,8 +453,8 @@ impl Engine {
         if (sheets_changed || page.incr.style.is_none()) && self.load_color_profiles(page, &env) {
             page.incr.style = None;
         }
-        self.update_visited_links(page, &log);
         let base_str = page.base_url.to_string();
+        self.update_visited_links(page, &log, &base_str);
         let state = page.state.clone();
         let opts = StyleOptions {
             state: &state,
