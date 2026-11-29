@@ -17,7 +17,7 @@ It can be used three ways:
 
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 
-## Status (v0.2.53)
+## Status (v0.2.54)
 
 RabbitHole is young but already runs real, heavy sites: Google search,
 YouTube (playback with sound and AV1/VP9 video), Wikipedia,
@@ -31,6 +31,13 @@ paired Speedometer 3.1 run on 17 November 2026 it was faster in 10 of 10 blocks,
 median 1.020× ([record](docs/benchmarks/speedometer-2026-11-17-jit-default.md)).
 macOS on Apple silicon has no native backend yet and uses the interpreter. See
 the [JIT design and status](docs/jit-design.md).
+
+Version 0.2.54 passes 16,844 of 19,627 CSS reftests (85.8 %, from 16,578):
+inline elements with opacity, inline margins, root backgrounds, outlines,
+replaced elements with aspect ratios, tables, list markers, containment and
+CSS parsing. Incremental restyles resolve `rem` against the root's font size
+(titles on a video site no longer alternate between two sizes). Speedometer
+3.1 1.009× ([record](docs/benchmarks/css-2026-11-28-v0.2.54.md)).
 
 Version 0.2.53 extends those layers to sticky headers, to several fixed
 groups with content painted between or above them, and keeps them while an
@@ -307,7 +314,7 @@ CSSOM, and bounded legacy frameset geometry. Directed visual checks passed
 |---|---|---|
 | **test262** (ECMAScript) | **99.90 %** (46,017 / 46,064 run) | 2026-11-18, 0.1.34 JavaScript code `fe3d71e`, JIT on, 8 workers, profile ci; **99.93 % excluding Intl**, ECMA-402 98.6 %; multi-agent `Atomics` and `Intl.NumberFormat` v3 tests included; [measurement](docs/benchmarks/test262-2026-11-18-v0.1.34.md) and `crates/js/tests/test262_baseline.txt` |
 | **WPT testharness** (web APIs: DOM, HTML, Encoding, Fetch, WebCrypto, editing, CSSOM, …) | **91.7 %** (1,943,677 / 2,118,802 subtests, 38,226 pages) | 2026-11-27, 0.2.50 engine `ea1b94b4`, WPT `831baf28`, natively discovered browser pages (1,946 wptserve variants not run); 0.2.48 had 89.8 % of 1,757,131 (pages that now complete add subtests), 0.2.45 87.4 % and 0.1.44 44.0 %; [measurement](docs/benchmarks/wpt-2026-11-27-v0.2.50.md) and `tools/wpt/` |
-| **WPT CSS reftests** (pixel comparison) | **84.5 %** (16,578 / 19,627) | 2026-11-27, 0.2.50 source `ea1b94b4` (0.2.46: 16,576); color 96.5 %, box 95.2 %, transforms 94.3 %, CSS2 92.9 %, css-ui 91.2 %, images 90.7 %, flexbox 85.8 %, grid 84.2 %; any-match rule for multiple references; [measurement](docs/benchmarks/wpt-css-2026-11-25-v0.2.46.md) and `crates/engine/tests/wpt-css-baseline.txt` |
+| **WPT CSS reftests** (pixel comparison) | **85.8 %** (16,844 / 19,627) | 2026-11-28, 0.2.54 source `743284e6` (0.2.50: 16,578); color 98.7 %, box 95.2 %, transforms 95.0 %, CSS2 94.1 %, css-ui 95.4 %, images 91.3 %, flexbox 86.6 %, grid 84.4 %; any-match rule for multiple references; [measurement](docs/benchmarks/css-2026-11-28-v0.2.54.md) and `crates/engine/tests/wpt-css-baseline.txt` |
 | **WebAssembly spec testsuite** | **99.99 %** (66,747 / 66,757) | every proposal at 100 % except two outdated threads/descriptor cases |
 | html5lib tree construction | 1,935 / 1,945 | |
 | WHATWG URL tests | 899 / 899 (+ 278 / 278 setters) | |
