@@ -8,24 +8,24 @@ dir css/css-box 40 42
 dir css/css-cascade 41 51
 dir css/css-color 307 311
 dir css/css-conditional 157 172
-dir css/css-contain 341 435
+dir css/css-contain 342 435
 dir css/css-display 179 223
-dir css/css-flexbox 889 1027
+dir css/css-flexbox 890 1027
 dir css/css-fonts 267 387
 dir css/css-grid 1488 1763
 dir css/css-images 440 482
 dir css/css-masking 271 384
 dir css/css-nesting 13 17
 dir css/css-overflow 456 719
-dir css/css-position 168 251
+dir css/css-position 170 251
 dir css/css-sizing 424 568
 dir css/css-text 1210 1550
 dir css/css-text-decor 285 339
-dir css/css-transforms 754 794
+dir css/css-transforms 756 794
 dir css/css-ui 918 962
 dir css/css-values 120 192
 dir css/css-writing-modes 968 1162
-dir css/filter-effects 282 370
+dir css/filter-effects 285 370
 dir css/selectors 212 229
 fail css/CSS2/abspos/abspos-containing-block-initial-004a.xht
 fail css/CSS2/abspos/abspos-containing-block-initial-004b.xht
@@ -729,7 +729,6 @@ fail css/css-contain/content-visibility/content-visibility-on-ruby.html
 fail css/css-contain/content-visibility/content-visibility-svg-gradient-unlock.html
 fail css/css-contain/content-visibility/content-visibility-svg-resources.html
 fail css/css-contain/content-visibility/content-visibility-video.html
-fail css/css-contain/content-visibility/content-visibility-vs-scrollIntoView-002.html
 fail css/css-contain/quote-scoping-001.html
 fail css/css-contain/quote-scoping-003.html
 fail css/css-contain/quote-scoping-invalidation-001.html
@@ -915,7 +914,6 @@ fail css/css-flexbox/table-as-item-inflexible-in-column-2.html
 fail css/css-flexbox/table-as-item-inflexible-in-row-2.html
 fail css/css-flexbox/table-as-item-min-content-height-1.tentative.html
 fail css/css-flexbox/table-as-item-min-content-height-2.tentative.html
-fail css/css-flexbox/table-as-item-stretch-cross-size-4.html
 fail css/css-flexbox/table-as-item-stretch-cross-size-5.html
 fail css/css-fonts/cluster-matching-canonical-equivalence-002.html
 fail css/css-fonts/cluster-matching-canonical-equivalence-003.html
@@ -1795,10 +1793,8 @@ fail css/css-position/static-position/vrl-rtl-rtl.html
 fail css/css-position/sticky/position-sticky-change-top.html
 fail css/css-position/sticky/position-sticky-escape-scroller-001.html
 fail css/css-position/sticky/position-sticky-escape-scroller-002.html
-fail css/css-position/sticky/position-sticky-escape-scroller-003.html
 fail css/css-position/sticky/position-sticky-fixed-ancestor.html
 fail css/css-position/sticky/position-sticky-flexbox.html
-fail css/css-position/sticky/position-sticky-grid.html
 fail css/css-position/sticky/position-sticky-inline.html
 fail css/css-position/sticky/position-sticky-large-top-2.tentative.html
 fail css/css-position/sticky/position-sticky-large-top.tentative.html
@@ -2366,7 +2362,6 @@ fail css/css-transforms/backface-visibility-hidden-003.html
 fail css/css-transforms/css-transform-inherit-rotate.html
 fail css/css-transforms/individual-transform/animation/individual-transform-ordering.html
 fail css/css-transforms/individual-transform/stacking-context-001.html
-fail css/css-transforms/perspective-containing-block-dynamic-1a.html
 fail css/css-transforms/perspective-svg-child-001.html
 fail css/css-transforms/perspective-svg-child-002.html
 fail css/css-transforms/scale-animation-with-var-001.html
@@ -2383,7 +2378,6 @@ fail css/css-transforms/transform-box/value-changed.html
 fail css/css-transforms/transform-box/view-box-mutation-001.html
 fail css/css-transforms/transform-box/view-box-mutation-002.html
 fail css/css-transforms/transform-box/view-box-mutation-003.html
-fail css/css-transforms/transform-containing-block-dynamic-1a.html
 fail css/css-transforms/transform-fixed-bg-005.html
 fail css/css-transforms/transform-fixed-bg-006.html
 fail css/css-transforms/transform-fixed-bg-007.html
@@ -2723,10 +2717,8 @@ fail css/filter-effects/backdrop-filter-containing-block.html
 fail css/filter-effects/backdrop-filter-edge-clipping-2.html
 fail css/filter-effects/backdrop-filter-edge-mirror.html
 fail css/filter-effects/backdrop-filter-edge-pixels-2.html
-fail css/filter-effects/backdrop-filter-fixed-clip.html
 fail css/filter-effects/backdrop-filter-inline-positioning.html
 fail css/filter-effects/backdrop-filter-invalid.html
-fail css/filter-effects/backdrop-filter-isolation-fixed.html
 fail css/filter-effects/backdrop-filter-nested-border-radius-clip-2.html
 fail css/filter-effects/backdrop-filter-nested-border-radius-clip-3.html
 fail css/filter-effects/backdrop-filter-nested-border-radius-clip-4.html
@@ -2759,7 +2751,6 @@ fail css/filter-effects/feconvolve-region-002.html
 fail css/filter-effects/filter-ancestor-border-radius-overflow-hidden-border.html
 fail css/filter-effects/filter-cb-abspos-inline-001.html
 fail css/filter-effects/filter-cb-abspos-inline-002.html
-fail css/filter-effects/filter-cb-dynamic-1a.html
 fail css/filter-effects/filter-external-002-test.html
 fail css/filter-effects/filter-function/filter-function-001.html
 fail css/filter-effects/filter-function/filter-function-002.html
