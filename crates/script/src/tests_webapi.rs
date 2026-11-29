@@ -119,18 +119,18 @@ fn repeated_selector_uses_current_scope_and_tree() {
         const left = document.getElementById('left'), right = document.getElementById('right');
         const a = document.getElementById('a'), b = document.getElementById('b');
         const src = ':scope > button.active[data-state="ready"]';
-        const result = [left.querySelector(src) === a, right.querySelector(src) === null];
+        const checks = [left.querySelector(src) === a, right.querySelector(src) === null];
         a.classList.remove('active');
         b.classList.add('active');
-        result.push(left.querySelector(src) === null, right.querySelector(src) === b);
+        checks.push(left.querySelector(src) === null, right.querySelector(src) === b);
         let conversions = 0;
         const selectorObject = { toString() { ++conversions; return src; } };
-        result.push(right.querySelector(selectorObject) === b, right.querySelector(selectorObject) === b, conversions === 2);
+        checks.push(right.querySelector(selectorObject) === b, right.querySelector(selectorObject) === b, conversions === 2);
         const match = 'button.active[data-state="ready"]';
-        result.push(b.matches(match), a.closest(match) === null);
+        checks.push(b.matches(match), a.closest(match) === null);
         b.setAttribute('data-state', 'waiting');
-        result.push(!b.matches(match), b.closest(match) === null);
-        window.result = result.join(' ');
+        checks.push(!b.matches(match), b.closest(match) === null);
+        window.result = checks.join(' ');
         "#,
     );
     assert_eq!(out, "'true true true true true true true true true true true'");
