@@ -95,7 +95,7 @@ fn classify_all(op: &Op) -> Class {
         Op::Const(..) | Op::Undefined | Op::Null | Op::True | Op::False | Op::Empty | Op::Pop | Op::Dup | Op::Dup2 | Op::Swap | Op::Rot3 | Op::Rot4 => exec,
         Op::GetReg(..) | Op::GetRegChecked(..) | Op::SetReg(..) | Op::SetRegChecked(..) => exec,
         Op::GetLocal(..) | Op::SetLocal(..) | Op::InitLocal(..) | Op::SetLocalChecked(..) | Op::GetImport(..) => exec,
-        Op::GetGlobal(..) | Op::SetGlobal(..) | Op::TypeofGlobal(..) | Op::GlobalDeclCheck | Op::DeclareGlobalVar(..) | Op::DeclareGlobalFunction(..) => exec,
+        Op::GetGlobal(..) | Op::SetGlobal(..) | Op::TypeofGlobal(..) | Op::HasGlobal(..) | Op::GlobalDeclCheck | Op::DeclareGlobalVar(..) | Op::DeclareGlobalFunction(..) => exec,
         Op::DeclareGlobalLex(..) | Op::InitGlobalLex(..) | Op::PushScope(..) | Op::PopScope | Op::CopyScope => exec,
         Op::GetProp(..) | Op::SetProp(..) | Op::GetElem | Op::SetElem | Op::GetElemKeep | Op::GetPropKeep(..) | Op::GetMethod(..) => exec,
         Op::DeleteProp(..) | Op::DeleteElem | Op::DefineProp(..) | Op::DefineElem | Op::DefineMethod(..) | Op::DefineGetter(..) => exec,

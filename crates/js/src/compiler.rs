@@ -4548,6 +4548,23 @@ impl Compiler {
                     return self.emit_ref_set_keep(n);
                 }
             }
+            if let Pattern::Identifier(n) = target {
+                // Strict PutValue on a reference resolved before the value:
+                // an unresolvable global stays an error even if evaluating
+                // the value creates it.
+                if self.fs_ref().flags.is_strict && crate::ast::may_create_binding(value) && matches!(self.resolve(n), Resolved::Global) && self.with_chain(n).is_empty() {
+                    let i = self.const_str(n);
+                    self.emit(Op::HasGlobal(i));
+                    self.compile_expr_named(value, Some(n))?;
+                    self.emit(Op::Swap);
+                    let resolvable = self.emit(Op::JumpIfTrue(0));
+                    let m = self.const_str(&format!("{} is not defined", n));
+                    self.emit(Op::ThrowConst(0, m));
+                    self.patch_jump(resolvable);
+                    self.emit(Op::Dup);
+                    return self.compile_pattern_store(target, false);
+                }
+            }
             let name = pattern_name(target);
             self.compile_expr_named(value, name)?;
             self.emit(Op::Dup);

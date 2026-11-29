@@ -3519,6 +3519,12 @@ impl Realm {
                     };
                     push!(Value::str(t));
                 }
+                Op::HasGlobal(i) => {
+                    let key = const_key!(i);
+                    let name = key.as_str().unwrap().clone();
+                    let has = self.global_lex.get(&name).is_some() || self.has_property(self.global, &key)?;
+                    push!(Value::Bool(has));
+                }
                 Op::GlobalDeclCheck => {
                     let code = frame!().code;
                     // SAFETY: the running frame's code outlives this instruction.

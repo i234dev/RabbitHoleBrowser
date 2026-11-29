@@ -50,6 +50,9 @@ pub enum Op {
     SetGlobal(u32, u32),
     /// `typeof ident` for unresolved identifiers (no ReferenceError).
     TypeofGlobal(u32),
+    /// Push whether global `consts[i]` is resolvable (declarative record
+    /// or global object): strict `x = v` resolves `x` before `v` runs.
+    HasGlobal(u32),
     /// GlobalDeclarationInstantiation's checks for the script's
     /// declarations (`FunctionCode::global_decls`), before any is made.
     GlobalDeclCheck,
@@ -903,7 +906,7 @@ impl Op {
             SetReg(_) | SetRegChecked(_) => (1, 0),
             GetLocal(..) | GetLocalChecked(..) | GetImport(..) => (0, 1),
             SetLocal(..) | InitLocal(..) | SetLocalChecked(..) => (1, 0),
-            GetGlobal(..) | TypeofGlobal(_) => (0, 1),
+            GetGlobal(..) | TypeofGlobal(_) | HasGlobal(_) => (0, 1),
             SetGlobal(..) | DeclareGlobalFunction(_) | InitGlobalLex(_) => (1, 0),
             DeclareGlobalVar(_) | DeclareGlobalLex(..) | GlobalDeclCheck => (0, 0),
             PushScope(..) | PopScope | CopyScope => (0, 0),
