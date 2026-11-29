@@ -1661,3 +1661,25 @@ fn auto_outlines_take_the_accent_color() {
     assert!(colors.contains(&rabbithole_gfx::Color::rgb(128, 0, 128)), "{colors:?}");
     assert!(colors.contains(&rabbithole_gfx::Color::rgb(0, 128, 0)), "{colors:?}");
 }
+
+#[test]
+fn group_clips_skip_escaping_positioned_descendants() {
+    // The absolutely positioned box's containing block is outside the
+    // inner clip: inside the opacity group, that clip applies only to the
+    // in-flow content (clip-opacity-out-of-flow).
+    let fx = Fixture::new(
+        "<div id=o><div id=c><div id=g><div id=y></div><div id=a></div></div></div></div>",
+        "html,body{margin:0} #o{overflow:hidden;width:100px;height:100px;position:relative} #c{overflow:hidden;width:50px;height:50px} \
+         #g{opacity:0.5;width:100px;height:100px} #y{width:100px;height:100px;background:rgb(0,0,255)} #a{position:absolute;top:0;left:0;width:150px;height:20px;background:rgb(0,0,255)}",
+    );
+    let list = fx.display_list();
+    let mut canvas = Canvas::new(120, 120);
+    paint(&list, &mut canvas, &fx.fonts, 0.0, 0.0);
+    let px = |x: usize, y: usize| canvas.data[y * 120 + x];
+    let half = px(10, 30);
+    assert_ne!(half, 0xffffff, "in-flow content painted");
+    assert_eq!(px(70, 10), half, "escaping box not clipped by the inner clip");
+    assert_eq!(px(70, 30), 0xffffff, "in-flow content clipped");
+    assert_eq!(px(10, 10), half, "one group: overlap composites once");
+    assert_eq!(px(110, 10), 0xffffff, "outer clip still applies");
+}
