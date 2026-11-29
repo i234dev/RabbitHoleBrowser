@@ -46,7 +46,19 @@ impl Selection {
     fn restore(self, doc: &mut Document, host: NodeId) {
         match self {
             Self::Control(s) => doc.set_control_selection(host, s.start, s.end, s.direction),
-            Self::Dom(Some(s)) => doc.set_selection(s.anchor(), s.focus()),
+            Self::Dom(Some(s)) => {
+                let bound = |mut point: crate::BoundaryPoint| {
+                    if point.node != host && !doc.is_ancestor(host, point.node) {
+                        // Script may have removed a selection endpoint that
+                        // the edit itself did not touch.
+                        return crate::BoundaryPoint { node: host, offset: 0 };
+                    }
+                    point.offset = point.offset.min(doc.node_length(point.node));
+                    point
+                };
+                let (anchor, focus) = (bound(s.anchor()), bound(s.focus()));
+                doc.set_selection(anchor, focus);
+            }
             Self::Dom(None) => doc.clear_selection(),
         }
     }
@@ -770,6 +782,21 @@ mod tests {
         assert_eq!(doc.control_selection(host).start, 3);
         doc.replace_identity();
         assert!(!doc.can_replay_edit(host, false));
+    }
+
+    #[test]
+    fn undo_clamps_a_saved_selection_after_unrelated_text_shrinks() {
+        let (mut doc, host, node) = editor();
+        let other = doc.create_text("long");
+        doc.append_child(host, other);
+        let caret = BoundaryPoint { node: other, offset: 4 };
+        doc.set_selection(caret, caret);
+        assert!(doc.begin_edit(host, false));
+        doc.set_text(node, "changed");
+        doc.end_edit();
+        doc.set_text(other, "x");
+        assert!(doc.replay_edit(host, false));
+        assert_eq!(doc.selection().unwrap().anchor(), BoundaryPoint { node: other, offset: 1 });
     }
 
     #[test]
