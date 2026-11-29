@@ -164,9 +164,10 @@ fn debug_eval_await_keeps_scope_completion_and_global_vars() {
 fn debug_old_fetch_advances_on_later_tools_after_observation_timeout() {
     let server = Server::new();
     let mut agent = server.agent();
-    assert!(eval(&mut agent, "globalThis.oldFetch=fetch('/slow').then(r=>{document.getElementById('result').textContent='Old fetch completed';return r.status}); oldFetch", 20).contains("Promise still pending after 20 ms"));
-    // The response comes after 100 ms; the deadline only bounds a fetch that
-    // never completes (interpreted runs under GC stress on CI are slow).
+    let result = eval(&mut agent, "globalThis.oldFetch=fetch('/held').then(r=>{document.getElementById('result').textContent='Old fetch completed';return r.status}); oldFetch", 500);
+    assert!(result.contains("Promise still pending after 500 ms"), "{result}");
+    // Keep the response pending until debug has returned on every runner.
+    server.release();
     let deadline = Instant::now() + Duration::from_secs(10);
     let text = loop {
         let text = call(&mut agent, "read", &json!({})).unwrap().text;
