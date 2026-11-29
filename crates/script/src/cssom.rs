@@ -241,7 +241,8 @@ impl DeclList {
                 }
             }
             if !out.is_empty() { out.push(' '); }
-            out.push_str(property); out.push_str(": "); out.push_str(&text);
+            if property.starts_with("--") { push_escaped_ident(&mut out, property) } else { out.push_str(property) }
+            out.push_str(": "); out.push_str(&text);
             if *important { out.push_str(" !important"); }
             out.push(';');
         }
@@ -477,8 +478,12 @@ pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value])
 }
 
 fn parse_style(n: NodeRef) -> DeclList {
-    let text = get_attribute(n, "style").unwrap_or_default();
-    let decls: Vec<Declaration> = parse_declaration_list(&text);
+    parse_style_text(&get_attribute(n, "style").unwrap_or_default())
+}
+
+/// The declarations of a style attribute value.
+fn parse_style_text(text: &str) -> DeclList {
+    let decls: Vec<Declaration> = parse_declaration_list(text);
     let mut list = DeclList { items: Vec::with_capacity(decls.len()) };
     for d in decls {
         if let Some(value) = specified_value(&d.name, &d.value) {
@@ -526,7 +531,8 @@ fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
     let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
     let target = arg(args, 0);
     match key.as_str() {
-        "cssText" => return Ok(Value::str(&get_attribute(n, "style").unwrap_or_default())),
+        // The serialized declarations (not the attribute's source text).
+        "cssText" => return Ok(Value::str(&if get_attribute(n, "style").is_some() { parse_style(n).css_text() } else { String::new() })),
         "length" => return Ok(Value::Number(parse_style(n).items.len() as f64)),
         "parentRule" => return Ok(Value::Null),
         "setProperty" | "getPropertyValue" | "removeProperty" | "getPropertyPriority" | "item" | "toString" => {
@@ -568,7 +574,10 @@ fn style_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
     let v = arg(args, 2);
     let value = if v.is_null() { String::new() } else { realm.to_rust_string(v)? };
     if key == "cssText" {
-        set_attribute(realm, n, "style", Some(&value));
+        // Parse, then set the attribute to the serialization.
+        let list = parse_style_text(&value);
+        let text = if list.items.is_empty() { String::new() } else { list.css_text() };
+        set_attribute(realm, n, "style", Some(&text));
         return Ok(Value::Bool(true));
     }
     let prop = camel_to_kebab(&key);
@@ -1484,6 +1493,22 @@ fn css_supports(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         rabbithole_css::supports::evaluate_property(&first, &rabbithole_css::Tokenizer::tokenize(&value))
     };
     Ok(Value::Bool(matches))
+}
+
+/// Append a custom property name, escaping what an identifier cannot hold.
+fn push_escaped_ident(out: &mut String, name: &str) {
+    for c in name.chars() {
+        if c == '\0' {
+            out.push('\u{fffd}');
+        } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
+            out.push(c);
+        } else if c.is_ascii_control() {
+            out.push_str(&format!("\\{:x} ", c as u32));
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
 }
 
 fn css_escape(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
