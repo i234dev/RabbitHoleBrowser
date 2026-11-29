@@ -18,7 +18,7 @@ It can be used three ways:
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Capture details](docs/wikipedia.capture.json)
 
-## Status (v0.2.56)
+## Status (v0.2.57)
 
 [Download RabbitHole 0.2.56 for Windows, Linux or Apple silicon](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.56).
 
