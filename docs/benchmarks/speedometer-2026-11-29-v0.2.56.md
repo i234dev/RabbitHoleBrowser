@@ -93,3 +93,74 @@ and display-list preparation was 5.544 ms for published and 5.776 ms for
 the candidate. The Web Components phase restyled 818 elements and made
 one layout pass in both versions. Median style time was 5.493 ms and
 5.783 ms respectively. These runs used debug logging for attribution.
+
+## Follow-up after the Trusted Types correction
+
+The Dell repeated the full corpus from 15:26:54 to 15:36:15 Europe/Madrid
+using the same compiler, flags, 20 workloads, three iterations per
+invocation and logical CPU 8. The four build lanes were locked and all
+49 process checks recorded zero compilers in WSL. CPU 9 was 0.12 % busy
+at most during the invocations. Each round included published `0789695f`
+(A), candidate `ff1d27ce` (B) and an experimental cascade change that reuses
+the containing shadow root when matching `::part()` (C). The order rotated.
+
+| Round | A (ms) | B (ms) | C (ms) | A/B | A/C |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 191.00 | 194.05 | 191.63 | 0.98428 | 0.99671 |
+| 2 | 196.54 | 193.82 | 192.32 | 1.01403 | 1.02194 |
+| 3 | 192.25 | 191.69 | 193.34 | 1.00292 | 0.99436 |
+| 4 | 195.37 | 193.49 | 193.84 | 1.00972 | 1.00789 |
+| 5 | 192.19 | 193.41 | 193.76 | 0.99369 | 0.99190 |
+| 6 | 192.68 | 192.82 | 193.42 | 0.99927 | 0.99617 |
+| 7 | 191.48 | 194.62 | 193.20 | 0.98387 | 0.99110 |
+| 8 | 191.64 | 192.25 | 192.84 | 0.99683 | 0.99378 |
+
+B recorded **0.99805×** versus published with three faster rounds. C
+recorded **0.99527×** with two faster rounds. The exploratory `::part()`
+change remains outside the candidate. Its median relative to B was
+0.99819× overall and 1.01278× in Preact's `Adding100Items`, where B was
+0.91653× relative to published. This comparison measures the effect of
+the resulting binaries. It does not isolate a cause for the aggregate
+difference from the earlier `51dc6a1c` run.
+
+Candidate `shot` SHA-256 `8f9e87d252f4ce94bc4564049c542e6ce84161b8ad7efa753174e5c865efa7b8`.
+Experimental `shot` SHA-256 `698f5d5f4670ff5194a5004fda08e6925605c68121213e20bc0cd64b0721237d`.
+Experimental patch SHA-256 `cc30ebbf5e063b8d9ea13a2a624b67bf702fb96c7469c6105ff0c64045aeb2b1`.
+
+### Identical-binary control on the updated candidate
+
+From 15:36:39 to 15:45:57 Europe/Madrid the Dell repeated the eight
+rounds. B was `ff1d27ce` again. A and C were two separate invocations of
+the same published `0789695f` binary. All four lanes remained locked and
+the checks recorded zero active compiler processes in WSL. Logical CPU 9
+was at most 0.28 % busy during the invocations.
+
+| Round | A (ms) | B (ms) | C (ms) | A/C | Combined controls / B |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 192.90 | 193.14 | 191.73 | 1.00610 | 0.99572 |
+| 2 | 190.94 | 192.47 | 192.67 | 0.99102 | 0.99653 |
+| 3 | 192.77 | 193.69 | 192.24 | 1.00276 | 0.99388 |
+| 4 | 191.55 | 192.30 | 196.66 | 0.97402 | 1.00930 |
+| 5 | 192.65 | 193.41 | 192.27 | 1.00198 | 0.99509 |
+| 6 | 193.88 | 193.99 | 192.01 | 1.00974 | 0.99460 |
+| 7 | 193.10 | 193.94 | 193.53 | 0.99778 | 0.99678 |
+| 8 | 192.28 | 193.01 | 190.98 | 1.00681 | 0.99284 |
+
+The median ratio of the combined controls to B was **0.99541×**, with a
+range of 0.99284–1.00930× and one faster candidate round. The identical
+A and C runs had a median ratio of 1.00237× and a range of 0.97402–1.00974×.
+Candidate B was slower than A in all eight rounds. The repeat still falls
+below the performance acceptance criterion in the delivery guide.
+
+### Focused repeat on the Linux VM
+
+From 15:47:18 to 15:48:00 Europe/Madrid, the same `ff1d27ce` binary ran
+Web Components, Preact and Lit in four rotating rounds of three iterations
+on KVM logical CPU 2. The three
+variants were published `0789695f`, current `ff1d27ce` and the earlier
+candidate `51dc6a1c`. This focused run measures those three workloads.
+Relative to published, the current candidate recorded 0.98963× overall,
+0.94705× in the asynchronous Web Components `Adding100Items` phase and
+0.97337× in the asynchronous Lit `CompletingAllItems` phase. The candidate
+was slower in all four rounds of both phases. Preact `Adding100Items`
+measured 0.99904× in this VM replay, with two faster rounds.
