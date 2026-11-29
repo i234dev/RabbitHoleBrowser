@@ -2477,10 +2477,10 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
         Some(g) => groups.is_none_or(|k| k[g as usize]),
         None => false,
     };
-    fn uses_var(rules: &[Rule], keep: &dyn Fn(&str) -> bool) -> bool {
+    fn uses_custom_properties(rules: &[Rule], keep: &dyn Fn(&str) -> bool) -> bool {
         rules.iter().any(|r| match r {
-            Rule::Style(sr) => sr.declarations.iter().any(|d| keep(&d.name) && d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Function(f) if f.eq_ignore_ascii_case("var")))),
-            Rule::Media { rules, .. } | Rule::Supports { rules, .. } => uses_var(rules, keep),
+            Rule::Style(sr) => sr.declarations.iter().any(|d| keep(&d.name) && d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Function(f) if f.eq_ignore_ascii_case("var") || f.starts_with("--")))),
+            Rule::Media { rules, .. } | Rule::Supports { rules, .. } => uses_custom_properties(rules, keep),
             _ => false,
         })
     }
@@ -2504,7 +2504,9 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
         }
         out
     }
-    let vars = sheets.iter().any(|s| uses_var(&s.rules, &keep)) || (0..doc.node_count()).any(|n| doc.attr(n, "style").is_some_and(|v| v.contains("var(")));
+    let vars = sheets.iter().any(|s| uses_custom_properties(&s.rules, &keep)) || (0..doc.node_count()).any(|n| {
+        doc.attr(n, "style").is_some_and(|v| v.contains("var(") || (v.contains("--") && v.contains('(')))
+    });
     Some(sheets.iter().map(|s| Stylesheet { rules: Arc::new(filter(&s.rules, vars, &keep)), base_url: s.base_url.clone(), shadow_scopes: s.shadow_scopes.clone(), source_id: s.source_id }).collect())
 }
 

@@ -37,6 +37,12 @@ pub struct StyleRule {
 pub const RULE_USES_ATTR: u8 = 1;
 /// Some declaration is `revert` or `revert-layer`.
 pub const RULE_USES_ROLLBACK: u8 = 2;
+/// Some declaration calls a CSS custom function.
+pub const RULE_USES_CUSTOM_FUNCTION: u8 = 4;
+
+pub fn value_uses_custom_function(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Function(name) if name.starts_with("--")))
+}
 
 /// Does a declaration need `attr()` substituted at computed-value time?
 /// (`content: attr(name)` without type or fallback is left to layout.)
@@ -77,6 +83,9 @@ fn rule_flags(decls: &[Declaration]) -> u8 {
         if rollback_keyword(d).is_some() {
             f |= RULE_USES_ROLLBACK;
         }
+        if f & RULE_USES_CUSTOM_FUNCTION == 0 && value_uses_custom_function(&d.value) {
+            f |= RULE_USES_CUSTOM_FUNCTION;
+        }
     }
     f
 }
@@ -105,6 +114,7 @@ pub enum Rule {
     /// is a dashed ident (`device-cmyk` is not supported).
     ColorProfile { name: String, declarations: Vec<Declaration> },
     PositionTry { name: String, declarations: Vec<Declaration> },
+    Function(std::sync::Arc<FunctionRule>),
     /// `@font-feature-values <family>#` (CSS Fonts 4 §6.9.1): for each
     /// family, (block kind such as `styleset`, value name, numbers).
     FontFeatureValues {
@@ -116,6 +126,23 @@ pub enum Rule {
         name: String,
         frames: Vec<Keyframe>,
     },
+}
+
+/// A tree-scoped CSS custom function. Parameterless functions with no
+/// explicit return type can currently be evaluated.
+#[derive(Debug, Clone)]
+pub struct FunctionRule {
+    pub name: String,
+    pub layer: Option<std::sync::Arc<str>>,
+    pub body: Vec<FunctionStatement>,
+}
+
+#[derive(Debug, Clone)]
+pub enum FunctionStatement {
+    Descriptor(Declaration),
+    Media(MediaQuery, Vec<FunctionStatement>),
+    Supports(Vec<FunctionStatement>),
+    Container(container::ContainerQuery, Vec<FunctionStatement>),
 }
 
 /// An ordinary animation offset or a percentage of a named timeline range.
@@ -298,25 +325,26 @@ impl Stylesheet {
     /// Collect the style rules that apply under `env`, in source order,
     /// flattening `@media` / `@supports` groups.
     pub fn active_rules<'a>(&'a self, env: &MediaEnv, out: &mut Vec<&'a StyleRule>) {
-        fn walk<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<&'a StyleRule>) {
-            for r in rules {
-                match r {
-                    Rule::Style(s) => out.push(s),
-                    Rule::Media { query, rules } => {
-                        if query.evaluate(env) {
-                            walk(rules, env, out);
-                        }
-                    }
-                    Rule::Supports { matches, rules } => {
-                        if *matches {
-                            walk(rules, env, out);
-                        }
-                    }
-                    Rule::Import { .. } | Rule::PositionTry { .. } | Rule::FontFace(_) | Rule::ColorProfile { .. } | Rule::Keyframes { .. } | Rule::FontFeatureValues { .. } => {}
+        self.visit_active_rules(env, &mut |rule| {
+            if let Rule::Style(style) = rule {
+                out.push(style);
+            }
+        });
+    }
+
+    /// Visit rules inside active global conditional groups, in source order.
+    pub fn visit_active_rules<'a>(&'a self, env: &MediaEnv, visit: &mut impl FnMut(&'a Rule)) {
+        fn walk<'a>(rules: &'a [Rule], env: &MediaEnv, visit: &mut impl FnMut(&'a Rule)) {
+            for rule in rules {
+                match rule {
+                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, visit),
+                    Rule::Supports { matches: true, rules } => walk(rules, env, visit),
+                    Rule::Media { .. } | Rule::Supports { .. } => {}
+                    other => visit(other),
                 }
             }
         }
-        walk(&self.rules, env, out);
+        walk(&self.rules, env, visit);
     }
 
     /// All `@font-feature-values` rules (inside active media blocks too):
@@ -445,6 +473,13 @@ fn assign_layer(rules: &mut [Rule], name: &str) {
                     None => std::sync::Arc::from(name),
                 });
             }
+            Rule::Function(function) => {
+                let function = std::sync::Arc::make_mut(function);
+                function.layer = Some(match &function.layer {
+                    Some(inner) => std::sync::Arc::from(format!("{name}.{inner}")),
+                    None => std::sync::Arc::from(name),
+                });
+            }
             Rule::Media { rules, .. } | Rule::Supports { rules, .. } => assign_layer(rules, name),
             _ => {}
         }
@@ -453,7 +488,8 @@ fn assign_layer(rules: &mut [Rule], name: &str) {
 
 /// Put `rules` under the container query `q` (outside the queries they
 /// already have).
-fn assign_container(rules: &mut [Rule], q: &container::ContainerQuery) {
+fn assign_container(rules: &mut Vec<Rule>, q: &container::ContainerQuery) {
+    rules.retain(|rule| !matches!(rule, Rule::Function(_)));
     for r in rules {
         match r {
             Rule::Style(s) => {
@@ -642,6 +678,15 @@ impl<'a> Parser<'a> {
                                         let mut declarations = self.subparser(inner).parse_declarations();
                                         declarations.retain(|d| !d.important && position_try::DESCRIPTORS.contains(&d.name.as_str()));
                                         rules.push(Rule::PositionTry { name: name.to_string(), declarations });
+                                    }
+                                }
+                                "function" if parent.is_none() => {
+                                    let mut tokens = prelude.iter().filter(|t| **t != Token::Whitespace);
+                                    if let (Some(Token::Function(name)), Some(Token::CloseParen), None) = (tokens.next(), tokens.next(), tokens.next()) {
+                                        if name.len() > 2 && name.starts_with("--") {
+                                            let body = self.subparser(inner).parse_function_body(0);
+                                            rules.push(Rule::Function(std::sync::Arc::new(FunctionRule { name: name.clone(), layer: None, body })));
+                                        }
                                     }
                                 }
                                 "color-profile" if parent.is_none() => {
@@ -866,6 +911,44 @@ impl<'a> Parser<'a> {
             }
         }
         decls
+    }
+
+    fn parse_function_body(&mut self, depth: usize) -> Vec<FunctionStatement> {
+        if depth >= 64 {
+            return Vec::new();
+        }
+        let mut body = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                None | Some(Token::CloseBrace) => break,
+                Some(Token::AtKeyword(name)) => {
+                    self.pos += 1;
+                    let prelude = self.consume_until(true, true);
+                    if self.peek() == Some(&Token::OpenBrace) {
+                        let block = self.consume_block();
+                        let mut child = self.subparser(block);
+                        let statement = match name.to_ascii_lowercase().as_str() {
+                            "media" => Some(FunctionStatement::Media(parse_media_tokens(prelude), child.parse_function_body(depth + 1))),
+                            "supports" if supports::evaluate(prelude) => Some(FunctionStatement::Supports(child.parse_function_body(depth + 1))),
+                            "container" => container::parse(prelude).map(|query| FunctionStatement::Container(query, child.parse_function_body(depth + 1))),
+                            _ => None,
+                        };
+                        body.extend(statement);
+                    }
+                }
+                Some(_) => {
+                    let declaration = self.consume_until(true, false);
+                    body.extend(self.subparser(declaration).parse_declarations().into_iter().filter(|d| {
+                        !d.important && (d.name == "result" || d.name.starts_with("--"))
+                    }).map(FunctionStatement::Descriptor));
+                }
+            }
+            if self.peek() == Some(&Token::Semicolon) {
+                self.pos += 1;
+            }
+        }
+        body
     }
 }
 
