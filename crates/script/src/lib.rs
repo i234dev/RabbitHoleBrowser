@@ -351,7 +351,7 @@ impl ScriptHost {
     /// keep it for them, outside any browsing context. No-op for a realm
     /// alone in its agent.
     pub fn retire_document(&mut self, doc: Document) {
-        if Rc::strong_count(&self.agent.0) < 2 {
+        if !self.shares_agent() {
             return;
         }
         if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
@@ -362,7 +362,7 @@ impl ScriptHost {
 
     /// Is this host's realm sharing its agent with other realms?
     pub fn shares_agent(&self) -> bool {
-        Rc::strong_count(&self.agent.0) > 1
+        agent::multi_realm(self.agent.realm_mut())
     }
 
     /// Process-wide id of this host's realm.
@@ -1224,7 +1224,7 @@ impl Drop for ScriptHost {
         if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
             e.attached = false;
         }
-        if Rc::strong_count(&self.agent.0) > 1 {
+        if self.shares_agent() {
             agent::release_document(&self.state);
         }
         for pending in &self.state.borrow().pending_fetches { if let Some(token) = &pending.cancellation { token.set(true); } }
