@@ -735,6 +735,8 @@ fn e_inner_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     let n = this_node(realm, &this, "innerHTML")?;
     let html = arg_null_to_empty(realm, args, 0)?;
     set_inner_html(realm, n, &html)?;
+    // [CEReactions]: the new elements' reactions run before returning.
+    crate::shadow::drain_ce_reactions(realm);
     Ok(Value::Undefined)
 }
 
@@ -1628,7 +1630,21 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
         }
         focusable_element(doc, n.node).then_some(n.node)
     }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node));
-    let Some(target) = target else { return Ok(Value::Undefined) };
+    let Some(target) = target else {
+        // Focusing the body (or the root element) focuses the viewport: the
+        // focused element, if any, loses focus.
+        let is_body = with_doc(n.doc, |doc| doc.parent(n.node) == Some(Document::ROOT) || doc.body() == Some(n.node));
+        if is_body {
+            if let Some(f) = focused {
+                let f = NodeRef::main(f);
+                state().borrow_mut().focused = None;
+                with_env(|env| env.focus_node(None));
+                crate::events::dispatch(realm, TargetKey::Node(f), "blur", crate::EventInit::simple(false, false), true);
+                crate::events::dispatch(realm, TargetKey::Node(f), "focusout", crate::EventInit::simple(true, false), true);
+            }
+        }
+        return Ok(Value::Undefined);
+    };
     let n = NodeRef { doc: n.doc, node: target };
     let prev = state().borrow().focused;
     if prev == Some(n.node) {
