@@ -142,6 +142,26 @@ impl IncrementalState {
         self.unloaded_families = families;
     }
 
+    /// Web fonts were added for families that the styles of `affected`
+    /// (and their pseudo-elements) name: restyle and lay out those
+    /// elements only instead of everything. False when there are no
+    /// styles to update yet (the caller lays out everything).
+    /// `before`: the font selection generation before they were added
+    /// (other font changes since the last flush still restyle everything).
+    pub(crate) fn fonts_added(&mut self, fonts: &rabbithole_gfx::FontContext, before: (u64, u64), affected: Vec<NodeId>) -> bool {
+        let Some(se) = self.style.as_mut() else { return false };
+        if self.fonts_seen != Some(before) {
+            return false;
+        }
+        self.fonts_seen = Some(fonts.selection_generation());
+        self.box_dirty.extend(affected.iter().copied());
+        se.restyle_elements(affected);
+        self.layout_dirty = true;
+        self.dl_dirty = true;
+        self.clear_rects();
+        true
+    }
+
     pub(crate) fn mark_layout_full(&mut self) {
         self.layout_full = true;
         self.layout_dirty = true;

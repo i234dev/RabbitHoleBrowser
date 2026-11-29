@@ -1215,6 +1215,9 @@ pub struct StyleEngine {
     /// and rules got before. Cleared when an input the key does not hold
     /// changes (see [`StyleEngine::reuse_share`]).
     share: ShareCache,
+    /// Elements restyled by the next update whatever changed (see
+    /// [`StyleEngine::restyle_elements`]).
+    forced: Vec<NodeId>,
     /// Document base URL and query containers `share` was filled with.
     share_inputs: Option<(String, std::sync::Arc<std::collections::HashMap<NodeId, rabbithole_css::container::ContainerInfo>>)>,
 }
@@ -1287,6 +1290,7 @@ impl StyleEngine {
             ready: false,
             share: ShareCache::default(),
             share_inputs: None,
+            forced: Vec::new(),
         }
     }
 
@@ -1389,7 +1393,7 @@ impl StyleEngine {
     /// does not show (sheets of shadow roots changed, shadow roots
     /// attached, custom elements upgraded)?
     pub fn has_pending(&self, doc: &Document) -> bool {
-        !self.pending_roots.is_empty() || self.aux_dirty || doc.shadow_roots.len() != self.shadow_seen.len() || doc.defined_custom.len() != self.defined_seen.len()
+        !self.pending_roots.is_empty() || !self.forced.is_empty() || self.aux_dirty || doc.shadow_roots.len() != self.shadow_seen.len() || doc.defined_custom.len() != self.defined_seen.len()
     }
 
     /// The author sheets were collected again. When the document-level
@@ -1423,6 +1427,14 @@ impl StyleEngine {
         }
         self.aux_dirty = true;
         true
+    }
+
+    /// Restyle `nodes` on the next [`StyleEngine::update`]: an input of
+    /// their styles outside the document changed (fonts their `font-family`
+    /// names were added: font-relative units). Shared styles are dropped.
+    pub fn restyle_elements(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        self.forced.extend(nodes);
+        self.share.clear();
     }
 
     /// Bring `tree` up to date after the DOM mutations in `log` and a
@@ -1485,7 +1497,13 @@ impl StyleEngine {
                 self.has_cache.clear();
             }
         }
+        let forced = std::mem::take(&mut self.forced);
         let mut m = Marks { doc, need: &mut self.need, shadow, global: false, has_global, why: "", has_rules: &inval.has_rules, has_sib: inval.has_sib, has_cache: &mut self.has_cache, state: new_state, has_budget: 4096, has_stale: Vec::new(), has_subjects: (!inval.has_subjects_all).then_some(&inval.has_subjects[..]), has_subtrees: Vec::new(), has_flips: Vec::new() };
+        for n in forced {
+            if n < doc.nodes.len() && doc.is_connected(n) {
+                m.mark(n, N_SELF);
+            }
+        }
         let mut removed: Vec<NodeId> = Vec::new();
         // Shadow DOM bookkeeping: hosts whose light children changed (slot
         // assignment / fallback content), hosts whose slots changed, and
