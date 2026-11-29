@@ -736,3 +736,58 @@ pub fn strict_class_key(e: &Expr) -> bool {
     }
     walk(e) == Some(true)
 }
+
+/// Whether evaluating `e` may run code that creates a global binding
+/// (calls, constructions, assignments, `delete`, tagged templates,
+/// generator or async suspension, imports); getters and coercions of
+/// plain reads are not counted.
+pub fn may_create_binding(e: &Expr) -> bool {
+    let any = |list: &[Expr]| list.iter().any(may_create_binding);
+    let elements = |list: &[ArrayElement]| {
+        list.iter().any(|a| match a {
+            ArrayElement::Hole => false,
+            ArrayElement::Expr(x) | ArrayElement::Spread(x) => may_create_binding(x),
+        })
+    };
+    match &e.kind {
+        ExprKind::Identifier(_)
+        | ExprKind::Null
+        | ExprKind::Undefined
+        | ExprKind::This
+        | ExprKind::Super
+        | ExprKind::Bool(_)
+        | ExprKind::Number(_)
+        | ExprKind::BigInt(_)
+        | ExprKind::String(_)
+        | ExprKind::Regex { .. }
+        | ExprKind::NewTarget
+        | ExprKind::ImportMeta
+        | ExprKind::Function(_)
+        | ExprKind::Arrow(_) => false,
+        ExprKind::Call { .. }
+        | ExprKind::New { .. }
+        | ExprKind::Assign { .. }
+        | ExprKind::Update { .. }
+        | ExprKind::TaggedTemplate { .. }
+        | ExprKind::Yield { .. }
+        | ExprKind::Await(_)
+        | ExprKind::DynamicImport(..)
+        // Static blocks and computed keys run code.
+        | ExprKind::Class(_) => true,
+        ExprKind::Unary { op, operand } => *op == UnaryOp::Delete || may_create_binding(operand),
+        ExprKind::Template { expressions, .. } => any(expressions),
+        ExprKind::Array(list) => elements(list),
+        ExprKind::Object(props) => props.iter().any(|p| match p {
+            ObjectProperty::Spread(x) => may_create_binding(x),
+            ObjectProperty::Property { key, value, .. } => {
+                matches!(key, PropertyKey::Computed(k) if may_create_binding(k)) || matches!(value, PropertyValue::Init(v) if may_create_binding(v))
+            }
+        }),
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => may_create_binding(left) || may_create_binding(right),
+        ExprKind::Conditional { test, consequent, alternate } => may_create_binding(test) || may_create_binding(consequent) || may_create_binding(alternate),
+        ExprKind::Member { object, property, .. } => may_create_binding(object) || matches!(property, MemberProp::Computed(k) if may_create_binding(k)),
+        ExprKind::OptionalChain(x) | ExprKind::Spread(x) => may_create_binding(x),
+        ExprKind::Sequence(list) => any(list),
+        ExprKind::PrivateIn { object, .. } => may_create_binding(object),
+    }
+}

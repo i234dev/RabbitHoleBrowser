@@ -1124,14 +1124,11 @@ fn parse_iso(s: &str) -> Option<f64> {
                     let sign = if b[i] == b'-' { -1 } else { 1 };
                     i += 1;
                     let oh = digits(&mut i, 2)?;
-                    let mut om = 0;
+                    // `±HH:mm` or `±HHmm`; a bare `±HH` is no ISO offset.
                     if i < b.len() && b[i] == b':' {
                         i += 1;
-                        om = digits(&mut i, 2)?;
-                    } else {
-                        // `±HHmm`; a bare `±HH` is no ISO offset.
-                        om = digits(&mut i, 2)?;
                     }
+                    let om = digits(&mut i, 2)?;
                     offset = Some(sign * (oh * 60 + om));
                 }
                 _ => {}
