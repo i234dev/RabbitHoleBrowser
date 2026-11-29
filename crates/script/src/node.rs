@@ -6,7 +6,7 @@ use rabbithole_js::V;
 use crate::host::*;
 use rabbithole_css::{selector::{SelectorMatcher, SelectorParser}, Selector, Tokenizer};
 use rabbithole_dom::{Document, Namespace, NodeData, NodeId};
-use rabbithole_js::{JsResult, ObjectId, Realm, Value, ENUMERABLE, HIDDEN};
+use rabbithole_js::{JsResult, JsStr, ObjectId, Realm, Value, ENUMERABLE, HIDDEN};
 use std::rc::Rc;
 
 pub const ELEMENT_NODE: f64 = 1.0;
@@ -123,35 +123,36 @@ pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
 }
 
 /// Parse a selector list (SyntaxError DOMException on failure).
-pub(crate) fn parse_selectors(realm: &mut Realm, src: &str) -> JsResult<Rc<[Selector]>> {
-    const MAX_SELECTOR_BYTES: usize = 256;
+pub(crate) fn parse_selectors(realm: &mut Realm, src: JsStr) -> JsResult<Rc<Vec<Selector>>> {
+    const MAX_SELECTOR_UNITS: usize = 256;
     const MAX_CACHED_SELECTORS: usize = 64;
-    let host = (src.len() <= MAX_SELECTOR_BYTES).then(state);
+    let host = (src.len() <= MAX_SELECTOR_UNITS).then(state);
     if let Some(host) = &host {
-        if let Some(list) = host.borrow().parsed_selectors.get(src) {
+        if let Some(list) = host.borrow().parsed_selectors.get(&src) {
             return Ok(Rc::clone(list));
         }
     }
 
-    let toks = Tokenizer::tokenize(src);
+    let text = src.to_rust_string();
+    let toks = Tokenizer::tokenize(&text);
     let mut p = SelectorParser::new(&toks);
     let Some(list) = p.parse_list_strict().filter(|list| !list.is_empty()) else {
-        return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("'{src}' is not a valid selector")));
+        return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("'{text}' is not a valid selector")));
     };
-    let list: Rc<[Selector]> = list.into();
+    let list = Rc::new(list);
     if let Some(host) = host {
         let mut host = host.borrow_mut();
         let cache = &mut host.parsed_selectors;
         if cache.len() == MAX_CACHED_SELECTORS {
             cache.clear();
         }
-        cache.insert(src.to_owned(), Rc::clone(&list));
+        cache.insert(src, Rc::clone(&list));
     }
     Ok(list)
 }
 
 /// `querySelectorAll` over the descendants of `root` (exclusive).
-pub(crate) fn query_all(realm: &mut Realm, root: NodeRef, selectors: &str, first_only: bool) -> JsResult<Vec<NodeRef>> {
+pub(crate) fn query_all(realm: &mut Realm, root: NodeRef, selectors: JsStr, first_only: bool) -> JsResult<Vec<NodeRef>> {
     let list = parse_selectors(realm, selectors)?;
     Ok(with_selector_scope(root, |doc, state| {
         if let Some(found) = indexed_query(doc, root.node, &list, first_only, state) {
@@ -233,7 +234,7 @@ pub(crate) fn with_selector_scope<R>(root: NodeRef, f: impl FnOnce(&mut Document
     })
 }
 
-pub(crate) fn element_matches(realm: &mut Realm, n: NodeRef, selectors: &str) -> JsResult<bool> {
+pub(crate) fn element_matches(realm: &mut Realm, n: NodeRef, selectors: JsStr) -> JsResult<bool> {
     let list = parse_selectors(realm, selectors)?;
     Ok(with_selector_scope(n, |doc, state| {
         let matcher = SelectorMatcher::new(doc, state);
@@ -1787,8 +1788,8 @@ fn n_query_selector(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     if args.is_empty() {
         return Err(realm.throw_type_error("Failed to execute 'querySelector': 1 argument required, but only 0 present."));
     }
-    let s = arg_str(realm, args, 0)?;
-    let found = query_all(realm, n, &s, true)?;
+    let selectors = realm.to_string(arg(args, 0))?;
+    let found = query_all(realm, n, selectors, true)?;
     Ok(match found.first() {
         Some(f) => wrap(realm, *f),
         None => Value::Null,
@@ -1800,8 +1801,8 @@ fn n_query_selector_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     if args.is_empty() {
         return Err(realm.throw_type_error("Failed to execute 'querySelectorAll': 1 argument required, but only 0 present."));
     }
-    let s = arg_str(realm, args, 0)?;
-    let found = query_all(realm, n, &s, false)?;
+    let selectors = realm.to_string(arg(args, 0))?;
+    let found = query_all(realm, n, selectors, false)?;
     Ok(node_list(realm, found))
 }
 

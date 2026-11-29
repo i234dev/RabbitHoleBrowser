@@ -962,8 +962,8 @@ fn e_matches(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
     if args.is_empty() {
         return Err(realm.throw_type_error("Failed to execute 'matches': 1 argument required, but only 0 present."));
     }
-    let s = arg_str(realm, args, 0)?;
-    Ok(Value::Bool(node::element_matches(realm, n, &s)?))
+    let selectors = realm.to_string(arg(args, 0))?;
+    Ok(Value::Bool(node::element_matches(realm, n, selectors)?))
 }
 
 fn e_closest(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -971,8 +971,8 @@ fn e_closest(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
     if args.is_empty() {
         return Err(realm.throw_type_error("Failed to execute 'closest': 1 argument required, but only 0 present."));
     }
-    let s = arg_str(realm, args, 0)?;
-    let list = node::parse_selectors(realm, &s)?;
+    let selectors = realm.to_string(arg(args, 0))?;
+    let list = node::parse_selectors(realm, selectors)?;
     let found = node::with_selector_scope(n, |doc, state| {
         let matcher = rabbithole_css::selector::SelectorMatcher::new(doc, state);
         let mut cur = Some(n.node);

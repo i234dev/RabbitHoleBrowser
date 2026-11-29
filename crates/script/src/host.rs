@@ -4,7 +4,7 @@
 use crate::env::with_env;
 use rabbithole_js::V;
 use rabbithole_dom::{Document, NodeId};
-use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, HIDDEN};
+use rabbithole_js::{JsResult, JsStr, ObjectId, PropertyKey, Realm, Value, HIDDEN};
 use std::cell::RefCell;
 /// Maps of the host state hash with the engine's Fx hasher: node / id keys
 /// are looked up on every DOM call (SipHash was a tenth of DOM-heavy runs).
@@ -101,7 +101,7 @@ pub struct HostState {
     pub child_lists: HashMap<NodeRef, (ObjectId, u64)>,
     pub protos: HashMap<&'static str, ObjectId>,
     /// Parsed selector syntax. Matches are recomputed for the current tree and scope.
-    pub parsed_selectors: HashMap<String, Rc<[rabbithole_css::Selector]>>,
+    pub parsed_selectors: HashMap<JsStr, Rc<Vec<rabbithole_css::Selector>>>,
     /// Private property keys for URL <-> query-list GC edges. The keys do
     /// not root any instances; the owning objects hold the traced values.
     pub url_links: (rabbithole_js::SymbolId, rabbithole_js::SymbolId),

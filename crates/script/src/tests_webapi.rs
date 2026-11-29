@@ -123,6 +123,9 @@ fn repeated_selector_uses_current_scope_and_tree() {
         a.classList.remove('active');
         b.classList.add('active');
         result.push(left.querySelector(src) === null, right.querySelector(src) === b);
+        let conversions = 0;
+        const selectorObject = { toString() { ++conversions; return src; } };
+        result.push(right.querySelector(selectorObject) === b, right.querySelector(selectorObject) === b, conversions === 2);
         const match = 'button.active[data-state="ready"]';
         result.push(b.matches(match), a.closest(match) === null);
         b.setAttribute('data-state', 'waiting');
@@ -130,7 +133,7 @@ fn repeated_selector_uses_current_scope_and_tree() {
         window.result = result.join(' ');
         "#,
     );
-    assert_eq!(out, "'true true true true true true true true'");
+    assert_eq!(out, "'true true true true true true true true true true true'");
 }
 
 #[test]
