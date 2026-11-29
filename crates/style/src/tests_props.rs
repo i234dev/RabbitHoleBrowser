@@ -1155,6 +1155,50 @@ fn container_queries_and_units() {
 }
 
 #[test]
+fn part_functions_use_the_rule_scope_and_the_targets_container() {
+    let mut doc = rabbithole_html::parse("<div id=host></div>");
+    let host = doc.element_by_id("host").unwrap();
+    let shadow = doc.attach_shadow(host);
+    let container = doc.create_element("div", vec![]);
+    let part = doc.create_element("div", vec![("part".into(), "target".into())]);
+    doc.append_child(shadow, container);
+    doc.append_child(container, part);
+
+    let document_sheet = parse_stylesheet(
+        "@function --value() { result: 17px }\
+         @function --outer() {\
+           --inner: --value();\
+           result: 8px;\
+           @container card (width = 5px) { result: var(--inner) }\
+         }\
+         #host::part(target) { --result: --outer(); width: var(--result) }",
+    );
+    let mut shadow_sheet = parse_stylesheet(
+        "@function --value() { result: 30px }\
+         @function --outer() { result: --value() }\
+         [part] { height: --outer() }",
+    );
+    shadow_sheet.shadow_scopes.push(shadow);
+    let mut state = MatchState::default();
+    state.containers = std::sync::Arc::new([(container, rabbithole_css::container::ContainerInfo {
+        width: 5.0,
+        names: vec!["card".into()],
+        ..Default::default()
+    })].into_iter().collect());
+    let resolve = |_: &str, raw: &str| Some(raw.to_string());
+    let opts = StyleOptions { state: &state, resolve_url: &resolve, document_base: "" };
+    let tree = style_tree_with(&doc, &[document_sheet, shadow_sheet], &env(), &opts);
+    let style = tree.get(part).unwrap();
+    assert_eq!(style.width, Length::Px(17.0));
+    assert_eq!(style.height, Length::Px(30.0));
+}
+
+#[test]
+fn unknown_custom_function_is_invalid_at_computed_value_time() {
+    assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
+}
+
+#[test]
 fn typed_attr_substitution() {
     let (doc, t) = styled(
         "<div data-c=green data-w=40 data-l='3px'><p data-c=nonsense>x</p><span>y</span></div>",

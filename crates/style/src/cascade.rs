@@ -8,7 +8,7 @@ use crate::values::{self, ColorValue, LengthContext};
 use crate::{FontFace, FontSource, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{Compound, Pseudo, Selector, SelectorMatcher, Specificity};
 use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted};
-use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, Declaration, PseudoElement, StyleRule, Token};
+use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rule, StyleRule, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -16,6 +16,10 @@ use std::sync::OnceLock;
 
 #[path = "editing_origin.rs"]
 pub(crate) mod editing_origin;
+#[path = "custom_functions.rs"]
+mod custom_functions;
+
+use custom_functions::{DeclarationTree, FunctionEvaluation, FunctionSite};
 
 fn ua_sheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
@@ -59,6 +63,7 @@ pub(crate) struct IndexedRule {
     pub(crate) uses_attr: bool,
     /// Some declaration is `revert` / `revert-layer`.
     pub(crate) uses_rollback: bool,
+    uses_custom_function: bool,
 }
 
 impl IndexedRule {
@@ -92,6 +97,7 @@ pub(crate) struct RuleIndex {
     /// `::part(...)` rules (applied to parts of shadow trees of hosts in
     /// this scope).
     part: Vec<usize>,
+    functions: HashMap<String, (u32, std::sync::Arc<FunctionRule>)>,
 }
 
 /// Every matching subject must have at least one of these keys. A missing
@@ -135,12 +141,22 @@ fn subject_cover(c: &Compound, depth: usize) -> Option<Vec<SubjectKey>> {
 }
 
 impl RuleIndex {
+    fn add_functions(&mut self, functions: Vec<&std::sync::Arc<FunctionRule>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize) {
+        for function in functions {
+            let rank = function.layer.as_ref().and_then(|l| layers.get(&layer_key(l, sheet)).copied()).unwrap_or(u32::MAX);
+            if self.functions.get(&function.name).is_none_or(|(current, _)| rank >= *current) {
+                self.functions.insert(function.name.clone(), (rank, function.clone()));
+            }
+        }
+    }
+
     fn add_sheet(&mut self, rules: &[&StyleRule], is_ua: bool, base: Option<Rc<str>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize) {
         for rule in rules {
             let layer = rule.layer.as_ref().and_then(|l| layers.get(&layer_key(l, sheet)).copied()).unwrap_or(0);
             let decls: Rc<[Declaration]> = Rc::from(rule.declarations.as_slice());
             let uses_attr = rule.flags & rabbithole_css::RULE_USES_ATTR != 0;
             let uses_rollback = rule.flags & rabbithole_css::RULE_USES_ROLLBACK != 0;
+            let uses_custom_function = rule.flags & rabbithole_css::RULE_USES_CUSTOM_FUNCTION != 0;
             for sel in &rule.selectors {
                 let idx = self.rules.len();
                 self.rules.push(IndexedRule {
@@ -154,6 +170,7 @@ impl RuleIndex {
                     container: rule.container.clone(),
                     uses_attr,
                     uses_rollback,
+                    uses_custom_function,
                 });
                 if is_slotted_selector(sel) {
                     self.slotted.push(idx);
@@ -225,6 +242,7 @@ impl RuleIndex {
 }
 
 /// A declaration that matched an element, with its cascade sort key.
+#[derive(Clone, Copy)]
 pub(crate) struct Matched<'a> {
     rank: Rank,
     specificity: Specificity,
@@ -232,6 +250,7 @@ pub(crate) struct Matched<'a> {
     decl: &'a Declaration,
     base: Option<&'a str>,
     pseudo: Option<PseudoElement>,
+    tree: DeclarationTree,
 }
 
 pub(crate) use crate::vars::Vars;
@@ -251,6 +270,7 @@ pub(crate) struct ScopeIndex {
     pub(crate) root_sources: HashMap<NodeId, Vec<u64>>,
     /// Shadow group (by source ids) -> index into `shadow`.
     groups: HashMap<Vec<u64>, usize>,
+    has_functions: bool,
 }
 
 impl ScopeIndex {
@@ -275,16 +295,16 @@ impl ScopeIndex {
         let mut doc_sources = Vec::new();
         for sheet in author {
             if sheet.shadow_scopes.is_empty() {
-                let mut rules = Vec::new();
-                sheet.active_rules(env, &mut rules);
+                let (rules, functions) = active_author_rules(sheet, env);
                 doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &layers, sheet_no(author, sheet));
+                doc.add_functions(functions, &layers, sheet_no(author, sheet));
                 doc_sources.push(sheet.source_id);
             }
         }
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_sheet(&ua_rules, true, None, &layers, 0);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, root_sources: HashMap::new(), groups: HashMap::new() };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -323,23 +343,23 @@ impl ScopeIndex {
                     // Each shadow tree orders its own layers by first
                     // appearance in its sheets.
                     let mut layers: HashMap<std::sync::Arc<str>, u32> = HashMap::new();
-                    let sheet_rules: Vec<Vec<&StyleRule>> = list
+                    let sheet_rules: Vec<_> = list
                         .iter()
                         .map(|&i| {
-                            let mut rules = Vec::new();
-                            author[i].active_rules(env, &mut rules);
+                            let (rules, functions) = active_author_rules(&author[i], env);
                             for r in &rules {
                                 if let Some(l) = &r.layer {
                                     let n = layers.len() as u32 + 1;
                                     layers.entry(layer_key(l, i)).or_insert(n);
                                 }
                             }
-                            rules
+                            (rules, functions)
                         })
                         .collect();
                     ix.add_sheet(&ua_rules, true, None, &layers, 0);
-                    for (&i, rules) in list.iter().zip(&sheet_rules) {
-                        ix.add_sheet(rules, false, author[i].base_url.as_deref().map(Rc::from), &layers, i);
+                    for (&i, (rules, functions)) in list.iter().zip(sheet_rules) {
+                        ix.add_sheet(&rules, false, author[i].base_url.as_deref().map(Rc::from), &layers, i);
+                        ix.add_functions(functions, &layers, i);
                     }
                     self.shadow.push(ix);
                     self.groups.insert(key.clone(), self.shadow.len() - 1);
@@ -350,6 +370,7 @@ impl ScopeIndex {
             self.by_root.insert(root, gi);
             self.root_sources.insert(root, key);
         }
+        self.has_functions = !self.doc.functions.is_empty() || self.by_root.values().any(|&i| !self.shadow[i].functions.is_empty());
         added
     }
 
@@ -363,6 +384,17 @@ impl ScopeIndex {
             },
         }
     }
+}
+
+fn active_author_rules<'a>(sheet: &'a Stylesheet, env: &MediaEnv) -> (Vec<&'a StyleRule>, Vec<&'a std::sync::Arc<FunctionRule>>) {
+    let mut styles = Vec::new();
+    let mut functions = Vec::new();
+    sheet.visit_active_rules(env, &mut |rule| match rule {
+        Rule::Style(style) => styles.push(style),
+        Rule::Function(function) => functions.push(function),
+        _ => {}
+    });
+    (styles, functions)
 }
 
 /// Select a document's font-unit view for a complete or incremental pass.
@@ -581,6 +613,7 @@ pub(crate) fn compute_element<'a>(
     let mut rules: Vec<(usize, u32)> = Vec::new();
     let mut need_attrs = false;
     let mut rollback = false;
+    let mut need_functions = false;
     matched.clear();
     let index = scopes.for_scope(doc.containing_shadow_root(node));
     let index_id = index as *const RuleIndex as usize;
@@ -595,6 +628,7 @@ pub(crate) fn compute_element<'a>(
         if cx.matcher.matches(&r.selector, node) && r.container_matches(doc, node, cx) {
             need_attrs |= r.uses_attr;
             rollback |= r.uses_rollback;
+            need_functions |= r.uses_custom_function;
             rules.push((index_id, ci as u32));
             for d in r.decls.iter() {
                 let rank = match (r.is_ua, d.important) {
@@ -610,6 +644,7 @@ pub(crate) fn compute_element<'a>(
                     decl: d,
                     base: r.base.as_deref(),
                     pseudo: r.selector.pseudo_element,
+                    tree: DeclarationTree::Element,
                 });
             }
         }
@@ -622,10 +657,11 @@ pub(crate) fn compute_element<'a>(
             if cx.matcher.matches_host_rule(&r.selector, node) && r.container_matches(doc, node, cx) {
                 need_attrs |= r.uses_attr;
                 rollback |= r.uses_rollback;
+                need_functions |= r.uses_custom_function;
                 rules.push((ix as *const RuleIndex as usize | 1, hi as u32));
                 for d in r.decls.iter() {
                     let rank = if d.important { Rank::ShadowImportant } else { Rank::ShadowNormal };
-                    matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: hi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element });
+                    matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: hi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Host });
                 }
             }
         }
@@ -642,6 +678,7 @@ pub(crate) fn compute_element<'a>(
                     if matches_part(cx.matcher, &r.selector, doc, node, host, own_tree) && r.container_matches(doc, node, cx) {
                         need_attrs |= r.uses_attr;
                         rollback |= r.uses_rollback;
+                        need_functions |= r.uses_custom_function;
                         rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
                         // Anchor names are tree-scoped: those of the host's
                         // tree never match the shadow tree's (without
@@ -653,7 +690,8 @@ pub(crate) fn compute_element<'a>(
                                 (true, false) => Rank::AuthorNormal,
                                 (true, true) => Rank::AuthorImportant,
                             };
-                            matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element });
+                            let tree = if own_tree { DeclarationTree::Element } else { DeclarationTree::Part };
+                            matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
                         }
                     }
                 }
@@ -668,10 +706,11 @@ pub(crate) fn compute_element<'a>(
             if matches_slotted(&r.selector, doc, node, slot, opts.state) && r.container_matches(doc, node, cx) {
                 need_attrs |= r.uses_attr;
                 rollback |= r.uses_rollback;
+                need_functions |= r.uses_custom_function;
                 rules.push((ix as *const RuleIndex as usize | 2, si as u32));
                 for d in r.decls.iter() {
                     let rank = if d.important { Rank::ShadowImportant } else { Rank::ShadowNormal };
-                    matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element });
+                        matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Slotted });
                 }
             }
         }
@@ -688,6 +727,10 @@ pub(crate) fn compute_element<'a>(
     };
     let is_root = doc.element(node).map(|e| e.tag == "html").unwrap_or(false);
     let slot = control_pseudo_slot(doc, node);
+    let functions = (need_functions || style_attr.iter().any(|d| has_call(&d.value)))
+        .then(|| FunctionSite::new(doc, node, cx));
+    // Function bodies can read target attributes or ancestor containers.
+    need_attrs |= functions.is_some() && scopes.has_functions;
     need_attrs |= style_attr.iter().any(uses_attr);
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
@@ -714,7 +757,7 @@ pub(crate) fn compute_element<'a>(
     }
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     crate::values::set_container_unit_basis(cq_w, cq_h);
-    let out = cascade_matched(matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback);
+    let out = cascade_matched(matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
             cache.map.clear();
@@ -795,7 +838,7 @@ pub(crate) struct VarsMemo {
 /// own `--*` declarations applied. When neither input changed since the
 /// previous restyle the previous map is returned as is, so neither a copy
 /// of the map nor a deep comparison with the old one is needed.
-fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>) -> Rc<Vars> {
+fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
     let mut own = local.iter().filter(|m| m.decl.name.starts_with("--")).peekable();
     if own.peek().is_none() {
         return parent_vars.clone();
@@ -838,6 +881,30 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
         Some(l) => Rc::new(l),
         None => parent_vars.clone(),
     };
+    if let Some(site) = functions.filter(|_| own.clone().any(|m| has_call(&m.decl.value))) {
+        // Resolve against all winning declarations, including later custom
+        // properties, before exposing the computed results to descendants.
+        let mut computed = Vars::child_of(&vars);
+        let mut seen = std::collections::HashSet::new();
+        for m in own.rev() {
+            let name = m.decl.name.as_str();
+            if !seen.insert(name) || !has_call(&m.decl.value) {
+                continue;
+            }
+            let evaluate = site.evaluation(m.tree, local, pseudo);
+            match vars.get(name).and_then(|v| substitute_value(v, &vars, 0, Some(evaluate))) {
+                Some(v) if wide_keyword(&v).is_none() => computed.insert(name, Rc::from(v)),
+                Some(v) if matches!(wide_keyword(&v), Some(Wide::Inherit | Wide::Unset)) => {
+                    match parent_vars.get(name) {
+                        Some(v) => computed.insert(name, Rc::from(v)),
+                        None => computed.remove(name),
+                    }
+                }
+                _ => computed.remove(name),
+            }
+        }
+        return Rc::new(computed);
+    }
     if let Some(slot) = memo {
         *slot = Some(VarsMemo {
             parent: parent_vars.clone(),
@@ -870,7 +937,7 @@ fn substitute_attrs_only(value: &[Token], vars: &Vars) -> Option<Vec<Token>> {
                 }
                 i += 1;
             }
-            out.extend(substitute_attr(&value[start + 1..i.min(value.len())], vars, 0)?);
+            out.extend(substitute_attr(&value[start + 1..i.min(value.len())], vars, 0, None)?);
             i += 1;
         } else {
             out.push(value[i].clone());
@@ -896,15 +963,16 @@ fn cascade_matched(
     slot: Option<PseudoElement>,
     memo: Option<&mut Option<VarsMemo>>,
     rollback: bool,
+    functions: Option<&FunctionSite>,
 ) -> ElementOut {
 
     let mut local: Vec<Matched> = Vec::with_capacity(matched.len() + presentational.len() + style_attr.len());
     let mut pseudo_local: Vec<Matched> = Vec::new();
     for d in presentational.iter() {
-        local.push(Matched { rank: Rank::AuthorNormal, specificity: Specificity(0, 0, 0), order: 0, decl: d, base: None, pseudo: None });
+        local.push(Matched { rank: Rank::AuthorNormal, specificity: Specificity(0, 0, 0), order: 0, decl: d, base: None, pseudo: None, tree: DeclarationTree::Element });
     }
     for m in matched.iter() {
-        let entry = Matched { rank: m.rank, specificity: m.specificity, order: m.order, decl: m.decl, base: m.base, pseudo: m.pseudo };
+        let entry = *m;
         if m.pseudo.is_some() {
             pseudo_local.push(entry);
         } else {
@@ -919,6 +987,7 @@ fn cascade_matched(
             decl: d,
             base: None,
             pseudo: None,
+            tree: DeclarationTree::Element,
         });
     }
     local.sort_by(|a, b| (a.rank, a.specificity, a.order).cmp(&(b.rank, b.specificity, b.order)));
@@ -927,11 +996,11 @@ fn cascade_matched(
     }
 
     // Custom properties.
-    let vars = custom_properties(&local, parent_vars, memo);
+    let vars = custom_properties(&local, parent_vars, memo, functions, false);
 
-    let style = Rc::new(apply_declarations(&local, &vars, parent, root_font_size, env, opts, is_root, false));
+    let style = Rc::new(apply_declarations(&local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
 
-    let inherit_dep = local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
+    let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
     let mut out = ElementOut { style, vars, before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
@@ -948,13 +1017,14 @@ fn cascade_matched(
         let decls: Vec<Matched> = pseudo_local
             .iter()
             .filter(|m| m.pseudo == Some(which))
-            .map(|m| Matched { rank: m.rank, specificity: m.specificity, order: m.order, decl: m.decl, base: m.base, pseudo: m.pseudo })
+            .copied()
             .collect();
         if decls.is_empty() {
             continue;
         }
         let root_fs = if is_root { out.style.font_size } else { root_font_size };
-        let ps = apply_declarations(&decls, &out.vars, &out.style, root_fs, env, opts, false, true);
+        let vars = functions.map_or_else(|| out.vars.clone(), |site| custom_properties(&decls, &out.vars, None, Some(site), true));
+        let ps = apply_declarations(&decls, &vars, &out.style, root_fs, env, opts, false, true, functions);
         match which {
             PseudoElement::Before | PseudoElement::After => {
                 if matches!(ps.content, Content::Items(_)) && !ps.display.is_none() {
@@ -1138,6 +1208,7 @@ fn apply_declarations(
     opts: &StyleOptions,
     is_root: bool,
     pseudo: bool,
+    functions: Option<&FunctionSite>,
 ) -> ComputedStyle {
     let mut style = ComputedStyle::inherit_from(parent);
     style.author_widget_style = local.iter().any(|m| {
@@ -1151,7 +1222,12 @@ fn apply_declarations(
         if m.decl.name.starts_with("--") {
             continue;
         }
-        if needs_substitution(&m.decl.value, attrs) && (m.decl.name != "content" || uses_attr(m.decl) || m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))) {
+        if let Some(site) = functions.filter(|_| has_call(&m.decl.value)) {
+            let evaluation = site.evaluation(m.tree, local, pseudo);
+            let value = substitute_value(&m.decl.value, vars, 0, Some(evaluation))
+                .unwrap_or_else(|| vec![Token::Ident("unset".into())]);
+            resolved.push((m.decl.name.as_str(), std::borrow::Cow::Owned(value), m.base));
+        } else if needs_substitution(&m.decl.value, attrs) && (m.decl.name != "content" || uses_attr(m.decl) || m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))) {
             match substitute_vars(&m.decl.value, vars, 0) {
                 Some(v) => resolved.push((m.decl.name.as_str(), std::borrow::Cow::Owned(v), m.base)),
                 None => continue,
@@ -1780,7 +1856,7 @@ fn attr_type_matches(syntax: &[Token], value: &[Token]) -> bool {
 
 /// The substitution of `attr(<name> <type>?, <fallback>?)` (CSS Values 5
 /// §7.7); `None` when it is invalid at computed-value time.
-fn substitute_attr(inner: &[Token], vars: &Vars, depth: u32) -> Option<Vec<Token>> {
+fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
     let comma = inner.iter().position(|t| *t == Token::Comma);
     let head: Vec<&Token> = inner[..comma.unwrap_or(inner.len())].iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
     let fallback = comma.map(|p| &inner[p + 1..]);
@@ -1792,7 +1868,7 @@ fn substitute_attr(inner: &[Token], vars: &Vars, depth: u32) -> Option<Vec<Token
         _ => return None,
     };
     let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
-    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_vars(fb?, vars, depth + 1) };
+    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(fb?, vars, depth + 1, evaluation) };
     enum Kind {
         String,
         Syntax(Vec<Token>),
@@ -1836,7 +1912,16 @@ fn substitute_attr(inner: &[Token], vars: &Vars, depth: u32) -> Option<Vec<Token
 }
 
 pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Option<Vec<Token>> {
-    if depth > 8 {
+    substitute_value(value, vars, depth, None)
+}
+
+fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
+    if let Some(evaluate) = evaluation {
+        if depth > 32 {
+            return None;
+        }
+        evaluate.charge(value.len())?;
+    } else if depth > 8 {
         return None;
     }
     let mut out = Vec::with_capacity(value.len());
@@ -1871,7 +1956,7 @@ pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Optio
                 }
                 let inner = &value[start + 1..end.min(value.len())];
                 i = end + 1;
-                out.extend(substitute_attr(inner, vars, depth)?);
+                out.extend(substitute_attr(inner, vars, depth, evaluation)?);
             }
             Token::Function(f) if f.eq_ignore_ascii_case("env") => {
                 let start = i;
@@ -1903,7 +1988,7 @@ pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Optio
                     None => {
                         let rest: Vec<Token> = it.cloned().collect();
                         let fb = rest.iter().position(|t| *t == Token::Comma).map(|p| rest[p + 1..].to_vec())?;
-                        out.extend(substitute_vars(&fb, vars, depth + 1)?);
+                        out.extend(substitute_value(&fb, vars, depth + 1, evaluation)?);
                     }
                 }
             }
@@ -1938,19 +2023,32 @@ pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Optio
                     .iter()
                     .position(|t| *t == Token::Comma)
                     .map(|p| rest[p + 1..].to_vec());
-                match vars.get(&name) {
-                    Some(v) => {
-                        let sub = substitute_vars(v, vars, depth + 1)?;
+                let variable = match evaluation {
+                    Some(evaluate) => evaluate.variable(&name, vars).map(|(v, scope)| (v, Some(scope))),
+                    None => vars.get(&name).map(|v| (v, None)),
+                };
+                match variable {
+                    Some((v, scope)) => {
+                        let sub = substitute_value(v, vars, depth + 1, scope)?;
                         out.extend(sub);
                     }
                     None => match fallback {
                         Some(fb) => {
-                            let sub = substitute_vars(&fb, vars, depth + 1)?;
+                            let sub = substitute_value(&fb, vars, depth + 1, evaluation)?;
                             out.extend(sub);
                         }
                         None => return None,
                     },
                 }
+            }
+            Token::Function(name) if evaluation.is_some() && name.starts_with("--") => {
+                let args = &value[i + 1..];
+                let end = args.iter().position(|t| *t != Token::Whitespace)?;
+                if args[end] != Token::CloseParen {
+                    return None;
+                }
+                out.extend(evaluation?.call(name, vars, depth)?);
+                i += 2 + end;
             }
             t => {
                 out.push(t.clone());
@@ -4904,7 +5002,7 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
                 (false, false) => Rank::AuthorNormal,
                 (false, true) => Rank::AuthorImportant,
             };
-            local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None });
+            local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree: DeclarationTree::Element });
         }
     }
     if local.is_empty() {
@@ -4912,7 +5010,7 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
     }
     local.sort_by(|a, b| (a.rank, a.specificity, a.order).cmp(&(b.rank, b.specificity, b.order)));
     // Custom properties set in the highlight pseudo apply to it.
-    let vars = custom_properties(&local, vars, None);
+    let vars = custom_properties(&local, vars, None, None, true);
     // The properties the highlight sets: the winning declaration of each,
     // unless it is invalid or rolls back (`unset`, `revert`).
     let mut winners: HashMap<String, &Declaration> = HashMap::new();
@@ -4930,7 +5028,7 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         .filter(|(n, d)| !(n == "color" && is_ident(d, &["currentcolor", "inherit"])))
         .map(|(n, d)| if (n == "background-color" || n == "background") && is_ident(d, &["currentcolor"]) { "background-color:currentcolor".to_string() } else { n })
         .collect();
-    Some((apply_declarations(&local, &vars, parent, root_font_size, cx.env, cx.opts, false, true), names))
+    Some((apply_declarations(&local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, None), names))
 }
 
 /// Whether any rule of the index styles the pseudo-element `which`.
