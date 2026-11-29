@@ -184,6 +184,9 @@ pub(crate) fn write(realm: &mut Realm, d: u32, text: &str) -> JsResult<()> {
         }
     }
     check_dynamic_markup(realm, d, "write")?;
+    if d == 0 && state().borrow().running_module_script && !has_insertion_point(d) {
+        return Ok(());
+    }
     let mut ap = parser_of(d);
     if ap.is_none() && d == 0 && state().borrow().loading {
         open_snapshot();

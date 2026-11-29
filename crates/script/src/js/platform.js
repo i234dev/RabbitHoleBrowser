@@ -390,6 +390,19 @@
     }
     return false;
   };
+  hidden(g, '__rhTrustedScriptSink', function (value, sink) {
+    if (value instanceof TrustedScript) return value[TT];
+    const text = value == null ? '' : String(value);
+    if (!ttEnforced()) return text;
+    const policy = g.trustedTypes[S].default;
+    const rules = policy ? policy[S].rules : null;
+    if (!rules || typeof rules.createScript !== 'function') {
+      throw new TypeError(`Failed to execute '${sink}': This document requires 'TrustedScript' assignment.`);
+    }
+    const result = rules.createScript(text, 'TrustedScript', sink);
+    if (result == null) throw new TypeError(`Failed to execute '${sink}': the default policy rejected the input.`);
+    return String(result);
+  });
   const unvetted = (o) => !!o && typeof o === 'object' && (o.sanitizer !== undefined || o.runScripts === true);
   // The options of a streaming sink (`stream*HTMLUnsafe`).
   hidden(g, '__rhTrustedOptionsSink', function (options, sink) {

@@ -357,6 +357,7 @@ impl ScriptHost {
             ready_state,
             loading: ready_state == "loading",
             current_script: None,
+            running_module_script: false,
             focused: None,
             extra_docs: Vec::new(),
             window: realm.global(),

@@ -608,11 +608,15 @@ fn style_own_keys(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
 fn style_set_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "setProperty")?;
     if args.len() < 2 { return Err(realm.throw_type_error("setProperty requires a name and a value")); }
-    let prop = prop_name(arg_str(realm, args, 0)?.trim());
+    let name = arg_str(realm, args, 0)?;
+    let prop = prop_name(name.trim());
     let v = arg(args, 1);
     let value = if v.is_null() { String::new() } else { realm.to_rust_string(v)? };
     let priority = arg(args, 2);
     let prio = if priority.is_nullish() { String::new() } else { realm.to_rust_string(priority)? };
+    if prop.starts_with("--") && name.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Ok(Value::Undefined);
+    }
     if value.is_empty() || prio.is_empty() || prio.eq_ignore_ascii_case("important") {
         set_style_prop(realm, n, &prop, &value, !prio.is_empty());
     }

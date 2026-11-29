@@ -787,7 +787,11 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     };
     let prev = state().borrow().current_script;
     state().borrow_mut().current_script = current_script_for(n, is_module);
-    let r = if is_module { realm.eval_module(&source, &url) } else { realm.eval(&source, &url) };
+    let r = if is_module {
+        crate::modules::during_module_script(|| realm.eval_module(&source, &url))
+    } else {
+        realm.eval(&source, &url)
+    };
     state().borrow_mut().current_script = prev;
     if let Err(e) = r {
         report_error(realm, &e, &url);
@@ -842,7 +846,11 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 }
                 // A task of its own; large bundles get time to compile.
                 realm.begin_task_with(crate::script_budget(source.len()));
-                let r = if is_module { realm.eval_module(&source, &url) } else { realm.eval(&source, &url) };
+                let r = if is_module {
+                    crate::modules::during_module_script(|| realm.eval_module(&source, &url))
+                } else {
+                    realm.eval(&source, &url)
+                };
                 if dbg {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
@@ -1136,15 +1144,23 @@ fn n_text_content_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
 
 fn n_text_content_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "textContent")?;
-    let v = match args.first().map(Value::v) {
-        None | Some(V::Null) | Some(V::Undefined) => String::new(),
-        Some(v) => realm.to_rust_string(v.to_value())?,
-    };
-    let (is_char, is_leaf) = with_doc(n.doc, |doc| match doc.node(n.node).data {
-        NodeData::Text(_) | NodeData::Comment(_) => (true, false),
-        NodeData::Document | NodeData::Doctype(_) => (false, true),
-        _ => (false, false),
+    let (is_char, is_leaf, is_script) = with_doc(n.doc, |doc| match doc.node(n.node).data {
+        NodeData::Text(_) | NodeData::Comment(_) => (true, false, false),
+        NodeData::Document | NodeData::Doctype(_) => (false, true, false),
+        _ => (false, false, doc.is_element(n.node, "script")),
     });
+    let mut value = arg(args, 0);
+    if is_script {
+        let global = Value::Object(realm.global());
+        let sink = realm.get_str(global.clone(), "__rhTrustedScriptSink")?;
+        if sink.is_object() {
+            value = realm.call(sink, global, &[value, Value::str("HTMLScriptElement textContent")])?;
+        }
+    }
+    let v = match value.v() {
+        V::Null | V::Undefined => String::new(),
+        _ => realm.to_rust_string(value)?,
+    };
     if is_char {
         set_character_data(realm, n, &v);
     } else if !is_leaf {

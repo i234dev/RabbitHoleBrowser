@@ -521,11 +521,21 @@ fn import_meta_resolve(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
 
 // ---------------------------------------------------------------- entry
 
+/// While evaluating a module, document.write with no parser insertion
+/// point may not open a replacement document.
+pub(crate) fn during_module_script<T>(run: impl FnOnce() -> T) -> T {
+    let state = host::state();
+    let saved = std::mem::replace(&mut state.borrow_mut().running_module_script, true);
+    let result = run();
+    state.borrow_mut().running_module_script = saved;
+    result
+}
+
 /// Run a top-level module script: compile with its URL, link (fetching
 /// dependencies), evaluate and drain jobs. Errors are logged.
 pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str) -> Result<(), String> {
     collect_import_maps(realm);
-    let r = realm.run_module(source, url);
+    let r = during_module_script(|| realm.run_module(source, url));
     realm.run_jobs();
     match r {
         Ok(_) => Ok(()),

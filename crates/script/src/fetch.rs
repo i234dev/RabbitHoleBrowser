@@ -2315,6 +2315,9 @@ fn xhr_override_mime(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 /// on every access.
 fn xhr_document(realm: &mut Realm, this: &Value, html_allowed: bool) -> JsResult<Value> {
     let o = xhr_of(realm, this)?;
+    if state().borrow().worker_info.is_some() {
+        return Ok(Value::Null);
+    }
     let cached = get_hidden(realm, o, "__responseDocument");
     if cached.is_object() {
         return Ok(cached);
