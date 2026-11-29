@@ -70,6 +70,7 @@ fn winner(doc: &Document, node: NodeId, cx: &MatchCtx, component: &str) -> Optio
     }
     decls.sort_by_key(|(key, _)| *key);
     let mut matched: Vec<_> = decls.iter().map(|((rank, specificity, order), decl)| Matched {
+        tree: super::DeclarationTree::Element,
         rank: *rank, specificity: *specificity, order: *order, decl, base: None, pseudo: None,
     }).collect();
     if matched.iter().any(|m| rollback_keyword(m.decl).is_some()) { roll_back(&mut matched); }
