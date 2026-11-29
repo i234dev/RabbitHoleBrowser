@@ -29,24 +29,24 @@ impl ScriptHost {
     // The wall cap is thread-local and inherited by callbacks/child realms.
     // Restore task settings even if host-side code panics outside enter().
     fn console_deadline<T>(&mut self, deadline: Instant, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
-        if !self.realm.frames.is_empty() || self.realm.native_depth != 0 {
+        if !self.own_realm().frames.is_empty() || self.own_realm().native_depth != 0 {
             return Err("Console evaluation cannot reenter running JavaScript".into());
         }
         let now = Instant::now();
-        let mut cap = self.realm.wall_deadline().map(|old| old.min(deadline)).unwrap_or(deadline);
-        if let Some(remaining) = self.realm.remaining_watchdog_budget() {
+        let mut cap = self.own_realm().wall_deadline().map(|old| old.min(deadline)).unwrap_or(deadline);
+        if let Some(remaining) = self.own_realm().remaining_watchdog_budget() {
             cap = cap.min(now.checked_add(remaining).unwrap_or(cap));
         }
         if now >= cap { return Err("Console evaluation deadline expired".into()); }
-        let saved = self.realm.save_watchdog();
-        self.realm.replace_wall_deadline(Some(cap));
-        self.realm.set_task_budget(None);
-        self.realm.set_deadline(Some(cap));
+        let saved = self.own_realm().save_watchdog();
+        self.own_realm().replace_wall_deadline(Some(cap));
+        self.own_realm().set_task_budget(None);
+        self.own_realm().set_deadline(Some(cap));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         // Job draining can absorb a CPU-watchdog error before the wall cap.
         // Observe that entry's stop flag before restoring the caller's state.
-        let timed_out = self.realm.timed_out();
-        self.realm.restore_watchdog(saved);
+        let timed_out = self.own_realm().timed_out();
+        self.own_realm().restore_watchdog(saved);
         match result {
             Ok(Err(error)) => Err(error),
             Ok(Ok(_)) if timed_out || Instant::now() >= cap => Err("Console evaluation deadline expired".into()),
@@ -233,31 +233,31 @@ mod tests {
     fn console_wall_cap_bounds_microtasks_and_restores_watchdog_on_unwind() {
         let (mut env, mut host) = setup("<p>console</p>");
         host.mark_loaded();
-        let budget = host.realm.task_budget;
+        let budget = host.realm().task_budget;
         let deadline = Instant::now() + Duration::from_millis(30);
         let handle = host.start_console_evaluation(&mut env, "globalThis.stopConsoleJobs=false; Promise.resolve().then(function recur(){if(!stopConsoleJobs) Promise.resolve().then(recur)}); new Promise(()=>{})", deadline).unwrap();
         let started = Instant::now();
         assert!(host.pump_console_tasks(&mut env, 1000.0, deadline).is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(host.realm.task_budget, budget);
-        assert!(host.realm.wall_deadline().is_none());
+        assert_eq!(host.realm().task_budget, budget);
+        assert!(host.realm().wall_deadline().is_none());
         drop(handle);
         assert_eq!(evaluate(&mut host, &mut env, "stopConsoleJobs=true; 6"), ConsolePoll::Resolved("6".into()));
-        let saved = host.realm.save_watchdog();
+        let saved = host.realm().save_watchdog();
         let outer = Instant::now() + Duration::from_millis(20);
-        host.realm.replace_wall_deadline(Some(outer));
+        host.realm().replace_wall_deadline(Some(outer));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _: Result<(), String> = host.console_deadline(Instant::now() + Duration::from_secs(10), |host| {
-                assert_eq!(host.realm.wall_deadline(), Some(outer));
+                assert_eq!(host.realm().wall_deadline(), Some(outer));
                 panic!("scope-panic")
             });
         }));
         assert!(result.is_err());
-        assert_eq!(host.realm.wall_deadline(), Some(outer));
-        host.realm.restore_watchdog(saved);
-        host.realm.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+        assert_eq!(host.realm().wall_deadline(), Some(outer));
+        host.realm().restore_watchdog(saved);
+        host.realm().set_deadline(Some(Instant::now() - Duration::from_secs(1)));
         assert!(host.start_console_evaluation(&mut env, "42", Instant::now() + Duration::from_secs(1)).is_err());
-        host.realm.set_deadline(None);
+        host.realm().set_deadline(None);
     }
 
     fn force_console_cpu_abort(realm: &mut rabbithole_js::Realm, _: rabbithole_js::Value, _: &[rabbithole_js::Value]) -> rabbithole_js::JsResult<rabbithole_js::Value> {
@@ -272,25 +272,25 @@ mod tests {
     fn console_cpu_abort_in_a_microtask_is_reported_before_the_wall_cap() {
         let (mut env, mut host) = setup("<p>console</p>");
         host.mark_loaded();
-        let original = host.realm.save_watchdog();
-        host.realm.set_deadline(Some(Instant::now() + Duration::from_secs(20)));
-        let previous_deadline = host.realm.deadline;
-        let previous_budget = host.realm.task_budget;
-        let previous_wall = host.realm.wall_deadline();
-        let global = host.realm.global();
-        host.realm.define_method(global, "__forceConsoleCpuAbort", 0, force_console_cpu_abort);
+        let original = host.realm().save_watchdog();
+        host.realm().set_deadline(Some(Instant::now() + Duration::from_secs(20)));
+        let previous_deadline = host.realm().deadline;
+        let previous_budget = host.realm().task_budget;
+        let previous_wall = host.realm().wall_deadline();
+        let global = host.realm().global();
+        host.realm().define_method(global, "__forceConsoleCpuAbort", 0, force_console_cpu_abort);
         let wall = Instant::now() + Duration::from_secs(10);
         let handle = host.start_console_evaluation(&mut env, "queueMicrotask(__forceConsoleCpuAbort); new Promise(()=>{})", wall).unwrap();
-        let aborts = host.realm.watchdog_abort_count();
+        let aborts = host.realm().watchdog_abort_count();
         let result = host.pump_console_tasks(&mut env, 1000.0, wall);
         // Establish that the queued callback actually aborted, not merely that
         // a wall timeout, missing work or an unrelated error made this fail.
-        assert_eq!(host.realm.watchdog_abort_count(), aborts + 1);
+        assert_eq!(host.realm().watchdog_abort_count(), aborts + 1);
         assert!(Instant::now() < wall, "the CPU abort must precede the console wall cap");
-        assert_eq!(host.realm.deadline, previous_deadline);
-        assert_eq!(host.realm.task_budget, previous_budget);
-        assert_eq!(host.realm.wall_deadline(), previous_wall);
-        assert!(!host.realm.timed_out(), "the caller's non-aborted state must be restored");
+        assert_eq!(host.realm().deadline, previous_deadline);
+        assert_eq!(host.realm().task_budget, previous_budget);
+        assert_eq!(host.realm().wall_deadline(), previous_wall);
+        assert!(!host.realm().timed_out(), "the caller's non-aborted state must be restored");
         assert_eq!(result, Err("Console evaluation deadline expired".into()));
         assert_eq!(host.poll_console_evaluation(&mut env, &handle, wall).unwrap(), ConsolePoll::Pending);
         drop(handle);
@@ -299,15 +299,15 @@ mod tests {
         // A callback that already explains its failure keeps that error even
         // when it also consumed its CPU allowance inside the same scope.
         let error: Result<(), String> = host.console_deadline(wall, |host| {
-            host.realm.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
-            assert!(host.realm.check_watchdog().is_err());
+            host.realm().set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+            assert!(host.realm().check_watchdog().is_err());
             Err("callback-error-marker".into())
         });
         assert_eq!(error, Err("callback-error-marker".into()));
-        assert_eq!(host.realm.deadline, previous_deadline);
-        assert_eq!(host.realm.task_budget, previous_budget);
-        assert_eq!(host.realm.wall_deadline(), previous_wall);
-        assert!(!host.realm.timed_out());
-        host.realm.restore_watchdog(original);
+        assert_eq!(host.realm().deadline, previous_deadline);
+        assert_eq!(host.realm().task_budget, previous_budget);
+        assert_eq!(host.realm().wall_deadline(), previous_wall);
+        assert!(!host.realm().timed_out());
+        host.realm().restore_watchdog(original);
     }
 }

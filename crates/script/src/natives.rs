@@ -436,6 +436,25 @@ fn compression_format(realm: &mut Realm, v: &Value) -> JsResult<u8> {
     }
 }
 
+/// `__rhNative.incumbentWindow()`, called directly by a JavaScript-implemented
+/// API: the global of the realm that called that API (another realm of a
+/// shared agent, e.g. a parent calling `frame.postMessage`), or this one.
+fn incumbent_window(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    let caller = realm.frame_realm(1).unwrap_or(realm.current_realm);
+    Ok(Value::Object(realm.realm_global(caller)))
+}
+
+/// `__rhNative.postFromIncumbent(message, targetOrigin, transfer)`, called
+/// by this window's `postMessage` when another realm of the agent called
+/// it: post from that realm to this window's frame.
+fn post_from_incumbent(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // 0: postMessage, 1: its caller.
+    let Some(caller) = realm.frame_realm(1) else { return Ok(Value::Undefined) };
+    let frame = crate::agent::active().frame;
+    let args: Vec<Value> = std::iter::once(Value::Number(frame as f64)).chain((0..3).map(|i| crate::host::arg(args, i))).collect();
+    realm.in_realm(caller, |r| crate::frames::post_to_frame(r, &args))
+}
+
 /// `__rhNative.inflate(bytes, format)`: the decompressed bytes as an
 /// ArrayBuffer (TypeError on corrupt or truncated data).
 fn native_inflate(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -643,6 +662,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setFileInputValue", 2, crate::element::set_file_input_value);
     realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
     realm.define_method(o, "documentNode", 0, document_root);
+    realm.define_method(o, "incumbentWindow", 0, incumbent_window);
+    realm.define_method(o, "postFromIncumbent", 3, post_from_incumbent);
     let dedicated_or_shared = {
         let state = state();
         let host = state.borrow();

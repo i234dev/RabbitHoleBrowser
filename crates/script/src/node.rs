@@ -270,6 +270,7 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
 /// Make the wrappers, listeners and inline handlers of nodes that moved to
 /// another document's arena refer to their new identity.
 fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
+    let shared = crate::agent::multi_realm(realm);
     let st = state();
     let mut st = st.borrow_mut();
     if !st.observers.is_empty() {
@@ -284,10 +285,15 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
             rec.added.iter_mut().chain(&mut rec.removed).for_each(&remap);
         }
     }
+    if shared {
+        drop(st);
+        crate::agent::repoint_shared(realm, moves);
+        return;
+    }
     for &(from, to) in moves {
         if let Some(obj) = st.wrappers.remove(&from) {
-            if let Some(h) = realm.host_data_mut::<NodeRef>(obj) {
-                *h = to;
+            if let Some(h) = realm.host_data_mut::<crate::host::HeldNode>(obj) {
+                h.node = to;
             }
             st.wrappers.insert(to, obj);
         }

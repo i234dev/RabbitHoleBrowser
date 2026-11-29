@@ -335,6 +335,10 @@ pub struct Realm {
     /// with [`request_post_native`] (custom element reactions of DOM
     /// methods: `[CEReactions]`).
     pub post_native: Option<fn(&mut Realm)>,
+    /// Run after the running realm changed (see [`Realm::switch_realm`]):
+    /// hosts that keep per-realm state (several browsing contexts sharing
+    /// one agent) switch it here. Never called with a single realm.
+    pub on_realm_switch: Option<fn(&mut Realm)>,
     /// The running realm (ECMAScript Realm Record) among those sharing
     /// this agent and heap: its intrinsics, global object and global
     /// lexical bindings are the fields above; the others wait in
@@ -574,6 +578,7 @@ impl Realm {
             regexp_pristine: None,
             regexp_last: None,
             post_native: None,
+            on_realm_switch: None,
             current_realm: 0,
             entry_realm: 0,
             realms: Vec::new(),

@@ -1382,6 +1382,16 @@ pub struct Page {
     pub anim: animations::AnimationState,
 }
 
+impl Drop for Page {
+    fn drop(&mut self) {
+        // Same-origin frames share an agent: other realms may still hold
+        // this document's nodes. Its realm keeps the document for them.
+        if let Some(host) = self.script.host.as_mut().filter(|h| h.shares_agent()) {
+            host.retire_document(std::mem::replace(&mut self.doc, Document::new()));
+        }
+    }
+}
+
 impl Default for Engine {
     fn default() -> Self {
         Self::new()

@@ -613,7 +613,7 @@ fn a_same_origin_frames_range_keeps_its_identity_and_tracks_both_realms_edits() 
     let mut page = load(&mut e,&format!(r#"<iframe id="child" srcdoc="{}"></iframe>"#,escape_attr(inner)));
     let result = eval(&e,&mut page,r#"(() => {
       const w=child.contentWindow, r=w.live, t=child.contentDocument.getElementById('text').firstChild;
-      const initial=[r instanceof Range,r===w.live,r.startContainer===t,r.toString()];
+      const initial=[r instanceof w.Range,r===w.live,r.startContainer===t,r.toString()];
       r.setEnd(t,6);
       const changed=w.contents();
       w.move();

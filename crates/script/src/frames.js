@@ -166,9 +166,21 @@
     return arg === undefined ? '/' : String(arg);
   }
 
+  // postMessage to frame `id` from this realm (through the engine: the
+  // message is cloned into the target realm, ports are bridged).
+  function postToFrame(id, message, targetOrigin, transfer) {
+    const list = transfer || (targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.transfer : null);
+    const origin = targetOriginOf(targetOrigin);
+    const packet = pack(message, list);
+    post(id, JSON.stringify({ t: 'msg', d: packet.d, ports: packet.ports.map(port => bridgePort(port, id)) }), origin);
+  }
+
   function windowFor(id) {
     if (id === undefined || id === null || id < 0) return null;
     if (id === SELF) return globalThis;
+    // A same-origin frame sharing this agent: its window itself.
+    const shared = info(id, 'shared', 0);
+    if (shared) return shared;
     let p = proxies.get(id);
     if (p) return p;
     const location = {
@@ -191,12 +203,7 @@
       Object.defineProperty(location, key, descriptor);
     }
     const target = {
-      postMessage(message, targetOrigin, transfer) {
-        const list = transfer || (targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.transfer : null);
-        const origin = targetOriginOf(targetOrigin);
-        const packet = pack(message, list);
-        post(id, JSON.stringify({ t: 'msg', d: packet.d, ports: packet.ports.map(port => bridgePort(port, id)) }), origin);
-      },
+      postMessage(message, targetOrigin, transfer) { postToFrame(id, message, targetOrigin, transfer); },
       focus() {}, blur() {}, close() {},
       get screenX() { return sameOrigin(id) ? foreignValue(id, 'screenX') : 0; },
       get screenY() { return sameOrigin(id) ? foreignValue(id, 'screenY') : 0; },
@@ -465,6 +472,6 @@
     g.dispatchEvent(ev);
   }
 
-  return { serialize, deserialize, windowFor, deliver, foreignGet, foreignSet, foreignHas, foreignCall, foreignDispatch, eventInit,
+  return { serialize, deserialize, windowFor, deliver, postToFrame, foreignGet, foreignSet, foreignHas, foreignCall, foreignDispatch, eventInit,
     registerWindow(proxy) { ids.set(proxy, -1); } };
 })

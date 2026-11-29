@@ -105,6 +105,9 @@
 
   // ------------------------------------------------------- window.postMessage
   hidden(g, 'postMessage', function postMessage(message, targetOrigin, transfer) {
+    // Called by another realm of this agent (a same-origin frame): posted
+    // from that realm, like through its WindowProxy of this window.
+    if (N.incumbentWindow() !== g) return N.postFromIncumbent(message, targetOrigin, transfer);
     let options = {};
     if (targetOrigin && typeof targetOrigin === 'object') { options = targetOrigin; targetOrigin = options.targetOrigin; }
     targetOrigin = targetOrigin === undefined ? '/' : String(targetOrigin);

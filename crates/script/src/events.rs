@@ -709,8 +709,8 @@ fn ev_init_mouse_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
 pub(crate) fn target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
     match this.v() {
         V::Object(o) => {
-            if let Some(n) = realm.host_data::<NodeRef>(o) {
-                return Some(TargetKey::Node(*n));
+            if let Some(n) = crate::host::node_data(realm, o) {
+                return Some(TargetKey::Node(n));
             }
             if o == realm.global() || Some(o) == state().borrow().protos.get("__window").copied() {
                 return Some(TargetKey::Window);
@@ -784,6 +784,9 @@ fn default_passive(key: TargetKey, ty: &str) -> bool {
 }
 
 fn et_add_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, et_add_event_listener) {
+        return r;
+    }
     let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
@@ -858,6 +861,9 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
 }
 
 fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, et_remove_event_listener) {
+        return r;
+    }
     let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
@@ -869,6 +875,9 @@ fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> J
 }
 
 fn et_dispatch_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, et_dispatch_event) {
+        return r;
+    }
     let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };

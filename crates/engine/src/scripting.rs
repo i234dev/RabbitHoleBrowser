@@ -43,11 +43,26 @@ impl Default for DialogPolicy {
     }
 }
 
+/// Same-origin frames share one agent (`RABBITHOLE_SHARED_REALMS=0`
+/// gives every document its own, as before).
+fn shared_agents_enabled() -> bool {
+    thread_local! {
+        static ON: bool = std::env::var("RABBITHOLE_SHARED_REALMS").map_or(true, |v| v != "0");
+    }
+    ON.with(|on| *on)
+}
+
 /// Script-related state kept on a page.
 #[derive(Default)]
 pub struct ScriptState {
     pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
     pub host: Option<ScriptHost>,
+    /// The agent of `host`'s realm, also while the host runs (taken out of
+    /// `host`): same-origin frames created meanwhile join it.
+    pub(crate) agent: Option<rabbithole_script::Agent>,
+    /// `host`'s realm serial (see `ScriptHost::realm_serial`), also while
+    /// it runs.
+    pub(crate) realm_serial: Option<u64>,
     console_busy: bool,
     /// DOM changed by scripts since the last style/layout.
     pub dom_dirty: bool,
@@ -857,6 +872,56 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_checkpoint(&mut self) {
         self.engine.frame_microtasks(self.page);
     }
+    fn frame_realm(&mut self, id: u64) -> Option<u64> {
+        let origin = crate::frames::page_origin(self.page);
+        if id == self.page.frame_id {
+            return self.page.script.realm_serial;
+        }
+        let engine = self.engine;
+        let mut get = |p: &mut Page| -> Option<u64> {
+            if crate::frames::page_origin(p) != origin {
+                return None;
+            }
+            // A document without scripts of its own (the initial
+            // about:blank) gets its realm when another realm first
+            // reaches it.
+            if p.script.realm_serial.is_none() && !p.script.scripts_ran && engine.scripting {
+                engine.ensure_script_host(p);
+            }
+            p.script.realm_serial
+        };
+        if let Some(anc) = crate::frames::ancestor_page(id) {
+            return get(anc);
+        }
+        engine.with_frame(self.page, id, &mut get).flatten()
+    }
+    fn with_frame_env(&mut self, frame: u64, serial: u64, f: &mut dyn FnMut(&mut dyn HostEnv)) -> bool {
+        let holds = |p: &Page| p.script.host.as_ref().is_some_and(|h| h.realm_serial() == serial);
+        if frame == self.page.frame_id {
+            return false;
+        }
+        if let Some(anc) = crate::frames::ancestor_page(frame) {
+            if !holds(anc) {
+                return false;
+            }
+            let mut env = EngineEnv { engine: self.engine, page: anc };
+            f(&mut env);
+            return true;
+        }
+        let mut ran = false;
+        let engine = self.engine;
+        engine.with_frame(self.page, frame, &mut |child| {
+            if holds(child) {
+                {
+                    let mut env = EngineEnv { engine, page: child };
+                    f(&mut env);
+                }
+                child.script.dom_dirty = true;
+                ran = true;
+            }
+        });
+        ran
+    }
     fn document_load_complete(&mut self) {
         self.page.script.load_complete = true;
         if self.page.frame_depth > 0 {
@@ -1000,10 +1065,7 @@ impl Engine {
         page.script.load_complete = false;
         let scripts = std::mem::take(&mut page.scripts);
         let prepared = if page.script.service_worker_client.is_some() { page.script.host.take() } else { None };
-        let host = prepared.unwrap_or_else(|| {
-            let mut env = EngineEnv { engine: self, page };
-            ScriptHost::new(&mut env)
-        });
+        let host = prepared.unwrap_or_else(|| self.new_script_host(page));
         page.script.host = Some(host);
         let mut classic = Vec::new();
         let mut deferred = Vec::new();
@@ -1029,16 +1091,78 @@ impl Engine {
     /// Give a loaded page that had no scripts of its own a script host
     /// (its realm), as after a completed load.
     pub(crate) fn ensure_script_host(&self, page: &mut Page) {
-        if page.script.host.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
+        if page.script.host.is_some() || page.script.realm_serial.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
             return;
         }
         page.script.scripts_ran = true;
         page.script.load_complete = !page.script.waiting_for_frame_load;
+        let host = self.new_script_host(page);
+        page.script.host = Some(host);
+    }
+
+    /// Create the script host (realm) of `page`'s document. A frame joins
+    /// the agent of its nearest ancestor of the same (non-opaque) origin:
+    /// same-origin documents of a page share objects directly (see
+    /// `rabbithole_script::Agent`); any other document gets its own agent.
+    pub(crate) fn new_script_host(&self, page: &mut Page) -> ScriptHost {
+        // An agent made for this document by a same-origin frame that ran
+        // first (its first realm is this document's), or an ancestor's.
+        let agent = page.script.agent.clone().filter(|_| page.script.realm_serial.is_none()).or_else(|| self.shared_agent_for(page));
         let host = {
             let mut env = EngineEnv { engine: self, page };
-            ScriptHost::new(&mut env)
+            match &agent {
+                Some(agent) => ScriptHost::new_in_agent(&mut env, agent),
+                None => ScriptHost::new(&mut env),
+            }
         };
-        page.script.host = Some(host);
+        page.script.agent = Some(host.agent());
+        page.script.realm_serial = Some(host.realm_serial());
+        host
+    }
+
+    /// Is `page` the document of a frame whose `sandbox` attribute does
+    /// not allow the same origin? (Such a document has an opaque origin:
+    /// it never shares an agent.)
+    fn sandboxed_frame(page: &Page) -> bool {
+        let Some(&parent) = crate::frames::ancestors().first() else { return false };
+        // SAFETY: see `frames::ancestor_page`; only read here.
+        let parent = unsafe { &*parent };
+        let Some(c) = parent.frames.children.iter().find(|c| c.id == page.frame_id) else { return false };
+        parent.doc.attr(c.node, "sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin")))
+    }
+
+    fn shared_agent_for(&self, page: &Page) -> Option<rabbithole_script::Agent> {
+        if page.frame_depth == 0 || !shared_agents_enabled() {
+            return None;
+        }
+        let origin = crate::frames::page_origin(page);
+        if origin == "null" || origin.is_empty() || Self::sandboxed_frame(page) {
+            return None;
+        }
+        for p in crate::frames::ancestors() {
+            // SAFETY: live while this frame is processed (see
+            // `frames::ancestor_page`); only read here.
+            let p = unsafe { &*p };
+            if p.frame_id == page.frame_id || crate::frames::page_origin(p) != origin {
+                continue;
+            }
+            if let Some(agent) = &p.script.agent {
+                return Some(agent.clone());
+            }
+        }
+        // No same-origin ancestor has scripts yet: make the agent of the
+        // nearest one now, its document's realm comes when it needs one.
+        for p in crate::frames::ancestors() {
+            // SAFETY: as above; the ancestor is only reachable here while
+            // this frame is processed detached from it.
+            let p = unsafe { &mut *p };
+            if p.frame_id != page.frame_id && crate::frames::page_origin(p) == origin && p.script.realm_serial.is_none() {
+                let agent = rabbithole_script::Agent::new_for_page();
+                p.script.agent = Some(agent.clone());
+                return Some(agent);
+            }
+        }
+        None
     }
 
     /// Are load-time scripts still waiting to run?
@@ -1525,10 +1649,7 @@ impl Engine {
     pub fn eval_with_outcome(&self, page: &mut Page, src: &str) -> (String, ScriptOutcome) {
         let Some(mut host) = page.script.host.take() else {
             // No scripts ran: create a host on demand.
-            let h = {
-                let mut env = EngineEnv { engine: self, page };
-                ScriptHost::new(&mut env)
-            };
+            let h = self.new_script_host(page);
             page.script.host = Some(h);
             return self.eval_with_outcome(page, src);
         };

@@ -102,6 +102,9 @@ impl Realm {
         std::mem::swap(&mut self.regexp_pristine, &mut rec.regexp_pristine);
         self.realms[cur as usize] = Some(rec);
         self.current_realm = r;
+        if let Some(hook) = self.on_realm_switch {
+            hook(self);
+        }
     }
 
     /// Create a new realm with its own intrinsics and global object
@@ -200,6 +203,15 @@ impl Realm {
         // prototype getter may have revoked.
         let r = self.function_realm(nt)?;
         Ok(self.same_intrinsic_in(default, r))
+    }
+
+    /// The realm of the code `depth` JavaScript frames below the innermost
+    /// one (1: the caller of the running function), if there is such a
+    /// frame. Natives push no frame: inside a native, 0 is its caller.
+    pub fn frame_realm(&self, depth: usize) -> Option<u16> {
+        let f = self.frames.iter().rev().nth(depth)?;
+        // SAFETY: a frame's code is alive while the frame is (see `Frame::code`).
+        Some(unsafe { f.code.as_ref() }.realm.get())
     }
 
     /// GC roots of the realms that are not running.
