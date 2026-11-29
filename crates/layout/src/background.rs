@@ -277,8 +277,131 @@ pub(crate) fn fit_ratio(r: f32, area: (f32, f32), cover: bool) -> (f32, f32) {
 
 /// The image of a background layer, resolved.
 enum LayerImage<'a> {
-    Raster(Arc<Image>),
+    /// A loaded image and its resolution (dppx; image-set()).
+    Raster(Arc<Image>, f32),
     Gradient(&'a BackgroundImage),
+    Fade(&'a [(BackgroundImage, Option<f32>)]),
+}
+
+/// What an image value shows (`None`: nothing, e.g. not loaded yet).
+fn layer_image<'a>(image: &'a BackgroundImage, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle) -> Option<LayerImage<'a>> {
+    match image {
+        BackgroundImage::None => None,
+        BackgroundImage::Url(url) => images.get(url).filter(|i| !i.broken).map(|i| LayerImage::Raster(oriented(i, style), 1.0)),
+        BackgroundImage::ScaledUrl(url, res) => images.get(url).filter(|i| !i.broken && *res > 0.0).map(|i| LayerImage::Raster(oriented(i, style), *res)),
+        BackgroundImage::Fallback(list) => list.iter().find_map(|i| layer_image(i, images, style)),
+        BackgroundImage::CrossFade(list) => Some(LayerImage::Fade(list)),
+        g => Some(LayerImage::Gradient(g)),
+    }
+}
+
+/// Natural (width, height, ratio) of what an image value shows.
+fn layer_natural(image: &LayerImage, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle) -> (Option<f32>, Option<f32>, Option<f32>) {
+    match image {
+        LayerImage::Raster(img, res) => {
+            // (Whole pixels, like the natural size of a `srcset` density.)
+            let (w, h, r) = img.natural_dimensions();
+            if (res - 1.0).abs() < 1e-6 {
+                return (w, h, r);
+            }
+            (w.map(|w| (w / res).round().max(1.0)), h.map(|h| (h / res).round().max(1.0)), r)
+        }
+        LayerImage::Gradient(_) => (None, None, None),
+        LayerImage::Fade(list) => {
+            // The weighted average of the inputs with natural dimensions
+            // (CSS Images 4 §2.6.1), by their percentages (omitted ones
+            // share what remains), normalized over those inputs.
+            let weights = fade_weights(list);
+            let (mut w, mut h, mut total) = (0.0, 0.0, 0.0);
+            for ((i, _), wt) in list.iter().zip(&weights) {
+                let Some(li) = layer_image(i, images, style) else { continue };
+                if let (Some(iw), Some(ih), _) = layer_natural(&li, images, style) {
+                    w += iw * wt;
+                    h += ih * wt;
+                    total += wt;
+                }
+            }
+            if total <= 0.0 {
+                return (None, None, None);
+            }
+            let (w, h) = (w / total, h / total);
+            (Some(w), Some(h), (h > 0.0).then(|| w / h))
+        }
+    }
+}
+
+/// Weights (fractions) of `cross-fade()` inputs: given percentages, the
+/// rest shared by the inputs without one, scaled down to sum to 1.
+fn fade_weights(list: &[(BackgroundImage, Option<f32>)]) -> Vec<f32> {
+    let given: f32 = list.iter().filter_map(|(_, p)| *p).sum::<f32>() / 100.0;
+    let omitted = list.iter().filter(|(_, p)| p.is_none()).count();
+    let share = if omitted > 0 { ((1.0 - given) / omitted as f32).max(0.0) } else { 0.0 };
+    let mut w: Vec<f32> = list.iter().map(|(_, p)| p.map_or(share, |p| p / 100.0)).collect();
+    let sum: f32 = w.iter().sum();
+    if sum > 1.0 {
+        w.iter_mut().for_each(|v| *v /= sum);
+    }
+    w
+}
+
+/// Premultiplied RGBA (0..1) of an image value drawn at `w` x `h` pixels;
+/// `None` for an image that shows nothing (transparent).
+fn raster_premul(image: &LayerImage, w: u32, h: u32, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle) -> Option<Vec<[f32; 4]>> {
+    let n = (w * h) as usize;
+    let premul = |c: [u8; 4]| {
+        let a = c[3] as f32 / 255.0;
+        [c[0] as f32 / 255.0 * a, c[1] as f32 / 255.0 * a, c[2] as f32 / 255.0 * a, a]
+    };
+    match image {
+        LayerImage::Raster(img, _) => {
+            let img = if img.vector.is_some() { img.for_size(w as f32, h as f32, 1.0) } else { img.clone() };
+            let scaled = if img.width == w && img.height == h { None } else { Some(img.resized(w, h)) };
+            let px = scaled.as_ref().map_or(img.pixels(), |s| s.pixels());
+            if px.len() < n * 4 {
+                return None;
+            }
+            Some(px.chunks_exact(4).take(n).map(|c| premul([c[0], c[1], c[2], c[3]])).collect())
+        }
+        LayerImage::Gradient(g) => {
+            let paint = gradient_paint(g, Rect::new(0.0, 0.0, w as f32, h as f32))?;
+            let shader = rabbithole_gfx::paint::Shader::new(&paint, &rabbithole_gfx::canvas::IDENTITY);
+            let mut out = Vec::with_capacity(n);
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let c = shader.color_at(x, y);
+                    out.push(premul([c.r, c.g, c.b, c.a]));
+                }
+            }
+            Some(out)
+        }
+        LayerImage::Fade(list) => {
+            let mut acc = vec![[0.0f32; 4]; n];
+            for ((i, _), wt) in list.iter().zip(fade_weights(list)) {
+                let Some(px) = layer_image(i, images, style).and_then(|li| raster_premul(&li, w, h, images, style)) else { continue };
+                for (a, p) in acc.iter_mut().zip(px) {
+                    for k in 0..4 {
+                        a[k] += p[k] * wt;
+                    }
+                }
+            }
+            Some(acc)
+        }
+    }
+}
+
+/// A `cross-fade()` drawn into an image of the tile size (device pixels,
+/// capped).
+fn raster_fade(image: &LayerImage, tw: f32, th: f32, images: &HashMap<String, Arc<Image>>, style: &ComputedStyle) -> Option<Arc<Image>> {
+    let scale = (2048.0 / tw.max(th)).min(1.0);
+    let (w, h) = (((tw * scale).ceil() as u32).max(1), ((th * scale).ceil() as u32).max(1));
+    let px = raster_premul(image, w, h, images, style)?;
+    let mut rgba = Vec::with_capacity(px.len() * 4);
+    for p in px {
+        let a = p[3].clamp(0.0, 1.0);
+        let un = |v: f32| if a > 0.0 { ((v / a).clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+        rgba.extend_from_slice(&[un(p[0]), un(p[1]), un(p[2]), (a * 255.0).round() as u8]);
+    }
+    Some(Arc::new(Image::new(w, h, rgba)))
 }
 
 /// `canvas`: paint over this area instead of the layer's clip box.
@@ -308,18 +431,8 @@ fn paint_layer(list: &mut DisplayList, geom: &BoxGeometry, layer: &BackgroundLay
         return;
     }
     let area = if layer.fixed { viewport } else { area_rect(geom, layer.origin) };
-    let image = match &layer.image {
-        BackgroundImage::Url(url) => match images.get(url) {
-            Some(img) if !img.broken => LayerImage::Raster(oriented(img, style)),
-            _ => return,
-        },
-        BackgroundImage::None => return,
-        g => LayerImage::Gradient(g),
-    };
-    let natural = match &image {
-        LayerImage::Raster(img) => img.natural_dimensions(),
-        LayerImage::Gradient(_) => (None, None, None),
-    };
+    let Some(image) = layer_image(&layer.image, images, style) else { return };
+    let natural = layer_natural(&image, images, style);
     let (tw, th) = tile_size(layer.size, natural, area);
     if !(tw > 0.0 && th > 0.0 && tw.is_finite() && th.is_finite()) {
         return;
@@ -388,8 +501,19 @@ fn paint_layer(list: &mut DisplayList, geom: &BoxGeometry, layer: &BackgroundLay
     } else {
         list.items.push(DisplayItem::PushClip(clip_rect));
     }
+    let image = match image {
+        LayerImage::Fade(_) => match raster_fade(&image, tw, th, images, style) {
+            Some(img) => LayerImage::Raster(img, 1.0),
+            None => {
+                list.items.push(DisplayItem::PopClip);
+                return;
+            }
+        },
+        other => other,
+    };
     match image {
-        LayerImage::Raster(img) => {
+        LayerImage::Fade(_) => {}
+        LayerImage::Raster(img, _) => {
             let spaced = (repeat_x && (step_x - tw).abs() > 0.01) || (repeat_y && (step_y - th).abs() > 0.01);
             if spaced {
                 let xs = tile_origins(layer.repeat.0, area.x, area.w, tw, px, fill.x, fill.right());
@@ -464,6 +588,7 @@ pub(crate) fn gradient_paint(g: &BackgroundImage, tile: Rect) -> Option<Paint> {
         BackgroundImage::LinearGradient { direction, stops, repeating, interp } => linear_paint(direction, stops, *repeating, *interp, tile),
         BackgroundImage::RadialGradient { shape, size, position, stops, repeating, interp } => radial_paint(shape, size, *position, stops, *repeating, *interp, tile),
         BackgroundImage::ConicGradient { angle, position, stops, repeating, interp } => conic_paint(*angle, *position, stops, *repeating, *interp, tile),
+        BackgroundImage::Solid(c, _) => Some(Paint::Solid(*c)),
         _ => None,
     }
 }
@@ -701,6 +826,62 @@ fn expand_interpolation(stops: &[WideStop], interp: ColorInterp) -> Vec<ColorSto
     out
 }
 
+/// Stops of a gradient whose colors have missing components (`none`, or
+/// hues made powerless) in the interpolation space: each segment mixes its
+/// two colors with CSS Color 4 interpolation, where a component missing
+/// in one takes the other's (so a stop between two segments may differ on
+/// either side). `None` when no color misses anything (or with hints).
+fn stops_with_missing_components(stops: &[GradientStop], len: f32, interp: ColorInterp) -> Option<Vec<ColorStop>> {
+    use rabbithole_style::color_model::{interpolate, Abs, Space};
+    use rabbithole_style::InterpSpace as I;
+    if stops.len() < 2 || stops.iter().any(|s| s.hint) {
+        return None;
+    }
+    let space = match interp.space {
+        I::Srgb => Space::Srgb,
+        I::SrgbLinear => Space::SrgbLinear,
+        I::DisplayP3 => Space::DisplayP3,
+        I::DisplayP3Linear => Space::DisplayP3Linear,
+        I::A98Rgb => Space::A98Rgb,
+        I::ProPhotoRgb => Space::ProPhotoRgb,
+        I::Rec2020 => Space::Rec2020,
+        I::XyzD50 => Space::XyzD50,
+        I::Xyz => Space::XyzD65,
+        I::Oklab => Space::Oklab,
+        I::Lab => Space::Lab,
+        I::Hsl => Space::Hsl,
+        I::Hwb => Space::Hwb,
+        I::Lch => Space::Lch,
+        I::Oklch => Space::Oklch,
+    };
+    // (Legacy sRGB colors miss nothing in an RGB space.)
+    let polar = space.hue_index().is_some();
+    if !polar && stops.iter().all(|s| s.components.as_ref().is_none_or(|c| c.0.missing == 0)) {
+        return None;
+    }
+    let colors: Vec<Abs> = stops.iter().map(|s| s.components.as_ref().map(|c| c.0).unwrap_or_else(|| Abs::from_gfx(s.color)).convert(space)).collect();
+    if colors.iter().all(|c| c.missing == 0) {
+        return None;
+    }
+    let offsets: Vec<f32> = resolve_wide_stops(stops, len, Some(interp)).iter().map(|w| w.offset).collect();
+    if offsets.len() != colors.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(stops.len() * 64);
+    for k in 0..colors.len() - 1 {
+        let (a, b) = (&colors[k], &colors[k + 1]);
+        let (oa, ob) = (offsets[k], offsets[k + 1]);
+        // (sRGB interpolation is the paint's own: the two ends suffice.)
+        let samples = if ob - oa <= 1e-6 || space == Space::Srgb { 1 } else { ((ob - oa) * 256.0).ceil().clamp(4.0, 1024.0) as usize };
+        out.push(ColorStop { offset: oa, color: interpolate(a, b, 0.0, interp.hue).to_gfx() });
+        for j in 1..=samples {
+            let f = j as f32 / samples as f32;
+            out.push(ColorStop { offset: oa + (ob - oa) * f, color: interpolate(a, b, f as f64, interp.hue).to_gfx() });
+        }
+    }
+    Some(out)
+}
+
 /// Is a full-precision color outside the sRGB gamut?
 fn out_of_gamut(w: &rabbithole_style::Wide) -> bool {
     w[..3].iter().any(|v| !(-1e-4..=1.0001).contains(v))
@@ -709,7 +890,9 @@ fn out_of_gamut(w: &rabbithole_style::Wide) -> bool {
 /// Stops ready for a paint: at least two, average color for degenerate
 /// repeating gradients.
 fn prepare_stops(stops: &[GradientStop], len: f32, repeating: bool, interp: ColorInterp) -> Result<Vec<ColorStop>, Paint> {
-    let mut resolved = if !interp.is_srgb() || stops.iter().any(|s| s.wide.as_ref().is_some_and(out_of_gamut)) {
+    let mut resolved = if let Some(r) = stops_with_missing_components(stops, len, interp) {
+        r
+    } else if !interp.is_srgb() || stops.iter().any(|s| s.wide.as_ref().is_some_and(out_of_gamut)) {
         let wide = resolve_wide_stops(stops, len, Some(interp));
         if wide.len() > 1 {
             expand_interpolation(&wide, interp)

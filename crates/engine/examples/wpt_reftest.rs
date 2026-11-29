@@ -3,7 +3,7 @@
 //! ```text
 //! wpt_reftest [--wpt DIR] [--jobs N] [--timeout SECS] [--mem-kb KB] [--out FILE]
 //!             [--baseline FILE [--update-baseline | --compare]] [--filter SUBSTR]
-//!             [--list FILE] [--mouse-actions] [DIR ...]
+//!             [--list FILE] [--mouse-actions | --no-mouse-actions] [DIR ...]
 //! ```
 //!
 //! Serves the WPT checkout (default `$RH_WPT_DIR`, else
@@ -38,7 +38,8 @@ const DEFAULT_DIRS: &[&str] = &[
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--worker") {
-        worker(&args[2], Path::new(&args[3]), reftest::Options { mouse_actions: args.get(4).map(String::as_str) == Some("--mouse-actions") });
+        let mode = args.get(4).map(String::as_str);
+        worker(&args[2], Path::new(&args[3]), reftest::Options { mouse_actions: mode == Some("--mouse-actions") }, mode == Some("--mouse-actions-auto"));
         return;
     }
     let mut wpt = std::env::var("RH_WPT_DIR").unwrap_or_else(|_| "/mnt/hdd5tb/rabbithole/suites/wpt".into());
@@ -49,7 +50,12 @@ fn main() {
     let mut baseline: Option<String> = None;
     let mut update = false;
     let mut compare = false;
-    let mut options = reftest::Options::default();
+    // By default (profile `auto`), mouse actions run only in the tests that
+    // drive the mouse alone with `test_driver.Actions` (see
+    // `pointer_actions_only`); `--mouse-actions` runs them in every test,
+    // `--no-mouse-actions` in none.
+    let mut options = reftest::Options { mouse_actions: true };
+    let mut auto_actions = true;
     let mut filter: Option<String> = None;
     let mut list: Option<String> = None;
     let mut dirs: Vec<String> = Vec::new();
@@ -71,7 +77,18 @@ fn main() {
             "--list" => list = Some(val()),
             "--update-baseline" => update = true,
             "--compare" => compare = true,
-            "--mouse-actions" => options.mouse_actions = true,
+            "--mouse-actions" => {
+                options.mouse_actions = true;
+                auto_actions = false;
+            }
+            "--no-mouse-actions" => {
+                options.mouse_actions = false;
+                auto_actions = false;
+            }
+            "--mouse-actions-auto" => {
+                options.mouse_actions = true;
+                auto_actions = true;
+            }
             _ => dirs.push(a.trim_end_matches('/').to_string()),
         }
         i += 1;
@@ -105,7 +122,8 @@ fn main() {
             tests.push((d.clone(), t));
         }
     }
-    eprintln!("{} reftests in {} directories; {jobs} worker(s), {timeout}s timeout; mouse-actions={}", tests.len(), dirs.len(), options.mouse_actions);
+    let profile = if auto_actions { "auto".to_string() } else { options.mouse_actions.to_string() };
+    eprintln!("{} reftests in {} directories; {jobs} worker(s), {timeout}s timeout; mouse-actions={profile}", tests.len(), dirs.len());
 
     // Run them.
     let (res_tx, res_rx) = mpsc::channel::<(usize, String, String)>();
@@ -126,7 +144,7 @@ fn main() {
                 let Some(idx) = queue.lock().unwrap().pop_front() else { break };
                 let path = &paths[idx];
                 if w.is_none() {
-                    w = Worker::spawn(&exe, &base, &root, mem_kb, options);
+                    w = Worker::spawn(&exe, &base, &root, mem_kb, options, auto_actions);
                 }
                 let Some(wk) = w.as_mut() else {
                     let _ = res_tx.send((idx, "CRASH".into(), "cannot start worker".into()));
@@ -212,7 +230,7 @@ fn main() {
         println!("{:<28} {:>6} {:>6} {:>6.1}%", d, p, t, pct(*p, *t));
     }
     println!("{:<28} {:>6} {:>6} {:>6.1}%", "TOTAL", tp, tt, pct(tp, tt));
-    eprintln!("WPT run profile: mouse-actions={}", options.mouse_actions);
+    eprintln!("WPT run profile: mouse-actions={profile}");
     if let Some(o) = &out {
         let _ = std::fs::write(o, lines);
     }
@@ -284,7 +302,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(exe: &Path, base: &str, root: &Path, mem_kb: u64, options: reftest::Options) -> Option<Worker> {
+    fn spawn(exe: &Path, base: &str, root: &Path, mem_kb: u64, options: reftest::Options, auto_actions: bool) -> Option<Worker> {
         let mut cmd = if cfg!(unix) && mem_kb > 0 {
             // Bound the worker's address space (`ulimit -v`).
             let mut c = Command::new("sh");
@@ -296,7 +314,7 @@ impl Worker {
             c
         };
         // The shell wrapper forwards its fourth positional argument too.
-        cmd.arg(if options.mouse_actions { "--mouse-actions" } else { "--no-mouse-actions" });
+        cmd.arg(if auto_actions { "--mouse-actions-auto" } else if options.mouse_actions { "--mouse-actions" } else { "--no-mouse-actions" });
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env("RH_HTTP_CACHE", "0");
         let mut child = cmd.spawn().ok()?;
         let stdin = child.stdin.take()?;
@@ -314,9 +332,15 @@ impl Worker {
     }
 }
 
+/// Does a test drive only the mouse with `test_driver.Actions` (which the
+/// WPT mouse backend supports: no keyboard or wheel sources, no frames)?
+fn pointer_actions_only(src: &str) -> bool {
+    src.contains("testdriver-actions.js") && !["keyDown", "keyUp", "scroll(", "Wheel", "<iframe"].iter().any(|k| src.contains(k))
+}
+
 /// Worker process: read test paths from stdin, print one `RESULT` line per
 /// test.
-fn worker(base: &str, root: &Path, options: reftest::Options) {
+fn worker(base: &str, root: &Path, options: reftest::Options, auto_actions: bool) {
     let dump = std::env::var("RH_REFTEST_DUMP").ok().map(PathBuf::from);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -337,6 +361,7 @@ fn worker(base: &str, root: &Path, options: reftest::Options) {
         let src = std::fs::read_to_string(root.join(&path)).unwrap_or_default();
         let url = format!("{base}{path}");
         let dump_dir = dump.as_ref().map(|d| d.join(&path));
+        let options = if auto_actions { reftest::Options { mouse_actions: pointer_actions_only(&src) } } else { options };
         let outcome = reftest::run_test_with_options(&mut engine, &url, &src, Duration::from_secs(5), dump_dir.as_deref(), options);
         let (status, detail) = match outcome {
             reftest::Outcome::Pass => ("PASS", String::new()),

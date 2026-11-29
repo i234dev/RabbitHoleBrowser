@@ -2472,8 +2472,12 @@ fn form_submit(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 fn form_request_submit(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "requestSubmit")?;
     let submitter = node_of(realm, &arg(args, 0)).map(|s| s.node);
-    let r = crate::events::dispatch(realm, TargetKey::Node(n), "submit", crate::EventInit::simple(true, true), false);
-    if !r.default_prevented && n.doc == 0 {
+    if !crate::events::begin_submission_events(n) {
+        return Ok(Value::Undefined);
+    }
+    let go = crate::events::prepare_submission(realm, n, submitter) && !crate::events::dispatch(realm, TargetKey::Node(n), "submit", crate::EventInit::simple(true, true), false).default_prevented;
+    crate::events::end_submission_events(n);
+    if go && n.doc == 0 {
         with_env(|env| env.submit_form(n.node, submitter));
     }
     Ok(Value::Undefined)

@@ -906,6 +906,19 @@ pub enum BackgroundImage {
     /// Resolved-as-written URL string (the engine resolves it against the
     /// stylesheet / document base).
     Url(String),
+    /// An `image-set()` URL chosen with a resolution other than 1x: the
+    /// image's natural size is divided by the resolution (dppx). Zero
+    /// makes the size infinite: nothing paints.
+    ScaledUrl(String, f32),
+    /// `image(<image-src>#?, <color>?)`: the first image that loads (a
+    /// color is a solid image).
+    Fallback(Vec<BackgroundImage>),
+    /// `cross-fade(<image> && <percentage>?#)`: the images blended by
+    /// their weights (percentages; `None` shares what remains).
+    CrossFade(Vec<(BackgroundImage, Option<f32>)>),
+    /// A `<color>` operand of `cross-fade()`: a solid image with no natural
+    /// size (and the color's own notation, for CSSOM).
+    Solid(Color, Option<std::rc::Rc<crate::ComputedColor>>),
     LinearGradient {
         direction: GradientDirection,
         stops: Vec<GradientStop>,
@@ -931,6 +944,25 @@ pub enum BackgroundImage {
         repeating: bool,
         interp: crate::ColorInterp,
     },
+}
+
+impl BackgroundImage {
+    /// Calls `f` with every URL the image may show.
+    pub fn for_each_url(&self, f: &mut dyn FnMut(&String)) {
+        match self {
+            BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => f(u),
+            BackgroundImage::Fallback(list) => list.iter().for_each(|i| i.for_each_url(f)),
+            BackgroundImage::CrossFade(list) => list.iter().for_each(|(i, _)| i.for_each_url(f)),
+            _ => {}
+        }
+    }
+
+    /// Whether the image may show a URL.
+    pub fn has_url(&self) -> bool {
+        let mut any = false;
+        self.for_each_url(&mut |_| any = true);
+        any
+    }
 }
 
 /// The inherited font feature properties (CSS Fonts 4 §6-7), each as the
@@ -1494,6 +1526,9 @@ pub enum ContentItem {
     NoCloseQuote,
     /// `url(...)` image
     Url(String),
+    /// An `image-set()` image chosen at a resolution other than 1x (its
+    /// natural size is divided by it).
+    ScaledUrl(String, f32),
 }
 
 /// `content` value.
@@ -1743,12 +1778,17 @@ pub struct ComputedStyle {
 
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
+    /// `list-style-image` (inherited); `None` when `none`.
+    pub list_style_image: Option<std::rc::Rc<BackgroundImage>>,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
     /// `overflow-clip-margin`: the box the overflow clip edge starts from
     /// and how far (px) it is outset (CSS Overflow 3 §3.2).
     pub overflow_clip_margin: (BoxArea, f32),
     pub visibility: Visibility,
+    /// `visibility: collapse` (`visibility` is then `Hidden`): flex items
+    /// become struts, table rows and columns are removed.
+    pub visibility_collapse: bool,
     pub z_index: Option<i32>,
     /// `cursor` keyword (one of [`CURSOR_KEYWORDS`]).
     pub cursor: &'static str,
@@ -2189,10 +2229,12 @@ impl ComputedStyle {
             vertical_align: VerticalAlign::Baseline,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
+            list_style_image: None,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             overflow_clip_margin: (BoxArea::PaddingBox, 0.0),
             visibility: Visibility::Visible,
+            visibility_collapse: false,
             z_index: None,
             cursor: "auto",
             flex_grow: 0.0,
@@ -2443,7 +2485,9 @@ impl ComputedStyle {
             white_space: parent.white_space,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
+            list_style_image: parent.list_style_image.clone(),
             visibility: parent.visibility,
+            visibility_collapse: parent.visibility_collapse,
             cursor: parent.cursor,
             text_shadow: parent.text_shadow.clone(),
             word_break: parent.word_break,
@@ -2544,6 +2588,7 @@ impl ComputedStyle {
             && self.list_style_type == o.list_style_type
             && self.list_style_position == o.list_style_position
             && self.visibility == o.visibility
+            && self.visibility_collapse == o.visibility_collapse
             && self.cursor == o.cursor
             && self.text_shadow == o.text_shadow
             && self.word_break == o.word_break

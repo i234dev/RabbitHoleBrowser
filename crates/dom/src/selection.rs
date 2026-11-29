@@ -357,6 +357,34 @@ impl Document {
         out
     }
 
+    /// The replaced elements (`img`, `video`, `canvas`, `embed`,
+    /// `object`) wholly inside the range, in tree order.
+    pub fn replaced_in_range(&self, start: BoundaryPoint, end: BoundaryPoint) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if start == end || matches!(self.nodes[start.node].data, NodeData::Text(_)) && start.node == end.node {
+            return out;
+        }
+        let mut cur = match self.children(start.node).nth(start.offset) {
+            Some(c) => Some(c),
+            None => self.following_skipping_children(start.node),
+        };
+        while let Some(n) = cur {
+            if self.compare_points(BoundaryPoint { node: n, offset: 0 }, end) != Ordering::Less {
+                break;
+            }
+            if let Some(e) = self.element(n) {
+                if matches!(e.tag.as_str(), "img" | "video" | "canvas" | "embed" | "object") {
+                    let inside = self.parent(n).and_then(|p| self.children(p).position(|c| c == n).map(|i| BoundaryPoint { node: p, offset: i + 1 }));
+                    if inside.is_some_and(|after| self.compare_points(after, end) != Ordering::Greater) {
+                        out.push(n);
+                    }
+                }
+            }
+            cur = self.following(n);
+        }
+        out
+    }
+
     /// The next node in tree order.
     fn following(&self, n: NodeId) -> Option<NodeId> {
         if let Some(c) = self.nodes[n].first_child {

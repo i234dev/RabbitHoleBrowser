@@ -1013,13 +1013,19 @@ impl Engine {
     }
 }
 
-/// Some generated content (`::before`, `::after`, `::marker`) shows one of
-/// the images `urls` names.
+/// Some content image (of `::before`, `::after`, `::marker` or an element
+/// replaced by `content: <image>`) shows one of the images `urls` names.
 fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<&str>) -> bool {
     use rabbithole_style::{Content, ContentItem};
-    [&styles.before, &styles.after, &styles.marker].into_iter().flatten().flatten().any(|s| match &s.content {
-        Content::Items(items) => items.iter().any(|i| matches!(i, ContentItem::Url(u) if urls.contains(u.as_str()))),
-        _ => false,
+    [&styles.before, &styles.after, &styles.marker, &styles.styles].into_iter().flatten().flatten().any(|s| {
+        let mut list_image = false;
+        if let Some(i) = s.list_style_image.as_deref() {
+            i.for_each_url(&mut |u| list_image |= urls.contains(u.as_str()));
+        }
+        list_image || match &s.content {
+            Content::Items(items) => items.iter().any(|i| matches!(i, ContentItem::Url(u) | ContentItem::ScaledUrl(u, _) if urls.contains(u.as_str()))),
+            _ => false,
+        }
     })
 }
 
