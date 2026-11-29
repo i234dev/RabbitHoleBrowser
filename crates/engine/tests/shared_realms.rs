@@ -196,3 +196,18 @@ fn a_frame_scripting_its_parent_during_append_child() {
     </script>"#);
     assert_eq!(eval(&e, &mut page, "calls.join()"), "function,after");
 }
+
+#[test]
+fn a_frame_moves_its_own_frame_into_its_parent() {
+    let mut e = engine();
+    let grand = "<script>var p = window.frameElement.parentNode; p.setAttribute('data-runs', String(Number(p.getAttribute('data-runs') || 0) + 1));</script>";
+    let child = format!(
+        "<body><iframe id=g srcdoc=\"{}\"></iframe></body><script>var t = setInterval(function () {{ if (document.body.getAttribute('data-runs')) {{ window.frameElement.parentNode.appendChild(document.getElementById('g')); clearInterval(t); }} }}, 20);</script>",
+        escape_attr(grand)
+    );
+    let mut page = load(&mut e, &format!("<body><iframe srcdoc=\"{}\"></iframe></body>", escape_attr(&child)));
+    settle(&e, &mut page);
+    // The grandchild ran in the child, then (moved, so reloaded) in the parent.
+    assert_eq!(eval(&e, &mut page, "String(document.body.getAttribute('data-runs'))"), "1");
+    assert_eq!(eval(&e, &mut page, "String(document.querySelectorAll('iframe').length)"), "2");
+}
