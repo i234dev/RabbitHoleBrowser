@@ -295,3 +295,38 @@ recorded **0.98880×** versus published `0789695f`, with eight slower pairs.
 All 33 compiler-process checks returned zero in WSL. The experimental
 runner SHA-256 is `f16ba9c2ebec4cb64b9f560ac25879b002d3b7a6bcfaf001c55502e5dded0235`.
 The change remains outside the candidate.
+
+### Direct comparison with 0.2.54 and 0.2.55
+
+From 19:32:35 to 19:46:12 Europe/Madrid on 29 November 2026, the
+Dell ran the full Speedometer 3.1 corpus `1386415be8fe` with 20 workloads
+and three iterations per invocation. All three x86-64 `shot` binaries used
+Rust 1.99.1, aligned `release` builds, native JIT at its default threshold,
+loopback HTTP at 1280 × 900 and logical CPU 8 under WSL2. All four guarded
+build lanes remained locked. The 71 process checks found zero active
+compilers in WSL, and the sibling CPU 9 was at most 0.91 % busy during
+the invocations.
+
+Each version ran once to warm up. Eight measured rounds rotated the order
+of the three versions and a second invocation of the identical 0.2.55
+binary. The comparisons involving 0.2.55 use the geometric mean of its
+two invocation times within each round. Ratios above 1 favor the version
+listed first.
+
+| Comparison | Median ratio | Range | Faster rounds |
+|---|---:|---:|---:|
+| Published 0.2.55 / published 0.2.54 | 1.001559× | 0.983121–1.014400× | 4 of 8 |
+| Candidate 0.2.56 / published 0.2.55 | 0.995808× | 0.979494–1.012722× | 4 of 8 |
+| Candidate 0.2.56 / published 0.2.54 | 0.997443× | 0.983474–1.009780× | 3 of 8 |
+| 0.2.55 repeated / same 0.2.55 binary | 1.000802× | 0.980270–1.033990× | 4 of 8 |
+
+The direct 0.2.56 comparison with 0.2.54 had a median deficit of 0.26 %.
+The difference is small relative to the spread between invocations of the
+same 0.2.55 binary. The 0.2.56 median deficit against 0.2.55 was 0.42 %,
+close to the 0.46 % from the earlier identical-binary control.
+
+| Version | Source revision | `shot` SHA-256 |
+|---|---|---|
+| Published 0.2.54 | `fe5be15a000f1b5573aa2fab91d4255b6336ad0d` | `252cd2638da933f5c150f6945888d0db495dbb356b5a6bec0e1abc631b9e5b8b` |
+| Published 0.2.55 | `0789695f7dfef11b591d1f5ee9c84fc85a259e32` | `b4b4238c49e0f823c6ba4cd2a4bcc75e8a68a5b48433eaf37b4af1e2f66ff65e` |
+| Candidate 0.2.56 | `24c72aa635fda00e53d3c2ea05c72a8a169c9abe` | `25d143ff92e346d53d11cfc22b6632417062e403f94c35cf7ab0514b997af971` |
