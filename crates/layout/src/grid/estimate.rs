@@ -345,7 +345,7 @@ mod tests {
         let reference=crate::layout(&ctx);
         let reference=find(&reference.root,doc.element_by_id("reference").unwrap()).unwrap();
         let expected=(reference.content_rect.w,reference.rect.h);
-        let mut root=crate::wm::prepare(crate::build::Builder::new(&ctx,None).build_root(),doc.body());
+        let (mut root, _) = crate::wm::prepare(crate::build::Builder::new(&ctx, None).build_root(), doc.body());
         let node=find_mut(&mut root,doc.element_by_id("probe").unwrap()).unwrap();
         if styles.get(id).is_some_and(|style|style.writing_mode.is_vertical()) {
             assert!(node.wm_wrapper,"measure the anonymous wrapper, not its logical inner");
