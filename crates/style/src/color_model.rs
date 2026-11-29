@@ -886,6 +886,11 @@ impl Spec {
         let mut space = func.space();
         if func == Func::Color {
             let first = vals.first()?;
+            if let [Token::Ident(name)] = first {
+                if name.starts_with("--") {
+                    return Self::parse_profiled(name, &vals[1..], a);
+                }
+            }
             space = Space::predefined(&crate::values::ident(first)?)?;
             vals.remove(0);
         }
@@ -903,6 +908,28 @@ impl Spec {
         };
         let comps: [Comp; 3] = comps.try_into().ok()?;
         Some(Spec::Abs { func, space, comps: Box::new(comps), alpha, legacy_syntax: false })
+    }
+
+    /// `color(--name c1 c2 c3 [/ alpha])` in a loaded `@color-profile`
+    /// (CSS Color 5 §9): the color in XYZ (D50, the ICC connection space).
+    /// Invalid while the profile is not loaded.
+    fn parse_profiled(name: &str, vals: &[&[Token]], a: Option<&[Token]>) -> Option<Spec> {
+        let profile = crate::color_profile::lookup(name)?;
+        let [c0, c1, c2] = vals else { return None };
+        let mut rgb = [0.0; 3];
+        for (v, c) in rgb.iter_mut().zip([c0, c1, c2]) {
+            *v = match Comp::parse(c, false, &[])? {
+                Comp::Num(n) => n,
+                Comp::Pct(p) => p / 100.0,
+                _ => return None,
+            };
+        }
+        let xyz = profile.to_xyz_d50(rgb);
+        let alpha = match a {
+            Some(a) => Some(Comp::parse(a, false, &[])?),
+            None => None,
+        };
+        Some(Spec::Abs { func: Func::Color, space: Space::XyzD50, comps: Box::new(xyz.map(Comp::Num)), alpha, legacy_syntax: false })
     }
 
     fn parse_relative(func: Func, inner: &[Token]) -> Option<Spec> {
