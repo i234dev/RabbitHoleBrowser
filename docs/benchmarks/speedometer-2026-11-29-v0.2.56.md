@@ -68,3 +68,28 @@ Across all eight rounds the median combined ratio was **0.99176×**. The
 two invocations of the identical 0.2.55 binary had a median ratio of
 1.00174×. Their timings became more consistent in rounds 4–8, whose
 median combined ratio was 0.99204×. The record includes all eight rounds.
+
+## Cross-machine diagnostic
+
+From 14:23 to 14:35 Europe/Madrid, the same binaries and corpus ran on
+logical CPU 2 of a separate x86-64 Linux KVM guest (Intel Core i5-7500T).
+Six rotating A/B/C rounds each exercised the full 20-workload corpus with
+three iterations per invocation. Two invocations again used the identical
+published binary. The median combined ratio on this guest was **1.00193×**,
+with a range of 0.99618–1.01370×.
+
+The guest reproduced a difference in specific phases. In
+`TodoMVC-Preact-Complex-DOM/Adding100Items` the ratios were 0.9779× overall,
+0.9982× for the synchronous part and 0.9761× for the phase that ends by
+forcing layout with `getBoundingClientRect()`. The corresponding
+layout-forcing phase was 0.9614× for `TodoMVC-WebComponents/Adding100Items`
+and 0.9738× for `TodoMVC-Lit-Complex-DOM/CompletingAllItems`. These phases
+include work performed between the interaction and the geometry read.
+
+Two additional traced runs per version marked those phases and logged
+the engine's incremental work. In the Preact phase both versions restyled
+517 elements and made one layout pass. The median recorded time for layout
+and display-list preparation was 5.544 ms for published and 5.776 ms for
+the candidate. The Web Components phase restyled 818 elements and made
+one layout pass in both versions. Median style time was 5.493 ms and
+5.783 ms respectively. These runs used debug logging for attribution.
