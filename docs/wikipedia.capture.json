@@ -1,0 +1,19 @@
+{
+  "browser_version": "0.2.56",
+  "source_revision_before_documentation_commit": "35e603785f6716dc1d4d3e24808f6804ab75b12a",
+  "binary": "CI artifact browser-ubuntu-latest-35e603785f6716dc1d4d3e24808f6804ab75b12a (run 46306126513)",
+  "profile": "release",
+  "jit": "on (default)",
+  "binary_sha256": "bfda420bb1b0e9d26bbd785fad1c90c89656912f69c90e07fad5a48ed8a323a1",
+  "performance_measurement": false,
+  "url": "https://en.wikipedia.org/wiki/Web_browser",
+  "title": "Web browser - Wikipedia",
+  "viewport_css_px": [
+    1100,
+    800
+  ],
+  "captured_utc": "2026-11-29T20:38:47+00:00",
+  "scope": "Live public Wikipedia article captured with the RabbitHole CLI. The page and its assets can change.",
+  "visual_review": "Article heading, text, thumbnails and video poster are visible at the recorded viewport size.",
+  "png_sha256": "a232e4e51bbdda12840f9ce0d819451e9cf855ac5d0ffb2998538698a26085b6"
+}
