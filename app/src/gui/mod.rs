@@ -2350,7 +2350,15 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw()
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => self.handle_key(&event, event_loop),
+            WindowEvent::KeyboardInput { event, .. } => {
+                #[cfg(target_os = "android")]
+                let event = {
+                    let mut event = event;
+                    android::normalize_key(&mut event);
+                    event
+                };
+                self.handle_key(&event, event_loop)
+            }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.handle_text_input(&text),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;

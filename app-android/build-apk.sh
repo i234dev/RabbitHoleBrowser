@@ -14,6 +14,8 @@
 #                     keep it outside the repository)
 #   KS_PASS           keystore password (default: android, debug only)
 #   CARGO_PROFILE     cargo profile (default: release)
+#   CARGO             cargo command (default: cargo; may carry a wrapper
+#                     such as a lock, split on spaces)
 #
 # CC/AR/linker variables for the target are derived from the NDK unless
 # already set.
@@ -49,7 +51,7 @@ VERSION_CODE=$((MAJ * 1000000 + MIN * 1000 + PAT))
 OUT=${1:-"$ROOT/rabbithole-android-$VERSION.apk"}
 
 cd "$ROOT"
-cargo build -p rabbithole-android --target $TARGET --profile "$PROFILE"
+${CARGO:-cargo} build -p rabbithole-android --target $TARGET --profile "$PROFILE"
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 SO="$TARGET_DIR/$TARGET/$PROFILE/librabbithole.so"
 [ -f "$SO" ] || { echo "missing $SO" >&2; exit 1; }

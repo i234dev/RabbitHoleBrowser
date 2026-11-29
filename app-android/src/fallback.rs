@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ndk::native_window::NativeWindow;
 use rabbithole_gfx::{Canvas, Color, Family, FontContext};
-use winit::platform::android::activity::input::InputStatus;
+use winit::platform::android::activity::InputStatus;
 use winit::platform::android::activity::{AndroidApp, MainEvent, PollEvent};
 
 pub fn show_error(app: &AndroidApp, error: &str) {

@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{MouseButton, MouseScrollDelta, Touch, TouchPhase};
+use winit::event::{KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase};
+use winit::keyboard::{Key, NamedKey};
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::android::activity::AndroidApp;
 
@@ -23,6 +24,23 @@ pub fn set_app(app: AndroidApp) {
 
 pub fn app() -> Option<&'static AndroidApp> {
     ANDROID_APP.get()
+}
+
+/// winit maps keys through Android's KeyCharacterMap, so Enter and Tab
+/// arrive as the characters "\n" and "\t": give them their desktop
+/// names (Enter submits the address bar and forms).
+pub fn normalize_key(event: &mut KeyEvent) {
+    let named = match &event.logical_key {
+        Key::Character(c) if c.as_str() == "\n" || c.as_str() == "\r" => Some((NamedKey::Enter, "\r")),
+        Key::Character(c) if c.as_str() == "\t" => Some((NamedKey::Tab, "\t")),
+        _ => None,
+    };
+    if let Some((key, text)) = named {
+        event.logical_key = Key::Named(key);
+        if event.text.is_some() {
+            event.text = Some(text.into());
+        }
+    }
 }
 
 /// Drag distance (logical px) before a touch becomes a scroll.
