@@ -277,3 +277,21 @@ All 35 incremental tests passed. On the same five selected workloads from
 unchanged candidate, with three faster rounds. Web Components async gave
 1.00487× and Preact async gave 0.96960×. The experiment remains outside the
 candidate.
+
+### Sharing structural subject features between scopes
+
+A separate experiment reused one set of structural subject features across
+all affected scopes while preserving the local features from other
+dependencies. The 35 incremental tests passed, including a batch that
+combines structural and class changes on a shadow host with slotted
+children. In six rotating Dell rounds on the five focused Speedometer
+workloads from 19:09:36 to 19:10:53, it recorded 0.99477× overall against the unchanged `24c72aa6`
+candidate, with two faster rounds. The Web Components and Lit async
+phases recorded 0.99111× and 0.97321× respectively.
+
+The subsequent full-corpus run (19:10:53–19:17:10 Europe/Madrid, same Dell,
+CPU 8, aligned `release`, default JIT, three iterations per invocation)
+recorded **0.98880×** versus published `0789695f`, with eight slower pairs.
+All 33 compiler-process checks returned zero in WSL. The experimental
+runner SHA-256 is `f16ba9c2ebec4cb64b9f560ac25879b002d3b7a6bcfaf001c55502e5dded0235`.
+The change remains outside the candidate.
