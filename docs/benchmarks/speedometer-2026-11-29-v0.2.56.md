@@ -38,3 +38,33 @@ that merge (`a18b458e`) measured 0.8951×. Skipping orthogonal sizing context
 on box trees with no orthogonal flow recovered those workloads to 0.9961× in
 the experimental build. The full-corpus table above measures the resulting
 integration.
+
+## Repetition with an identical-binary control
+
+The same binaries and full corpus ran again from 13:57 to 14:07
+Europe/Madrid, with browser conformance runs paused and all four guarded
+build lanes locked. The preflight and the checks before and after each of
+the 24 invocations recorded zero active compiler processes in WSL. Logical
+CPU 9, the sibling of CPU 8 in the guest topology, was 0.20 % busy at the
+median and 0.31 % at most during the invocations. The guest logs cover WSL
+processes and guest CPU time.
+
+`A` and `C` are separate invocations of the same published 0.2.55 binary.
+`B` is the same 0.2.56 candidate. The order varies by round. The last column
+compares the geometric mean of the two control timings with the candidate.
+
+| Round | A (ms) | B (ms) | C (ms) | A/C | Combined controls / B |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 194.01 | 201.56 | 207.72 | 0.93400 | 0.99597 |
+| 2 | 213.29 | 218.37 | 201.65 | 1.05772 | 0.94971 |
+| 3 | 203.64 | 235.85 | 228.16 | 0.89253 | 0.91394 |
+| 4 | 197.02 | 196.44 | 195.54 | 1.00757 | 0.99918 |
+| 5 | 195.57 | 196.96 | 194.99 | 1.00297 | 0.99147 |
+| 6 | 195.87 | 197.93 | 194.80 | 1.00549 | 0.98689 |
+| 7 | 194.49 | 194.84 | 194.39 | 1.00051 | 0.99795 |
+| 8 | 194.21 | 196.14 | 194.95 | 0.99620 | 0.99204 |
+
+Across all eight rounds the median combined ratio was **0.99176×**. The
+two invocations of the identical 0.2.55 binary had a median ratio of
+1.00174×. Their timings became more consistent in rounds 4–8, whose
+median combined ratio was 0.99204×. The record includes all eight rounds.
