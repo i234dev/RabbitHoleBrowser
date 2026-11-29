@@ -1229,13 +1229,13 @@ impl Gen<'_> {
         let a = &mut self.a;
         // the callee's context; enter its code at instruction 0
         a.store64(Mem::base(CTX, CTX_SLOTS), RAX);
-        a.load64(RCX, Mem::base(R10, c.fc_consts));
-        a.store64(Mem::base(CTX, CTX_CONSTS), RCX);
+        a.mov_rr64(SLOTS, RAX);
+        a.load64(CONSTS, Mem::base(R10, c.fc_consts));
+        a.store64(Mem::base(CTX, CTX_CONSTS), CONSTS);
         a.store64(Mem::base(CTX, CTX_CODE), R10);
         a.store32_imm(Mem::base(CTX, CTX_PC), 0);
         a.load64(RAX, Mem::base(R10, c.fc_entry));
-        a.alu_ri64(Alu::Add, RAX, INNER_ENTRY as i32);
-        a.mov_imm32(RSI, 0);
+        a.alu_ri64(Alu::Add, RAX, FIRST_INSTRUCTION as i32);
         a.jmp_r(RAX);
     }
 
@@ -1750,6 +1750,10 @@ impl Gen<'_> {
 /// function's code.
 pub(super) const INNER_ENTRY: usize = 40;
 
+/// Offset of bytecode instruction 0 when the caller has already installed
+/// the callee's slot and constant bases. [`validate`] rejects empty code.
+const FIRST_INSTRUCTION: usize = 80;
+
 // Shared with the pure unwind descriptor tests: these helpers emit exactly the
 // same instructions used by the compiler, without allocating executable memory.
 pub(super) fn emit_prologue(a: &mut Asm) {
@@ -1808,6 +1812,8 @@ pub(super) fn compile(code: &FunctionCode, dump: bool) -> Result<(super::CodeMem
     #[cfg(windows)]
     let dispatch_jump = a.pos();
     a.jmp_r(RAX);
+    a.align(16);
+    assert_eq!(a.pos(), FIRST_INSTRUCTION, "first native instruction offset");
 
     let rc = super::rc_inline();
     let lay = if rc { super::layout::get() } else { None };
