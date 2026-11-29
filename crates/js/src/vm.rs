@@ -1623,11 +1623,16 @@ impl Realm {
     /// for the collector: a callback without loops or calls of its own,
     /// run many times by a native, still reaches safe points. Called once
     /// the callee's frame holds its arguments.
+    ///
+    /// The countdown is its own: sharing the run loop's `tick` let a loop
+    /// whose ticks per iteration divide the interval (`for (;;) { native
+    /// calling back; f() }`) have every zero land here, where the watchdog
+    /// is not checked, so the loop never reached a full safe point.
     #[inline]
     fn entry_tick(&mut self) {
-        self.tick = self.tick.wrapping_sub(1);
-        if self.tick == 0 {
-            self.tick = self.tick_interval();
+        self.entry_ticks = self.entry_ticks.wrapping_sub(1);
+        if self.entry_ticks == 0 {
+            self.entry_ticks = self.tick_interval();
             self.maybe_gc();
         }
     }
