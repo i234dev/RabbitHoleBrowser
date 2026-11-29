@@ -100,6 +100,8 @@ pub struct HostState {
     /// document changed: `el.childNodes === el.childNodes`).
     pub child_lists: HashMap<NodeRef, (ObjectId, u64)>,
     pub protos: HashMap<&'static str, ObjectId>,
+    /// Parsed selector syntax. Matches are recomputed for the current tree and scope.
+    pub parsed_selectors: HashMap<String, Rc<[rabbithole_css::Selector]>>,
     /// Private property keys for URL <-> query-list GC edges. The keys do
     /// not root any instances; the owning objects hold the traced values.
     pub url_links: (rabbithole_js::SymbolId, rabbithole_js::SymbolId),

@@ -7,6 +7,7 @@ use crate::host::*;
 use rabbithole_css::{selector::{SelectorMatcher, SelectorParser}, Selector, Tokenizer};
 use rabbithole_dom::{Document, Namespace, NodeData, NodeId};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value, ENUMERABLE, HIDDEN};
+use std::rc::Rc;
 
 pub const ELEMENT_NODE: f64 = 1.0;
 pub const TEXT_NODE: f64 = 3.0;
@@ -122,13 +123,31 @@ pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
 }
 
 /// Parse a selector list (SyntaxError DOMException on failure).
-pub(crate) fn parse_selectors(realm: &mut Realm, src: &str) -> JsResult<Vec<Selector>> {
+pub(crate) fn parse_selectors(realm: &mut Realm, src: &str) -> JsResult<Rc<[Selector]>> {
+    const MAX_SELECTOR_BYTES: usize = 256;
+    const MAX_CACHED_SELECTORS: usize = 64;
+    let host = (src.len() <= MAX_SELECTOR_BYTES).then(state);
+    if let Some(host) = &host {
+        if let Some(list) = host.borrow().parsed_selectors.get(src) {
+            return Ok(Rc::clone(list));
+        }
+    }
+
     let toks = Tokenizer::tokenize(src);
     let mut p = SelectorParser::new(&toks);
-    match p.parse_list_strict() {
-        Some(list) if !list.is_empty() => Ok(list),
-        _ => Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("'{src}' is not a valid selector"))),
+    let Some(list) = p.parse_list_strict().filter(|list| !list.is_empty()) else {
+        return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("'{src}' is not a valid selector")));
+    };
+    let list: Rc<[Selector]> = list.into();
+    if let Some(host) = host {
+        let mut host = host.borrow_mut();
+        let cache = &mut host.parsed_selectors;
+        if cache.len() == MAX_CACHED_SELECTORS {
+            cache.clear();
+        }
+        cache.insert(src.to_owned(), Rc::clone(&list));
     }
+    Ok(list)
 }
 
 /// `querySelectorAll` over the descendants of `root` (exclusive).
