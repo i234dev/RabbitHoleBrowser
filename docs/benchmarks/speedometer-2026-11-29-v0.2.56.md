@@ -204,3 +204,36 @@ interpreter. These results describe the native ARM64 macOS run.
 Published `shot` SHA-256 `3dabd7b90836431c29b32b8ac9e1ab0e0043d5cfea7c24662a41a7d831c26cfe`.
 Candidate `shot` SHA-256 `65b134c028734a4dc204403f9b01754d1c0b98d6d1eec81f36a969415c82c915`.
 Candidate CLI SHA-256 `3c2383ce3d7b1aa02a37b2a07087702f1732bdf3d59b79f9dcea712b5caab362`.
+
+## Focused Dell comparison of CSS invalidation changes
+
+On 29 November 2026, 18:18–18:20 Europe/Madrid, the Dell ran six rotating
+rounds on CPU 8 with Rust 1.99.1, the aligned `release` profile and the
+default JIT. It used the same Speedometer 3.1 corpus and three iterations
+per invocation on four workloads (JavaScript ES5, JavaScript ES6 Webpack
+Complex DOM, Web Components and Lit Complex DOM). Two invocations per
+round used the identical `215ce860` `shot` built before the
+smooth-interaction merge. The intermediate trees each combine that CSS
+parent with a prefix of the smooth-interaction branch. Combining the full
+branch produces the tree of merge `1483592c`. All 77 compiler checks
+recorded zero in WSL.
+
+| Added changes on the CSS parent | Four workloads | Web Components | Web Components `Adding100Items/Async` |
+|---|---:|---:|---:|
+| Subject-based invalidation through `90dcd225` | 0.98568× | 0.95264× | 0.96584× |
+| Through rendering observers `4a386e60` | 0.99043× | 0.97601× | 0.96920× |
+| Through attribute and `:has()` invalidation `e4aac968` | 0.99301× | 0.96615× | 0.95437× |
+| Full merge `1483592c` | 1.00059× | 0.97701× | 0.96713× |
+
+Ratios use the geometric mean of the two reference timings in each round.
+The first prefix was slower in all six Web Components runs. The full
+merge recovered part of that workload's cost. Its four-workload median
+was close to parity. These are focused results on intermediate trees.
+
+From 18:25:49 to 18:26:56, the same workloads and conditions tested a
+single-file experiment on candidate `24c72aa6`. The change reused the
+scoped invalidation stack and walked the existing sibling links in reverse
+order instead of allocating a child list at each traversal step. It
+measured 1.01838× in the Web Components async phase (five of six faster
+rounds), 0.97285× in the Lit async phase and 0.99845× overall versus the
+unchanged candidate. The experiment remains outside the release candidate.
