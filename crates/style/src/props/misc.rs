@@ -288,6 +288,39 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 _ => {}
             }
         }
+        "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" => {
+            let kw = |c: &[Token]| match values::ident(c).as_deref() {
+                Some("auto") => Some(Overscroll::Auto),
+                Some("contain") => Some(Overscroll::Contain),
+                Some("none") => Some(Overscroll::None),
+                _ => None,
+            };
+            match name {
+                "overscroll-behavior" => {
+                    if comps.len() <= 2 {
+                        if let (Some(x), Some(y)) = (kw(c0), kw(comps.get(1).copied().unwrap_or(c0))) {
+                            style.overscroll_x = x;
+                            style.overscroll_y = y;
+                        }
+                    }
+                }
+                "overscroll-behavior-x" | "overscroll-behavior-inline" => {
+                    if let Some(v) = kw(c0) {
+                        style.overscroll_x = v;
+                    }
+                }
+                _ => {
+                    if let Some(v) = kw(c0) {
+                        style.overscroll_y = v;
+                    }
+                }
+            }
+        }
+        "scroll-behavior" => {
+            if let Some(k) = values::ident(c0).filter(|k| matches!(k.as_str(), "auto" | "smooth")) {
+                style.scroll_smooth = k == "smooth";
+            }
+        }
         "overflow-anchor" => {
             if let Some(kw) = values::ident(c0).filter(|k| matches!(k.as_str(), "auto" | "none")) {
                 style.overflow_anchor_none = kw == "none";
@@ -604,8 +637,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             style.container_inline = inline;
             note_container(inline);
         }
-        "list-style-image" | "overscroll-behavior" | "overscroll-behavior-x"
-        | "overscroll-behavior-y" | "scroll-behavior" | "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
+        "list-style-image" | "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
         | "scroll-padding-top" | "scroll-margin-bottom" | "scroll-margin-left" | "scroll-margin-right" | "scrollbar-width"
         | "scrollbar-color" | "scrollbar-gutter" | "column-gap-x"
         | "box-decoration-break" | "caret-color"

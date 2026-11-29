@@ -1199,6 +1199,7 @@ impl Engine {
             images_changed = true;
         }
         let anim_out = self.dispatch_animation_events(page);
+        let scroll_anim_out = self.advance_scroll_animations(page);
         let link_out = self.fire_link_events(page);
         let scroll_out = if std::mem::take(&mut page.script.scroll_event_pending) {
             self.dispatch_window_event(page, "scroll")
@@ -1219,6 +1220,7 @@ impl Engine {
         out.merge(link_out);
         out.merge(scroll_out);
         out.merge(anim_out);
+        out.merge(scroll_anim_out);
         if console_deadline.is_none_or(|deadline| std::time::Instant::now() < deadline) {
             let frames_out = self.tick_frames(page);
             out.merge(frames_out);
@@ -1603,6 +1605,9 @@ impl Page {
         };
         if let Some(a) = self.anim.next_due() {
             due = Some(due.map(|d| d.min(a)).unwrap_or(a));
+        }
+        if !self.scroll_animations.is_empty() {
+            due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
         if !self.script.link_events.is_empty() || self.script.scroll_event_pending {
             due = Some(0.0);

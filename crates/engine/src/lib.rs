@@ -18,6 +18,7 @@ mod service_worker_navigation;
 pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
+pub mod keyscroll;
 pub mod pointer;
 mod present;
 pub mod reftest;
@@ -1222,6 +1223,9 @@ pub struct Page {
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
+    /// Smooth keyboard scrolls in progress and when the next step is due.
+    pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
+    pub(crate) scroll_animation_due: f64,
     /// Image loading after the first layout (lazy, srcset, scripts).
     pub image_state: images::ImageState,
     /// Hover / pressed-button state for pointer events.
@@ -1494,6 +1498,8 @@ impl Engine {
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
+            scroll_animations: Vec::new(),
+            scroll_animation_due: 0.0,
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             image_state: images::ImageState::default(),

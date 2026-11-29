@@ -944,7 +944,7 @@ impl App {
         let Some(tab) = self.tab() else { return false };
         let st = tab.state;
         let m = self.modifiers;
-        if st.editing || st.key_listeners || st.focused || m.alt_key() || m.super_key() {
+        if st.editing || st.key_listeners || st.focused || st.inner_scroll_target || m.alt_key() || m.super_key() {
             return false;
         }
         let ctrl = m.control_key();
