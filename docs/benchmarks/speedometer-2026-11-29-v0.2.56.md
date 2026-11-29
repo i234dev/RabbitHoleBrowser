@@ -385,3 +385,56 @@ found zero active compilers. The sibling CPU was at most 0.323 % busy.
 The visited-link experiment scored 1.01231× in the JavaScript ES5 delete
 async phase and 1.01143× in the React Complex DOM delete async phase.
 These focused comparisons recorded five and four faster rounds respectively.
+
+### Shadow tree traversal and later experiments
+
+The same eight workloads ran on Dell CPU 8 from 20:31:29 to 20:35:16.
+All three trials and the reference used aligned `release` builds, native
+JIT, three iterations per invocation and eight rotating rounds after
+warm-up. All 73 process checks found zero active compilers in WSL.
+
+| Change | Revision | Median ratio vs. unchanged | Faster rounds |
+|---|---|---:|---:|
+| Use fast hashing for temporary style invalidation NodeId maps | `dc369038` | 1.00000× | 4 of 8 |
+| Reuse shadow relationships and traverse existing sibling links | `4a60f3d4` | 1.00477× | 6 of 8 |
+| Skip child translation for a zero layout delta | `c74c2a6c` | 0.99438× | 3 of 8 |
+
+The shadow traversal change scored 1.03391× in the Web Components add
+async phase and 1.01480× in the React Complex DOM delete async phase.
+It was faster in six of eight rounds for each phase. Its 15 DOM unit
+tests passed, including the slot and traversal-order checks.
+
+Four more trials ran on the same Dell and eight workloads from 20:43:36
+to 20:49:21. The five binaries rotated through ten measured rounds after
+warm-up. All 111 compiler checks returned zero in WSL.
+
+| Change | Revision | Median ratio vs. unchanged | Faster rounds |
+|---|---|---:|---:|
+| Simplify property lookup on small JavaScript shapes | `e2a8ba4e` | 0.99499× | 2 of 10 |
+| Skip detached boxes when indexing layout reuse | `98712883` | 0.99200× | 3 of 10 |
+| Avoid dirtying frames during reads or clean global writes | `2bf88cc3` | 0.99011× | 4 of 10 |
+| Reuse the first style flush during restyle and layout | `09fe0c0c` | 0.99615× | 4 of 10 |
+
+### Full-corpus cross-machine checks
+
+From 20:24:43 to 20:44:01, a Linux KVM guest on an Intel Core i5-7500T
+compared published `0789695f`, unchanged `24c72aa6` and the visited-link
+experiment `56654f06` on logical CPU 2. The eight rotating measured rounds
+used all 20 workloads and three iterations per invocation with native JIT.
+All 55 process checks found zero active compilers in the guest. The
+visited-link change scored 0.99358× versus the unchanged candidate with
+three faster rounds, and 0.99893× versus published with four faster rounds.
+
+From 20:40:58 to 20:45:53, the MacBook Air M5 ran the published interpreter
+(`0789695f`), the unchanged native JIT candidate (`c46d8a7b`) and the native
+JIT candidate with both visited-link and shadow traversal changes
+(`792259a7`). All ran the 20 workloads of corpus `1386415be8fe` for eight
+rotating measured rounds and three iterations per invocation. The Mac
+was on AC power. All 55 compiler checks returned zero, and macOS recorded
+no thermal warnings. The combined candidate scored 0.99968× versus the
+unchanged candidate with three faster rounds, and 1.07159× versus
+published with eight faster rounds. The combined candidate passed all
+35 incremental checks on the Mac.
+
+The combined Apple Silicon `shot` SHA-256 was
+`32cb24d9ff966204be371d830e18f86711b1c125cf6b08c37b5836d464742eea`.
