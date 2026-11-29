@@ -2639,6 +2639,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         if !self.visible(&f.rect) {
                             return;
                         }
+                        // Web font in its `font-display` block period:
+                        // laid out with the fallback, painted invisible.
+                        if self.ctx.fonts.has_blocked_families() && f.node.and_then(|n| self.ctx.styles.get(n)).is_some_and(|s| self.ctx.fonts.family_list_blocked(&s.font_family_list)) {
+                            return;
+                        }
                         if self.flipped {
                             let cy = f.rect.y + f.rect.h / 2.0;
                             self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * cy]));

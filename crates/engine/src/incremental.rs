@@ -149,6 +149,26 @@ impl IncrementalState {
         self.unloaded_families = families;
     }
 
+    /// Web fonts were added for families that the styles of `affected`
+    /// (and their pseudo-elements) name: restyle and lay out those
+    /// elements only instead of everything. False when there are no
+    /// styles to update yet (the caller lays out everything).
+    /// `before`: the font selection generation before they were added
+    /// (other font changes since the last flush still restyle everything).
+    pub(crate) fn fonts_added(&mut self, fonts: &rabbithole_gfx::FontContext, before: (u64, u64), affected: Vec<NodeId>) -> bool {
+        let Some(se) = self.style.as_mut() else { return false };
+        if self.fonts_seen != Some(before) {
+            return false;
+        }
+        self.fonts_seen = Some(fonts.selection_generation());
+        self.box_dirty.extend(affected.iter().copied());
+        se.restyle_elements(affected);
+        self.layout_dirty = true;
+        self.dl_dirty = true;
+        self.clear_rects();
+        true
+    }
+
     pub(crate) fn mark_layout_full(&mut self) {
         self.layout_full = true;
         self.layout_dirty = true;
@@ -276,6 +296,12 @@ impl IncrementalState {
         self.canvas = CanvasSync::Unknown;
     }
 
+    /// Paint inputs outside styles and layout changed (fonts in their
+    /// block period): rebuild the display list.
+    pub(crate) fn invalidate_display_list(&mut self) {
+        self.dl_dirty = true;
+    }
+
     pub(crate) fn mark_display_list_clean(&mut self) {
         self.dl_dirty = false;
         self.stats.display_lists += 1;
@@ -376,17 +402,25 @@ impl Engine {
         let side = side_sheet_signature(&page.doc);
         let side_changed = std::mem::replace(&mut page.incr.side_sheets, side) != side;
         let touched = log.overflow || log.entries.iter().any(|m| touches_sheets(&page.doc, m));
+        // Stylesheets fetched in the background arrived.
+        let arrived = std::mem::take(&mut page.resources.sheets_arrived);
         let mut sheets_changed = false;
-        if side_changed || touched {
+        if side_changed || touched || arrived {
             // Only the sheets outside the tree changed (adopted sheets,
             // shadow roots attached): collect again without hashing every
             // `<style>` of the document first; the stored signature then
             // matches no real one, so the next tree change collects again.
-            let sig = if touched { stylesheet_signature(&page.doc) } else { page.sheet_signature ^ 1 };
-            if sig != page.sheet_signature {
+            let sig = if touched || arrived { stylesheet_signature(&page.doc) } else { page.sheet_signature ^ 1 };
+            if sig != page.sheet_signature || arrived {
                 sheets_changed = true;
                 page.sheet_signature = sig;
-                page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url);
+                // Linked sheets not fetched yet load in the background and
+                // apply when they arrive (they do not block this restyle).
+                let mut deferred = Vec::new();
+                page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, &mut deferred);
+                if !deferred.is_empty() {
+                    self.start_css_loads(page, deferred);
+                }
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Only shadow-root sheets changed (components attached or
                 // adopted sheets): keep the engine, restyle those hosts.
@@ -432,6 +466,10 @@ impl Engine {
         let anim_snapshot = page.anim.snapshot(&page.styles);
         // Element styles before a full recomputation.
         let mut previous_styles: Vec<Option<std::rc::Rc<rabbithole_style::ComputedStyle>>> = Vec::new();
+        // Some style changed or boxes are damaged: layout and the display
+        // list are out of date (a restyle that changed nothing, such as a
+        // `:hover` move between elements no rule tells apart, leaves them).
+        let mut damaged = fresh;
         if fresh {
             let mut se = StyleEngine::new(&page.sheets, &env);
             previous_styles = std::mem::replace(&mut page.styles, se.full(&page.doc, &page.sheets, &opts)).styles;
@@ -458,6 +496,7 @@ impl Engine {
                 }
             }
             anim_full = out.full;
+            damaged |= out.full || !out.changes.is_empty() || !out.flat_changed.is_empty();
             if !out.full && (!page.anim.is_idle() || out.changes.iter().any(|c| c.new.as_ref().map(|s| !s.transitions.is_empty() || !s.animations.is_empty()).unwrap_or(false))) {
                 anim_changes = out.changes.iter().map(|c| (c.node, c.old.clone(), c.new.clone())).collect();
             }
@@ -514,8 +553,10 @@ impl Engine {
                 }
             }
         }
-        incr.layout_dirty = true;
-        incr.dl_dirty = true;
+        if damaged || incr.layout_full || !incr.box_dirty.is_empty() {
+            incr.layout_dirty = true;
+            incr.dl_dirty = true;
+        }
         let uses_unloaded = std::mem::take(&mut page.incr.uses_unloaded_family);
         self.load_added_fonts(page, uses_unloaded);
         page.background = canvas_background(&page.doc, &page.styles);
