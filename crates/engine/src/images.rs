@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 /// Lazy images start loading this far (CSS px) outside the viewport.
 const LAZY_MARGIN: f32 = 1250.0;
+const IMAGE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 // ============================================================ selection
 
@@ -565,6 +566,9 @@ pub struct ImageState {
     pub(crate) script_nodes: Vec<NodeId>,
     /// `load` / `error` events waiting to be fired.
     pub(crate) events: Vec<(NodeId, &'static str)>,
+    /// While fetches are in flight, the poll deadline stays fixed until
+    /// the next poll. A parent frame compares it with the current time.
+    next_poll: Option<Instant>,
     next_frame: Option<Instant>,
     /// The engine's clock origin (for `next_script_due` in engine ms).
     pub(crate) clock: Option<Instant>,
@@ -591,6 +595,7 @@ impl Default for ImageState {
             script_nodes: Vec::new(),
             image_nodes: None,
             events: Vec::new(),
+            next_poll: None,
             next_frame: None,
             clock: None,
             favicon_url: None,
@@ -615,18 +620,6 @@ impl ImageState {
     pub fn script_changed(&mut self, n: NodeId) {
         if !self.script_nodes.contains(&n) {
             self.script_nodes.push(n);
-        }
-    }
-
-    /// Something to do on the next tick (fetch results, events, frames)?
-    fn due(&self) -> Option<Instant> {
-        if !self.events.is_empty() {
-            return Some(Instant::now());
-        }
-        let poll = (!self.in_flight.is_empty()).then(|| Instant::now() + Duration::from_millis(25));
-        match (poll, self.next_frame) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
         }
     }
 }
@@ -689,8 +682,12 @@ impl Page {
 
     /// When the image pipeline next needs a tick (engine ms).
     pub(crate) fn image_due(&self) -> Option<f64> {
-        let at = self.image_state.due()?;
-        let origin = self.image_state.clock?;
+        let state = &self.image_state;
+        if !state.events.is_empty() {
+            return Some(0.0);
+        }
+        let at = state.next_poll.into_iter().chain(state.next_frame).min()?;
+        let origin = state.clock?;
         Some(at.saturating_duration_since(origin).as_secs_f64() * 1000.0)
     }
 
@@ -853,6 +850,7 @@ impl Engine {
             for u in &to_fetch {
                 page.image_state.in_flight.insert(u.to_string());
             }
+            page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
             let mut loader = self.loader.clone();
             loader.initiator = Some(page.url.clone());
             let tx = page.image_state.tx.clone();
@@ -886,13 +884,18 @@ impl Engine {
     /// Install finished background fetches. Returns true when the page's
     /// images changed.
     pub(crate) fn poll_images(&self, page: &mut Page) -> bool {
+        let state = &mut page.image_state;
+        if state.next_poll.is_none() {
+            return false;
+        }
         let mut done: HashSet<String> = HashSet::new();
-        while let Ok(batch) = page.image_state.rx.try_recv() {
+        while let Ok(batch) = state.rx.try_recv() {
             for k in batch {
-                page.image_state.in_flight.remove(&k);
+                state.in_flight.remove(&k);
                 done.insert(k);
             }
         }
+        state.next_poll = (!state.in_flight.is_empty()).then(|| Instant::now() + IMAGE_POLL_INTERVAL);
         if done.is_empty() {
             return false;
         }
