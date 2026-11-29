@@ -19,6 +19,8 @@ _Both images were produced by RabbitHole's renderer: every pixel comes from its 
 
 ## Status (v0.2.56)
 
+[Download RabbitHole 0.2.56 for Windows, Linux or Apple silicon](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.56).
+
 RabbitHole is young but already runs real, heavy sites: Google search,
 YouTube (playback with sound and AV1/VP9 video), Wikipedia,
 Reddit (infinite scroll), BBC, Hacker News, the Svelte playground (WebAssembly
@@ -32,12 +34,17 @@ In a paired Speedometer 3.1 run on x86-64 on 17 November 2026, the JIT was
 faster in 10 of 10 blocks, with a median of 1.020×.
 [Measurement](docs/benchmarks/speedometer-2026-11-17-jit-default.md) · [JIT design](docs/jit-design.md)
 
-Version 0.2.56 also adds keyboard scrolling, improves grid and orthogonal layout,
-and narrows restyles after changes to selectors and web fonts. Stylesheets and
-fonts requested during page load are available to load-time scripts. Requests
-after the load event can finish in the background. The `51dc6a1c` snapshot
-passed 17,066 of 19,627 CSS reftests and 1,948,419 of 2,119,767 subtests
-across 38,226 WPT testharness pages. [WPT measurement](docs/benchmarks/wpt-2026-11-29-v0.2.56.md)
+Version 0.2.56 adds scrolling with the arrow keys, Space, Page Up, Page Down,
+Home and End. It corrects grid, flex and vertical layout, inline fixed
+backgrounds during scrolling, and image rendering through `content: url()`.
+Stylesheets and fonts requested during page load are available to load-time
+scripts. Requests after the load event can finish in the background. It also
+improves custom-element lifecycle callbacks across documents and applies
+Trusted Types checks to changes in SVG script text.
+
+The 29 November integration snapshot `51dc6a1c` passed 17,066 of 19,627 CSS
+reftests and 1,948,419 of 2,119,767 subtests across 38,226 WPT testharness
+pages. [CSS reftests](docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md) · [WPT and Trusted Types follow-up](docs/benchmarks/wpt-2026-11-29-v0.2.56.md)
 
 The 29 November full Speedometer 3.1 run on the Dell measured `792259a7`
 at 1.00180× versus the earlier 0.2.56 candidate and 0.99689× versus
