@@ -1516,7 +1516,17 @@ impl Engine {
     /// (frames, WebDriver-style test automation): `keydown`/`keyup` to the
     /// focused element and simple text editing.
     pub fn key_input(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers) -> ScriptOutcome {
-        key_into_page(self, page, key, code, pressed, m, None)
+        let ordinary_key_press = pressed && !m.ctrl && !m.alt && !m.meta;
+        if ordinary_key_press {
+            page.pointer.pointer_modality = false;
+        }
+        let mut out = key_into_page(self, page, key, code, pressed, m, None);
+        if ordinary_key_press && key == "Tab" && !out.default_prevented && out.navigation.is_none() {
+            if let Some(next) = page.next_sequential_focus(page.state.focused, !m.shift) {
+                out.merge(self.focus_element(page, Some(next)));
+            }
+        }
+        out
     }
 }
 

@@ -2070,18 +2070,8 @@ impl Worker {
     fn focus_next(&mut self, forward: bool) {
         let Some(page) = self.page.as_ref() else { return };
         let doc = &page.doc;
-        let focusables = page.sequential_focus_order();
-        if focusables.is_empty() {
-            return;
-        }
         let current = self.edit.as_ref().map(|e| e.node).or(self.focus);
-        let pos = current.and_then(|c| focusables.iter().position(|&n| n == c));
-        let next = match (pos, forward) {
-            (Some(p), true) => focusables[(p + 1) % focusables.len()],
-            (Some(p), false) => focusables[(p + focusables.len() - 1) % focusables.len()],
-            (None, true) => focusables[0],
-            (None, false) => focusables[focusables.len() - 1],
-        };
+        let Some(next) = page.next_sequential_focus(current, forward) else { return };
         let kind = page.control_kind(next);
         let rect = page.rect_of(next);
         let interactive = rabbithole_engine::forms::is_interactive(doc, next);
