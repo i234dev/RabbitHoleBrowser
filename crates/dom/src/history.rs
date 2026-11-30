@@ -147,6 +147,7 @@ enum Change {
     Child {
         parent: NodeId,
         child: NodeId,
+        prev: Option<NodeId>,
         next: Option<NodeId>,
         inserted: bool,
     },
@@ -414,7 +415,7 @@ impl Document {
         replay.finish(self)
     }
 
-    pub(super) fn history_child(&mut self, parent: NodeId, child: NodeId, next: Option<NodeId>, inserted: bool) {
+    pub(super) fn history_child(&mut self, parent: NodeId, child: NodeId, prev: Option<NodeId>, next: Option<NodeId>, inserted: bool) {
         let entry = self.history.pending.as_ref().unwrap();
         if entry.overflow {
             return;
@@ -426,6 +427,7 @@ impl Document {
             Change::Child {
                 parent,
                 child,
+                prev,
                 next,
                 inserted,
             },
@@ -510,12 +512,17 @@ impl Change {
             Self::Child {
                 parent,
                 child,
+                prev,
                 next,
                 inserted,
             } => {
                 let added = *inserted == redo;
                 let siblings = if added {
-                    doc.insert_before(*parent, *child, *next);
+                    let anchor = match next {
+                        Some(node) if doc.parent(*node) != Some(*parent) => prev.and_then(|p| doc.next_sibling(p)),
+                        _ => *next,
+                    };
+                    doc.insert_before(*parent, *child, anchor);
                     None
                 } else {
                     let siblings = (doc.prev_sibling(*child), doc.next_sibling(*child));
@@ -621,10 +628,19 @@ impl<'a> Preflight<'a> {
         }
     }
 
-    fn child(&mut self, doc: &Document, parent: NodeId, child: NodeId, next: Option<NodeId>, inserting: bool) -> bool {
+    fn child(&mut self, doc: &Document, parent: NodeId, child: NodeId, prev: Option<NodeId>, mut next: Option<NodeId>, inserting: bool) -> bool {
         let c = *self.links(doc, child);
         if next.is_some_and(|n| self.links(doc, n).parent != Some(parent)) {
-            return false;
+            // A removed right-hand sibling must not invalidate a position
+            // that is still anchored by its left-hand sibling.
+            let Some(prev) = prev.filter(|p| self.links(doc, *p).parent == Some(parent)) else { return false };
+            if inserting {
+                next = self.links(doc, prev).next;
+            } else if c.prev == Some(prev) {
+                next = c.next;
+            } else {
+                return false;
+            }
         }
         let prev = if inserting {
             if c.parent.is_some() {
@@ -668,9 +684,10 @@ impl<'a> Preflight<'a> {
             Change::Child {
                 parent,
                 child,
+                prev,
                 next,
                 inserted,
-            } => self.child(doc, *parent, *child, *next, *inserted == redo),
+            } => self.child(doc, *parent, *child, *prev, *next, *inserted == redo),
             Change::Text { node, delta } | Change::Control { node, delta, .. } => {
                 let control = matches!(change, Change::Control { .. });
                 if let Change::Control {
@@ -895,6 +912,26 @@ mod tests {
         doc.insert_before(other, node, None);
         assert!(!doc.replay_edit(host, false));
         assert_eq!(doc.char_data(node), Some("change"));
+    }
+
+    #[test]
+    fn redo_uses_the_remaining_left_anchor_after_the_right_is_removed() {
+        let (mut doc, host, left) = editor();
+        let right = doc.create_element("i", vec![]);
+        let line_break = doc.create_element("br", vec![]);
+        doc.append_child(host, right);
+        doc.begin_edit(host, false);
+        doc.insert_before(host, line_break, Some(right));
+        doc.end_edit();
+        assert!(doc.replay_edit(host, false));
+
+        doc.detach(right);
+        let unrelated = doc.create_element("em", vec![]);
+        doc.append_child(host, unrelated);
+        assert!(doc.replay_edit(host, true));
+        assert_eq!(doc.children(host).collect::<Vec<_>>(), [left, line_break, unrelated]);
+        assert!(doc.replay_edit(host, false));
+        assert_eq!(doc.children(host).collect::<Vec<_>>(), [left, unrelated]);
     }
 
     #[test]

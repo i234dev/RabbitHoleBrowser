@@ -650,7 +650,7 @@ impl Document {
             None => self.nodes[parent].first_child = Some(child),
         }
         self.nodes[parent].last_child = Some(child);
-        if self.history.pending.is_some() { self.history_child(parent, child, None, true); }
+        if self.history.pending.is_some() { self.history_child(parent, child, last, None, true); }
         self.record(Mutation::Children { parent, child });
         self.select_tree_changed(parent, child, true);
     }
@@ -758,7 +758,7 @@ impl Document {
         c.parent = None;
         c.prev_sibling = None;
         c.next_sibling = None;
-        if self.history.pending.is_some() { self.history_child(parent, child, next, false); }
+        if self.history.pending.is_some() { self.history_child(parent, child, prev, next, false); }
         self.record(Mutation::Children { parent, child });
         self.select_tree_changed(parent, child, false);
     }
@@ -790,7 +790,7 @@ impl Document {
                     Some(p) => self.nodes[p].next_sibling = Some(child),
                     None => self.nodes[parent].first_child = Some(child),
                 }
-                if self.history.pending.is_some() { self.history_child(parent, child, Some(r), true); }
+                if self.history.pending.is_some() { self.history_child(parent, child, prev, Some(r), true); }
                 self.record(Mutation::Children { parent, child });
                 self.select_tree_changed(parent, child, true);
             }
