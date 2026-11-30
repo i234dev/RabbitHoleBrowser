@@ -593,6 +593,25 @@ fn parser_lazy_iframes_capture_the_history_url_at_their_insertion() {
 }
 
 #[test]
+fn newly_inserted_lazy_iframes_use_the_restored_history_base() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/original/page", recorder.origin)).unwrap();
+    let mut page = e.load_html("<body></body>", page_url.clone(), Viewport { width: 800.0, height: 600.0 });
+    eval(&e, &mut page, "history.pushState(null, '', '/other/')");
+    assert!(e.navigate_fragment(&mut page, page_url, false, true).is_some());
+
+    eval(&e, &mut page, r#"
+        const frame = document.createElement('iframe');
+        frame.loading = 'lazy';
+        frame.src = 'restored';
+        document.body.append(frame);
+    "#);
+    settle(&e, &mut page);
+    assert_eq!(recorder.paths(), ["/original/restored"]);
+}
+
+#[test]
 fn parser_scripts_resolve_against_the_base_seen_at_their_element() {
     let mut loader = rabbithole_engine::Loader::new();
     loader.defer_scripts = true;
