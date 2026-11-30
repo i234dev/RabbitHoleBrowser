@@ -9,10 +9,10 @@ use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerP
 use crate::RequestHeaderValue;
 use crate::headers::{native_response_headers, native_response_value};
 use crate::url::{percent_decode, percent_encode_component, site_of, Url};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -475,24 +475,91 @@ pub struct ApiResponse {
     pub url_list: Vec<Url>,
 }
 
+const FETCH_BODY_CHUNK_BYTES: usize = 32 * 1024;
 type BodyChunk = Result<Vec<u8>, FetchError>;
+type BodyReply = mpsc::Sender<BodyChunk>;
 
-/// Demand-driven handle to a single response reader. Dropping the handle
-/// closes the command channel, so an idle worker releases its reader.
+/// The producer can finish a small HTTP/1 response while script only uses
+/// its headers. A waiting read receives the next data as soon as it arrives.
+#[derive(Default)]
+struct BufferedBody {
+    available: Vec<u8>,
+    waiting: VecDeque<BodyReply>,
+    end: Option<Result<(), FetchError>>,
+}
+
+impl BufferedBody {
+    fn enqueue(&mut self, data: &[u8]) {
+        if let Some(reply) = self.waiting.pop_front() {
+            let _ = reply.send(Ok(data.to_vec()));
+        } else {
+            self.available.extend_from_slice(data);
+        }
+    }
+
+    fn read(&mut self, reply: BodyReply) {
+        if !self.available.is_empty() {
+            let _ = reply.send(Ok(std::mem::take(&mut self.available)));
+        } else if let Some(end) = &self.end {
+            let _ = reply.send(end.clone().map(|()| Vec::new()));
+        } else {
+            self.waiting.push_back(reply);
+        }
+    }
+
+    fn finish(&mut self, end: Result<(), FetchError>) {
+        for reply in self.waiting.drain(..) {
+            let _ = reply.send(end.clone().map(|()| Vec::new()));
+        }
+        self.end = Some(end);
+    }
+}
+
+fn pump_small_body(mut body: Box<dyn Read + Send>, state: Arc<Mutex<BufferedBody>>, length: usize) {
+    let mut buffer = vec![0; length];
+    let mut remaining = length;
+    let end = loop {
+        if Arc::strong_count(&state) == 1 && state.lock().unwrap().waiting.is_empty() {
+            return;
+        }
+        match body.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(n) if n <= remaining => {
+                remaining -= n;
+                state.lock().unwrap().enqueue(&buffer[..n]);
+            }
+            Ok(_) => break Err(FetchError::TooLarge),
+            Err(error) => break Err(FetchError::Io(error.to_string())),
+        }
+    };
+    drop(body);
+    state.lock().unwrap().finish(end);
+}
+
+enum ApiBodySource {
+    Demand(mpsc::Sender<BodyReply>),
+    Buffered(Arc<Mutex<BufferedBody>>),
+}
+
+/// Handle to the response body. Larger or unbounded bodies are pulled on
+/// demand. A small fixed-length HTTP/1 body can be read ahead independently.
 pub struct ApiBodyStream {
-    requests: std::sync::mpsc::Sender<std::sync::mpsc::Sender<BodyChunk>>,
+    source: ApiBodySource,
     abort: Option<BodyAbort>,
 }
 
 impl ApiBodyStream {
-    pub fn read(&self) -> std::sync::mpsc::Receiver<BodyChunk> {
-        let (reply, result) = std::sync::mpsc::channel();
-        let _ = self.requests.send(reply);
+    pub fn read(&self) -> mpsc::Receiver<BodyChunk> {
+        let (reply, result) = mpsc::channel();
+        match &self.source {
+            ApiBodySource::Demand(commands) => { let _ = commands.send(reply); }
+            ApiBodySource::Buffered(state) => state.lock().unwrap().read(reply),
+        }
         result
     }
 
     pub fn cancel(self) {
-        drop(self.requests);
+        drop(self.source);
         if let Some(abort) = self.abort {
             std::thread::spawn(move || abort.cancel());
         }
@@ -861,6 +928,7 @@ struct Hop {
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
+    fixed_h1_body: bool,
     body_abort: Option<BodyAbort>,
 }
 
@@ -871,6 +939,7 @@ struct Outcome {
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
+    fixed_h1_body: bool,
     kind: ResponseType,
     url_list: Vec<Url>,
     body_abort: Option<BodyAbort>,
@@ -1284,6 +1353,8 @@ impl Fetcher {
         }
         let encoded = !crate::coding::content_codings(&resp.headers).is_empty();
         let content_length = if encoded { None } else { resp.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.trim_matches([' ', '\t']).parse::<u64>().ok()) };
+        let fixed_h1_body = resp.protocol == "http/1.1" && content_length.is_some()
+            && !resp.headers.iter().any(|(name, _)| name == "transfer-encoding");
         let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body) };
         let body: Box<dyn Read + Send> = match &cache {
             Some(c) if cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
@@ -1298,7 +1369,7 @@ impl Fetcher {
             }),
             _ => decoded,
         };
-        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, body_abort: resp.body_abort })
+        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, fixed_h1_body, body_abort: resp.body_abort })
     }
 
     fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
@@ -1474,7 +1545,7 @@ impl Fetcher {
                     RedirectMode::Manual => {
                         let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
-                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, kind, url_list, body_abort: hop.body_abort });
+                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, fixed_h1_body: hop.fixed_h1_body, kind, url_list, body_abort: hop.body_abort });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -1525,7 +1596,7 @@ impl Fetcher {
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
-            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, kind, url_list, body_abort: hop.body_abort });
+            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, fixed_h1_body: hop.fixed_h1_body, kind, url_list, body_abort: hop.body_abort });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -1616,8 +1687,7 @@ impl Fetcher {
         rx
     }
 
-    /// Fetch over HTTP(S) without waiting for the whole body. A consumer's
-    /// read schedules at most one bounded chunk; no chunk is prefetched.
+    /// Expose HTTP(S) headers without waiting for the whole body.
     pub fn fetch_api_stream_async(&self, mut req: Request) -> std::sync::mpsc::Receiver<Result<ApiStreamResponse, FetchError>> {
         let (heads, result) = std::sync::mpsc::channel();
         let fetcher = self.clone();
@@ -1636,7 +1706,7 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, kind, url_list, body_abort } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, fixed_h1_body, kind, url_list, body_abort } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
@@ -1648,13 +1718,24 @@ impl Fetcher {
                 redirected: url_list.len() > 1,
                 url_list,
             };
-            let (commands, reads) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<BodyChunk>>();
-            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { requests: commands, abort: body_abort }) })).is_err() || !has_body {
+            let small_length = content_length.and_then(|length| usize::try_from(length).ok())
+                .filter(|&length| fixed_h1_body && has_body && (1..=FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body)).contains(&length));
+            if let Some(length) = small_length {
+                let state = Arc::new(Mutex::new(BufferedBody::default()));
+                let stream = ApiBodyStream { source: ApiBodySource::Buffered(state.clone()), abort: body_abort };
+                if heads.send(Ok(ApiStreamResponse { head, body: Some(stream) })).is_ok() {
+                    pump_small_body(body, state, length);
+                }
+                return;
+            }
+            let (commands, reads) = mpsc::channel::<BodyReply>();
+            let source = ApiBodySource::Demand(commands);
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source, abort: body_abort }) })).is_err() || !has_body {
                 return;
             }
             let mut remaining = fetcher.max_body;
             while let Ok(reply) = reads.recv() {
-                let mut chunk = vec![0; remaining.saturating_add(1).min(32 * 1024)];
+                let mut chunk = vec![0; remaining.saturating_add(1).min(FETCH_BODY_CHUNK_BYTES)];
                 let data = match body.read(&mut chunk) {
                     Ok(len) if len <= remaining => {
                         remaining -= len;
@@ -1712,7 +1793,7 @@ fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (Stri
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), body_abort: None }
+    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), fixed_h1_body: false, body_abort: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).

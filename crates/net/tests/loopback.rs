@@ -131,6 +131,35 @@ fn fetcher() -> Fetcher {
 // ---------------------------------------------------------------- tests
 
 #[test]
+fn small_unread_fetch_bodies_release_http1_slots() {
+    let server = serve(Arc::new(|request| {
+        (200, hv(&[("cache-control", "no-store")]), request.path.as_bytes().to_vec())
+    }));
+    let fetcher = fetcher();
+    let mut bodies = Vec::new();
+    // Eight unread bodies exceed the six HTTP/1 connections per origin.
+    let deadline = Duration::from_secs(2);
+    for index in 0..8 {
+        let path = format!("/body/{index}");
+        let request = Request::get(server.url(&path));
+        let response = fetcher.fetch_api_stream_async(request).recv_timeout(deadline).unwrap().unwrap();
+        assert_eq!(response.head.response.status, 200);
+        bodies.push((path, response.body.unwrap()));
+    }
+    let (_, first) = bodies.remove(0);
+    first.cancel();
+    for (path, body) in bodies {
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = body.read().recv_timeout(deadline).unwrap().unwrap();
+            if chunk.is_empty() { break; }
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, path.as_bytes());
+    }
+}
+
+#[test]
 fn http1_keepalive_codings_and_headers() {
     let srv = serve(Arc::new(|req: &Req| {
         let text = format!("hello from {}", req.path).repeat(50);
