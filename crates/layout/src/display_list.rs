@@ -1361,8 +1361,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.bounds = vp;
         let mut backdrop_hit = self.ctx.doc.is_modal(node);
         if let Some(bs) = crate::pseudo_style(self.ctx.styles, node, rabbithole_css::PseudoElement::Marker) {
-            backdrop_hit = bs.pointer_events != PointerEvents::None && bs.visibility != Visibility::Hidden;
-            if !bs.background_color.is_transparent() && bs.visibility != Visibility::Hidden {
+            let visible = bs.display != rabbithole_style::Display::None && bs.visibility == Visibility::Visible;
+            backdrop_hit = visible && bs.pointer_events != PointerEvents::None;
+            if visible && !bs.background_color.is_transparent() {
                 self.list.push(DisplayItem::Rect { rect: vp, color: bs.background_color.scale_alpha(bs.opacity.clamp(0.0, 1.0)), radius: 0.0 });
             }
         }

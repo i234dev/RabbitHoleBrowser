@@ -272,6 +272,29 @@ fn popover_hidden_during_autofocus_keeps_both_toggle_events() {
 }
 
 #[test]
+fn hidden_backdrop_does_not_target_the_modal_from_a_click_on_inert_content() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><style>
+            #ancestor { position:absolute; inset:50px auto auto 50px; width:100px; height:100px }
+            dialog { position:fixed; inset:50px auto auto 200px; width:100px; height:100px; margin:0 }
+            dialog::backdrop { display:none }
+        </style><div id=ancestor><dialog id=panel></dialog></div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel'), targets = [];
+        panel.showModal();
+        document.addEventListener('click', event => targets.push(event.target === document ? 'document' : event.target.id));
+    "#);
+    render(&engine, &mut page);
+    engine.click_at(&mut page, 75.0, 75.0, Default::default());
+    engine.click_at(&mut page, 220.0, 75.0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "targets.join(',')"), "document,panel");
+}
+
+#[test]
 fn dialog_light_dismiss_distinguishes_overflow_from_empty_viewport() {
     let mut engine = engine();
     let mut page = engine.load_html(

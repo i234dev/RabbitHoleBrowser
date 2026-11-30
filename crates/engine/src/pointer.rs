@@ -92,7 +92,7 @@ fn button_target(page: &Page, x: f32, y: f32) -> Option<NodeId> {
         // A blank part of the viewport can have no painted hit region.
         // It is still an outside press or release for a showing top layer.
         if let Some((dialog, _)) = page.doc.last_open_dialog() {
-            if page.doc.is_modal(dialog) { return Some(dialog); }
+            if page.doc.is_modal(dialog) { return Some(Document::ROOT); }
             if page.doc.dialog_closed_by(dialog) == "any" { return page.doc.html_element(); }
         }
         if page.doc.light_dismiss_popovers().next().is_some() {
