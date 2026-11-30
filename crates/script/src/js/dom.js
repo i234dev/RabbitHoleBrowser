@@ -1233,6 +1233,7 @@
     if (st.active) throw domError('Filter function can\'t be recursive.', 'InvalidStateError');
     if (!(st.what & SHOW_BIT(node))) return 3;
     if (!st.filter) return 1;
+    if (N.callbackInactive(st.filter)) throw new TypeError('The NodeFilter document is not active');
     st.active = true;
     try {
       const r = typeof st.filter === 'function' ? st.filter.call(undefined, node) : st.filter.acceptNode(node);

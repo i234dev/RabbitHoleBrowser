@@ -164,6 +164,12 @@ fn same_origin_frame_can_return_a_live_node_iterator() {
         var iterator = document.getElementById('f').contentWindow.createIterator();
         [iterator instanceof NodeIterator, iterator.root === document.body, iterator.nextNode() === document.body, iterator.filterCalls].join()
     "#), "true,true,true,1");
+    assert_eq!(eval(&e, &mut page, r#"
+        document.getElementById('f').remove();
+        let error = '';
+        try { iterator.nextNode(); } catch (e) { error = e.name; }
+        [error, iterator.filterCalls].join();
+    "#), "TypeError,1");
 }
 
 #[test]
