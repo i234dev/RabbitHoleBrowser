@@ -839,12 +839,12 @@ impl Loader {
             if !images::is_image_element(doc, n) {
                 continue;
             }
-            if styles.get(n).is_none() {
+            if styles.get(n).is_none() && !doc.is_image_submit_button(n) {
                 continue; // display:none
             }
             // `loading=lazy` waits for layout (the engine loads it when it
             // comes near the viewport); without scripting it is eager.
-            if self.load_scripts && doc.attr(n, "loading").map(|l| l.trim().eq_ignore_ascii_case("lazy")).unwrap_or(false) {
+            if self.load_scripts && images::is_lazy(doc, n) {
                 continue;
             }
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
