@@ -631,21 +631,15 @@ impl<'a> Preflight<'a> {
 
     fn child(&mut self, doc: &Document, parent: NodeId, child: NodeId, prev: Option<NodeId>, mut next: Option<NodeId>, inserting: bool) -> bool {
         let c = *self.links(doc, child);
-        if next.is_some_and(|n| self.links(doc, n).parent != Some(parent)) {
-            // A removed right-hand sibling must not invalidate a position
-            // that is still anchored by its left-hand sibling.
-            let Some(prev) = prev.filter(|p| self.links(doc, *p).parent == Some(parent)) else { return false };
-            if inserting {
-                next = self.links(doc, prev).next;
-            } else if c.prev == Some(prev) {
-                next = c.next;
-            } else {
-                return false;
-            }
-        }
         let prev = if inserting {
             if c.parent.is_some() {
                 return false;
+            }
+            if next.is_some_and(|n| self.links(doc, n).parent != Some(parent)) {
+                // A removed right-hand sibling must not invalidate a
+                // position still anchored by its left-hand sibling.
+                let Some(prev) = prev.filter(|p| self.links(doc, *p).parent == Some(parent)) else { return false };
+                next = self.links(doc, prev).next;
             }
             let mut p = Some(parent);
             while let Some(n) = p {
@@ -659,9 +653,12 @@ impl<'a> Preflight<'a> {
                 None => self.links(doc, parent).last,
             }
         } else {
-            if c.parent != Some(parent) || c.next != next {
+            if c.parent != Some(parent) {
                 return false;
             }
+            // Removing the same child is still valid after script has
+            // reordered its siblings inside the same parent.
+            next = c.next;
             c.prev
         };
         if let Some(n) = prev {
@@ -933,6 +930,25 @@ mod tests {
         assert_eq!(doc.children(host).collect::<Vec<_>>(), [left, line_break, unrelated]);
         assert!(doc.replay_edit(host, false));
         assert_eq!(doc.children(host).collect::<Vec<_>>(), [left, unrelated]);
+    }
+
+    #[test]
+    fn undo_removes_an_inserted_child_reordered_within_its_parent() {
+        let (mut doc, host, text) = editor();
+        let next_paragraph = doc.create_element("p", vec![]);
+        let inserted_paragraph = doc.create_element("div", vec![]);
+        doc.append_child(host, next_paragraph);
+        doc.begin_edit(host, false);
+        doc.set_text(text, "change");
+        doc.insert_before(host, inserted_paragraph, Some(next_paragraph));
+        doc.end_edit();
+
+        doc.insert_before(host, inserted_paragraph, None);
+        assert!(doc.replay_edit(host, false));
+        assert_eq!(doc.children(host).collect::<Vec<_>>(), [text, next_paragraph]);
+        assert_eq!(doc.char_data(text), Some("a😀b"));
+        assert!(doc.replay_edit(host, true));
+        assert_eq!(doc.children(host).collect::<Vec<_>>(), [text, inserted_paragraph, next_paragraph]);
     }
 
     #[test]
