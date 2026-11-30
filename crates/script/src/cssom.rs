@@ -997,6 +997,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::props::grid_css::shorthand(prop, &get).unwrap_or_default()
         }
         "display" => display_css(s.display).to_string(),
+        "table-layout" => if s.table_layout_fixed { "fixed" } else { "auto" }.into(),
+        "border-collapse" => if s.border_collapse { "collapse" } else { "separate" }.into(),
+        "border-spacing" => {
+            let (horizontal, vertical) = s.border_spacing;
+            if horizontal == vertical { px(horizontal) } else { format!("{} {}", px(horizontal), px(vertical)) }
+        }
+        "caption-side" => if s.caption_side_bottom { "bottom" } else { "top" }.into(),
+        "empty-cells" => if s.empty_cells_hide { "hide" } else { "show" }.into(),
         "column-count" => s.column_count.map_or_else(|| "auto".into(), |n| n.to_string()),
         "column-width" => s.column_width.map_or_else(|| "auto".into(), px),
         "columns" => {

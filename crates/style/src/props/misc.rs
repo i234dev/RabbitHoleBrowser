@@ -500,14 +500,20 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             _ => {}
         },
         "border-spacing" => {
-            let vals: Vec<f32> = comps.iter().filter_map(|c| super::px(c, ctx)).filter(|v| *v >= 0.0).collect();
-            if vals.len() != comps.len() {
-                return true;
-            }
-            match vals.len() {
-                1 => style.border_spacing = (vals[0], vals[0]),
-                2 => style.border_spacing = (vals[0], vals[1]),
-                _ => {}
+            let spacing = |component: &[Token]| {
+                let value = super::px(component, ctx)?;
+                // A math expression is range-clamped at computed-value time.
+                // A literal negative spacing is invalid.
+                (value >= 0.0 || matches!(component.first(), Some(Token::Function(_))))
+                    .then_some(value.max(0.0))
+            };
+            let values = match comps {
+                [one] => spacing(one).map(|value| (value, value)),
+                [one, two] => spacing(one).zip(spacing(two)),
+                _ => None,
+            };
+            if let Some(values) = values {
+                style.border_spacing = values;
             }
         }
         "table-layout" => match values::ident(c0).as_deref() {
