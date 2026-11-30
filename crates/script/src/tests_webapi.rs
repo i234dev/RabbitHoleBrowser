@@ -2527,8 +2527,10 @@ fn declarative_shadow_internals_keep_closed_roots_private_and_detached_controls_
         console.log(internals.shadowRoot === null);
         customElements.define('x-private', class extends HTMLElement {});
         console.log(privateHost.shadowRoot === null, internals.shadowRoot.textContent);
+        const other = Object.create(ElementInternals.prototype, Object.getOwnPropertyDescriptors(internals));
+        try { void other.shadowRoot; } catch (error) { console.log(error.name); }
     "#);
-    assert_eq!(out, ["true", "true", "true hidden"]);
+    assert_eq!(out, ["true", "true", "true hidden", "TypeError"]);
 }
 
 #[test]

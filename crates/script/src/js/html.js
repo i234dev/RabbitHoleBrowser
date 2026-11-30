@@ -370,6 +370,8 @@
   }
   tag(CustomStateSet, 'CustomStateSet');
   const internalsOf = new WeakMap();
+  const getInternals = internalsOf.get.bind(internalsOf);
+  const setInternals = internalsOf.set.bind(internalsOf);
   // Form-associated custom element operations need `static formAssociated`.
   const faceOnly = (i, what) => {
     const el = i[S].el;
@@ -394,7 +396,11 @@
   };
   class ElementInternals {
     constructor() { ILLEGAL(); }
-    get shadowRoot() { return N.internalsShadowRoot(this[S].el); }
+    get shadowRoot() {
+      const el = this[S].el;
+      if (getInternals(el) !== this) throw new TypeError('Illegal invocation');
+      return N.internalsShadowRoot(el);
+    }
     setFormValue(value, state) { faceOnly(this, 'setFormValue'); this[S].value = value; this[S].state = state === undefined ? value : state; }
     get form() { return formOwnerOf(faceOnly(this, 'form')); }
     setValidity(flags = {}, message, anchor) {
@@ -444,13 +450,13 @@
   }
   method(HE, 'attachInternals', function () {
     const options = arguments[0];
-    if (internalsOf.has(this)) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", 'NotSupportedError');
+    if (getInternals(this)) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", 'NotSupportedError');
     if (!this.localName.includes('-')) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
     const states = Object.create(CustomStateSet.prototype);
     hidden(states, S, new Set());
     const i = Object.create(ElementInternals.prototype);
     hidden(i, S, { el: this, value: null, state: null, flags: {}, message: '', anchor: null, aria: {}, states });
-    internalsOf.set(this, i);
+    setInternals(this, i);
     const behaviors = options && options.behaviors;
     if (behaviors && Array.from(behaviors).some((b) => b instanceof g.HTMLSubmitButtonBehavior)) N.markFocusable(this);
     return i;
