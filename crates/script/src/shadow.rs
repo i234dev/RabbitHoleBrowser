@@ -939,9 +939,6 @@ fn sr_inner_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
     let r = this_root(realm, &this)?;
     let html = arg_str(realm, args, 0)?;
     node::set_inner_html(realm, r, &html)?;
-    if !is_connected(r) {
-        queue_upgrades(r);
-    }
     drain_ce_reactions(realm);
     Ok(Value::Undefined)
 }
