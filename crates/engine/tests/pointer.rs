@@ -338,10 +338,14 @@ fn submit_button_and_disabled_button() {
     let go = page.doc.element_by_id("go").unwrap();
     let r = page.rect_of(go).unwrap();
     let up = e.click_at(&mut page, r.x + 5.0, r.y + 10.0, Modifiers::default());
-    assert_eq!(up.action, ClickAction::Submit { form: page.doc.element_by_id("f").unwrap(), submitter: Some(go) });
+    let request = up.outcome.navigation.expect("form navigation").request;
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.url.to_string(), "https://example.test/s?q=x");
+
     let off = page.rect_of(page.doc.element_by_id("off").unwrap()).unwrap();
     let up = e.click_at(&mut page, off.x + 5.0, off.y + 10.0, Modifiers::default());
     assert_eq!(up.action, ClickAction::None);
+    assert!(up.outcome.navigation.is_none());
 }
 
 #[test]
