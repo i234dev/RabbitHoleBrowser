@@ -672,6 +672,11 @@ impl Engine {
         if !restyled_bases.is_empty() && !anim_full {
             self.refresh_animation_bases(page, &restyled_bases);
         }
+        // A synchronous style read can make :focus hide the focused node.
+        // Retain focus until script has finished and the task can dispatch blur.
+        page.script.focus_fixup_pending = page.state.focused.filter(|&node| {
+            page.doc.is_connected(node) && !page.focus_target_is_rendered(node)
+        });
         // Fonts added by this flush: restyle what names them now, before
         // layout uses the new fonts with styles computed for the old ones.
         if std::mem::take(&mut page.incr.fonts_restyle) {

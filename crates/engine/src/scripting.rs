@@ -96,6 +96,8 @@ pub struct ScriptState {
     /// the document (bubbling to the window) on the next task turn, once
     /// per turn however many times the position changed.
     pub scroll_event_pending: bool,
+    /// A style update found that this focused element no longer renders.
+    pub(crate) focus_fixup_pending: Option<NodeId>,
 }
 
 impl ScriptState {
@@ -1313,6 +1315,7 @@ impl HostEnv for EngineEnv<'_> {
         if self.page.state.focused != node {
             self.page.doc.break_edit_group();
             self.page.pointer.sequential_focus_start = None;
+            self.page.script.dom_dirty |= self.page.has_dynamic_rules;
         }
         self.page.doc.focus_editing_host(node);
         self.page.state.focused = node;
@@ -1747,6 +1750,21 @@ impl Engine {
         out
     }
 
+    fn flush_focus_fixup(&self, page: &mut Page) -> ScriptOutcome {
+        if page.script.focus_fixup_pending.is_none() {
+            return ScriptOutcome::default();
+        }
+        // A later script or microtask may have moved focus or made the
+        // element visible again since the synchronous style update.
+        self.flush_style(page);
+        if let Some(node) = page.script.focus_fixup_pending.take() {
+            if page.state.focused == Some(node) && page.doc.is_connected(node) && !page.focus_target_is_rendered(node) {
+                return self.focus_element(page, None);
+            }
+        }
+        ScriptOutcome::default()
+    }
+
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
         // Images first: install finished background loads, fire their
         // events and advance animations.
@@ -1783,13 +1801,15 @@ impl Engine {
         } else {
             ScriptOutcome::default()
         };
-        let (result, mut out) = if let Some(deadline) = console_deadline {
+        let mut out = self.flush_focus_fixup(page);
+        let (result, script_out) = if let Some(deadline) = console_deadline {
             let now = self.start.elapsed().as_secs_f64() * 1000.0;
             let result = if page.script.host.is_some() {
                 self.with_console_host(page, |host, env| host.pump_console_tasks(env, now, deadline))
             } else { Ok(()) };
             (result, self.settle(page, false))
         } else { (Ok(()), self.tick_scripts(page)) };
+        out.merge(script_out);
         // Script animations updated by this frame.
         if page.anim.script.is_some() && self.sync_script_animations(page) {
             images_changed = true;
@@ -2250,7 +2270,8 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || self.script.scroll_event_pending || self.autofocus_due() {
+        if !self.script.link_events.is_empty() || self.script.scroll_event_pending
+            || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {

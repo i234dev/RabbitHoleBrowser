@@ -424,6 +424,64 @@ fn reading_flow_applies_cascaded_reading_order_and_preserves_ordinary_css_order(
 }
 
 #[test]
+fn rendered_focus_fixup_waits_for_script_and_keeps_focus_set_by_blur() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+        <style>#host:focus { display:none }</style>
+        <div id=host></div><input id=after>
+    "#);
+    engine.eval_in_page(&mut page, r#"
+        var host = document.getElementById('host'), after = document.getElementById('after');
+        var root = host.attachShadow({mode: 'closed', delegatesFocus: true});
+        var input = root.appendChild(document.createElement('input'));
+        var blurCount = 0, blurState = false;
+    "#);
+    let intermediate = engine.eval_in_page(&mut page, r#"
+        input.focus({preventScroll: true});
+        const hiddenWhileFocused = getComputedStyle(host).display === 'none' &&
+            document.activeElement === host && root.activeElement === input;
+        input.addEventListener('blur', () => {
+            ++blurCount;
+            blurState = getComputedStyle(host).display === 'block' &&
+                document.activeElement === document.body && root.activeElement === null;
+            after.focus({preventScroll: true});
+        });
+        hiddenWhileFocused
+    "#);
+    assert_eq!(intermediate, "true");
+    assert_eq!(page.next_script_due(), Some(0.0));
+    engine.tick(&mut page);
+    engine.tick(&mut page);
+    assert_eq!(engine.eval_in_page(&mut page, r#"
+        blurCount === 1 && blurState && document.activeElement === after && root.activeElement === null
+    "#), "true");
+}
+
+#[test]
+fn rendered_focus_fixup_rechecks_an_ordinary_controls_ancestor_after_script() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+        <section id=wrapper><input id=field style="width:0;height:0;padding:0;border:0"></section>
+    "#);
+    let intermediate = engine.eval_in_page(&mut page, r#"
+        var wrapper = document.getElementById('wrapper'), field = document.getElementById('field');
+        var blurCount = 0;
+        field.focus({preventScroll: true});
+        field.addEventListener('blur', () => blurCount++);
+        wrapper.style.display = 'none';
+        const hiddenWhileFocused = getComputedStyle(wrapper).display === 'none' && document.activeElement === field;
+        wrapper.style.display = 'block';
+        hiddenWhileFocused
+    "#);
+    assert_eq!(intermediate, "true");
+    engine.tick(&mut page);
+    assert_eq!(engine.eval_in_page(&mut page, "blurCount === 0 && document.activeElement === field"), "true");
+    engine.eval_in_page(&mut page, "wrapper.style.display = 'none'");
+    engine.tick(&mut page);
+    assert_eq!(engine.eval_in_page(&mut page, "blurCount === 1 && document.activeElement === document.body"), "true");
+}
+
+#[test]
 fn detached_shadow_hosts_clear_focus_but_state_preserving_moves_keep_it() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, "<!doctype html><main></main>");
