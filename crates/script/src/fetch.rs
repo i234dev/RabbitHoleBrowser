@@ -1475,7 +1475,7 @@ pub(crate) fn make_navigation_request(realm: &mut Realm, source: &Request) -> Va
     realm.native_root(request.clone());
     let id = request.as_object().unwrap();
     realm.host_data_mut::<BodyData>(id).unwrap().navigation = Some(source.clone());
-    for (name, value) in [("mode", "navigate"), ("credentials", credentials_name(source.credentials)), ("redirect", redirect_name(source.redirect)), ("destination", "document")] { realm.define_property(id, name, Value::str(value), ACC); }
+    for (name, value) in [("mode", "navigate"), ("credentials", credentials_name(source.credentials)), ("redirect", redirect_name(source.redirect)), ("destination", source.dest.as_str())] { realm.define_property(id, name, Value::str(value), ACC); }
     let referer = source.referer.as_ref().map(ToString::to_string).unwrap_or_default();
     realm.define_property(id, "referrer", Value::str(&referer), ACC);
     realm.define_property(id, "referrerPolicy", Value::str(source.referrer_policy.as_str()), ACC);

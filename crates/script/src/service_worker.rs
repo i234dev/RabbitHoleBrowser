@@ -595,7 +595,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             let mode = match req.mode { Some(rabbithole_net::RequestMode::Navigate) => "navigate", Some(rabbithole_net::RequestMode::NoCors) => "no-cors", Some(rabbithole_net::RequestMode::SameOrigin) => "same-origin", _ => "cors" };
             let credentials = match req.credentials { rabbithole_net::CredentialsMode::Omit => "omit", rabbithole_net::CredentialsMode::Include => "include", _ => "same-origin" };
             let redirect = match req.redirect { rabbithole_net::RedirectMode::Manual => "manual", rabbithole_net::RedirectMode::Error => "error", _ => "follow" };
-            for (name, value) in [("mode", mode), ("credentials", credentials), ("redirect", redirect)] { realm.define_property(o, name, Value::str(value), ALL); }
+            for (name, value) in [("mode", mode), ("credentials", credentials), ("redirect", redirect), ("destination", req.dest.as_str())] { realm.define_property(o, name, Value::str(value), ALL); }
             let client_id = client.to_string();
             let hook = state().borrow().protos.get("__sw_fetch").copied();
             if let Some(hook) = hook {
@@ -952,7 +952,8 @@ impl ServiceWorkerRegistry {
         let deadline = std::time::Instant::now().checked_add(timeout).ok_or("Invalid navigation timeout")?;
         let client = {
             let mut s = self.0.borrow_mut(); let id = s.id();
-            s.clients.insert(id, Client { execution_ready: false, url: request.url.clone(), kind: "window", frame: "top-level", controller: None, events: Vec::new() });
+            let frame = if matches!(request.dest, rabbithole_net::Destination::Frame | rabbithole_net::Destination::IFrame) { "nested" } else { "top-level" };
+            s.clients.insert(id, Client { execution_ready: false, url: request.url.clone(), kind: "window", frame, controller: None, events: Vec::new() });
             ServiceWorkerClient(Rc::new(ReservedClient { registry: Rc::downgrade(&self.0), id }))
         };
         Ok(Some(ServiceWorkerNavigationHandle { registry: self.clone(), client: Some(client), target: request.url.clone(), request, deadline, pending: None, redirects: 0, complete: false }))
@@ -1023,7 +1024,9 @@ impl ServiceWorkerNavigationHandle {
             self.request.initiator = self.request.initiator.as_ref().or(self.request.referer.as_ref()).and_then(|url| Url::parse_absolute(&format!("{}/", url.origin())));
             self.request.referer = self.request.referer.as_ref().and_then(|url| rabbithole_net::cors::referrer_for(url, &self.target, self.request.referrer_policy)).and_then(|url| Url::parse_absolute(&url));
             let mut request = self.request.clone(); request.url = self.target.without_fragment();
-            request.dest = rabbithole_net::Destination::Document;
+            if !request.dest.is_navigation() {
+                request.dest = rabbithole_net::Destination::Document;
+            }
             request.mode = Some(rabbithole_net::RequestMode::Navigate);
             request.credentials = rabbithole_net::CredentialsMode::Include;
             request.redirect = rabbithole_net::RedirectMode::Manual;

@@ -232,6 +232,8 @@ pub fn form_encode(s: &str) -> String {
 pub enum Destination {
     /// Top-level navigation (typed URL, link, form).
     Document,
+    Frame,
+    IFrame,
     Image,
     Style,
     Script,
@@ -241,11 +243,28 @@ pub enum Destination {
 }
 
 impl Destination {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Frame => "frame",
+            Self::IFrame => "iframe",
+            Self::Image => "image",
+            Self::Style => "style",
+            Self::Script => "script",
+            Self::Font => "font",
+            Self::Empty => "",
+        }
+    }
+
+    pub fn is_navigation(self) -> bool {
+        matches!(self, Self::Document | Self::Frame | Self::IFrame)
+    }
+
     /// Default network priority, as in Chrome: document > CSS > (sync)
     /// scripts > fonts > fetch/XHR > images.
     pub fn priority(self) -> Priority {
         match self {
-            Destination::Document => Priority::Highest,
+            Destination::Document | Destination::Frame | Destination::IFrame => Priority::Highest,
             Destination::Style => Priority::Highest,
             Destination::Script => Priority::High,
             Destination::Font => Priority::High,
@@ -257,7 +276,7 @@ impl Destination {
     /// Sort key for scheduling within one priority class.
     fn rank(self) -> u8 {
         match self {
-            Destination::Document => 0,
+            Destination::Document | Destination::Frame | Destination::IFrame => 0,
             Destination::Style => 1,
             Destination::Script => 2,
             Destination::Font => 3,
@@ -1102,7 +1121,7 @@ impl Fetcher {
             h.push(("sec-ch-ua-mobile".into(), "?0".into()));
             h.push(("sec-ch-ua-platform".into(), platform_name().into()));
         }
-        if req.dest == Destination::Document {
+        if req.dest.is_navigation() {
             h.push(("Upgrade-Insecure-Requests".into(), "1".into()));
         }
         if let Some(o) = origin_header {
@@ -1314,7 +1333,7 @@ impl Fetcher {
     /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
     /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
-        if self.block_trackers && req.dest != Destination::Document && is_tracker_host(&req.url.host) {
+        if self.block_trackers && !req.dest.is_navigation() && is_tracker_host(&req.url.host) {
             return Err(FetchError::Blocked(req.url.host.clone()));
         }
         let api = req.mode.is_some_and(|m| m != RequestMode::Navigate) && !cors_disabled();
@@ -1322,7 +1341,7 @@ impl Fetcher {
         let client_origin: Option<Url> = req.initiator.as_ref().or(req.referer.as_ref()).cloned().filter(|r| r.is_http());
         let origin_str = client_origin.as_ref().map(|o| o.origin());
         let priority = req.effective_priority();
-        let incremental = matches!(req.dest, Destination::Image | Destination::Document);
+        let incremental = req.dest == Destination::Image || req.dest.is_navigation();
         let mut method = if api { req.method.clone() } else { req.method.to_ascii_uppercase() };
         let mut url = req.url.without_fragment();
         let mut body = req.body.clone();
@@ -1388,7 +1407,7 @@ impl Fetcher {
                 None
             } else if tainting == ResponseType::Cors {
                 Some(origin_value.clone())
-            } else if !matches!(method.as_str(), "GET" | "HEAD") && (api || req.dest == Destination::Document || req.dest == Destination::Empty) {
+            } else if !matches!(method.as_str(), "GET" | "HEAD") && (api || req.dest.is_navigation() || req.dest == Destination::Empty) {
                 Some(if tainted_origin { "null".into() } else { cors::origin_for_unsafe_request(client_origin.as_ref().unwrap(), &url, policy) })
             } else if !api && req.dest == Destination::Font && !same_origin {
                 // Fonts are CORS requests in browsers.
@@ -1663,7 +1682,7 @@ impl AsRef<[u8]> for ArcBytes {
 
 fn default_mode(dest: Destination) -> &'static str {
     match dest {
-        Destination::Document => "navigate",
+        Destination::Document | Destination::Frame | Destination::IFrame => "navigate",
         Destination::Image | Destination::Style | Destination::Script => "no-cors",
         Destination::Font | Destination::Empty => "cors",
     }
@@ -1671,7 +1690,7 @@ fn default_mode(dest: Destination) -> &'static str {
 
 fn default_accept(dest: Destination) -> &'static str {
     match dest {
-        Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        Destination::Document | Destination::Frame | Destination::IFrame => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::Style => "text/css,*/*;q=0.1",
         Destination::Script | Destination::Font | Destination::Empty => "*/*",
@@ -1679,14 +1698,7 @@ fn default_accept(dest: Destination) -> &'static str {
 }
 
 fn dest_name(dest: Destination) -> &'static str {
-    match dest {
-        Destination::Document => "document",
-        Destination::Image => "image",
-        Destination::Style => "style",
-        Destination::Script => "script",
-        Destination::Font => "font",
-        Destination::Empty => "empty",
-    }
+    if dest == Destination::Empty { "empty" } else { dest.as_str() }
 }
 
 
@@ -1813,19 +1825,9 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
     push("sec-ch-ua", &brand);
     push("sec-ch-ua-mobile", "?0");
     push("sec-ch-ua-platform", platform_name());
-    let (accept, mode, dest_name) = match dest {
-        Destination::Document => (
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            "navigate",
-            "document",
-        ),
-        Destination::Image => ("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", "no-cors", "image"),
-        Destination::Style => ("text/css,*/*;q=0.1", "no-cors", "style"),
-        Destination::Script => ("*/*", "no-cors", "script"),
-        Destination::Font => ("*/*", "cors", "font"),
-        Destination::Empty => ("*/*", "cors", "empty"),
-    };
-    if dest == Destination::Document {
+    let accept = default_accept(dest);
+    let mode = default_mode(dest);
+    if dest.is_navigation() {
         push("Upgrade-Insecure-Requests", "1");
     }
     push("Accept", accept);
@@ -1835,7 +1837,7 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
     if dest == Destination::Document {
         push("Sec-Fetch-User", "?1");
     }
-    push("Sec-Fetch-Dest", dest_name);
+    push("Sec-Fetch-Dest", dest_name(dest));
     if mode == "cors" && (site != "same-origin" || method != "GET") {
         if let Some(i) = initiator.filter(|i| i.is_http()) {
             push("Origin", &i.origin());
