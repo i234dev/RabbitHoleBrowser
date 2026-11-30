@@ -591,7 +591,7 @@ impl<'a> Layouter<'a> {
 
     /// (min-content, max-content) width of a table's content box
     /// (columns plus border spacing).
-    pub(crate) fn table_intrinsic(&mut self, table: &mut LayoutBox) -> (f32, f32) {
+    pub(crate) fn table_intrinsic(&mut self, table: &mut LayoutBox, available: Option<f32>) -> (f32, f32) {
         let _probe = self.grid_publication.probe();
         let g = build_grid(table, self.ctx.doc);
         if table.style.border_collapse {
@@ -619,6 +619,12 @@ impl<'a> Layouter<'a> {
             let rest: f32 = (0..g.ncols).filter(|&c| cols.pct[c].is_none()).map(|c| cols.max[c]).sum();
             if total_pct < 100.0 {
                 max = max.max(rest * 100.0 / (100.0 - total_pct) + spacing);
+            } else if let Some(available) = available {
+                // There is no finite width that satisfies both 100% of
+                // the assignable width and a positive non-percent width.
+                if cols.pct.iter().zip(&cols.max).any(|(pct, max)| pct.unwrap_or(0.0) == 0.0 && *max > 0.0) {
+                    max = max.max(available);
+                }
             }
         }
         (min, max.max(min))
@@ -1056,7 +1062,7 @@ impl<'a> Layouter<'a> {
             WidthMode::Fixed(w) => w,
             _ => {
                 let pb = horizontal_extras(&t.style, avail);
-                let (min, max) = self.intrinsic(t);
+                let (min, max) = self.intrinsic_for_width(t, avail, None);
                 let content = match t.style.width.resolve(avail) {
                     Some(w) => {
                         let w = if t.style.box_sizing == BoxSizing::BorderBox { w - pb } else { w };
