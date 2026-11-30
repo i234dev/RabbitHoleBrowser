@@ -412,7 +412,7 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition)
             }
             // A retained wrapper or declarative shadow root already has
             // observable identity in the snapshot. Upgrade it in place.
-            let directly_construct = def.extends.is_none()
+            let directly_construct = doc.is_html && def.extends.is_none()
                 && !host.wrappers.contains_key(&n)
                 && host.ce_constructing.is_empty()
                 && doc.shadow_root(n.node).is_none();
