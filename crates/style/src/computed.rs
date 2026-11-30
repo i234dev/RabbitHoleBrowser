@@ -316,6 +316,45 @@ impl Display {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadingFlow {
+    Normal,
+    SourceOrder,
+    FlexFlow,
+    GridOrder,
+}
+
+impl ReadingFlow {
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        Some(match keyword {
+            "normal" => Self::Normal,
+            "source-order" => Self::SourceOrder,
+            "flex-flow" => Self::FlexFlow,
+            "grid-order" => Self::GridOrder,
+            _ => return None,
+        })
+    }
+
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::SourceOrder => "source-order",
+            Self::FlexFlow => "flex-flow",
+            Self::GridOrder => "grid-order",
+        }
+    }
+
+    pub fn applies(self, display: Display) -> bool {
+        match self {
+            Self::Normal => false,
+            Self::SourceOrder => matches!(display, Display::Block | Display::InlineBlock | Display::FlowRoot |
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid),
+            Self::FlexFlow => matches!(display, Display::Flex | Display::InlineFlex),
+            Self::GridOrder => matches!(display, Display::Grid | Display::InlineGrid),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
     Static,
     Relative,
@@ -1820,6 +1859,8 @@ pub struct ComputedStyle {
     pub align_self: ItemAlign,
     pub align_content: ContentDistribution,
     pub order: i32,
+    pub reading_flow: ReadingFlow,
+    pub reading_order: i32,
     pub row_gap: Length,
     pub column_gap: Length,
     /// Keep normal distinct from an explicit zero for subgridded axes.
@@ -2261,6 +2302,8 @@ impl ComputedStyle {
             align_self: ItemAlign::Auto,
             align_content: ContentDistribution::Stretch,
             order: 0,
+            reading_flow: ReadingFlow::Normal,
+            reading_order: 0,
             row_gap: Length::ZERO,
             column_gap: Length::ZERO,
             row_gap_normal: true,

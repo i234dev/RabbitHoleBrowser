@@ -224,6 +224,22 @@ fn gap_value(c: &[Token], ctx: &ApplyCtx) -> Option<Length> {
     super::len_no_auto(c, ctx)
 }
 
+pub enum ReadingFlowValue {
+    Flow(ReadingFlow),
+    Order(i32),
+}
+
+pub fn reading_flow_value(name: &str, comps: &[&[Token]]) -> Option<ReadingFlowValue> {
+    let [component] = comps else { return None };
+    if name == "reading-flow" {
+        return values::ident(component).and_then(|keyword| ReadingFlow::from_keyword(&keyword)).map(ReadingFlowValue::Flow);
+    }
+    if matches!(*component, [Token::Number(n)] if n.fract() != 0.0) {
+        return None;
+    }
+    values::number(component).map(|value| ReadingFlowValue::Order(value.round() as i32))
+}
+
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) -> bool {
     let name = match name {
         "-webkit-flex" | "-ms-flex" => "flex",
@@ -370,6 +386,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             if let Some((a, b)) = parse_alignment(&words, first, second) {
                 a.apply(first, style, parent);
                 if let (Some(value), Some(property)) = (b, second) { value.apply(property, style, parent); }
+            }
+        }
+        "reading-flow" | "reading-order" => {
+            if let Some(value) = reading_flow_value(name, comps) {
+                match value {
+                    ReadingFlowValue::Flow(value) => style.reading_flow = value,
+                    ReadingFlowValue::Order(value) => style.reading_order = value,
+                }
             }
         }
         "order" => {
