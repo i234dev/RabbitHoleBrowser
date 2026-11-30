@@ -402,7 +402,7 @@ fn params_for_each(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum PairList { Query, Form }
+enum PairList { Query, Form, Header }
 
 #[derive(Clone, Copy)]
 struct PairCursor {
@@ -413,10 +413,11 @@ struct PairCursor {
 }
 
 impl PairList {
-    fn at(self, realm: &Realm, owner: ObjectId, index: usize) -> Option<(Value, Value)> {
+    fn at(self, realm: &mut Realm, owner: ObjectId, index: usize) -> Option<(Value, Value)> {
         match self {
             Self::Query => realm.host_data::<ParamsData>(owner)?.pairs.get(index).map(|(k, v)| (Value::str(k), Value::str(v))),
             Self::Form => realm.host_data::<FormDataData>(owner)?.fields.get(index).map(|(k, v)| (Value::str(k), v.as_value())),
+            Self::Header => realm.host_data_mut::<HeadersData>(owner)?.sorted().get(index).map(|(k, v)| (Value::str(k), Value::str(v))),
         }
     }
 
@@ -424,12 +425,16 @@ impl PairList {
         let (name, next): (_, rabbithole_js::NativeFn) = match self {
             Self::Query => ("URLSearchParams Iterator", params_next),
             Self::Form => ("FormData Iterator", fd_next),
+            Self::Header => ("Headers Iterator", headers_next),
         };
         let cached = state().borrow().protos.get(name).copied();
         let prototype = cached.unwrap_or_else(|| {
             let p = realm.new_object_with_proto(Some(realm.intrinsics.iterator_proto));
             realm.extra_roots.push(Value::Object(p));
-            realm.define_method(p, "next", 0, next);
+            let next = realm.define_method(p, "next", 0, next);
+            if self == Self::Header {
+                realm.define_property(p, "next", Value::Object(next), ALL);
+            }
             realm.define_property(p, rabbithole_js::realm::SYM_TO_STRING_TAG, Value::str(name), CONFIGURABLE);
             state().borrow_mut().protos.insert(name, p);
             p
@@ -486,6 +491,26 @@ fn params_values(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
 
 pub(crate) struct HeadersData {
     pub list: Vec<(String, String)>,
+    sorted: Option<Vec<(String, String)>>,
+}
+
+impl HeadersData {
+    fn sorted(&mut self) -> &[(String, String)] {
+        self.sorted.get_or_insert_with(|| {
+            let mut fields = self.list.clone();
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut combined: Vec<(String, String)> = Vec::new();
+            for (name, value) in fields {
+                if let Some((_, previous)) = combined.last_mut().filter(|(key, _)| *key == name && name != "set-cookie") {
+                    previous.push_str(", ");
+                    previous.push_str(&value);
+                } else {
+                    combined.push((name, value));
+                }
+            }
+            combined
+        })
+    }
 }
 
 fn headers_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
@@ -498,112 +523,182 @@ fn headers_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
 pub(crate) fn make_headers(realm: &mut Realm, list: Vec<(String, String)>) -> ObjectId {
     let p = proto("Headers");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(HeadersData { list }));
+    realm.set_host_data(o, Box::new(HeadersData { list, sorted: None }));
     realm.set_class_name(o, "Headers");
     o
 }
 
-/// Convert a Headers init (object, array of pairs, Headers) to a list.
+/// Copy the list of a native Headers object for an internal HTTP handoff.
 pub(crate) fn headers_from_init(realm: &mut Realm, init: &Value) -> JsResult<Vec<(String, String)>> {
-    match init.v() {
-        V::Undefined | V::Null => Ok(Vec::new()),
-        V::Object(o) => {
-            if let Some(h) = realm.host_data::<HeadersData>(o) {
-                return Ok(h.list.clone());
-            }
-            if realm.obj(o).is_array() {
-                let items = realm.iterate_to_vec(init.clone())?;
-                let mut out = Vec::new();
-                for it in items {
-                    let pair = realm.create_list_from_array_like(it)?;
-                    if pair.len() == 2 {
-                        let k = realm.to_rust_string(pair[0].clone())?.to_ascii_lowercase();
-                        let v = realm.to_rust_string(pair[1].clone())?;
-                        out.push((k, v));
-                    }
-                }
-                return Ok(out);
-            }
-            let keys = realm.own_enumerable_string_keys(o)?;
-            let mut out = Vec::new();
-            for k in keys {
-                let v = realm.get(init.clone(), k.clone())?;
-                let ks = k.as_str().map(|s| s.to_rust_string().to_ascii_lowercase()).unwrap_or_default();
-                out.push((ks, realm.to_rust_string(v)?));
-            }
-            Ok(out)
-        }
-        _ => Ok(Vec::new()),
+    if let Some(headers) = init.as_object().and_then(|id| realm.host_data::<HeadersData>(id)) {
+        return Ok(headers.list.clone());
     }
+    convert_headers_init(realm, init)
+}
+
+fn convert_headers_init(realm: &mut Realm, init: &Value) -> JsResult<Vec<(String, String)>> {
+    if init.is_undefined() {
+        return Ok(Vec::new());
+    }
+    let Some(id) = init.as_object() else {
+        return realm.type_error("Headers init must be a sequence or record");
+    };
+    let method = realm.get_method(init.clone(), PropertyKey::Symbol(rabbithole_js::realm::SYM_ITERATOR))?;
+    if let Some(method) = method {
+        let (iterator, next) = realm.get_iterator_from_method(init.clone(), method)?;
+        let mut pairs = Vec::new();
+        realm.for_each_step(iterator, next, |realm, item, index| {
+            if index >= rabbithole_js::interop::MAX_LIST_LENGTH {
+                return Err(realm.out_of_memory());
+            }
+            if !item.is_object() {
+                return realm.type_error("Headers sequence entries must be iterable objects");
+            }
+            let mut pair = Vec::new();
+            realm.for_each_iterated(item, |realm, value, index| {
+                if index >= rabbithole_js::interop::MAX_LIST_LENGTH {
+                    return Err(realm.out_of_memory());
+                }
+                pair.push(to_byte_string(realm, value)?);
+                Ok(())
+            })?;
+            pairs.push(pair);
+            Ok(())
+        })?;
+        return pairs.into_iter().map(|pair| {
+            let Ok([name, value]) = <[String; 2]>::try_from(pair) else {
+                return realm.type_error("Headers sequence entries must have two items");
+            };
+            header_pair(realm, name, value)
+        }).collect();
+    }
+    let mut fields = Vec::new();
+    for key in realm.own_keys(id)? {
+        if !realm.get_own_property_any(id, &key)?.is_some_and(|property| property.enumerable()) {
+            continue;
+        }
+        let PropertyKey::String(name) = &key else {
+            return realm.type_error("A Symbol cannot be converted to a header name");
+        };
+        let name = to_byte_string(realm, Value::String(name.clone()))?;
+        let value = realm.get(init.clone(), key)?;
+        fields.push((name, to_byte_string(realm, value)?));
+    }
+    fields.into_iter().map(|(name, value)| header_pair(realm, name, value)).collect()
+}
+
+fn header_name(realm: &mut Realm, name: String) -> JsResult<String> {
+    if !rabbithole_net::mime::is_http_token(&name) {
+        return realm.type_error("Invalid HTTP header name");
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn header_pair(realm: &mut Realm, name: String, value: String) -> JsResult<(String, String)> {
+    let name = header_name(realm, name)?;
+    let value = value.trim_matches([' ', '\t', '\r', '\n']);
+    if value.contains(['\0', '\r', '\n']) {
+        return realm.type_error("Invalid HTTP header value");
+    }
+    Ok((name, value.to_string()))
+}
+
+fn header_name_arg(realm: &mut Realm, args: &[Value]) -> JsResult<String> {
+    let name = byte_string(realm, args, 0)?;
+    header_name(realm, name)
+}
+
+fn header_pair_args(realm: &mut Realm, args: &[Value]) -> JsResult<(String, String)> {
+    if args.len() < 2 {
+        return realm.type_error("A header name and value are required");
+    }
+    let name = byte_string(realm, args, 0)?;
+    let value = byte_string(realm, args, 1)?;
+    header_pair(realm, name, value)
 }
 
 fn headers_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let list = headers_from_init(realm, &arg(args, 0))?;
-    Ok(Value::Object(make_headers(realm, list)))
+    if realm.new_target().is_undefined() {
+        return realm.type_error("Headers requires new");
+    }
+    let list = convert_headers_init(realm, &arg(args, 0))?;
+    let headers = make_headers(realm, list);
+    let prototype = realm.proto_from_new_target(proto("Headers"));
+    realm.obj_mut(headers).set_proto(Some(prototype));
+    Ok(Value::Object(headers))
 }
 
 fn headers_get(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
-    let k = arg_str(realm, args, 0)?.to_ascii_lowercase();
+    let k = header_name_arg(realm, args)?;
     let vals: Vec<String> = realm.host_data::<HeadersData>(o).unwrap().list.iter().filter(|(kk, _)| *kk == k).map(|(_, v)| v.clone()).collect();
     Ok(if vals.is_empty() { Value::Null } else { Value::str(&vals.join(", ")) })
 }
 
 fn headers_has(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
-    let k = arg_str(realm, args, 0)?.to_ascii_lowercase();
+    let k = header_name_arg(realm, args)?;
     Ok(Value::Bool(realm.host_data::<HeadersData>(o).unwrap().list.iter().any(|(kk, _)| *kk == k)))
 }
 
 fn headers_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
-    let k = arg_str(realm, args, 0)?.to_ascii_lowercase();
-    let v = arg_str(realm, args, 1)?;
+    let (k, v) = header_pair_args(realm, args)?;
     let d = realm.host_data_mut::<HeadersData>(o).unwrap();
     d.list.retain(|(kk, _)| *kk != k);
     d.list.push((k, v));
+    d.sorted = None;
     Ok(Value::Undefined)
 }
 
 fn headers_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
-    let k = arg_str(realm, args, 0)?.to_ascii_lowercase();
-    let v = arg_str(realm, args, 1)?;
-    realm.host_data_mut::<HeadersData>(o).unwrap().list.push((k, v));
+    let (k, v) = header_pair_args(realm, args)?;
+    let fields = realm.host_data_mut::<HeadersData>(o).unwrap();
+    fields.list.push((k, v));
+    fields.sorted = None;
     Ok(Value::Undefined)
 }
 
 fn headers_delete(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
-    let k = arg_str(realm, args, 0)?.to_ascii_lowercase();
-    realm.host_data_mut::<HeadersData>(o).unwrap().list.retain(|(kk, _)| *kk != k);
+    let k = header_name_arg(realm, args)?;
+    let fields = realm.host_data_mut::<HeadersData>(o).unwrap();
+    fields.list.retain(|(kk, _)| *kk != k);
+    fields.sorted = None;
     Ok(Value::Undefined)
 }
 
 fn headers_for_each(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
     let f = arg(args, 0);
-    let list = realm.host_data::<HeadersData>(o).unwrap().list.clone();
-    for (k, v) in list {
-        realm.call(f.clone(), arg(args, 1), &[Value::str(&v), Value::str(&k), this.clone()])?;
+    if !realm.is_callable(&f) {
+        return realm.type_error("Headers callback is not a function");
+    }
+    let mut index = 0;
+    while let Some((name, value)) = PairList::Header.at(realm, o, index) {
+        realm.call(f.clone(), arg(args, 1), &[value, name, this.clone()])?;
+        index += 1;
     }
     Ok(Value::Undefined)
 }
 
 fn headers_iter(realm: &mut Realm, this: Value, kind: u8) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
-    let mut list = realm.host_data::<HeadersData>(o).unwrap().list.clone();
-    list.sort_by(|a, b| a.0.cmp(&b.0));
-    let items: Vec<Value> = list
-        .into_iter()
-        .map(|(k, v)| match kind {
-            0 => Value::str(&k),
-            1 => Value::str(&v),
-            _ => realm.new_array_value(vec![Value::str(&k), Value::str(&v)]),
-        })
+    Ok(PairList::Header.iterator(realm, o, kind))
+}
+
+fn headers_next(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    PairList::Header.next(realm, this)
+}
+
+fn headers_get_set_cookie(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let o = headers_of(realm, &this)?;
+    let values = realm.host_data::<HeadersData>(o).unwrap().list.iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, value)| Value::str(value))
         .collect();
-    let arr = realm.new_array_value(items);
-    realm.invoke(arr, "values", &[])
+    Ok(realm.new_array_value(values))
 }
 
 fn headers_entries(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -874,7 +969,7 @@ fn response_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     let status = if status.is_undefined() { 200 } else { realm.to_number(status)? as u16 };
     let st = dict_str(realm, &init, "statusText")?.unwrap_or_else(|| status_text(status).to_string());
     let hv = dict_value(realm, &init, "headers")?;
-    let mut headers = headers_from_init(realm, &hv)?;
+    let mut headers = convert_headers_init(realm, &hv)?;
     if let Some(ct) = ct {
         if !headers.iter().any(|(k, _)| k == "content-type") {
             headers.push(("content-type".into(), ct));
@@ -980,7 +1075,7 @@ fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<(St
         }
         let hv = dict_value(realm, init, "headers")?;
         if !hv.is_undefined() {
-            headers = headers_from_init(realm, &hv)?;
+            headers = convert_headers_init(realm, &hv)?;
         }
         let bv = dict_value(realm, init, "body")?;
         if !bv.is_nullish() {
@@ -2109,7 +2204,11 @@ fn byte_string(realm: &mut Realm, args: &[Value], index: usize) -> JsResult<Stri
     let Some(value) = args.get(index) else {
         return Err(realm.throw_type_error("Missing required argument"));
     };
-    let text = realm.to_rust_string(value.clone())?;
+    to_byte_string(realm, value.clone())
+}
+
+fn to_byte_string(realm: &mut Realm, value: Value) -> JsResult<String> {
+    let text = realm.to_rust_string(value)?;
     if text.chars().any(|c| c > '\u{ff}') {
         return Err(realm.throw_type_error("Cannot convert value to ByteString"));
     }
@@ -2445,11 +2544,11 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(h, "append", 2, headers_append);
     realm.define_method(h, "delete", 1, headers_delete);
     realm.define_method(h, "forEach", 1, headers_for_each);
-    realm.define_method(h, "entries", 0, headers_entries);
+    let entries = realm.define_method(h, "entries", 0, headers_entries);
     realm.define_method(h, "keys", 0, headers_keys);
     realm.define_method(h, "values", 0, headers_values);
-    realm.define_method(h, "getSetCookie", 0, headers_values);
-    realm.define_symbol_method(h, rabbithole_js::realm::SYM_ITERATOR, "[Symbol.iterator]", 0, headers_entries);
+    realm.define_method(h, "getSetCookie", 0, headers_get_set_cookie);
+    realm.define_property(h, rabbithole_js::realm::SYM_ITERATOR, Value::Object(entries), HIDDEN);
     // Response / Request
     let resp = define_class(realm, "Response", None, response_ctor);
     for (name, f) in [("text", body_text as rabbithole_js::NativeFn), ("json", body_json), ("arrayBuffer", body_array_buffer), ("blob", body_blob), ("formData", body_form_data), ("bytes", body_array_buffer)] {
