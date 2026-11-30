@@ -1698,7 +1698,7 @@
       N.editingHistory(host, 'break');
       return perform(doc, state, cmd, value, t);
     }
-    const owner = N.editingHistory(host, 'begin', cmd === 'inserttext' && !!value);
+    const owner = N.editingHistory(host, 'begin', cmd === 'inserttext' && !!value, cmd === 'insertparagraph');
     if (owner) state.transaction = host;
     try { return perform(doc, state, cmd, value, t); }
     finally { if (owner) finishEdit(state); }

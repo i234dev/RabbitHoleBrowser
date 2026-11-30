@@ -1,7 +1,7 @@
 //! Document-owned editing history. Entries contain arena indices, never
 //! references to a document, a script wrapper, or another realm.
 use crate::{ControlSelection, Document, NodeId, SelectionRange};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const MAX_STEPS: usize = 100;
@@ -182,6 +182,7 @@ pub(super) struct Entry {
     generation: u64,
     epoch: u64,
     typing: bool,
+    paragraph_split_floor: Option<NodeId>,
     bytes: usize,
     nodes: usize,
     overflow: bool,
@@ -254,6 +255,16 @@ impl Document {
     /// Begin after the cancellable default action was accepted. Nested
     /// callers must let the owner close the transaction.
     pub fn begin_edit(&mut self, host: NodeId, typing: bool) -> bool {
+        self.begin_edit_record(host, typing, None)
+    }
+
+    /// Begin an Enter transaction, identifying the nodes it creates so an
+    /// undo can follow an explicitly relocated paragraph within this host.
+    pub fn begin_paragraph_split(&mut self, host: NodeId) -> bool {
+        self.begin_edit_record(host, false, Some(self.nodes.len()))
+    }
+
+    fn begin_edit_record(&mut self, host: NodeId, typing: bool, paragraph_split_floor: Option<NodeId>) -> bool {
         if self.history.pending.is_some() || !self.is_connected(host) {
             return false;
         }
@@ -265,6 +276,7 @@ impl Document {
             generation: self.selection_generation(),
             epoch: self.epoch(),
             typing,
+            paragraph_split_floor,
             bytes: 0,
             nodes: 0,
             overflow: false,
@@ -387,14 +399,16 @@ impl Document {
         let stacks = self.history.stacks.as_mut()?;
         let stack = if redo { &mut stacks.redo } else { &mut stacks.undo };
         stack.truncate(index + 1);
-        let entry = stack.pop_back()?;
-        let mut scratch = Preflight::default();
-        let valid = (0..entry.changes.len()).all(|i| {
-            let index = if redo { i } else { entry.changes.len() - 1 - i };
-            let change = &entry.changes[index];
-            scratch.location(self, host, change.target()) == entry.locations[index] && scratch.check(self, change, redo)
-        });
-        if !valid {
+        let mut entry = stack.pop_back()?;
+        let valid = {
+            let mut scratch = Preflight::default();
+            (0..entry.changes.len()).all(|i| {
+                let index = if redo { i } else { entry.changes.len() - 1 - i };
+                let change = &entry.changes[index];
+                scratch.location(self, host, change.target()) == entry.locations[index] && scratch.check(self, change, redo)
+            })
+        };
+        if !(valid || !redo && entry.rebase_paragraph_undo(self)) {
             let stacks = self.history.stacks.as_mut()?;
             (if redo { &mut stacks.redo } else { &mut stacks.undo }).clear();
             return None;
@@ -438,6 +452,66 @@ impl Document {
 
     fn history_control_text(&self, node: NodeId) -> String {
         self.control_values.get(&node).cloned().unwrap_or_else(|| self.default_control_text(node))
+    }
+}
+
+impl Entry {
+    fn rebase_paragraph_undo(&mut self, doc: &Document) -> bool {
+        let Some(floor) = self.paragraph_split_floor else { return false };
+        let host = self.host;
+        let inserted: HashSet<_> = self.changes.iter().filter_map(|change| match change {
+            Change::Child { child, inserted: true, .. } if *child >= floor
+                && doc.element(*child).is_some() && doc.editing_host(*child) == Some(host) => Some(*child),
+            _ => None,
+        }).collect();
+        if inserted.is_empty() {
+            return false;
+        }
+
+        let mut scratch = Preflight::default();
+        let mut rebased = Vec::new();
+        for (index, change) in self.changes.iter().enumerate().rev() {
+            // Only a node created by this split can be removed from a
+            // different parent. Preserve its live anchors for a later redo.
+            let relocated = match change {
+                Change::Child { parent, child, inserted: true, .. } if inserted.contains(child) => {
+                    let links = *scratch.links(doc, *child);
+                    links.parent.filter(|p| p != parent && doc.editing_host(*p) == Some(host))
+                        .map(|p| (p, *child, links.prev, links.next))
+                }
+                _ => None,
+            };
+            let target = relocated.map_or_else(|| change.target(), |(parent, ..)| parent);
+            let location = scratch.location(doc, host, target);
+            if location != self.locations[index] && relocated.is_none() {
+                // A split can contain its former sibling after script moves
+                // it. Undo keeps that subtree intact even if it is detached
+                // by an earlier operation in this replay.
+                let moves_with_split = doc.editing_host(target) == Some(host)
+                    && doc.ancestor_or_self(target, |node| inserted.contains(&node)).is_some()
+                    && (location.root == host || inserted.contains(&location.root));
+                if !moves_with_split {
+                    return false;
+                }
+            }
+            let valid = match relocated {
+                Some((parent, child, prev, next)) => scratch.child(doc, parent, child, prev, next, false),
+                None => scratch.check(doc, change, false),
+            };
+            if !valid {
+                return false;
+            }
+            rebased.push((index, location, relocated));
+        }
+        drop(scratch);
+
+        for (index, location, relocated) in rebased {
+            self.locations[index] = location;
+            if let Some((parent, child, prev, next)) = relocated {
+                self.changes[index] = Change::Child { parent, child, prev, next, inserted: true };
+            }
+        }
+        true
     }
 }
 
@@ -949,6 +1023,44 @@ mod tests {
         assert_eq!(doc.char_data(text), Some("a😀b"));
         assert!(doc.replay_edit(host, true));
         assert_eq!(doc.children(host).collect::<Vec<_>>(), [text, inserted_paragraph, next_paragraph]);
+    }
+
+    #[test]
+    fn paragraph_undo_and_redo_preserve_nested_split_relocations() {
+        for move_left in [false, true] {
+            let mut doc = Document::new();
+            let host = doc.create_element("div", vec![("contenteditable".into(), "true".into())]);
+            let left = doc.create_element("div", vec![]);
+            let prefix = doc.create_text("abcdef");
+            doc.append_child(Document::ROOT, host);
+            doc.append_child(host, left);
+            doc.append_child(left, prefix);
+            assert!(doc.begin_paragraph_split(host));
+            doc.set_text(prefix, "abc");
+            let right = doc.create_element("div", vec![]);
+            let suffix = doc.create_text("def");
+            doc.append_child(host, right);
+            doc.append_child(right, suffix);
+            doc.end_edit();
+
+            if move_left {
+                doc.insert_before(right, left, None);
+            } else {
+                doc.insert_before(left, right, Some(prefix));
+            }
+            assert!(doc.replay_edit(host, false));
+            assert_eq!(doc.text_content(left), "abcdef");
+            assert!(!doc.is_connected(right));
+            assert_eq!(doc.is_connected(left), !move_left);
+            assert!(doc.replay_edit(host, true));
+            assert_eq!(doc.char_data(prefix), Some("abc"));
+            assert_eq!(doc.char_data(suffix), Some("def"));
+            if move_left {
+                assert_eq!(doc.parent(left), Some(right));
+            } else {
+                assert_eq!(doc.parent(right), Some(left));
+            }
+        }
     }
 
     #[test]

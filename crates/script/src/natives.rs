@@ -311,12 +311,14 @@ fn editing_history(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     let host = this_node(realm, &arg(args, 0), "editingHistory")?;
     let operation = arg_str(realm, args, 1)?;
     let flag = realm.to_boolean(&arg(args, 2));
+    let paragraph_split = realm.to_boolean(&arg(args, 3));
     if operation == "target" {
         let node = with_doc(host.doc, |doc| doc.edit_history_step(flag).map(|(node, _)| node));
         return Ok(wrap_opt(realm, host.doc, node));
     }
     if operation == "replay" { return Ok(Value::Bool(replay_edit(realm, host, flag))); }
     Ok(Value::Bool(with_doc(host.doc, |doc| match operation.as_str() {
+        "begin" if paragraph_split => doc.begin_paragraph_split(host.node),
         "begin" => doc.begin_edit(host.node, flag),
         "end" => { doc.end_edit(); true }
         "break" => { doc.break_edit_group(); true }
