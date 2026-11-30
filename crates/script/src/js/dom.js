@@ -108,15 +108,20 @@
   acc(AttrC, 'nodeType', function () { return 2; }, undefined, true);
   acc(AttrC, 'parentNode', function () { return null; }, undefined, true);
   acc(AttrC, 'childNodes', function () { return Object.setPrototypeOf([], g.NodeList.prototype); }, undefined, true);
+  acc(AttrC, 'ownerDocument', function () {
+    const s = attrState(this);
+    return s.el ? s.el.ownerDocument : s.doc ?? document;
+  }, undefined, true);
+  method(AttrC, 'getRootNode', function () { return this; }, true);
   if (g.Document) {
     method(g.Document, 'createAttribute', function (name) {
       name = String(name);
       if (!/^[^\0\t\n\f\r \/=>]+$/.test(name)) throw domError(`The localName provided ('${name}') contains an invalid character.`, 'InvalidCharacterError');
       const a = Object.create(AttrC.prototype);
-      hidden(a, S, { el: null, name: name.toLowerCase(), value: '' });
+      hidden(a, S, { el: null, doc: this, name: name.toLowerCase(), value: '' });
       return a;
     }, true);
-    method(g.Document, 'createAttributeNS', function (ns, qname) { const a = Object.create(AttrC.prototype); hidden(a, S, { el: null, name: String(qname), value: '' }); return a; }, true);
+    method(g.Document, 'createAttributeNS', function (ns, qname) { const a = Object.create(AttrC.prototype); hidden(a, S, { el: null, doc: this, name: String(qname), value: '' }); return a; }, true);
   }
   const E = g.Element;
   method(E, 'getAttributeNode', function (name) { name = String(name).toLowerCase(); return this.hasAttribute(name) ? attrNode(this, name) : null; }, true);
@@ -131,7 +136,7 @@
     this.setAttribute(s.name, value);
     if (attr[S]) { attr[S].el = this; }
     let m = attrCache.get(this); if (!m) { m = new Map(); attrCache.set(this, m); }
-    if (old && old !== attr) { hidden(old, S, { el: null, name: s.name, value: oldValue }); }
+    if (old && old !== attr) { hidden(old, S, { el: null, doc: this.ownerDocument, name: s.name, value: oldValue }); }
     m.set(s.name, attr);
     return old === attr ? attr : old;
   }, true);
@@ -141,7 +146,7 @@
     if (s.el !== this || !this.hasAttribute(s.name)) throw domError("The node provided is owned by another element.", 'NotFoundError');
     const v = this.getAttribute(s.name);
     this.removeAttribute(s.name);
-    if (attr[S]) { attr[S].el = null; attr[S].value = v; }
+    if (attr[S]) { attr[S].doc = this.ownerDocument; attr[S].el = null; attr[S].value = v; }
     return attr;
   }, true);
 
@@ -353,12 +358,23 @@
     get collapsed() { return this[S].sc === this[S].ec && this[S].so === this[S].eo; }
   }
   tag(AbstractRange, 'AbstractRange');
+  function staticRangeMember(init, name) {
+    const value = init[name];
+    if (value === undefined) throw new TypeError(`Failed to construct 'StaticRange': required member ${name} is undefined.`);
+    return value;
+  }
   class StaticRange extends AbstractRange {
     constructor(init) {
+      const type = typeof init;
+      if (init === null || (type !== 'object' && type !== 'function')) throw new TypeError("Failed to construct 'StaticRange': a StaticRangeInit dictionary is required.");
+      // Web IDL reads and converts dictionary members in lexicographical order.
+      const ec = rangeNode(staticRangeMember(init, 'endContainer'));
+      const eo = rangeUnsignedLong(staticRangeMember(init, 'endOffset'));
+      const sc = rangeNode(staticRangeMember(init, 'startContainer'));
+      const so = rangeUnsignedLong(staticRangeMember(init, 'startOffset'));
+      if (sc.nodeType === 10 || sc.nodeType === 2 || ec.nodeType === 10 || ec.nodeType === 2) throw domError("Failed to construct 'StaticRange': The supplied node is invalid.", 'InvalidNodeTypeError');
       const r = Object.create(new.target ? new.target.prototype : StaticRange.prototype);
-      if (!init || !init.startContainer || !init.endContainer) throw new TypeError("Failed to construct 'StaticRange': required member startContainer is undefined.");
-      for (const c of [init.startContainer, init.endContainer]) if (c.nodeType === 10 || c.nodeType === 2) throw domError("Failed to construct 'StaticRange': The supplied node is invalid.", 'InvalidNodeTypeError');
-      hidden(r, S, { sc: init.startContainer, so: init.startOffset >>> 0, ec: init.endContainer, eo: init.endOffset >>> 0 });
+      hidden(r, S, { sc, so, ec, eo });
       return r;
     }
   }
@@ -407,6 +423,25 @@
     get eo() { return this.b.offset; }
     set eo(v) { this.b.offset = v; }
   }
+  // Attr wrappers have no native tree slot. Their boundary cannot be moved by
+  // a mutation: an attribute is its own root and its only legal offset is 0.
+  class AttributeRangeState {
+    constructor(node) { this.sc = node; this.ec = node; this.so = 0; this.eo = 0; }
+  }
+  function selectRangePoints(range, node, start, end) {
+    let s = range[S];
+    if (node instanceof AttrC) {
+      range[S] = new AttributeRangeState(node);
+      highlightsChanged();
+    } else {
+      if (s instanceof AttributeRangeState) {
+        range[S] = s = new RangeState(node);
+        highlightsChanged();
+      }
+      s.sc = node; s.so = start; s.ec = node; s.eo = end;
+    }
+    rangeMoved(range);
+  }
   let rangeMoved = () => {};
   class Range extends AbstractRange {
     constructor() {
@@ -422,8 +457,12 @@
     setEndBefore(node) { const p = parentOrThrow(node); this.setEnd(p, index(node)); }
     setEndAfter(node) { const p = parentOrThrow(node); this.setEnd(p, index(node) + 1); }
     collapse(toStart = false) { const s = this[S]; if (toStart) { s.ec = s.sc; s.eo = s.so; } else { s.sc = s.ec; s.so = s.eo; } rangeMoved(this); }
-    selectNode(node) { const p = parentOrThrow(node); const i = index(node); const s = this[S]; s.sc = p; s.so = i; s.ec = p; s.eo = i + 1; rangeMoved(this); }
-    selectNodeContents(node) { if (node.nodeType === 10) throw domError("Failed to execute 'selectNodeContents' on 'Range': The node provided is of type 'DocumentType'.", 'InvalidNodeTypeError'); const s = this[S]; s.sc = node; s.so = 0; s.ec = node; s.eo = nodeLength(node); rangeMoved(this); }
+    selectNode(node) { const p = parentOrThrow(node); const i = index(node); selectRangePoints(this, p, i, i + 1); }
+    selectNodeContents(node) {
+      rangeNode(node);
+      if (node.nodeType === 10) throw domError("Failed to execute 'selectNodeContents' on 'Range': The node provided is of type 'DocumentType'.", 'InvalidNodeTypeError');
+      selectRangePoints(this, node, 0, nodeLength(node));
+    }
     compareBoundaryPoints(how, src) {
       rangeArguments(arguments, 2, 'compareBoundaryPoints');
       how = rangeUnsignedLong(how) & 0xFFFF;
@@ -453,7 +492,7 @@
       const s = this[S];
       rangeNode(node);
       const text = s.sc.nodeType === 3 || s.sc.nodeType === 4;
-      if ((s.sc.nodeType === 8 || s.sc.nodeType === 7) || (text && !s.sc.parentNode) || s.sc === node) throw domError("Failed to execute 'insertNode' on 'Range': The range start is in an invalid position.", 'HierarchyRequestError');
+      if (s instanceof AttributeRangeState || node instanceof AttrC || (s.sc.nodeType === 8 || s.sc.nodeType === 7) || (text && !s.sc.parentNode) || s.sc === node) throw domError("Failed to execute 'insertNode' on 'Range': The node cannot be inserted at the range start.", 'HierarchyRequestError');
       let ref = null, parent;
       if (text) {
         parent = s.sc.parentNode;
@@ -475,7 +514,17 @@
       this.selectNode(newParent);
       void s;
     }
-    cloneRange() { const r = new Range(); const s = this[S], t = r[S]; t.sc = s.sc; t.so = s.so; t.ec = s.ec; t.eo = s.eo; return r; }
+    cloneRange() {
+      const s = this[S];
+      if (s instanceof AttributeRangeState) {
+        const r = Object.create(Range.prototype);
+        hidden(r, S, new AttributeRangeState(s.sc));
+        return r;
+      }
+      const r = new Range(), t = r[S];
+      t.sc = s.sc; t.so = s.so; t.ec = s.ec; t.eo = s.eo;
+      return r;
+    }
     detach() {}
     isPointInRange(node, offset) {
       rangeArguments(arguments, 2, 'isPointInRange');
@@ -498,6 +547,7 @@
       return 0;
     }
     intersectsNode(node) {
+      rangeNode(node);
       const s = this[S];
       if (rootOf(node) !== rootOf(s.sc)) return false;
       const p = node.parentNode;
@@ -507,6 +557,7 @@
     }
     toString() {
       const s = this[S];
+      if (s instanceof AttributeRangeState) return '';
       if (s.sc === s.ec && s.sc.nodeType === 3) return s.sc.data.slice(s.so, s.eo);
       let out = '';
       if (s.sc.nodeType === 3) out += s.sc.data.slice(s.so);
@@ -519,6 +570,7 @@
     getClientRects() {
       const rects = [];
       const s = this[S];
+      if (s instanceof AttributeRangeState) return rects;
       const nodes = [];
       if (s.sc === s.ec && (s.sc.nodeType === 3)) nodes.push(s.sc.parentNode);
       else for (const n of containedTop(this)) nodes.push(n.nodeType === 1 ? n : n.parentNode);
@@ -538,7 +590,8 @@
       if (arguments.length < 1) throw new TypeError("Failed to execute 'createContextualFragment' on 'Range': 1 argument required, but only 0 present.");
       // HTML or XML fragment parsing in the start node's context; the
       // scripts run when inserted (unlike innerHTML's).
-      return N.contextualFragment(this[S].sc, String(html));
+      const s = this[S];
+      return N.contextualFragment(s instanceof AttributeRangeState ? s.sc.ownerDocument : s.sc, String(html));
     }
   }
   consts(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
@@ -554,6 +607,10 @@
     offset = rangeUnsignedLong(offset);
     checkOffset(node, offset);
     const s = range[S];
+    if (node instanceof AttrC || s instanceof AttributeRangeState) {
+      selectRangePoints(range, node, offset, offset);
+      return;
+    }
     if (start) {
       s.sc = node; s.so = offset;
       if (rootOf(s.ec) !== rootOf(node) || comparePoints(node, offset, s.ec, s.eo) > 0) { s.ec = node; s.eo = offset; }
@@ -734,6 +791,7 @@
     const st = N.selectionSync(SEL.doc, SEL.gen);
     if (st === null) return;
     SEL.gen = st[0];
+    SEL.hasAttributeRange = false;
     if (st.length === 1) { SEL.range = null; SEL.backward = false; return; }
     const r = Object.create(Range.prototype);
     const rs = Object.create(RangeState.prototype);
@@ -746,6 +804,7 @@
   function setSel(SEL, range, backward) {
     if (range) { const st = range[S]; SEL.gen = N.selectionSet(SEL.doc, st.a, st.b, !!backward); }
     else SEL.gen = N.selectionSet(SEL.doc, null);
+    SEL.hasAttributeRange = false;
     SEL.range = range || null; SEL.backward = !!backward;
     changed(SEL);
   }
@@ -985,7 +1044,7 @@
   function selectionFor(doc) {
     for (const st of selStates) if (st.doc === doc) return st.obj;
     const obj = Object.create(Selection.prototype);
-    const st = { doc, range: null, backward: false, gen: -1, obj, queued: false };
+    const st = { doc, range: null, backward: false, gen: -1, obj, queued: false, hasAttributeRange: false };
     hidden(obj, S, st);
     selStates.add(st);
     return obj;
@@ -998,7 +1057,20 @@
     setTimeout(() => { SEL.queued = false; SEL.doc.dispatchEvent(new Event('selectionchange')); }, 0);
   }
   // Range methods that move a selection's own range.
-  rangeMoved = (range) => { for (const st of selStates) if (range === st.range) changed(st); };
+  rangeMoved = (range) => {
+    for (const sel of selStates) {
+      if (range !== sel.range) continue;
+      const state = range[S];
+      if (state instanceof AttributeRangeState) {
+        if (!sel.hasAttributeRange) sel.gen = N.selectionSet(sel.doc, null);
+        sel.hasAttributeRange = true;
+      } else if (sel.hasAttributeRange && inDoc(sel, state.sc)) {
+        sel.gen = N.selectionSet(sel.doc, state.a, state.b, sel.backward);
+        sel.hasAttributeRange = false;
+      }
+      changed(sel);
+    }
+  };
   // Documents without a browsing context have no selection.
   method(g.Document, 'getSelection', function () { return this === document ? selection : this.defaultView ? selectionFor(this) : null; }, true);
   hidden(g, 'getSelection', function getSelection() { return selection; });
@@ -1025,7 +1097,7 @@
         for (const r of SetP.values.call(h[HL].set)) {
           const st = r[S];
           if (st instanceof RangeState) ranges.push(0, st.a, null, st.b, null);
-          else if (st) ranges.push(1, st.sc, st.so, st.ec, st.eo);
+          else if (st && !(st instanceof AttributeRangeState)) ranges.push(1, st.sc, st.so, st.ec, st.eo);
         }
         flat.push(name, h[HL].priority, ranges.length / 5, ...ranges);
       }
