@@ -103,6 +103,8 @@ pub fn resource_type(ev: &rabbithole_engine::net::NetEvent) -> &'static str {
     let ct = ev.content_type.to_ascii_lowercase();
     match ev.dest {
         D::Document => "document",
+        D::Frame => "frame",
+        D::IFrame => "iframe",
         D::Style => "stylesheet",
         D::Script => "script",
         D::Font => "font",
