@@ -290,3 +290,42 @@ fn shared_frame_focus_transfer_skips_outgoing_events_after_removing_the_outgoing
         "c:focus:second/1,body/0,c/1|c:focusin:second/1,body/0,c/1|return:second/1,body/0,c/1",
     ));
 }
+
+#[test]
+fn shared_frame_focus_transfer_keeps_the_destination_viewport_after_removing_its_element() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, HTML);
+    eval(&engine, &mut page, SETUP);
+    assert_eq!(eval(&engine, &mut page, r#"
+        a.focus();
+        listen();
+        a.addEventListener('blur', () => c.remove(), {once: true});
+        c.focus();
+        trace.push('return:' + snapshot() + ':' + c.isConnected);
+        trace.join('|')
+    "#), concat!(
+        "a:blur:first/1,body/1,body/0|a:focusout:first/1,body/1,body/0|",
+        "first-window:blur:second/1,body/0,body/1|second-window:focus:second/1,body/0,body/1|",
+        "return:second/1,body/0,body/1:false",
+    ));
+}
+
+#[test]
+fn shared_frame_focus_transfer_skips_the_incoming_window_removed_by_outgoing_window_blur() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, HTML);
+    eval(&engine, &mut page, SETUP);
+    assert_eq!(eval(&engine, &mut page, r#"
+        a.focus();
+        listen();
+        firstWindow.addEventListener('blur', () => second.remove(), {once: true});
+        c.focus();
+        trace.push('return:' + snapshot() + ':' + second.isConnected + ':' + (second.contentWindow === null));
+        trace.join('|')
+    "#), concat!(
+        "a:blur:first/1,body/1,body/0|a:focusout:first/1,body/1,body/0|",
+        "first-window:blur:second/1,body/0,body/1|return:body/0,body/0,body/0:false:true",
+    ));
+}

@@ -1980,11 +1980,11 @@ impl FocusDocument {
         }
         let mut run = Some(run);
         realm.in_realm(index, |realm| crate::agent::with_active_frame(realm, &mut |realm| {
-            if self.is_current() {
-                run.take().map(|run| run(realm))
-            } else {
-                None
+            if !self.is_current() {
+                return None;
             }
+            let result = (run.take()?)(realm);
+            self.is_current().then_some(result)
         })).flatten()
     }
 }
