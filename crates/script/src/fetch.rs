@@ -2910,6 +2910,7 @@ pub(crate) struct XhrData {
     timeout: u32,
     with_credentials: bool,
     response_type: String,
+    override_mime: Option<String>,
 }
 
 fn xhr_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
@@ -2944,6 +2945,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             timeout: 0,
             with_credentials: false,
             response_type: String::new(),
+            override_mime: None,
         }),
     );
     realm.set_class_name(o, "XMLHttpRequest");
@@ -3265,11 +3267,29 @@ fn xhr_get_all_response_headers(realm: &mut Realm, this: Value, _: &[Value]) -> 
 fn xhr_override_mime(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
     let mime = arg_str(realm, args, 0)?;
-    if realm.host_data::<XhrData>(o).unwrap().ready_state >= 3 {
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    if xhr.ready_state >= 3 {
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The response body is already loading"));
     }
-    set_hidden(realm, o, "__overrideMime", Value::str(&mime));
+    xhr.override_mime = Some(rabbithole_net::mime::parse_and_serialize(&mime)
+        .unwrap_or_else(|| "application/octet-stream".into()));
     Ok(Value::Undefined)
+}
+
+fn xhr_response_mime(xhr: &XhrData) -> String {
+    let mime = rabbithole_net::mime::from_content_type_headers(xhr.response_headers.iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str()));
+    if mime.is_empty() { "text/xml".into() } else { mime }
+}
+
+fn xhr_final_mime(xhr: &XhrData) -> String {
+    xhr.override_mime.clone().unwrap_or_else(|| xhr_response_mime(xhr))
+}
+
+fn xhr_final_charset(xhr: &XhrData) -> Option<String> {
+    xhr.override_mime.as_deref().and_then(rabbithole_net::mime::charset)
+        .or_else(|| rabbithole_net::mime::charset(&xhr_response_mime(xhr)))
 }
 
 /// The XHR response as a document (`responseXML`, `response` with
@@ -3285,33 +3305,25 @@ fn xhr_document(realm: &mut Realm, this: &Value, html_allowed: bool) -> JsResult
     if cached.is_object() {
         return Ok(cached);
     }
-    let (done, body, content_type, url) = {
-        let d = realm.host_data::<XhrData>(o).unwrap();
-        let ct = d.response_headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
-        (d.ready_state == 4 && d.status != 0, d.body.clone(), ct, d.response_url.clone())
-    };
-    if !done {
+    let xhr = realm.host_data::<XhrData>(o).unwrap();
+    if xhr.ready_state != 4 || xhr.status == 0 || xhr.body.is_empty() {
         return Ok(Value::Null);
     }
-    let over = get_hidden(realm, o, "__overrideMime");
-    let mime = if over.is_undefined() { content_type } else { realm.to_rust_string(over)? };
-    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = xhr_final_mime(xhr);
+    let essence = mime.split(';').next().unwrap_or("");
     let xml = essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml");
-    let doc = if xml {
-        let text = rabbithole_net::decode_text(&body, None);
-        let mut doc = rabbithole_html::xml::parse_xml(&text);
-        doc.is_html = false;
-        doc.content_type = essence;
+    let mut doc = if xml {
+        let text = rabbithole_net::decode_text(&xhr.body, xhr_final_charset(xhr).as_deref());
+        let Ok(doc) = rabbithole_html::xml::try_parse_xml(&text) else { return Ok(Value::Null) };
         doc
     } else if html_allowed && essence == "text/html" {
-        let mut doc = rabbithole_html::parse_with_options(&rabbithole_net::decode_text(&body, None), false, false);
-        doc.content_type = essence;
-        doc
+        let text = rabbithole_net::decode_text(&xhr.body, xhr_final_charset(xhr).as_deref());
+        rabbithole_html::parse_with_options(&text, false, false)
     } else {
         return Ok(Value::Null);
     };
-    let mut doc = doc;
-    doc.url = Some(url);
+    doc.content_type = essence.to_owned();
+    doc.url = Some(xhr.response_url.clone());
     let v = crate::document::new_aux_document_from(realm, doc);
     set_hidden(realm, o, "__responseDocument", v.clone());
     Ok(v)
@@ -3387,12 +3399,7 @@ fn xhr_response_text(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
     if xhr.ready_state < 3 {
         return Ok(Value::str(""));
     }
-    let override_mime = get_hidden(realm, o, "__overrideMime");
-    let mime = match override_mime.v() {
-        V::String(mime) => mime.to_rust_string(),
-        _ => xhr.response_headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default(),
-    };
-    let (_, charset) = rabbithole_net::parse_content_type(&mime);
+    let charset = xhr_final_charset(xhr);
     Ok(Value::str(&rabbithole_net::decode_text(&xhr.body, charset.as_deref())))
 }
 
@@ -3419,7 +3426,10 @@ fn xhr_response(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
             realm.call(parse, json, &[Value::str(&s)]).unwrap_or(Value::Null)
         }
         "arraybuffer" => make_array_buffer(realm, body),
-        "blob" => make_blob(realm, body, ""),
+        "blob" => {
+            let mime = xhr_final_mime(xhr);
+            make_blob(realm, body, &mime)
+        }
         "document" => xhr_document(realm, &this, true)?,
         _ => Value::Null,
     };

@@ -78,6 +78,16 @@ pub fn parse_parameters(mut tail: &str) -> Vec<(String, String)> {
     parameters
 }
 
+/// Parse and serialize a single MIME type.
+pub fn parse_and_serialize(value: &str) -> Option<String> {
+    MimeType::parse(value).map(MimeType::serialize)
+}
+
+/// The charset parameter of a valid MIME type, if present.
+pub fn charset(value: &str) -> Option<String> {
+    MimeType::parse(value)?.parameters.into_iter().find(|(name, _)| name == "charset").map(|(_, value)| value)
+}
+
 /// Extract a MIME type from all Content-Type values in header-list order.
 pub fn from_content_type_headers<'a>(values: impl Iterator<Item = &'a str>) -> String {
     let mut selected: Option<MimeType> = None;
