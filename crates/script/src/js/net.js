@@ -401,6 +401,10 @@
         } catch (error) {
           return Promise.reject(error);
         }
+        const state = C === g.Response ? liveBodies.get(this) : undefined;
+        // An aborted network body already has its error. Acquiring a reader
+        // would disturb it and delay rejection through the stream machinery.
+        if (state?.aborted) return Promise.reject(state.reason);
         const sb = bodyStream(this) ?? (C === g.Response && N.hasNetworkFetchBody(this) ? this.body : undefined);
         if (sb) {
           const headers = this.headers;
