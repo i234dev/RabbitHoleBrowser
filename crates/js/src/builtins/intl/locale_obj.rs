@@ -1,8 +1,9 @@
 //! `Intl.Locale` (ECMA-402 §14): the constructor's UpdateLanguageId and
-//! Unicode extension options, the component getters and
-//! maximize/minimize with likely subtags.
+//! Unicode extension options, the component getters, likely subtags and
+//! region-specific locale information.
 
 use super::locale_id::{self, LocaleId};
+use super::locale_info_data as data;
 use super::*;
 
 /// [[InitializedLocale]] data: the canonical tag.
@@ -21,6 +22,16 @@ fn get_opt(realm: &mut Realm, o: ObjectId, name: &str) -> JsResult<Option<String
 
 fn is_type_sequence(s: &str) -> bool {
     super::duration::is_unicode_type(s)
+}
+
+const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+fn canonical_weekday(value: &str) -> &str {
+    match value.as_bytes() {
+        [b'0'] => WEEKDAYS[6],
+        [day @ b'1'..=b'7'] => WEEKDAYS[(day - b'1') as usize],
+        _ => value,
+    }
 }
 
 pub(super) fn ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -94,6 +105,13 @@ pub(super) fn ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
                 }
             }
             set.push((key, v));
+        }
+        if let Some(fw) = get_opt(realm, o, "firstDayOfWeek")? {
+            let day = canonical_weekday(&fw);
+            if !is_type_sequence(day) {
+                return realm.range_error(&format!("Invalid firstDayOfWeek: {}", fw));
+            }
+            set.push(("fw", Some(day.to_string())));
         }
         let hc = get_opt(realm, o, "hourCycle")?;
         if let Some(h) = &hc {
@@ -186,6 +204,10 @@ pub(super) fn collation(realm: &mut Realm, this: Value, _args: &[Value]) -> JsRe
     let id = this_id(realm, &this, "Intl.Locale.prototype.collation")?;
     Ok(opt_value(keyword(&id, "co")))
 }
+pub(super) fn first_day_of_week(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_id(realm, &this, "Intl.Locale.prototype.firstDayOfWeek")?;
+    Ok(opt_value(keyword(&id, "fw")))
+}
 pub(super) fn hour_cycle(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
     let id = this_id(realm, &this, "Intl.Locale.prototype.hourCycle")?;
     Ok(opt_value(keyword(&id, "hc")))
@@ -201,6 +223,100 @@ pub(super) fn numeric(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResu
 pub(super) fn numbering_system(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
     let id = this_id(realm, &this, "Intl.Locale.prototype.numberingSystem")?;
     Ok(opt_value(keyword(&id, "nu")))
+}
+
+fn lookup_data<T: Copy>(table: &[(&str, T)], key: &str) -> Option<T> {
+    table.binary_search_by_key(&key, |(name, _)| *name).ok().map(|index| table[index].1)
+}
+
+fn subdivision_region(id: &LocaleId, key: &str) -> Option<String> {
+    let value = keyword(id, key)?;
+    let bytes = value.as_bytes();
+    let prefix = if bytes.get(..3).is_some_and(|b| b.iter().all(u8::is_ascii_digit)) { 3 } else { 2 };
+    let (region, suffix) = bytes.split_at_checked(prefix)?;
+    if !(prefix == 3 || region.iter().all(u8::is_ascii_alphabetic)) ||
+        !(1..=4).contains(&suffix.len()) || !suffix.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    let mut tag = LocaleId { language: "und".into(), region: Some(value[..prefix].to_string()), ..LocaleId::default() };
+    locale_id::canonicalize_id(&mut tag);
+    tag.region
+}
+
+fn region_preference<T>(id: &LocaleId, lookup: impl Fn(&str) -> Option<T>) -> Option<T> {
+    if let Some(data) = subdivision_region(id, "rg").and_then(|region| lookup(&region)) {
+        return Some(data);
+    }
+    let region = id.region.clone().or_else(|| subdivision_region(id, "sd")).or_else(|| {
+        let mut id = id.clone();
+        maximize_id(&mut id);
+        id.region
+    });
+    lookup(region.as_deref().unwrap_or("001"))
+}
+
+fn preferred_array(realm: &mut Realm, restricted: Option<String>, values: &[&str]) -> Value {
+    let elements = match restricted {
+        Some(value) => vec![Value::str(&value)],
+        None => values.iter().map(|value| Value::str(value)).collect(),
+    };
+    realm.new_array_value(elements)
+}
+
+pub(super) fn get_calendars(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_id(realm, &this, "Intl.Locale.prototype.getCalendars")?;
+    let values = region_preference(&id, |region| lookup_data(data::CALENDARS, region)).unwrap_or(&["gregory"]);
+    Ok(preferred_array(realm, keyword(&id, "ca"), values))
+}
+
+pub(super) fn get_collations(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_id(realm, &this, "Intl.Locale.prototype.getCollations")?;
+    Ok(preferred_array(realm, keyword(&id, "co"), sort_collations(&id.language)))
+}
+
+pub(super) fn get_hour_cycles(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_id(realm, &this, "Intl.Locale.prototype.getHourCycles")?;
+    let values = region_preference(&id, |region| {
+        lookup_data(data::HOUR_CYCLES, &format!("{}-{}", id.language, region))
+            .or_else(|| lookup_data(data::HOUR_CYCLES, region))
+    }).unwrap_or(&["h23"]);
+    Ok(preferred_array(realm, keyword(&id, "hc"), values))
+}
+
+pub(super) fn get_numbering_systems(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_id(realm, &this, "Intl.Locale.prototype.getNumberingSystems")?;
+    Ok(preferred_array(realm, keyword(&id, "nu"), &[number_format::DEFAULT_NUMBERING_SYSTEM]))
+}
+
+pub(super) fn get_time_zones(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_id(realm, &this, "Intl.Locale.prototype.getTimeZones")?;
+    let Some(region) = id.region.as_deref() else { return Ok(Value::Undefined) };
+    Ok(preferred_array(realm, None, lookup_data(data::TIME_ZONES, region).unwrap_or_default()))
+}
+
+pub(super) fn get_text_info(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let mut id = this_id(realm, &this, "Intl.Locale.prototype.getTextInfo")?;
+    if id.script.is_none() {
+        maximize_id(&mut id);
+    }
+    let object = realm.new_object();
+    if let Some(direction) = id.script.as_deref().and_then(|script| lookup_data(data::SCRIPT_DIRECTIONS, script)) {
+        realm.define_property(object, "direction", Value::str(direction), ALL);
+    }
+    Ok(Value::Object(object))
+}
+
+pub(super) fn get_week_info(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_id(realm, &this, "Intl.Locale.prototype.getWeekInfo")?;
+    let (first, weekend) = region_preference(&id, |region| lookup_data(data::WEEKS, region))
+        .unwrap_or_else(|| lookup_data(data::WEEKS, "001").unwrap());
+    let first = keyword(&id, "fw").and_then(|given| WEEKDAYS.iter().position(|day| *day == given))
+        .map_or(first, |index| index as u8 + 1);
+    let weekend = realm.new_array_value(weekend.iter().map(|day| Value::Number(f64::from(*day))).collect());
+    let object = realm.new_object();
+    realm.define_property(object, "firstDay", Value::Number(f64::from(first)), ALL);
+    realm.define_property(object, "weekend", weekend, ALL);
+    Ok(Value::Object(object))
 }
 
 // ---------------------------------------------------------- likely subtags
@@ -253,6 +369,20 @@ fn und_script(script: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+fn cldr_likely_subtags(id: &LocaleId) -> Option<(&'static str, &'static str, &'static str)> {
+    let lang = &id.language;
+    for (script, region) in [(id.script.as_deref(), id.region.as_deref()), (id.script.as_deref(), None), (None, id.region.as_deref())] {
+        if script.is_none() && region.is_none() {
+            continue;
+        }
+        let tag = std::iter::once(lang.as_str()).chain(script).chain(region).collect::<Vec<_>>().join("-");
+        if let Some(parts) = lookup_data(data::LIKELY_SUBTAGS, &tag) {
+            return Some(parts);
+        }
+    }
+    lookup_data(data::LIKELY_SUBTAGS, lang)
+}
+
 /// AddLikelySubtags on the language id part.
 fn maximize_id(id: &mut LocaleId) {
     if let Some((l, s, r)) = likely_special(&id.language, id.script.as_deref(), id.region.as_deref()) {
@@ -279,6 +409,12 @@ fn maximize_id(id: &mut LocaleId) {
         }
         if id.region.is_none() {
             id.region = Some(r.to_ascii_lowercase());
+        }
+    }
+    if id.script.is_none() || id.region.is_none() {
+        if let Some((_, script, region)) = cldr_likely_subtags(id) {
+            id.script.get_or_insert_with(|| script.to_string());
+            id.region.get_or_insert_with(|| region.to_string());
         }
     }
 }
