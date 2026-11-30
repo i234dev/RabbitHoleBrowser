@@ -117,6 +117,8 @@ pub struct HostState {
     pub pair_iterator_owner: rabbithole_js::SymbolId,
     /// Traced DataTransfer slot on each InputEvent.
     pub input_event_transfer: rabbithole_js::SymbolId,
+    /// Traced arguments exposed by ErrorEvent to global error handlers.
+    pub error_event_arguments: rabbithole_js::SymbolId,
     pub listeners: HashMap<TargetKey, Vec<Listener>>,
     /// Count of listeners per (node, type) for fast existence checks.
     pub listener_counts: HashMap<(TargetKey, String), usize>,

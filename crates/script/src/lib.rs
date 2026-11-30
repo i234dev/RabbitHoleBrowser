@@ -360,6 +360,7 @@ impl ScriptHost {
             dialog_toggle_tasks: Default::default(),
             dialog_previous_focus: Default::default(),
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
+            error_event_arguments: realm.new_private_symbol(rabbithole_js::JsStr::new("ErrorEvent.arguments")),
             listeners: HashMap::default(),
             listener_counts: HashMap::default(),
             timers: Vec::new(),

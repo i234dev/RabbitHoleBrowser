@@ -6,7 +6,7 @@ use rabbithole_js::V;
 use crate::host::*;
 use crate::{DefaultAction, DispatchResult, EventDetail, EventInit};
 use rabbithole_dom::{Document, NodeId};
-use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN};
+use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, SymbolId, Value, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN};
 use std::rc::Rc;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
@@ -45,6 +45,7 @@ pub struct EventData {
     /// DOM "in passive listener flag": preventDefault() is ignored.
     pub in_passive: bool,
     has_input_ranges: bool,
+    error_arguments: Option<SymbolId>,
     toggle: Option<Box<ToggleData>>,
 }
 
@@ -80,6 +81,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             initialized: true,
             in_passive: false,
             has_input_ranges: false,
+            error_arguments: None,
             toggle: None,
         }),
     );
@@ -446,11 +448,46 @@ fn composition_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
     Ok(Value::Object(id))
 }
 
+fn error_event_text(realm: &mut Realm, dict: &Value, name: &str) -> JsResult<Value> {
+    let value = dict_value(realm, dict, name)?;
+    if value.is_undefined() {
+        Ok(Value::str(""))
+    } else {
+        Ok(Value::String(realm.to_string(value)?))
+    }
+}
+
 fn error_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = event_ctor_generic(realm, "ErrorEvent", args)?;
+    let _event_root = realm.root_object(id);
     let dict = arg(args, 1);
-    copy_dict_props(realm, id, &dict, &[("message", Value::str("")), ("filename", Value::str("")), ("lineno", Value::Number(0.0)), ("colno", Value::Number(0.0)), ("error", Value::Null)])?;
+    let colno = dict_value(realm, &dict, "colno")?;
+    let colno = realm.to_uint32(colno)?;
+    let error = dict_value(realm, &dict, "error")?;
+    let error = if error.is_undefined() { Value::Null } else { error };
+    let _error_root = error.as_object().map(|obj| realm.root_object(obj));
+    let filename = error_event_text(realm, &dict, "filename")?;
+    let lineno = dict_value(realm, &dict, "lineno")?;
+    let lineno = realm.to_uint32(lineno)?;
+    let message = error_event_text(realm, &dict, "message")?;
+    let fields = [message, filename, Value::Number(lineno as f64), Value::Number(colno as f64), error];
+    for (name, value) in ["message", "filename", "lineno", "colno", "error"].into_iter().zip(&fields) {
+        realm.define_property(id, name, value.clone(), ACC);
+    }
+
+    // Global error handlers read the event's data even if script shadows
+    // the public properties. The private slot also traces the thrown value.
+    let slot = state().borrow().error_event_arguments;
+    let storage = realm.new_array_value(Vec::from(fields));
+    realm.define_property(id, PropertyKey::Symbol(slot), storage, 0);
+    realm.host_data_mut::<EventData>(id).expect("ErrorEvent data").error_arguments = Some(slot);
     Ok(Value::Object(id))
+}
+
+fn error_event_arguments(realm: &Realm, id: ObjectId) -> Option<&[Value]> {
+    let slot = realm.host_data::<EventData>(id)?.error_arguments?;
+    let storage = realm.obj(id).props.get(&PropertyKey::Symbol(slot))?.value.as_object()?;
+    Some(realm.obj(storage).array_elements()?.as_slice())
 }
 
 fn message_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1549,11 +1586,18 @@ fn run_inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, eid: O
     let Some(h) = inline_handler(realm, key, current, ty) else { return false };
     // Each listener of a top-level dispatch is a watchdog task of its own.
     realm.begin_task();
-    let r = realm.call(h, current.clone(), &[ev]);
+    // Window and worker globals use the five-argument onerror callback
+    // for ErrorEvent. Other event targets use the ordinary event handler.
+    let fields = if key == TargetKey::Window && ty == "error" {
+        error_event_arguments(realm, eid).map(<[Value]>::to_vec)
+    } else {
+        None
+    };
+    let special_error = fields.is_some();
+    let r = realm.call(h, current.clone(), fields.as_deref().unwrap_or(&[ev]));
     match r {
         Ok(v) => {
-            // Returning false from an inline handler cancels.
-            if matches!(v.v(), V::Bool(false)) && ty != "mouseover" {
+            if matches!(v.v(), V::Bool(cancel) if cancel == special_error) && ty != "mouseover" {
                 if let Some(d) = realm.host_data_mut::<EventData>(eid) {
                     if d.cancelable {
                         d.default_prevented = true;
