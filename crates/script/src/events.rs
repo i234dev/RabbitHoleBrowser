@@ -457,7 +457,12 @@ fn error_event_text(realm: &mut Realm, dict: &Value, name: &str) -> JsResult<Val
     }
 }
 
+const ERROR_EVENT_MEMBERS: [&str; 5] = ["message", "filename", "lineno", "colno", "error"];
+
 fn error_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to construct 'ErrorEvent': 1 argument required, but only 0 present."));
+    }
     let id = event_ctor_generic(realm, "ErrorEvent", args)?;
     let _event_root = realm.root_object(id);
     let dict = arg(args, 1);
@@ -470,15 +475,12 @@ fn error_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let lineno = dict_value(realm, &dict, "lineno")?;
     let lineno = realm.to_uint32(lineno)?;
     let message = error_event_text(realm, &dict, "message")?;
-    let fields = [message, filename, Value::Number(lineno as f64), Value::Number(colno as f64), error];
-    for (name, value) in ["message", "filename", "lineno", "colno", "error"].into_iter().zip(&fields) {
-        realm.define_property(id, name, value.clone(), ACC);
-    }
+    let fields = vec![message, filename, Value::Number(lineno as f64), Value::Number(colno as f64), error];
 
     // Global error handlers read the event's data even if script shadows
     // the public properties. The private slot also traces the thrown value.
     let slot = state().borrow().error_event_arguments;
-    let storage = realm.new_array_value(Vec::from(fields));
+    let storage = realm.new_array_value(fields);
     realm.define_property(id, PropertyKey::Symbol(slot), storage, 0);
     realm.host_data_mut::<EventData>(id).expect("ErrorEvent data").error_arguments = Some(slot);
     Ok(Value::Object(id))
@@ -488,6 +490,15 @@ fn error_event_arguments(realm: &Realm, id: ObjectId) -> Option<&[Value]> {
     let slot = realm.host_data::<EventData>(id)?.error_arguments?;
     let storage = realm.obj(id).props.get(&PropertyKey::Symbol(slot))?.value.as_object()?;
     Some(realm.obj(storage).array_elements()?.as_slice())
+}
+
+fn error_event_getter(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let index = *native_data::<usize>(realm).expect("ErrorEvent getter index");
+    this.as_object()
+        .and_then(|id| error_event_arguments(realm, id))
+        .and_then(|fields| fields.get(index))
+        .cloned()
+        .ok_or_else(|| realm.throw_type_error("Illegal invocation"))
 }
 
 fn message_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1901,7 +1912,14 @@ pub(crate) fn install(realm: &mut Realm) {
     define_class(realm, "FocusEvent", Some("UIEvent"), focus_event_ctor);
     define_class(realm, "CompositionEvent", Some("UIEvent"), composition_event_ctor);
     define_class(realm, "TouchEvent", Some("UIEvent"), generic_sub_event_ctor);
-    define_class(realm, "ErrorEvent", Some("Event"), error_event_ctor);
+    let error = define_class(realm, "ErrorEvent", Some("Event"), error_event_ctor);
+    let ctor = realm.obj(error).props.get(&PropertyKey::str("constructor"))
+        .and_then(|property| property.value.as_object()).expect("ErrorEvent constructor");
+    realm.define_property(ctor, "length", Value::Number(1.0), CONFIGURABLE);
+    for (index, name) in ERROR_EVENT_MEMBERS.into_iter().enumerate() {
+        let getter = realm.new_native_function_full(&format!("get {name}"), 0, error_event_getter, Some(Rc::new(index)), vec![], false);
+        realm.define_accessor_values(error, name, Some(Value::Object(getter)), None, ACC);
+    }
     define_class(realm, "MessageEvent", Some("Event"), message_event_ctor);
     define_class(realm, "PopStateEvent", Some("Event"), popstate_event_ctor);
     define_class(realm, "HashChangeEvent", Some("Event"), hashchange_event_ctor);

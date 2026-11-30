@@ -409,6 +409,14 @@ fn window_onerror_receives_error_event_fields_and_cancels_on_true() {
     let (mut env, mut host) = setup("<div id=target></div>");
     let out = run(&mut env, &mut host, r#"
         const error = new Error('sentinel');
+        class DerivedErrorEvent extends ErrorEvent {}
+        const derived = new DerivedErrorEvent('error', { message: 23, filename: '\ud800', lineno: -1 });
+        const messageGetter = Object.getOwnPropertyDescriptor(ErrorEvent.prototype, 'message').get;
+        console.log('idl', ErrorEvent.length, derived instanceof DerivedErrorEvent,
+            !Object.hasOwn(derived, 'message'), messageGetter.call(derived) === '23',
+            derived.filename.charCodeAt(0), derived.lineno, derived.error === null);
+        try { new ErrorEvent(); } catch (e) { console.log('missing', e instanceof TypeError); }
+        try { messageGetter.call(new Event('error')); } catch (e) { console.log('brand', e instanceof TypeError); }
         let result = true;
         window.onerror = function (...args) {
             const [message, filename, line, column, thrown] = args;
@@ -439,6 +447,9 @@ fn window_onerror_receives_error_event_fields_and_cancels_on_true() {
         console.log('element cancelled', !target.dispatchEvent(new ErrorEvent('error', init)));
     "#);
     assert_eq!(out, [
+        "idl 1 true true true 55296 4294967295 true",
+        "missing true",
+        "brand true",
         "handler true 5 sentinel  0 0 true",
         "listener true",
         "handler true 5 detail script.js 10 20 true",
