@@ -9,7 +9,7 @@ use crate::env::with_env;
 use crate::host::*;
 use crate::node::{self, ChildListChange};
 use rabbithole_dom::{valid_custom_element_name, Document, NodeId, ShadowInfo};
-use rabbithole_js::{JsResult, Realm, Value, CONFIGURABLE, ENUMERABLE};
+use rabbithole_js::{JsResult, Realm, Root, Value, CONFIGURABLE, ENUMERABLE};
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -34,16 +34,47 @@ impl CeReaction {
     }
 }
 
-/// A custom element definition.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+pub(crate) enum LifecycleCallback {
+    Connected,
+    Disconnected,
+    ConnectedMove,
+    Adopted,
+    AttributeChanged,
+}
+
+impl LifecycleCallback {
+    const ALL: [Self; 5] = [Self::Connected, Self::Disconnected, Self::ConnectedMove, Self::Adopted, Self::AttributeChanged];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Connected => "connectedCallback",
+            Self::Disconnected => "disconnectedCallback",
+            Self::ConnectedMove => "connectedMoveCallback",
+            Self::Adopted => "adoptedCallback",
+            Self::AttributeChanged => "attributeChangedCallback",
+        }
+    }
+}
+
+/// A custom element definition. It retains the lifecycle callbacks read
+/// at definition time, even if the prototype changes later.
 pub struct CeDefinition {
     pub name: String,
     pub ctor: Value,
     pub extends: Option<String>,
     pub observed: Vec<String>,
-    pub connected_move: Option<Value>,
+    callbacks: [Option<Root>; LifecycleCallback::ALL.len()],
     /// `static disabledFeatures` contains "shadow": no attachShadow().
     pub disable_shadow: bool,
+}
+
+impl CeDefinition {
+    pub(crate) fn call_callback(&self, realm: &mut Realm, element: &Value, callback: LifecycleCallback, args: &[Value]) {
+        if let Some(function) = &self.callbacks[callback as usize] {
+            call_logged(realm, &function.value(), element.clone(), args, callback.name());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -538,14 +569,15 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                     if !state().borrow().ce_upgraded.contains(&live_node) {
                         continue;
                     }
-                    call_callback(realm, &el, "connectedCallback", &[]);
+                    def.call_callback(realm, &el, LifecycleCallback::Connected, &[]);
                 }
                 CeReaction::Disconnected(n) => {
                     if !state().borrow().ce_upgraded.contains(&n) {
                         continue;
                     }
+                    let Some(def) = definition_for(n) else { continue };
                     let el = wrap(realm, n);
-                    call_callback(realm, &el, "disconnectedCallback", &[]);
+                    def.call_callback(realm, &el, LifecycleCallback::Disconnected, &[]);
                 }
                 CeReaction::Moved(n) => {
                     let Some(def) = definition_for(n) else { continue };
@@ -553,21 +585,22 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                         continue;
                     }
                     let el = wrap(realm, n);
-                    if let Some(callback) = &def.connected_move {
-                        call_logged(realm, callback, el, &[], "connectedMoveCallback");
+                    if def.callbacks[LifecycleCallback::ConnectedMove as usize].is_some() {
+                        def.call_callback(realm, &el, LifecycleCallback::ConnectedMove, &[]);
                     } else {
-                        call_callback(realm, &el, "disconnectedCallback", &[]);
-                        call_callback(realm, &el, "connectedCallback", &[]);
+                        def.call_callback(realm, &el, LifecycleCallback::Disconnected, &[]);
+                        def.call_callback(realm, &el, LifecycleCallback::Connected, &[]);
                     }
                 }
                 CeReaction::Adopted(n, from, to) => {
                     if !state().borrow().ce_upgraded.contains(&n) {
                         continue;
                     }
+                    let Some(def) = definition_for(n) else { continue };
                     let el = wrap(realm, n);
                     let old_doc = wrap(realm, NodeRef { doc: from, node: rabbithole_dom::Document::ROOT });
                     let new_doc = wrap(realm, NodeRef { doc: to, node: rabbithole_dom::Document::ROOT });
-                    call_callback(realm, &el, "adoptedCallback", &[old_doc, new_doc]);
+                    def.call_callback(realm, &el, LifecycleCallback::Adopted, &[old_doc, new_doc]);
                 }
                 CeReaction::Attr(n, name, old, new) => {
                     if !state().borrow().ce_upgraded.contains(&n) {
@@ -579,20 +612,10 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                     }
                     let el = wrap(realm, n);
                     let v = |s: &Option<String>| s.as_deref().map(Value::str).unwrap_or(Value::Null);
-                    call_callback(realm, &el, "attributeChangedCallback", &[Value::str(&name), v(&old), v(&new), Value::Null]);
+                    def.call_callback(realm, &el, LifecycleCallback::AttributeChanged, &[Value::str(&name), v(&old), v(&new), Value::Null]);
                 }
             }
         }
-    }
-}
-
-pub(crate) fn call_callback(realm: &mut Realm, el: &Value, name: &str, args: &[Value]) {
-    match realm.get_str(el.clone(), name) {
-        Ok(cb) if realm.is_callable(&cb) => {
-            call_logged(realm, &cb, el.clone(), args, name);
-        }
-        Ok(_) => {}
-        Err(e) => report_error(realm, &e, name),
     }
 }
 
@@ -1073,27 +1096,24 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': an element definition is running."));
     }
     sstate(|s| s.defining = true);
-    let read = (|| -> JsResult<(Vec<String>, bool, Option<Value>)> {
+    let read = (|| -> JsResult<_> {
         let prototype = realm.get_str(ctor.clone(), "prototype")?;
         if !prototype.is_object() {
             return Err(realm.throw_type_error("Failed to execute 'define' on 'CustomElementRegistry': The prototype of the constructor is not an object."));
         }
-        let mut has_attribute_changed = false;
-        let mut connected_move = None;
-        for cb in ["connectedCallback", "disconnectedCallback", "connectedMoveCallback", "adoptedCallback", "attributeChangedCallback"] {
+        let _prototype_root = realm.root(prototype.clone());
+        let mut callbacks = [const { None }; LifecycleCallback::ALL.len()];
+        for callback in LifecycleCallback::ALL {
+            let cb = callback.name();
             let v = realm.get_str(prototype.clone(), cb)?;
-            if !v.is_undefined() && !realm.is_callable(&v) {
+            if v.is_undefined() { continue; }
+            if !realm.is_callable(&v) {
                 return Err(realm.throw_type_error(&format!("Failed to execute 'define' on 'CustomElementRegistry': The '{cb}' callback is not a function.")));
             }
-            if cb == "attributeChangedCallback" && !v.is_undefined() {
-                has_attribute_changed = true;
-            }
-            if cb == "connectedMoveCallback" && !v.is_undefined() {
-                connected_move = Some(v);
-            }
+            callbacks[callback as usize] = Some(realm.root(v));
         }
         let mut observed = Vec::new();
-        if has_attribute_changed {
+        if callbacks[LifecycleCallback::AttributeChanged as usize].is_some() {
             let observed_v = realm.get_str(ctor.clone(), "observedAttributes")?;
             if !observed_v.is_undefined() {
                 for v in realm.iterate_to_vec(observed_v)? {
@@ -1117,15 +1137,12 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
                 }
             }
         }
-        Ok((observed, disable_shadow, connected_move))
+        Ok((observed, disable_shadow, callbacks))
     })();
     sstate(|s| s.defining = false);
-    let (observed, disable_shadow, connected_move) = read?;
+    let (observed, disable_shadow, callbacks) = read?;
     root_value(realm, &ctor);
-    if let Some(callback) = &connected_move {
-        root_value(realm, callback);
-    }
-    let def = CeDefinition { name: name.clone(), ctor: ctor.clone(), extends: extends.clone(), observed, connected_move, disable_shadow };
+    let def = CeDefinition { name: name.clone(), ctor: ctor.clone(), extends: extends.clone(), observed, callbacks, disable_shadow };
     sstate(|s| {
         s.definitions.insert(name.clone(), std::rc::Rc::new(def));
     });

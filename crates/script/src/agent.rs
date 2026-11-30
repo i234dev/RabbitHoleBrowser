@@ -460,7 +460,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
             && owner_of(realm, from).is_some_and(|(source, _)| source != realm.current_realm as usize);
         // Custom element state (upgraded, failed, its definition) follows.
         let ce_names = crate::host::with_doc(to.doc, |doc| match doc.element(to.node) {
-            Some(e) if e.ns == rabbithole_dom::Namespace::Html => Some((e.tag.clone(), doc.attr(to.node, "is").map(|t| t.to_ascii_lowercase()))),
+            Some(e) if e.ns == rabbithole_dom::Namespace::Html => Some((e.tag.clone(), doc.custom_element_is(to.node).map(str::to_owned))),
             _ => None,
         });
         let mut upgraded = false;
@@ -480,10 +480,11 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
             }
             if st.ce_upgraded.remove(&from_e) {
                 upgraded = true;
+                let instance = st.shadow.instances.remove(&from_e);
                 if definition.is_none() {
-                    if let Some((tag, is)) = &ce_names {
-                        definition = crate::shadow::definition_in(&st.shadow, from_e, tag, is.as_deref());
-                    }
+                    definition = instance.or_else(|| ce_names.as_ref().and_then(|(tag, is)| {
+                        crate::shadow::definition_in(&st.shadow, from_e, tag, is.as_deref())
+                    }));
                 }
             }
             if let Some(d) = st.shadow.foreign_defs.remove(&from_e) {
@@ -527,6 +528,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
                 st.shadow.ce_queue.push(crate::shadow::CeReaction::Disconnected(dest_ref));
             }
             if let Some(d) = definition {
+                st.shadow.instances.insert(dest_ref, d.clone());
                 // (The destination realm's registry may define the same
                 // name differently: the element keeps its own definition.)
                 if !st.shadow.definitions.get(&d.name).is_some_and(|own| std::rc::Rc::ptr_eq(own, &d)) {

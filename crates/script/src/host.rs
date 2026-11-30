@@ -1291,7 +1291,7 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
             }
             for (name, value, namespace) in initial_attributes {
                 let namespace = namespace.as_deref().map(Value::str).unwrap_or(Value::Null);
-                crate::shadow::call_callback(realm, &el, "attributeChangedCallback", &[Value::str(&name), Value::Null, Value::str(&value), namespace]);
+                def.call_callback(realm, &el, crate::shadow::LifecycleCallback::AttributeChanged, &[Value::str(&name), Value::Null, Value::str(&value), namespace]);
             }
         }
         Err(e) => failed_custom_element(realm, n, &el, constructor, parser_creates && def.extends.is_none(), e),
