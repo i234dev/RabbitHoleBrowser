@@ -445,7 +445,7 @@
   method(HE, 'attachInternals', function () {
     const options = arguments[0];
     if (internalsOf.has(this)) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", 'NotSupportedError');
-    if (!this.localName.includes('-') || !N.isUpgradedElement(this)) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
+    if (!this.localName.includes('-')) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
     const states = Object.create(CustomStateSet.prototype);
     hidden(states, S, new Set());
     const i = Object.create(ElementInternals.prototype);

@@ -506,15 +506,13 @@ fn e_shadow_root(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
 
 pub(crate) fn internals_shadow_root(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &arg(args, 0), "shadowRoot")?;
+    let upgraded = state().borrow().ce_upgraded.contains(&n);
     let root = with_doc(n.doc, |doc| doc.shadow_root(n.node).filter(|root| {
-        doc.shadow_info.get(root).is_some_and(|info| info.available_to_internals)
+        // Closed root access needs a real custom element instance. An
+        // open root is already visible on the target element.
+        doc.shadow_info.get(root).is_none_or(|info| info.open || (upgraded && info.available_to_internals))
     }));
     Ok(wrap_opt(realm, n.doc, root))
-}
-
-pub(crate) fn is_upgraded_element(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &arg(args, 0), "attachInternals")?;
-    Ok(Value::Bool(state().borrow().ce_upgraded.contains(&n)))
 }
 
 /// `Element.assignedSlot` / `Text.assignedSlot` (null for closed trees).
