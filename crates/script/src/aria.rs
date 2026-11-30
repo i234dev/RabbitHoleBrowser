@@ -106,13 +106,19 @@ fn get_reference(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         return Ok(Value::Null);
     };
     if let Some(id) = cached {
-        if let ObjectKind::Array { elements, .. } = &realm.obj(id).kind {
-            if elements.len() == related.len() && elements.iter().zip(&related).all(|(a, b)| realm.same_value(a, b)) {
+        if let ObjectKind::Array { length, .. } = &realm.obj(id).kind {
+            // Freezing an array may materialize its dense elements into
+            // indexed own properties. Read the semantic contents either way.
+            if *length as usize == related.len() && related.iter().enumerate().all(|(index, expected)| {
+                realm.get_own_property(id, &PropertyKey::index(index as u32))
+                    .is_some_and(|property| realm.same_value(&property.value, expected))
+            }) {
                 return Ok(Value::Object(id));
             }
         }
     }
     let result = realm.new_array_value(related);
+    let _result_root = realm.root_object(result.as_object().expect("ARIA array"));
     let freeze = native_captures(realm).into_iter().next().expect("Object.freeze intrinsic");
     realm.call(freeze, Value::Undefined, &[result.clone()])?;
     realm.define_property(owner, cache.clone(), result.clone(), 0);
