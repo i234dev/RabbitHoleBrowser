@@ -71,6 +71,35 @@ fn reentrant_blur_preserves_the_old_focusout_and_redirects_the_pending_focus() {
 }
 
 #[test]
+fn input_focus_uses_the_same_reentrant_transition_as_script_focus() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = load(&mut engine, "<button id=a>A</button><button id=b>B</button>");
+    engine.eval_in_page(&mut page, r#"
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        const trace = [];
+        a.addEventListener('focus', () => {
+            trace.push('a:focus:' + document.activeElement.id);
+            b.focus();
+        });
+        a.addEventListener('blur', e => {
+            trace.push('a:blur:' + e.relatedTarget.id + ':' + document.activeElement.localName);
+        });
+        a.addEventListener('focusin', () => trace.push('a:stale-focusin'));
+        b.addEventListener('focusin', e => {
+            trace.push('b:focusin:' + e.relatedTarget.id + ':' + document.activeElement.id);
+        });
+    "#);
+    let initial_target = page.doc.element_by_id("a").unwrap();
+    engine.focus_element(&mut page, Some(initial_target));
+    assert_eq!(
+        engine.eval_in_page(&mut page, "trace.join('|')").trim_matches('\''),
+        "a:focus:a|a:blur:b:body|b:focusin:a:b",
+    );
+}
+
+#[test]
 fn sequential_focus_skips_hidden_disabled_and_negative_controls() {
     let mut engine = Engine::new_bundled_fonts_only();
     let page = load(&mut engine, r#"<!doctype html>

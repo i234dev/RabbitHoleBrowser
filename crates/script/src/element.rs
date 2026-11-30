@@ -1902,38 +1902,28 @@ fn current_script_focus() -> Option<NodeId> {
     with_env(|env| env.focused_node(None)).unwrap_or_else(|| state().borrow().focused)
 }
 
-fn commit_script_focus(target: Option<NodeId>) {
-    state().borrow_mut().focused = target;
-    with_env(|env| env.focus_node(target));
+impl crate::focus::FocusContext for Realm {
+    fn focused(&mut self) -> Option<NodeId> {
+        current_script_focus()
+    }
+
+    fn set_focused(&mut self, target: Option<NodeId>) {
+        state().borrow_mut().focused = target;
+        with_env(|env| env.focus_node(target));
+    }
+
+    fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
+        let target = TargetKey::Node(NodeRef::main(node));
+        crate::events::dispatch(self, target, event_type, crate::EventInit::focus(event_type, related), true);
+    }
+
+    fn can_focus(&mut self, node: NodeId) -> bool {
+        with_doc(0, |doc| doc.is_connected(node) && !doc.is_inert(node))
+    }
 }
 
 fn set_script_focus(realm: &mut Realm, target: Option<NodeId>) -> bool {
-    let previous = current_script_focus();
-    if previous == target {
-        return false;
-    }
-
-    if let Some(previous) = previous {
-        commit_script_focus(None);
-        crate::events::dispatch_focus_event(realm, previous, target, "blur");
-        let redirected = current_script_focus().is_some();
-        let related = if redirected { None } else { target };
-        crate::events::dispatch_focus_event(realm, previous, related, "focusout");
-        // A listener can complete another focus change before returning.
-        if redirected || current_script_focus().is_some() {
-            return false;
-        }
-    }
-
-    let Some(target) = target.filter(|&target| with_doc(0, |doc| doc.is_connected(target) && !doc.is_inert(target))) else {
-        return false;
-    };
-    commit_script_focus(Some(target));
-    crate::events::dispatch_focus_event(realm, target, previous, "focus");
-    if current_script_focus() == Some(target) {
-        crate::events::dispatch_focus_event(realm, target, previous, "focusin");
-    }
-    true
+    crate::focus::transition(realm, target)
 }
 
 fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
