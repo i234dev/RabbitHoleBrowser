@@ -1084,8 +1084,8 @@ impl<'a> Checker<'a> {
                     MemberProp::Computed(x) => self.expr(x),
                 }
             }
-            ExprKind::OptionalChain(x) | ExprKind::Spread(x) | ExprKind::DynamicImport(x, None) => self.expr(x),
-            ExprKind::DynamicImport(x, Some(o)) => {
+            ExprKind::OptionalChain(x) | ExprKind::Spread(x) | ExprKind::DynamicImport(x, None, _) => self.expr(x),
+            ExprKind::DynamicImport(x, Some(o), _) => {
                 self.expr(x)?;
                 self.expr(o)
             }

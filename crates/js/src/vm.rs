@@ -4398,17 +4398,17 @@ impl Realm {
                     };
                     push!(v);
                 }
-                Op::DynamicImport => {
+                Op::DynamicImport(phase) => {
                     let specifier = pop!();
                     let referrer = self.import_referrer();
-                    let p = self.start_dynamic_import(specifier, &referrer, Value::Undefined);
+                    let p = self.start_dynamic_import(specifier, &referrer, Value::Undefined, phase);
                     push!(Value::Object(p));
                 }
-                Op::DynamicImportWith => {
+                Op::DynamicImportWith(phase) => {
                     let options = pop!();
                     let specifier = pop!();
                     let referrer = self.import_referrer();
-                    let p = self.start_dynamic_import(specifier, &referrer, options);
+                    let p = self.start_dynamic_import(specifier, &referrer, options, phase);
                     push!(Value::Object(p));
                 }
                 Op::GetIterator => {
@@ -5710,7 +5710,7 @@ impl Realm {
     fn own_enumerable(&mut self, c: ObjectId, k: &PropertyKey) -> JsResult<bool> {
         let obj = self.obj(c);
         match &obj.kind {
-            ObjectKind::Proxy { .. } | ObjectKind::Array { .. } | ObjectKind::String(_) | ObjectKind::TypedArray(_) | ObjectKind::ModuleNamespace | ObjectKind::MappedArguments(_) => {
+            ObjectKind::Proxy { .. } | ObjectKind::Array { .. } | ObjectKind::String(_) | ObjectKind::TypedArray(_) | ObjectKind::ModuleNamespace(_) | ObjectKind::MappedArguments(_) => {
                 Ok(self.get_own_property_any(c, k)?.map(|p| p.enumerable()).unwrap_or(false))
             }
             _ if obj.indexed => Ok(self.get_own_property(c, k).map(|p| p.enumerable()).unwrap_or(false)),

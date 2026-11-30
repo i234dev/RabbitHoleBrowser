@@ -27,6 +27,7 @@ use crate::value::V;
 use crate::bytecode::FunctionCode;
 use crate::compiler::{CompiledModule, DEFAULT_EXPORT_BINDING};
 use crate::heap::*;
+use crate::ast::ImportPhase;
 use crate::interop::JsResult;
 use crate::realm::{Realm, SYM_TO_STRING_TAG};
 use crate::value::*;
@@ -58,7 +59,7 @@ pub enum ImportName {
     /// A named export (`"default"` for default imports).
     Name(String),
     /// The whole namespace (`import * as ns`, `export * as ns from`).
-    Namespace,
+    Namespace(ImportPhase),
 }
 
 /// `import { import_name as local_name } from "module_request"`.
@@ -99,6 +100,8 @@ pub struct ModuleRecord {
     pub status: ModuleStatus,
     /// `[[RequestedModules]]` in source order, without duplicates.
     pub requested: Vec<String>,
+    /// Ordered requests distinguished by phase, indexing `requested`.
+    requests_by_phase: Vec<(usize, ImportPhase)>,
     pub imports: Vec<ImportEntry>,
     pub local_exports: Vec<LocalExport>,
     pub indirect_exports: Vec<IndirectExport>,
@@ -115,6 +118,7 @@ pub struct ModuleRecord {
     /// Body closure (async arrow), created with the environment.
     body: Option<ObjectId>,
     namespace: Option<ObjectId>,
+    deferred_namespace: Option<ObjectId>,
     meta: Option<ObjectId>,
     error: Option<Value>,
     /// `[[TopLevelCapability]]`: the promise `Evaluate()` returns when this
@@ -144,6 +148,7 @@ impl ModuleRecord {
             url: url.to_string(),
             status: ModuleStatus::Unlinked,
             requested: Vec::new(),
+            requests_by_phase: Vec::new(),
             imports: Vec::new(),
             local_exports: Vec::new(),
             indirect_exports: Vec::new(),
@@ -154,6 +159,7 @@ impl ModuleRecord {
             env: None,
             body: None,
             namespace: None,
+            deferred_namespace: None,
             meta: None,
             error: None,
             completion: None,
@@ -168,25 +174,31 @@ impl ModuleRecord {
         }
     }
 
+    fn request(&mut self, specifier: &str, phase: ImportPhase) {
+        let index = self.requested.iter().position(|name| name == specifier).unwrap_or_else(|| {
+            let index = self.requested.len();
+            self.requested.push(specifier.to_string());
+            index
+        });
+        if !self.requests_by_phase.contains(&(index, phase)) {
+            self.requests_by_phase.push((index, phase));
+        }
+    }
+
     /// Fill requests and import/export entries from the module's AST
     /// (ParseModule steps 4–10, including turning re-exported imports into
     /// indirect exports).
     fn collect_entries(&mut self, program: &crate::ast::Program) {
         use crate::ast::{ExportDecl, StmtKind};
-        fn request(list: &mut Vec<String>, s: &str) {
-            if !list.iter().any(|r| r == s) {
-                list.push(s.to_string());
-            }
-        }
         for s in &program.body {
             match &s.kind {
                 StmtKind::Import(d) => {
-                    request(&mut self.requested, &d.source);
+                    self.request(&d.source, d.phase);
                     if let Some(l) = &d.default {
                         self.imports.push(ImportEntry { module_request: d.source.clone(), import_name: ImportName::Name("default".into()), local_name: l.clone() });
                     }
                     if let Some(l) = &d.namespace {
-                        self.imports.push(ImportEntry { module_request: d.source.clone(), import_name: ImportName::Namespace, local_name: l.clone() });
+                        self.imports.push(ImportEntry { module_request: d.source.clone(), import_name: ImportName::Namespace(d.phase), local_name: l.clone() });
                     }
                     for (imported, local) in &d.named {
                         self.imports.push(ImportEntry { module_request: d.source.clone(), import_name: ImportName::Name(imported.clone()), local_name: local.clone() });
@@ -220,7 +232,7 @@ impl ModuleRecord {
                         }
                     }
                     ExportDecl::Named { specifiers, source: Some(src) } => {
-                        request(&mut self.requested, src);
+                        self.request(src, ImportPhase::Evaluation);
                         for (local, exported) in specifiers {
                             self.indirect_exports.push(IndirectExport { export_name: exported.clone(), module_request: src.clone(), import_name: ImportName::Name(local.clone()) });
                         }
@@ -231,9 +243,9 @@ impl ModuleRecord {
                         }
                     }
                     ExportDecl::All { source, namespace } => {
-                        request(&mut self.requested, source);
+                        self.request(source, ImportPhase::Evaluation);
                         match namespace {
-                            Some(ns) => self.indirect_exports.push(IndirectExport { export_name: ns.clone(), module_request: source.clone(), import_name: ImportName::Namespace }),
+                            Some(ns) => self.indirect_exports.push(IndirectExport { export_name: ns.clone(), module_request: source.clone(), import_name: ImportName::Namespace(ImportPhase::Evaluation) }),
                             None => self.star_exports.push(source.clone()),
                         }
                     }
@@ -246,7 +258,7 @@ impl ModuleRecord {
         let imports = &self.imports;
         let mut indirect = Vec::new();
         self.local_exports.retain(|le| match imports.iter().find(|ie| ie.local_name == le.local_name) {
-            Some(ie) if ie.import_name != ImportName::Namespace => {
+            Some(ie) if matches!(ie.import_name, ImportName::Name(_)) => {
                 indirect.push(IndirectExport { export_name: le.export_name.clone(), module_request: ie.module_request.clone(), import_name: ie.import_name.clone() });
                 false
             }
@@ -281,7 +293,7 @@ impl ModuleRegistry {
     /// GC roots held by module records.
     pub(crate) fn trace(&self, out: &mut Vec<Value>) {
         for r in &self.records {
-            for id in [r.env, r.body, r.namespace, r.meta, r.completion].into_iter().flatten() {
+            for id in [r.env, r.body, r.namespace, r.deferred_namespace, r.meta, r.completion].into_iter().flatten() {
                 out.push(Value::Object(id));
             }
             if let Some(e) = &r.error {
@@ -297,7 +309,7 @@ enum Resolution {
     /// A binding (by local name) in a module's environment.
     Binding(ModuleId, String),
     /// The namespace object of a module.
-    Namespace(ModuleId),
+    Namespace(ModuleId, ImportPhase),
 }
 
 enum Resolved {
@@ -518,7 +530,7 @@ impl Realm {
         for ie in self.rec(id).imports.clone() {
             let Some(&dep) = self.rec(id).resolved.get(&ie.module_request) else { continue };
             let value = match &ie.import_name {
-                ImportName::Namespace => Value::Object(self.namespace_object(dep)?),
+                ImportName::Namespace(phase) => Value::Object(self.namespace_object(dep, *phase)?),
                 ImportName::Name(n) => match self.resolve_export(dep, n, &mut Vec::new()) {
                     Resolved::Found(r) => self.resolution_value(r)?,
                     Resolved::NotFound => return Err(self.missing_export_error(&ie.module_request, n, false)),
@@ -538,7 +550,7 @@ impl Realm {
                 Resolved::NotFound | Resolved::Ambiguous => {
                     let name = match &ie.import_name {
                         ImportName::Name(n) => n.clone(),
-                        ImportName::Namespace => "*".to_string(),
+                        ImportName::Namespace(_) => "*".to_string(),
                     };
                     let ambiguous = matches!(self.resolve_export(id, &ie.export_name, &mut Vec::new()), Resolved::Ambiguous);
                     return Err(self.missing_export_error(&ie.module_request, &name, ambiguous));
@@ -558,16 +570,19 @@ impl Realm {
         if let Some(le) = rec.local_exports.iter().find(|e| e.export_name == name) {
             // Re-exporting an imported namespace object resolves to that
             // namespace, so two modules re-exporting the same one agree.
-            let ns_import = rec.imports.iter().find(|i| i.local_name == le.local_name && matches!(i.import_name, ImportName::Namespace));
-            if let Some(dep) = ns_import.and_then(|i| rec.resolved.get(&i.module_request)) {
-                return Resolved::Found(Resolution::Namespace(*dep));
+            if let Some(import) = rec.imports.iter().find(|i| i.local_name == le.local_name) {
+                if let ImportName::Namespace(phase) = import.import_name {
+                    if let Some(&dep) = rec.resolved.get(&import.module_request) {
+                        return Resolved::Found(Resolution::Namespace(dep, phase));
+                    }
+                }
             }
             return Resolved::Found(Resolution::Binding(id, le.local_name.clone()));
         }
         if let Some(ie) = rec.indirect_exports.iter().find(|e| e.export_name == name) {
             let Some(&dep) = rec.resolved.get(&ie.module_request) else { return Resolved::NotFound };
             return match &ie.import_name {
-                ImportName::Namespace => Resolved::Found(Resolution::Namespace(dep)),
+                ImportName::Namespace(phase) => Resolved::Found(Resolution::Namespace(dep, *phase)),
                 ImportName::Name(n) => self.resolve_export(dep, n, set),
             };
         }
@@ -613,7 +628,7 @@ impl Realm {
     /// reference (live) or a namespace object.
     fn resolution_value(&mut self, r: Resolution) -> JsResult<Value> {
         match r {
-            Resolution::Namespace(m) => Ok(Value::Object(self.namespace_object(m)?)),
+            Resolution::Namespace(m, phase) => Ok(Value::Object(self.namespace_object(m, phase)?)),
             Resolution::Binding(m, local) => {
                 if self.rec(m).env.is_none() {
                     self.init_environment(m)?;
@@ -654,34 +669,76 @@ impl Realm {
     /// properties are enumerable getters over live bindings, sorted by
     /// name, with `Symbol.toStringTag` = "Module").
     pub fn module_namespace(&mut self, id: ModuleId) -> JsResult<Value> {
-        Ok(Value::Object(self.namespace_object(id)?))
+        Ok(Value::Object(self.namespace_object(id, ImportPhase::Evaluation)?))
     }
 
-    fn namespace_object(&mut self, id: ModuleId) -> JsResult<ObjectId> {
-        if let Some(ns) = self.rec(id).namespace {
+    fn namespace_object(&mut self, id: ModuleId, phase: ImportPhase) -> JsResult<ObjectId> {
+        let cached = match phase {
+            ImportPhase::Evaluation => self.rec(id).namespace,
+            ImportPhase::Defer => self.rec(id).deferred_namespace,
+        };
+        if let Some(ns) = cached {
             return Ok(ns);
         }
         let ns = self.new_object_with_proto(None);
-        self.rec_mut(id).namespace = Some(ns);
+        match phase {
+            ImportPhase::Evaluation => self.rec_mut(id).namespace = Some(ns),
+            ImportPhase::Defer => self.rec_mut(id).deferred_namespace = Some(ns),
+        }
         let mut names = self.exported_names(id, &mut Vec::new());
-        names.sort();
+        names.sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
         names.dedup();
+        let deferred = phase == ImportPhase::Defer;
         for name in names {
+            if deferred && name == "then" {
+                continue;
+            }
             let Resolved::Found(r) = self.resolve_export(id, &name, &mut Vec::new()) else { continue };
             let target = self.resolution_value(r)?;
             let getter = self.new_native_function_full(&format!("get {name}"), 0, namespace_get, None, vec![target], false);
             self.define_accessor_values(ns, name.as_str(), Some(Value::Object(getter)), None, ENUMERABLE);
         }
-        self.define_property(ns, PropertyKey::Symbol(SYM_TO_STRING_TAG), Value::str("Module"), 0);
+        let tag = if deferred { "Deferred Module" } else { "Module" };
+        self.define_property(ns, PropertyKey::Symbol(SYM_TO_STRING_TAG), Value::str(tag), 0);
         self.obj_mut(ns).extensible = false;
-        self.obj_mut(ns).kind = ObjectKind::ModuleNamespace;
+        self.obj_mut(ns).kind = ObjectKind::ModuleNamespace(deferred.then_some(id));
         Ok(ns)
+    }
+
+    fn namespace_ordinary_key(&self, ns: ObjectId, key: &PropertyKey) -> bool {
+        key.is_symbol() || matches!((&self.obj(ns).kind, key),
+            (ObjectKind::ModuleNamespace(Some(_)), PropertyKey::String(name)) if name.eq_str("then"))
+    }
+
+    /// String-keyed access and enumeration make a deferred namespace ready.
+    /// The special `then` key and symbol keys use ordinary object semantics.
+    pub(crate) fn namespace_ensure_evaluated(&mut self, ns: ObjectId, key: Option<&PropertyKey>) -> JsResult<()> {
+        let ObjectKind::ModuleNamespace(Some(module)) = self.obj(ns).kind else { return Ok(()) };
+        if key.is_some_and(|key| self.namespace_ordinary_key(ns, key)) {
+            return Ok(());
+        }
+        let root = self.rec(module).cycle_root.unwrap_or(module);
+        match self.rec(root).status {
+            ModuleStatus::Evaluated => return Ok(()),
+            ModuleStatus::Errored => return Err(self.rec(root).error.clone().unwrap_or(Value::Undefined)),
+            _ => {}
+        }
+        if !self.module_ready_for_sync_execution(module, &mut HashSet::new()) {
+            return self.type_error("Deferred module has unfinished asynchronous evaluation or is already evaluating");
+        }
+        let completion = self.evaluate_module(module)?.as_object().expect("Evaluate returns a promise");
+        match &self.obj(completion).kind {
+            ObjectKind::Promise(p) if p.state == PromiseState::Rejected => Err(p.value.clone()),
+            ObjectKind::Promise(p) if p.state == PromiseState::Fulfilled => Ok(()),
+            _ => self.type_error("Deferred module evaluation did not settle synchronously"),
+        }
     }
 
     /// [[GetOwnProperty]] of a namespace object: an export reads its
     /// binding (a ReferenceError in its TDZ) as a writable, enumerable,
     /// non-configurable data property.
     pub(crate) fn namespace_get_own(&mut self, ns: ObjectId, key: &PropertyKey) -> JsResult<Option<Property>> {
+        self.namespace_ensure_evaluated(ns, Some(key))?;
         let Some(p) = self.obj(ns).props.get(key).cloned() else { return Ok(None) };
         if key.is_symbol() || !p.is_accessor() {
             return Ok(Some(p));
@@ -695,7 +752,7 @@ impl Realm {
 
     /// [[DefineOwnProperty]] of a namespace object.
     pub(crate) fn namespace_define(&mut self, ns: ObjectId, key: PropertyKey, desc: crate::descriptor::PropDesc) -> JsResult<bool> {
-        if key.is_symbol() {
+        if self.namespace_ordinary_key(ns, &key) {
             return self.ordinary_define_own_pub(ns, key, desc);
         }
         let Some(cur) = self.namespace_get_own(ns, &key)? else { return Ok(false) };
@@ -729,6 +786,57 @@ impl Realm {
     }
 
     // --------------------------------------------------------- evaluation
+
+    fn module_requests_resolved(&self, id: ModuleId) -> impl Iterator<Item = ModuleId> + '_ {
+        let module = self.rec(id);
+        module.requested.iter().filter_map(|specifier| module.resolved.get(specifier).copied())
+    }
+
+    fn module_evaluation_settled(&self, id: ModuleId) -> bool {
+        let root = self.rec(id).cycle_root.unwrap_or(id);
+        matches!(self.rec(root).status, ModuleStatus::Evaluated | ModuleStatus::Errored)
+    }
+
+    fn module_ready_for_sync_execution(&self, id: ModuleId, seen: &mut HashSet<ModuleId>) -> bool {
+        if !seen.insert(id) || self.module_evaluation_settled(id) {
+            return true;
+        }
+        let rec = self.rec(id);
+        rec.status == ModuleStatus::Linked && !rec.has_tla &&
+            self.module_requests_resolved(id).all(|dep| self.module_ready_for_sync_execution(dep, seen))
+    }
+
+    /// A defer edge evaluates the first asynchronous modules on each path.
+    /// Their own evaluation already visits the necessary eager dependencies.
+    fn gather_async_dependencies(&self, id: ModuleId, seen: &mut HashSet<ModuleId>, output: &mut Vec<ModuleId>) {
+        if !seen.insert(id) || self.module_evaluation_settled(id) || self.rec(id).status == ModuleStatus::Evaluating {
+            return;
+        }
+        if self.rec(id).has_tla {
+            if !output.contains(&id) {
+                output.push(id);
+            }
+            return;
+        }
+        for dep in self.module_requests_resolved(id) {
+            self.gather_async_dependencies(dep, seen, output);
+        }
+    }
+
+    fn module_evaluation_dependencies(&self, id: ModuleId) -> Vec<ModuleId> {
+        let rec = self.rec(id);
+        let mut deps = Vec::new();
+        let mut deferred_seen = HashSet::new();
+        for &(index, phase) in &rec.requests_by_phase {
+            let Some(&dep) = rec.resolved.get(&rec.requested[index]) else { continue };
+            match phase {
+                ImportPhase::Defer => self.gather_async_dependencies(dep, &mut deferred_seen, &mut deps),
+                ImportPhase::Evaluation if !deps.contains(&dep) => deps.push(dep),
+                ImportPhase::Evaluation => {}
+            }
+        }
+        deps
+    }
 
     /// Evaluate() (§16.2.1.5.3.1) of a linked module graph. Returns a
     /// promise that settles when the module and all its dependencies
@@ -802,7 +910,7 @@ impl Realm {
         }
         index += 1;
         stack.push(id);
-        let deps: Vec<ModuleId> = self.rec(id).requested.iter().filter_map(|spec| self.rec(id).resolved.get(spec).copied()).collect();
+        let deps = self.module_evaluation_dependencies(id);
         for dep in deps {
             index = self.inner_module_evaluation(dep, stack, index)?;
             let mut required = dep;
@@ -1001,14 +1109,15 @@ impl Realm {
 
     // ----------------------------------------------------- dynamic import
 
-    /// `import(specifier)`: returns a promise for the namespace. Loading
+    /// `import(specifier)` and `import.defer(specifier)` return a promise for the namespace. Loading
     /// happens in a job so the importing code continues first.
-    pub(crate) fn start_dynamic_import(&mut self, specifier: Value, referrer: &str, options: Value) -> ObjectId {
+    pub(crate) fn start_dynamic_import(&mut self, specifier: Value, referrer: &str, options: Value, phase: ImportPhase) -> ObjectId {
         let promise = self.new_promise_object();
         let r = self.to_string(specifier).and_then(|s| self.check_import_options(options).map(|_| s));
         match r {
             Ok(s) => {
-                let job = self.new_native_function_full("", 0, dynamic_import_job, None, vec![Value::Object(promise), Value::String(s), Value::str(referrer)], false);
+                let deferred = Value::Bool(phase == ImportPhase::Defer);
+                let job = self.new_native_function_full("", 0, dynamic_import_job, None, vec![Value::Object(promise), Value::String(s), Value::str(referrer), deferred], false);
                 self.enqueue_callback(Value::Object(job), Value::Undefined, Vec::new());
             }
             Err(e) => self.reject_promise(promise, e),
@@ -1037,15 +1146,43 @@ impl Realm {
         Ok(())
     }
 
-    /// Load + link + evaluate for `import()`; returns the module and its
-    /// completion promise.
-    fn dynamic_import_load(&mut self, referrer: &str, specifier: &str) -> JsResult<(ModuleId, ObjectId)> {
+    /// Load and link a dynamic import, leaving evaluation to its phase.
+    fn dynamic_import_load(&mut self, referrer: &str, specifier: &str) -> JsResult<ModuleId> {
         self.modules.dynamic_loads += 1;
         let r = self.load_imported_module(referrer, specifier).and_then(|id| self.link_module(id).map(|_| id));
         self.modules.dynamic_loads -= 1;
-        let id = r?;
-        let p = self.evaluate_module(id)?;
-        Ok((id, p.as_object().expect("Evaluate() returns a promise")))
+        r
+    }
+
+    fn dynamic_import_evaluate(&mut self, promise: ObjectId, id: ModuleId, deferred: bool) -> JsResult<()> {
+        if !deferred {
+            let completion = self.evaluate_module(id)?.as_object().expect("Evaluate returns a promise");
+            let data = self.new_array_value(vec![Value::Object(promise), Value::Number(id.0 as f64)]);
+            perform_then_native(self, completion, on_dynamic_fulfilled, on_dynamic_rejected, data);
+            return Ok(());
+        }
+        let mut deps = Vec::new();
+        self.gather_async_dependencies(id, &mut HashSet::new(), &mut deps);
+        if deps.is_empty() {
+            self.dynamic_import_finish(promise, id, ImportPhase::Defer);
+            return Ok(());
+        }
+        let mut completions = Vec::with_capacity(deps.len());
+        for dep in deps {
+            completions.push(self.evaluate_module(dep)?.as_object().expect("Evaluate returns a promise"));
+        }
+        let data = self.new_array_value(vec![Value::Object(promise), Value::Number(id.0 as f64), Value::Number(completions.len() as f64)]);
+        for completion in completions {
+            perform_then_native(self, completion, on_deferred_dependency_fulfilled, on_dynamic_rejected, data.clone());
+        }
+        Ok(())
+    }
+
+    fn dynamic_import_finish(&mut self, promise: ObjectId, id: ModuleId, phase: ImportPhase) {
+        match self.namespace_object(id, phase) {
+            Ok(ns) => self.resolve_promise(promise, Value::Object(ns)),
+            Err(error) => self.reject_promise(promise, error),
+        }
     }
 }
 
@@ -1082,17 +1219,15 @@ fn report_module_error(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
     Ok(Value::Undefined)
 }
 
-/// Job running a dynamic import: captures (promise, specifier, referrer).
+/// Job running a dynamic import: captures (promise, specifier, referrer, deferred).
 fn dynamic_import_job(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
     let Some(promise) = capture(realm, 0).as_object() else { return Ok(Value::Undefined) };
     let specifier = capture(realm, 1).as_str().map(|s| s.to_rust_string()).unwrap_or_default();
     let referrer = capture(realm, 2).as_str().map(|s| s.to_rust_string()).unwrap_or_default();
-    match realm.dynamic_import_load(&referrer, &specifier) {
-        Ok((id, completion)) => {
-            let data = realm.new_array_value(vec![Value::Object(promise), Value::Number(id.0 as f64)]);
-            perform_then_native(realm, completion, on_dynamic_fulfilled, on_dynamic_rejected, data);
-        }
-        Err(e) => realm.reject_promise(promise, e),
+    let deferred = capture(realm, 3).truthy();
+    let loaded = realm.dynamic_import_load(&referrer, &specifier);
+    if let Err(error) = loaded.and_then(|id| realm.dynamic_import_evaluate(promise, id, deferred)) {
+        realm.reject_promise(promise, error);
     }
     Ok(Value::Undefined)
 }
@@ -1107,9 +1242,22 @@ fn dynamic_data(realm: &mut Realm) -> Option<(ObjectId, ModuleId)> {
 
 fn on_dynamic_fulfilled(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
     if let Some((promise, id)) = dynamic_data(realm) {
-        match realm.module_namespace(id) {
-            Ok(ns) => realm.resolve_promise(promise, ns),
-            Err(e) => realm.reject_promise(promise, e),
+        realm.dynamic_import_finish(promise, id, ImportPhase::Evaluation);
+    }
+    Ok(Value::Undefined)
+}
+
+fn on_deferred_dependency_fulfilled(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    if let Some((promise, id)) = dynamic_data(realm) {
+        if matches!(&realm.obj(promise).kind, ObjectKind::Promise(p) if p.state == PromiseState::Pending) {
+            let data = capture(realm, 0);
+            let key = PropertyKey::index(2);
+            let remaining = realm.get(data.clone(), key.clone())?.as_number().expect("deferred imports track remaining dependencies");
+            if remaining == 1.0 {
+                realm.dynamic_import_finish(promise, id, ImportPhase::Defer);
+            } else {
+                realm.set(data, key, Value::Number(remaining - 1.0))?;
+            }
         }
     }
     Ok(Value::Undefined)

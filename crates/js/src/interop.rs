@@ -170,6 +170,9 @@ impl Realm {
             let obj = self.obj(cur);
             match &obj.kind {
                 ObjectKind::Proxy { .. } => return self.proxy_get(cur, key, receiver),
+                ObjectKind::ModuleNamespace(Some(_)) => {
+                    return self.namespace_get_own(cur, key).map(|property| property.map_or(Value::Undefined, |p| p.value));
+                }
                 ObjectKind::Array { .. } | ObjectKind::String(_) | ObjectKind::TypedArray(_) | ObjectKind::MappedArguments(_) => {
                     // A typed array answers every canonical numeric key itself.
                     if let ObjectKind::TypedArray(t) = &obj.kind {
@@ -315,6 +318,7 @@ impl Realm {
         {
             let obj = self.obj_mut(id);
             match &mut obj.kind {
+                ObjectKind::ModuleNamespace(_) => return Ok(false),
                 ObjectKind::Array { elements, length } if own_receiver => {
                     if let Some(i) = key.as_array_index() {
                         let i = i as usize;
@@ -371,10 +375,10 @@ impl Realm {
         // Slow path: walk the prototype chain looking for setters / non-writable.
         let mut cur = Some(id);
         while let Some(c) = cur {
-            if let ObjectKind::Proxy { .. } = &self.obj(c).kind {
-                if c != id {
-                    return self.proxy_set(c, key, value, receiver);
-                }
+            match &self.obj(c).kind {
+                ObjectKind::ModuleNamespace(_) => return Ok(false),
+                ObjectKind::Proxy { .. } if c != id => return self.proxy_set(c, key, value, receiver),
+                _ => {}
             }
             if c != id {
                 if let ObjectKind::TypedArray(_) = &self.obj(c).kind {
@@ -458,7 +462,7 @@ impl Realm {
             return Ok(false);
         }
         match &self.obj(id).kind {
-            ObjectKind::Proxy { .. } | ObjectKind::Array { .. } | ObjectKind::TypedArray(_) | ObjectKind::MappedArguments(_) | ObjectKind::ModuleNamespace => {
+            ObjectKind::Proxy { .. } | ObjectKind::Array { .. } | ObjectKind::TypedArray(_) | ObjectKind::MappedArguments(_) | ObjectKind::ModuleNamespace(_) => {
                 return self.define_own_desc(id, key, crate::descriptor::PropDesc::from_property(&prop));
             }
             _ => {}
@@ -500,6 +504,9 @@ impl Realm {
     }
 
     pub fn delete_property(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<bool> {
+        if matches!(self.obj(id).kind, ObjectKind::ModuleNamespace(Some(_))) {
+            self.namespace_ensure_evaluated(id, Some(key))?;
+        }
         if let ObjectKind::Proxy { .. } = &self.obj(id).kind {
             return self.proxy_delete(id, key);
         }
@@ -560,6 +567,9 @@ impl Realm {
     pub fn has_property(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<bool> {
         let mut cur = Some(id);
         while let Some(c) = cur {
+            if matches!(self.obj(c).kind, ObjectKind::ModuleNamespace(Some(_))) {
+                self.namespace_ensure_evaluated(c, Some(key))?;
+            }
             if let ObjectKind::Proxy { .. } = &self.obj(c).kind {
                 return self.proxy_has(c, key);
             }
@@ -579,6 +589,9 @@ impl Realm {
 
     /// Own property keys in spec order (indices, strings, symbols).
     pub fn own_keys(&mut self, id: ObjectId) -> JsResult<Vec<PropertyKey>> {
+        if matches!(self.obj(id).kind, ObjectKind::ModuleNamespace(Some(_))) {
+            self.namespace_ensure_evaluated(id, None)?;
+        }
         if let ObjectKind::Proxy { .. } = &self.obj(id).kind {
             return self.proxy_own_keys(id);
         }
@@ -611,6 +624,15 @@ impl Realm {
             _ => {}
         }
         let mut rest = obj.props.keys();
+        if matches!(obj.kind, ObjectKind::ModuleNamespace(_)) {
+            rest.sort_by(|left, right| match (left, right) {
+                (PropertyKey::String(left), PropertyKey::String(right)) => left.as_units().cmp(right.as_units()),
+                (PropertyKey::String(_), PropertyKey::Symbol(_)) => std::cmp::Ordering::Less,
+                (PropertyKey::Symbol(_), PropertyKey::String(_)) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            });
+            return Ok(rest);
+        }
         if !out.is_empty() {
             // merge indices from props (sparse) in order
             let (sparse_idx, others): (Vec<PropertyKey>, Vec<PropertyKey>) = rest.into_iter().partition(|k| k.as_array_index().is_some());
@@ -644,7 +666,7 @@ impl Realm {
             if k.is_symbol() {
                 continue;
             }
-            let enumerable = if let ObjectKind::Proxy { .. } | ObjectKind::ModuleNamespace = &self.obj(id).kind {
+            let enumerable = if let ObjectKind::Proxy { .. } | ObjectKind::ModuleNamespace(_) = &self.obj(id).kind {
                 match self.get_own_property_any(id, &k)? {
                     Some(p) => p.enumerable(),
                     None => false,
@@ -666,7 +688,7 @@ impl Realm {
     pub fn get_own_property_any(&mut self, id: ObjectId, key: &PropertyKey) -> JsResult<Option<Property>> {
         match &self.obj(id).kind {
             ObjectKind::Proxy { .. } => return self.proxy_get_own_property(id, key),
-            ObjectKind::ModuleNamespace => return self.namespace_get_own(id, key),
+            ObjectKind::ModuleNamespace(_) => return self.namespace_get_own(id, key),
             _ => {}
         }
         self.unlazy_for(id, key);

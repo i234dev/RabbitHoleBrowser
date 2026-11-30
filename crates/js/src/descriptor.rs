@@ -276,7 +276,7 @@ impl Realm {
         }
         match &self.obj(id).kind {
             ObjectKind::Proxy { .. } => return self.proxy_define_desc(id, key, desc),
-            ObjectKind::ModuleNamespace => return self.namespace_define(id, key, desc),
+            ObjectKind::ModuleNamespace(_) => return self.namespace_define(id, key, desc),
             ObjectKind::MappedArguments(_) => {
                 if let Some(r) = self.mapped_args_define(id, key.clone(), desc.clone())? {
                     return Ok(r);
