@@ -133,7 +133,7 @@
     }
     return [name,'',false];
   }
-  function declarationText(list) {
+  function declarationText(list, escapeNames = false) {
     const out = [];
     for (let i=0; i<list.length; i++) {
       let [name,value,priority] = list[i];
@@ -153,11 +153,16 @@
           i++;
         }
       }
-      out.push(name+': '+value+(priority ? ' !important;' : ';'));
+      out.push((escapeNames ? CSS.escape(name) : name)+': '+value+(priority ? ' !important;' : ';'));
     }
     return out.join(' ');
   }
   function parseDecls(text, allowed, validate = false) {
+    if (allowed === functionDescriptors) {
+      const byName = new Map();
+      for (const entry of N.cssomFunctionDeclarations(text)) byName.set(entry[0], entry);
+      return Array.from(byName.values());
+    }
     const out = [];
     let i = 0, start = 0, depth = 0;
     let n = text.length;
@@ -214,7 +219,7 @@
     const get = (p) => declarationValue(st.decls,p)[1];
     const set = (p, v, imp) => {
       v = v === null ? '' : `${v}`.trim();
-      if (allowed && (!allowed.has(p) || imp || (v && !CSS.supports(p,v)))) return;
+      if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && v && !CSS.supports(p,v)))) return;
       if (v && (checkedProperties.has(p) || /anchor(?:-size)?\(/i.test(v))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
@@ -224,7 +229,7 @@
       changed();
     };
     const cssText = () => {
-      if (allowed || st.parsed) return declarationText(st.decls);
+      if (allowed || st.parsed) return declarationText(st.decls, allowed === functionDescriptors);
       const t = st.raw.trim();
       return t && !t.endsWith(';') ? t + ';' : t;
     };
@@ -243,7 +248,9 @@
       item: (i) => (st.decls[i] ? st.decls[i][0] : ''),
       toString: () => '[object CSSStyleDeclaration]',
     };
-    const target = Object.create(allowed ? CSSPositionTryDescriptors.prototype : (g.CSSStyleDeclaration ? g.CSSStyleDeclaration.prototype : Object.prototype));
+    const prototype = allowed === functionDescriptors ? CSSFunctionDescriptors.prototype
+      : allowed ? CSSPositionTryDescriptors.prototype : g.CSSStyleDeclaration?.prototype || Object.prototype;
+    const target = Object.create(prototype);
     for (const k in methods) hidden(target, k, methods[k]);
     hidden(target, S, st);
     const proxy = new Proxy(target, {
@@ -533,6 +540,29 @@
   }
   tag(CSSNestedDeclarations, 'CSSNestedDeclarations');
 
+  class CSSFunctionRule extends CSSGroupingRule {
+    get name() { return this[S].signature[0]; }
+    get returnType() { return this[S].signature[2]; }
+    getParameters() {
+      return this[S].signature[1].map(([name, type, defaultValue]) =>
+        defaultValue === null ? { name, type } : { name, type, defaultValue });
+    }
+  }
+  tag(CSSFunctionRule, 'CSSFunctionRule');
+
+  class CSSFunctionDeclarations extends CSSRule {
+    get style() { return this[S].style; }
+    set style(v) { this[S].style.cssText = v; }
+  }
+  tag(CSSFunctionDeclarations, 'CSSFunctionDeclarations');
+
+  class CSSFunctionDescriptors extends CSSStyleDeclaration {
+    get result() { return this.getPropertyValue('result'); }
+    set result(value) { this.setProperty('result', value); }
+  }
+  tag(CSSFunctionDescriptors, 'CSSFunctionDescriptors');
+  const functionDescriptors = { has: (name) => name === 'result' || name.startsWith('--') };
+
   function newRule(C, type, data) {
     const r = Object.create(C.prototype);
     hidden(r, S, Object.assign({ type, children: [], condition: '', selector: '', sheet: null, parentRule: null }, data));
@@ -547,12 +577,15 @@
   }
 
   const nestedGroups = new Set(['media', 'supports', 'container', 'layer', 'scope', 'starting-style', 'document', '-moz-document']);
-  const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values']);
+  const functionGroups = new Set(['media', 'supports', 'container']);
+  const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values', 'function']);
+  const inFunctionBody = (rule) => !!rule && (rule instanceof CSSFunctionRule || rule[S].inFunction);
 
   // Build a rule object from a split chunk.
   function parseChunk(chunk, sheet, parent, inKeyframes) {
     const { prelude, block } = chunk;
-    const context = { sheet, parentRule: parent || null };
+    const inFunction = inFunctionBody(parent);
+    const context = { sheet, parentRule: parent || null, inFunction };
     let r;
     if (inKeyframes) {
       const selector = normKey(prelude);
@@ -566,9 +599,10 @@
       const rest = m ? m[2].trim() : '';
       const insideStyle = !!styleAncestor(parent);
       if (insideStyle && (block === null || !nestedGroups.has(name))) return null;
+      if (inFunction && (block === null || !functionGroups.has(name))) return null;
       const group = (C, type, kw) => {
         const rr = newRule(C, type, { ...context, condition: rest });
-        rr[S].children = insideStyle ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
+        rr[S].children = insideStyle || inFunction ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
         rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition ? ' ' + rr[S].condition : ''}`, rr);
         return rr;
       };
@@ -580,6 +614,20 @@
         case 'scope': r = group(CSSScopeRule, 0, 'scope'); break;
         case 'starting-style': r = group(CSSStartingStyleRule, 0, 'starting-style'); break;
         case 'document': case '-moz-document': r = group(CSSGroupingRule, 0, name); break;
+        case 'function': {
+          const signature = N.cssomFunctionSignature(rest);
+          if (!signature) return null;
+          r = newRule(CSSFunctionRule, 0, { ...context, signature });
+          r[S].children = parseNestedBody(block, r, false).children;
+          r[S].text = () => {
+            const head = '@function ' + signature[3];
+            const kids = r[S].children;
+            if (kids.length > 1 || (kids.length && !(kids[0] instanceof CSSFunctionDeclarations))) return serializeGroup(head, r);
+            const declarations = kids[0]?.cssText;
+            return declarations ? `${head} { ${declarations} }` : `${head} { }`;
+          };
+          break;
+        }
         case 'keyframes': case '-webkit-keyframes': case '-moz-keyframes': {
           r = newRule(CSSKeyframesRule, TYPES.KEYFRAMES_RULE, { condition: unq(rest) });
           r[S].children = splitRules(block || '').map((c) => parseChunk(c, sheet, r, true)).filter(Boolean);
@@ -653,7 +701,7 @@
           }
       }
     } else {
-      if (!prelude || block === null) return null;
+      if (!prelude || block === null || inFunction) return null;
       r = newRule(CSSStyleRule, TYPES.STYLE_RULE, { ...context, selector: prelude });
       const insideStyle = !!styleAncestor(parent);
       if (insideStyle && !N.cssomValidSelector(prelude, !!styleAncestor(parent, true), prelude.includes('|') ? selectorNamespaces(r) : '')) return null;
@@ -684,15 +732,25 @@
     return rule;
   }
 
+  function makeFunctionDeclarations(text, parent) {
+    const declarations = parseDecls(text, functionDescriptors);
+    if (!declarations.length) return null;
+    const rule = newRule(CSSFunctionDeclarations, 0, { sheet: parent[S].sheet, parentRule: parent });
+    rule[S].style = makeDecl(rule, '', functionDescriptors, declarations);
+    rule[S].text = () => rule[S].style.cssText;
+    return rule;
+  }
+
   // Only declarations preceding the first nested rule belong to an outer
   // style rule's own declaration block. Group rules always expose runs.
   function parseNestedBody(text, parent, ownStyle) {
     const children = [];
+    const makeDeclarations = inFunctionBody(parent) ? makeFunctionDeclarations : makeNestedDeclarations;
     let leading = '', pending = '';
     const flush = () => {
       if (ownStyle && !children.length) leading = pending;
       else if (pending) {
-        const rule = makeNestedDeclarations(pending, parent);
+        const rule = makeDeclarations(pending, parent);
         if (rule) children.push(rule);
       }
       pending = '';
@@ -728,11 +786,12 @@
     const sheet = owner instanceof CSSStyleSheet ? owner : owner[S].sheet;
     const parent = owner instanceof CSSStyleSheet ? null : owner;
     const insideStyle = !!styleAncestor(parent);
+    const inFunction = inFunctionBody(parent);
     const input = String(text);
-    const chunks = splitRules(input, insideStyle);
+    const chunks = splitRules(input, insideStyle || inFunction);
     let rule = null;
-    if (insideStyle && chunks.length && chunks.every((chunk) => chunk.block === null && chunk.prelude[0] !== '@')) {
-      rule = makeNestedDeclarations(input, parent, true);
+    if ((insideStyle || inFunction) && chunks.length && chunks.every((chunk) => chunk.block === null && chunk.prelude[0] !== '@')) {
+      rule = inFunction ? makeFunctionDeclarations(input, parent) : makeNestedDeclarations(input, parent, true);
     } else if (chunks.length === 1) {
       const name = /^@([-\w]+)/.exec(chunks[0].prelude)?.[1].toLowerCase();
       if (insideStyle && nonNestedRules.has(name)) throw domError('Rule is not permitted inside a style rule.', 'HierarchyRequestError');
@@ -1007,6 +1066,9 @@
   define('CSSFontFeatureValuesRule', CSSFontFeatureValuesRule);
   define('CSSPropertyRule', CSSPropertyRule);
   define('CSSNestedDeclarations', CSSNestedDeclarations);
+  define('CSSFunctionRule', CSSFunctionRule);
+  define('CSSFunctionDeclarations', CSSFunctionDeclarations);
+  define('CSSFunctionDescriptors', CSSFunctionDescriptors);
   // Shared with other JS-implemented APIs.
   hidden(g, '__rhCssom', { parseDecls, makeDecl, kebab });
 })();

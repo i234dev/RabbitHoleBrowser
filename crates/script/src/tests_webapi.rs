@@ -877,6 +877,32 @@ fn cssom_nested_rules_keep_declaration_runs_in_order() {
 }
 
 #[test]
+fn cssom_functions_expose_and_serialize_mutable_typed_signatures() {
+    let out = logs_of(
+        "<html></html>",
+        r#"
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@function --choose(--x type(<length> | auto): 10px) returns <length> { result: 5px; color: red; result: var(--x); }');
+        const rule = sheet.cssRules[0];
+        const style = rule.cssRules[0].style;
+        console.log(rule instanceof CSSFunctionRule, style instanceof CSSFunctionDescriptors, rule.name, rule.returnType);
+        const [parameter] = rule.getParameters();
+        console.log(parameter.name, parameter.type, parameter.defaultValue, style.length);
+        style.result = '20px';
+        console.log(rule.cssText);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "true true --choose <length>",
+            "--x <length> | auto 10px 1",
+            "@function --choose(--x type(<length> | auto): 10px) returns <length> { result: 20px; }",
+        ],
+    );
+}
+
+#[test]
 fn messaging_workers_and_blob_urls() {
     let out = logs_of(
         "<html><body></body></html>",

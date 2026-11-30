@@ -455,6 +455,59 @@ pub(crate) fn cssom_valid_selector(realm: &mut Realm, _: Value, args: &[Value]) 
     Ok(Value::Bool(rabbithole_css::selector::valid_rule_selector_with_namespaces(&tokens, nested, &declarations)))
 }
 
+pub(crate) fn cssom_function_signature(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let tokens = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 0)?);
+    let Some(signature) = rabbithole_css::function::Signature::parse(&tokens) else { return Ok(Value::Null) };
+    let escape = |name: &str| {
+        let mut text = String::new();
+        push_escaped_ident(&mut text, name);
+        text
+    };
+    let syntax_text = |syntax: &rabbithole_css::function::Syntax, text: &str| {
+        if syntax.is_universal() { String::new() }
+        else if text.contains(" | ") { format!("type({text})") }
+        else { text.to_owned() }
+    };
+    let mut params = Vec::new();
+    let mut serialized = Vec::new();
+    for parameter in &signature.parameters {
+        let syntax = parameter.syntax.css_text(escape);
+        let mut param_text = escape(&parameter.name);
+        if !parameter.syntax.is_universal() {
+            param_text.push(' ');
+            param_text.push_str(&syntax_text(&parameter.syntax, &syntax));
+        }
+        let default = parameter.default.as_ref().map(|value| tokens_to_css(value));
+        if let Some(value) = &default {
+            param_text.push_str(": ");
+            param_text.push_str(value);
+        }
+        serialized.push(param_text);
+        params.push(realm.new_array_value(vec![Value::str(&parameter.name), Value::str(&syntax), default.as_deref().map_or(Value::Null, Value::str)]));
+    }
+    let return_type = signature.returns.css_text(escape);
+    let mut text = format!("{}({})", escape(&signature.name), serialized.join(", "));
+    if !signature.returns.is_universal() {
+        text.push_str(" returns ");
+        text.push_str(&syntax_text(&signature.returns, &return_type));
+    }
+    let params = realm.new_array_value(params);
+    Ok(realm.new_array_value(vec![Value::str(&signature.name), params, Value::str(&return_type), Value::str(&text)]))
+}
+
+pub(crate) fn cssom_function_declarations(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let text = arg_str(realm, args, 0)?;
+    let mut out = Vec::new();
+    for decl in parse_declaration_list(&text) {
+        if decl.important || (decl.name != "result" && !decl.name.starts_with("--")) {
+            continue;
+        }
+        let value = tokens_to_css(&decl.value);
+        out.push(realm.new_array_value(vec![Value::str(&decl.name), Value::str(&value), Value::Bool(false)]));
+    }
+    Ok(realm.new_array_value(out))
+}
+
 pub(crate) fn cssom_try_name(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let tokens = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 0)?);
     Ok(rabbithole_css::position_try::name(&tokens).map_or(Value::Null,Value::str))
