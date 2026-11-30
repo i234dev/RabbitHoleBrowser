@@ -680,11 +680,12 @@
   define('DataTransferItemList', DataTransferItemList);
 
   // -------------------------------------------------------- document.all
+  const allDocument = Symbol('allDocument');
   class HTMLAllCollection {
     constructor() { ILLEGAL(); }
-    get length() { return document.getElementsByTagName('*').length; }
-    item(i) { if (typeof i === 'string' && !/^\d+$/.test(i)) return this.namedItem(i); return document.getElementsByTagName('*')[i] || null; }
-    namedItem(name) { const all = Array.from(document.getElementsByTagName('*')).filter((e) => e.id === name || e.getAttribute('name') === name); return all.length === 0 ? null : all.length === 1 ? all[0] : all; }
+    get length() { return this[allDocument].getElementsByTagName('*').length; }
+    item(i) { if (typeof i === 'string' && !/^\d+$/.test(i)) return this.namedItem(i); return this[allDocument].getElementsByTagName('*')[i] || null; }
+    namedItem(name) { const all = Array.from(this[allDocument].getElementsByTagName('*')).filter((e) => e.id === name || e.getAttribute('name') === name); return all.length === 0 ? null : all.length === 1 ? all[0] : all; }
   }
   tag(HTMLAllCollection, 'HTMLAllCollection');
   define('HTMLAllCollection', HTMLAllCollection);
@@ -694,12 +695,25 @@
   // undefined x (sanitizers such as YouTube's Trusted Types bridge rely
   // on it).
   const ALL = Symbol('all');
+  function allCollectionProperty(collection, key) {
+    if (typeof key !== 'string') return null;
+    const index = +key;
+    return index >= 0 && index < 0xffffffff && Number.isInteger(index) && String(index) === key
+      ? collection.item(index) : collection.namedItem(key);
+  }
   acc(g.Document, 'all', function () {
     let a = this[ALL];
-    if (!a) {
-      a = Object.create(HTMLAllCollection.prototype);
-      hidden(this, ALL, a);
+    if (a === undefined) {
+      const collection = Object.create(HTMLAllCollection.prototype);
+      hidden(collection, allDocument, this);
+      a = new Proxy(collection, {
+        get(target, key) {
+          return key in target ? Reflect.get(target, key, target) : allCollectionProperty(target, key) ?? undefined;
+        },
+        has(target, key) { return key in target || allCollectionProperty(target, key) !== null; },
+      });
       N.markHTMLDDA(a);
+      hidden(this, ALL, a);
     }
     return a;
   });
