@@ -222,6 +222,36 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn imperative_popover_options_validate_source_and_no_op_toggles() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><iframe></iframe><div id=panel popover></div>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel');
+        const source = document.querySelector('iframe').contentDocument.body;
+        const errors = [];
+        for (const attempt of [
+            () => panel.showPopover(false),
+            () => panel.showPopover({source: null}),
+            () => panel.togglePopover({source: Object.create(HTMLElement.prototype)}),
+        ]) {
+            try { attempt(); } catch (error) { errors.push(error.name); }
+        }
+        panel.showPopover({source});
+        const shownFromFrame = panel.matches(':popover-open');
+        panel.addEventListener('beforetoggle', event => { errors.push(String(event.source)); }, {once: true});
+        const toggledOff = panel.togglePopover({force: false, source});
+        const toggledOn = panel.togglePopover(null);
+        panel.remove();
+        try { panel.togglePopover(false); } catch (error) { errors.push(error.name); }
+        [errors.join(','), shownFromFrame, toggledOff, toggledOn].join('|');
+    "#), "TypeError,TypeError,TypeError,null,InvalidStateError|true|false|true");
+}
+
+#[test]
 fn popover_transitions_stay_in_their_original_document() {
     let mut engine = engine();
     let mut page = engine.load_html(

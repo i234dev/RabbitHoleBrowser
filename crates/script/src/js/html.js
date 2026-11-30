@@ -1381,18 +1381,32 @@
     changePopover(target, open, element);
     return true;
   });
+  const elementNamespace = Object.getOwnPropertyDescriptor(E.prototype, 'namespaceURI').get;
   function popoverSource(opts) {
     const source = opts?.source;
-    if (source == null) return null;
-    if (!(source instanceof g.HTMLElement)) throw new TypeError('Expected an HTMLElement source');
+    if (source === undefined) return null;
+    if (elementNamespace.call(source) !== 'http://www.w3.org/1999/xhtml')
+      throw new TypeError('Expected an HTMLElement source');
     return source;
   }
-  method(HE, 'showPopover', function (options = {}) { changePopover(this, true, popoverSource(options), {reportDocumentChange: true}); }, true);
+  method(HE, 'showPopover', function (options = {}) {
+    if (options != null && typeof options !== 'object' && typeof options !== 'function')
+      throw new TypeError('Expected a ShowPopoverOptions dictionary');
+    changePopover(this, true, popoverSource(options), {reportDocumentChange: true});
+  }, true);
   method(HE, 'hidePopover', function () { changePopover(this, false, null, {reportDocumentChange: true}); }, true);
   method(HE, 'togglePopover', function (options) {
-    const dictionary = options != null && (typeof options === 'object' || typeof options === 'function');
-    const force = dictionary ? options.force : options;
-    changePopover(this, force === undefined ? !N.popoverState(this) : !!force, dictionary ? popoverSource(options) : null, {reportDocumentChange: true});
+    const dictionary = options == null || typeof options === 'object' || typeof options === 'function';
+    const force = dictionary ? options?.force : options;
+    const source = dictionary ? popoverSource(options) : null;
+    const showing = N.popoverState(this);
+    if (showing && (force === undefined || !force)) {
+      changePopover(this, false, null, {reportDocumentChange: true});
+    } else if (force === undefined || force) {
+      changePopover(this, true, source, {reportDocumentChange: true});
+    } else {
+      checkPopover(this, true, false);
+    }
     return N.popoverState(this);
   }, true);
 
