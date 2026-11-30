@@ -763,8 +763,8 @@ fn streams_readable_writable_transform() {
           // Svelte playground gunzips the compiler's npm tarball this way).
           const gzBytes = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
           const back = await new Response(new Response(gzBytes).body.pipeThrough(new DecompressionStream('gzip'))).text();
-          const mixed = await new Response(new ReadableStream({ start(c) { c.enqueue('s'); c.enqueue(new Uint8Array([33])); c.close(); } })).text();
-          const cl = new Response(ReadableStream.from(['c', 'l'])), cl2 = cl.clone();
+          const mixed = await new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array([115])); c.enqueue(new Uint8Array([33])); c.close(); } })).text();
+          const cl = new Response(ReadableStream.from([new Uint8Array([99]), new Uint8Array([108])])), cl2 = cl.clone();
           console.log('gzip', gzBytes[0], gzBytes[1], gzBytes.length < 40, back, mixed, await cl.text(), await cl2.text(), cl instanceof Response);
           const q = new CountQueuingStrategy({ highWaterMark: 3 });
           const ws = new WritableStream({}, q);
