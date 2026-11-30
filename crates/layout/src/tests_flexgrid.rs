@@ -646,6 +646,36 @@ fn grid_perf_1000_items() {
     assert_near!(fx.by_id(&t, "g").rect.h, 2000.0);
 }
 
+#[test]
+fn flex_intrinsic_column_wrap_resolves_percentage_max_height() {
+    let html = "<div id=outer><div id=flex><div></div><div></div></div></div>";
+    let css = "#outer { width: max-content; height: 200px } \
+               #flex { display: flex; flex-direction: column; flex-wrap: wrap; max-height: 100% } \
+               #flex > div { min-width: 50px; min-height: 100px }";
+    let mut fx = Fx::new(html, css);
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "outer").content_rect.w, 50.0);
+
+    fx.patch("outer", |style| style.height = Length::Px(100.0));
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "outer").content_rect.w, 100.0);
+}
+
+#[test]
+fn flex_intrinsic_row_basis_obeys_border_box_width_limits() {
+    let html = "<div id=flex><div id=item></div></div>";
+    for (limits, expected) in [("max-width: 100px", 100.0), ("min-width: 110px; max-width: 100px", 110.0)] {
+        let css = format!(
+            "#flex {{ display: flex; width: max-content }} \
+             #item {{ flex: 0 0 200px; border: 10px solid; box-sizing: border-box; {limits} }}"
+        );
+        let fx = Fx::new(html, &css);
+        let t = fx.layout();
+        assert_near!(fx.by_id(&t, "flex").content_rect.w, expected);
+        assert_near!(fx.by_id(&t, "item").rect.w, expected);
+    }
+}
+
 // --------------------------------------------------------------- grid lanes
 
 #[test]

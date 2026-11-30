@@ -1520,7 +1520,7 @@ impl<'a> Layouter<'a> {
         // width (a fixed `width` would answer for itself).
         let sizes = if matches!(b.style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..)) && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
             let saved = std::mem::replace(&mut self.intrinsic_cb_h, cb_h);
-            let r = self.intrinsic_contents(b);
+            let r = self.intrinsic_contents(b, cb_h);
             self.intrinsic_cb_h = saved;
             r
         } else {
