@@ -196,6 +196,35 @@ fn reloading_a_hidden_lazy_frame_preserves_its_deferred_navigation() {
 }
 
 #[test]
+fn hidden_lazy_frames_distinguish_history_changes_from_explicit_navigation() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <iframe src="/after-push" loading=lazy hidden></iframe>
+        <iframe src="/after-replace" loading=lazy hidden></iframe>
+        <iframe src="/unused" loading=lazy hidden></iframe>
+    "#, page_url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert!(recorder.paths().is_empty());
+
+    let reveal = eval(&e, &mut page, r#"
+        const deferred = document.querySelectorAll('iframe');
+        deferred[0].contentWindow.history.pushState(null, '', 'about:blank#pushed');
+        deferred[1].contentWindow.history.replaceState(null, '', 'about:blank#replaced');
+        deferred[2].contentWindow.navigation.navigate('/direct');
+        const changedURLs = [deferred[0].contentWindow.location.href, deferred[1].contentWindow.location.href].join();
+        for (const frame of deferred) frame.hidden = false;
+        changedURLs;
+    "#);
+    assert_eq!(reveal, "about:blank#pushed,about:blank#replaced");
+    settle(&e, &mut page);
+    let mut paths = recorder.paths();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/after-push", "/after-replace", "/direct"]);
+}
+
+#[test]
 fn deferred_iframe_navigation_snapshots_url_and_referrer_policy() {
     let recorder = record_frame_requests();
     let mut e = engine();

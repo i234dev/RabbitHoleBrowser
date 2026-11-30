@@ -277,6 +277,8 @@ pub enum FrameCall {
     /// Call the frame's global function `name` with the arguments (a
     /// structured clone, serialized).
     CallGlobal { name: String, args: String },
+    /// Apply a same-document history change in the frame's realm.
+    History { replace: bool, args: String },
     /// Script elements the parent inserted into the frame's document:
     /// they run in the frame's realm, in tree order.
     RunScripts { nodes: Vec<NodeId> },

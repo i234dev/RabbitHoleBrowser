@@ -139,6 +139,7 @@ pub(crate) fn foreign(realm: &mut Realm, call: crate::FrameCall) -> crate::Frame
         FrameCall::SetGlobal { name, value } => api_call(realm, "foreignSet", &[Value::str(&name), Value::str(&value)]),
         FrameCall::HasGlobal { name } => api_call(realm, "foreignHas", &[Value::str(&name)]),
         FrameCall::CallGlobal { name, args } => api_call(realm, "foreignCall", &[Value::str(&name), Value::str(&args)]),
+        FrameCall::History { replace, args } => api_call(realm, "foreignHistory", &[Value::Bool(replace), Value::str(&args)]),
         FrameCall::Document { op } => return crate::docparser::foreign_op(realm, op),
         FrameCall::RunScripts { nodes } => {
             for node in nodes {
@@ -256,6 +257,12 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             let name = realm.to_rust_string(arg(args, 2))?;
             let a = realm.to_rust_string(arg(args, 3))?;
             let r = call_frame(id, crate::FrameCall::CallGlobal { name, args: a });
+            reply_value(realm, id, r)?
+        }
+        "history" => {
+            let replace = realm.to_boolean(&arg(args, 2));
+            let args = realm.to_rust_string(arg(args, 3))?;
+            let r = call_frame(id, crate::FrameCall::History { replace, args });
             reply_value(realm, id, r)?
         }
         "navigate" => {
