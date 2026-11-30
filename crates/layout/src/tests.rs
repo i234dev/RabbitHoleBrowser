@@ -1642,6 +1642,22 @@ fn zero_column_rows_have_no_collapsed_border() {
 }
 
 #[test]
+fn collapsed_table_padding_does_not_contribute_to_float_width() {
+    for box_sizing in ["content-box", "border-box"] {
+        let fx = Fixture::new(
+            "<div><table></table></div>",
+            &format!("div {{ float: left }} table {{ border-collapse: collapse; \
+                     width: 100px; height: 100px; padding: 100px; box-sizing: {box_sizing} }}"),
+        );
+        let tree = fx.layout();
+        let float = fx.find(&tree, "div")[0];
+        let table = fx.find(&tree, "table")[0];
+        assert_eq!((float.rect.w, float.rect.h), (100.0, 100.0));
+        assert_eq!((table.rect.w, table.rect.h), (100.0, 100.0));
+    }
+}
+
+#[test]
 fn table_rowspan_grows_nonempty_auto_rows_proportionally() {
     let fx = Fixture::new(
         "<table><tr><td><div style='height:45px'></div></td>\
