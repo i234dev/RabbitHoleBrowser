@@ -724,6 +724,35 @@ fn messaging_workers_and_blob_urls() {
     assert_eq!(rest, vec!["bc hi c", "blob-fetch true true", "port {\"a\":[1,2]} 0", "win 7 true https://example.test", "worker 42"]);
 }
 
+#[test]
+fn message_port_rejects_its_own_transfer_before_cloning() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const channel = new MessageChannel();
+        const buffer = new ArrayBuffer(4);
+        let iterations = 0;
+        const transfer = {
+            [Symbol.iterator]() {
+                iterations++;
+                return [buffer, channel.port1][Symbol.iterator]();
+            }
+        };
+        const message = {get data() { throw new Error('payload was inspected'); }};
+        try { channel.port1.postMessage(message, transfer); }
+        catch (error) { console.log(error.name, iterations, buffer.byteLength); }
+        channel.port2.onmessage = event => console.log('received', event.data);
+        channel.port1.postMessage('still connected', [buffer]);
+        console.log('transferred', buffer.byteLength);
+        const closed = new MessageChannel().port1;
+        closed.close();
+        try { closed.postMessage('', [closed]); }
+        catch (error) { console.log('closed', error.name); }
+        "#,
+    );
+    assert_eq!(out, ["DataCloneError 1 4", "transferred 0", "closed DataCloneError", "received still connected"]);
+}
+
 /// A page that replaces the timer globals (with wrappers that only queue
 /// the callbacks, as some app frameworks do until their scheduler starts)
 /// must not hold up the engine's own tasks: port messages, idle callbacks,
