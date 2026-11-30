@@ -199,6 +199,14 @@ pub fn is_focusable(doc: &Document, n: NodeId) -> bool {
     }
 }
 
+fn owns_focus_scope(doc: &Document, node: NodeId) -> bool {
+    doc.shadow_root(node).is_some() || doc.is_element(node, "slot") && doc.containing_shadow_root(node).is_some()
+}
+
+fn shadow_delegates_focus(doc: &Document, node: NodeId) -> bool {
+    doc.shadow_root(node).and_then(|root| doc.shadow_info.get(&root)).is_some_and(|info| info.delegates_focus)
+}
+
 impl Page {
     /// Local sequential-focus candidates, with positive tabindex values first.
     /// Hidden and inert subtrees do not enter the keyboard navigation order.
@@ -220,14 +228,12 @@ impl Page {
             walk.reverse();
             let mut candidates = Vec::new();
             while let Some(node) = walk.pop() {
-                let host = doc.shadow_root(node);
-                let owns_scope = host.is_some()
-                    || doc.is_element(node, "slot") && doc.containing_shadow_root(node).is_some();
+                let owns_scope = owns_focus_scope(doc, node);
                 let focusable = self.sequential_tab_index(node).is_some();
                 let index = doc.explicit_tab_index(node).unwrap_or(0);
                 if owns_scope {
                     if index >= 0 {
-                        let delegates = host.and_then(|root| doc.shadow_info.get(&root)).is_some_and(|info| info.delegates_focus);
+                        let delegates = shadow_delegates_focus(doc, node);
                         candidates.push((rank(index), node, focusable && !delegates, true));
                     }
                 } else {
@@ -257,10 +263,15 @@ impl Page {
     /// The next or previous candidate in the current page's focus order.
     pub fn next_sequential_focus(&self, current: Option<NodeId>, forward: bool) -> Option<NodeId> {
         let candidates = self.sequential_focus_order();
+        let position = current.and_then(|node| candidates.iter().position(|&n| n == node));
+        if position.is_none() {
+            if let Some(next) = current.and_then(|node| self.focus_after_dom_position(node, forward)) {
+                return Some(next);
+            }
+        }
         if candidates.is_empty() {
             return None;
         }
-        let position = current.and_then(|node| candidates.iter().position(|&n| n == node));
         let index = match (position, forward) {
             (Some(p), true) => (p + 1) % candidates.len(),
             (Some(p), false) => (p + candidates.len() - 1) % candidates.len(),
@@ -268,6 +279,46 @@ impl Page {
             (None, false) => candidates.len() - 1,
         };
         Some(candidates[index])
+    }
+
+    /// A script can focus an area omitted from the sequential order. Use
+    /// tree order from that area, finishing its current focus scopes before
+    /// leaving them. An unrelated scope with negative tabindex stays closed.
+    fn focus_after_dom_position(&self, current: NodeId, forward: bool) -> Option<NodeId> {
+        let doc = &self.doc;
+        if current >= doc.node_count() {
+            return None;
+        }
+        let mut current_scopes = Vec::new();
+        let mut ancestor = Some(current);
+        while let Some(node) = ancestor {
+            if doc.explicit_tab_index(node).is_some_and(|index| index < 0) && owns_focus_scope(doc, node) {
+                current_scopes.push(node);
+            }
+            ancestor = doc.flat_parent(node);
+        }
+        let mut walk = vec![Document::ROOT];
+        let mut found = false;
+        let mut previous = None;
+        while let Some(node) = walk.pop() {
+            if node == current {
+                if !forward {
+                    return previous;
+                }
+                found = true;
+            } else if self.sequential_tab_index(node).is_some() && !shadow_delegates_focus(doc, node) {
+                if found {
+                    return Some(node);
+                }
+                previous = Some(node);
+            }
+            let excluded_scope = doc.explicit_tab_index(node).is_some_and(|index| index < 0)
+                && owns_focus_scope(doc, node) && !current_scopes.contains(&node);
+            if !excluded_scope {
+                walk.extend(doc.flat_children(node).into_iter().rev());
+            }
+        }
+        None
     }
 
     fn sequential_tab_index(&self, n: NodeId) -> Option<i32> {

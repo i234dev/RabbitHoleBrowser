@@ -102,3 +102,38 @@ fn focusing_body_without_tabindex_preserves_current_keyboard_position() {
     engine.eval_in_page(&mut page, "document.documentElement.focus()");
     assert_eq!(page.state.focused, None);
 }
+
+#[test]
+fn tab_uses_tree_order_from_focus_outside_the_sequential_order() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+      <button id=before>Before</button>
+      <div id=host><template shadowrootmode=open>
+        <span id=first tabindex=-1>First</span>
+        <button id=middle>Middle</button>
+        <span id=last tabindex=-1>Last</span>
+      </template></div>
+      <div id=excluded tabindex=-1><template shadowrootmode=open>
+        <input id=one tabindex=2><input id=two tabindex=1>
+      </template></div>
+      <button id=after>After</button>
+    "#);
+    let find_shadow = |page: &Page, host, id| {
+        let host = page.doc.element_by_id(host).unwrap();
+        page.doc.descendants(page.doc.shadow_root(host).unwrap()).find(|&node| page.doc.attr(node, "id") == Some(id)).unwrap()
+    };
+    let before = page.doc.element_by_id("before").unwrap();
+    let after = page.doc.element_by_id("after").unwrap();
+    let first = find_shadow(&page, "host", "first");
+    let last = find_shadow(&page, "host", "last");
+    let one = find_shadow(&page, "excluded", "one");
+    let two = find_shadow(&page, "excluded", "two");
+    assert_eq!(order(&page), ["before", "middle", "after"]);
+    engine.focus_element(&mut page, Some(last));
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers::default());
+    assert_eq!(page.state.focused, Some(after));
+    assert_eq!(page.next_sequential_focus(Some(first), false), Some(before));
+    assert_eq!(page.next_sequential_focus(Some(one), true), Some(two));
+    assert_eq!(page.next_sequential_focus(Some(two), false), Some(one));
+    assert_eq!(page.next_sequential_focus(Some(two), true), Some(after));
+}
