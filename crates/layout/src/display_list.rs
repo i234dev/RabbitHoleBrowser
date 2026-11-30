@@ -1790,16 +1790,21 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         } else {
             return None;
         };
+        let mut cells = rows.iter().filter(|row| row.kind == BoxKind::TableRow)
+            .flat_map(|row| row.children.iter().filter(|cell| cell.kind == BoxKind::TableCell));
+        if b.style.border_spacing == (0.0, 0.0) {
+            // An empty row or group can reserve space without any cells
+            // through which to paint its background.
+            return cells.next().is_none().then(Vec::new);
+        }
         let mut path = Vec::new();
-        for row in rows.iter().filter(|row| row.kind == BoxKind::TableRow) {
-            for cell in row.children.iter().filter(|cell| cell.kind == BoxKind::TableCell) {
-                if cell.style.empty_cells_hide && crate::table::cell_is_empty(cell) {
-                    continue;
-                }
-                let area = rect.intersect(&cell.rect);
-                if !area.is_empty() {
-                    Self::append_table_clip(&mut path, area);
-                }
+        for cell in cells {
+            if cell.style.empty_cells_hide && crate::table::cell_is_empty(cell) {
+                continue;
+            }
+            let area = rect.intersect(&cell.rect);
+            if !area.is_empty() {
+                Self::append_table_clip(&mut path, area);
             }
         }
         Some(path)
@@ -1938,7 +1943,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             return;
         }
-        let table_clip = if !skip_bg && !pieced && !style.border_collapse && style.border_spacing != (0.0, 0.0)
+        let table_clip = if !skip_bg && !pieced && !style.border_collapse
             && (!style.background_color.is_transparent() || style.background_image.is_some() || !style.background_layers.is_empty())
         {
             self.table_part_background_clip(b, rect)
