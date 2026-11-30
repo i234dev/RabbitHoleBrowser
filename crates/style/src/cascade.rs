@@ -1006,7 +1006,7 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
                     }
                     let alternate = evaluate(candidate, &candidate.decl.value);
                     if let Some(kind) = alternate.as_deref().and_then(rabbithole_css::value_rollback_keyword) {
-                        removed.push((*candidate, kind));
+                        removed.push((candidate, kind));
                     } else {
                         value = alternate;
                         break;
