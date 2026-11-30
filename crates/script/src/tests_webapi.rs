@@ -861,6 +861,23 @@ fn user_activation_renews_from_latest_trusted_input_without_hiding_page_timers()
 }
 
 #[test]
+fn input_event_data_transfer_is_a_branded_prototype_getter() {
+    let out = logs_of("<html><body></body></html>", r#"
+        const transfer = new DataTransfer();
+        const event = new InputEvent('input', { dataTransfer: transfer });
+        const empty = new InputEvent('input');
+        const descriptor = Object.getOwnPropertyDescriptor(InputEvent.prototype, 'dataTransfer');
+        console.log(event.dataTransfer === transfer, empty.dataTransfer === null,
+          Object.prototype.hasOwnProperty.call(event, 'dataTransfer'), descriptor.set === undefined);
+        for (const receiver of [InputEvent.prototype, Object.create(InputEvent.prototype), new Event('input')]) {
+          try { descriptor.get.call(receiver); console.log('accepted'); }
+          catch (error) { console.log(error.name); }
+        }
+    "#);
+    assert_eq!(out, ["true true false true", "TypeError", "TypeError", "TypeError"]);
+}
+
+#[test]
 fn platform_apis() {
     let out = logs_of(
         "<html><body><div id=d></div></body></html>",

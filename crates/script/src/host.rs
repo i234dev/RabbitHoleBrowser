@@ -108,6 +108,8 @@ pub struct HostState {
     /// Private GC edges for files in form entries and the source of each iterator.
     pub form_data_files: rabbithole_js::SymbolId,
     pub pair_iterator_owner: rabbithole_js::SymbolId,
+    /// Traced DataTransfer slot on each InputEvent.
+    pub input_event_transfer: rabbithole_js::SymbolId,
     pub listeners: HashMap<TargetKey, Vec<Listener>>,
     /// Count of listeners per (node, type) for fast existence checks.
     pub listener_counts: HashMap<(TargetKey, String), usize>,
