@@ -12,6 +12,7 @@ const SETUP: &str = r#"
     const one = first.contentDocument, two = second.contentDocument;
     const a = one.getElementById('a'), d = one.getElementById('d'), c = two.getElementById('c');
     const e = two.getElementById('e');
+    const firstWindow = first.contentWindow, secondWindow = second.contentWindow;
     const docs = [document, one, two];
     const snapshot = () => docs.map(doc => {
         const node = doc.activeElement;
@@ -21,10 +22,11 @@ const SETUP: &str = r#"
     const listen = () => {
         for (const [object, label, owner, types] of [
             [window, 'top', window, ['blur', 'focus']],
-            [first.contentWindow, 'first-window', first.contentWindow, ['blur', 'focus']],
-            [second.contentWindow, 'second-window', second.contentWindow, ['blur', 'focus']],
-            ...[outside, first, second, a, d, c, e].map(node =>
-                [node, node.id, node.ownerDocument.defaultView, ['blur', 'focusout', 'focus', 'focusin']])
+            [firstWindow, 'first-window', firstWindow, ['blur', 'focus']],
+            [secondWindow, 'second-window', secondWindow, ['blur', 'focus']],
+            ...[[outside, window], [first, window], [second, window], [a, firstWindow],
+                [d, firstWindow], [c, secondWindow], [e, secondWindow]].map(([node, owner]) =>
+                    [node, node.id, owner, ['blur', 'focusout', 'focus', 'focusin']])
         ]) {
             for (const type of types) object.addEventListener(type, ev => {
                 if (ev.target !== object) return;
