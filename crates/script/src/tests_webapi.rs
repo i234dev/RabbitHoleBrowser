@@ -589,6 +589,42 @@ fn initial_selectedcontent_custom_element_upgrades_with_complete_children() {
 }
 
 #[test]
+fn reentrant_selectedcontent_updates_queue_single_mutation_records() {
+    let (mut env, mut host) = setup(r#"
+        <select id=choices>
+          <button><selectedcontent></selectedcontent></button>
+          <option><x-choice>zero</x-choice></option>
+          <option><x-choice>one</x-choice></option>
+        </select>
+    "#);
+    let out = run(&mut env, &mut host, r#"
+        const select = document.getElementById('choices');
+        const display = select.querySelector('selectedcontent');
+        const reactions = [];
+        class XChoice extends HTMLElement {
+            connectedCallback() {
+                if (!this.closest('selectedcontent')) return;
+                reactions.push('connect ' + this.textContent);
+                if (this.textContent === 'one') {
+                    select.selectedIndex = 0;
+                    reactions.push('inner returned');
+                }
+            }
+            disconnectedCallback() { reactions.push('disconnect ' + this.textContent); }
+        }
+        customElements.define('x-choice', XChoice);
+        reactions.length = 0;
+        const observer = new MutationObserver(() => {});
+        observer.observe(display, {childList: true});
+        select.selectedIndex = 1;
+        console.log(reactions.join('|'), display.textContent);
+        const records = observer.takeRecords();
+        console.log(records.map(r => `${r.removedNodes[0].textContent}>${r.addedNodes[0].textContent}`).join('|'));
+    "#);
+    assert_eq!(out, ["connect one|connect zero|disconnect one|inner returned|disconnect zero zero", "zero>one|one>zero"]);
+}
+
+#[test]
 fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
     let (mut env, mut host) = setup(r#"<div id=target></div><script id=def></script><a is=x-named-anchor name=first></a><a is=x-named-anchor name=""></a>"#);
     host.set_current_script(env.doc.element_by_id("def"));

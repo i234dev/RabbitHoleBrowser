@@ -554,16 +554,28 @@ pub(crate) fn siblings_for_record(node: NodeRef) -> Option<(Option<NodeId>, Opti
 
 /// [`record_child_list`] with the record's previous / next siblings.
 pub(crate) fn record_child_list_at(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>) {
-    record_child_list_with_move(realm, parent, added, removed, siblings, false);
+    record_child_list_change(realm, parent, added, removed, siblings, ChildListChange::Ordinary);
 }
 
-fn record_child_list_with_move(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>, moving: bool) {
-    if crate::shadow::on_child_list(parent, &added, &removed, moving) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildListChange {
+    Ordinary,
+    Move,
+    ClonedReplacement,
+}
+
+/// A replace-all operation whose new children were just cloned.
+pub(crate) fn record_cloned_replacement(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>) {
+    record_child_list_change(realm, parent, added, removed, Some((None, None)), ChildListChange::ClonedReplacement);
+}
+
+fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>, change: ChildListChange) {
+    if crate::shadow::on_child_list(parent, &added, &removed, change) {
         crate::shadow::schedule_microtask_work(realm);
     }
     crate::media::note_child_list(parent, &added, &removed);
     let st = state();
-    if parent.doc == 0 && !moving && !removed.is_empty() {
+    if parent.doc == 0 && change != ChildListChange::Move && !removed.is_empty() {
         let focused = st.borrow().focused;
         if focused.is_some_and(|node| with_doc(0, |doc| !doc.is_connected(node))) {
             // A removed focus target does not regain focus when reinserted.
@@ -1519,8 +1531,8 @@ fn n_move_before(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
     }
     let previous_siblings = siblings_for_record(node);
     with_doc(parent.doc, |doc| doc.move_before(parent.node, node.node, before));
-    record_child_list_with_move(realm, NodeRef { doc: parent.doc, node: old_parent }, Vec::new(), vec![node], previous_siblings, true);
-    record_child_list_with_move(realm, parent, vec![node], Vec::new(), None, true);
+    record_child_list_change(realm, NodeRef { doc: parent.doc, node: old_parent }, Vec::new(), vec![node], previous_siblings, ChildListChange::Move);
+    record_child_list_change(realm, parent, vec![node], Vec::new(), None, ChildListChange::Move);
     crate::shadow::queue_moved(node);
     if parent.doc == 0 {
         mark_dirty();
