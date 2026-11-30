@@ -1173,6 +1173,25 @@ fn rich_editing_deletes_a_collapsed_run_as_one_visual_space() {
 }
 
 #[test]
+fn rich_editing_maintains_paragraph_boundaries_around_empty_lines() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable><div>abc</div></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection(), text = editor.firstChild.firstChild;
+        editor.focus();
+        selection.setBaseAndExtent(text, 0, text, 3);
+        document.execCommand('defaultParagraphSeparator', false, 'p');
+        document.execCommand('insertParagraph');
+        const replacement = editor.innerHTML;
+        editor.innerHTML = '<div>abc</div><div></div><div>def</div>';
+        selection.collapse(editor.lastChild.firstChild, 0);
+        document.execCommand('delete');
+        return [replacement, editor.innerHTML].join('|');
+    })()"#);
+    assert_eq!(result, "<br><p><br></p>|<div>abcdef</div>");
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);
