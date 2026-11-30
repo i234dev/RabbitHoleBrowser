@@ -1703,6 +1703,25 @@ fn table_distributes_extra_height_to_auto_body_sections_first() {
 }
 
 #[test]
+fn empty_table_row_groups_keep_their_height_and_position() {
+    let html = "<table><tbody></tbody></table>";
+    for (sizing, expected) in [("table { height: 100px }", 100.0), ("tbody { height: 75px }", 75.0)] {
+        let fx = Fixture::new(html, &format!("table {{ border-collapse: collapse }} {sizing}"));
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "tbody")[0].rect.h, expected);
+    }
+
+    let fx = Fixture::new(
+        "<table><tbody style='height: 25px'></tbody><tbody><tr><td></td></tr></tbody></table>",
+        "table { border-collapse: collapse } tr { height: 30px } td { padding: 0 }",
+    );
+    let tree = fx.layout();
+    let sections = fx.find(&tree, "tbody");
+    assert_eq!(sections[0].rect.h, 25.0);
+    assert_eq!(sections[1].rect.y, sections[0].rect.bottom());
+}
+
+#[test]
 fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
     let fx = Fixture::new(
         "<table><tbody><tr><td></td><td></td></tr><tr><td></td><td></td></tr></tbody></table>",

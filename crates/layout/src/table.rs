@@ -60,6 +60,8 @@ struct Grid {
     rows: Vec<RowPath>,
     /// Row group (table child index) of each row, if any.
     row_group: Vec<Option<usize>>,
+    /// Empty row groups in visual order, paired with the next row index.
+    empty_groups: Vec<(usize, usize)>,
     cells: Vec<CellInfo>,
     ncols: usize,
     /// Column / column-group boxes with the columns they cover.
@@ -130,11 +132,15 @@ fn build_grid(table: &LayoutBox, doc: &rabbithole_dom::Document) -> Grid {
             g.rows.push(RowPath(i, None));
             g.row_group.push(None);
         } else if is_row_group(c) {
+            let first = g.rows.len();
             for (j, r) in c.children.iter().enumerate() {
                 if r.kind == BoxKind::TableRow {
                     g.rows.push(RowPath(i, Some(j)));
                     g.row_group.push(Some(i));
                 }
+            }
+            if g.rows.len() == first {
+                g.empty_groups.push((i, first));
             }
         }
     }
@@ -381,10 +387,17 @@ fn distribute_percentage_rows(table: &LayoutBox, rows: &[RowPath], heights: &mut
     extra - allocated
 }
 
+fn row_group_height(length: Length, table_height: Option<f32>) -> Option<f32> {
+    let height = length.resolve_definite(table_height)?;
+    // A percentage can use the table's allocated height, but cannot
+    // enlarge that allocation on its own.
+    Some(table_height.filter(|_| length.has_percent()).map_or(height, |table_height| height.min(table_height)))
+}
+
 /// A specified table height grows body sections before header/footer
 /// sections, and prefers auto, fixed, then percentage sections within each.
-fn distribute_table_height(table: &LayoutBox, grid: &Grid, heights: &mut [f32], constrained: &[bool], target: f32, extra: f32) {
-    if grid.row_group.windows(2).all(|pair| pair[0] == pair[1]) {
+fn distribute_table_height(table: &LayoutBox, grid: &Grid, heights: &mut [f32], constrained: &[bool], empty_heights: &mut [f32], target: f32, extra: f32) {
+    if grid.empty_groups.is_empty() && grid.row_group.windows(2).all(|pair| pair[0] == pair[1]) {
         let extra = distribute_percentage_rows(table, &grid.rows, heights, target, extra);
         distribute_row_height(heights, constrained, extra);
         return;
@@ -392,21 +405,29 @@ fn distribute_table_height(table: &LayoutBox, grid: &Grid, heights: &mut [f32], 
     struct Section {
         start: usize,
         end: usize,
+        empty_group: Option<usize>,
         priority: (bool, u8),
         height: f32,
     }
-    let mut sections = Vec::new();
-    let mut start = 0;
-    for group in grid.row_group.chunk_by(|a, b| a == b) {
-        let end = start + group.len();
-        let style = group[0].map(|index| &table.children[index].style);
+    let priority_for = |style: Option<&ComputedStyle>| {
         let non_body = style.is_some_and(|style| style.display != Display::TableRowGroup);
         let constraint = style.map_or(0, |style| {
             if style.height.is_auto() { 0 } else if style.height.has_percent() { 2 } else { 1 }
         });
+        (non_body, constraint)
+    };
+    let mut sections = Vec::new();
+    let mut start = 0;
+    for group in grid.row_group.chunk_by(|a, b| a == b) {
+        let end = start + group.len();
+        let style = group[0].map(|index| table.children[index].style.as_ref());
         let height = heights[start..end].iter().sum();
-        sections.push(Section { start, end, priority: (non_body, constraint), height });
+        sections.push(Section { start, end, empty_group: None, priority: priority_for(style), height });
         start = end;
+    }
+    for (index, (&(group, first), &height)) in grid.empty_groups.iter().zip(empty_heights.iter()).enumerate() {
+        let priority = priority_for(Some(table.children[group].style.as_ref()));
+        sections.push(Section { start: first, end: first, empty_group: Some(index), priority, height });
     }
     let Some(priority) = sections.iter().map(|section| section.priority).min() else { return };
     let selected = sections.iter().filter(|section| section.priority == priority);
@@ -415,6 +436,10 @@ fn distribute_table_height(table: &LayoutBox, grid: &Grid, heights: &mut [f32], 
     for section in selected {
         let share = if total > 0.0 { extra * section.height / total } else { extra / count };
         if share <= 0.0 {
+            continue;
+        }
+        if let Some(index) = section.empty_group {
+            empty_heights[index] += share;
             continue;
         }
         let range = section.start..section.end;
@@ -760,12 +785,18 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
-        let outer_spacing = if nrows > 0 { (nrows + 1) as f32 * vs } else { 0.0 };
-        let rows_total = row_h.iter().sum::<f32>() + outer_spacing;
         let has_group_height = b.children.iter().any(|child| {
             is_row_group(child) && child.style.height.resolve_definite(cb.height).is_some()
         });
-        if nrows > 0 && (has_group_height || cb.height.is_some_and(|target| target > rows_total + 0.01)) {
+        let mut empty_heights: Vec<_> = g.empty_groups.iter().map(|&(i, _)| {
+            row_group_height(b.children[i].style.height, cb.height).unwrap_or(0.0).max(0.0)
+        }).collect();
+        let empty_total = empty_heights.iter().sum::<f32>();
+        let row_total = row_h.iter().sum::<f32>();
+        let vs = if n == 0 && cb.height.is_none() && row_total == 0.0 && !has_group_height { 0.0 } else { vs };
+        let outer_spacing = if nrows > 0 { (nrows + 1) as f32 * vs } else { 0.0 };
+        let rows_total = row_total + empty_total + outer_spacing;
+        if (nrows > 0 || !empty_heights.is_empty()) && (has_group_height || cb.height.is_some_and(|target| target > rows_total + 0.01)) {
             let mut constrained: Vec<_> = g.rows.iter().map(|&p| !row_ref(b, p).style.height.is_auto()).collect();
             for info in &g.cells {
                 if info.rowspan == 1 && !cell_ref(b, info).style.height.is_auto() {
@@ -779,12 +810,7 @@ impl<'a> Layouter<'a> {
                 while first < nrows {
                     let group = g.row_group[first];
                     let end = first + g.row_group[first..].iter().take_while(|&&next| next == group).count();
-                    let group_height = group.map(|i| b.children[i].style.height).unwrap_or(Length::Auto);
-                    if let Some(height) = group_height.resolve_definite(cb.height) {
-                        // A percentage can use the table's allocated height,
-                        // but cannot enlarge that allocation on its own.
-                        let height = cb.height.filter(|_| group_height.has_percent())
-                            .map_or(height, |table_height| height.min(table_height));
+                    if let Some(height) = group.and_then(|i| row_group_height(b.children[i].style.height, cb.height)) {
                         let target = (height - (end - first - 1) as f32 * vs).max(0.0);
                         let extra = target - row_h[first..end].iter().sum::<f32>();
                         if extra > 0.01 {
@@ -797,10 +823,10 @@ impl<'a> Layouter<'a> {
                 }
             }
             if let Some(target) = cb.height {
-                let used = if has_group_height { row_h.iter().sum::<f32>() + outer_spacing } else { rows_total };
+                let used = if has_group_height { row_h.iter().sum::<f32>() + empty_total + outer_spacing } else { rows_total };
                 let extra = target - used;
                 if extra > 0.01 {
-                    distribute_table_height(b, &g, &mut row_h, &constrained, target - outer_spacing, extra);
+                    distribute_table_height(b, &g, &mut row_h, &constrained, &mut empty_heights, target - outer_spacing, extra);
                 }
             }
         }
@@ -808,11 +834,20 @@ impl<'a> Layouter<'a> {
         // Pass 2: position rows and cells.
         let mut row_y = vec![0.0f32; nrows];
         let mut y = content_y + if nrows > 0 { vs } else { 0.0 };
-        for r in 0..nrows {
-            row_y[r] = y;
-            y += row_h[r] + vs;
+        let mut empty = g.empty_groups.iter().zip(empty_heights.iter()).peekable();
+        let mut empty_y = Vec::new();
+        for r in 0..=nrows {
+            while empty.peek().is_some_and(|((_, first), _)| *first == r) {
+                let (&(group, _), height) = empty.next().unwrap();
+                empty_y.push((group, y, *height));
+                y += *height;
+            }
+            if r < nrows {
+                row_y[r] = y;
+                y += row_h[r] + vs;
+            }
         }
-        let content_h = if nrows > 0 { y - content_y } else { 0.0 };
+        let content_h = y - content_y;
         let grid_x = if n > 0 { span_x(0, n) } else { content_x };
         let grid_w = if n > 0 {
             widths.iter().sum::<f32>() + (n - 1) as f32 * hs
@@ -855,7 +890,8 @@ impl<'a> Layouter<'a> {
                 let rows: Vec<usize> = (0..nrows).filter(|&r| g.row_group[r] == Some(i)).collect();
                 let (top, bottom) = match (rows.first(), rows.last()) {
                     (Some(&f), Some(&l)) => (row_y[f], row_y[l] + row_h[l]),
-                    _ => (cursor, cursor),
+                    _ => empty_y.iter().find(|&&(group, _, _)| group == i)
+                        .map_or((cursor, cursor), |&(_, top, height)| (top, top + height)),
                 };
                 cursor = bottom;
                 let grp = &mut b.children[i];
