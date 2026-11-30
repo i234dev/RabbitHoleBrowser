@@ -1719,27 +1719,76 @@ fn shadow_including_ancestor(doc: &rabbithole_dom::Document, n: NodeId, of: Node
     false
 }
 
+fn label_focus_is_rendered(node: NodeId) -> bool {
+    use rabbithole_style::{Display, Visibility};
+    with_env(|env| {
+        if env.computed_style(node).is_some_and(|style| {
+            matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible
+        }) {
+            return false;
+        }
+        let mut ancestor = env.doc().flat_parent(node);
+        while let Some(parent) = ancestor {
+            if parent == Document::ROOT { return true; }
+            if env.computed_style(parent).is_some_and(|style| style.display == Display::None || style.content_visibility_hidden) {
+                return false;
+            }
+            let doc = env.doc();
+            if doc.is_element(parent, "details") && doc.attr(parent, "open").is_none() {
+                let summary = doc.child_elements(parent).find(|&child| doc.is_element(child, "summary"));
+                if !summary.is_some_and(|summary| doc.is_shadow_including_inclusive_ancestor(summary, node)) {
+                    return false;
+                }
+            }
+            ancestor = doc.flat_parent(parent);
+        }
+        false
+    })
+}
+
 pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "focus")?;
     if forward_to_frame(n, "focus") {
         return Ok(Value::Undefined);
     }
-    if n.doc != 0 || with_doc(n.doc, |doc| !doc.is_connected(n.node) || doc.is_inert(n.node)) {
+    if n.doc != 0 {
+        return Ok(Value::Undefined);
+    }
+    let Some((inert, label)) = with_doc(n.doc, |doc| doc.is_connected(n.node).then(|| {
+        let label = doc.element(n.node).is_some_and(|element| {
+            element.ns == rabbithole_dom::Namespace::Html && element.tag == "label"
+        });
+        (doc.is_inert(n.node), label)
+    })) else { return Ok(Value::Undefined) };
+    if inert && !label {
         return Ok(Value::Undefined);
     }
     // HTML focusing steps: a host that delegates focus passes it to its
     // focus delegate (unless focus already is inside it); other elements
     // must be focusable areas.
     let focused = state().borrow().focused;
-    let target = with_doc(n.doc, |doc| {
-        if delegating_root(doc, n.node).is_some() {
-            if focused.is_some_and(|f| f != n.node && shadow_including_ancestor(doc, n.node, f)) {
-                return None;
+    let target = if inert {
+        None
+    } else {
+        with_doc(n.doc, |doc| {
+            if delegating_root(doc, n.node).is_some() {
+                if focused.is_some_and(|f| f != n.node && shadow_including_ancestor(doc, n.node, f)) {
+                    return None;
+                }
+                return doc.shadow_focus_delegate(n.node, &|node| focusable_element(doc, node));
             }
-            return doc.shadow_focus_delegate(n.node, &|node| focusable_element(doc, node));
-        }
-        focusable_element(doc, n.node).then_some(n.node)
-    }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node));
+            focusable_element(doc, n.node).then_some(n.node)
+        }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node))
+    };
+    let target = if label {
+        target.filter(|&node| label_focus_is_rendered(node)).or_else(|| {
+            let control = with_doc(n.doc, |doc| crate::events::labeled_control(doc, n.node)
+                .filter(|&node| doc.is_connected(node) && focusable_element(doc, node)));
+            control.filter(|&node| label_focus_is_rendered(node))
+        })
+    } else {
+        target
+    };
     let Some(target) = target else {
         // Focusing the document element moves focus to the viewport.
         let is_root = with_doc(n.doc, |doc| doc.child_elements(Document::ROOT).next() == Some(n.node));

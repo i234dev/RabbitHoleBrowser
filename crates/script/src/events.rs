@@ -2586,7 +2586,7 @@ fn prepare_submission(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId
 
 /// The labeled control of a label: its `for` target (a labelable
 /// element), else its first labelable descendant.
-fn labeled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
+pub(crate) fn labeled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
     let labelable = |c: NodeId| {
         doc.element(c)
             .map(|e| e.ns == rabbithole_dom::Namespace::Html && (matches!(e.tag.as_str(), "button" | "meter" | "output" | "progress" | "select" | "textarea") || (e.tag == "input" && !e.attr("type").map(|t| t.eq_ignore_ascii_case("hidden")).unwrap_or(false))))

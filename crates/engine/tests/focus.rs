@@ -158,6 +158,50 @@ fn tab_starts_at_a_non_focusable_pointer_target() {
 }
 
 #[test]
+fn script_label_focus_respects_the_label_and_control_focusability() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+        <label id=outside for=control>Outside the modal</label>
+        <dialog id=modal><input id=first><input id=control>
+          <label id=inside for=control tabindex=-1>Focusable label</label>
+        </dialog>
+    "#);
+    let result = engine.eval_in_page(&mut page, r#"(() => {
+        const modal = document.querySelector('#modal');
+        const outside = document.querySelector('#outside'), inside = document.querySelector('#inside');
+        const first = document.querySelector('#first'), control = document.querySelector('#control');
+        const results = [];
+        modal.showModal();
+        inside.focus();
+        results.push(document.activeElement === inside);
+        inside.style.display = 'none';
+        inside.focus();
+        results.push(document.activeElement === control);
+        first.focus();
+        outside.focus();
+        results.push(document.activeElement === control);
+        first.focus();
+        control.disabled = true;
+        outside.focus();
+        results.push(document.activeElement === first);
+        control.disabled = false;
+        control.inert = true;
+        outside.focus();
+        results.push(document.activeElement === first);
+        control.inert = false;
+        control.style.visibility = 'hidden';
+        outside.focus();
+        results.push(document.activeElement === first);
+        control.style.visibility = 'visible';
+        outside.remove();
+        outside.focus();
+        results.push(document.activeElement === first);
+        results.every(Boolean)
+    })()"#);
+    assert_eq!(result, "true");
+}
+
+#[test]
 fn tab_uses_tree_order_from_focus_outside_the_sequential_order() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, r#"<!doctype html>
