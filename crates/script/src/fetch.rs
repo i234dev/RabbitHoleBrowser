@@ -2990,6 +2990,7 @@ pub(crate) struct XhrData {
     pub response_url: String,
     pub ready_state: u8,
     pub sent: bool,
+    window_realm: Option<u16>,
     generation: u64,
     sent_at: std::time::Instant,
     timeout: u32,
@@ -3011,6 +3012,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     }
     let p = realm.proto_from_new_target(proto("XMLHttpRequest"));
     let o = realm.new_object_with_proto(Some(p));
+    let window_realm = state().borrow().worker_info.is_none().then_some(realm.current_realm);
     realm.set_host_data(
         o,
         Box::new(XhrData {
@@ -3025,6 +3027,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             response_url: String::new(),
             ready_state: 0,
             sent: false,
+            window_realm,
             generation: 0,
             sent_at: std::time::Instant::now(),
             timeout: 0,
@@ -3063,6 +3066,10 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     if args.len() < 2 { return Err(realm.throw_type_error("open requires a method and URL")); }
     let method = byte_string(realm, args, 0)?;
     let url = arg_str(realm, args, 1)?;
+    let window_realm = realm.host_data::<XhrData>(o).unwrap().window_realm;
+    if window_realm.is_some_and(|owner| !crate::agent::realm_fully_active(realm, owner)) {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The XMLHttpRequest document is no longer fully active"));
+    }
     if !rabbithole_net::mime::is_http_token(&method) {
         return Err(crate::misc::dom_exception(realm, "SyntaxError", "Invalid HTTP method"));
     }
