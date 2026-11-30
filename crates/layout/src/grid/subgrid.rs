@@ -605,7 +605,7 @@ impl<'a> Layouter<'a> {
     /// Contributions in the requested axis, in this box's local grid lines.
     /// The caller has supplied only placement geometry for that axis. Its
     /// descendants, rather than the subgrid's preferred size, size the parent.
-    pub(super) fn subgrid_axis_contributions(&mut self,b:&mut LayoutBox,rows:bool,inline_size:Option<f32>,phase:MeasurePhase)->Vec<Contribution> {
+    pub(super) fn subgrid_axis_contributions(&mut self,b:&mut LayoutBox,rows:bool,geometry:GridGeometry,phase:MeasurePhase)->Vec<Contribution> {
         let _probe = self.grid_publication.probe_grid();
         let _depth=self.grid_work.enter(b.children.len().saturating_add(1));
         if b.wm_wrapper {
@@ -615,22 +615,24 @@ impl<'a> Layouter<'a> {
             let Some(inner)=b.children.first_mut() else {return Vec::new();};
             let inner_inline = match shared(inner, false) {
                 Some(axis) => axis.definite.then(|| (axis.extent() - axis.inset_start - axis.inset_end).max(0.0)),
-                None if !swaps_axes => inline_size,
+                None if !swaps_axes => geometry.inline,
                 None => None,
             };
-            let mut result=self.subgrid_axis_contributions(inner,rows ^ swaps_axes,inner_inline,phase);
+            let inner_geometry = GridGeometry { inline: inner_inline, block: if swaps_axes { None } else { geometry.block } };
+            let mut result=self.subgrid_axis_contributions(inner,rows ^ swaps_axes,inner_geometry,phase);
             // A wrapper changes the baseline axis or direction.
             for c in &mut result {c.baseline=None;}
             if reverse {for c in &mut result {let start=c.start;c.start=count.saturating_sub(c.end);c.end=count.saturating_sub(start);}}
             return result;
         }
+        let inline_size = geometry.inline;
         if b.style.grid_lanes||inherits_stacking(b) {
             return self.lane_axis_contributions(b,rows,inline_size,phase);
         }
         let style=b.style.clone();
         let col_gap=gap(b,false,inline_size.unwrap_or(0.));
-        let row_gap=gap(b,true,0.);
-        let block=known_block_size(b,inline_size.unwrap_or(0.));
+        let block=geometry.block.or_else(|| known_block_size(b,inline_size.unwrap_or(0.)));
+        let row_gap=gap(b,true,block.unwrap_or(0.));
         let geometry=GridGeometry{inline:inline_size,block};
         let (items,mut cols,row_tracks)=self.place_items(b,&style,inline_size,block,col_gap,row_gap,0.,0.);
         let flipped=(!rows).then(||shared(b,false)).flatten().filter(|t|t.flipped).map(|t|t.sizes.len());

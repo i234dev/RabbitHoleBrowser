@@ -427,6 +427,21 @@ fn first_line_line_height_sizes_the_first_line() {
 }
 
 #[test]
+fn nested_column_subgrids_measure_contents_against_definite_standalone_rows() {
+    let fx = Fx::new(
+        "<div id=grid><div id=outer><div id=inner><div id=item>\
+         <span></span> <span></span> <span></span> <span></span></div></div></div></div>",
+        "body { margin: 0 } #grid, #outer, #inner { display: grid } \
+         #grid { width: min-content; height: 100px } \
+         #outer { grid-template: 100px / subgrid } #inner { grid-template: repeat(4, 1fr) / subgrid } \
+         #item { writing-mode: vertical-lr; font-size: 0; line-height: 25px } \
+         #item span { display: inline-block; width: 25px; height: 25px }",
+    );
+    let tree = fx.layout();
+    assert_rect!(fx.rect(&tree, "grid"), 0.0, 0.0, 100.0, 100.0, tree);
+}
+
+#[test]
 fn opposite_vertical_grid_subgrid_shares_and_reverses_parent_rows() {
     let fx = Fx::new(
         "<div id=grid><div id=sub><div id=item></div></div></div>",
