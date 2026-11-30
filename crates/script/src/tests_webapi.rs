@@ -513,7 +513,8 @@ fn initial_html_custom_element_stages_attributes_connection_and_children() {
 
 #[test]
 fn customized_images_use_the_custom_element_construction_stack() {
-    let out = result_of("<div></div>", r#"
+    let (mut env, mut host) = setup("<div></div>");
+    let out = run(&mut env, &mut host, r#"
         const trace = [];
         class XImage extends HTMLImageElement {
             static observedAttributes = ['alt'];
@@ -540,7 +541,8 @@ fn customized_images_use_the_custom_element_construction_stack() {
 
 #[test]
 fn aria_element_references_reflect_scope_identity_and_attribute_reactions() {
-    let out = result_of("<main><i id=a></i><i id=b></i><div id=host></div></main>", r#"
+    let (mut env, mut host) = setup("<main><i id=a></i><i id=b></i><div id=host></div></main>");
+    let out = run(&mut env, &mut host, r#"
         const trace = [];
         class XAria extends HTMLElement {
             static observedAttributes = ['aria-controls', 'aria-activedescendant'];
@@ -580,7 +582,8 @@ fn aria_element_references_reflect_scope_identity_and_attribute_reactions() {
 
 #[test]
 fn parsed_fragment_upgrades_observe_all_siblings_before_reacting() {
-    let out = result_of("<main id=host></main>", r#"
+    let (mut env, mut host) = setup("<main id=host></main>");
+    let out = run(&mut env, &mut host, r#"
         const trace = [];
         class XFragment extends HTMLElement {
             constructor() {
