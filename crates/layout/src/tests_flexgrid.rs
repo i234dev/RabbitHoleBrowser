@@ -654,6 +654,26 @@ fn subgrid_places_named_area_over_its_intersecting_tracks() {
 }
 
 #[test]
+fn nested_subgrid_projects_track_positions_and_sizes_across_directions() {
+    let html = "<div id=grid><div id=subgrid><div id=nested><div id=item></div></div></div></div>";
+    let css = "#grid { display: grid; direction: rtl; width: max-content; \
+               grid-template-columns: 30px auto 50px } \
+               #subgrid, #nested { display: grid; grid-template-columns: subgrid } \
+               #subgrid { grid-column: 2 / 4 } \
+               #nested { direction: ltr; grid-column: 1 / -1 } \
+               #item { grid-column: 2; width: 70px; height: 20px }";
+    let mut fx = Fx::new(html, css);
+    let t = fx.layout();
+    let grid = fx.by_id(&t, "grid");
+    let subgrid = fx.by_id(&t, "subgrid");
+    let item = fx.by_id(&t, "item");
+    assert_near!(grid.content_rect.w, 150.0);
+    assert_near!(subgrid.content_rect.x, grid.content_rect.x);
+    assert_near!(subgrid.content_rect.w, 120.0);
+    assert_near!(item.rect.x, grid.content_rect.x + 50.0);
+}
+
+#[test]
 fn grid_perf_1000_items() {
     let mut html = String::from("<div id=g>");
     for i in 0..1000 {

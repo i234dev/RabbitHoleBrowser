@@ -1161,10 +1161,11 @@ fn static_align_factor(value: ItemAlign, flags: rabbithole_style::AlignFlags, it
 
 /// Whether the columns of an RTL grid are laid out mirrored: column line 1
 /// at the right content edge (§7.1, the inline axis runs right to left).
-/// Laid out left to right and then mirrored as a whole; grids sharing
-/// columns with a subgrid keep the unmirrored geometry.
+/// Grid lanes use their own restrictions for reversing shared columns.
 fn mirrored(b: &LayoutBox, cols: &TrackList) -> bool {
-    b.style.direction == rabbithole_style::Direction::Rtl && cols.inherited.as_ref().is_none_or(|shared| shared.flipped) && !b.children.iter().any(|c| subgrid::requests(c).0)
+    b.style.direction == rabbithole_style::Direction::Rtl
+        && cols.inherited.as_ref().is_none_or(|shared| shared.flipped)
+        && (!(b.style.grid_lanes || subgrid::inherits_stacking(b)) || !b.children.iter().any(|c| subgrid::requests(c).0))
 }
 
 /// Inline-axis self-alignment for the left-to-right pass of a grid whose
@@ -1481,22 +1482,25 @@ impl<'a> Layouter<'a> {
                 } else {
                     self.layout_grid_item(child,it,ax+content_x,ay+content_y,aw,ah,cbw);
                 }
-                if mirror {
-                    // The margin box mirrored about the content box; margins stay physical.
-                    let (x, w, m) = (child.rect.x, child.rect.w, child.margin);
-                    child.translate(2.0 * content_x + cbw - 2.0 * x - w - m.right + m.left, 0.0);
-                }
-                continue;
+            } else {
+                self.grid_work.charge(1);
+                let columns=column_request.then(||subgrid::physical_columns(subgrid::section(&cols,&col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror));
+                let rows=row_request.then(||subgrid::section(&rows,&row_pos,it.area.row.0 as usize,it.area.row.1 as usize,row_gap,true));
+                // A column subgrid is already laid out at the physical start
+                // of its inherited section. Its own direction may differ.
+                let x = if column_request && mirror { cbw - ax - aw } else { ax };
+                self.with_subgrid(child,columns,rows,aw,|this,child| {
+                    let (justify,align,auto)=(it.justify,it.align,it.edges.auto);
+                    subgrid::stretch_item(child,it);
+                    this.layout_grid_item(child,it,x+content_x,ay+content_y,aw,ah,cbw);
+                    it.justify=justify;it.align=align;it.edges.auto=auto;
+                });
             }
-            self.grid_work.charge(1);
-            let columns=column_request.then(||subgrid::section(&cols,&col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true));
-            let rows=row_request.then(||subgrid::section(&rows,&row_pos,it.area.row.0 as usize,it.area.row.1 as usize,row_gap,true));
-            self.with_subgrid(child,columns,rows,aw,|this,child| {
-                let (justify,align,auto)=(it.justify,it.align,it.edges.auto);
-                subgrid::stretch_item(child,it);
-                this.layout_grid_item(child,it,ax+content_x,ay+content_y,aw,ah,cbw);
-                it.justify=justify;it.align=align;it.edges.auto=auto;
-            });
+            if mirror && !column_request {
+                // The margin box mirrored about the content box; margins stay physical.
+                let (x, w, m) = (child.rect.x, child.rect.w, child.margin);
+                child.translate(2.0 * content_x + cbw - 2.0 * x - w - m.right + m.left, 0.0);
+            }
         }
         // Baseline self-alignment (§10.6).
         if items.iter().any(|it| baseline::participates(it, true) || baseline::participates(it, false) || b.children[it.idx].subgrid_baselines.is_some()) {
@@ -2018,6 +2022,7 @@ impl<'a> Layouter<'a> {
         let _probe = self.grid_publication.probe_grid();
         let style=b.style.clone();
         let lanes=style.grid_lanes||subgrid::inherits_stacking(b);
+        let mirror = !lanes && mirrored(b, cols);
         let mut out=Vec::new();
         for it in items {
             let child=&mut b.children[it.idx];
@@ -2053,12 +2058,15 @@ impl<'a> Layouter<'a> {
                 } else {
                     None
                 };
-                let columns=column_geometry.unwrap();
+                let columns=subgrid::physical_columns(column_geometry.unwrap(),mirror);
                 let columns=subgrid::item_layer_source(columns,it,&child.style,false,reference);
                 let rows=if row_request {row_source} else {None};
                 let geometry = GridGeometry { inline: None, block };
                 let mut nested=self.with_subgrid(child,Some(columns),rows,reference,|this,child|this.subgrid_axis_contributions(child,false,geometry,phase));
                 if it.parent_lanes_auto {nested=subgrid::automatic_contributions(&mut self.grid_work,nested,(it.area.col.1-it.area.col.0)as usize);}
+                if mirror {
+                    subgrid::reverse_contributions(&mut nested, (it.area.col.1-it.area.col.0) as usize);
+                }
                 for c in &mut nested {c.start+=it.area.col.0 as usize;c.end+=it.area.col.0 as usize;}
                 self.grid_work.charge(nested.len());
                 out.extend(nested);
@@ -2121,6 +2129,7 @@ impl<'a> Layouter<'a> {
     fn projected_rows(&mut self,b:&mut LayoutBox,items:&[GridItem],rows:&TrackList,cols:&TrackList,col_pos:&[f32],col_gap:f32,row_gap:f32,cbw:f32,cbh:Option<f32>,phase:MeasurePhase)->Vec<Contribution> {
         let _probe = self.grid_publication.probe_grid();
         let align=b.style.align_content;
+        let mirror = mirrored(b, cols);
         let ordinary:Vec<GridItem>=items.iter().copied().filter(|it|!subgrid::requests(&b.children[it.idx]).1).collect();
         let mut out=self.row_contributions(b,&ordinary,cols,col_pos,col_gap,cbw,rows,row_gap);
         for it in items {
@@ -2133,7 +2142,7 @@ impl<'a> Layouter<'a> {
             let child=&mut b.children[it.idx];
             self.grid_work.tracks(rows);
             if subgrid::requests(child).0 {self.grid_work.tracks(cols);}
-            let columns=subgrid::requests(child).0.then(||subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,it.column_names));
+            let columns=subgrid::requests(child).0.then(||subgrid::physical_columns(subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,it.column_names),mirror));
             let rows=subgrid::sizing_section_aligned(rows,it.area.row.0 as usize,it.area.row.1 as usize,row_gap,it.row_names,cbh,align);
             let rows=subgrid::item_layer_source(rows,it,&child.style,true,aw);
             let mut nested=self.with_subgrid(child,columns,Some(rows),aw,|this,child| {
@@ -2162,6 +2171,7 @@ impl<'a> Layouter<'a> {
         // (contribution, baseline) of baseline-aligned items.
         let mut baselines: Vec<(usize, baseline::ItemBaseline)> = Vec::new();
         let container = b.style.clone();
+        let mirror = mirrored(b, cols);
         for it in items {
             let (_, aw) = span_size(&cols.tracks, col_pos, it.area.col.0 as usize, it.area.col.1 as usize);
             let item=if subgrid::requests(&b.children[it.idx])!=(false,false)||percent_edges(&b.children[it.idx].style) {subgrid::rebase_item(it,&b.children[it.idx].style,cbw,aw)} else {*it};let it=&item;
@@ -2176,7 +2186,7 @@ impl<'a> Layouter<'a> {
             let h = match resolve_size(child.style.height, cbh, bb, it.edges.pb_v) {
                 Some(h) if !baseline => h + extras_v,
                 _ => {
-                    let columns=subgrid::requests(child).0.then(||subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true));
+                    let columns=subgrid::requests(child).0.then(||subgrid::physical_columns(subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror));
                     self.with_subgrid(child,columns,None,aw,|this,child| {
                         let inner_w = this.grid_item_width(child, it, aw, cbw);
                         let cb = Cb { x:0., width:aw, height:cbh };

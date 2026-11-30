@@ -147,6 +147,23 @@ fn reverse(source: Option<AxisInheritance>) -> Option<AxisInheritance> {
     })
 }
 
+/// Shared input geometry is in physical order before the child applies its
+/// own writing mode and direction.
+pub(super) fn physical_columns(source: AxisInheritance, mirrored: bool) -> AxisInheritance {
+    match source {
+        AxisInheritance::Tracks(tracks) if mirrored => AxisInheritance::Tracks(Arc::new(tracks.reversed())),
+        source => source,
+    }
+}
+
+pub(super) fn reverse_contributions(contributions: &mut [Contribution], count: usize) {
+    for contribution in contributions {
+        let start = contribution.start;
+        contribution.start = count.saturating_sub(contribution.end);
+        contribution.end = count.saturating_sub(start);
+    }
+}
+
 /// Express parent-space sources in a writing-mode wrapper's inner space.
 pub(super) fn through_wrapper(columns: Option<AxisInheritance>, rows: Option<AxisInheritance>, kind: WmKind) -> (Option<AxisInheritance>,Option<AxisInheritance>) {
     if kind == WmKind::Flip {
@@ -571,12 +588,14 @@ fn inset(source:Option<AxisInheritance>,before:f32,after:f32)->Option<AxisInheri
 fn install(b:&mut LayoutBox,columns:Option<AxisInheritance>,rows:Option<AxisInheritance>,reference:f32,saved:&mut Vec<Saved>) {
     let (use_columns,use_rows)=requests(b);
     let edges=ItemEdges::new(&b.style,reference);
+    let lanes = b.style.grid_lanes || matches!((&columns, &rows),
+        (Some(AxisInheritance::Stacking), _) | (_, Some(AxisInheritance::Stacking)));
     // Number inherited inline lines in the local writing mode, after any
     // wrapper has mapped the parent's block tracks into local columns.
     let columns = match columns {
         Some(AxisInheritance::Tracks(tracks))
             if use_columns && !b.wm_wrapper && b.style.direction == rabbithole_style::Direction::Rtl
-                && !tracks.flipped && !b.children.iter().any(|c| requests(c).0) =>
+                && !tracks.flipped && (!lanes || !b.children.iter().any(|c| requests(c).0)) =>
         {
             let mut tracks = tracks.reversed();
             tracks.flipped = true;
@@ -657,7 +676,7 @@ impl<'a> Layouter<'a> {
             let mut result=self.subgrid_axis_contributions(inner,rows ^ swaps_axes,inner_geometry,phase);
             // A wrapper changes the baseline axis or direction.
             for c in &mut result {c.baseline=None;}
-            if reverse {for c in &mut result {let start=c.start;c.start=count.saturating_sub(c.end);c.end=count.saturating_sub(start);}}
+            if reverse {reverse_contributions(&mut result, count);}
             return result;
         }
         let inline_size = geometry.inline;
@@ -685,7 +704,7 @@ impl<'a> Layouter<'a> {
         };
         empty_edge_contributions(b,rows,if rows {row_gap} else {col_gap},&mut result);
         // Back into the parent's line order.
-        if let Some(count)=flipped {for c in &mut result {let start=c.start;c.start=count.saturating_sub(c.end);c.end=count.saturating_sub(start);}}
+        if let Some(count)=flipped {reverse_contributions(&mut result, count);}
         result
     }
 }
