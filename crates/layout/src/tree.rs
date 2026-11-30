@@ -481,6 +481,11 @@ pub(crate) enum WmKind {
 }
 
 impl LayoutBox {
+    /// The positioned box that owns the element's top-layer geometry.
+    pub(crate) fn is_top_layer_root(&self) -> bool {
+        self.style.overlay && self.flow == Flow::Absolute && self.pseudo.is_none()
+    }
+
     pub(crate) fn new(kind: BoxKind, node: Option<NodeId>, style: Rc<ComputedStyle>) -> LayoutBox {
         LayoutBox {
             kind,
@@ -950,7 +955,7 @@ impl LayoutBox {
     /// static position). An ancestor's relative offset, scroll offset or
     /// reuse by translation does not move it.
     pub(crate) fn translate_with_parent(&mut self, dx: f32, dy: f32, inside: bool) {
-        if self.style.overlay {
+        if self.is_top_layer_root() {
             return;
         }
         if !inside && self.flow == Flow::Absolute && self.style.position == Position::Fixed {
@@ -1299,7 +1304,7 @@ impl LayoutTree {
             }
         }
         fn walk(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, out: &mut std::collections::HashMap<NodeId, Rect>) {
-            let coordinates = if b.style.overlay { None } else { coordinates };
+            let coordinates = if b.is_top_layer_root() { None } else { coordinates };
             let container = b.node.or(container);
             for line in &b.lines {
                 for f in &line.fragments {
@@ -1346,7 +1351,7 @@ impl LayoutTree {
             false
         }
         fn walk(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, node: NodeId, out: &mut Vec<Rect>) {
-            let coordinates = if b.style.overlay { None } else { coordinates };
+            let coordinates = if b.is_top_layer_root() { None } else { coordinates };
             let container = b.node.or(container);
             for line in &b.lines {
                 let mut acc: Option<Rect> = None;
@@ -1390,12 +1395,12 @@ impl LayoutTree {
     pub fn top_layer_box(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&LayoutBox> {
         let path = guided_path(&self.root, doc, node)?;
         let mut b = &self.root;
-        if b.style.overlay && b.abs_node() == Some(node) {
+        if b.is_top_layer_root() && b.abs_node() == Some(node) {
             return Some(b);
         }
         for i in path {
             b = &b.children[i];
-            if b.style.overlay && b.abs_node() == Some(node) {
+            if b.is_top_layer_root() && b.abs_node() == Some(node) {
                 return Some(b);
             }
         }
@@ -1504,7 +1509,7 @@ impl LayoutTree {
         for index in path {
             coordinates = b.child_coordinates(coordinates);
             b = &b.children[index];
-            if b.style.overlay {
+            if b.is_top_layer_root() {
                 coordinates = None;
             }
         }

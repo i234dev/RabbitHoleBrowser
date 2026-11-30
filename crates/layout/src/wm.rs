@@ -243,7 +243,7 @@ fn transpose_subtree(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
         }
         // A top-layer box uses physical viewport coordinates. Its own
         // writing mode still determines how to lay out its contents.
-        if c.style.overlay {
+        if c.is_top_layer_root() {
             if c.style.writing_mode.is_vertical() {
                 let c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
                 b.children[i] = wrap(c, cache, false, WritingMode::HorizontalTb);
