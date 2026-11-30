@@ -6,6 +6,7 @@
 
 mod agent;
 pub use agent::Agent;
+mod aria;
 mod cssom;
 mod docparser;
 mod document;
@@ -410,6 +411,7 @@ impl ScriptHost {
         let state = Rc::new(RefCell::new(HostState {
             indexed_db: None,
             wrappers: HashMap::default(),
+            aria_references: HashMap::default(),
             child_lists: HashMap::default(),
             protos: HashMap::default(),
             frame_proxies: None,
@@ -676,6 +678,12 @@ impl ScriptHost {
         }
         let doc = host::FRAME_DOC | frame_id as u32;
         let mut st = self.state.borrow_mut();
+        if !st.aria_references.is_empty() {
+            let removed_owners: Vec<_> = st.wrappers.iter().filter_map(|(key, &owner)| (key.doc == doc).then_some(owner)).collect();
+            for owner in removed_owners {
+                st.aria_references.remove(&owner);
+            }
+        }
         st.wrappers.retain(|k, _| k.doc != doc);
         // Caches keyed by (document, node id): node ids of the new
         // document start over, so a stale `childNodes` list (stamped with an

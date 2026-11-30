@@ -33,8 +33,9 @@ fn attr_name_for(n: NodeRef, name: &str) -> std::borrow::Cow<'_, str> {
 
 pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Option<&str>) {
     let name = attr_name_for(n, name);
-    let (old, close_popover) = with_doc(n.doc, |doc| {
+    let (old, close_popover, aria) = with_doc(n.doc, |doc| {
         let old = doc.attr(n.node, &name).map(|s| s.to_string());
+        let aria = name.starts_with("aria-") && doc.attr_namespace(n.node, &name).is_none();
         let close_popover = name == "popover" && doc.popover_open(n.node)
             && old.as_deref().map(Document::popover_mode) != value.map(Document::popover_mode);
         if close_popover {
@@ -42,8 +43,11 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         } else {
             doc.set_attr(n.node, &name, value);
         }
-        (old, close_popover)
+        (old, close_popover, aria)
     });
+    if aria {
+        crate::aria::attribute_changed(n, &name);
+    }
     crate::shadow::on_attribute(n, &name, old.clone(), value);
     crate::media::note_attribute(n, &name);
     if let Some(ty) = name.strip_prefix("on") {
@@ -186,6 +190,9 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         doc.set_attr_namespace(n.node, &name, ns.as_deref());
         old
     });
+    if ns.is_none() && name.starts_with("aria-") {
+        crate::aria::attribute_changed(n, &name);
+    }
     crate::shadow::on_attribute(n, &name, old.clone(), Some(&value));
     node::record_attribute(realm, n, &name, old);
     if n.doc == 0 {
@@ -3009,6 +3016,7 @@ pub(crate) fn install(realm: &mut Realm) {
     ] {
         reflect(realm, el, prop, attr, Reflect::NullableStr);
     }
+    crate::aria::install(realm, el);
 
     let html = define_class(realm, "HTMLElement", Some("Element"), crate::host::html_element_ctor);
     let hacc = |realm: &mut Realm, name: &str, g: rabbithole_js::NativeFn, s: Option<rabbithole_js::NativeFn>| realm.define_accessor(html, name, Some(g), s, ACC);
@@ -3848,6 +3856,9 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
             doc.is_html = lower;
             old
         });
+        if ns.is_none() && k.starts_with("aria-") {
+            crate::aria::attribute_changed(n, &k);
+        }
         crate::shadow::on_attribute(n, &k, old.clone(), None);
         node::record_attribute(realm, n, &k, old);
         if n.doc == 0 {

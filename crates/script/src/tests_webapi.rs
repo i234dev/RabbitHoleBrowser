@@ -539,6 +539,46 @@ fn customized_images_use_the_custom_element_construction_stack() {
 }
 
 #[test]
+fn aria_element_references_reflect_scope_identity_and_attribute_reactions() {
+    let out = result_of("<main><i id=a></i><i id=b></i><div id=host></div></main>", r#"
+        const trace = [];
+        class XAria extends HTMLElement {
+            static observedAttributes = ['aria-controls', 'aria-activedescendant'];
+            attributeChangedCallback(name, old, value) { trace.push(`${name}:${old}:${value}`); }
+        }
+        customElements.define('x-aria-test', XAria);
+        const el = document.createElement('x-aria-test');
+        const a = document.getElementById('a');
+        const b = document.getElementById('b');
+        a.parentNode.append(el);
+        el.ariaControlsElements = [a, b];
+        const first = el.ariaControlsElements;
+        console.log(first === el.ariaControlsElements, Object.isFrozen(first), first[0] === a, first[1] === b);
+        el.ariaControlsElements = [b, a];
+        console.log(first !== el.ariaControlsElements, el.ariaControlsElements[0] === b);
+        const shadow = document.getElementById('host').attachShadow({mode: 'open'});
+        shadow.append(b);
+        console.log(el.ariaControlsElements.length, el.ariaControlsElements[0] === a);
+        a.parentNode.append(b);
+        console.log(el.ariaControlsElements[0] === b);
+        el.setAttribute('aria-controls', 'a');
+        console.log(el.ariaControlsElements.length, el.ariaControlsElements[0] === a);
+        el.ariaControlsElements = null;
+        console.log(el.ariaControlsElements === null, !el.hasAttribute('aria-controls'));
+        el.ariaActiveDescendantElement = a;
+        a.id = 'updated';
+        a.parentNode.remove();
+        console.log(el.ariaActiveDescendantElement === a, el.getAttribute('aria-activedescendant') === '');
+        el.ariaActiveDescendantElement = null;
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(out, [
+        "true true true true", "true true", "1 true", "true", "1 true", "true true", "true true",
+        "aria-controls:null:|aria-controls::|aria-controls::a|aria-controls:a:null|aria-activedescendant:null:|aria-activedescendant::null",
+    ]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",
