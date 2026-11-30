@@ -1460,6 +1460,35 @@ fn same_origin_window_keeps_assigned_objects_and_nodes_with_their_identity() {
 }
 
 #[test]
+fn programmatic_focus_retargets_events_within_a_same_origin_frames_shadow_root() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, r#"<iframe srcdoc="<button id=outside>Outside</button><div id=host></div>"></iframe>"#);
+    let output = eval(&e, &mut page, r#"(() => {
+        const w = window.frames[0], d = w.document;
+        const outside = d.getElementById('outside'), host = d.getElementById('host');
+        const root = host.attachShadow({mode: 'open'});
+        root.innerHTML = '<button id=first>First</button><button id=second>Second</button>';
+        const first = root.getElementById('first'), second = root.getElementById('second');
+        const log = [];
+        first.addEventListener('focusin', e => log.push(e.relatedTarget === null && e.composedPath().at(-1) === w));
+        host.addEventListener('focusin', e => log.push(e.target === host));
+        host.addEventListener('focusout', e => log.push(e.target === host && e.relatedTarget === outside));
+        first.addEventListener('blur', e => log.push(e.relatedTarget === second));
+        second.addEventListener('focusin', e => log.push(e.relatedTarget === first &&
+            e.composedPath().length === 2 && e.composedPath()[1] === root));
+        second.addEventListener('blur', e => log.push(e.relatedTarget === outside));
+        outside.addEventListener('focus', e => log.push(e.relatedTarget === host));
+        first.focus();
+        second.focus();
+        outside.focus();
+        log.push(d.activeElement === outside && root.activeElement === null);
+        return log.join(',');
+    })()"#);
+    assert_eq!(output, "true,true,true,true,true,true,true,true");
+}
+
+#[test]
 fn a_same_origin_frames_range_keeps_its_identity_and_tracks_both_realms_edits() {
     let mut e = engine();
     let inner = "<p id=text>alphabet</p><script>var live=document.createRange();live.setStart(text.firstChild,1);live.setEnd(text.firstChild,5);function contents(){return live.toString()} function move(){live.setStart(text.firstChild,2)}</script>";
