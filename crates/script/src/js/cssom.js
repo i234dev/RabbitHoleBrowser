@@ -902,14 +902,14 @@
   let flushQueued = false;
   function flushSheets() {
     flushQueued = false;
-    if (!pendingSheets.size) return;
     N.setSheetsPending(false);
+    if (!pendingSheets.size) return;
     const list = Array.from(pendingSheets);
     pendingSheets.clear();
     const targets = new Set();
     for (const sheet of list) {
       const st = sheet[S];
-      if (st.owner) {
+      if (st.owner && sheetFor(st.owner) === sheet) {
         st.dirty = true;
         N.setSheetText(st.owner, st.disabled ? '' : sheetText(sheet));
       }

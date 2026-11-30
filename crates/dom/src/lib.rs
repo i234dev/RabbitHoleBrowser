@@ -556,6 +556,16 @@ impl Document {
 
     fn record(&mut self, m: Mutation) {
         self.epoch += 1;
+        if !self.sheet_overrides.is_empty() {
+            let owner = match &m {
+                Mutation::Children { parent, .. } => Some(*parent),
+                Mutation::Text { node } => self.parent(*node),
+                _ => None,
+            };
+            if let Some(owner) = owner.filter(|&n| self.sheet_overrides.contains_key(&n) && self.element(n).is_some_and(|e| e.tag == "style")) {
+                self.sheet_overrides.remove(&owner);
+            }
+        }
         if !self.tracking || self.log.overflow {
             return;
         }

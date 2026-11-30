@@ -272,6 +272,16 @@ fn computed_pseudo_properties_observe_nested_declaration_changes() {
     assert_eq!(e.eval_in_page(&mut page, "getComputedStyle(target).getPropertyValue('--value')"), "''");
 }
 
+#[test]
+fn replacing_style_source_discards_pending_and_rendered_cssom_edits() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style id=s>.target { color: red; }</style><div class=target></div>");
+    e.eval_in_page(&mut page, "var owner = document.getElementById('s'), source = owner.innerHTML, target = document.querySelector('.target');");
+    assert_eq!(e.eval_in_page(&mut page, "owner.sheet.cssRules[0].style.color = 'blue'; getComputedStyle(target).color"), "'rgb(0, 0, 255)'");
+    assert_eq!(e.eval_in_page(&mut page, "owner.innerHTML = source; getComputedStyle(target).color"), "'rgb(255, 0, 0)'");
+    assert_eq!(e.eval_in_page(&mut page, "owner.sheet.cssRules[0].style.color = 'blue'; owner.innerHTML = source; getComputedStyle(target).color"), "'rgb(255, 0, 0)'");
+}
+
 /// Script scrolling (`scrollTo`, `scrollBy`, `scrollTop =`) fires one
 /// `scroll` event at the document on the next task turn, as the viewport
 /// does; infinite lists that load on `scroll` depend on it. Several moves
