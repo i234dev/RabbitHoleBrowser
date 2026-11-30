@@ -638,6 +638,25 @@ fn inline_grids_align_by_their_first_row_baseline() {
 }
 
 #[test]
+fn inline_column_lanes_use_the_highest_baseline_of_all_track_starts() {
+    let html = "<div><span id=a><span class=tall></span><span></span></span>\
+               <span id=b><span></span><span class=tall></span></span></div>";
+    let css = "#a, #b { display: inline grid-lanes; grid-template-columns: 20px 20px; \
+               width: 40px; fit-tolerance: 0 } \
+               #a > span, #b > span { height: 15px } \
+               #a > .tall, #b > .tall { height: 45px }";
+    let mut fx = Fx::new(html, css);
+    let t = fx.layout();
+    let a = fx.by_id(&t, "a");
+    let b = fx.by_id(&t, "b");
+    assert_near!(a.rect.h, 45.0);
+    assert_near!(b.rect.h, 45.0);
+    assert_near!(a.rect.y, b.rect.y);
+    assert_near!(a.baseline.unwrap(), 15.0);
+    assert_near!(b.baseline.unwrap(), 15.0);
+}
+
+#[test]
 fn subgrid_places_named_area_over_its_intersecting_tracks() {
     let html = "<div id=grid><div id=subgrid><div id=nested><div id=item></div></div></div></div>";
     let css = "#grid { display: grid; width: 350px; grid-template-columns: repeat(7, 50px); \

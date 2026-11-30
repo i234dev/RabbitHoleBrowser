@@ -176,6 +176,27 @@ fn stacking_limits(items: &[LaneItem], pl: &Placement, gap: f32, end: f32) -> Ve
         .collect()
 }
 
+/// A column-lanes container takes its first stacking-axis baseline from
+/// the highest baseline of any item placed first in its track (Grid3 §6.5).
+fn column_lanes_first_baseline(b: &LayoutBox, items: &[LaneItem], placement: &Placement, tracks: usize) -> u32 {
+    let mut first_in_track = vec![None; tracks];
+    for (index, item) in items.iter().enumerate() {
+        let start = placement.start[index];
+        let end = (start + item.span).min(tracks);
+        for first in &mut first_in_track[start..end] {
+            if first.is_none_or(|other: usize| placement.pos[index] < placement.pos[other]) {
+                *first = Some(index);
+            }
+        }
+    }
+    first_in_track.into_iter().flatten().map(|index| {
+        let index = items[index].idx;
+        let child = &b.children[index];
+        let baseline = child.first_baseline().unwrap_or_else(|| b.synthesized_baseline_of(child));
+        (index as u32, baseline)
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).map_or(crate::tree::FLEX_BASELINE_NONE, |(index, _)| index)
+}
+
 impl<'a> Layouter<'a> {
     /// Self-alignment of an item in the stacking axis within `free` space
     /// after it: stretch (re-laid out larger), center or end; the offset.
@@ -730,6 +751,9 @@ impl<'a> Layouter<'a> {
             if !mirror && !dir.fill_reverse && !dir.track_reverse && items.iter().any(|it| it.justify == ItemAlign::Baseline) {
                 let lane_items: Vec<GridItem> = items.iter().enumerate().map(|(i, it)| { let mut gi = Self::lane_grid_item(it, pl.start[i], false); subgrid::item_edges(b, &mut gi, col_gap, row_gap); gi }).collect();
                 self.align_item_baselines(b, &lane_items, (&tl.tracks, &col_pos), (&[], &[]), (cx, cy), false, &[false]);
+            }
+            if b.kind == BoxKind::InlineBlock {
+                b.flex_baselines[0] = column_lanes_first_baseline(b, &items, &pl, tl.tracks.len());
             }
             if self.grid_publication.enabled() {
                 b.used_grid_tracks[0] = resolved::capture(b, false, &tl, GridSpace::Definite(cbw), &mut self.grid_work);
