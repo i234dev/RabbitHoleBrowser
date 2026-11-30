@@ -274,10 +274,16 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     remove_node(realm, child);
     // (Main document, script-created documents and same-origin frame
     // documents all go through `with_doc`.)
-    let src_clone: Document = with_doc(child.doc, |d| d.clone_subtree_readonly(child.node));
-    let copied = with_doc(target_doc, |d| d.import_subtree(&src_clone, src_clone_root(&src_clone)));
-    let old: Vec<NodeId> = with_doc(child.doc, |d| d.descendants(child.node).collect());
-    let new: Vec<NodeId> = with_doc(target_doc, |d| d.descendants(copied).collect());
+    let (snapshot, snapshot_root, old) = with_doc(child.doc, |doc| {
+        let mut snapshot = Document::new();
+        let root = snapshot.import_adopted_subtree(doc, child.node);
+        (snapshot, root, doc.shadow_including_descendants(child.node))
+    });
+    let (copied, new) = with_doc(target_doc, |doc| {
+        let root = doc.import_adopted_subtree(&snapshot, snapshot_root);
+        (root, doc.shadow_including_descendants(root))
+    });
+    debug_assert_eq!(old.len(), new.len());
     let moves: Vec<(NodeRef, NodeRef)> = old.into_iter().zip(new).map(|(o, n)| (NodeRef { doc: child.doc, node: o }, NodeRef { doc: target_doc, node: n })).collect();
     crate::live::adopt_live_points(&moves);
     repoint_wrappers(realm, &moves, removed_from_connected_tree);
@@ -483,24 +489,6 @@ fn insert_validity(realm: &mut Realm, parent: NodeRef, node: NodeRef, child: Opt
         return err(realm, "Only one element and one doctype are allowed as children of a Document, in that order.");
     }
     Ok(())
-}
-
-fn src_clone_root(d: &Document) -> NodeId {
-    d.first_child(Document::ROOT).unwrap_or(Document::ROOT)
-}
-
-trait SubtreeClone {
-    fn clone_subtree_readonly(&self, root: NodeId) -> Document;
-}
-
-impl SubtreeClone for Document {
-    /// A standalone document whose root child is a copy of `root`.
-    fn clone_subtree_readonly(&self, root: NodeId) -> Document {
-        let mut d = Document::new();
-        let copy = d.import_subtree(self, root);
-        d.append_child(Document::ROOT, copy);
-        d
-    }
 }
 
 impl ObserverReg {
