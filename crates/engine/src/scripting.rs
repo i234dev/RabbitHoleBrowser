@@ -485,6 +485,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn mark_dom_dirty(&mut self) {
         self.page.script.dom_dirty = true;
+        if self.engine.shared_frame_agents {
+            self.engine.frames.borrow_mut().forget_disconnected_focus(self.page.frame_id, &self.page.doc);
+        }
     }
     fn font_loads_pending(&mut self) -> bool {
         // Install what arrived meanwhile (scripts poll this while waiting).
@@ -1328,7 +1331,36 @@ impl HostEnv for EngineEnv<'_> {
     }
 
     fn focused_context(&self) -> Option<u64> {
-        Some(self.engine.frames.borrow().focused_context(self.page.frame_id))
+        self.engine.frames.borrow().focused_context(self.page.frame_id)
+    }
+
+    fn local_focused_node(&mut self) -> Option<NodeId> {
+        self.engine.frames.borrow().local_focused_node(self.page.frame_id)
+            .filter(|&node| self.page.doc.is_connected(node))
+    }
+
+    fn select_focus_context(&mut self, selected: bool) {
+        self.engine.frames.borrow_mut().select_shared_focus(self.page.frame_id, selected);
+    }
+
+    fn is_active_focus_document(&mut self, serial: u64, document: &rabbithole_dom::DocumentWeak) -> bool {
+        if self.page.script.realm_serial != Some(serial) || !document.is_for(&self.page.doc) {
+            return false;
+        }
+        let registry = self.engine.frames.borrow();
+        let mut frame = self.page.frame_id;
+        if !registry.exists(frame) {
+            return false;
+        }
+        while let Some(parent) = registry.parent(frame) {
+            let Some(owner) = registry.frame_owner(frame) else { return false };
+            let Some(page) = crate::frames::ancestor_page(parent) else { return false };
+            if !page.doc.is_connected(owner) || !page.frames.children.iter().any(|child| child.id == frame && child.node == owner) {
+                return false;
+            }
+            frame = parent;
+        }
+        true
     }
 
     fn focus_is_in_descendant(&self) -> bool {

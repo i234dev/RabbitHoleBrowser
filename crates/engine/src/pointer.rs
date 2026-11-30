@@ -701,7 +701,7 @@ impl rabbithole_script::focus::FocusContext for FocusInput<'_> {
     }
 
     fn focused_context(&mut self) -> Option<u64> {
-        Some(self.engine.frames.borrow().focused_context(self.page.frame_id))
+        self.engine.frames.borrow().focused_context(self.page.frame_id)
     }
 
     fn focus_is_in_descendant(&mut self) -> bool {
