@@ -76,6 +76,55 @@ fn wait(engine: &Engine, page: &mut Page, condition: &str) {
 }
 
 #[test]
+fn indexeddb_worker_receives_the_same_database_and_coordinates_an_upgrade() {
+    let main = r#"<!doctype html><script>
+      var done = false, change = null;
+      const request = indexedDB.open('shared', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('records');
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('records', 'readwrite');
+        tx.objectStore('records').put({member: 'from-window'}, 'window');
+        tx.oncomplete = () => {
+          db.onversionchange = event => {
+            change = [event.oldVersion, event.newVersion];
+            setTimeout(() => db.close(), 10);
+          };
+          const worker = new Worker('/worker.js');
+          worker.onmessage = event => {
+            var verified = JSON.stringify(event.data) === '[2,"from-window"]';
+            const read = indexedDB.open('shared', 2);
+            read.onsuccess = () => {
+              const db = read.result;
+              const workerRecord = db.transaction('records').objectStore('records').get('worker');
+              workerRecord.onsuccess = () => {
+                done = verified && workerRecord.result === 'visible' && JSON.stringify(change) === '[1,2]';
+                db.close();
+              };
+            };
+          };
+        };
+      };
+    </script>"#;
+    let worker = r#"
+      const request = indexedDB.open('shared', 2);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('records', 'readwrite');
+        const store = tx.objectStore('records');
+        const original = store.get('window');
+        store.put('visible', 'worker');
+        tx.oncomplete = () => { postMessage([db.version, original.result.member]); db.close(); };
+      };
+    "#;
+    let server = Server::new(&[("/", "text/html", main, &[]), ("/worker.js", "text/javascript", worker, &[])]);
+    let mut engine = engine();
+    let viewport = Viewport { width: 640.0, height: 480.0 };
+    let mut page = engine.load(&server.origin, viewport).unwrap();
+    wait(&engine, &mut page, "done === true");
+}
+
+#[test]
 fn real_service_worker_script_activates_and_survives_document_navigation() {
     let first = r#"<!doctype html><script>
       var installed = false, states = [];

@@ -74,6 +74,9 @@ pub(crate) struct WorkerEnv<'a> {
 }
 
 impl HostEnv for WorkerEnv<'_> {
+    fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> {
+        self.outer.indexed_db_registry()
+    }
     fn service_worker_registry(&self) -> Option<crate::ServiceWorkerRegistry> {
         self.service_worker.as_ref().and_then(|s| s.registry()).or_else(|| self.outer.service_worker_registry())
     }

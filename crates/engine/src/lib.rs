@@ -1288,6 +1288,7 @@ impl Loader {
 
 /// Owns the fonts and builds/paints pages. Single-threaded.
 pub struct Engine {
+    pub indexed_db: rabbithole_script::IndexedDbRegistry,
     /// Registrations survive document navigation within this Engine; no disk persistence yet.
     pub service_workers: rabbithole_script::ServiceWorkerRegistry,
     pub fonts: Rc<FontContext>,
@@ -1417,6 +1418,7 @@ impl Engine {
             scripting: true,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+            indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
             dialog_policy: scripting::DialogPolicy::default(),
@@ -1439,6 +1441,7 @@ impl Engine {
             scripting: true,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+            indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
             dialog_policy: scripting::DialogPolicy::default(),

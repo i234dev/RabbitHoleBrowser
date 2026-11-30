@@ -218,6 +218,7 @@ impl Worker {
         engine.loader.defer_scripts = true;
         engine.console_to_stderr = config.console_to_stderr;
         engine.share_local_storage(config.local_storage.clone());
+        engine.indexed_db = config.indexed_db.clone();
         engine.set_device_pixel_ratio(config.view.scale);
         let view = config.view;
         let mut w = Worker {

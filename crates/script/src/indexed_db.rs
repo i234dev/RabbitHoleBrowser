@@ -1,0 +1,398 @@
+//! Origin-scoped IndexedDB coordination. Realm objects stay in the script
+//! host; only serialized store data and connection/transaction tickets are
+//! shared, including by the GUI's independent content threads.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use rabbithole_js::{JsResult, Realm, Value, V};
+
+use crate::env::with_env;
+use crate::host::{arg, arg_str, call_logged, root_value, state};
+
+type Ticket = u64;
+type Stores = BTreeMap<String, String>;
+
+#[derive(Clone, Debug, Default)]
+pub struct IndexedDbRegistry(Arc<Mutex<Registry>>);
+
+#[derive(Debug, Default)]
+struct Registry {
+    next: Ticket,
+    databases: BTreeMap<(String, String), Database>,
+    notices: BTreeMap<Ticket, Vec<Notice>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Committed {
+    version: u64,
+    stores: Stores,
+}
+
+#[derive(Debug, Default)]
+struct Database {
+    committed: Committed,
+    connections: BTreeMap<Ticket, Ticket>,
+    opens: VecDeque<OpenRequest>,
+    transactions: VecDeque<Transaction>,
+}
+
+#[derive(Debug)]
+struct Transaction {
+    id: Ticket,
+    owner: Ticket,
+    scope: BTreeSet<String>,
+    write: bool,
+    started: bool,
+}
+
+#[derive(Debug)]
+struct OpenRequest {
+    id: Ticket,
+    owner: Ticket,
+    version: Option<u64>,
+    deleting: bool,
+    awaiting: Option<BTreeSet<Ticket>>,
+    blocked: bool,
+    upgrade_connection: Option<Ticket>,
+}
+
+#[derive(Debug)]
+struct Notice {
+    name: String,
+    request: Ticket,
+    connection: Ticket,
+    old_version: u64,
+    new_version: Option<u64>,
+}
+
+pub(crate) struct Binding {
+    registry: IndexedDbRegistry,
+    owner: Ticket,
+    origin: String,
+    callback: Option<Value>,
+}
+
+impl Registry {
+    fn ticket(&mut self) -> Ticket {
+        self.next += 1;
+        self.next
+    }
+}
+
+impl IndexedDbRegistry {
+    pub fn usage(&self, origin: &str) -> usize {
+        let registry = self.0.lock().unwrap();
+        registry.databases.iter().filter(|((key, _), _)| key == origin)
+            .map(|((_, name), db)| {
+                if db.committed.version == 0 { return 0; }
+                db.committed.stores.iter().fold(name.len(), |bytes, (name, data)| {
+                    bytes.saturating_add(name.len()).saturating_add(data.len())
+                })
+            }).fold(0, usize::saturating_add)
+    }
+}
+
+impl Binding {
+    fn new() -> Self {
+        let (origin, registry) = with_env(|env| (env.security_origin(), env.indexed_db_registry()));
+        let registry = if origin == "null" { IndexedDbRegistry::default() } else { registry.unwrap_or_default() };
+        let owner = registry.0.lock().unwrap().ticket();
+        Self { registry, owner, origin, callback: None }
+    }
+
+    pub(crate) fn has_notice(&self) -> bool {
+        self.registry.0.lock().unwrap().notices.get(&self.owner).is_some_and(|notices| !notices.is_empty())
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        let mut registry = self.registry.0.lock().unwrap();
+        registry.notices.remove(&self.owner);
+        for ((origin, _), db) in &mut registry.databases {
+            if origin != &self.origin { continue; }
+            db.connections.retain(|_, owner| *owner != self.owner);
+            db.opens.retain(|request| request.owner != self.owner);
+            db.transactions.retain(|tx| tx.owner != self.owner);
+            if let Some(awaiting) = db.opens.front_mut().and_then(|op| op.awaiting.as_mut()) {
+                awaiting.retain(|connection| db.connections.contains_key(connection));
+            }
+        }
+        registry.databases.retain(|_, db| {
+            db.committed.version != 0 || !db.connections.is_empty()
+                || !db.opens.is_empty() || !db.transactions.is_empty()
+        });
+    }
+}
+
+pub(crate) fn listen(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let callback = arg(args, 0);
+    if !realm.is_callable(&callback) { return Err(realm.throw_type_error("Expected an IndexedDB callback")); }
+    let host = state();
+    // The binding is created only when the lazy IndexedDB globals are used.
+    if host.borrow().indexed_db.is_none() {
+        host.borrow_mut().indexed_db = Some(Binding::new());
+    }
+    if host.borrow().indexed_db.as_ref().is_some_and(|binding| binding.callback.is_none()) {
+        root_value(realm, &callback);
+        host.borrow_mut().indexed_db.as_mut().unwrap().callback = Some(callback);
+    }
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn deliver_notices(realm: &mut Realm) -> bool {
+    let host = state();
+    let (registry, owner, origin, callback) = {
+        let host = host.borrow();
+        let Some(binding) = &host.indexed_db else { return false; };
+        if !binding.has_notice() { return false; }
+        let Some(callback) = binding.callback.clone() else { return false; };
+        (binding.registry.clone(), binding.owner, binding.origin.clone(), callback)
+    };
+    let Some(notices) = registry.0.lock().unwrap().notices.remove(&owner) else { return false; };
+    for notice in notices {
+        realm.begin_task();
+        let args = [
+            number(notice.connection),
+            number(notice.old_version),
+            notice.new_version.map(number).unwrap_or(Value::Null),
+        ];
+        call_logged(realm, &callback, Value::Undefined, &args, "IndexedDB versionchange");
+        realm.begin_task();
+        realm.run_jobs();
+        let mut registry = registry.0.lock().unwrap();
+        if let Some(request) = registry.databases.get_mut(&(origin.clone(), notice.name))
+            .and_then(|db| db.opens.front_mut()).filter(|request| request.id == notice.request)
+        {
+            if let Some(awaiting) = &mut request.awaiting {
+                awaiting.remove(&notice.connection);
+            }
+        }
+    }
+    true
+}
+
+fn number(value: u64) -> Value {
+    Value::Number(value as f64)
+}
+
+fn array(realm: &mut Realm, value: &Value) -> JsResult<Vec<Value>> {
+    value.as_object().and_then(|id| realm.obj(id).array_elements().cloned())
+        .ok_or_else(|| realm.throw_type_error("Expected an IndexedDB array"))
+}
+
+fn scope(realm: &mut Realm, value: &Value) -> JsResult<BTreeSet<String>> {
+    array(realm, value)?.iter().map(|value| string(realm, value)).collect()
+}
+
+fn string(realm: &mut Realm, value: &Value) -> JsResult<String> {
+    match value.v() {
+        V::String(value) => Ok(value.to_rust_string()),
+        _ => Err(realm.throw_type_error("Expected a serialized IndexedDB string")),
+    }
+}
+
+fn stores(realm: &mut Realm, value: &Value) -> JsResult<Stores> {
+    let mut stores = Stores::new();
+    for pair in array(realm, value)? {
+        let pair = array(realm, &pair)?;
+        let [name, data] = pair.as_slice() else {
+            return Err(realm.throw_type_error("Invalid IndexedDB store record"));
+        };
+        stores.insert(string(realm, name)?, string(realm, data)?);
+    }
+    Ok(stores)
+}
+
+fn snapshot(realm: &mut Realm, committed: &Committed) -> Value {
+    let entries: Vec<_> = committed.stores.iter()
+        .map(|(key, value)| realm.new_array_value(vec![Value::str(key), Value::str(value)]))
+        .collect();
+    realm.new_array_value(entries)
+}
+
+enum ConnectionState {
+    Wait,
+    Blocked(u64, Option<u64>),
+    WrongVersion(u64),
+    Opened(Ticket, Committed),
+    Upgrading(Ticket, Committed, u64),
+    Deleted(u64),
+}
+
+fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticket, id: Ticket) -> ConnectionState {
+    let connection = registry.ticket();
+    let Some(db) = registry.databases.get_mut(key) else { return ConnectionState::Wait; };
+    let Some(op) = db.opens.front_mut().filter(|op| op.owner == owner && op.id == id) else {
+        return ConnectionState::Wait;
+    };
+    if op.upgrade_connection.is_some() { return ConnectionState::Wait; }
+    let old = db.committed.version;
+    let version = op.version.unwrap_or(old.max(1));
+    if !op.deleting && version < old {
+        db.opens.pop_front();
+        return ConnectionState::WrongVersion(old);
+    }
+    if !op.deleting && version == old {
+        db.connections.insert(connection, owner);
+        db.opens.pop_front();
+        return ConnectionState::Opened(connection, db.committed.clone());
+    }
+
+    let new_version = (!op.deleting).then_some(version);
+    if !db.connections.is_empty() {
+        if op.awaiting.is_none() {
+            op.awaiting = Some(db.connections.keys().copied().collect());
+            for (&connection, &target) in &db.connections {
+                registry.notices.entry(target).or_default().push(Notice {
+                    name: key.1.clone(), request: id, connection, old_version: old, new_version,
+                });
+            }
+        }
+        if op.awaiting.as_ref().is_some_and(|awaiting| awaiting.is_empty()) && !op.blocked {
+            op.blocked = true;
+            return ConnectionState::Blocked(old, new_version);
+        }
+        return ConnectionState::Wait;
+    }
+    if op.deleting {
+        db.committed = Committed::default();
+        db.opens.pop_front();
+        return ConnectionState::Deleted(old);
+    }
+    op.upgrade_connection = Some(connection);
+    db.connections.insert(connection, owner);
+    ConnectionState::Upgrading(connection, db.committed.clone(), version)
+}
+
+fn connection_reply(realm: &mut Realm, reply: ConnectionState) -> Value {
+    match reply {
+        ConnectionState::Wait => Value::Null,
+        ConnectionState::Blocked(old, new) => realm.new_array_value(vec![
+            Value::str("blocked"), number(old), new.map(number).unwrap_or(Value::Null),
+        ]),
+        ConnectionState::WrongVersion(old) => realm.new_array_value(vec![Value::str("version"), number(old)]),
+        ConnectionState::Deleted(old) => realm.new_array_value(vec![Value::str("deleted"), number(old)]),
+        ConnectionState::Opened(connection, committed) => {
+            let entries = snapshot(realm, &committed);
+            realm.new_array_value(vec![Value::str("opened"), number(connection), number(committed.version), entries])
+        }
+        ConnectionState::Upgrading(connection, committed, version) => {
+            let entries = snapshot(realm, &committed);
+            realm.new_array_value(vec![
+                Value::str("upgrade"), number(connection), number(committed.version), entries, number(version),
+            ])
+        }
+    }
+}
+
+fn start_transaction(db: &mut Database, owner: Ticket, ticket: Ticket) -> Option<Committed> {
+    let index = db.transactions.iter().position(|tx| tx.id == ticket && tx.owner == owner)?;
+    let tx = &db.transactions[index];
+    let earlier_conflicts = db.transactions.iter().take(index)
+        .any(|earlier| (tx.write || earlier.write) && !tx.scope.is_disjoint(&earlier.scope));
+    if earlier_conflicts { return None; }
+    let records = tx.scope.iter().filter_map(|name| db.committed.stores.get(name)
+        .map(|data| (name.clone(), data.clone()))).collect();
+    db.transactions[index].started = true;
+    Some(Committed { version: db.committed.version, stores: records })
+}
+
+pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let op = arg_str(realm, args, 0)?;
+    let name = arg_str(realm, args, 1)?;
+    let host = state();
+    let (registry, key, owner) = {
+        let host = host.borrow();
+        let Some(binding) = &host.indexed_db else { return Err(realm.throw_type_error("IndexedDB binding missing")); };
+        (binding.registry.clone(), (binding.origin.clone(), name), binding.owner)
+    };
+    let mut state = registry.0.lock().unwrap();
+    let ticket = match arg(args, 2).v() { V::Number(number) => number as Ticket, _ => 0 };
+    match op.as_str() {
+        "catalog" => {
+            let values = state.databases.iter().filter(|((origin, _), db)| origin == &key.0 && db.committed.version != 0)
+                .map(|((_, name), db)| realm.new_array_value(vec![Value::str(name), number(db.committed.version)]))
+                .collect();
+            Ok(realm.new_array_value(values))
+        }
+        "queueOpen" => {
+            let id = state.ticket();
+            let version = (ticket != 0).then_some(ticket);
+            let deleting = matches!(arg(args, 3).v(), V::Bool(true));
+            state.databases.entry(key).or_default().opens.push_back(OpenRequest {
+                id, owner, version, deleting, awaiting: None, blocked: false, upgrade_connection: None,
+            });
+            Ok(number(id))
+        }
+        "pollOpen" => Ok(connection_reply(realm, poll_connection(&mut state, &key, owner, ticket))),
+        "upgrade" => {
+            let V::Number(version) = arg(args, 3).v() else { return Err(realm.throw_type_error("Expected an IndexedDB version")); };
+            let version = version as u64;
+            let records = stores(realm, &arg(args, 4))?;
+            if let Some(db) = state.databases.get_mut(&key) {
+                if db.opens.front().is_some_and(|op| op.id == ticket && op.owner == owner && op.upgrade_connection.is_some()) {
+                    db.committed = Committed { version, stores: records };
+                    return Ok(Value::Bool(true));
+                }
+            }
+            Ok(Value::Bool(false))
+        }
+        "finishOpen" => {
+            if let Some(db) = state.databases.get_mut(&key) {
+                if db.opens.front().is_some_and(|op| op.id == ticket && op.owner == owner) {
+                    db.opens.pop_front();
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        "close" => {
+            if let Some(db) = state.databases.get_mut(&key) {
+                if db.connections.get(&ticket) == Some(&owner) {
+                    db.connections.remove(&ticket);
+                    if let Some(awaiting) = db.opens.front_mut().and_then(|op| op.awaiting.as_mut()) {
+                        awaiting.remove(&ticket);
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        "queueTx" => {
+            let tx_scope = scope(realm, &arg(args, 3))?;
+            let write = matches!(arg(args, 4).v(), V::Bool(true));
+            let id = state.ticket();
+            if let Some(db) = state.databases.get_mut(&key) {
+                if db.connections.get(&ticket) == Some(&owner) {
+                    db.transactions.push_back(Transaction { id, owner, scope: tx_scope, write, started: false });
+                    return Ok(number(id));
+                }
+            }
+            Ok(Value::Null)
+        }
+        "startTx" => {
+            let Some(committed) = state.databases.get_mut(&key).and_then(|db| start_transaction(db, owner, ticket))
+                else { return Ok(Value::Null); };
+            Ok(snapshot(realm, &committed))
+        }
+        "commitTx" => {
+            let records = stores(realm, &arg(args, 3))?;
+            if let Some(db) = state.databases.get_mut(&key) {
+                if let Some(tx) = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner && tx.started && tx.write) {
+                    if records.keys().eq(tx.scope.iter()) {
+                        db.committed.stores.extend(records);
+                        return Ok(Value::Bool(true));
+                    }
+                }
+            }
+            Ok(Value::Bool(false))
+        }
+        "finishTx" => {
+            if let Some(db) = state.databases.get_mut(&key) {
+                db.transactions.retain(|tx| tx.id != ticket || tx.owner != owner);
+            }
+            Ok(Value::Undefined)
+        }
+        _ => Err(realm.throw_type_error("Unknown IndexedDB operation")),
+    }
+}

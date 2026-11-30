@@ -10,6 +10,7 @@
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
     invoke: Reflect.apply, UniformFloats: Float32Array, UniformInts: Int32Array,
+    cloneCodec: g.__rhClone, stringify: JSON.stringify, parse: JSON.parse,
     uniformLength: getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length').get,
     truncateOffset: Math.trunc, finiteOffset: Number.isFinite,
   };

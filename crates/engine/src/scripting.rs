@@ -259,6 +259,9 @@ impl EngineEnv<'_> {
 }
 
 impl HostEnv for EngineEnv<'_> {
+    fn indexed_db_registry(&self) -> Option<rabbithole_script::IndexedDbRegistry> {
+        Some(self.engine.indexed_db.clone())
+    }
     fn service_worker_client(&self) -> Option<rabbithole_script::ServiceWorkerClient> { self.page.script.service_worker_client.clone() }
     fn service_worker_registry(&self) -> Option<rabbithole_script::ServiceWorkerRegistry> {
         Some(self.engine.service_workers.clone())
