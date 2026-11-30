@@ -2240,12 +2240,15 @@ impl Worker {
             "Tab" => self.focus_next(!shift),
             "Enter" => {
                 let Some(n) = self.focus else { return };
+                if let Some(out) = self.page.as_mut().and_then(|page| self.engine.button_enter_default(page, n, k.mods)) {
+                    self.apply_outcome(out);
+                    return;
+                }
                 let link = self.page.as_ref().and_then(|p| p.link_of(n));
                 if let Some(l) = link {
                     self.follow_link(l, ctrl);
                 } else if let Some(kind) = self.page.as_ref().map(|p| p.control_kind(n)) {
                     match kind {
-                        ControlKind::Submit => self.submit_form(n, Some(n)),
                         ControlKind::Checkbox | ControlKind::Radio => self.toggle_control_with_events(n),
                         ControlKind::Select => self.open_select_dropdown(n),
                         _ => {}
