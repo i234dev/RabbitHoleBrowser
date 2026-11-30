@@ -10,7 +10,8 @@
 use crate::host::*;
 use rabbithole_js::V;
 use rabbithole_dom::{BoundaryPoint, Document, DocumentWeak, IteratorPosition};
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use rabbithole_js::{JsResult, Realm, Value, CONFIGURABLE, ENUMERABLE};
 use std::cell::RefCell;
 
@@ -23,83 +24,179 @@ use std::cell::RefCell;
 /// document it doesn't have.
 pub(crate) type FreedSlots = std::rc::Rc<RefCell<Vec<(bool, u32, usize, Option<DocumentWeak>)>>>;
 
-/// A live boundary point owned by a JS handle.
-struct PointHandle {
+/// All wrappers of a live point have one owner. Its native slot can move
+/// when a detached boundary subtree is adopted into a different document.
+#[derive(Clone)]
+struct LivePoint(Rc<RefCell<PointOwner>>);
+
+struct PointOwner {
+    location: PointLocation,
+    shared_id: Option<u64>,
+}
+
+struct PointLocation {
+    auxiliary: Option<crate::AuxiliaryDocument>,
+    frame: u64,
     doc: u32,
     slot: usize,
     freed: FreedSlots,
-    identity: Option<DocumentWeak>,
+    identity: DocumentWeak,
 }
 
-// Only points which actually cross a same-origin frame boundary need a
-// shared owner. Both wrappers then see endpoint assignments as well as
-// character-data and tree mutations recorded in the document's slot.
-#[derive(Clone)]
-struct SharedPoint(Rc<RefCell<PointOwner>>);
+type PointsBySlot = HashMap<usize, Weak<RefCell<PointOwner>>>;
 
-struct PointOwner {
-    auxiliary: Option<crate::AuxiliaryDocument>,
-    frame: u64,
-    id: u64,
-    handle: PointHandle,
+thread_local! {
+    // Document identities are arena identities, independent of which realm's
+    // local number was used to address a document from a same-origin frame.
+    static POINT_OWNERS: RefCell<HashMap<DocumentWeak, PointsBySlot>> = RefCell::new(HashMap::new());
+}
+
+impl PointLocation {
+    fn new(doc: u32, slot: usize, identity: DocumentWeak) -> Self {
+        Self {
+            auxiliary: crate::AuxiliaryDocument::lookup(doc),
+            frame: crate::env::with_env(|env| env.frame_id()),
+            doc,
+            slot,
+            freed: freed_slots(),
+            identity,
+        }
+    }
+
+    fn local_doc(&self) -> Option<u32> {
+        if Rc::ptr_eq(&self.freed, &state().borrow().live_freed) {
+            return Some(self.doc);
+        }
+        if let Some(arena) = &self.auxiliary {
+            return Some(arena.local_id());
+        }
+        let target = if self.doc == 0 {
+            self.frame
+        } else {
+            u64::from(self.doc & !FRAME_DOC)
+        };
+        let here = crate::env::with_env(|env| env.frame_id());
+        if target == here {
+            Some(0)
+        } else if target < u64::from(FRAME_DOC) {
+            Some(FRAME_DOC | target as u32)
+        } else {
+            None
+        }
+    }
+
+    fn unregister(&self) {
+        let _ = POINT_OWNERS.try_with(|owners| {
+            let mut owners = owners.borrow_mut();
+            if let Some(slots) = owners.get_mut(&self.identity) {
+                slots.remove(&self.slot);
+                if slots.is_empty() {
+                    owners.remove(&self.identity);
+                }
+            }
+        });
+    }
 }
 
 impl Drop for PointOwner {
     fn drop(&mut self) {
-        if let Some(arena) = &self.auxiliary {
+        let location = &self.location;
+        location.unregister();
+        if let Some(arena) = &location.auxiliary {
             if let Ok(mut doc) = arena.0.try_borrow_mut() {
-                doc.remove_live_point(self.handle.slot);
-                self.handle.slot = RELEASED;
+                doc.remove_live_point(location.slot);
+                return;
             }
+        }
+        if let Ok(mut freed) = location.freed.try_borrow_mut() {
+            freed.push((false, location.doc, location.slot, Some(location.identity.clone())));
         }
     }
 }
 
-impl SharedPoint {
-    fn position(&self) -> Option<(u32,usize,BoundaryPoint)> {
+impl LivePoint {
+    fn new(doc: u32, slot: usize, identity: DocumentWeak) -> Self {
+        let point = Self(Rc::new(RefCell::new(PointOwner {
+            location: PointLocation::new(doc, slot, identity),
+            shared_id: None,
+        })));
+        point.register();
+        point
+    }
+
+    fn register(&self) {
         let owner = self.0.borrow();
-        let h = &owner.handle;
-        let here = crate::env::with_env(|env| env.frame_id());
-        let doc = if let Some(arena) = &owner.auxiliary { arena.local_id() }
-        else if owner.frame == here { h.doc } else {
-            let target = if h.doc == 0 { owner.frame }
-                else if h.doc & FRAME_DOC != 0 { u64::from(h.doc & !FRAME_DOC) }
-                else { return None };
-            if target == here { 0 } else if target < u64::from(FRAME_DOC) { FRAME_DOC | target as u32 } else { return None }
-        };
+        let location = &owner.location;
+        POINT_OWNERS.with(|owners| {
+            owners.borrow_mut().entry(location.identity.clone()).or_default()
+                .insert(location.slot, Rc::downgrade(&self.0));
+        });
+    }
+
+    fn position(&self) -> Option<(u32, usize, BoundaryPoint)> {
+        let owner = self.0.borrow();
+        let location = &owner.location;
+        let doc = location.local_doc()?;
         with_doc(doc, |d| {
-            if !h.identity.as_ref()?.is_for(d) { return None; }
-            Some((doc,h.slot,d.live_point(h.slot)?))
+            if !location.identity.is_for_live_points(d) {
+                return None;
+            }
+            Some((doc, location.slot, d.live_point(location.slot)?))
         })
     }
 
-    fn export(realm: &mut Realm, value: Value) -> Option<Self> {
-        let object = value.as_object()?;
-        if let Some(shared) = realm.host_data::<Self>(object) { return Some(shared.clone()); }
-        let handle = realm.host_data_mut::<PointHandle>(object)?;
-        if handle.slot == RELEASED { return None; }
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|n| n.checked_add(1)).ok()?;
-        let shared = Self(Rc::new(RefCell::new(PointOwner {
-            auxiliary: crate::AuxiliaryDocument::lookup(handle.doc),
-            frame: crate::env::with_env(|env| env.frame_id()), id,
-            handle: PointHandle { doc: handle.doc, slot: handle.slot, freed: handle.freed.clone(),
-                identity: Some(with_doc(handle.doc, |d| d.weak_identity())) },
-        })));
-        handle.slot = RELEASED;
-        realm.set_host_data(object,Box::new(shared.clone()));
-        Some(shared)
+    fn relocate(&self, from_doc: u32, to_doc: u32, point: BoundaryPoint) {
+        let (slot, identity) = with_doc(to_doc, |doc| (doc.add_live_point(point), doc.live_point_identity()));
+        {
+            let mut owner = self.0.borrow_mut();
+            let previous = &owner.location;
+            previous.unregister();
+            with_doc(from_doc, |doc| doc.remove_live_point(previous.slot));
+            owner.location = PointLocation::new(to_doc, slot, identity);
+        }
+        self.register();
     }
 
     fn wrapper(&self, realm: &mut Realm) -> Value {
         let object = realm.new_object_with_proto(Some(proto("__LiveBoundary")));
-        realm.set_host_data(object,Box::new(self.clone()));
+        realm.set_host_data(object, Box::new(self.clone()));
         Value::Object(object)
+    }
+
+    fn shared_id(&self) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        *self.0.borrow_mut().shared_id.get_or_insert_with(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Move points whose containers remain in the adopted subtree after removal
+/// steps. This applies to already-detached subtrees; removal from a parent
+/// takes attached points out of the subtree before adoption.
+pub(crate) fn adopt_live_points(moves: &[(NodeRef, NodeRef)]) {
+    let Some(&(from, to)) = moves.first() else { return };
+    let pending = with_doc(from.doc, |doc| {
+        if doc.live_points.is_empty() {
+            return Vec::new();
+        }
+        let identity = doc.live_point_identity();
+        POINT_OWNERS.with(|owners| {
+            let owners = owners.borrow();
+            let Some(slots) = owners.get(&identity) else { return Vec::new() };
+            let nodes: HashMap<_, _> = moves.iter().map(|(from, to)| (from.node, to.node)).collect();
+            slots.iter().filter_map(|(&slot, owner)| {
+                let point = doc.live_point(slot)?;
+                let node = *nodes.get(&point.node)?;
+                Some((LivePoint(owner.upgrade()?), BoundaryPoint { node, offset: point.offset }))
+            }).collect()
+        })
+    });
+    for (owner, point) in pending {
+        owner.relocate(from.doc, to.doc, point);
     }
 }
 
 #[derive(Clone)]
-pub struct SharedRange { start: SharedPoint, end: SharedPoint }
+pub struct SharedRange { start: LivePoint, end: LivePoint }
 
 impl PartialEq for SharedRange {
     fn eq(&self, other: &Self) -> bool {
@@ -112,7 +209,7 @@ impl std::fmt::Debug for SharedRange {
 }
 
 impl SharedRange {
-    fn key(&self) -> Value { Value::str(&self.start.0.borrow().id.to_string()) }
+    fn key(&self) -> Value { Value::str(&self.start.shared_id().to_string()) }
 
     pub(crate) fn export(realm: &mut Realm, range: Value) -> Option<Self> {
         let factory = state().borrow().factories.get("rangePoints")?.clone();
@@ -120,7 +217,10 @@ impl SharedRange {
         if !handles.is_object() { return None; }
         let a = realm.get_str(handles.clone(),"0").ok()?;
         let b = realm.get_str(handles,"1").ok()?;
-        let shared = Self { start: SharedPoint::export(realm,a)?, end: SharedPoint::export(realm,b)? };
+        let shared = Self {
+            start: realm.host_data::<LivePoint>(a.as_object()?)?.clone(),
+            end: realm.host_data::<LivePoint>(b.as_object()?)?.clone(),
+        };
         let factory = state().borrow().factories.get("sharedRange")?.clone();
         realm.call(factory,Value::Undefined,&[shared.key(),range]).ok()?;
         Some(shared)
@@ -142,20 +242,6 @@ struct IterHandle {
     freed: FreedSlots,
 }
 
-/// `slot` of a handle whose slot was already released.
-const RELEASED: usize = usize::MAX;
-
-impl Drop for PointHandle {
-    fn drop(&mut self) {
-        if self.slot == RELEASED {
-            return;
-        }
-        if let Ok(mut f) = self.freed.try_borrow_mut() {
-            f.push((false, self.doc, self.slot, self.identity.clone()));
-        }
-    }
-}
-
 impl Drop for IterHandle {
     fn drop(&mut self) {
         if let Ok(mut f) = self.freed.try_borrow_mut() {
@@ -173,7 +259,7 @@ fn purge() {
     let freed = std::mem::take(&mut *freed_slots().borrow_mut());
     for (iter, doc, slot, identity) in freed {
         with_doc(doc, |d| {
-            if identity.is_some_and(|id| !id.is_for(d)) { return; }
+            if identity.is_some_and(|id| !id.is_for_live_points(d)) { return; }
             if iter { d.remove_live_iterator(slot) } else { d.remove_live_point(slot) }
         });
     }
@@ -192,7 +278,7 @@ fn offset_arg(realm: &mut Realm, v: Value) -> JsResult<usize> {
 
 fn handle_obj(realm: &mut Realm, this: &Value) -> JsResult<rabbithole_js::ObjectId> {
     match this.v() {
-        V::Object(o) if realm.host_data::<PointHandle>(o).is_some() || realm.host_data::<SharedPoint>(o).is_some() || realm.host_data::<IterHandle>(o).is_some() => Ok(o),
+        V::Object(o) if realm.host_data::<LivePoint>(o).is_some() || realm.host_data::<IterHandle>(o).is_some() => Ok(o),
         _ => Err(realm.throw_type_error("Illegal invocation")),
     }
 }
@@ -215,23 +301,19 @@ fn live_boundary(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     purge();
     let n = node_arg(realm, &arg(args, 0))?;
     let offset = offset_arg(realm, arg(args, 1))?;
-    let slot = with_doc(n.doc, |d| d.add_live_point(BoundaryPoint { node: n.node, offset }));
-    let o = realm.new_object_with_proto(Some(proto("__LiveBoundary")));
-    realm.set_host_data(o, Box::new(PointHandle { doc: n.doc, slot, freed: freed_slots(), identity: None }));
-    Ok(Value::Object(o))
+    let (slot, identity) = with_doc(n.doc, |doc| {
+        (doc.add_live_point(BoundaryPoint { node: n.node, offset }), doc.live_point_identity())
+    });
+    Ok(LivePoint::new(n.doc, slot, identity).wrapper(realm))
 }
 
 fn point(realm: &mut Realm, this: &Value) -> JsResult<(rabbithole_js::ObjectId, u32, usize, BoundaryPoint)> {
     let o = handle_obj(realm, this)?;
-    if let Some(shared) = realm.host_data::<SharedPoint>(o) {
-        let position = shared.position();
-        return position.map(|(doc,slot,p)| (o,doc,slot,p)).ok_or_else(||
-            crate::misc::dom_exception(realm,"InvalidStateError","The range's document is unavailable."));
-    }
-    let Some(h) = realm.host_data::<PointHandle>(o) else { return Err(realm.throw_type_error("Illegal invocation")) };
-    let (doc, slot) = (h.doc, h.slot);
-    let p = with_doc(doc, |d| d.live_point(slot)).unwrap_or(BoundaryPoint { node: Document::ROOT, offset: 0 });
-    Ok((o, doc, slot, p))
+    let Some(handle) = realm.host_data::<LivePoint>(o) else {
+        return Err(realm.throw_type_error("Illegal invocation"));
+    };
+    handle.position().map(|(doc, slot, point)| (o, doc, slot, point)).ok_or_else(||
+        crate::misc::dom_exception(realm, "InvalidStateError", "The range's document is unavailable."))
 }
 
 fn boundary_node_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -242,24 +324,11 @@ fn boundary_node_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
 fn boundary_node_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let (o, doc, slot, p) = point(realm, &this)?;
     let n = node_arg(realm, &arg(args, 0))?;
+    let new_point = BoundaryPoint { node: n.node, offset: p.offset };
     if n.doc == doc {
-        with_doc(doc, |d| d.set_live_point(slot, BoundaryPoint { node: n.node, offset: p.offset }));
-    } else {
-        // Moving to another document: the slot moves to its arena.
-        with_doc(doc, |d| d.remove_live_point(slot));
-        let new_slot = with_doc(n.doc, |d| d.add_live_point(BoundaryPoint { node: n.node, offset: p.offset }));
-        if let Some(h) = realm.host_data_mut::<PointHandle>(o) {
-            // (The slot just released is not queued again.)
-            let freed = h.freed.clone();
-            let mut old = std::mem::replace(h, PointHandle { doc: n.doc, slot: new_slot, freed, identity: None });
-            old.slot = RELEASED;
-        } else if let Some(shared) = realm.host_data::<SharedPoint>(o) {
-            let mut owner = shared.0.borrow_mut();
-            owner.auxiliary = crate::AuxiliaryDocument::lookup(n.doc);
-            owner.frame = crate::env::with_env(|env| env.frame_id());
-            owner.handle.slot = RELEASED;
-            owner.handle = PointHandle { doc: n.doc, slot: new_slot, freed: freed_slots(), identity: Some(with_doc(n.doc, |d| d.weak_identity())) };
-        }
+        with_doc(doc, |doc| doc.set_live_point(slot, new_point));
+    } else if let Some(handle) = realm.host_data::<LivePoint>(o) {
+        handle.relocate(doc, n.doc, new_point);
     }
     Ok(Value::Undefined)
 }
@@ -330,9 +399,8 @@ fn iter_before_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
 
 /// A handle object owning an existing live point slot of document `doc`.
 fn adopt_point(realm: &mut Realm, doc: u32, slot: usize) -> Value {
-    let o = realm.new_object_with_proto(Some(proto("__LiveBoundary")));
-    realm.set_host_data(o, Box::new(PointHandle { doc, slot, freed: freed_slots(), identity: None }));
-    Value::Object(o)
+    let identity = with_doc(doc, |doc| doc.live_point_identity());
+    LivePoint::new(doc, slot, identity).wrapper(realm)
 }
 
 /// `selectionSync(document, knownGeneration)`: `null` when its selection

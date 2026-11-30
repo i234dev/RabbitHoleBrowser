@@ -547,6 +547,35 @@ fn streams_readable_writable_transform() {
 }
 
 #[test]
+fn live_ranges_follow_detached_adopted_nodes_and_subsequent_mutations() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const foreign = document.implementation.createHTMLDocument('');
+        const comment = document.createComment('abcd');
+        const range = document.createRange();
+        range.setStart(comment, 2);
+        range.setEnd(comment, 4);
+        foreign.body.appendChild(comment);
+        comment.insertData(0, '!');
+        console.log('moved', range.startContainer === comment, range.startOffset, range.endOffset);
+
+        comment.remove();
+        range.selectNodeContents(comment);
+        document.adoptNode(comment);
+        comment.deleteData(0, 1);
+        console.log('returned', range.endContainer === comment, range.endOffset, comment.ownerDocument === document);
+
+        document.body.appendChild(comment);
+        range.selectNodeContents(comment);
+        foreign.body.appendChild(comment);
+        console.log('attached', range.startContainer === document.body, range.endContainer === document.body, range.collapsed);
+        "#,
+    );
+    assert_eq!(out, ["moved true 3 5", "returned true 4 true", "attached true true true"]);
+}
+
+#[test]
 fn ranges_selection_traversal_and_xpath() {
     let out = logs_of(
         "<html><body><div id=a><p>one <b>two</b> three</p><p id=p2>four</p></div><ul><li>x</li><li>y</li><li class=last>z</li></ul></body></html>",
