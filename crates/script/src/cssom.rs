@@ -78,6 +78,10 @@ fn fmt_num(n: f32) -> String {
     }
 }
 
+fn canonical_property_name(name: String) -> String {
+    if name == "-webkit-filter" { "filter".into() } else { name }
+}
+
 /// `backgroundColor` → `background-color`; `cssFloat` → `float`;
 /// `webkitTransition` → `-webkit-transition`.
 pub(crate) fn camel_to_kebab(name: &str) -> String {
@@ -85,7 +89,7 @@ pub(crate) fn camel_to_kebab(name: &str) -> String {
         return "float".into();
     }
     if name.contains('-') {
-        return name.to_string();
+        return canonical_property_name(name.to_string());
     }
     let mut out = String::new();
     for c in name.chars() {
@@ -99,7 +103,7 @@ pub(crate) fn camel_to_kebab(name: &str) -> String {
     if out.starts_with("webkit-") {
         out.insert(0, '-');
     }
-    out
+    canonical_property_name(out)
 }
 
 pub(crate) fn kebab_to_camel(name: &str) -> String {
@@ -263,7 +267,7 @@ fn prop_name(s: &str) -> String {
     if s.starts_with("--") {
         s.to_string()
     } else {
-        s.to_ascii_lowercase()
+        canonical_property_name(s.to_ascii_lowercase())
     }
 }
 
@@ -550,7 +554,7 @@ fn parse_style_text(text: &str) -> DeclList {
             // are not serialized a second time on every parse.)
             let keeps = single_color_property(&d.name) && d.value.iter().any(|t| matches!(t, Token::Function(_)));
             let value = if keeps && keeps_source_text(&d.name, &tokens_to_css(&d.value)) { tokens_to_css(&d.value) } else { value };
-            list.push(d.name,value,d.important);
+            list.push(canonical_property_name(d.name),value,d.important);
         }
     }
     list

@@ -103,16 +103,20 @@
   ]);
   const cssWide = new Set(['initial','inherit','unset','revert','revert-layer','revert-rule']);
   const typedValue = (value) => /anchor(?:-size)?\(|--[\w-]+\(/i.test(value);
+  const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name;
   function appendDeclaration(list, name, value, important) {
+    name = canonicalPropertyName(name);
     const pair = pairedLonghands.has(name) && N.cssomExpandPlace(name,value);
     if (pair) list.push([pair[0],pair[1],important],[pair[2],pair[3],important]);
     else list.push([name,value,important]);
   }
   function dropDeclaration(list,name) {
+    name = canonicalPropertyName(name);
     const pair = pairedLonghands.get(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
   function declarationValue(list,name) {
+    name = canonicalPropertyName(name);
     function direct(k) {
       let last;
       for (let i=list.length-1; i>=0; i--) if (list[i][0]===k) {
