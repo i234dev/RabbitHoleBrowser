@@ -337,7 +337,7 @@ pub(crate) fn parser_construct_element(realm: &mut Realm, node: NodeId) {
     let n = NodeRef::main(node);
     let Some(def) = definition_for(n) else { return };
     let (parent, before) = with_doc(0, |doc| (doc.parent(node), doc.next_sibling(node)));
-    let el = construct_parser_token(realm, n, &def);
+    let el = construct_parser_token(realm, n, &def, false);
     let live_node = node_of(realm, &el).unwrap_or(n);
     if let Some(parent) = parent.filter(|_| live_node == n) {
         with_doc(0, |doc| {
@@ -350,7 +350,7 @@ pub(crate) fn parser_construct_element(realm: &mut Realm, node: NodeId) {
 }
 
 /// Construct a parser token before exposing its attributes or connection.
-fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &CeDefinition) -> Value {
+fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &CeDefinition, directly_construct: bool) -> Value {
     let attributes = with_doc(n.doc, |doc| {
         let attributes = doc.element(n.node).expect("parser custom element").attrs.clone();
         doc.detach(n.node);
@@ -360,7 +360,11 @@ fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &CeDefinition) -> 
         attributes
     });
     state().borrow_mut().throw_on_dynamic_markup += 1;
-    let el = crate::host::upgrade_custom_element(realm, n, def, true);
+    let el = if directly_construct {
+        crate::host::construct_autonomous_parser_element(realm, n, def)
+    } else {
+        crate::host::upgrade_custom_element(realm, n, def, true)
+    };
     let live_node = node_of(realm, &el).unwrap_or(n);
     for (name, value) in attributes {
         crate::element::set_attribute(realm, live_node, &name, Some(&value));
@@ -406,25 +410,31 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition)
                     next = Some(node);
                 }
             }
-            Some((parent, before, children))
+            // A retained wrapper or declarative shadow root already has
+            // observable identity in the snapshot. Upgrade it in place.
+            let directly_construct = def.extends.is_none()
+                && !host.wrappers.contains_key(&n)
+                && host.ce_constructing.is_empty()
+                && doc.shadow_root(n.node).is_none();
+            Some((parent, before, children, directly_construct))
         })
     };
-    let Some((parent, before, children)) = snapshot else { return false };
+    let Some((parent, before, children, directly_construct)) = snapshot else { return false };
     let previous_cursor = host.borrow_mut().parser_snapshot_cursor.replace(n.node);
 
-    let el = construct_parser_token(realm, n, def);
+    let el = construct_parser_token(realm, n, def, directly_construct);
     let live_node = node_of(realm, &el).unwrap_or(n);
-    if live_node == n {
+    if live_node == n || directly_construct && live_node.doc == n.doc {
         // A customized built-in constructor can insert itself elsewhere.
         // The parser still inserts the token at its original location.
-        node::remove_node(realm, n);
+        node::remove_node(realm, live_node);
         let inserted = with_doc(n.doc, |doc| {
             let before = before.filter(|&sibling| doc.parent(sibling) == Some(parent));
-            doc.insert_before(parent, n.node, before);
-            doc.parent(n.node) == Some(parent)
+            doc.insert_before(parent, live_node.node, before);
+            doc.parent(live_node.node) == Some(parent)
         });
         if inserted {
-            node::record_child_list(realm, NodeRef { doc: n.doc, node: parent }, vec![n], Vec::new());
+            node::record_child_list(realm, NodeRef { doc: n.doc, node: parent }, vec![live_node], Vec::new());
             drain_ce_reactions(realm);
         }
     }

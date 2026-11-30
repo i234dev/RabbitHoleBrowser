@@ -572,6 +572,41 @@ fn parser_constructor_tree_reads_stop_at_the_current_token() {
 }
 
 #[test]
+fn initial_html_parser_inserts_the_returned_autonomous_element() {
+    let (mut env, mut host) = setup("<script id=def></script><x-recursive></x-recursive><x-returned data-token=yes><i id=token-child></i></x-returned>");
+    host.set_current_script(env.doc.element_by_id("def"));
+    let out = run(&mut env, &mut host, r#"
+        let recurse = true, nested, outer;
+        class XRecursive extends HTMLElement {
+            constructor() {
+                if (recurse) { recurse = false; nested = new XRecursive(); }
+                super();
+                outer = this;
+            }
+        }
+        customElements.define('x-recursive', XRecursive);
+        console.log(document.querySelector('x-recursive') === outer, outer !== nested, nested.parentNode === null);
+        let original, returned;
+        class XReturned extends HTMLElement {
+            constructor() {
+                super();
+                if (!original) {
+                    original = this;
+                    returned = new XReturned();
+                    return returned;
+                }
+                this.attachShadow({mode: 'open'}).innerHTML = '<slot></slot>';
+            }
+        }
+        customElements.define('x-returned', XReturned);
+        console.log(document.querySelector('x-returned') === returned, original !== returned,
+            original.parentNode === null, returned.getAttribute('data-token'),
+            returned.firstChild === document.getElementById('token-child'), returned.shadowRoot.firstChild.localName);
+    "#);
+    assert_eq!(out, ["true true true", "true true true yes true slot"]);
+}
+
+#[test]
 fn customized_images_use_the_custom_element_construction_stack() {
     let (mut env, mut host) = setup("<div></div>");
     let out = run(&mut env, &mut host, r#"
