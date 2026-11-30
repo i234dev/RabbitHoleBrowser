@@ -31,6 +31,19 @@ fn page(e: &mut Engine, clip: &str) -> Page {
 }
 
 #[test]
+fn replaced_image_follows_its_rounded_content_edge() {
+    let mut e = engine(false);
+    let p = load(&mut e, r#"<!doctype html><style>
+        body { margin: 0 }
+        img { display: block; width: 80px; height: 80px; padding: 4px;
+              border: 4px solid transparent; border-top-left-radius: 36px }
+        </style><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'%3E%3Crect width='80' height='80' fill='green'/%3E%3C/svg%3E">"#);
+    assert_eq!(rgb(&e, &p, 9, 9), WHITE);
+    assert_eq!(rgb(&e, &p, 45, 9), GREEN);
+    assert_eq!(rgb(&e, &p, 86, 9), GREEN);
+}
+
+#[test]
 fn circle_clips_painting_and_hit_testing() {
     let mut e = engine(true);
     // Border box 240x140, center (120, 70), radius 40.
