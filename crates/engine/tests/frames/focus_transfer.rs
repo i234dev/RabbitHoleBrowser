@@ -3,7 +3,7 @@ use super::{engine, eval, load, settle};
 const HTML: &str = r#"
     <button id=outside>Outside</button>
     <iframe id=first srcdoc="<button id='a'>A</button><button id='d'>D</button>"></iframe>
-    <iframe id=second srcdoc="<button id='c'>C</button>"></iframe>
+    <iframe id=second srcdoc="<button id='c'>C</button><button id='e'>E</button>"></iframe>
 "#;
 
 const SETUP: &str = r#"
@@ -11,6 +11,7 @@ const SETUP: &str = r#"
     const first = document.getElementById('first'), second = document.getElementById('second');
     const one = first.contentDocument, two = second.contentDocument;
     const a = one.getElementById('a'), d = one.getElementById('d'), c = two.getElementById('c');
+    const e = two.getElementById('e');
     const docs = [document, one, two];
     const snapshot = () => docs.map(doc => {
         const node = doc.activeElement;
@@ -22,17 +23,19 @@ const SETUP: &str = r#"
             [window, 'top', window, ['blur', 'focus']],
             [first.contentWindow, 'first-window', first.contentWindow, ['blur', 'focus']],
             [second.contentWindow, 'second-window', second.contentWindow, ['blur', 'focus']],
-            ...[outside, first, second, a, d, c].map(node =>
+            ...[outside, first, second, a, d, c, e].map(node =>
                 [node, node.id, node.ownerDocument.defaultView, ['blur', 'focusout', 'focus', 'focusin']])
         ]) {
             for (const type of types) object.addEventListener(type, ev => {
                 if (ev.target !== object) return;
-                const elementDetails = object === owner || (
-                    ev.relatedTarget === null && ev.view === owner &&
-                    ev instanceof owner.FocusEvent && ev.composed);
+                const elementDetails = object === owner ||
+                    (ev.view === owner && ev instanceof owner.FocusEvent && ev.composed &&
+                    (ev.relatedTarget === null || ev.relatedTarget?.id));
                 const valid = elementDetails && ev.currentTarget === object &&
                     ev.isTrusted && !ev.cancelable && ev.bubbles === (type === 'focusout' || type === 'focusin');
-                trace.push(label + ':' + type + ':' + snapshot() + (valid ? '' : ':invalid'));
+                const related = ev.relatedTarget?.id;
+                trace.push(label + ':' + type + ':' + snapshot() +
+                    (related ? ':related-' + related : '') + (valid ? '' : ':invalid'));
             });
         }
     };
@@ -162,6 +165,17 @@ fn shared_frame_focus_transfer_preserves_context_during_outgoing_window_blur() {
         "outside:focusin:outside/1,body/0,body/1|second-window:focus:outside/1,body/0,body/1|",
         "c:focus:outside/1,body/0,c/1|c:focusin:outside/1,body/0,c/1|return:outside/1,body/0,c/1",
     ));
+    eval(&engine, &mut page, r#"
+        const keys = [];
+        for (const node of [outside, c]) {
+            for (const type of ['keydown', 'keyup']) {
+                node.addEventListener(type, ev => keys.push(node.id + ':' + ev.type + ':' + ev.key));
+            }
+        }
+    "#);
+    engine.key_input(&mut page, "x", "KeyX", true, Default::default());
+    engine.key_input(&mut page, "x", "KeyX", false, Default::default());
+    assert_eq!(eval(&engine, &mut page, "keys.join('|')"), "c:keydown:x|c:keyup:x");
 }
 
 #[test]
@@ -202,5 +216,75 @@ fn shared_frame_focus_transfer_stops_when_incoming_window_focus_removes_the_dest
         "a:blur:first/1,body/1,body/0|a:focusout:first/1,body/1,body/0|",
         "first-window:blur:second/1,body/0,body/1|second-window:focus:second/1,body/0,body/1|",
         "return:body/0,body/0,body/0:false:true",
+    ));
+}
+
+#[test]
+fn shared_frame_focus_transfer_resumes_the_incoming_documents_element_transition() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, HTML);
+    eval(&engine, &mut page, SETUP);
+    assert_eq!(eval(&engine, &mut page, r#"
+        a.focus();
+        listen();
+        second.contentWindow.addEventListener('focus', () => e.focus(), {once: true});
+        c.focus();
+        trace.push('return:' + snapshot());
+        trace.join('|')
+    "#), concat!(
+        "a:blur:first/1,body/1,body/0|a:focusout:first/1,body/1,body/0|",
+        "first-window:blur:second/1,body/0,body/1|second-window:focus:second/1,body/0,body/1|",
+        "e:focus:second/1,body/0,e/1|e:focusin:second/1,body/0,e/1|",
+        "e:blur:second/1,body/0,body/1:related-c|e:focusout:second/1,body/0,body/1:related-c|",
+        "c:focus:second/1,body/0,c/1:related-e|c:focusin:second/1,body/0,c/1:related-e|",
+        "return:second/1,body/0,c/1",
+    ));
+}
+
+#[test]
+fn shared_frame_focus_transfer_skips_entry_focused_by_the_incoming_window_listener() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, HTML);
+    eval(&engine, &mut page, SETUP);
+    assert_eq!(eval(&engine, &mut page, r#"
+        a.focus();
+        listen();
+        second.contentWindow.addEventListener('focus', () => {
+            c.focus();
+            trace.push('window-listener-return:' + snapshot());
+        }, {once: true});
+        c.focus();
+        trace.push('return:' + snapshot());
+        trace.join('|')
+    "#), concat!(
+        "a:blur:first/1,body/1,body/0|a:focusout:first/1,body/1,body/0|",
+        "first-window:blur:second/1,body/0,body/1|second-window:focus:second/1,body/0,body/1|",
+        "c:focus:second/1,body/0,c/1|c:focusin:second/1,body/0,c/1|",
+        "window-listener-return:second/1,body/0,c/1|return:second/1,body/0,c/1",
+    ));
+}
+
+#[test]
+fn shared_frame_focus_transfer_skips_outgoing_events_after_removing_the_outgoing_frame() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, HTML);
+    eval(&engine, &mut page, SETUP);
+    assert_eq!(eval(&engine, &mut page, r#"
+        a.focus();
+        listen();
+        a.addEventListener('blur', () => {
+            first.remove();
+            trace.push('removed:' + snapshot() + ':' + first.isConnected);
+        }, {once: true});
+        c.focus();
+        trace.push('return:' + snapshot());
+        trace.join('|')
+    "#), concat!(
+        "a:blur:first/1,body/1,body/0|removed:body/0,body/0,body/0:false|",
+        "second-window:focus:second/1,body/0,body/1|",
+        "c:focus:second/1,body/0,c/1|c:focusin:second/1,body/0,c/1|return:second/1,body/0,c/1",
     ));
 }
