@@ -83,26 +83,34 @@ fn node_list_from_values(realm: &mut Realm, values: Vec<Value>) -> Value {
     Value::Object(arr)
 }
 
-/// `length` of NodeList / HTMLCollection. Collections are arrays whose own
-/// `length` shadows this accessor; the accessor exists on the prototypes
-/// so scripts can read its descriptor (and call it on a collection).
+struct HtmlCollectionLength(usize);
+
+/// `length` of NodeList / HTMLCollection. Array-backed lists and the
+/// ordinary objects used by native HTMLCollection share this accessor.
 fn collection_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    match this.v() {
-        V::Object(o) => match realm.obj(o).kind {
-            rabbithole_js::ObjectKind::Array { length, .. } => Ok(Value::Number(length as f64)),
-            _ => Err(realm.throw_type_error("Illegal invocation")),
-        },
-        _ => Err(realm.throw_type_error("Illegal invocation")),
+    let Some(object) = this.as_object() else {
+        return Err(realm.throw_type_error("Illegal invocation"));
+    };
+    if let rabbithole_js::ObjectKind::Array { length, .. } = realm.obj(object).kind {
+        return Ok(Value::Number(length as f64));
     }
+    if let Some(length) = realm.host_data::<HtmlCollectionLength>(object) {
+        return Ok(Value::Number(length.0 as f64));
+    }
+    Err(realm.throw_type_error("Illegal invocation"))
 }
 
 pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
     let values: Vec<Value> = nodes.iter().map(|n| wrap(realm, *n)).collect();
-    let arr = realm.new_array(values.clone());
     let p = proto("HTMLCollection");
-    realm.obj_mut(arr).set_proto(Some(p));
+    // An HTMLCollection is a platform object with a prototype accessor,
+    // so its length is not subject to Array's non-configurable own slot.
+    let collection = realm.new_object_with_proto(Some(p));
+    realm.set_host_data(collection, Box::new(HtmlCollectionLength(values.len())));
     // Named access by id / name.
-    for (n, v) in nodes.iter().zip(values.iter()) {
+    for (index, (n, v)) in nodes.iter().zip(values.iter()).enumerate() {
+        let key = rabbithole_js::PropertyKey::index(index as u32);
+        realm.define_property(collection, key, v.clone(), rabbithole_js::ALL);
         let names = with_doc(n.doc, |doc| {
             let mut out = Vec::new();
             if let Some(id) = doc.attr(n.node, "id") {
@@ -114,12 +122,13 @@ pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
             out
         });
         for name in names {
-            if !name.is_empty() && name.parse::<u32>().is_err() && !realm.obj(arr).props.contains(&rabbithole_js::PropertyKey::str(&name)) {
-                realm.define_property(arr, name.as_str(), v.clone(), HIDDEN);
+            if !name.is_empty() && name != "length" && name.parse::<u32>().is_err()
+                && !realm.obj(collection).props.contains(&rabbithole_js::PropertyKey::str(&name)) {
+                realm.define_property(collection, name.as_str(), v.clone(), HIDDEN);
             }
         }
     }
-    Value::Object(arr)
+    Value::Object(collection)
 }
 
 /// Parse a selector list (SyntaxError DOMException on failure).
