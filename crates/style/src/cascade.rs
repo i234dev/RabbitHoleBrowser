@@ -1115,6 +1115,10 @@ fn track_current_color(style: &mut ComputedStyle, parent: &ComputedStyle, prop: 
     } else {
         None
     };
+    set_current_color_dependency(style, prop, dep);
+}
+
+fn set_current_color_dependency(style: &mut ComputedStyle, prop: &'static str, dep: Option<Rc<[Token]>>) {
     let had = style.current_color_deps.as_ref().is_some_and(|d| d.iter().any(|(n, _)| *n == prop));
     if dep.is_none() && !had {
         return;
@@ -3108,6 +3112,21 @@ fn parse_edges<'a, T: Copy>(comps: &[&'a [Token]], f: impl Fn(&'a [Token]) -> Op
 }
 
 const BORDER_COLORS: [&str; 4] = ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"];
+
+/// Write an interpolated width while preserving the used width contract.
+pub fn apply_animated_border_width(style: &mut ComputedStyle, side: usize, width: f32) {
+    set_side(&mut style.computed_border_width, side, width);
+    let used = if style.border_style.as_array()[side].is_visible() { width } else { 0.0 };
+    set_side(&mut style.border_width, side, used);
+}
+
+/// The result of interpolation is an absolute color, including when the
+/// underlying declaration used the current color.
+pub fn apply_animated_border_color(style: &mut ComputedStyle, side: usize, color: Color) {
+    set_side(&mut style.border_color, side, color);
+    set_side(&mut style.border_color_is_current, side, false);
+    set_current_color_dependency(style, BORDER_COLORS[side], None);
+}
 
 fn border_color_sides(name: &str) -> &'static [usize] {
     match name {

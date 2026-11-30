@@ -550,6 +550,17 @@ fn snap_line_width(w: f32) -> f32 {
     }
 }
 
+fn border_side(p: Prop) -> usize {
+    use Prop::*;
+    match p {
+        BorderTopWidth | BorderTopColor => 0,
+        BorderRightWidth | BorderRightColor => 1,
+        BorderBottomWidth | BorderBottomColor => 2,
+        BorderLeftWidth | BorderLeftColor => 3,
+        _ => unreachable!(),
+    }
+}
+
 fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
     use Prop::*;
     match (p, v) {
@@ -633,14 +644,12 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.background_color = c.to_gfx();
             s.background_color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
         }
-        (BorderTopColor, Val::Cw(c)) => s.border_color.top = c.to_gfx(),
-        (BorderRightColor, Val::Cw(c)) => s.border_color.right = c.to_gfx(),
-        (BorderBottomColor, Val::Cw(c)) => s.border_color.bottom = c.to_gfx(),
-        (BorderLeftColor, Val::Cw(c)) => s.border_color.left = c.to_gfx(),
-        (BorderTopColor, Val::C(c)) => s.border_color.top = *c,
-        (BorderRightColor, Val::C(c)) => s.border_color.right = *c,
-        (BorderBottomColor, Val::C(c)) => s.border_color.bottom = *c,
-        (BorderLeftColor, Val::C(c)) => s.border_color.left = *c,
+        (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::Cw(c)) => {
+            rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), c.to_gfx());
+        }
+        (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::C(c)) => {
+            rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), *c);
+        }
         (Width, Val::L(l)) => s.width = *l,
         (Height, Val::L(l)) => s.height = *l,
         (MinWidth, Val::L(l)) => s.min_width = *l,
@@ -712,10 +721,9 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 s.transform3d_mut().perspective = d;
             }
         }
-        (BorderTopWidth, Val::F(w)) => s.border_width.top = if s.border_style.top.is_visible() { snap_line_width(*w) } else { 0.0 },
-        (BorderRightWidth, Val::F(w)) => s.border_width.right = if s.border_style.right.is_visible() { snap_line_width(*w) } else { 0.0 },
-        (BorderBottomWidth, Val::F(w)) => s.border_width.bottom = if s.border_style.bottom.is_visible() { snap_line_width(*w) } else { 0.0 },
-        (BorderLeftWidth, Val::F(w)) => s.border_width.left = if s.border_style.left.is_visible() { snap_line_width(*w) } else { 0.0 },
+        (BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth, Val::F(w)) => {
+            rabbithole_style::cascade::apply_animated_border_width(s, border_side(p), snap_line_width(*w));
+        }
         (OutlineWidth, Val::F(w)) => s.outline_width = snap_line_width(*w),
         (BoxShadow, Val::Sh(v)) => s.box_shadow = v.clone(),
         (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
