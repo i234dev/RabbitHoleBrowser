@@ -238,7 +238,9 @@ fn subdivision_region(id: &LocaleId, key: &str) -> Option<String> {
         !(1..=4).contains(&suffix.len()) || !suffix.iter().all(u8::is_ascii_alphanumeric) {
         return None;
     }
-    let mut tag = LocaleId { language: "und".into(), region: Some(value[..prefix].to_string()), ..LocaleId::default() };
+    let mut tag = LocaleId::default();
+    tag.language = "und".into();
+    tag.region = Some(value[..prefix].to_string());
     locale_id::canonicalize_id(&mut tag);
     tag.region
 }
