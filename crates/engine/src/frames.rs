@@ -17,7 +17,7 @@ use crate::{Engine, Loaded, Page, Viewport};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Image, Rect};
 use rabbithole_layout::LayoutBox;
-use rabbithole_net::{Request, Url};
+use rabbithole_net::{ReferrerPolicy, Request, Url};
 use rabbithole_script::EventInit;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,6 +129,13 @@ pub enum FrameSource {
     Srcdoc(String),
 }
 
+struct LazyFrameNavigation {
+    /// The author-supplied attribute, before URL resolution.
+    src: Option<String>,
+    base: Url,
+    referrer_policy: ReferrerPolicy,
+}
+
 /// One `<iframe>` of a page and the document inside it.
 pub struct ChildFrame {
     /// The iframe element in the owner's document.
@@ -147,6 +154,7 @@ pub struct ChildFrame {
     stale: bool,
     /// This navigation was initiated with `loading=lazy` and does not delay its owner.
     lazy_load: bool,
+    lazy_navigation: Option<LazyFrameNavigation>,
     /// Content box size (CSS px) the child is laid out for.
     pub size: (f32, f32),
     /// The owner (an `<object>` showing an SVG image) paints its image:
@@ -167,6 +175,15 @@ impl ChildFrame {
     fn needs_load(&self) -> bool {
         (self.page.is_none() || self.stale) && self.pending.is_none()
     }
+
+    fn same_source(&self, source: &FrameSource, src: Option<&str>) -> bool {
+        self.source == *source || self.lazy_navigation.as_ref().is_some_and(|navigation| {
+            match (&self.source, source) {
+                (FrameSource::Srcdoc(_), _) | (_, FrameSource::Srcdoc(_)) => false,
+                _ => navigation.src.as_deref() == src,
+            }
+        })
+    }
 }
 
 /// Child frames of a page.
@@ -186,6 +203,7 @@ struct FrameScan {
     doc: rabbithole_dom::DocumentWeak,
     epoch: u64,
     base: Url,
+    fallback_base: Url,
     scripting: bool,
     nodes: Vec<NodeId>,
     sources: Vec<FrameSource>,
@@ -596,7 +614,8 @@ impl Engine {
 
     pub(crate) fn sync_frames(&self, page: &mut Page) {
         let epoch = page.doc.epoch();
-        let fresh = page.frames.scan.as_ref().is_some_and(|s| s.epoch == epoch && s.scripting == self.scripting && s.doc.is_for(&page.doc) && s.base == page.base_url);
+        let fallback = frame_fallback_base(page);
+        let fresh = page.frames.scan.as_ref().is_some_and(|s| s.epoch == epoch && s.scripting == self.scripting && s.doc.is_for(&page.doc) && &s.fallback_base == fallback);
         if !fresh {
             let nodes: Vec<NodeId> = if page.frame_depth >= MAX_DEPTH {
                 Vec::new()
@@ -614,14 +633,17 @@ impl Engine {
                     .take(MAX_FRAMES_PER_PAGE)
                     .collect()
             };
-            let sources = nodes.iter().map(|&n| frame_source(page, n)).collect();
-            page.frames.scan = Some(FrameScan { doc: page.doc.weak_identity(), epoch, base: page.base_url.clone(), scripting: self.scripting, nodes, sources });
+            let base = if nodes.is_empty() { fallback.clone() } else { frame_document_base(page) };
+            let sources = nodes.iter().map(|&n| frame_source(&page.doc, n, &base)).collect();
+            page.frames.scan = Some(FrameScan { doc: page.doc.weak_identity(), epoch, base, fallback_base: fallback.clone(), scripting: self.scripting, nodes, sources });
         }
         let repeated_srcdoc = std::mem::take(&mut page.doc.pending_srcdoc);
+        let changed_src = std::mem::take(&mut page.doc.pending_iframe_src);
         let scan = page.frames.scan.as_ref().expect("frame scan");
         if scan.nodes.is_empty() && page.frames.children.is_empty() {
             return;
         }
+        let base = scan.base.clone();
         let iframes = scan.nodes.clone();
         let sources = scan.sources.clone();
         let mut reg = self.frames.borrow_mut();
@@ -637,7 +659,9 @@ impl Engine {
         let mut changed = before != page.frames.children.len();
         for (&node, source) in iframes.iter().zip(sources) {
             match page.frames.children.iter_mut().find(|c| c.node == node) {
-                Some(c) if c.source == source && !repeated_srcdoc.contains(&node) => {}
+                Some(c) if c.same_source(&source, page.doc.attr(node, "src"))
+                    && !repeated_srcdoc.contains(&node)
+                    && !(c.lazy_navigation.is_some() && changed_src.contains(&node)) => {}
                 Some(c) => {
                     // `src` changed: navigate the frame. The current
                     // document stays until the new one arrives (scripts
@@ -648,6 +672,7 @@ impl Engine {
                     c.pending = None;
                     c.stale = true;
                     c.lazy_load = false;
+                    c.lazy_navigation = None;
                     if let Some(p) = c.page.as_mut() {
                         p.script.frame_load_pending = false;
                         p.script.frame_initial_load_pending = false;
@@ -656,7 +681,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
                     changed = true;
                 }
             }
@@ -726,6 +751,14 @@ impl Engine {
             }
             if c.needs_load() {
                 c.lazy_load |= lazy;
+                let referrer_policy = page.doc.attr(node, "referrerpolicy").and_then(ReferrerPolicy::parse).unwrap_or(page.referrer_policy);
+                if lazy && c.lazy_navigation.is_none() {
+                    c.lazy_navigation = Some(LazyFrameNavigation {
+                        src: page.doc.attr(node, "src").map(str::to_owned),
+                        base: base.clone(),
+                        referrer_policy,
+                    });
+                }
                 if defer {
                     c.stale = true;
                     if c.page.is_none() {
@@ -744,11 +777,12 @@ impl Engine {
                 match c.source.clone() {
                     FrameSource::Blank => {
                         let url = Url::parse("about:blank").expect("about:blank");
-                        let _ = tx.send(Ok(Loaded::Page(loader.load_html("<!doctype html><html><head></head><body></body></html>", url, vp))));
+                        let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
+                        let _ = tx.send(Ok(Loaded::Page(loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", url, fallback_base, vp))));
                     }
                     FrameSource::Srcdoc(html) => {
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
-                        let base = page.base_url.clone();
+                        let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
                         std::thread::spawn(move || {
                             let l = loader.load_srcdoc(&html, url, base, vp);
                             let _ = tx.send(Ok(Loaded::Page(l)));
@@ -775,7 +809,8 @@ impl Engine {
                         });
                     }
                     FrameSource::Url(url) => {
-                        let req = Request::get(url).with_referer(page.url.clone());
+                        let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
+                        let req = Request::get(url).with_referer(page.url.clone()).with_referrer_policy(policy);
                         std::thread::spawn(move || {
                             let _ = tx.send(loader.load_request(&req, vp).map_err(|e| e.to_string()));
                         });
@@ -800,7 +835,9 @@ impl Engine {
         let id = existing.map(|i| page.frames.children[i].id).unwrap_or_else(new_frame_id);
         let size = page.frame_content_rect(node).map(|r| (r.w, r.h)).unwrap_or_else(|| attr_size(&page.doc, node));
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
-        let loaded = self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp);
+        let fallback_base = frame_document_base(page);
+        let blank = Url::parse("about:blank").expect("about:blank");
+        let loaded = self.loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled }));
@@ -809,7 +846,7 @@ impl Engine {
         // Keep the initial document available synchronously and queue its
         // load. The no-src insertion steps can deliver it synchronously;
         // document.open() replaces it with the new parser's load instead.
-        child.script.frame_initial_load_pending = frame_source(page, node) == FrameSource::Blank;
+        child.script.frame_initial_load_pending = frame_source(&page.doc, node, &fallback_base) == FrameSource::Blank;
         {
             let mut reg = self.frames.borrow_mut();
             let e = reg.entries.entry(id).or_default();
@@ -829,7 +866,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
         Some(id)
     }
 
@@ -1558,19 +1595,34 @@ fn frame_scripts_disabled(inherited: bool, doc: &Document, node: NodeId) -> bool
     }))
 }
 
-fn frame_source(page: &Page, node: NodeId) -> FrameSource {
-    if page.doc.is_element(node, "iframe") {
-        if let Some(s) = page.doc.attr(node, "srcdoc") { return FrameSource::Srcdoc(s.to_string()); }
+fn frame_fallback_base(page: &Page) -> &Url {
+    if page.url.scheme == "about" { &page.base_url } else { &page.url }
+}
+
+fn frame_document_base(page: &Page) -> Url {
+    let fallback = frame_fallback_base(page);
+    let base = page.doc.head().and_then(|head| {
+        page.doc.children(head).find(|&node| page.doc.is_element(node, "base") && page.doc.attr(node, "href").is_some())
+    });
+    base.and_then(|node| page.doc.attr(node, "href"))
+        .and_then(|href| fallback.join(href.trim()))
+        .filter(|url| !matches!(url.scheme.as_str(), "data" | "javascript"))
+        .unwrap_or_else(|| fallback.clone())
+}
+
+fn frame_source(doc: &Document, node: NodeId, base: &Url) -> FrameSource {
+    if doc.is_element(node, "iframe") {
+        if let Some(s) = doc.attr(node, "srcdoc") { return FrameSource::Srcdoc(s.to_string()); }
     }
     // (An `<object>` showing a document names it with `data`.)
-    let src = page.doc.attr(node, if page.doc.is_element(node, "object") { "data" } else { "src" }).map(str::trim).unwrap_or("");
+    let src = doc.attr(node, if doc.is_element(node, "object") { "data" } else { "src" }).map(str::trim).unwrap_or("");
     if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
         return FrameSource::Blank;
     }
     if src.len() >= 11 && src[..11].eq_ignore_ascii_case("javascript:") {
         return FrameSource::Blank;
     }
-    match page.resolve(src) {
+    match base.join(src) {
         Some(u) if matches!(u.scheme.as_str(), "http" | "https" | "data" | "file" | "about" | "blob") => FrameSource::Url(u),
         _ => FrameSource::Blank,
     }
