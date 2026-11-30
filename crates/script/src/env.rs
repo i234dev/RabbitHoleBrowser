@@ -284,6 +284,8 @@ pub trait HostEnv {
     }
     /// Navigate frame `id` (`frame.location = url`).
     fn navigate_frame(&mut self, _id: u64, _url: &str) {}
+    /// Reload the active document of frame `id`.
+    fn reload_frame(&mut self, id: u64, url: &str) { self.navigate_frame(id, url); }
     /// The frame an `<iframe>` element of this document hosts.
     fn frame_of_element(&self, _node: NodeId) -> Option<u64> {
         None

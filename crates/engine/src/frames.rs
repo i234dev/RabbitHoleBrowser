@@ -12,7 +12,7 @@
 //!   `top`, `frames[i]`, `iframe.contentWindow`) and talk across realms
 //!   with `postMessage`, which the engine routes after script activity.
 
-use crate::scripting::{EngineEnv, ScriptOutcome};
+use crate::scripting::{EngineEnv, PendingNavigation, ScriptOutcome};
 use crate::{Engine, Loaded, Page, Viewport};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Image, Rect};
@@ -425,13 +425,29 @@ struct FrameEntry {
     name: Option<String>,
 }
 
+#[derive(Clone)]
+pub(crate) enum FrameNavigation {
+    Navigate(Url),
+    ReloadSrcdoc(Url),
+}
+
+impl From<PendingNavigation> for FrameNavigation {
+    fn from(nav: PendingNavigation) -> Self {
+        if nav.reload_srcdoc {
+            Self::ReloadSrcdoc(nav.request.url)
+        } else {
+            Self::Navigate(nav.request.url)
+        }
+    }
+}
+
 /// The frame tree of every page of an engine (what scripts can see of
 /// other frames), plus queued cross-frame messages and navigations.
 #[derive(Default)]
 pub struct FrameRegistry {
     entries: HashMap<u64, FrameEntry>,
     pub(crate) outbox: Vec<FrameMessage>,
-    pub(crate) navigations: Vec<(u64, Url)>,
+    pub(crate) navigations: Vec<(u64, FrameNavigation)>,
     pub(crate) storage: Vec<StorageNotice>,
 }
 
@@ -1550,7 +1566,7 @@ impl Engine {
         frame.page = Some(Box::new(child));
         page.frames.children[i].dirty = true;
         if let Some(nav) = nav {
-            self.navigate_frame_request(page, node, nav.request);
+            self.apply_frame_navigation(page, node, nav);
         }
         // Nested eager frames may still delay this document's window load.
         // (A script-only document's owner fires `load` for its image.)
@@ -1579,14 +1595,48 @@ impl Engine {
         out.new_windows.extend(o.new_windows);
         out.dialogs.extend(o.dialogs);
         if let Some(nav) = o.navigation {
+            self.apply_frame_navigation(page, node, nav);
+        }
+    }
+
+    fn apply_frame_navigation(&self, page: &mut Page, node: NodeId, nav: PendingNavigation) {
+        if nav.reload_srcdoc {
+            self.reload_frame_srcdoc(page, node, nav.request.url);
+        } else {
             self.navigate_frame_request(page, node, nav.request);
         }
     }
 
+    fn navigate_frame_action(&self, page: &mut Page, node: NodeId, navigation: FrameNavigation) {
+        match navigation {
+            FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url),
+            FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
+        }
+    }
+
+    fn reload_frame_srcdoc(&self, page: &mut Page, node: NodeId, url: Url) {
+        let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
+        let Some(frame) = page.frame_mut(node) else { return };
+        let Some(srcdoc) = frame.page.as_ref().and_then(|child| child.srcdoc.clone()) else { return };
+        let mut loader = self.loader.clone();
+        loader.defer_scripts = false;
+        loader.xml_documents = true;
+        loader.load_scripts &= !scripts_disabled;
+        let viewport = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
+        frame.stale = false;
+        // Parse the committed inline resource again. The owner could have
+        // since changed its base or started a different attribute navigation.
+        frame.start_load(self, move |_| {
+            FrameFetch::document(fetch_frame_document(move || {
+                Ok(Loaded::Page(loader.load_srcdoc(&srcdoc.html, url, srcdoc.fallback_base.clone(), viewport)))
+            }))
+        });
+    }
+
     /// Apply a navigation before frame synchronization can install the
     /// request it supersedes, or before a later `src` change overtakes it.
-    pub(crate) fn replace_pending_frame_navigation(&self, page: &mut Page, id: u64, url: &Url) -> bool {
-        if url.scheme == "javascript" { return false; }
+    pub(crate) fn replace_pending_frame_navigation(&self, page: &mut Page, id: u64, navigation: &FrameNavigation) -> bool {
+        if matches!(navigation, FrameNavigation::Navigate(url) if url.scheme == "javascript") { return false; }
         let Some(i) = page.frames.children.iter().position(|c| c.id == id) else { return false };
         let c = &page.frames.children[i];
         let node = c.node;
@@ -1597,7 +1647,7 @@ impl Engine {
             }
         }
         self.preserve_replaced_frame_source(page, i);
-        self.navigate_frame_node(page, node, url.clone());
+        self.navigate_frame_action(page, node, navigation.clone());
         true
     }
 
@@ -1685,8 +1735,8 @@ impl Engine {
                 let o = storage_in_tree(self, page, n);
                 out.merge(o);
             }
-            for (id, url) in navs {
-                navigate_in_tree(self, page, id, url);
+            for (id, navigation) in navs {
+                navigate_in_tree(self, page, id, navigation);
             }
             for m in msgs {
                 if let Some(o) = deliver_in_tree(self, page, &m) {
@@ -1860,7 +1910,7 @@ impl Engine {
         out.new_windows = std::mem::take(&mut o.new_windows);
         out.dialogs = std::mem::take(&mut o.dialogs);
         if let Some(nav) = nav {
-            self.navigate_frame_node(page, node, nav.request.url);
+            self.navigate_frame_action(page, node, nav.into());
         }
         c_dirty_paint(self, page);
         out.relayout = true;
@@ -2073,7 +2123,7 @@ fn storage_in_tree(engine: &Engine, page: &mut Page, n: &StorageNotice) -> Scrip
             }
             // A handler navigating its own document navigates that frame.
             if let Some(nav) = o.navigation.take() {
-                engine.navigate_frame_node(page, node, nav.request.url);
+                engine.navigate_frame_action(page, node, nav.into());
             }
             out.merge(o);
         }
@@ -2111,7 +2161,7 @@ fn deliver_in_tree(engine: &Engine, page: &mut Page, m: &FrameMessage) -> Option
                 if id == m.to {
                     if let Some(nav) = navigation {
                         let node = frame.node;
-                        engine.navigate_frame_node(page, node, nav.request.url);
+                        engine.navigate_frame_action(page, node, nav.into());
                     }
                 }
             }
@@ -2123,14 +2173,14 @@ fn deliver_in_tree(engine: &Engine, page: &mut Page, m: &FrameMessage) -> Option
     None
 }
 
-fn navigate_in_tree(engine: &Engine, page: &mut Page, id: u64, url: Url) -> bool {
+fn navigate_in_tree(engine: &Engine, page: &mut Page, id: u64, navigation: FrameNavigation) -> bool {
     if let Some(node) = page.frames.children.iter().find(|c| c.id == id).map(|c| c.node) {
-        engine.navigate_frame_node(page, node, url);
+        engine.navigate_frame_action(page, node, navigation);
         return true;
     }
     for c in page.frames.children.iter_mut() {
         if let Some(child) = c.page.as_mut() {
-            if navigate_in_tree(engine, child, id, url.clone()) {
+            if navigate_in_tree(engine, child, id, navigation.clone()) {
                 return true;
             }
         }
@@ -2139,6 +2189,13 @@ fn navigate_in_tree(engine: &Engine, page: &mut Page, id: u64, url: Url) -> bool
 }
 
 impl EngineEnv<'_> {
+    pub(crate) fn queue_frame_navigation(&mut self, id: u64, navigation: FrameNavigation) {
+        if !self.engine.replace_pending_frame_navigation(self.page, id, &navigation) {
+            self.engine.frames.borrow_mut().navigations.push((id, navigation));
+            set_mail_pending();
+        }
+    }
+
     pub(crate) fn queue_message(&mut self, target: u64, data: String, target_origin: String) {
         let from_origin = origin_of(self.page);
         self.engine.frames.borrow_mut().outbox.push(FrameMessage { from: self.page.frame_id, from_origin, to: target, data, target_origin });

@@ -1695,6 +1695,51 @@ fn srcdoc_loads_before_its_owner_and_reloads_on_an_identical_assignment() {
 }
 
 #[test]
+fn srcdoc_reload_restores_the_committed_markup_and_base() {
+    for shared in [false, true] {
+        for api in ["location", "navigation"] {
+            let mut e = engine();
+            e.shared_frame_agents = shared;
+            let mut page = load(&mut e, r#"
+                <base id=base href="/initial/">
+                <iframe id=child srcdoc="<base href='inside/'><p id=original>original</p>"></iframe>
+            "#);
+            assert_eq!(eval(&e, &mut page, r#"
+                const frame = document.getElementById('child');
+                const proxy = frame.contentWindow;
+                const previous = frame.contentDocument;
+                const initial = proxy.location.href;
+                proxy.location.href = 'about:srcdoc#anchor';
+                initial;
+            "#), "about:srcdoc");
+            settle(&e, &mut page);
+            assert_eq!(eval(&e, &mut page, r#"
+                [frame.contentDocument === previous, proxy.location.href].join('|')
+            "#), "true|about:srcdoc#anchor");
+            assert_eq!(eval(&e, &mut page, &format!(r#"
+                const parentHistoryLength = history.length;
+                document.getElementById('base').href = '/changed/';
+                previous.getElementById('original').textContent = 'live mutation';
+                let loads = 0;
+                frame.onload = () => loads++;
+                proxy.{api}.reload();
+                String(frame.contentDocument === previous);
+            "#)), "true", "{api}.reload, shared realms {shared}");
+            settle(&e, &mut page);
+            assert_eq!(eval(&e, &mut page, r#"
+                const current = frame.contentDocument;
+                [current !== previous, frame.contentWindow === proxy, proxy.location.href,
+                 current.getElementById('original')?.textContent,
+                 previous.getElementById('original')?.textContent,
+                 loads, history.length === parentHistoryLength].join('|');
+            "#), "true|true|about:srcdoc#anchor|original|live mutation|1|true",
+                "{api}.reload, shared realms {shared}");
+            assert_eq!(child(&mut page, 0).base_url.to_string(), "https://example.test/initial/inside/");
+        }
+    }
+}
+
+#[test]
 fn clipboard_shortcuts_share_memory_only_with_pages_of_the_same_engine() {
     let mut e = engine();
     let mut source = load(&mut e, "<p id=s>one <b>two</b></p>");

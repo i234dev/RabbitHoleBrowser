@@ -1578,7 +1578,7 @@ fn click_load_more(agent: &mut Agent, ti: usize, outcome: &mut ScriptOutcome) ->
     let (action, o) = agent.engine.click_element(page, node, None, rabbithole_engine::Modifiers::default());
     let mut o = o;
     if let Some(req) = crate::actions::click_request(&agent.engine, page, action, &mut o) {
-        o.navigation = Some(rabbithole_engine::PendingNavigation { request: req, replace: false });
+        o.navigation = Some(rabbithole_engine::PendingNavigation { request: req, replace: false, reload_srcdoc: false });
     }
     crate::actions::merge(outcome, o);
     outcome.navigation.is_none()
