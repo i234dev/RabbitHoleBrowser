@@ -184,38 +184,97 @@ impl Page {
     /// Local sequential-focus candidates, with positive tabindex values first.
     /// Hidden and inert subtrees do not enter the keyboard navigation order.
     pub fn sequential_focus_order(&self) -> Vec<NodeId> {
+        let doc = &self.doc;
+        let rank = |index: i32| if index > 0 { (0, index) } else { (1, 0) };
+        if doc.shadow_roots.is_empty() {
+            let mut candidates: Vec<_> = doc.descendants(Document::ROOT)
+                .filter_map(|node| self.sequential_tab_index(node).map(|index| (rank(index), node))).collect();
+            candidates.sort_by_key(|&(rank, _)| rank);
+            return candidates.into_iter().map(|(_, node)| node).collect();
+        }
+
+        // A host and a slot own focus scopes. Their tabindex orders that
+        // entire scope in the containing scope, while positive indexes of
+        // the descendants compete only with their local neighbors.
+        let scope = |owner: NodeId| {
+            let mut walk = doc.flat_children(owner);
+            walk.reverse();
+            let mut candidates = Vec::new();
+            while let Some(node) = walk.pop() {
+                let host = doc.shadow_root(node);
+                let owns_scope = host.is_some()
+                    || doc.is_element(node, "slot") && doc.containing_shadow_root(node).is_some();
+                let focusable = self.sequential_tab_index(node).is_some();
+                let index = doc.explicit_tab_index(node).unwrap_or(0);
+                if owns_scope {
+                    if index >= 0 {
+                        let delegates = host.and_then(|root| doc.shadow_info.get(&root)).is_some_and(|info| info.delegates_focus);
+                        candidates.push((rank(index), node, focusable && !delegates, true));
+                    }
+                } else {
+                    if focusable {
+                        candidates.push((rank(index), node, true, false));
+                    }
+                    walk.extend(doc.flat_children(node).into_iter().rev());
+                }
+            }
+            candidates.sort_by_key(|&(rank, ..)| rank);
+            candidates
+        };
+        let mut pending = scope(Document::ROOT);
+        pending.reverse();
+        let mut candidates = Vec::new();
+        while let Some((_, node, focusable, owns_scope)) = pending.pop() {
+            if focusable {
+                candidates.push(node);
+            }
+            if owns_scope {
+                pending.extend(scope(node).into_iter().rev());
+            }
+        }
+        candidates
+    }
+
+    /// The next or previous candidate in the current page's focus order.
+    pub fn next_sequential_focus(&self, current: Option<NodeId>, forward: bool) -> Option<NodeId> {
+        let candidates = self.sequential_focus_order();
+        if candidates.is_empty() {
+            return None;
+        }
+        let position = current.and_then(|node| candidates.iter().position(|&n| n == node));
+        let index = match (position, forward) {
+            (Some(p), true) => (p + 1) % candidates.len(),
+            (Some(p), false) => (p + candidates.len() - 1) % candidates.len(),
+            (None, true) => 0,
+            (None, false) => candidates.len() - 1,
+        };
+        Some(candidates[index])
+    }
+
+    fn sequential_tab_index(&self, n: NodeId) -> Option<i32> {
         use rabbithole_style::{Display, Visibility};
         let doc = &self.doc;
-        let mut candidates: Vec<(i32, NodeId)> = doc.descendants(Document::ROOT).filter_map(|n| {
-            if !is_focusable(doc, n) || self.styles.get(n)?.visibility != Visibility::Visible {
+        let style = self.styles.get(n)?;
+        let index = doc.explicit_tab_index(n).unwrap_or(0);
+        if index < 0 || !is_focusable(doc, n) || style.visibility != Visibility::Visible || style.display == Display::Contents {
+            return None;
+        }
+        let mut ancestor = Some(n);
+        while let Some(a) = ancestor {
+            if doc.attr(a, "inert").is_some()
+                || self.styles.get(a).is_some_and(|s| s.display == Display::None || (a != n && s.content_visibility_hidden))
+            {
                 return None;
             }
-            let index = doc.explicit_tab_index(n).unwrap_or(0);
-            if index < 0 || self.styles.get(n)?.display == Display::Contents {
-                return None;
-            }
-            let mut ancestor = Some(n);
-            while let Some(a) = ancestor {
-                if doc.attr(a, "inert").is_some() {
+            if a != n && doc.is_element(a, "details") && doc.attr(a, "open").is_none() {
+                let summary = doc.child_elements(a).find(|&c| doc.is_element(c, "summary"));
+                if !summary.is_some_and(|summary| doc.ancestor_or_self(n, |c| c == summary).is_some()) {
                     return None;
                 }
-                if self.styles.get(a).is_some_and(|s| s.display == Display::None || (a != n && s.content_visibility_hidden)) {
-                    return None;
-                }
-                if a != n && doc.is_element(a, "details") && doc.attr(a, "open").is_none() {
-                    let summary = doc.child_elements(a).find(|&c| doc.is_element(c, "summary"));
-                    if !summary.is_some_and(|summary| doc.ancestor_or_self(n, |c| c == summary).is_some()) {
-                        return None;
-                    }
-                }
-                ancestor = doc.flat_parent(a);
             }
-            Some((index, n))
-        }).collect();
-        // Stable sorting preserves tree order for equal indexes and for the
-        // default (zero) group. Positive indexes precede that group.
-        candidates.sort_by_key(|&(index, _)| if index > 0 { (0, index) } else { (1, 0) });
-        candidates.into_iter().map(|(_, n)| n).collect()
+            ancestor = doc.flat_parent(a);
+        }
+        Some(index)
     }
 }
 

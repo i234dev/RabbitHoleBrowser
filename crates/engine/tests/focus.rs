@@ -1,6 +1,6 @@
 //! Keyboard focus candidates must use rendering and tabindex, not style presence.
 use rabbithole_engine::net::Url;
-use rabbithole_engine::{Engine, Page, Viewport};
+use rabbithole_engine::{Engine, Modifiers, Page, Viewport};
 
 fn load(engine: &mut Engine, body: &str) -> Page {
     engine.load_html(body, Url::parse("https://example.test/signin").unwrap(), Viewport { width: 800., height: 600. })
@@ -56,4 +56,30 @@ fn focus_order_reflects_visibility_and_tabindex_changes() {
     assert!(result.contains("changed"), "{result}");
     engine.restyle(&mut page);
     assert_eq!(order(&page), ["c"]);
+}
+
+#[test]
+fn tab_traverses_shadow_focus_scopes_in_both_directions() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+      <input id=before>
+      <div id=host>
+        <template shadowrootmode=open>
+          <input id=inner tabindex=2>
+          <slot name=main tabindex=1></slot>
+        </template>
+        <input id=unassigned>
+        <input id=slotted2 slot=main tabindex=2>
+        <input id=slotted1 slot=main tabindex=1>
+      </div>
+      <input id=after>
+    "#);
+    assert_eq!(order(&page), ["before", "slotted1", "slotted2", "inner", "after"]);
+    let before = page.doc.element_by_id("before").unwrap();
+    let slotted1 = page.doc.element_by_id("slotted1").unwrap();
+    engine.focus_element(&mut page, Some(before));
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers::default());
+    assert_eq!(page.state.focused, Some(slotted1));
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers { shift: true, ..Modifiers::default() });
+    assert_eq!(page.state.focused, Some(before));
 }
