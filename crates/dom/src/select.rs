@@ -82,6 +82,50 @@ impl Document {
         options
     }
 
+    /// The select a selectedcontent can mirror, excluding nested selects
+    /// and selectedcontent in an option or another selectedcontent.
+    pub fn selectedcontent_select(&self, selectedcontent: NodeId) -> Option<NodeId> {
+        let mut select = None;
+        let mut parent = self.parent(selectedcontent);
+        while let Some(node) = parent {
+            if let Some(element) = self.element(node).filter(|el| el.ns == Namespace::Html) {
+                match element.tag.as_str() {
+                    "select" if select.is_none() => select = Some(node),
+                    "select" | "option" | "selectedcontent" => return None,
+                    _ => {}
+                }
+            }
+            parent = self.parent(node);
+        }
+        select
+    }
+
+    /// Replace the display copy and return added and removed child nodes
+    /// for the caller's mutation and custom-element notifications.
+    pub fn replace_selectedcontent(&mut self, target: NodeId, option: Option<NodeId>) -> (Vec<NodeId>, Vec<NodeId>) {
+        fn excluded(doc: &Document, node: NodeId) -> bool {
+            doc.element(node).is_some_and(|el| match el.ns {
+                Namespace::Html => matches!(el.tag.as_str(), "script" | "frame" | "iframe" | "embed" | "object"),
+                Namespace::Svg => el.tag == "script",
+                _ => false,
+            })
+        }
+        let source: Vec<_> = option.into_iter().flat_map(|node| self.children(node)).collect();
+        let mut added = Vec::new();
+        for node in source {
+            if excluded(self, node) { continue; }
+            let copy = self.clone_subtree(node, true);
+            for descendant in self.shadow_including_descendants(copy) {
+                if excluded(self, descendant) { self.detach(descendant); }
+            }
+            added.push(copy);
+        }
+        let removed = self.children(target).collect();
+        self.clear_children(target);
+        for &node in &added { self.append_child(target, node); }
+        (added, removed)
+    }
+
     pub fn is_option_selected(&self, option: NodeId) -> bool {
         self.option_states.get(&option).map_or_else(|| self.attr(option, "selected").is_some(), |s| s.selected)
     }
