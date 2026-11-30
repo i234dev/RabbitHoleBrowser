@@ -439,6 +439,27 @@ fn popover_backdrop_lets_pointer_releases_reach_a_disabled_invoker() {
 }
 
 #[test]
+fn removing_a_modal_ancestor_drops_modal_state_but_preserves_the_open_attribute() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><main id=container><dialog id=panel>Dialog</dialog></main>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    let result = eval(&engine, &mut page, r#"
+        const container = document.getElementById('container');
+        const panel = document.getElementById('panel');
+        panel.showModal();
+        const before = panel.matches(':modal');
+        container.remove();
+        const detached = !panel.matches(':modal') && panel.open;
+        document.body.append(container);
+        [before, detached, panel.open, panel.matches(':modal'), getComputedStyle(panel).position].join(',');
+    "#);
+    assert_eq!(result, "true,true,true,false,absolute");
+}
+
+#[test]
 fn hidden_backdrop_does_not_target_the_modal_from_a_click_on_inert_content() {
     let mut engine = engine();
     let mut page = engine.load_html(
