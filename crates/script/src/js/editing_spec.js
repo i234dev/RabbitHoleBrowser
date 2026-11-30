@@ -8453,6 +8453,14 @@ function appendPlaceholderBreak(container) {
     parent.appendChild(document.createElement("br"));
 }
 
+function isFlexOrGridItem(node) {
+    if (!isHtmlElement(node) || !isEditable(node.parentNode)) return false;
+    var parentDisplay = computedStyle(node.parentNode, "display");
+    if (["flex", "inline-flex", "grid", "inline-grid"].indexOf(parentDisplay) == -1) return false;
+    return ["none", "contents"].indexOf(computedStyle(node, "display")) == -1
+        && ["absolute", "fixed"].indexOf(computedStyle(node, "position")) == -1;
+}
+
 commands.insertparagraph = {
     preservesOverrides: true,
     action: function() {
@@ -8513,6 +8521,7 @@ commands.insertparagraph = {
         // parent is editable and in the same editing host as node, set
         // container to its parent."
         while (!isSingleLineContainer(container)
+        && !isFlexOrGridItem(container)
         && isEditable(container.parentNode)
         && inSameEditingHost(node, container.parentNode)) {
             container = container.parentNode;
@@ -8546,7 +8555,7 @@ commands.insertparagraph = {
         // node or is not a single-line container:"
         if (!isEditable(container)
         || !inSameEditingHost(container, node)
-        || !isSingleLineContainer(container)) {
+        || (!isSingleLineContainer(container) && !isFlexOrGridItem(container))) {
             // "Let tag be the default single-line container name."
             var tag = defaultSingleLineContainerName;
 
@@ -8706,7 +8715,8 @@ commands.insertparagraph = {
         // "While new line range's start offset is zero and its start node is
         // not a prohibited paragraph child, set its start to (parent of start
         // node, index of start node)."
-        while (newLineRange.startOffset == 0
+        while (newLineRange.startContainer != container
+        && newLineRange.startOffset == 0
         && !isProhibitedParagraphChild(newLineRange.startContainer)) {
             newLineRange.setStart(newLineRange.startContainer.parentNode, getNodeIndex(newLineRange.startContainer));
         }
@@ -8714,7 +8724,8 @@ commands.insertparagraph = {
         // "While new line range's start offset is the length of its start node
         // and its start node is not a prohibited paragraph child, set its
         // start to (parent of start node, 1 + index of start node)."
-        while (newLineRange.startOffset == getNodeLength(newLineRange.startContainer)
+        while (newLineRange.startContainer != container
+        && newLineRange.startOffset == getNodeLength(newLineRange.startContainer)
         && !isProhibitedParagraphChild(newLineRange.startContainer)) {
             newLineRange.setStart(newLineRange.startContainer.parentNode, 1 + getNodeIndex(newLineRange.startContainer));
         }
