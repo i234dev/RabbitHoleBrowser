@@ -225,6 +225,68 @@ fn hidden_lazy_frames_distinguish_history_changes_from_explicit_navigation() {
 }
 
 #[test]
+fn named_navigation_supersedes_the_lazy_source_without_discarding_a_fragment_document() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <iframe name=linkTarget src="/unused-link" loading=lazy hidden></iframe>
+        <iframe name=fragmentTarget src="/unused-fragment" loading=lazy hidden></iframe>
+        <iframe name=openTarget src="/unused-open" loading=lazy hidden></iframe>
+        <a id=link target=linkTarget href="/via-link"></a>
+        <a id=fragment target=fragmentTarget href="about:blank#kept"></a>
+    "#, page_url.clone(), Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert!(recorder.paths().is_empty());
+
+    let result = eval(&e, &mut page, r#"
+        var targets = Array.from(document.querySelectorAll('iframe'));
+        var counts = [0, 0, 0];
+        var initial = targets[1].contentDocument;
+        initial.body.id = 'original';
+        targets.forEach((frame, i) => frame.onload = () => ++counts[i]);
+        document.querySelector('#link').click();
+        document.querySelector('#fragment').click();
+        var opened = window.open('/via-open', 'openTarget');
+        targets.forEach(frame => frame.hidden = false);
+        [opened === targets[2].contentWindow, initial === targets[1].contentDocument].join();
+    "#);
+    assert_eq!(result, "true,true");
+    settle(&e, &mut page);
+    let mut paths = recorder.paths();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/via-link", "/via-open"]);
+    assert_eq!(eval(&e, &mut page, "counts.join()"), "1,1,1");
+    assert_eq!(eval(&e, &mut page, "targets[1].contentWindow.location.href"), "about:blank#kept");
+    assert_eq!(eval(&e, &mut page, "targets[1].contentDocument.body.id"), "original");
+    assert_eq!(eval(&e, &mut page, "location.href"), page_url.to_string());
+}
+
+#[test]
+fn assigning_lazy_src_after_location_replace_wins_before_the_next_tick() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <iframe loading=lazy hidden></iframe>
+        <script>
+            var frame = document.querySelector('iframe');
+            var loads = 0;
+            frame.onload = () => ++loads;
+            frame.contentWindow.location.replace('/superseded');
+            frame.src = '/new-source';
+            frame.hidden = false;
+        </script>
+    "#, page_url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "frame.contentWindow.location.href"), format!("{}/new-source", recorder.origin));
+    assert_eq!(eval(&e, &mut page, "String(loads)"), "1");
+    let requests = recorder.paths();
+    assert_eq!(requests.iter().filter(|url| url.as_str() == "/new-source").count(), 1);
+    assert!(requests.iter().all(|url| matches!(url.as_str(), "/superseded" | "/new-source")));
+}
+
+#[test]
 fn deferred_iframe_navigation_snapshots_url_and_referrer_policy() {
     let recorder = record_frame_requests();
     let mut e = engine();
