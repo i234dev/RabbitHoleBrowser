@@ -185,7 +185,21 @@
       set href(v) { info(id, 'navigate', String(v)); },
       assign(v) { info(id, 'navigate', String(v)); },
       replace(v) { info(id, 'navigate', String(v)); },
+      reload() {
+        const href = location.href;
+        // Reloading the initial blank document must leave its iframe's
+        // pending attribute navigation alone.
+        if (href && href !== 'about:blank') info(id, 'navigate', href);
+      },
       toString() { return this.href; },
+    };
+    const navigation = {
+      reload() {
+        location.reload();
+        // As with the local Navigation object, a cross-document reload
+        // does not resolve its promises in the source document.
+        return { committed: new Promise(() => {}), finished: new Promise(() => {}) };
+      },
     };
     for (const key of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) {
       const descriptor = { enumerable: true, get() { return new URL(location.href)[key]; } };
@@ -264,6 +278,7 @@
           const child = info(id, 'named', key);
           if (child >= 0) return windowFor(child);
           if (sameOrigin(id)) {
+            if (key === 'navigation') return navigation;
             // DOM interfaces: the frame's nodes are reached through this
             // realm's wrappers (and its prototypes), so its interface
             // objects are this realm's (`new frame.contentWindow.MouseEvent`

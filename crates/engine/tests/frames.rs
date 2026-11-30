@@ -94,7 +94,7 @@ fn record_frame_requests() -> FrameRequestRecorder {
                     }
                 }
             }
-            if tx.send((path, referrer)).is_err() { break; }
+            if path != "/favicon.ico" && tx.send((path, referrer)).is_err() { break; }
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\nConnection: close\r\n\r\n<p>");
         }
     });
@@ -153,6 +153,34 @@ fn iframe_lazy_attribute_does_not_defer_loads_when_scripting_is_disabled() {
     "#, recorder.origin));
     assert!(!page.frames_loading());
     assert_eq!(recorder.paths(), ["/no-scripts"]);
+}
+
+#[test]
+fn reloading_a_hidden_lazy_frame_preserves_its_deferred_navigation() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <iframe src="/via-location" loading=lazy hidden></iframe>
+        <iframe src="/via-navigation" loading=lazy hidden></iframe>
+    "#, page_url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert!(recorder.paths().is_empty());
+
+    let reveal = eval(&e, &mut page, r#"
+        var framesToReveal = document.querySelectorAll('iframe');
+        framesToReveal[0].contentWindow.location.reload();
+        var result = framesToReveal[1].contentWindow.navigation.reload();
+        var blank = Array.from(framesToReveal, f => f.contentWindow.location.href).join();
+        framesToReveal[0].hidden = false;
+        framesToReveal[1].hidden = false;
+        [blank, result.committed instanceof Promise, result.finished instanceof Promise].join();
+    "#);
+    assert_eq!(reveal, "about:blank,about:blank,true,true");
+    settle(&e, &mut page);
+    let mut paths = recorder.paths();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/via-location", "/via-navigation"]);
 }
 
 #[test]
