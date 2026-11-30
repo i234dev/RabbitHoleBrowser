@@ -347,7 +347,10 @@ fn contextual_fragment(realm: &mut Realm, doc: u32, start: Option<NodeId>, args:
         }
         f
     });
-    Ok(wrap(realm, NodeRef { doc, node: frag }))
+    let fragment = NodeRef { doc, node: frag };
+    crate::shadow::queue_upgrades(fragment);
+    crate::shadow::flush(realm);
+    Ok(wrap(realm, fragment))
 }
 
 fn range_collapsed(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

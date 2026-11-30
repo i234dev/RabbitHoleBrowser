@@ -842,16 +842,22 @@ fn e_outer_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     let pref = NodeRef { doc: n.doc, node: p };
     // A fragment parent parses in the context of a <body>.
     let is_fragment = with_doc(n.doc, |doc| doc.element(p).map(|e| e.tag == "#fragment").unwrap_or(false));
-    let nodes = if is_fragment {
+    let context = if is_fragment {
         let body = with_doc(n.doc, |doc| doc.create_element("body", vec![]));
-        node::parse_html_into(NodeRef { doc: n.doc, node: body }, &html)
+        NodeRef { doc: n.doc, node: body }
     } else {
-        node::parse_html_into(pref, &html)
+        pref
     };
+    let nodes = node::try_parse_html_into(context, &html).map_err(|msg| {
+        crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to set the 'outerHTML' property on 'Element': The provided markup is invalid XML ({msg})."))
+    })?;
+    let replacement = parsed_nodes_for_insertion(n.doc, nodes);
     let next = with_doc(n.doc, |doc| doc.next_sibling(n.node));
     remove_node(realm, n);
-    for nn in nodes {
-        insert_node(realm, pref, nn, next)?;
+    if let Some(replacement) = replacement {
+        insert_node(realm, pref, replacement, next)?;
+    } else if crate::shadow::has_pending_reactions() {
+        rabbithole_js::request_post_native();
     }
     Ok(Value::Undefined)
 }
@@ -985,34 +991,45 @@ fn e_insert_adjacent_html(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
         Ok(n) => n,
         Err(msg) => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to execute 'insertAdjacentHTML' on 'Element': The provided markup is invalid XML ({msg})."))),
     };
-    insert_adjacent(realm, n, &pos, nodes)
+    if let Some(inserted) = parsed_nodes_for_insertion(n.doc, nodes) {
+        insert_adjacent(realm, n, &pos, inserted)?;
+    }
+    Ok(Value::Undefined)
 }
 
-fn insert_adjacent(realm: &mut Realm, n: NodeRef, pos: &str, nodes: Vec<NodeRef>) -> JsResult<Value> {
+// Insert a parsed fragment in one operation so the CE reactions observe
+// all of its siblings in the tree.
+fn parsed_nodes_for_insertion(doc: u32, nodes: Vec<NodeRef>) -> Option<NodeRef> {
+    if nodes.len() <= 1 {
+        return nodes.into_iter().next();
+    }
+    let node = with_doc(doc, |doc| {
+        let fragment = doc.create_element("#fragment", vec![]);
+        for child in nodes {
+            doc.append_child(fragment, child.node);
+        }
+        fragment
+    });
+    Some(NodeRef { doc, node })
+}
+
+fn insert_adjacent(realm: &mut Realm, n: NodeRef, pos: &str, inserted: NodeRef) -> JsResult<Value> {
     let (parent, next, first) = with_doc(n.doc, |doc| (doc.parent(n.node), doc.next_sibling(n.node), doc.first_child(n.node)));
     match pos {
         "beforebegin" => {
             if let Some(p) = parent {
-                for nn in nodes {
-                    insert_node(realm, NodeRef { doc: n.doc, node: p }, nn, Some(n.node))?;
-                }
+                insert_node(realm, NodeRef { doc: n.doc, node: p }, inserted, Some(n.node))?;
             }
         }
         "afterbegin" => {
-            for nn in nodes {
-                insert_node(realm, n, nn, first)?;
-            }
+            insert_node(realm, n, inserted, first)?;
         }
         "beforeend" => {
-            for nn in nodes {
-                insert_node(realm, n, nn, None)?;
-            }
+            insert_node(realm, n, inserted, None)?;
         }
         "afterend" => {
             if let Some(p) = parent {
-                for nn in nodes {
-                    insert_node(realm, NodeRef { doc: n.doc, node: p }, nn, next)?;
-                }
+                insert_node(realm, NodeRef { doc: n.doc, node: p }, inserted, next)?;
             }
         }
         _ => return Err(crate::misc::dom_exception(realm, "SyntaxError", "The value provided is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.")),
@@ -1026,7 +1043,7 @@ fn e_insert_adjacent_element(realm: &mut Realm, this: Value, args: &[Value]) -> 
     let Some(el) = node_of(realm, &arg(args, 1)) else {
         return Err(realm.throw_type_error("parameter 2 is not of type 'Element'"));
     };
-    insert_adjacent(realm, n, &pos, vec![el])?;
+    insert_adjacent(realm, n, &pos, el)?;
     Ok(arg(args, 1))
 }
 
@@ -1035,7 +1052,7 @@ fn e_insert_adjacent_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
     let pos = arg_str(realm, args, 0)?.to_ascii_lowercase();
     let text = arg_str(realm, args, 1)?;
     let t = with_doc(n.doc, |doc| NodeRef { doc: n.doc, node: doc.create_text(&text) });
-    insert_adjacent(realm, n, &pos, vec![t])
+    insert_adjacent(realm, n, &pos, t)
 }
 
 fn e_matches(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
