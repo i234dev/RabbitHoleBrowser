@@ -823,10 +823,6 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
     if n.doc != 0 {
         return None;
     }
-    if prop.starts_with("--") {
-        let tokens = with_env(|env| env.computed_custom_property(n.node, None, prop))?;
-        return Some(tokens_to_css(&tokens).trim().to_string());
-    }
     // Style first (cheap: computed on demand when the DOM changed); the
     // layout box only when the value actually depends on it, so scripts
     // that interleave style writes and reads don't force full layouts.
@@ -1424,9 +1420,20 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
     };
     if let Some(flush) = flush { realm.call(flush, Value::Undefined, &[])?; }
     let ComputedReference { node, pseudo } = reference;
+    if property.starts_with("--") {
+        let tokens = with_env(|env| {
+            if node.doc == 0 {
+                env.computed_custom_property(node.node, pseudo, property)
+            } else if node.doc & FRAME_DOC != 0 {
+                let frame = (node.doc & !FRAME_DOC) as u64;
+                env.frame_computed_custom_property(frame, node.node, pseudo, property)
+            } else {
+                None
+            }
+        });
+        return Ok(Value::str(&tokens.as_deref().map(tokens_to_css).unwrap_or_default()));
+    }
     let value = match pseudo.filter(|_| node.doc == 0) {
-        Some(pseudo) if property.starts_with("--") => with_env(|env| env.computed_custom_property(node.node, Some(pseudo), property))
-            .map(|tokens| tokens_to_css(&tokens).trim().to_owned()),
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
             .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
             .or_else(|| computed_value(node, property)),

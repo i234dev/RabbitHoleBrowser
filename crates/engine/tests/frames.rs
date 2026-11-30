@@ -375,6 +375,36 @@ fn srcdoc_frame_is_laid_out_and_painted_into_the_parent() {
 }
 
 #[test]
+fn parent_reads_live_frame_custom_properties_and_pseudos() {
+    let mut e = engine();
+    let inner = r#"<style>
+        #target { --size: small; }
+        #target::before { content: ''; --size: pseudo; }
+        @media (min-width: 100px) {
+            #target { --size: large; }
+            #target::before { --size: large-pseudo; }
+        }
+        </style><div id=target></div>"#;
+    let mut page = load(
+        &mut e,
+        &format!(r#"<iframe id="frame" style="border:0;width:50px;height:50px" srcdoc="{}"></iframe>"#, escape_attr(inner)),
+    );
+    let actual = eval(&e, &mut page, r#"
+        const frame = document.getElementById('frame');
+        const target = frame.contentDocument.getElementById('target');
+        const normal = getComputedStyle(target);
+        const pseudo = getComputedStyle(target, '::before');
+        const read = () => normal.getPropertyValue('--size') + ':' + pseudo.getPropertyValue('--size');
+        const before = read();
+        frame.style.width = '125px';
+        const wider = read();
+        frame.style.width = '50px';
+        [before, wider, read()].join('|');
+    "#);
+    assert_eq!(actual, "small:pseudo|large:large-pseudo|small:pseudo");
+}
+
+#[test]
 fn same_size_frame_updates_preserve_damage_from_the_earliest_cached_parent() {
     let mut e = engine();
     let inner = r#"<!doctype html><html style="background:white"><body style="margin:0"><script>
