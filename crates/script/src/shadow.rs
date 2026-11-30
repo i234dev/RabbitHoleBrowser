@@ -10,7 +10,6 @@ use crate::host::*;
 use crate::node;
 use rabbithole_dom::{valid_custom_element_name, Document, NodeId, ShadowInfo};
 use rabbithole_js::{JsResult, Realm, Value, CONFIGURABLE, ENUMERABLE};
-use crate::host::HashMap;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -47,7 +46,7 @@ pub struct ShadowState {
     pub slots_dirty: Vec<NodeRef>,
     pub slot_check_scheduled: bool,
     /// Manually assigned nodes (`slotAssignment: "manual"`).
-    pub manual: HashMap<NodeRef, Vec<NodeId>>,
+    pub manual: HashMap<NodeRef, Vec<NodeRef>>,
     /// A `slotchange` listener exists: slot assignments are compared at
     /// each mutation (DOM "signal a slot change"), not only at the next
     /// checkpoint, so slots that change and leave the tree in one task
@@ -445,6 +444,11 @@ fn e_attach_shadow(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         Some("closed") => false,
         _ => return Err(realm.throw_type_error("Failed to execute 'attachShadow' on 'Element': The provided value is not a valid enum value of type ShadowRootMode.")),
     };
+    let manual = match dict_str(realm, &init, "slotAssignment")?.as_deref() {
+        Some("manual") => true,
+        None | Some("named") => false,
+        Some(_) => return Err(realm.throw_type_error("The provided slotAssignment is not a valid SlotAssignmentMode.")),
+    };
     if !with_doc(n.doc, |doc| doc.can_host_shadow(n.node)) {
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", &format!("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow")));
     }
@@ -473,7 +477,7 @@ fn e_attach_shadow(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         open, declarative: false,
         available_to_internals: state().borrow().ce_upgraded.contains(&n),
         delegates_focus: dict_bool(realm, &init, "delegatesFocus")?.unwrap_or(false),
-        manual: dict_str(realm, &init, "slotAssignment")?.as_deref() == Some("manual"),
+        manual,
         clonable: dict_bool(realm, &init, "clonable")?.unwrap_or(false),
         serializable: dict_bool(realm, &init, "serializable")?.unwrap_or(false),
     };
@@ -533,57 +537,44 @@ fn n_assigned_slot(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
 
 /// The slot `n` is assigned to (named or manual assignment).
 pub(crate) fn assigned_slot(n: NodeRef) -> Option<NodeRef> {
-    let (parent_root, by_name) = with_doc(n.doc, |doc| {
-        let pr = doc.parent(n.node).and_then(|p| doc.shadow_root(p));
-        (pr, doc.assigned_slot(n.node))
-    });
-    let root = NodeRef { doc: n.doc, node: parent_root? };
-    if shadow_info(root).map(|i| i.manual).unwrap_or(false) {
-        let slot = sstate(|s| s.manual.iter().find(|(slot, nodes)| slot.doc == n.doc && nodes.contains(&n.node)).map(|(s, _)| *s));
-        return slot.filter(|s| with_doc(n.doc, |doc| doc.containing_shadow_root(s.node)) == Some(root.node));
-    }
-    by_name.map(|s| NodeRef { doc: n.doc, node: s })
+    with_doc(n.doc, |doc| doc.assigned_slot(n.node)).map(|s| NodeRef { doc: n.doc, node: s })
 }
 
 /// Assigned nodes of a slot (manual or by name).
 pub(crate) fn assigned_nodes(slot: NodeRef) -> Vec<NodeRef> {
-    let root = with_doc(slot.doc, |doc| doc.containing_shadow_root(slot.node));
-    if let Some(r) = root {
-        let r = NodeRef { doc: slot.doc, node: r };
-        if shadow_info(r).map(|i| i.manual).unwrap_or(false) {
-            let host = with_doc(slot.doc, |doc| doc.shadow_host(r.node));
-            let list = sstate(|s| s.manual.get(&slot).cloned().unwrap_or_default());
-            return with_doc(slot.doc, |doc| list.into_iter().filter(|&c| Some(c) != None && doc.parent(c) == host).map(|c| NodeRef { doc: slot.doc, node: c }).collect());
-        }
-    }
     with_doc(slot.doc, |doc| doc.assigned_nodes(slot.node).into_iter().map(|c| NodeRef { doc: slot.doc, node: c }).collect())
 }
 
-fn flatten_assigned(slot: NodeRef, out: &mut Vec<NodeRef>, depth: usize) {
-    let assigned = assigned_nodes(slot);
-    let list = if assigned.is_empty() { node::children_of(slot) } else { assigned };
-    for n in list {
-        let is_slot = with_doc(n.doc, |doc| doc.is_element(n.node, "slot") && doc.containing_shadow_root(n.node).is_some());
-        if is_slot && depth < 32 {
-            flatten_assigned(n, out, depth + 1);
-        } else {
-            out.push(n);
+fn flatten_assigned(slot: NodeRef) -> Vec<NodeRef> {
+    with_doc(slot.doc, |doc| {
+        let mut out = Vec::new();
+        let mut pending = vec![slot.node];
+        while let Some(node) = pending.pop() {
+            if doc.is_element(node, "slot") && doc.containing_shadow_root(node).is_some() {
+                let assigned = doc.assigned_nodes(node);
+                let slottables = if assigned.is_empty() {
+                    doc.children(node).filter(|&child| doc.is_slottable(child)).collect()
+                } else {
+                    assigned
+                };
+                pending.extend(slottables.into_iter().rev());
+            } else {
+                out.push(NodeRef { doc: slot.doc, node });
+            }
         }
-    }
+        out
+    })
 }
 
 fn slot_nodes(realm: &mut Realm, this: &Value, args: &[Value], elements_only: bool) -> JsResult<Vec<NodeRef>> {
     let n = this_node(realm, this, "assignedNodes")?;
     let flatten = dict_bool(realm, &arg(args, 0), "flatten")?.unwrap_or(false);
     let in_shadow = with_doc(n.doc, |doc| doc.containing_shadow_root(n.node).is_some());
-    let mut out = Vec::new();
-    if flatten {
-        if in_shadow {
-            flatten_assigned(n, &mut out, 0);
-        }
+    let mut out = if flatten {
+        if in_shadow { flatten_assigned(n) } else { Vec::new() }
     } else {
-        out = assigned_nodes(n);
-    }
+        assigned_nodes(n)
+    };
     if elements_only {
         out.retain(|x| with_doc(x.doc, |doc| doc.element(x.node).is_some()));
     }
@@ -604,27 +595,110 @@ fn slot_assigned_elements(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
 
 fn slot_assign(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let slot = this_node(realm, &this, "assign")?;
+    if !with_doc(slot.doc, |doc| doc.is_element(slot.node, "slot")) {
+        return Err(realm.throw_type_error("Illegal invocation: not a slot element"));
+    }
+    let mut unique = HashSet::default();
     let mut nodes = Vec::new();
     for a in args {
-        match node_of(realm, a) {
-            Some(n) => nodes.push(n.node),
-            None => return Err(realm.throw_type_error("Failed to execute 'assign' on 'HTMLSlotElement': parameter is not of type 'Element' or 'Text'.")),
+        let Some(node) = node_of(realm, a).filter(|n| with_doc(n.doc, |doc| doc.is_slottable(n.node))) else {
+            return Err(realm.throw_type_error("Failed to execute 'assign' on 'HTMLSlotElement': parameter is not of type 'Element' or 'Text'."));
+        };
+        if unique.insert(node) {
+            nodes.push(node);
         }
     }
-    sstate(|s| {
-        for list in s.manual.values_mut() {
-            list.retain(|x| !nodes.contains(x));
+    let updates = sstate(|s| {
+        let mut updates = Vec::new();
+        s.manual.retain(|&other, list| {
+            if other == slot {
+                return true;
+            }
+            let before = list.len();
+            list.retain(|node| !unique.contains(node));
+            if list.len() != before {
+                updates.push((other, list.clone()));
+            }
+            !list.is_empty()
+        });
+        if s.manual.get(&slot).map_or(&[][..], Vec::as_slice) != nodes.as_slice() {
+            if nodes.is_empty() {
+                s.manual.remove(&slot);
+            } else {
+                s.manual.insert(slot, nodes.clone());
+            }
+            updates.push((slot, nodes));
         }
-        s.manual.insert(slot, nodes);
+        updates
     });
-    if let Some(r) = with_doc(slot.doc, |doc| doc.containing_shadow_root(slot.node)) {
-        mark_slots_dirty(NodeRef { doc: slot.doc, node: r });
-    }
-    if slot.doc == 0 {
-        mark_dirty();
-    }
+    project_manual_slots(updates);
     schedule_microtask_work(realm);
     Ok(Value::Undefined)
+}
+
+fn project_manual_slots(updates: Vec<(NodeRef, Vec<NodeRef>)>) {
+    let mut dirty = false;
+    let mut roots = Vec::new();
+    for (slot, nodes) in updates {
+        let local = nodes.into_iter().filter(|node| node.doc == slot.doc).map(|node| node.node).collect();
+        let root = with_doc(slot.doc, |doc| {
+            if slot.node >= doc.nodes.len() {
+                return None;
+            }
+            dirty |= doc.set_manual_slot_nodes(slot.node, local);
+            doc.containing_shadow_root(slot.node).map(|node| NodeRef { doc: slot.doc, node })
+        });
+        if let Some(root) = root {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    roots.sort_by_key(|root| (root.doc, root.node));
+    for root in roots {
+        if sstate(|s| s.slotchange_listened) { signal_changed_slots(root) } else { mark_slots_dirty(root) }
+    }
+    if dirty {
+        mark_dirty();
+    }
+}
+
+/// Adoption keeps manual assignments between the same node objects even if
+/// they only become effective when both objects are back in the same tree.
+pub(crate) fn repoint_manual_slots(moves: &[(NodeRef, NodeRef)]) {
+    let updates = sstate(|s| {
+        if s.manual.is_empty() {
+            return Vec::new();
+        }
+        let identities: HashMap<_, _> = moves.iter().copied().collect();
+        let mut updates = Vec::new();
+        let mut moved = Vec::new();
+        s.manual.retain(|&slot, nodes| {
+            let mut changed = false;
+            for node in nodes.iter_mut() {
+                if let Some(&new) = identities.get(node) {
+                    *node = new;
+                    changed = true;
+                }
+            }
+            if let Some(&new) = identities.get(&slot) {
+                updates.push((slot, Vec::new()));
+                moved.push((new, std::mem::take(nodes)));
+                false
+            } else {
+                if changed {
+                    updates.push((slot, nodes.clone()));
+                }
+                true
+            }
+        });
+        for (slot, nodes) in moved {
+            s.manual.insert(slot, nodes.clone());
+            updates.push((slot, nodes));
+        }
+        updates
+    });
+    project_manual_slots(updates);
 }
 
 // ------------------------------------------------------------ ShadowRoot
