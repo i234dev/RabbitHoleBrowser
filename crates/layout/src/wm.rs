@@ -256,8 +256,8 @@ fn transpose_subtree(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
         }
         // A block with the opposite block flow direction (`vertical-rl` in
         // `vertical-lr`, or the reverse) is laid out in its own logical
-        // space, its block axis reversed. (Not as a flex or grid item: those
-        // layouts take wrappers for orthogonal boxes.)
+        // space, its block axis reversed. A subgrid needs the same wrapper
+        // so its shared tracks can be expressed in its own line order.
         let reversed = matches!((mode, c.style.writing_mode), (WritingMode::VerticalLr, WritingMode::VerticalRl) | (WritingMode::VerticalRl, WritingMode::VerticalLr))
             && !c.style.layout_transposed
             && matches!(c.kind, BoxKind::Block | BoxKind::InlineBlock)
@@ -265,7 +265,8 @@ fn transpose_subtree(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
             // by their own algorithms.)
             && c.flow == Flow::InFlow
             && !table_internal(b, c)
-            && matches!(b.formatting, Formatting::Block | Formatting::Inline)
+            && (matches!(b.formatting, Formatting::Block | Formatting::Inline)
+                || (b.formatting == Formatting::Grid && crate::grid::subgrid::requests(c) != (false, false)))
             // (Inside a reversed box left in place, its contents keep its
             // direction.)
             && b.style.writing_mode == mode;
