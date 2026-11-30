@@ -149,6 +149,16 @@ pub trait HostEnv {
     fn navigate(&mut self, url: Url, replace: bool);
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}
+    /// Update the fully active document's URL after a cross-document
+    /// `document.open()`, without requesting a navigation.
+    fn document_open_url_changed(&mut self, frame: Option<u64>, url: &Url) -> bool {
+        if frame.is_none() && self.has_browsing_context() {
+            self.history_url_changed(&url.to_string());
+            true
+        } else {
+            false
+        }
+    }
     /// Decoded pixels of a loaded image element: (width, height, RGBA).
     fn image_pixels(&mut self, _node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
         None

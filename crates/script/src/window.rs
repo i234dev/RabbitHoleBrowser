@@ -200,6 +200,15 @@ fn navigate_fragment_in_script(realm: &mut Realm, current: &Url, u: Url, replace
     }
 }
 
+/// The document keeps its active history entry's state when its URL
+/// changes during `document.open()`.
+pub(crate) fn record_document_open_url(realm: &mut Realm, url: &Url) {
+    let href = url.to_string();
+    let history_state = state().borrow().history_state.clone();
+    record_url_change(realm, &href, true, history_state);
+    state().borrow_mut().location_override = Some(href);
+}
+
 /// Record a same-document URL change (fragment navigation, `pushState`,
 /// `replaceState`) in the document's session history and queue it for the
 /// embedder (address bar, back/forward list).
