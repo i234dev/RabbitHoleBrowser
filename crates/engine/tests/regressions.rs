@@ -1105,6 +1105,24 @@ fn rich_editing_splits_the_flex_or_grid_item_without_splitting_its_parent() {
 }
 
 #[test]
+fn rich_editing_preserves_visible_spaces_that_become_paragraph_edges() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable><p>a b</p></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection();
+        editor.focus();
+        selection.collapse(editor.firstChild.firstChild, 1);
+        document.execCommand('insertParagraph');
+        const leading = editor.innerHTML;
+        document.execCommand('undo');
+        selection.collapse(editor.firstChild.firstChild, 2);
+        document.execCommand('insertParagraph');
+        return [leading, editor.innerHTML].join('|');
+    })()"#);
+    assert_eq!(result, "<p>a</p><p>&nbsp;b</p>|<p>a&nbsp;</p><p>b</p>");
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);
