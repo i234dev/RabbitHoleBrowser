@@ -191,6 +191,38 @@ fn frame_dom_mutations_deliver_custom_element_reactions_before_returning() {
 }
 
 #[test]
+fn moving_custom_elements_to_a_frame_delivers_disconnection_before_adoption() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<title>Frame</title>"));
+    let result = check(&e, &mut page, "f", r#"
+        const target = f.contentDocument;
+        let reactions = [];
+        class XMoving extends HTMLElement {
+            connectedCallback() { reactions.push('connected:' + (this.ownerDocument === target)); }
+            disconnectedCallback() { reactions.push('disconnected:' + (this.ownerDocument === target) + ':' + this.isConnected); }
+            adoptedCallback(from, to) { reactions.push('adopted:' + (from === document && to === target)); }
+        }
+        customElements.define('x-moving-reaction', XMoving);
+        function move(wrapped) {
+            const element = document.createElement('x-moving-reaction');
+            const parent = wrapped ? document.createElement('section') : element;
+            if (wrapped) parent.appendChild(element);
+            document.body.appendChild(parent);
+            reactions = [];
+            target.body.appendChild(parent);
+            return reactions.join(',') + ':' + (parent.ownerDocument === target && element instanceof XMoving);
+        }
+        function adoptDetached() {
+            const element = document.createElement('x-moving-reaction');
+            reactions = [];
+            return (target.adoptNode(element) === element) + ':' + reactions.join(',');
+        }
+        [move(false), move(true), adoptDetached()].join('|');
+    "#);
+    assert_eq!(result, "disconnected:true:true,adopted:true,connected:true:true|disconnected:true:true,adopted:true,connected:true:true|true:adopted:true");
+}
+
+#[test]
 fn custom_element_construction_errors_report_to_the_definition_global() {
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}<iframe id=owner srcdoc='<p>Owner</p>'></iframe>",
