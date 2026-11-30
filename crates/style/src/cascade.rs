@@ -6,7 +6,7 @@ use crate::computed::*;
 use crate::props::{self, ApplyCtx};
 use crate::values::{self, ColorValue, LengthContext};
 use crate::{FontFace, FontSource, MediaEnv, StyleOptions, StyledTree, Stylesheet};
-use rabbithole_css::selector::{Compound, Pseudo, Selector, SelectorMatcher, Specificity};
+use rabbithole_css::selector::{Compound, MatchState, Pseudo, Selector, SelectorMatcher, Specificity};
 use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted};
 use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rollback, Rule, StyleRule, Token};
 use rabbithole_dom::{Document, NodeId};
