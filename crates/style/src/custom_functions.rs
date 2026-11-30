@@ -8,7 +8,7 @@ use rabbithole_css::function::{arguments, function_contents, split_at_first, spl
 use rabbithole_css::{FunctionRule, FunctionStatement, MatchState, MediaEnv, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeclarationTree {
@@ -79,7 +79,6 @@ impl<'a> FunctionSite<'a> {
             site: self,
             scope: self.scope(tree),
             declarations,
-            active: None,
             locals: None,
             defaults: None,
             resolving: None,
@@ -90,7 +89,7 @@ impl<'a> FunctionSite<'a> {
     fn collect<'b>(
         &self,
         body: &'b [FunctionStatement],
-        values: &mut HashMap<&'b str, &'b [Token]>,
+        values: &mut BTreeMap<&'b str, &'b [Token]>,
         pseudo: bool,
     ) {
         for statement in body {
@@ -115,18 +114,33 @@ impl<'a> FunctionSite<'a> {
 struct Call<'a> {
     rule: &'a FunctionRule,
     scope: Option<NodeId>,
-    values: HashMap<&'a str, &'a [Token]>,
+    values: BTreeMap<&'a str, &'a [Token]>,
     arguments: Vec<Option<Vec<Token>>>,
-    caller: Option<&'a Call<'a>>,
     parent: Option<&'a Call<'a>>,
 }
 
-struct VariableResolution<'a> {
-    frame: &'a Call<'a>,
-    name: &'a str,
-    default: bool,
+#[derive(Clone, Copy)]
+enum Context<'a> {
+    Function(&'a FunctionRule),
+    Local { frame: &'a Call<'a>, name: &'a str, default: bool },
+}
+
+impl Context<'_> {
+    fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Function(a), Self::Function(b)) => std::ptr::eq(a, b),
+            (Self::Local { frame: a, name: an, default: ad }, Self::Local { frame: b, name: bn, default: bd }) => {
+                std::ptr::eq(a, b) && an == bn && ad == bd
+            }
+            _ => false,
+        }
+    }
+}
+
+struct Resolution<'a> {
+    context: Context<'a>,
     cyclic: Cell<bool>,
-    parent: Option<&'a VariableResolution<'a>>,
+    parent: Option<&'a Resolution<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,12 +148,11 @@ pub(super) struct FunctionEvaluation<'a> {
     site: &'a FunctionSite<'a>,
     scope: Option<NodeId>,
     declarations: &'a [Matched<'a>],
-    active: Option<&'a Call<'a>>,
     locals: Option<&'a Call<'a>>,
     /// Defaults can read other arguments but not descriptors of their own
     /// call. The same frame becomes visible again when evaluating result.
     defaults: Option<&'a Call<'a>>,
-    resolving: Option<&'a VariableResolution<'a>>,
+    resolving: Option<&'a Resolution<'a>>,
     pseudo: bool,
 }
 
@@ -151,23 +164,23 @@ impl<'a> FunctionEvaluation<'a> {
         Some(())
     }
 
-    fn begin_variable(self, frame: &'a Call<'a>, name: &'a str, default: bool) -> Option<VariableResolution<'a>> {
+    fn begin(self, context: Context<'a>) -> Option<Resolution<'a>> {
         let mut current = self.resolving;
-        while let Some(variable) = current {
-            if std::ptr::eq(variable.frame, frame) && variable.name == name && variable.default == default {
+        while let Some(resolution) = current {
+            if resolution.context.same(context) {
                 let mut cycle = self.resolving;
                 while let Some(member) = cycle {
                     member.cyclic.set(true);
-                    if std::ptr::eq(member, variable) {
+                    if std::ptr::eq(member, resolution) {
                         break;
                     }
                     cycle = member.parent;
                 }
                 return None;
             }
-            current = variable.parent;
+            current = resolution.parent;
         }
-        Some(VariableResolution { frame, name, default, cyclic: Cell::new(false), parent: self.resolving })
+        Some(Resolution { context, cyclic: Cell::new(false), parent: self.resolving })
     }
 
     pub(super) fn variable(self, name: &str, vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
@@ -177,7 +190,7 @@ impl<'a> FunctionEvaluation<'a> {
             let parameter = frame.rule.signature.parameters.iter().position(|p| p.name == name);
             if self.defaults.is_none_or(|defaults| !std::ptr::eq(defaults, frame)) {
                 if let Some((key, value)) = frame.values.get_key_value(name) {
-                    let resolving = self.begin_variable(frame, key, false)?;
+                    let resolving = self.begin(Context::Local { frame, name: key, default: false })?;
                     let scoped = FunctionEvaluation { scope: frame.scope, locals: Some(frame), resolving: Some(&resolving), ..self };
                     let value = substitute_value(value, vars, depth + 1, Some(scoped))?;
                     if resolving.cyclic.get() { return None; }
@@ -212,7 +225,7 @@ impl<'a> FunctionEvaluation<'a> {
         }
         let param = &frame.rule.signature.parameters[index];
         let default = param.default.as_deref()?;
-        let resolving = self.begin_variable(frame, &param.name, true)?;
+        let resolving = self.begin(Context::Local { frame, name: &param.name, default: true })?;
         let defaults = FunctionEvaluation { scope: frame.scope, locals: Some(frame), defaults: Some(frame), resolving: Some(&resolving), ..self };
         let value = substitute_value(unbrace(trim(default)), vars, depth + 1, Some(defaults))?;
         if resolving.cyclic.get() {
@@ -292,13 +305,6 @@ impl<'a> FunctionEvaluation<'a> {
 
     pub(super) fn call(self, name: &str, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
         let (scope, rule) = self.site.find(self.scope, name)?;
-        let mut current = self.active;
-        while let Some(frame) = current {
-            if scope == frame.scope && std::ptr::eq(rule, frame.rule) {
-                return None;
-            }
-            current = frame.caller;
-        }
         let args = arguments(args);
         let parameters = &rule.signature.parameters;
         if args.len() > parameters.len() || args.iter().any(|arg| arg.is_empty()) || parameters[args.len()..].iter().any(|p| p.default.is_none()) {
@@ -310,12 +316,25 @@ impl<'a> FunctionEvaluation<'a> {
             let value = substitute_value(unbrace(args.get(index)?), vars, depth + 1, Some(self))?;
             compute_value(&param.syntax, value)
         }).collect();
-        let mut values = HashMap::new();
+        let resolution = self.begin(Context::Function(rule))?;
+        let mut values = BTreeMap::new();
         self.site.collect(&rule.body, &mut values, self.pseudo);
         let result = *values.get("result")?;
-        let frame = Call { rule, scope, values, arguments, caller: self.active, parent: self.locals };
-        let next = FunctionEvaluation { scope, active: Some(&frame), locals: Some(&frame), ..self };
+        let frame = Call { rule, scope, values, arguments, parent: self.locals };
+        let next = FunctionEvaluation { scope, locals: Some(&frame), resolving: Some(&resolution), ..self };
+        // Defaults and winning locals are computed even when result does not
+        // read them. A local cycle alone leaves the function's result usable.
+        for (index, supplied) in frame.arguments.iter().enumerate() {
+            if supplied.is_none() {
+                let _ = next.parameter(&frame, index, vars, depth + 1);
+            }
+        }
+        for name in frame.values.keys().filter(|name| name.starts_with("--")) {
+            let _ = next.variable(name, vars, depth + 1);
+        }
+        if resolution.cyclic.get() { return None; }
         let result = substitute_value(result, vars, depth + 1, Some(next))?;
+        if resolution.cyclic.get() { return None; }
         compute_value(&rule.signature.returns, result)
     }
 }
