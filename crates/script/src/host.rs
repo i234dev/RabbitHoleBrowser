@@ -306,7 +306,7 @@ const FRAME_ARENA: u32 = 0x4000_0000;
 const BRIDGED_DOC: u32 = FRAME_DOC | FRAME_ARENA;
 
 thread_local! {
-    static FRAME_ARENAS: RefCell<HashMap<u32, std::rc::Weak<FrameDocumentData>>> = RefCell::new(HashMap::new());
+    static FRAME_ARENAS: RefCell<HashMap<u32, std::rc::Weak<FrameDocumentData>>> = RefCell::new(HashMap::default());
     static FRAME_RETIREMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
