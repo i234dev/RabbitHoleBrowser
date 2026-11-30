@@ -91,6 +91,32 @@ fn selection_api_semantics() {
 }
 
 #[test]
+fn selection_text_reads_only_the_focused_textarea() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, "<p id=p>Document</p><textarea id=area>a😀\nb</textarea><input id=password type=password value=secret>");
+    check(&engine, &mut page, r#"
+        const selection = getSelection();
+        const area = document.getElementById('area');
+        const password = document.getElementById('password');
+        area.setSelectionRange(1, 4, 'backward');
+        eq(selection.toString(), '', 'unfocused textarea');
+        area.focus();
+        eq(selection.toString(), '😀\n', 'textarea text and newline');
+        eq(selection.rangeCount, 0, 'textarea selection leaves document range empty');
+        area.setSelectionRange(1, 2);
+        eq(selection.toString().charCodeAt(0), 0xd83d, 'offsets count UTF-16 code units');
+        selection.selectAllChildren(document.getElementById('p'));
+        eq(selection.toString(), 'Document', 'document range still takes precedence');
+        selection.removeAllRanges();
+        area.setSelectionRange(2, 2);
+        eq(selection.toString(), '', 'collapsed textarea selection');
+        password.focus();
+        password.setSelectionRange(0, 6);
+        eq(selection.toString(), '', 'password text is excluded');
+    "#);
+}
+
+#[test]
 fn selection_is_shared_with_the_user_agent_and_live() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, PAGE);
