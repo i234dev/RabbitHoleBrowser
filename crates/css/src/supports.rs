@@ -186,11 +186,12 @@ fn strip_important(value: &[Token]) -> Option<&[Token]> {
 
 /// A declaration value is never valid with a top-level `;`, unbalanced
 /// brackets or bad tokens.
-fn well_formed(value: &[Token]) -> bool {
+pub(crate) fn well_formed(value: &[Token]) -> bool {
     let mut stack = Vec::new();
     for t in value {
         match t {
-            Token::Semicolon | Token::BadString | Token::BadUrl => return false,
+            Token::Semicolon if stack.is_empty() => return false,
+            Token::BadString | Token::BadUrl => return false,
             Token::OpenParen | Token::Function(_) => stack.push(')'),
             Token::OpenBracket => stack.push(']'),
             Token::OpenBrace => stack.push('}'),
@@ -215,7 +216,7 @@ fn well_formed(value: &[Token]) -> bool {
 pub fn evaluate_property(name: &str, value: &[Token]) -> bool {
     let name = name.to_ascii_lowercase();
     let Some(value) = strip_important(trim(value)) else { return false };
-    if !well_formed(value) {
+    if !well_formed(value) || !crate::function::valid_calls(value) {
         return false;
     }
     if name.starts_with("--") {

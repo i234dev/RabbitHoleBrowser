@@ -974,7 +974,7 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
-                    if value.is_empty() {
+                    if value.is_empty() || !function::valid_calls(&value) {
                         continue;
                     }
                     decls.push(Declaration {

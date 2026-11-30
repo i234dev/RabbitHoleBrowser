@@ -4634,6 +4634,9 @@ pub fn recognizes_property(name: &str) -> bool {
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.
 pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
+    if has_call(value) {
+        return Some(recognizes_property(name) && rabbithole_css::function::valid_calls(value));
+    }
     if name.starts_with("--") {
         return Some(true);
     }
