@@ -213,12 +213,12 @@ fn indexeddb_clear_origin_closes_connections_without_touching_other_origins() {
     let mut second = engine.load(&other.origin, viewport).unwrap();
     for page in [&mut first, &mut second] {
         engine.eval_in_page(page, r#"
-          var ready = false, closed = false, db;
+          var ready = false, connectionClosed = false, db;
           const request = indexedDB.open('keep', 1);
           request.onupgradeneeded = () => request.result.createObjectStore('records');
           request.onsuccess = () => {
             db = request.result;
-            db.onclose = () => { closed = true; };
+            db.onclose = () => { connectionClosed = true; };
             ready = true;
           };
         "#);
@@ -226,9 +226,9 @@ fn indexeddb_clear_origin_closes_connections_without_touching_other_origins() {
     }
     assert_eq!(engine.indexed_db.origins().len(), 2);
     engine.indexed_db.clear_origins(std::slice::from_ref(&origin.origin)).unwrap();
-    wait(&engine, &mut first, "closed === true");
+    wait(&engine, &mut first, "connectionClosed === true");
     assert_eq!(engine.indexed_db.origins(), [other.origin.clone()]);
-    assert_eq!(engine.eval_in_page(&mut second, "!closed && db.version === 1"), "true");
+    assert_eq!(engine.eval_in_page(&mut second, "!connectionClosed && db.version === 1"), "true");
     engine.eval_in_page(&mut first, "var count; indexedDB.databases().then(dbs => count = dbs.length)");
     wait(&engine, &mut first, "count === 0");
 }
