@@ -60,6 +60,8 @@ pub struct ScriptState {
     /// DOM changed by scripts since the last style/layout.
     pub dom_dirty: bool,
     pub pending_navigation: Option<PendingNavigation>,
+    pub(crate) meta_refresh_dirty: bool,
+    pub(crate) declarative_refresh_document: Option<rabbithole_dom::DocumentWeak>,
     pub new_windows: Vec<Url>,
     pub console: Vec<(String, String)>,
     pub dialogs: Vec<Dialog>,
@@ -2110,6 +2112,11 @@ impl Engine {
             out.relayout = true;
         }
         out.navigation = page.script.pending_navigation.take();
+        if out.navigation.is_none() {
+            out.navigation = page.take_mutated_meta_refresh(self.scripting, false);
+        } else {
+            page.script.meta_refresh_dirty = false;
+        }
         out.new_windows = std::mem::take(&mut page.script.new_windows);
         out.dialogs = std::mem::take(&mut page.script.dialogs);
         out.scroll_to = page.requested_scroll.take();
