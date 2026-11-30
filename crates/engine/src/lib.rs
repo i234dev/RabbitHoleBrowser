@@ -3198,13 +3198,14 @@ impl Page {
             }
             // Layout stores viewport-fixed boxes in viewport coordinates.
             // Convert back to document space before CSSOM subtracts scroll.
+            let top_layer = self.doc.top_layer.contains(&n);
             if style.is_some_and(|s| s.position == rabbithole_style::Position::Fixed)
-                && self.layout.box_of(&self.doc, n).is_some_and(|b| b.fixed)
+                && (if top_layer { self.layout.top_layer_box(&self.doc, n) } else { self.layout.box_of(&self.doc, n) }).is_some_and(|b| b.fixed)
             {
                 return r.translate(self.page_scroll.0, self.page_scroll.1);
             }
             // The top layer is painted outside the DOM ancestors' transforms.
-            if self.doc.top_layer.contains(&n) {
+            if top_layer {
                 break;
             }
             cur = self.doc.flat_parent(n);

@@ -648,6 +648,55 @@ fn computed_overlay_follows_the_top_layer_and_ignores_author_values() {
 }
 
 #[test]
+fn vertical_modal_dialog_lays_out_and_paints_in_the_physical_viewport() {
+    let mut engine = engine();
+    for (root_mode, ancestor_mode, dialog_mode) in [
+        ("vertical-rl", "vertical-rl", "vertical-rl"),
+        ("vertical-lr", "vertical-lr", "vertical-lr"),
+        ("vertical-rl", "vertical-rl", "horizontal-tb"),
+        ("vertical-lr", "horizontal-tb", "vertical-lr"),
+        ("horizontal-tb", "vertical-rl", "horizontal-tb"),
+        ("horizontal-tb", "horizontal-tb", "vertical-rl"),
+    ] {
+        let html = format!(r#"<!doctype html><style>
+            html {{ writing-mode: {root_mode}; background: white }}
+            #ancestor {{
+                writing-mode: {ancestor_mode}; position: relative; top: 35px; left: 60px;
+                width: 1px; height: 1px; transform: translate(15px, 30px); overflow: hidden;
+            }}
+            dialog {{
+                writing-mode: {dialog_mode}; width: 20px; height: 10px;
+                min-width: 0; min-height: 0; max-width: none; max-height: none;
+                border: 0; padding: 0; background: lime;
+            }}
+            dialog::backdrop {{ background: blue }}
+        </style><div id=ancestor><dialog id=panel></dialog></div>"#);
+        let mut page = engine.load_html(
+            &html,
+            Url::parse("https://example.test/").unwrap(),
+            Viewport { width: 40.0, height: 100.0 },
+        );
+        let rect = eval(&engine, &mut page, r#"
+            const panel = document.getElementById('panel');
+            const rect = () => {
+                const r = panel.getBoundingClientRect();
+                return [r.left, r.top, r.width, r.height].join(',');
+            };
+            panel.showModal();
+            rect();
+        "#);
+        assert_eq!(rect, "10,45,20,10", "{root_mode} / {ancestor_mode} / {dialog_mode}");
+        let canvas = render(&engine, &mut page);
+        assert_eq!(rgb(&canvas, 20, 50), (0, 255, 0), "paint must follow CSSOM geometry");
+        assert_eq!(rgb(&canvas, 5, 10), (0, 0, 255), "backdrop uses the physical viewport");
+
+        assert_eq!(eval(&engine, &mut page, "document.getElementById('ancestor').style.display = 'none'; rect()"), "0,0,0,0");
+        let canvas = render(&engine, &mut page);
+        assert_eq!(rgb(&canvas, 20, 50), (255, 255, 255), "display:none hides both the dialog and backdrop");
+    }
+}
+
+#[test]
 fn hidden_backdrop_does_not_target_the_modal_from_a_click_on_inert_content() {
     let mut engine = engine();
     let mut page = engine.load_html(

@@ -241,6 +241,17 @@ fn transpose_subtree(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
         if c.wm_wrapper {
             continue;
         }
+        // A top-layer box uses physical viewport coordinates. Its own
+        // writing mode still determines how to lay out its contents.
+        if c.style.overlay {
+            if c.style.writing_mode.is_vertical() {
+                let c = std::mem::replace(&mut b.children[i], LayoutBox::new(BoxKind::Block, None, b.style.clone()));
+                b.children[i] = wrap(c, cache, false, WritingMode::HorizontalTb);
+            } else {
+                prepare_children(&mut b.children[i], cache);
+            }
+            continue;
+        }
         // A horizontal block inside the vertical subtree is an orthogonal
         // flow of its own.
         // Images stay upright: they are wrapped like horizontal blocks.
@@ -299,6 +310,7 @@ fn wrap(mut r: LayoutBox, cache: &mut Cache, is_root: bool, outer: WritingMode) 
     ws.display = if phys.display.is_inline_level() { Display::InlineBlock } else { Display::Block };
     ws.display_before_blockification = phys.display_before_blockification;
     ws.position = phys.position;
+    ws.overlay = phys.overlay;
     ws.inset = phys.inset;
     ws.z_index = phys.z_index;
     // The legacy `clip` of an absolutely positioned box: the wrapper is
@@ -364,6 +376,7 @@ fn wrap(mut r: LayoutBox, cache: &mut Cache, is_root: bool, outer: WritingMode) 
         prepare_children(&mut r, cache);
     }
     let mut inner = (*r.style).clone();
+    inner.overlay = false;
     // Background images and gradients are painted by the wrapper in
     // physical space (they must not turn with the contents).
     if outer == WritingMode::HorizontalTb && (phys.background_image.is_some() || !phys.background_layers.is_empty()) {

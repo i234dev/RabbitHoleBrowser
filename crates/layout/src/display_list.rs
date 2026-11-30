@@ -544,7 +544,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         .top_layer
         .iter()
         .filter(|&&n| ctx.doc.is_connected(n))
-        .filter_map(|&n| tree.box_of(ctx.doc, n).filter(|b| b.node == Some(n)).map(|b| (n, b)))
+        .filter_map(|&n| tree.top_layer_box(ctx.doc, n).map(|b| (n, b)))
         .collect();
     // Inline elements with opacity paint as groups; with an outline, their
     // fragments get one (both rare: one pass over the styles finds them).
@@ -1428,6 +1428,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         } else {
             // Not fixed (author styles): painted where it is, still on top.
             self.list.push(DisplayItem::PopFixed);
+            self.scope = saved;
+            self.bounds = saved_bounds;
             self.paint_stacking_context(b, saved_bounds);
             self.list.push(DisplayItem::PushFixed);
         }
