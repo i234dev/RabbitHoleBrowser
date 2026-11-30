@@ -2,7 +2,7 @@
 //! independent contexts: its lexical tree scope and its styled element.
 
 use super::{substitute_value, MatchCtx, Matched, ScopeIndex, Vars};
-use crate::values::{parse_color_component, parse_length, LengthValue, Lin};
+use crate::values::{number, parse_color_component, parse_length, LengthValue, Lin};
 use rabbithole_css::container::{self, StyleSource};
 use rabbithole_css::function::{arguments, function_contents, split_at_first, split_on, trim, unbrace, wide_keyword, Syntax};
 use rabbithole_css::{FunctionRule, FunctionStatement, MatchState, MediaEnv, Token};
@@ -315,16 +315,25 @@ fn compute_value(syntax: &Syntax, mut value: Vec<Token>) -> Option<Vec<Token>> {
         return None;
     }
     let tokens = trim(&value);
-    match syntax.single_type() {
+    let kind = syntax.single_type();
+    match kind {
         Some("color") => { parse_color_component(tokens)?; }
-        Some("length" | "length-percentage" | "number" | "integer" | "percentage") if matches!(tokens.first(), Some(Token::Function(_))) => {
+        Some("number" | "integer") => {
+            let n = number(tokens)?;
+            value = vec![Token::Number(if kind == Some("integer") { (n + 0.5).floor() } else { n })];
+        }
+        Some("length" | "length-percentage" | "percentage") if matches!(tokens.first(), Some(Token::Function(_))) => {
             let length = parse_length(tokens)?;
+            if kind == Some("length") && tokens.iter().any(|t| matches!(t, Token::Percentage(_))) {
+                return None;
+            }
+            if kind == Some("percentage") && tokens.iter().any(|t| matches!(t, Token::Dimension(..))) {
+                return None;
+            }
             match length {
                 LengthValue::Px(px) => value = vec![Token::Dimension(px, "px".into())],
-                LengthValue::Calc(lin) if lin.is_number && matches!(syntax.single_type(), Some("number" | "integer")) => {
-                    let number = if syntax.single_type() == Some("integer") { (lin.num + 0.5).floor() } else { lin.num };
-                    value = vec![Token::Number(number)];
-                }
+                LengthValue::Calc(lin) if lin.is_number => return None,
+                LengthValue::Calc(lin) if kind == Some("percentage") => value = vec![Token::Percentage(lin.percent)],
                 LengthValue::Calc(lin) if pure_pixels(&lin) => value = vec![Token::Dimension(lin.px, "px".into())],
                 _ => {}
             }

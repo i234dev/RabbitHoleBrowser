@@ -1226,11 +1226,13 @@ fn typed_custom_functions_resolve_argument_values_and_defaults() {
             result: calc(var(--x) + var(--by));\
          }\
          @function --use(--x <length>: 8px, --y: var(--x)) { --x: 11px; result: var(--y); }\
-         div { width: --add(--add(30px), red); height: --use(); }",
+         @function --numeric(--x <number>: 9) returns <length> { result: calc(var(--x) * 1px); }\
+         div { width: --add(--add(30px), red); height: --use(); margin-left: --numeric(calc(3px * 2)); }",
     );
     let div = style_of(&doc, &tree, "div");
     assert_eq!(div.width, Length::Px(34.0));
     assert_eq!(div.height, Length::Px(8.0));
+    assert_eq!(div.margin.left, Length::Px(9.0));
 }
 
 #[test]
