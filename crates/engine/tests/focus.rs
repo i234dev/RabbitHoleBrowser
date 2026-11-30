@@ -59,6 +59,41 @@ fn focus_order_reflects_visibility_and_tabindex_changes() {
 }
 
 #[test]
+fn invoked_popover_focus_follows_the_trigger_and_nested_slots() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+        <button id=before>Before</button>
+        <div id=child popover>
+            <div><template shadowrootmode=open><slot></slot></template>
+            <button id=leaf>Child item</button></div>
+        </div>
+        <button id=after>After</button>
+        <div id=parent popover tabindex=0>
+            <button id=submenu>Open submenu</button><button id=tail>Last item</button>
+        </div>
+        <button id=trigger tabindex=1>Open menu</button>
+    "#);
+    let opened = engine.eval_in_page(&mut page, r#"
+        const trigger = document.querySelector('#trigger'), submenu = document.querySelector('#submenu');
+        const menu = document.querySelector('#parent'), child = document.querySelector('#child');
+        menu.showPopover({source: trigger});
+        child.showPopover({source: submenu});
+        menu.matches(':popover-open') && child.matches(':popover-open')
+    "#);
+    assert_eq!(opened, "true");
+    assert_eq!(order(&page), ["trigger", "parent", "submenu", "leaf", "tail", "before", "after"]);
+    let submenu = page.doc.element_by_id("submenu");
+    engine.focus_element(&mut page, submenu);
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers::default());
+    assert_eq!(page.state.focused, page.doc.element_by_id("leaf"));
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers { shift: true, ..Modifiers::default() });
+    assert_eq!(page.state.focused, submenu);
+
+    engine.eval_in_page(&mut page, "trigger.inert = true");
+    assert_eq!(order(&page), ["before", "after", "parent", "submenu", "leaf", "tail"]);
+}
+
+#[test]
 fn tab_traverses_shadow_focus_scopes_in_both_directions() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, r#"<!doctype html>
