@@ -350,6 +350,39 @@ fn service_worker_fetch_abort_preserves_reason_and_drops_unconsumed_interception
 }
 
 #[test]
+fn fetch_request_validation_takes_priority_over_abort() {
+    let (mut env, mut host) = controlled_worker("onfetch = () => console.log('unexpected fetch');");
+    run(&mut env, &mut host, r#"
+        const early = new AbortController();
+        const during = new AbortController();
+        const after = new AbortController();
+        early.abort('early');
+        const requests = [
+            fetch('not-sent', {signal: early.signal, window: {}}),
+            fetch('not-sent', {signal: during.signal, mode: {toString() {
+                during.abort('during');
+                return 'navigate';
+            }}}),
+            fetch('not-sent', {signal: after.signal, mode: 'navigate'}),
+        ];
+        after.abort('after');
+        const request = new Request('not-sent', {signal: early.signal, method: 'POST', body: 'payload'});
+        const order = [];
+        const aborted = fetch(request).catch(err => {
+            order.push('abort');
+            return err === 'early' && request.bodyUsed;
+        });
+        Promise.resolve().then(() => order.push('microtask'));
+        Promise.all([...requests.map(p => p.then(() => false, err => err instanceof TypeError)), aborted])
+            .then(results => console.log(results.join(','), order.join(',')));
+    "#);
+    drive_fetch(&mut env, &mut host, 3);
+    let output = logs(&env);
+    assert!(output.iter().any(|entry| entry.ends_with("true,true,true,true abort,microtask")));
+    assert!(!output.iter().any(|entry| entry.ends_with("unexpected fetch")));
+}
+
+#[test]
 fn service_worker_fetch_policy_getters_are_rooted_and_roundtrip_through_clone() {
     let (mut env, mut host) = controlled_worker(r#"
         onfetch = e => e.respondWith(Promise.resolve().then(() => {
