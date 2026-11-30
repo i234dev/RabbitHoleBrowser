@@ -473,6 +473,14 @@ pub(super) fn item_layer(tracks:&SharedTracks,start:usize,end:usize,gap:f32)->(f
     let after=if end==tracks.sizes.len() {tracks.inset_end} else {tracks.edge_after[end-1]+(gap-tracks.gap)*0.5};
     (before,after)
 }
+
+/// Block percentages use the local subgrid area. The inherited lines
+/// and synthetic margins still govern alignment.
+pub(super) fn item_block_basis(rows: &TrackList, start: usize, end: usize, gap: f32, area: f32) -> Option<f32> {
+    let (before, after) = item_layer(rows.inherited.as_ref()?, start, end, gap);
+    Some((area - before - after).max(0.0))
+}
+
 pub(super) fn item_edges(b:&LayoutBox,it:&mut GridItem,column_gap:f32,row_gap:f32) {
     for (rows,gap) in [(false,column_gap),(true,row_gap)] {
         let Some(tracks)=shared(b,rows) else {continue;};

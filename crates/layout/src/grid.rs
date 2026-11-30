@@ -1471,12 +1471,9 @@ impl<'a> Layouter<'a> {
         for it in items.iter_mut() {
             let (ax, aw) = span_size(&cols.tracks, &col_pos, it.area.col.0 as usize, it.area.col.1 as usize);
             let (ay, ah) = span_size(&rows.tracks, &row_pos, it.area.row.0 as usize, it.area.row.1 as usize);
-            // Resolve block percentages against the local subgrid area. The
-            // inherited lines and synthetic margins still govern alignment.
-            let block_basis = rows.inherited.as_ref().map_or(ah, |axis| {
-                let (before, after) = subgrid::item_layer(axis, it.area.row.0 as usize, it.area.row.1 as usize, row_gap);
-                (ah - before - after).max(0.0)
-            });
+            let block_basis = subgrid::item_block_basis(
+                &rows, it.area.row.0 as usize, it.area.row.1 as usize, row_gap, ah,
+            ).unwrap_or(ah);
             if ordinary_axis_consumer||subgrid::requests(&b.children[it.idx])!=(false,false)||percent_edges(&b.children[it.idx].style) {*it=subgrid::rebase_item(it,&b.children[it.idx].style,cbw,aw);}
             let child=&mut b.children[it.idx];
             let (column_request,row_request)=subgrid::requests(child);

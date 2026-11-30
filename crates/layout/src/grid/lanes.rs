@@ -817,7 +817,7 @@ impl<'a> Layouter<'a> {
             avail.unwrap_or_else(|| intrinsic_row_content_height(&style, cbw, rows_extent))
         });
         let tracks = tl.tracks.clone();
-        let mut placed: Vec<(f32, f32)> = vec![(0.0, 0.0); items.len()];
+        let mut placed = vec![(0.0, 0.0, None); items.len()];
         let pl = place(&items, &tl.tracks, tol, col_gap, dir.track_reverse, dense, |i, s| {
             let it = &items[i];
             let (ay, ah) = span_size(&tracks, &row_pos, s, s + it.span);
@@ -825,15 +825,20 @@ impl<'a> Layouter<'a> {
             subgrid::item_edges(b,&mut gi,col_gap,row_gap);
             let child = &mut b.children[it.idx];
             let (columns,rows)=subgrid::requests(child);
+            let block_basis = if rows {
+                None
+            } else {
+                subgrid::item_block_basis(&tl, s, s + it.span, row_gap, ah)
+            };
             let columns=columns.then_some(subgrid::AxisInheritance::Stacking);
             let rows=rows.then(||subgrid::section(&tl,&row_pos,s,s+it.span,row_gap,it.fixed.is_some()));
-            placed[i]=self.with_subgrid(child,columns,rows,cbw,|this,child| {
+            let (y, outer_width) = self.with_subgrid(child,columns,rows,cbw,|this,child| {
                 subgrid::stretch_item(child,&mut gi);
                 let mut margin = gi.edges.margin;
                 let stretch = matches!(gi.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
                     && !gi.edges.auto.top && !gi.edges.auto.bottom
                     && child.style.height.is_auto() && child.kind != BoxKind::Image;
-                let lcb = Cb { x:0.,width:cbw,height:Some(ah) };
+                let lcb = Cb { x:0.,width:cbw,height:Some(block_basis.unwrap_or(ah)) };
                 let mut bfc = Bfc::new();
                 if child.kind == BoxKind::Image && gi.align == ItemAlign::Stretch && child.style.height.is_auto() && !gi.edges.auto.top && !gi.edges.auto.bottom {
                     let h = (ah-gi.edges.pb_v-gi.edges.margin_sum(Axis::Column)).max(0.);
@@ -849,22 +854,23 @@ impl<'a> Layouter<'a> {
                 child.margin=margin;
                 (ay+dy+gi.edges.margin.top,child.rect.w+margin.left+margin.right)
             });
-            placed[i].1
+            placed[i] = (y, outer_width, block_basis);
+            outer_width
         });
         let extent = cbw;
         let rtl = style.direction == rabbithole_style::Direction::Rtl;
         let shift = stacking_shift(style.justify_content, style.justify_content_flags, extent - pl.range, dir.fill_reverse);
         let limits = stacking_limits(&items, &pl, col_gap, extent - shift);
         for (i, it) in items.iter().enumerate() {
-            let (y, mut outer) = placed[i];
+            let (y, mut outer, block_basis) = placed[i];
             let free = limits[i] - pl.pos[i] - outer;
-            let ah = b.children[it.idx].rect.h;
+            let cb_height = block_basis.unwrap_or(b.children[it.idx].rect.h);
             let child=&mut b.children[it.idx];
             let (columns,rows)=subgrid::requests(child);
             let s=pl.start[i];
             let columns=columns.then_some(subgrid::AxisInheritance::Stacking);
             let rows=rows.then(||subgrid::section(&tl,&row_pos,s,s+it.span,row_gap,it.fixed.is_some()));
-            let off=self.with_subgrid(child,columns,rows,cbw,|this,child|this.lane_stack_align(child,it,it.justify,free,cbw,false,Some(ah)));
+            let off=self.with_subgrid(child,columns,rows,cbw,|this,child|this.lane_stack_align(child,it,it.justify,free,cbw,false,Some(cb_height)));
             if it.justify == ItemAlign::Stretch && free > 0.01 {
                 outer = b.children[it.idx].rect.w + b.children[it.idx].margin.left + b.children[it.idx].margin.right;
             }

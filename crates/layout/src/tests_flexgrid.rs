@@ -827,6 +827,32 @@ fn grid_lanes_row_fit_tolerance_uses_intrinsic_content_height() {
 }
 
 #[test]
+fn nested_row_lanes_resolve_block_percentages_after_subgrid_margins() {
+    let html = "<div id=grid><div id=outer class=subgrid><div id=middle class=subgrid>\
+                <div id=inner class=subgrid><div id=a></div><div id=b></div><div id=c></div>\
+                </div></div></div></div>";
+    let css = "body { margin: 0 } \
+               #grid { display: grid-lanes; grid-template-rows: 100px 200px 300px; width: max-content; border: 2px solid } \
+               .subgrid { display: grid-lanes; grid-template-rows: subgrid; border: 2px solid } \
+               #outer, #inner { grid-row: 1 / -1 } \
+               #middle { grid-row: 2; margin-block-start: 20% } \
+               #inner > div { grid-row: 1; width: 84px; height: 100% }";
+    let fx = Fx::new(html, css);
+    let t = fx.layout();
+    let outer = fx.by_id(&t, "outer");
+    let middle = fx.by_id(&t, "middle");
+    let inner = fx.by_id(&t, "inner");
+    assert_near!(outer.content_rect.w, 260.0);
+    assert_near!(middle.rect.y - outer.rect.y, 152.0);
+    assert_near!(inner.content_rect.h, 140.0);
+    for id in ["a", "b", "c"] {
+        let item = fx.by_id(&t, id);
+        assert_near!(item.rect.y, inner.content_rect.y);
+        assert_near!(item.rect.h, 140.0);
+    }
+}
+
+#[test]
 fn grid_lanes_row_last_baseline_aligns_with_subgrid_items() {
     let html = "<div id=g><div id=a>X</div><div id=sub><div id=b>X</div><div id=c>X</div></div></div>";
     let css = "#g { display: grid-lanes; grid-template-rows: auto; height: 100px; \
