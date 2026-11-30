@@ -533,9 +533,12 @@ fn e_attach_shadow(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         clonable: dict_bool(realm, &init, "clonable")?.unwrap_or(false),
         serializable: dict_bool(realm, &init, "serializable")?.unwrap_or(false),
     };
+    let reference = dict_value(realm, &init, "referenceTarget")?;
+    let reference = if reference.is_nullish() { None } else { Some(realm.to_rust_string(reference)?) };
     let root = with_doc(n.doc, |doc| {
         let root = doc.attach_shadow(n.node);
         doc.shadow_info.insert(root, info);
+        doc.set_shadow_reference_target(root, reference);
         NodeRef { doc: n.doc, node: root }
     });
     if n.doc == 0 {
