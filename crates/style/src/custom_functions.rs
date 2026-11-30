@@ -4,7 +4,7 @@
 use super::{substitute_value, MatchCtx, Matched, ScopeIndex, Vars};
 use crate::values::{parse_color_component, parse_length, LengthValue, Lin};
 use rabbithole_css::container::{self, StyleSource};
-use rabbithole_css::function::{arguments, trim, unbrace, wide_keyword, Syntax};
+use rabbithole_css::function::{arguments, function_contents, split_at_first, split_on, trim, unbrace, wide_keyword, Syntax};
 use rabbithole_css::{FunctionRule, FunctionStatement, MatchState, MediaEnv, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::cell::Cell;
@@ -82,6 +82,7 @@ impl<'a> FunctionSite<'a> {
             active: None,
             locals: None,
             defaults: None,
+            resolving: None,
             pseudo,
         }
     }
@@ -120,6 +121,14 @@ struct Call<'a> {
     parent: Option<&'a Call<'a>>,
 }
 
+struct VariableResolution<'a> {
+    frame: &'a Call<'a>,
+    name: &'a str,
+    default: bool,
+    cyclic: Cell<bool>,
+    parent: Option<&'a VariableResolution<'a>>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct FunctionEvaluation<'a> {
     site: &'a FunctionSite<'a>,
@@ -130,6 +139,7 @@ pub(super) struct FunctionEvaluation<'a> {
     /// Defaults can read other arguments but not descriptors of their own
     /// call. The same frame becomes visible again when evaluating result.
     defaults: Option<&'a Call<'a>>,
+    resolving: Option<&'a VariableResolution<'a>>,
     pseudo: bool,
 }
 
@@ -141,15 +151,36 @@ impl<'a> FunctionEvaluation<'a> {
         Some(())
     }
 
+    fn begin_variable(self, frame: &'a Call<'a>, name: &'a str, default: bool) -> Option<VariableResolution<'a>> {
+        let mut current = self.resolving;
+        while let Some(variable) = current {
+            if std::ptr::eq(variable.frame, frame) && variable.name == name && variable.default == default {
+                let mut cycle = self.resolving;
+                while let Some(member) = cycle {
+                    member.cyclic.set(true);
+                    if std::ptr::eq(member, variable) {
+                        break;
+                    }
+                    cycle = member.parent;
+                }
+                return None;
+            }
+            current = variable.parent;
+        }
+        Some(VariableResolution { frame, name, default, cyclic: Cell::new(false), parent: self.resolving })
+    }
+
     pub(super) fn variable(self, name: &str, vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
         let mut current = self.locals;
         while let Some(frame) = current {
             current = frame.parent;
             let parameter = frame.rule.signature.parameters.iter().position(|p| p.name == name);
             if self.defaults.is_none_or(|defaults| !std::ptr::eq(defaults, frame)) {
-                if let Some(value) = frame.values.get(name) {
-                    let scoped = Self { scope: frame.scope, locals: Some(frame), ..self };
+                if let Some((key, value)) = frame.values.get_key_value(name) {
+                    let resolving = self.begin_variable(frame, key, false)?;
+                    let scoped = FunctionEvaluation { scope: frame.scope, locals: Some(frame), resolving: Some(&resolving), ..self };
                     let value = substitute_value(value, vars, depth + 1, Some(scoped))?;
+                    if resolving.cyclic.get() { return None; }
                     match wide_keyword(&value) {
                         Some("inherit") => continue,
                         Some("initial") => return scoped.parameter(frame, parameter?, vars, depth),
@@ -176,15 +207,77 @@ impl<'a> FunctionEvaluation<'a> {
 
     fn parameter(self, frame: &'a Call<'a>, index: usize, vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
         if let Some(value) = &frame.arguments[index] {
+            self.charge(value.len())?;
             return Some(value.clone());
         }
         let param = &frame.rule.signature.parameters[index];
-        let defaults = Self { scope: frame.scope, locals: Some(frame), defaults: Some(frame), ..self };
-        let value = substitute_value(unbrace(trim(param.default.as_deref()?)), vars, depth + 1, Some(defaults))?;
-        if wide_keyword(&value).is_some() {
+        let default = param.default.as_deref()?;
+        let resolving = self.begin_variable(frame, &param.name, true)?;
+        let defaults = FunctionEvaluation { scope: frame.scope, locals: Some(frame), defaults: Some(frame), resolving: Some(&resolving), ..self };
+        let value = substitute_value(unbrace(trim(default)), vars, depth + 1, Some(defaults))?;
+        if resolving.cyclic.get() {
             return None;
         }
-        compute_value(&param.syntax, value)
+        match wide_keyword(&value) {
+            Some("inherit") => {
+                let outside = FunctionEvaluation { locals: frame.parent, defaults: None, ..defaults };
+                compute_value(&param.syntax, outside.variable(&param.name, vars, depth)?)
+            }
+            Some(_) => None,
+            None => compute_value(&param.syntax, value),
+        }
+    }
+
+    pub(super) fn conditional(self, body: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
+        for branch in split_on(body, &Token::Semicolon).into_iter().filter(|branch| !branch.is_empty()) {
+            let (condition, result) = split_at_first(branch, &Token::Colon)?;
+            if self.condition(condition, vars, depth)? {
+                return substitute_value(result, vars, depth + 1, Some(self));
+            }
+        }
+        None
+    }
+
+    fn condition(self, condition: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
+        if matches!(condition, [Token::Ident(word)] if word.eq_ignore_ascii_case("else")) {
+            return Some(true);
+        }
+        let [Token::Function(name), tail @ ..] = condition else { return None };
+        let (body, rest) = function_contents(tail)?;
+        if !trim(rest).is_empty() { return None; }
+        if name.eq_ignore_ascii_case("media") {
+            return Some(rabbithole_css::parse_media_tokens(body).evaluate(self.site.env));
+        }
+        if name.eq_ignore_ascii_case("supports") {
+            return Some(rabbithole_css::supports::evaluate_script_condition(body));
+        }
+        if !name.eq_ignore_ascii_case("style") {
+            return None;
+        }
+        let (name, value) = split_at_first(body, &Token::Colon).map_or((trim(body), None), |(name, value)| (name, Some(value)));
+        let [Token::Ident(name)] = name else { return None };
+        if !name.starts_with("--") { return None; }
+        let actual = self.variable(name, vars, depth + 1);
+        let Some(value) = value else { return Some(actual.is_some()) };
+        let specified = substitute_value(value, vars, depth + 1, Some(self))?;
+        let expected = match wide_keyword(&specified) {
+            Some("initial") => self.locals.and_then(|frame| {
+                let i = frame.rule.signature.parameters.iter().position(|p| p.name == *name)?;
+                self.parameter(frame, i, vars, depth + 1)
+            }),
+            Some("inherit" | "unset") => {
+                let outside = Self { locals: self.locals.and_then(|frame| frame.parent), defaults: None, ..self };
+                outside.variable(name, vars, depth + 1)
+            }
+            Some(_) => return Some(false),
+            None => Some(specified),
+        };
+        Some(match (actual, expected) {
+            (None, None) => true,
+            (Some(actual), Some(expected)) => actual.iter().filter(|t| **t != Token::Whitespace)
+                .eq(expected.iter().filter(|t| **t != Token::Whitespace)),
+            _ => false,
+        })
     }
 
     pub(super) fn call(self, name: &str, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
