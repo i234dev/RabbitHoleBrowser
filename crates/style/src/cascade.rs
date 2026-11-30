@@ -1592,7 +1592,8 @@ fn apply_declarations(
 
     // Top-layer elements generate a positioned box even if their authored
     // display does not generate a box or their position is in-flow.
-    if !pseudo && doc.top_layer.contains(&node) {
+    style.overlay = !pseudo && doc.top_layer.contains(&node);
+    if style.overlay {
         if !matches!(style.position, Position::Absolute | Position::Fixed) {
             style.position = Position::Absolute;
         }
@@ -4067,6 +4068,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         "position-area" => {
             if let Some(area) = props::anchor::PositionArea::parse(&comps) { style.position_area = area; }
         }
+        // The UA controls overlay through membership in the top layer.
+        "overlay" => {}
         "position" => {
             if let Some(kw) = values::ident(c0) {
                 style.position = match kw.as_str() {
@@ -4777,6 +4780,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if name == "overlay" {
+        return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));
     }
     if let Some(result) = props::anchor_length::specified(name,value,&|_| String::new()) {
         return Some(result.is_some());

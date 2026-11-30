@@ -606,6 +606,7 @@ impl HostEnv for EngineEnv<'_> {
         let styles = &self.page.styles;
         match pseudo {
             Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
+            Backdrop if self.page.doc.top_layer.contains(&node) => styles.marker.get(node)?.clone(),
             _ => styles.pseudo(node, pseudo).cloned(),
         }
     }
