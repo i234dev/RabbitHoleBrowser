@@ -432,6 +432,11 @@
   class AttributeRangeState {
     constructor(node) { this.sc = node; this.ec = node; this.so = 0; this.eo = 0; }
   }
+  function attributeRange(node) {
+    const range = Object.create(Range.prototype);
+    hidden(range, S, new AttributeRangeState(node));
+    return range;
+  }
   function selectRangePoints(range, node, start, end) {
     let s = range[S];
     if (node instanceof AttrC) {
@@ -520,11 +525,7 @@
     }
     cloneRange() {
       const s = this[S];
-      if (s instanceof AttributeRangeState) {
-        const r = Object.create(Range.prototype);
-        hidden(r, S, new AttributeRangeState(s.sc));
-        return r;
-      }
+      if (s instanceof AttributeRangeState) return attributeRange(s.sc);
       const r = new Range(), t = r[S];
       t.sc = s.sc; t.so = s.so; t.ec = s.ec; t.eo = s.eo;
       return r;
@@ -826,7 +827,12 @@
   function selArgs(args, required, method) {
     if (args.length < required) throw new TypeError(`Failed to execute '${method}' on 'Selection': ${required} argument${required > 1 ? 's' : ''} required, but only ${args.length} present.`);
   }
-  function collapsedRange(doc, node, offset) { const r = doc.createRange(); const s = r[S]; s.sc = node; s.so = offset; s.ec = node; s.eo = offset; return r; }
+  function collapsedRange(doc, node, offset) {
+    if (node instanceof AttrC) return attributeRange(node);
+    const r = doc.createRange(), s = r[S];
+    s.sc = node; s.so = offset; s.ec = node; s.eo = offset;
+    return r;
+  }
 
   // Caret movement for `modify` over the document's text, in tree order.
   const SKIP_TEXT = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'HEAD', 'TITLE', 'NOSCRIPT']);
