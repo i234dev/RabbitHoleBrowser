@@ -25,6 +25,7 @@ pub mod h2;
 pub mod transport;
 pub mod websocket;
 pub mod eventsource;
+mod headers;
 pub mod netlog;
 pub mod robots;
 
@@ -36,6 +37,7 @@ pub use fetch::{
 };
 pub use cache::{platform_cache_dir, CacheMode, HttpCache};
 pub use client::Priority;
+pub use headers::RequestHeaderValue;
 pub use cors::{CredentialsMode, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 pub use websocket::{WebSocket, WsEvent, WsMessage};
 pub use eventsource::{EventSource, SseEvent};

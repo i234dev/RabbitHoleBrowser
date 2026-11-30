@@ -6,6 +6,7 @@ use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, L
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::cookies::{CookieContext, CookieJar};
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
+use crate::RequestHeaderValue;
 use crate::url::{percent_decode, percent_encode_component, site_of, Url};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -299,7 +300,7 @@ pub struct Request {
     pub method: String,
     pub url: Url,
     pub body: Option<Body>,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<(String, RequestHeaderValue)>,
     /// Referrer source, filtered by `referrer_policy` for the wire. Legacy
     /// callers also derive the initiator from this when `initiator` is absent.
     /// Before service-worker dispatch this contains only the allowed referrer.
@@ -378,6 +379,10 @@ impl Request {
     }
     pub fn with_header(mut self, k: &str, v: &str) -> Request {
         self.headers.push((k.into(), v.into()));
+        self
+    }
+    pub fn with_header_bytes(mut self, name: &str, value: Vec<u8>) -> Request {
+        self.headers.push((name.into(), RequestHeaderValue::from_bytes(value)));
         self
     }
     /// Script (Fetch API) semantics with this mode and credentials.
@@ -813,7 +818,7 @@ struct CacheTee {
     cache: Arc<HttpCache>,
     key: String,
     status: u16,
-    req_headers: Vec<(String, String)>,
+    req_headers: Vec<(String, RequestHeaderValue)>,
     resp_headers: Vec<(String, String)>,
     times: (u64, u64),
 }
@@ -823,7 +828,7 @@ impl Read for CacheTee {
         match self.inner.read(out) {
             Ok(0) => {
                 if let Some(body) = self.buf.take() {
-                    self.cache.store(&self.key, "GET", self.status, &self.req_headers, &self.resp_headers, body, self.times.0, self.times.1);
+                    self.cache.store_request(&self.key, "GET", self.status, &self.req_headers, &self.resp_headers, body, self.times.0, self.times.1);
                 }
                 Ok(0)
             }
@@ -880,7 +885,7 @@ impl RedirectHeaders {
     }
 }
 
-fn has_header(h: &[(String, String)], name: &str) -> bool {
+fn has_header<T>(h: &[(String, T)], name: &str) -> bool {
     h.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
 }
 
@@ -1112,12 +1117,12 @@ impl Fetcher {
     /// Build the request headers in Chrome's order. `origin_header` is the
     /// `Origin` value to send, if any.
     #[allow(clippy::too_many_arguments)]
-    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: &'static str, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, String)> {
-        let mut h: Vec<(String, String)> = Vec::with_capacity(20);
+    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: &'static str, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, RequestHeaderValue)> {
+        let mut h: Vec<(String, RequestHeaderValue)> = Vec::with_capacity(20);
         let mode = req.mode.map(|m| m.as_str()).unwrap_or(default_mode(req.dest));
         if self.header_profile == HeaderProfile::Browser {
             let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"Google Chrome\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
-            h.push(("sec-ch-ua".into(), brand));
+            h.push(("sec-ch-ua".into(), brand.into()));
             h.push(("sec-ch-ua-mobile".into(), "?0".into()));
             h.push(("sec-ch-ua-platform".into(), platform_name().into()));
         }
@@ -1125,12 +1130,18 @@ impl Fetcher {
             h.push(("Upgrade-Insecure-Requests".into(), "1".into()));
         }
         if let Some(o) = origin_header {
-            h.push(("Origin".into(), o));
+            h.push(("Origin".into(), o.into()));
         }
-        if let Some(b) = body.filter(|b| !b.content_type.is_empty()) {
-            h.push(("Content-Type".into(), b.content_type.clone()));
+        if let Some(body) = body {
+            let content_type = req.headers.iter().find(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type") && crate::headers::valid_wire_header(name, value.as_bytes())
+            })
+                .map(|(_, value)| value.clone()).or_else(|| (!body.content_type.is_empty()).then(|| body.content_type.clone().into()));
+            if let Some(content_type) = content_type {
+                h.push(("Content-Type".into(), content_type));
+            }
         }
-        h.push(("User-Agent".into(), self.user_agent.clone()));
+        h.push(("User-Agent".into(), self.user_agent.clone().into()));
         h.push(("Accept".into(), default_accept(req.dest).into()));
         h.push(("Sec-Fetch-Site".into(), site.into()));
         h.push(("Sec-Fetch-Mode".into(), mode.into()));
@@ -1139,24 +1150,30 @@ impl Fetcher {
         }
         h.push(("Sec-Fetch-Dest".into(), dest_name(req.dest).into()));
         if let Some(r) = referer {
-            h.push(("Referer".into(), r));
+            h.push(("Referer".into(), r.into()));
         }
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
-        h.push(("Accept-Language".into(), self.accept_language.clone()));
+        h.push(("Accept-Language".into(), self.accept_language.clone().into()));
         if let Some(c) = cookie {
-            h.push(("Cookie".into(), c));
+            h.push(("Cookie".into(), c.into()));
         }
         // Fetcher-level then request-level headers override defaults.
-        for (k, v) in self.headers.iter().chain(req.headers.iter()) {
+        let defaults = self.headers.iter().map(|(name, value)| (name, value.as_bytes()));
+        let supplied = req.headers.iter().map(|(name, value)| (name, value.as_bytes()));
+        for (k, v) in defaults.chain(supplied) {
             if !redirect.keeps(k) {
                 continue;
             }
             if req.mode.is_some() && cors::is_forbidden_request_header(k) {
                 continue;
             }
+            if !crate::headers::valid_wire_header(k, v) {
+                continue;
+            }
+            let value = RequestHeaderValue::from_bytes(v.to_vec());
             match h.iter_mut().find(|(hk, _)| hk.eq_ignore_ascii_case(k)) {
-                Some(slot) => slot.1 = v.clone(),
-                None => h.push((k.clone(), v.clone())),
+                Some(slot) => slot.1 = value,
+                None => h.push((k.clone(), value)),
             }
         }
         h
@@ -1164,7 +1181,7 @@ impl Fetcher {
 
     /// One exchange with the HTTP cache in front of the network.
     #[allow(clippy::too_many_arguments)]
-    fn hop(&self, method: &str, url: &Url, headers: &[(String, String)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool) -> Result<Hop, FetchError> {
+    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
         let conditional = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"].iter().any(|name| has_header(headers, name));
         let mode = if fetch_cache_headers && mode == CacheMode::Default && conditional { CacheMode::NoStore } else { mode };
@@ -1172,7 +1189,7 @@ impl Fetcher {
         let mut send_headers = headers.to_vec();
         let mut stale: Option<Arc<CacheEntry>> = None;
         if let Some(c) = &cache {
-            match c.lookup(&key, headers, mode) {
+            match c.lookup_request(&key, headers, mode) {
                 Lookup::Fresh(e) => {
                     self.net.client.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                     if debug_net() {
@@ -1186,11 +1203,11 @@ impl Fetcher {
                     return Ok(hop_from_entry(&e));
                 }
                 Lookup::StaleWhileRevalidate(e) => {
-                    send_headers.extend(e.validators());
+                    send_headers.extend(e.validators().into_iter().map(|(name, value)| (name, value.into())));
                     stale = Some(e);
                 }
                 Lookup::Revalidate(e, validators) => {
-                    send_headers.extend(validators);
+                    send_headers.extend(validators.into_iter().map(|(name, value)| (name, value.into())));
                     stale = Some(e);
                 }
                 Lookup::Miss => {
@@ -1257,7 +1274,7 @@ impl Fetcher {
         let content_length = if encoded { None } else { resp.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.trim().parse::<u64>().ok()) };
         let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body) };
         let body: Box<dyn Read + Send> = match &cache {
-            Some(c) if cache::storable(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
+            Some(c) if cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
                 inner: decoded,
                 buf: Some(Vec::new()),
                 cache: c.clone(),
@@ -1272,7 +1289,7 @@ impl Fetcher {
         Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, body_abort: resp.body_abort })
     }
 
-    fn revalidate_in_background(&self, url: &Url, headers: &[(String, String)], priority: Priority) {
+    fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
         let key = url.without_fragment().to_string();
         if !self.net.revalidating.lock().unwrap().insert(key.clone()) {
             return;
@@ -1304,25 +1321,25 @@ impl Fetcher {
                 return Ok(());
             }
         }
-        let mut h: Vec<(String, String)> = vec![
+        let mut h: Vec<(String, RequestHeaderValue)> = vec![
             ("Accept".into(), "*/*".into()),
-            ("Access-Control-Request-Method".into(), method.to_string()),
+            ("Access-Control-Request-Method".into(), method.into()),
         ];
         if !unsafe_headers.is_empty() {
-            h.push(("Access-Control-Request-Headers".into(), unsafe_headers.join(",")));
+            h.push(("Access-Control-Request-Headers".into(), unsafe_headers.join(",").into()));
         }
-        h.push(("Origin".into(), origin.to_string()));
-        h.push(("User-Agent".into(), self.user_agent.clone()));
+        h.push(("Origin".into(), origin.into()));
+        h.push(("User-Agent".into(), self.user_agent.clone().into()));
         h.push(("Sec-Fetch-Mode".into(), "cors".into()));
         h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), url)).into()));
         h.push(("Sec-Fetch-Dest".into(), "empty".into()));
         // Preflight shares the current hop's already-filtered referrer. Never
         // reconstruct it from the original request after an earlier redirect.
         if let Some(r) = referer {
-            h.push(("Referer".into(), r.to_string()));
+            h.push(("Referer".into(), r.into()));
         }
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
-        h.push(("Accept-Language".into(), self.accept_language.clone()));
+        h.push(("Accept-Language".into(), self.accept_language.clone().into()));
         let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false, false)?;
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
         let r = cors::check_preflight(hop.status, &hop.headers, origin, include_creds, method, unsafe_headers).map_err(FetchError::Cors)?;
@@ -1357,7 +1374,10 @@ impl Fetcher {
         let top_level = req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate);
         let mut cookie_ctx = CookieContext::new(req.initiator.as_ref().or(req.referer.as_ref()), &url, top_level, &method);
         if let Some(context) = &req.navigation_redirect { cookie_ctx.same_site_chain &= context.same_site_chain; }
-        let mut author_headers: Vec<(String, String)> = req.headers.iter().filter(|(k, _)| !(req.mode.is_some() && cors::is_forbidden_request_header(k))).cloned().collect();
+        let mut author_headers: Vec<_> = req.headers.iter().filter(|(name, value)| {
+            crate::headers::valid_wire_header(name, value.as_bytes())
+                && !(req.mode.is_some() && cors::is_forbidden_request_header(name))
+        }).cloned().collect();
         let mut redirect_headers = RedirectHeaders::default();
         for _hop in 0..20 {
             if url.port.is_some_and(crate::url::is_bad_port) {
@@ -1395,9 +1415,9 @@ impl Fetcher {
             if tainting == ResponseType::Cors {
                 let mut probe = author_headers.clone();
                 if let Some(b) = body.as_ref().filter(|b| !b.content_type.is_empty()) {
-                    probe.push(("content-type".into(), b.content_type.clone()));
+                    probe.push(("content-type".into(), b.content_type.clone().into()));
                 }
-                let unsafe_headers = cors::unsafe_request_header_names(&probe);
+                let unsafe_headers = cors::unsafe_header_names(probe.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
                 if !cors::is_simple_method(&method) || !unsafe_headers.is_empty() {
                     self.preflight(req, &method, &url, &origin_value, &unsafe_headers, referer.as_deref())?;
                 }
@@ -1918,6 +1938,42 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_header_octets_survive_http1_serialization() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse_absolute(&format!("http://{}/headers", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = Vec::new();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                if line.as_slice() == b"\r\n" {
+                    break;
+                }
+                lines.push(line);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            lines
+        });
+        let value = RequestHeaderValue::from_byte_string("caf\u{c3}\u{a9}").unwrap();
+        let request = Request::get(url).with_header("X-Native", "café")
+            .with_header_bytes("Last-Event-ID", value.as_bytes().to_vec())
+            .with_header_bytes("X-Raw", vec![0xe9])
+            .with_header_bytes("X-Invalid", vec![b'a', 0, b'b']);
+        Fetcher::default().request(&request).unwrap();
+        let lines = server.join().unwrap();
+        assert!(lines.iter().any(|line| line.as_slice() == b"X-Native: caf\xc3\xa9\r\n"));
+        assert!(lines.iter().any(|line| line.as_slice() == b"Last-Event-ID: caf\xc3\xa9\r\n"));
+        assert!(lines.iter().any(|line| line.as_slice() == b"X-Raw: \xe9\r\n"));
+        assert!(!lines.iter().any(|line| line.starts_with(b"X-Invalid:")));
+    }
 
     #[test]
     fn bodyless_http_headers_are_retained_until_a_redirect_rewrites_the_method() {

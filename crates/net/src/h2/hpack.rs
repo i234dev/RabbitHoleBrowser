@@ -418,8 +418,7 @@ impl Encoder {
         }
     }
 
-    fn write_string(&self, out: &mut Vec<u8>, s: &str) {
-        let bytes = s.as_bytes();
+    fn write_string(&self, out: &mut Vec<u8>, bytes: &[u8]) {
         if self.huffman {
             let hl = huffman_encoded_len(bytes);
             if hl < bytes.len() {
@@ -433,11 +432,11 @@ impl Encoder {
     }
 
     /// Find (exact match index, name-only match index).
-    fn find(&self, name: &str, value: &str) -> (Option<usize>, Option<usize>) {
+    fn find(&self, name: &str, value: &[u8]) -> (Option<usize>, Option<usize>) {
         let mut name_idx = None;
         for (i, (n, v)) in STATIC_TABLE.iter().enumerate() {
             if *n == name {
-                if *v == value {
+                if v.as_bytes() == value {
                     return (Some(i + 1), Some(i + 1));
                 }
                 name_idx.get_or_insert(i + 1);
@@ -446,7 +445,7 @@ impl Encoder {
         for (i, (n, v)) in self.table.entries.iter().enumerate() {
             if n == name {
                 let idx = STATIC_TABLE.len() + 1 + i;
-                if v == value {
+                if v.as_bytes() == value {
                     return (Some(idx), Some(idx));
                 }
                 name_idx.get_or_insert(idx);
@@ -457,6 +456,10 @@ impl Encoder {
 
     /// Encode a header list (names must already be lower-case).
     pub fn encode(&mut self, headers: &[(String, String)]) -> Vec<u8> {
+        self.encode_bytes(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())))
+    }
+
+    pub(crate) fn encode_bytes<'a>(&mut self, headers: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(size) = self.pending_size_update.take() {
             encode_int(&mut out, size, 5, 0x20);
@@ -467,7 +470,7 @@ impl Encoder {
                 encode_int(&mut out, idx, 7, 0x80);
                 continue;
             }
-            let sensitive = matches!(name.as_str(), "authorization" | "proxy-authorization")
+            let sensitive = matches!(name, "authorization" | "proxy-authorization")
                 || (name == "cookie" && value.len() < 20);
             if sensitive {
                 // Never indexed.
@@ -475,7 +478,7 @@ impl Encoder {
                     Some(i) => encode_int(&mut out, i, 4, 0x10),
                     None => {
                         out.push(0x10);
-                        self.write_string(&mut out, name);
+                        self.write_string(&mut out, name.as_bytes());
                     }
                 }
                 self.write_string(&mut out, value);
@@ -483,18 +486,23 @@ impl Encoder {
             }
             // Values that change every request (paths, referers) would
             // only churn the table; index them only when small.
-            let index_it = entry_size(name, value) <= self.table.max_size / 2 && !matches!(name.as_str(), ":path" | "content-length" | "if-none-match" | "if-modified-since");
-            let (prefix, flag) = if index_it { (6, 0x40) } else { (4, 0x00) };
+            // The local dynamic table stores UTF-8. Values with other
+            // octets can still be sent as literals without indexing.
+            let indexed_value = std::str::from_utf8(value).ok().filter(|value| {
+                entry_size(name, value) <= self.table.max_size / 2
+                    && !matches!(name, ":path" | "content-length" | "if-none-match" | "if-modified-since")
+            });
+            let (prefix, flag) = if indexed_value.is_some() { (6, 0x40) } else { (4, 0x00) };
             match name_idx {
                 Some(i) => encode_int(&mut out, i, prefix, flag),
                 None => {
                     out.push(flag);
-                    self.write_string(&mut out, name);
+                    self.write_string(&mut out, name.as_bytes());
                 }
             }
             self.write_string(&mut out, value);
-            if index_it {
-                self.table.insert(name.clone(), value.clone());
+            if let Some(value) = indexed_value {
+                self.table.insert(name.to_owned(), value.to_owned());
             }
         }
         out
@@ -678,6 +686,14 @@ mod tests {
         let mut d = Decoder::new(4096);
         assert_eq!(d.decode(&block).unwrap(), h(&[("x-a", "b")]));
         assert_eq!(d.table_size(), 0);
+    }
+
+    #[test]
+    fn encoder_preserves_octets_in_utf8_and_non_utf8_values() {
+        let mut encoder = Encoder::new(4096);
+        encoder.huffman = false;
+        let block = encoder.encode_bytes([("x-raw", b"\xe9".as_slice()), ("x-utf8", "é".as_bytes())]);
+        assert_eq!(block.as_slice(), b"\x00\x05x-raw\x01\xe9\x40\x06x-utf8\x02\xc3\xa9");
     }
 
     #[test]

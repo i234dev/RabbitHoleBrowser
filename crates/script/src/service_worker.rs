@@ -589,7 +589,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             // This entry originates in Rust rather than a native call scope.
             // Release temporary request roots after the dispatch checkpoint.
             let root_mark = realm.native_roots.len();
-            let request = if navigation { crate::fetch::make_navigation_request(realm, &req) } else { crate::fetch::make_request(realm, &req.url.to_string(), &req.method, req.headers.clone(), req.body.clone().map(|b| b.data)) };
+            let request = if navigation { crate::fetch::make_navigation_request(realm, &req) } else { crate::fetch::make_network_request(realm, &req) };
             realm.native_root(request.clone());
             let o = request.as_object().unwrap();
             let mode = match req.mode { Some(rabbithole_net::RequestMode::Navigate) => "navigate", Some(rabbithole_net::RequestMode::NoCors) => "no-cors", Some(rabbithole_net::RequestMode::SameOrigin) => "same-origin", _ => "cors" };

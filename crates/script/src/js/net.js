@@ -710,7 +710,12 @@
     if (st.state === 2) return;
     st.ctrl = new AbortController();
     const headers = { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' };
-    if (st.lastId) headers['Last-Event-ID'] = st.lastId;
+    if (st.lastId) {
+      // EventSource encodes the ID as UTF-8. Fetch header values take bytes.
+      let value = '';
+      for (const byte of new g.TextEncoder().encode(st.lastId)) value += String.fromCharCode(byte);
+      headers['Last-Event-ID'] = value;
+    }
     g.fetch(st.url, { headers, credentials: st.withCredentials ? 'include' : 'same-origin', signal: st.ctrl.signal }).then((r) => {
       if (st.state === 2) return;
       if (!r.ok || !/^text\/event-stream/i.test(r.headers.get('content-type') || '')) { st.state = 2; es.dispatchEvent(new Event('error')); return; }

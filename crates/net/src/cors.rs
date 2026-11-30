@@ -245,24 +245,26 @@ pub fn is_forbidden_request_header(name: &str) -> bool {
 
 /// CORS-safelisted request header (name + value check).
 pub fn is_safelisted_request_header(name: &str, value: &str) -> bool {
+    is_safelisted_request_header_bytes(name, value.as_bytes())
+}
+
+pub fn is_safelisted_request_header_bytes(name: &str, value: &[u8]) -> bool {
     if value.len() > 128 {
         return false;
     }
     let unsafe_byte = |b: u8| (b < 0x20 && b != b'\t') || matches!(b, b'"' | b'(' | b')' | b':' | b'<' | b'>' | b'?' | b'@' | b'[' | b'\\' | b']' | b'{' | b'}' | 0x7f);
     match name.to_ascii_lowercase().as_str() {
-        "accept" => !value.bytes().any(unsafe_byte),
-        "accept-language" | "content-language" => value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'=')),
+        "accept" => !value.iter().copied().any(unsafe_byte),
+        "accept-language" | "content-language" => value.iter().copied().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'=')),
         "content-type" => {
-            if value.bytes().any(unsafe_byte) {
+            if value.iter().copied().any(unsafe_byte) {
                 return false;
             }
-            let mime = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-            matches!(mime.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
+            let mime = value.split(|&byte| byte == b';').next().unwrap_or(b"").trim_ascii();
+            [b"application/x-www-form-urlencoded".as_slice(), b"multipart/form-data", b"text/plain"]
+                .iter().any(|name| mime.eq_ignore_ascii_case(name))
         }
-        "range" => {
-            let v = value.trim();
-            v.strip_prefix("bytes=").map(|r| !r.contains(',') && r.contains('-')).unwrap_or(false)
-        }
+        "range" => value.trim_ascii().strip_prefix(b"bytes=").is_some_and(|range| !range.contains(&b',') && range.contains(&b'-')),
         _ => false,
     }
 }
@@ -270,7 +272,12 @@ pub fn is_safelisted_request_header(name: &str, value: &str) -> bool {
 /// Names of the (author) request headers that are not safelisted, sorted
 /// and lower-cased, for `Access-Control-Request-Headers`.
 pub fn unsafe_request_header_names(headers: &[(String, String)]) -> Vec<String> {
-    let mut names: Vec<String> = headers.iter().filter(|(k, v)| !is_safelisted_request_header(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
+    unsafe_header_names(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())))
+}
+
+pub(crate) fn unsafe_header_names<'a>(headers: impl Iterator<Item = (&'a str, &'a [u8])>) -> Vec<String> {
+    let mut names: Vec<String> = headers.filter(|(name, value)| !is_safelisted_request_header_bytes(name, value))
+        .map(|(name, _)| name.to_ascii_lowercase()).collect();
     names.sort();
     names.dedup();
     names
