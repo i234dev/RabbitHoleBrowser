@@ -2978,7 +2978,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                     self.record_inline_shadow_hosts(f.rect, node, &line.fragments);
                                 }
                             }
-                            self.record_hit(f.rect, node);
+                            if b.pseudo == Some(PseudoElement::DetailsSummary) {
+                                self.record_box_hit(f.rect, b);
+                            } else {
+                                self.record_hit(f.rect, node);
+                            }
                         }
                         if !self.visible(&f.rect) {
                             return;
