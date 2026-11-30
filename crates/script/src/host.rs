@@ -100,7 +100,7 @@ pub struct HostState {
     /// `childNodes` lists by parent, with the document epoch they were
     /// filled at (one NodeList per node, refreshed in place when the
     /// document changed: `el.childNodes === el.childNodes`).
-    pub child_lists: HashMap<NodeRef, (ObjectId, u64)>,
+    pub child_lists: HashMap<NodeRef, (ObjectId, u64, Option<NodeId>)>,
     pub protos: HashMap<&'static str, ObjectId>,
     pub(crate) frame_proxies: Option<crate::frames::FrameProxyCache>,
     pub(crate) frame_proxy_lifetime: rabbithole_js::SymbolId,
@@ -277,6 +277,21 @@ pub(crate) fn replace_active_state(state: Rc<RefCell<HostState>>) {
 /// The active host state (inside an entry point).
 pub(crate) fn state() -> Rc<RefCell<HostState>> {
     STATE.with(|s| s.borrow().last().cloned()).expect("script host: no active state")
+}
+
+/// While a parser token reacts, its snapshot exposes the earlier tokens
+/// and any nodes already added by script.
+pub(crate) fn parser_snapshot_position(doc: u32) -> Option<(NodeId, NodeId)> {
+    if doc != 0 {
+        return None;
+    }
+    let host = state();
+    let host = host.borrow();
+    host.parser_snapshot_cursor.map(|cursor| (cursor, host.parser_snapshot_nodes))
+}
+
+pub(crate) fn parser_node_is_visible(position: Option<(NodeId, NodeId)>, node: NodeId) -> bool {
+    !position.is_some_and(|(cursor, end)| node > cursor && node < end)
 }
 
 /// Borrow the document a node belongs to.

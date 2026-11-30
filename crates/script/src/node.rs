@@ -1260,16 +1260,20 @@ fn n_parent_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "childNodes")?;
     let epoch = with_doc(n.doc, |doc| doc.epoch());
+    let position = parser_snapshot_position(n.doc);
+    let cursor = position.map(|(cursor, _)| cursor);
     let cached = state().borrow().child_lists.get(&n).copied();
-    if let Some((arr, e)) = cached {
-        if e == epoch {
+    if let Some((arr, cached_epoch, cached_cursor)) = cached {
+        if cached_epoch == epoch && cached_cursor == cursor {
             return Ok(Value::Object(arr));
         }
     }
     let kids = children_of(n);
-    let values: Vec<Value> = kids.into_iter().map(|k| wrap(realm, k)).collect();
+    let values: Vec<Value> = kids.into_iter()
+        .filter(|k| parser_node_is_visible(position, k.node))
+        .map(|k| wrap(realm, k)).collect();
     let arr = match cached {
-        Some((arr, _)) => {
+        Some((arr, ..)) => {
             // The same NodeList object, refreshed.
             if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
                 *length = values.len() as u32;
@@ -1283,84 +1287,88 @@ fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
             arr
         }
     };
-    state().borrow_mut().child_lists.insert(n, (arr, epoch));
+    state().borrow_mut().child_lists.insert(n, (arr, epoch, cursor));
     Ok(Value::Object(arr))
 }
 
 fn n_children(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "children")?;
-    let kids = element_children_of(n);
+    let mut kids = element_children_of(n);
+    if let Some(position) = parser_snapshot_position(n.doc) {
+        kids.retain(|child| parser_node_is_visible(Some(position), child.node));
+    }
     Ok(html_collection(realm, kids))
+}
+
+fn relative_node(
+    n: NodeRef,
+    start: fn(&Document, NodeId) -> Option<NodeId>,
+    advance: fn(&Document, NodeId) -> Option<NodeId>,
+    elements_only: bool,
+) -> Option<NodeId> {
+    let position = parser_snapshot_position(n.doc);
+    with_doc(n.doc, |doc| {
+        let first = start(doc, n.node);
+        if position.is_none() && !elements_only {
+            return first;
+        }
+        std::iter::successors(first, |&node| advance(doc, node)).find(|&node| {
+            parser_node_is_visible(position, node) && (!elements_only || doc.element(node).is_some())
+        })
+    })
 }
 
 fn n_first_child(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "firstChild")?;
-    let c = with_doc(n.doc, |doc| doc.first_child(n.node));
+    let c = relative_node(n, Document::first_child, Document::next_sibling, false);
     Ok(wrap_opt(realm, n.doc, c))
 }
 
 fn n_last_child(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "lastChild")?;
-    let c = with_doc(n.doc, |doc| doc.last_child(n.node));
+    let c = relative_node(n, Document::last_child, Document::prev_sibling, false);
     Ok(wrap_opt(realm, n.doc, c))
 }
 
 fn n_prev_sibling(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "previousSibling")?;
-    let c = with_doc(n.doc, |doc| doc.prev_sibling(n.node));
+    let c = relative_node(n, Document::prev_sibling, Document::prev_sibling, false);
     Ok(wrap_opt(realm, n.doc, c))
 }
 
 fn n_next_sibling(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "nextSibling")?;
-    let c = with_doc(n.doc, |doc| doc.next_sibling(n.node));
+    let c = relative_node(n, Document::next_sibling, Document::next_sibling, false);
     Ok(wrap_opt(realm, n.doc, c))
 }
 
 fn n_first_element_child(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "firstElementChild")?;
-    let c = with_doc(n.doc, |doc| doc.child_elements(n.node).next());
+    let c = relative_node(n, Document::first_child, Document::next_sibling, true);
     Ok(wrap_opt(realm, n.doc, c))
 }
 
 fn n_last_element_child(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "lastElementChild")?;
-    let c = with_doc(n.doc, |doc| doc.child_elements(n.node).last());
+    let c = relative_node(n, Document::last_child, Document::prev_sibling, true);
     Ok(wrap_opt(realm, n.doc, c))
 }
 
 fn n_child_element_count(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "childElementCount")?;
-    Ok(Value::Number(with_doc(n.doc, |doc| doc.child_elements(n.node).count()) as f64))
+    let position = parser_snapshot_position(n.doc);
+    Ok(Value::Number(with_doc(n.doc, |doc| doc.child_elements(n.node).filter(|&node| parser_node_is_visible(position, node)).count()) as f64))
 }
 
 fn n_prev_element_sibling(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "previousElementSibling")?;
-    let c = with_doc(n.doc, |doc| {
-        let mut cur = doc.prev_sibling(n.node);
-        while let Some(s) = cur {
-            if doc.element(s).is_some() {
-                return Some(s);
-            }
-            cur = doc.prev_sibling(s);
-        }
-        None
-    });
+    let c = relative_node(n, Document::prev_sibling, Document::prev_sibling, true);
     Ok(wrap_opt(realm, n.doc, c))
 }
 
 fn n_next_element_sibling(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "nextElementSibling")?;
-    let c = with_doc(n.doc, |doc| {
-        let mut cur = doc.next_sibling(n.node);
-        while let Some(s) = cur {
-            if doc.element(s).is_some() {
-                return Some(s);
-            }
-            cur = doc.next_sibling(s);
-        }
-        None
-    });
+    let c = relative_node(n, Document::next_sibling, Document::next_sibling, true);
     Ok(wrap_opt(realm, n.doc, c))
 }
 

@@ -222,17 +222,10 @@ fn d_get_elements_by_name(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
 
 fn collection_by_tags(realm: &mut Realm, this: Value, tags: &[&str], extra: impl Fn(&Document, NodeId) -> bool) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    let parser_position = if d == 0 {
-        let host = state();
-        let host = host.borrow();
-        host.parser_snapshot_cursor.map(|cursor| (cursor, host.parser_snapshot_nodes))
-    } else {
-        None
-    };
+    let parser_position = parser_snapshot_position(d);
     let found: Vec<NodeRef> = with_doc(d, |doc| {
         doc.descendants(Document::ROOT)
-            // Nodes made directly by script have ids beyond the snapshot.
-            .filter(|&n| !parser_position.is_some_and(|(cursor, end)| n > cursor && n < end))
+            .filter(|&n| parser_node_is_visible(parser_position, n))
             .filter(|&n| doc.tag(n).map(|t| tags.contains(&t)).unwrap_or(false) && extra(doc, n))
             .map(|n| NodeRef { doc: d, node: n })
             .collect()
