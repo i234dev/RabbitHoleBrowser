@@ -1479,6 +1479,47 @@ fn indexeddb_abort_restores_renamed_handles_without_reusing_deleted_wrappers() {
 }
 
 #[test]
+fn indexeddb_deactivates_new_transactions_at_the_microtask_checkpoint() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const open = indexedDB.open('checkpoint', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('records');
+        open.onsuccess = () => {
+          const db = open.result;
+          let fromMicrotask;
+          Promise.resolve().then(() => { fromMicrotask = db.transaction('records'); });
+          setTimeout(() => {
+            try { fromMicrotask.objectStore('records').get(1); }
+            catch (error) { console.log('next-task', error.name); }
+          }, 0);
+          Promise.resolve().then(() => {
+            const read = fromMicrotask.objectStore('records').get(1);
+            let unrelated;
+            read.addEventListener('success', () => {
+              unrelated = db.transaction('records');
+              Promise.resolve().then(() => {
+                unrelated.objectStore('records').get(1);
+                console.log('microtask');
+              });
+            });
+            read.addEventListener('success', () => {
+              try { unrelated.objectStore('records').get(1); }
+              catch (error) { console.log('later-listener', error.name); }
+              fromMicrotask.objectStore('records').get(2);
+              console.log('dispatch-transaction-active');
+            });
+          });
+        };
+        "#,
+    );
+    assert_eq!(out, [
+        "next-task TransactionInactiveError", "microtask", "later-listener TransactionInactiveError",
+        "dispatch-transaction-active",
+    ]);
+}
+
+#[test]
 fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
     let out = logs_of(
         "<html><body></body></html>",

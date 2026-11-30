@@ -1365,10 +1365,10 @@ fn clear_targets(realm: &mut Realm, eid: ObjectId, path: &[(TargetKey, Value, Va
 
 /// Dispatch an existing Event object.
 pub(crate) fn dispatch_object(realm: &mut Realm, key: TargetKey, eid: ObjectId, target_override: Option<Value>) -> DispatchResult {
-    dispatch_with_parents(realm, key, eid, target_override, &[])
+    dispatch_with_parents(realm, key, eid, target_override, &[], false)
 }
 
-fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, target_override: Option<Value>, parents: &[ObjectId]) -> DispatchResult {
+fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, target_override: Option<Value>, parents: &[ObjectId], checkpoint: bool) -> DispatchResult {
     let (composed, ty) = {
         let d = realm.host_data::<EventData>(eid).expect("event data");
         (d.composed, d.ty.clone())
@@ -1457,10 +1457,10 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         let phase = if at_target(entry) { 2 } else { 1 };
         if i != 0 && phase == 1 {
             set_phase_target(realm, eid, 1, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, true, false);
+            handled |= invoke_listeners(realm, *k, v, eid, &ty, true, checkpoint);
         } else if phase == 2 {
             set_phase_target(realm, eid, 2, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, true, true);
+            handled |= invoke_listeners(realm, *k, v, eid, &ty, true, checkpoint);
         }
     }
     // Target / bubble phase: target → … → window.
@@ -1473,10 +1473,10 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         let is_target = i == 0 || at_target(entry);
         if is_target {
             set_phase_target(realm, eid, 2, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, false, true);
+            handled |= invoke_listeners(realm, *k, v, eid, &ty, false, checkpoint);
         } else if bubbles {
             set_phase_target(realm, eid, 3, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, false, false);
+            handled |= invoke_listeners(realm, *k, v, eid, &ty, false, checkpoint);
         }
     }
     state().borrow_mut().event_stack.pop();
@@ -1513,14 +1513,15 @@ pub(crate) fn dispatch_idb_event(realm: &mut Realm, _: Value, args: &[Value]) ->
     let (Some(target), Some(event)) = (arg(args, 0).as_object(), arg(args, 1).as_object()) else {
         return Err(realm.throw_type_error("Expected a request or transaction and an event"));
     };
-    let Some(data) = realm.host_data::<EventData>(event) else {
+    let Some(data) = realm.host_data_mut::<EventData>(event) else {
         return Err(realm.throw_type_error("Expected an event"));
     };
     if data.dispatching || !data.initialized {
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "Cannot dispatch an uninitialized or already dispatching event"));
     }
+    data.is_trusted = true;
     let parents: Vec<_> = args.iter().skip(2).take(2).filter_map(Value::as_object).collect();
-    let result = dispatch_with_parents(realm, TargetKey::Object(target), event, None, &parents);
+    let result = dispatch_with_parents(realm, TargetKey::Object(target), event, None, &parents, true);
     Ok(Value::Bool(!result.default_prevented))
 }
 
@@ -1567,8 +1568,7 @@ fn run_inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, eid: O
     true
 }
 
-fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: ObjectId, ty: &str, capture: bool, at_target: bool) -> bool {
-    let _ = at_target;
+fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: ObjectId, ty: &str, capture: bool, checkpoint: bool) -> bool {
     let mut ran = false;
     let ev = Value::Object(eid);
     let snapshot: Vec<Listener> = {
@@ -1583,6 +1583,7 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
     // handler marker has been registered yet.
     if !capture && !snapshot.iter().any(|l| l.is_handler) {
         ran |= run_inline_handler(realm, key, current, eid, ty);
+        if checkpoint && ran { run_listener_checkpoint(realm); }
     }
     for l in snapshot {
         if l.removed.get() {
@@ -1592,7 +1593,9 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             break;
         }
         if l.is_handler {
-            ran |= run_inline_handler(realm, key, current, eid, ty);
+            let invoked = run_inline_handler(realm, key, current, eid, ty);
+            ran |= invoked;
+            if checkpoint && invoked { run_listener_checkpoint(realm); }
             continue;
         }
         if l.once {
@@ -1622,8 +1625,14 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             LISTENER_THREW.with(|c| c.set(true));
             report_error(realm, &e, &format!("{ty} listener"));
         }
+        if checkpoint { run_listener_checkpoint(realm); }
     }
     ran
+}
+
+fn run_listener_checkpoint(realm: &mut Realm) {
+    realm.begin_task();
+    realm.run_jobs();
 }
 
 /// The `onX` handler of a target: IDL property, else compiled attribute.

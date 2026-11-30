@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use rabbithole_js::{JsResult, Realm, Value, V};
 
 use crate::env::with_env;
-use crate::host::{arg, arg_str, call_logged, root_value, state};
+use crate::host::{arg, arg_str, call_logged, root_value, state, unroot_value};
 
 type Ticket = u64;
 type Stores = BTreeMap<String, Arc<str>>;
@@ -188,6 +188,7 @@ pub(crate) struct Binding {
     owner: Ticket,
     origin: String,
     callback: Option<Value>,
+    cleanups: Vec<Value>,
 }
 
 impl Registry {
@@ -252,11 +253,15 @@ impl Binding {
         let (origin, registry) = with_env(|env| (env.security_origin(), env.indexed_db_registry()));
         let registry = if origin == "null" { IndexedDbRegistry::default() } else { registry.unwrap_or_default() };
         let owner = registry.0.lock().unwrap().ticket();
-        Self { registry, owner, origin, callback: None }
+        Self { registry, owner, origin, callback: None, cleanups: Vec::new() }
     }
 
     pub(crate) fn has_notice(&self) -> bool {
         self.registry.0.lock().unwrap().notices.get(&self.owner).is_some_and(|notices| !notices.is_empty())
+    }
+
+    pub(crate) fn has_work(&self) -> bool {
+        !self.cleanups.is_empty() || self.has_notice()
     }
 }
 
@@ -292,7 +297,27 @@ pub(crate) fn listen(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Va
         root_value(realm, &callback);
         host.borrow_mut().indexed_db.as_mut().unwrap().callback = Some(callback);
     }
+    realm.after_job_checkpoint = Some(finish_cleanup);
     Ok(Value::Undefined)
+}
+
+pub(crate) fn defer_cleanup(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let callback = arg(args, 0);
+    if !realm.is_callable(&callback) { return Err(realm.throw_type_error("Expected a transaction cleanup callback")); }
+    root_value(realm, &callback);
+    state().borrow_mut().indexed_db.as_mut().expect("installed IndexedDB binding").cleanups.push(callback);
+    Ok(Value::Undefined)
+}
+
+fn finish_cleanup(realm: &mut Realm) {
+    if !crate::env::env_active() { return; }
+    let host = state();
+    let callbacks = host.borrow_mut().indexed_db.as_mut()
+        .map(|binding| std::mem::take(&mut binding.cleanups)).unwrap_or_default();
+    for callback in callbacks {
+        call_logged(realm, &callback, Value::Undefined, &[], "IndexedDB transaction cleanup");
+        unroot_value(realm, &callback);
+    }
 }
 
 pub(crate) fn deliver_notices(realm: &mut Realm) -> bool {

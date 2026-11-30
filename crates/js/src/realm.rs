@@ -335,6 +335,8 @@ pub struct Realm {
     /// with [`request_post_native`] (custom element reactions of DOM
     /// methods: `[CEReactions]`).
     pub post_native: Option<fn(&mut Realm)>,
+    /// Host cleanup that runs after a complete microtask checkpoint.
+    pub after_job_checkpoint: Option<fn(&mut Realm)>,
     /// The running realm (ECMAScript Realm Record) among those sharing
     /// this agent and heap: its intrinsics, global object and global
     /// lexical bindings are the fields above; the others wait in
@@ -574,6 +576,7 @@ impl Realm {
             regexp_pristine: None,
             regexp_last: None,
             post_native: None,
+            after_job_checkpoint: None,
             current_realm: 0,
             entry_realm: 0,
             realms: Vec::new(),
@@ -1530,6 +1533,9 @@ impl Realm {
                 // instead of each failing at once.
                 break;
             }
+        }
+        if self.jobs.is_empty() && !self.terminating {
+            if let Some(cleanup) = self.after_job_checkpoint { cleanup(self); }
         }
     }
 
