@@ -5,7 +5,7 @@
 // cursors, key ranges, requests and events.
 (function (bindings, exports) {
   'use strict';
-  const { g, N, EventTarget, Symbol, Map, setTimeout, queueMicrotask, defineProperty, cloneCodec, stringify, parse } = bindings;
+  const { g, N, EventTarget, Symbol, Map, setTimeout, defineProperty, cloneCodec, stringify, parse } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -190,24 +190,16 @@
   tag(IDBOpenDBRequest, 'IDBOpenDBRequest');
   N.installHandlers(IDBOpenDBRequest.prototype, ['blocked', 'upgradeneeded']);
   const newRequest = (C, source, tx) => make(C, { result: undefined, error: null, source, transaction: tx, readyState: 'pending' });
-  // The request's events are dispatched from a task here, so promise
-  // reactions of the listeners run after dispatch returns; the spec runs
-  // them (microtask checkpoint) while the transaction is still active.
-  // Deactivate after a few microtask turns so `await` chains in listeners
-  // can keep using the transaction.
-  function deactivateSoon(tx, then) {
-    let turns = 8;
-    const step = () => {
-      if (--turns > 0) { queueMicrotask(step); return; }
+  function deactivateAfterCheckpoint(tx) {
+    N.deferIdbCleanup(() => {
       tx[S].active = false;
-      then();
-    };
-    queueMicrotask(step);
+      checkCommit(tx);
+    });
   }
   const listenerThrew = () => !!(N.listenersThrew && N.listenersThrew());
   function dispatchRequest(req, event) {
     const tx = req[S].transaction;
-    return tx ? N.dispatchIdbEvent(req, event, tx, tx[S].db) : req.dispatchEvent(event);
+    return tx ? N.dispatchIdbEvent(req, event, tx, tx[S].db) : N.dispatchIdbEvent(req, event);
   }
   function succeed(req, result) {
     const st = req[S];
@@ -218,7 +210,7 @@
     let threw = false;
     try { dispatchRequest(req, new Event('success')); } catch (e) { threw = true; }
     if (tx && (listenerThrew() || threw) && !tx[S].commitRequested) { tx[S].active = false; abortTx(tx, err('AbortError', 'An exception was thrown in an event handler.')); return; }
-    if (tx) deactivateSoon(tx, () => checkCommit(tx));
+    if (tx) deactivateAfterCheckpoint(tx);
   }
   function fail(req, e) {
     const st = req[S];
@@ -231,7 +223,7 @@
     try { notPrevented = dispatchRequest(req, ev); } catch (x) { threw = true; }
     if (tx) {
       if (listenerThrew() || threw) { tx[S].active = false; abortTx(tx, err('AbortError', 'An exception was thrown in an event handler.')); return; }
-      if (notPrevented) { tx[S].active = false; abortTx(tx, e); } else deactivateSoon(tx, () => checkCommit(tx));
+      if (notPrevented) { tx[S].active = false; abortTx(tx, e); } else deactivateAfterCheckpoint(tx);
     }
   }
 
@@ -274,8 +266,7 @@
       db[S].txs.delete(tx);
       throw err('InvalidStateError', 'The database connection is closed.');
     }
-    // Deactivate at the end of the current task; auto-commit when idle.
-    task(() => { st.active = false; checkCommit(tx); });
+    deactivateAfterCheckpoint(tx);
     startTransaction(tx);
     return tx;
   }
@@ -570,12 +561,12 @@
     };
     listenerThrew();
     let threw = false;
-    try { req.dispatchEvent(new g.IDBVersionChangeEvent('upgradeneeded', { oldVersion, newVersion })); } catch (e) { threw = true; }
+    try { dispatchRequest(req, new g.IDBVersionChangeEvent('upgradeneeded', { oldVersion, newVersion })); } catch (e) { threw = true; }
     if ((listenerThrew() || threw) && !tx[S].commitRequested) {
       abortTx(tx, err('AbortError', 'An exception was thrown in an event handler.'));
       return;
     }
-    deactivateSoon(tx, () => checkCommit(tx));
+    deactivateAfterCheckpoint(tx);
   }
 
   // ------------------------------------------------------- object stores

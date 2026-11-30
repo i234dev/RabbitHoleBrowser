@@ -1027,7 +1027,7 @@ impl ScriptHost {
         if !st.workers.ops.is_empty() {
             due = Some(st.last_tick);
         }
-        if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_notice) {
+        if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_work) {
             due = Some(due.map(|time| time.min(st.last_tick)).unwrap_or(st.last_tick));
         }
         if !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() {
