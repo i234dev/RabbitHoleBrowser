@@ -2219,16 +2219,9 @@ impl Worker {
     fn page_key(&mut self, k: &KeyInput) {
         let ctrl = k.mods.ctrl || k.mods.meta;
         let shift = k.mods.shift;
-        // Shift+arrows extend the document selection by characters (or
-        // words with Ctrl), like caret browsing.
-        if shift && matches!(k.key.as_str(), "ArrowLeft" | "ArrowRight") {
-            let focus = self.page.as_ref().and_then(|p| p.doc.selection()).map(|s| s.focus());
-            if let Some(focus) = focus {
-                let forward = k.key == "ArrowRight";
-                let to = self.page.as_ref().map(|p| p.moved_position(focus, forward, ctrl)).unwrap_or(focus);
-                self.change_selection(|page| page.doc.extend_selection(to));
-                return;
-            }
+        if let Some(out) = self.page.as_mut().and_then(|page| self.engine.document_selection_key_default(page, &k.key, k.mods)) {
+            self.apply_outcome(out);
+            return;
         }
         match k.key.as_str() {
             "ArrowDown" | "ArrowUp" | "ArrowLeft" | "ArrowRight" | "PageDown" | "PageUp" | "Home" | "End" => self.key_scroll(k),
@@ -2267,9 +2260,6 @@ impl Worker {
                 if let Some(text) = self.selection_text() {
                     self.send(FromContent::Clipboard(text));
                 }
-            }
-            key if ctrl && key.eq_ignore_ascii_case("a") => {
-                self.change_selection(|page| page.select_all());
             }
             _ => {}
         }

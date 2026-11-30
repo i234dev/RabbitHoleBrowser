@@ -1,6 +1,7 @@
 //! Keyboard default actions shared by the GUI, frame routing and automation.
 use crate::scripting::{input_event_init, EngineEnv, ScriptOutcome};
 use crate::{Engine, Modifiers, Page};
+use rabbithole_dom::BoundaryPoint;
 use rabbithole_script::EventDetail;
 
 #[derive(Default)]
@@ -12,6 +13,32 @@ pub(crate) struct EditClipboard {
 }
 
 impl Engine {
+    /// Selection defaults after an uncancelled keydown. Native text
+    /// controls keep their own selection and caret behavior.
+    pub fn document_selection_key_default(&self, page: &mut Page, key: &str, mods: Modifiers) -> Option<ScriptOutcome> {
+        let shortcut = mods.ctrl || mods.meta;
+        let extend = mods.shift && matches!(key, "ArrowLeft" | "ArrowRight");
+        let all = shortcut && matches!(key, "a" | "A");
+        if !(extend || all) || mods.alt || page.state.focused.is_some_and(|node| crate::pointer::is_text_entry(&page.doc, node)) {
+            return None;
+        }
+        let host = page.state.focused.and_then(|node| page.doc.editing_host(node));
+        let mut out = ScriptOutcome::default();
+        if extend {
+            let focus = page.doc.selection()?.focus();
+            let to = page.moved_position(focus, key == "ArrowRight", shortcut);
+            if host.is_none() || page.doc.editing_host(to.node) == host {
+                self.change_document_selection(page, &mut out, |doc| doc.extend_selection(to));
+            }
+        } else {
+            let root = host.or_else(|| page.doc.body()).or_else(|| page.doc.html_element())?;
+            let start = BoundaryPoint { node: root, offset: 0 };
+            let end = BoundaryPoint { node: root, offset: page.doc.node_length(root) };
+            self.change_document_selection(page, &mut out, |doc| doc.set_selection(start, end));
+        }
+        Some(out)
+    }
+
     pub fn clipboard_serial(&self) -> u64 { self.edit_clipboard.borrow().serial }
 
     pub fn copied_text_since(&self, serial: u64) -> Option<String> {
