@@ -116,19 +116,29 @@ fn fetch_body_and_its_clone_read_before_the_server_finishes() {
     let tail = Gate::default();
     let server_tail = tail.clone();
     let server = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        {
-            let mut reader = BufReader::new(&mut socket);
-            let mut line = String::new();
-            loop {
-                line.clear();
+        let mut socket = loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let is_fragmented = {
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
                 assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
+                let is_fragmented = line.split_whitespace().nth(1) == Some("/fragmented");
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
                 }
+                is_fragmented
+            };
+            if is_fragmented {
+                break socket;
             }
-        }
+            // The page can request its favicon while the Fetch is starting.
+            socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        };
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nfirst").unwrap();
         assert!(server_tail.wait());
         socket.write_all(b"second").unwrap();
