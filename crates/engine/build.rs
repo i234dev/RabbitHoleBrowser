@@ -124,8 +124,9 @@ fn main() {
                 "invalid counts for {id}"
             );
             let percent = counts.passed as f64 * 100. / counts.total as f64;
+            let decimal_places = if id == "test262" { 2 } else { 1 };
             let result = format!(
-                "{} / {} ({percent:.1}%)",
+                "{} / {} ({percent:.decimal_places$}%)",
                 grouped(counts.passed),
                 grouped(counts.total)
             );
