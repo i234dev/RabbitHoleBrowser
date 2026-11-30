@@ -107,6 +107,8 @@ pub fn resource_type(ev: &rabbithole_engine::net::NetEvent) -> &'static str {
         D::IFrame => "iframe",
         D::Style => "stylesheet",
         D::Script => "script",
+        D::Worker => "worker",
+        D::SharedWorker => "sharedworker",
         D::Font => "font",
         D::Image => "image",
         D::Empty => {

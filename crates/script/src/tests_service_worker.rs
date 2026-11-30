@@ -288,6 +288,45 @@ fn service_worker_fetch_fallback_async_errors_and_dispatch_contract() {
 }
 
 #[test]
+fn service_worker_loads_dedicated_and_shared_worker_scripts_before_delivering_messages() {
+    let (mut env, mut host) = controlled_worker(r#"
+        onfetch = event => {
+            const path = new URL(event.request.url).pathname;
+            const destination = event.request.destination;
+            console.log('startup', path, destination, event.request.mode);
+            const script = destination === 'worker'
+                ? "onmessage = e => postMessage('dedicated:' + e.data)"
+                : "onconnect = e => { const p = e.ports[0]; p.onmessage = m => p.postMessage('shared:' + m.data); }";
+            event.respondWith(new Promise(resolve => setTimeout(() => resolve(
+                new Response(script, {headers: {'content-type': 'text/javascript'}})
+            ), 30)));
+        };
+    "#);
+    run(&mut env, &mut host, r#"
+        var replies = [];
+        const dedicated = new Worker('dedicated.js');
+        dedicated.onmessage = e => replies.push(e.data);
+        dedicated.postMessage('first');
+        for (const message of ['one', 'two']) {
+            const shared = new SharedWorker('shared.js');
+            shared.port.onmessage = e => replies.push(e.data);
+            shared.port.postMessage(message);
+        }
+        var stopped = new Worker('stopped.js');
+        stopped.onmessage = () => replies.push('unexpected');
+        stopped.postMessage('discard');
+    "#);
+    drive_fetch(&mut env, &mut host, 1);
+    run(&mut env, &mut host, "stopped.terminate();");
+    drive_fetch(&mut env, &mut host, 15);
+    assert_eq!(run(&mut env, &mut host, "console.log(replies.sort().join('|'));"),
+               ["dedicated:first|shared:one|shared:two"]);
+    let output = logs(&env);
+    assert!(output.iter().any(|entry| entry.ends_with("startup /dir/dedicated.js worker same-origin")));
+    assert_eq!(output.iter().filter(|entry| entry.ends_with("startup /dir/shared.js sharedworker same-origin")).count(), 1);
+}
+
+#[test]
 fn service_worker_fetch_abort_preserves_reason_and_drops_unconsumed_interceptions() {
     let (mut env, mut host) = controlled_worker("onfetch = e => { console.log('fetch-dispatched'); e.respondWith(new Promise(() => {})); };");
     let output = run(&mut env, &mut host, r#"

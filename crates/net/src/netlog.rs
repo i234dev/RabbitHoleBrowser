@@ -46,12 +46,14 @@ impl NetLogEntry {
 
     /// Short resource type name, as in devtools.
     pub fn kind(&self) -> &'static str {
-        if self.api {
+        if self.api && !matches!(self.dest, Destination::Worker | Destination::SharedWorker) {
             return "fetch";
         }
         match self.dest {
             Destination::Document | Destination::Frame | Destination::IFrame => "document",
             Destination::Script => "script",
+            Destination::Worker => "worker",
+            Destination::SharedWorker => "sharedworker",
             Destination::Style => "stylesheet",
             Destination::Image => "image",
             Destination::Font => "font",
@@ -112,7 +114,7 @@ impl NetLog {
                 || content_type.contains("json")
                 || content_type.starts_with("text/")
                 || content_type.contains("xml");
-            let keep = textual && !matches!(e.dest, Destination::Image | Destination::Font | Destination::Script | Destination::Style);
+            let keep = textual && !matches!(e.dest, Destination::Image | Destination::Font | Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::Style);
             if let Some(b) = body.filter(|b| keep && b.len() <= MAX_KEPT_BODY) {
                 e.body = Some(Arc::new(b.to_vec()));
             }
