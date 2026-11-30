@@ -1210,10 +1210,8 @@ fn e_offset_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
     Ok(Value::Number(node_rect(n).h.round() as f64))
 }
 
-/// `offsetParent` (CSSOM View §7): the nearest ancestor that is a
-/// containing block for positioned descendants (positioned, or with a
-/// transform), a table cell / table for a static element, or the body.
-/// None for the root, the body, fixed elements and elements without a box.
+/// Report the offset parent in a tree scope reachable from the original
+/// element. A slotted element's layout can still use the foreign scope.
 fn offset_parent_of(n: NodeRef) -> Option<NodeId> {
     if n.doc != 0 {
         // Script-created / frame documents: no styles here, the body.
@@ -1228,14 +1226,32 @@ fn offset_parent_of(n: NodeRef) -> Option<NodeId> {
             None
         });
     }
+    let mut parent = layout_offset_parent(n.node);
+    while let Some(p) = parent {
+        let visible = with_doc(0, |doc| doc.containing_shadow_root(p).is_none_or(|root| {
+            doc.is_shadow_including_inclusive_ancestor(root, n.node)
+        }));
+        if visible {
+            return Some(p);
+        }
+        parent = layout_offset_parent(p);
+    }
+    None
+}
+
+/// Resolve the layout offset parent before filtering out a foreign shadow
+/// tree. Viewport-fixed ancestors end the chain at the document origin.
+fn layout_offset_parent(node: NodeId) -> Option<NodeId> {
     use rabbithole_style::Position;
     let style = |id: NodeId| with_env(|env| env.computed_style(id));
-    let me = style(n.node)?;
-    if me.display.is_none() || me.position == Position::Fixed {
-        return None;
-    }
-    let (is_root_or_body, mut cur) = with_doc(0, |doc| (doc.is_element(n.node, "html") || doc.is_element(n.node, "body"), doc.flat_parent(n.node)));
-    if is_root_or_body {
+    let me = style(node)?;
+    let fixed = me.position == Position::Fixed;
+    let (no_parent, mut cur) = with_doc(0, |doc| {
+        let no_parent = doc.is_element(node, "html") || doc.is_element(node, "body")
+            || (fixed && doc.top_layer.contains(&node));
+        (no_parent, doc.flat_parent(node))
+    });
+    if no_parent || me.display.is_none() {
         return None;
     }
     let positioned = me.position != Position::Static;
@@ -1245,15 +1261,13 @@ fn offset_parent_of(n: NodeRef) -> Option<NodeId> {
             cur = next;
             continue;
         };
-        if tag == "body" {
-            return Some(p);
-        }
-        if let Some(s) = style(p) {
-            if s.position != Position::Static || s.has_transform() {
+        if fixed {
+            if style(p).is_some_and(|s| s.establishes_fixed_containing_block()) {
                 return Some(p);
             }
-        }
-        if !positioned && matches!(tag.as_str(), "td" | "th" | "table") {
+        } else if tag == "body" || style(p).is_some_and(|s| s.position != Position::Static || s.has_transform())
+            || (!positioned && matches!(tag.as_str(), "td" | "th" | "table"))
+        {
             return Some(p);
         }
         cur = next;

@@ -128,6 +128,45 @@ fn offset_parent_and_offsets_follow_positioned_ancestors() {
     assert_eq!(r, "436,397,5,5");
 }
 
+#[test]
+fn offset_parent_skips_foreign_shadow_scopes_without_changing_layout_offsets() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"<!doctype html><div id=container style="position:relative"></div>"#);
+    let result = eval(&e, &mut page, r#"
+        const container = document.getElementById('container');
+        function check(mode) {
+            const host = container.appendChild(document.createElement('div'));
+            host.innerHTML = '<div id=assigned></div>';
+            const assigned = host.firstElementChild;
+            const root = host.attachShadow({mode});
+            root.innerHTML = '<div id=relative style="position:relative;padding:45px 0 0 85px"><slot></slot><div id=own></div></div>';
+            const mapped = assigned.offsetParent === container && assigned.offsetLeft === 85 && assigned.offsetTop === 45;
+            const own = root.getElementById('own');
+            const local = own.offsetParent === root.getElementById('relative') && own.offsetLeft === 85 && own.offsetTop === 45;
+            root.innerHTML = '<div style="transform:translate(10px,10px)"><div style="position:fixed;padding:45px 0 0 85px"><slot></slot></div></div>';
+            assigned.style.position = 'fixed';
+            const contained = assigned.offsetParent === container && assigned.offsetLeft === 85 && assigned.offsetTop === 45;
+            assigned.style.position = 'static';
+            root.innerHTML = '<div id=fixed style="position:fixed;padding:45px 0 0 85px"><slot></slot></div>';
+            const fixed = root.getElementById('fixed');
+            const viewport = assigned.offsetParent === null && assigned.offsetLeft === 85 + fixed.offsetLeft && assigned.offsetTop === 45 + fixed.offsetTop;
+            host.remove();
+            return [mapped, local, contained, viewport].join(',');
+        }
+        const open = check('open');
+        const closed = check('closed');
+        const transformed = container.appendChild(document.createElement('div'));
+        transformed.style.transform = 'translateX(10px)';
+        transformed.innerHTML = '<div id=ordinary style="position:fixed;left:25px;top:15px"></div><dialog style="position:fixed"></dialog>';
+        const ordinary = transformed.querySelector('#ordinary');
+        const contained = ordinary.offsetParent === transformed && ordinary.offsetLeft === 25 && ordinary.offsetTop === 15;
+        const dialog = transformed.querySelector('dialog');
+        dialog.showModal();
+        [open, closed, contained, dialog.offsetParent === null].join(';')
+    "#);
+    assert_eq!(result, "true,true,true,true;true,true,true,true;true;true");
+}
+
 /// A `wheel` listener sees the wheel (with its deltas, position and
 /// modifiers) and can cancel it: zoomable widgets take over the wheel
 /// instead of the page scrolling.
