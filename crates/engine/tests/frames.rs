@@ -1522,8 +1522,9 @@ fn an_exported_range_can_move_to_the_owning_frame_before_it_navigates() {
         const w = child.contentWindow;
         const saved = w.live;
         const before = saved.toString();
+        const same = saved === w.live;
         w.moveHome();
-        [before, saved === w.live, saved.toString()].join('|');
+        [before, same, saved.toString()].join('|');
     "#), "outside|true|lpha");
     eval(&e, &mut page, "child.srcdoc = '<p>new</p>'");
     settle(&e, &mut page);
