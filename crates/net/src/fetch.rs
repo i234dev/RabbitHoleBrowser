@@ -847,6 +847,20 @@ struct Outcome {
     body_abort: Option<BodyAbort>,
 }
 
+#[derive(Default)]
+struct RedirectHeaders {
+    strip_authorization: bool,
+    strip_body: bool,
+}
+
+impl RedirectHeaders {
+    fn keeps(&self, name: &str) -> bool {
+        !(self.strip_authorization && name.eq_ignore_ascii_case("authorization")
+            || self.strip_body && ["content-encoding", "content-language", "content-location", "content-type"]
+                .iter().any(|field| name.eq_ignore_ascii_case(field)))
+    }
+}
+
 fn has_header(h: &[(String, String)], name: &str) -> bool {
     h.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
 }
@@ -1079,7 +1093,7 @@ impl Fetcher {
     /// Build the request headers in Chrome's order. `origin_header` is the
     /// `Origin` value to send, if any.
     #[allow(clippy::too_many_arguments)]
-    fn build_headers(&self, req: &Request, _method: &str, _url: &Url, site: &'static str, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, String)> {
+    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: &'static str, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, String)> {
         let mut h: Vec<(String, String)> = Vec::with_capacity(20);
         let mode = req.mode.map(|m| m.as_str()).unwrap_or(default_mode(req.dest));
         if self.header_profile == HeaderProfile::Browser {
@@ -1115,7 +1129,7 @@ impl Fetcher {
         }
         // Fetcher-level then request-level headers override defaults.
         for (k, v) in self.headers.iter().chain(req.headers.iter()) {
-            if k.eq_ignore_ascii_case("content-type") && body.is_none() {
+            if !redirect.keeps(k) {
                 continue;
             }
             if req.mode.is_some() && cors::is_forbidden_request_header(k) {
@@ -1293,7 +1307,7 @@ impl Fetcher {
         let origin_str = client_origin.as_ref().map(|o| o.origin());
         let priority = req.effective_priority();
         let incremental = matches!(req.dest, Destination::Image | Destination::Document);
-        let mut method = req.method.to_ascii_uppercase();
+        let mut method = if api { req.method.clone() } else { req.method.to_ascii_uppercase() };
         let mut url = req.url.without_fragment();
         let mut body = req.body.clone();
         let mut policy = req.referrer_policy;
@@ -1308,7 +1322,8 @@ impl Fetcher {
         let top_level = req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate);
         let mut cookie_ctx = CookieContext::new(req.initiator.as_ref().or(req.referer.as_ref()), &url, top_level, &method);
         if let Some(context) = &req.navigation_redirect { cookie_ctx.same_site_chain &= context.same_site_chain; }
-        let author_headers: Vec<(String, String)> = req.headers.iter().filter(|(k, _)| !(req.mode.is_some() && cors::is_forbidden_request_header(k))).cloned().collect();
+        let mut author_headers: Vec<(String, String)> = req.headers.iter().filter(|(k, _)| !(req.mode.is_some() && cors::is_forbidden_request_header(k))).cloned().collect();
+        let mut redirect_headers = RedirectHeaders::default();
         for _hop in 0..20 {
             if url.port.is_some_and(crate::url::is_bad_port) {
                 return Err(FetchError::Other("Restricted network port".into()));
@@ -1370,7 +1385,7 @@ impl Fetcher {
             } else {
                 None
             };
-            let headers = self.build_headers(req, &method, &url, site, origin_header, referer, body.as_ref(), cookie);
+            let headers = self.build_headers(req, &redirect_headers, site, origin_header, referer, body.as_ref(), cookie);
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable)?;
             if include_creds {
                 if let Some(jar) = &self.cookies {
@@ -1398,11 +1413,22 @@ impl Fetcher {
                 }
                 if let Some(next) = url.join(&loc) {
                     if next.is_http() {
+                        let cross_origin = next.origin() != url.origin();
+                        if api && (!next.username.is_empty() || !next.password.is_empty())
+                            && (tainting == ResponseType::Cors || mode == RequestMode::Cors && cross_origin)
+                        {
+                            return Err(FetchError::Cors("Redirect URL contains credentials".into()));
+                        }
                         // Drain the redirect body so the connection is reused.
                         let _ = read_limited(&mut hop.body, 256 * 1024);
                         if hop.status == 303 && method != "GET" && method != "HEAD" || ((hop.status == 301 || hop.status == 302) && method == "POST") {
                             method = "GET".into();
                             body = None;
+                            redirect_headers.strip_body = true;
+                        }
+                        redirect_headers.strip_authorization |= cross_origin;
+                        if redirect_headers.strip_authorization || redirect_headers.strip_body {
+                            author_headers.retain(|(name, _)| redirect_headers.keeps(name));
                         }
                         if let Some(p) = hop.headers.iter().find(|(k, _)| k == "referrer-policy").and_then(|(_, v)| ReferrerPolicy::parse(v)) {
                             policy = p;
@@ -1411,7 +1437,7 @@ impl Fetcher {
                         // Fetch §4.4 (HTTP-redirect fetch): any request
                         // redirected away from a cross-origin URL has a
                         // tainted origin (`Origin: null` from then on).
-                        if next.origin() != url.origin() && !same_origin {
+                        if cross_origin && !same_origin {
                             tainted_origin = true;
                         }
                         site = worse_site(site, fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), &next));
@@ -1421,6 +1447,9 @@ impl Fetcher {
                         url_list.push(url.clone());
                         continue;
                     }
+                }
+                if api {
+                    return Err(FetchError::Other("Invalid HTTP redirect URL".into()));
                 }
             }
             let (status, headers, body, kind) = match tainting {
@@ -1871,6 +1900,67 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bodyless_http_headers_are_retained_until_a_redirect_rewrites_the_method() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut observed = Vec::new();
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 303 See Other\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (request, length) = {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut request = String::new();
+                    let mut length: usize = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let line = line.to_ascii_lowercase();
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        request.push_str(&line);
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    (request, length)
+                };
+                observed.push((request, length));
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+            observed
+        });
+        let client = Fetcher::default();
+        let url = |path| Url::parse_absolute(&format!("{origin}{path}")).unwrap();
+        let get = Request::get(url("/bodyless")).with_header("content-type", "text/plain");
+        client.fetch_api(&get).unwrap();
+        let post = Request::post(url("/redirect"), Body { content_type: "text/plain".into(), data: b"one".to_vec() })
+            .with_header("content-language", "en");
+        let reply = client.fetch_api(&post).unwrap();
+        assert!(reply.redirected);
+        assert_eq!(reply.response.url.path, "/after");
+
+        let requests = server.join().unwrap();
+        assert!(requests[0].0.starts_with("get /bodyless "));
+        assert!(requests[0].0.contains("content-type: text/plain\r\n"));
+        assert!(requests[1].0.starts_with("post /redirect "));
+        assert!(requests[1].0.contains("content-language: en\r\n"));
+        assert_eq!(requests[1].1, 3);
+        assert!(requests[2].0.starts_with("get /after "));
+        assert!(!requests[2].0.contains("content-type:"));
+        assert!(!requests[2].0.contains("content-language:"));
+    }
 
     #[test]
     fn api_fetch_stream_delivers_headers_and_chunks_before_eof() {
