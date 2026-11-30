@@ -1217,7 +1217,12 @@ pub(crate) fn retain_registry_on_wrapper(realm: &mut Realm, node: NodeRef, wrapp
 pub(crate) fn registry_creation_option(realm: &mut Realm, doc: u32, options: &Value, customized_builtin: bool) -> JsResult<RegistryBinding> {
     let option = dict_value(realm, options, "customElementRegistry")?;
     if option.is_undefined() {
-        return Ok(RegistryBinding::Global);
+        let binding = with_doc(doc, |doc| doc.custom_element_registry(Document::ROOT));
+        if binding == RegistryBinding::Global && global_registry_owner(realm, doc).is_none() {
+            return Ok(RegistryBinding::Null);
+        }
+        retain_registry_in_document(realm, doc, binding);
+        return Ok(binding);
     }
     if customized_builtin {
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", "An element cannot specify both is and customElementRegistry."));
@@ -1442,11 +1447,81 @@ fn ce_upgrade(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
     };
     let binding = registry.scoped.map_or(RegistryBinding::Global, RegistryBinding::Scoped);
     let candidates = subtree_elements(n).into_iter().filter(|&node| {
-        with_doc(node.doc, |doc| doc.custom_element_registry(node.node) == binding) && definition_for(node).is_some()
-    }).collect::<Vec<_>>();
-    sstate(|s| s.ce_queue.extend(candidates.into_iter().map(CeReaction::Upgrade)));
-    drain_ce_reactions(realm);
+        with_doc(node.doc, |doc| doc.custom_element_registry(node.node) == binding)
+    }).collect();
+    upgrade_registry_candidates(realm, candidates);
     Ok(Value::Undefined)
+}
+
+fn ce_initialize(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let registry = registry_receiver(realm, &this)?;
+    let _root = realm.root(this);
+    let Some(root) = node_of(realm, &arg(args, 0)) else {
+        return Err(realm.throw_type_error("Failed to execute 'initialize' on 'CustomElementRegistry': parameter 1 is not of type 'Node'."));
+    };
+    let document = NodeRef { doc: root.doc, node: Document::ROOT };
+    let document_registry = custom_element_registry_value(realm, document);
+    if registry.scoped.is_none() && (root.node == Document::ROOT || document_registry.as_object() != Some(registry.object)) {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError", "A global registry can initialize only nodes in its document."));
+    }
+    let binding = registry.scoped.map_or(RegistryBinding::Global, RegistryBinding::Scoped);
+    let no_global = global_registry_owner(realm, root.doc).is_none();
+    let is_null = |old| old == RegistryBinding::Null || old == RegistryBinding::Global && no_global;
+    let (assigned, candidates) = with_doc(root.doc, |doc| {
+        let mut assigned = Vec::new();
+        let mut candidates = Vec::new();
+        if (root.node == Document::ROOT || doc.is_shadow_root(root.node)) && is_null(doc.custom_element_registry(root.node)) {
+            doc.set_custom_element_registry(root.node, binding);
+            if let Some(info) = doc.shadow_info.get_mut(&root.node) {
+                info.keep_registry_null = false;
+            }
+            assigned.push(root);
+        }
+        // Initialization visits the DOM subtree, leaving nested shadow
+        // roots with their own independent association.
+        let elements: Vec<_> = doc.descendants(root.node)
+            .filter(|&node| doc.element(node).is_some_and(|e| !e.tag.starts_with('#')))
+            .collect();
+        for node in elements {
+            let n = NodeRef { doc: root.doc, node };
+            let old = doc.custom_element_registry(node);
+            if is_null(old) {
+                doc.set_custom_element_registry(node, binding);
+                assigned.push(n);
+            }
+            if doc.custom_element_registry(node) == binding {
+                candidates.push(n);
+            }
+        }
+        (assigned, candidates)
+    });
+    if !assigned.is_empty() {
+        retain_registry_in_document(realm, root.doc, binding);
+    }
+    for node in assigned {
+        let wrapper = state().borrow().wrappers.get(&node).copied();
+        if let Some(wrapper) = wrapper.and_then(|id| realm.heap.upgrade_weak(id)).and_then(|value| value.as_object()) {
+            retain_registry_on_wrapper(realm, node, wrapper);
+        }
+    }
+    upgrade_registry_candidates(realm, candidates);
+    Ok(Value::Undefined)
+}
+
+fn upgrade_registry_candidates(realm: &mut Realm, candidates: Vec<NodeRef>) {
+    let mut reactions = Vec::new();
+    for node in candidates {
+        let registered = {
+            let host = state();
+            let host = host.borrow();
+            host.ce_upgraded.contains(&node) || host.ce_failed.contains(&node)
+        };
+        if !registered && definition_for(node).is_some() {
+            reactions.push(if is_connected(node) { CeReaction::Connected(node) } else { CeReaction::Upgrade(node) });
+        }
+    }
+    sstate(|state| state.ce_queue.extend(reactions));
+    drain_ce_reactions(realm);
 }
 
 // -------------------------------------------------------- scheduling
@@ -1524,6 +1599,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(reg_proto, "getName", 1, ce_get_name);
     realm.define_method(reg_proto, "whenDefined", 1, ce_when_defined);
     realm.define_method(reg_proto, "upgrade", 1, ce_upgrade);
+    realm.define_method(reg_proto, "initialize", 1, ce_initialize);
     let reg = realm.new_object_with_proto(Some(reg_proto));
     realm.set_class_name(reg, "CustomElementRegistry");
     bind_registry(realm, reg, sstate(|s| s.global_registry.clone()), false);

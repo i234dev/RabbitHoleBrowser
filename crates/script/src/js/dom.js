@@ -337,8 +337,6 @@
     });
   }
 
-  if (g.CustomElementRegistry) method(g.CustomElementRegistry, 'initialize', function (root) { if (root) this.upgrade(root); });
-
   // MutationRecord: natively built records carry own values.
   for (const [k, v] of Object.entries({ type: '', target: null, addedNodes: null, removedNodes: null, previousSibling: null, nextSibling: null, attributeName: null, attributeNamespace: null, oldValue: null })) {
     acc(g.MutationRecord, k, function () { return v; });

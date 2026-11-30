@@ -449,6 +449,40 @@ fn scoped_shadow_markup_and_explicit_creation_use_their_own_definitions() {
 }
 
 #[test]
+fn scoped_registry_initializes_null_associations_without_replacing_existing_ones() {
+    let out = result_of(r#"<!doctype html><body>
+        <div id=host><template shadowrootmode=open shadowrootcustomelementregistry>
+          <x-scope></x-scope>
+        </template></div>
+    "#, r#"
+        const scope = new CustomElementRegistry();
+        const doc = document.implementation.createHTMLDocument();
+        const candidate = doc.createElement('x-scope');
+        doc.body.append(candidate);
+        const root = document.querySelector('#host').shadowRoot;
+        const parsed = root.querySelector('x-scope');
+        const ordinary = document.createElement('x-scope');
+        root.append(ordinary);
+        const nullBefore = [doc, candidate, root, parsed].every(node => node.customElementRegistry === null);
+        let connected = 0;
+        class InScope extends HTMLElement { connectedCallback() { ++connected; } }
+        scope.define('x-scope', InScope);
+        scope.initialize(doc);
+        scope.initialize(root);
+        scope.initialize(root);
+        const createdLater = doc.createElement('x-scope');
+        const forbidden = (() => {
+            try { customElements.initialize(document); } catch (e) { return e.name; }
+        })();
+        window.result = [nullBefore, doc.customElementRegistry === scope && root.customElementRegistry === scope,
+            candidate instanceof InScope, parsed instanceof InScope, createdLater instanceof InScope,
+            ordinary.customElementRegistry === customElements && !(ordinary instanceof InScope),
+            connected, forbidden].join('|');
+    "#);
+    assert_eq!(out, "'true|true|true|true|true|true|2|NotSupportedError'");
+}
+
+#[test]
 fn custom_element_reaction_order() {
     let (mut env, mut host) = setup("<html><body><x-pre a=1></x-pre></body></html>");
     run(
