@@ -1032,6 +1032,22 @@ fn rich_editing_inserts_break_markup_into_nested_preformatted_elements() {
 }
 
 #[test]
+fn rich_editing_strips_empty_wrappers_before_adding_a_line_placeholder() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable><p><b><i>abc</i></b></p></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection();
+        editor.focus();
+        selection.selectAllChildren(editor.querySelector('i'));
+        document.execCommand('delete');
+        const erased = editor.innerHTML;
+        document.execCommand('undo');
+        return [erased, editor.innerHTML].join('|');
+    })()"#);
+    assert_eq!(result, "<p><br></p>|<p><b><i>abc</i></b></p>");
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);
