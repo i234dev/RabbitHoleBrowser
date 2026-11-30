@@ -91,6 +91,7 @@
     ease: [0.25, 0.1, 0.25, 1], 'ease-in': [0.42, 0, 1, 1], 'ease-out': [0, 0, 0.58, 1], 'ease-in-out': [0.42, 0, 0.58, 1],
   };
   const NUM = /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/;
+  const LINEAR_EASING = { css: 'linear', fn: (x) => x };
   const easingCache = new Map();
   function parseEasing(text) {
     const key = String(text);
@@ -98,7 +99,7 @@
     if (e) return e;
     const s = cssUnescape(key).trim().toLowerCase().replace(/\s+/g, ' ');
     e = null;
-    if (s === 'linear') e = { css: 'linear', fn: (x) => x };
+    if (s === 'linear') e = LINEAR_EASING;
     else if (KEYWORDS[s]) e = { css: s, fn: bezier(...KEYWORDS[s]) };
     else if (s === 'step-start') e = { css: 'steps(1, start)', fn: steps(1, 'start') };
     else if (s === 'step-end') e = { css: 'steps(1)', fn: steps(1, 'end') };
@@ -235,7 +236,7 @@
   const FILLS = ['none', 'forwards', 'backwards', 'both', 'auto'];
   const DIRECTIONS = ['normal', 'reverse', 'alternate', 'alternate-reverse'];
   const COMPOSITES = ['replace', 'add', 'accumulate'];
-  const TIMING_DEFAULTS = { delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 };
+  const TIMING_DEFAULTS = { delay: 0, direction: 'normal', duration: 'auto', easing: LINEAR_EASING, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 };
   const finiteDouble = (v, what) => {
     const n = Number(v);
     if (!Number.isFinite(n)) throw new TypeError(`Failed to read the '${what}' property: The provided double value is non-finite.`);
@@ -262,7 +263,9 @@
       out.duration = v;
     }
     v = input.easing;
-    if (v !== undefined) out.easing = parseEasing(String(v)).css;
+    // Sample the parsed function at its original precision. The canonical
+    // CSS text is for the timing dictionary exposed to script.
+    if (v !== undefined) out.easing = parseEasing(String(v));
     v = input.endDelay;
     if (v !== undefined) out.endDelay = finiteDouble(v, 'endDelay');
     v = input.fill;
@@ -321,7 +324,7 @@
     }
     const directed = forwards ? simple : 1 - simple;
     const before = (r.phase === 'before' && forwards) || (r.phase === 'after' && !forwards);
-    r.progress = parseEasing(t.easing).fn(directed, before);
+    r.progress = t.easing.fn(directed, before);
     r.iteration = iteration;
     return r;
   }
@@ -473,7 +476,7 @@
     constructor() { ILLEGAL(); }
     getTiming() {
       const t = this[S].timing;
-      return { delay: t.delay, direction: t.direction, duration: t.duration, easing: t.easing, endDelay: t.endDelay, fill: t.fill, iterationStart: t.iterationStart, iterations: t.iterations };
+      return { delay: t.delay, direction: t.direction, duration: t.duration, easing: t.easing.css, endDelay: t.endDelay, fill: t.fill, iterationStart: t.iterationStart, iterations: t.iterations };
     }
     getComputedTiming() {
       const st = this[S];
@@ -1123,7 +1126,7 @@
     if (playStateOf(a) === 'running' && !cssTicking.has(a)) { cssTicking.add(a); refreshActive(); }
     return a;
   }
-  const safeEasing = (e) => { try { return parseEasing(e).css; } catch (err) { return 'linear'; } };
+  const safeEasing = (e) => { try { return parseEasing(e); } catch (err) { return LINEAR_EASING; } };
   // Take the engine's state for `a`.
   function cssApply(a, info) {
     const st = a[S];
@@ -1140,7 +1143,7 @@
     es.frames = info.keyframes.map((k) => {
       const props = new Map();
       for (let i = 2; i + 1 < k.length; i += 2) props.set(k[i], k[i + 1]);
-      return { offset: k[0], easing: safeEasing(k[1]), composite: 'auto', props };
+      return { offset: k[0], easing: safeEasing(k[1]).css, composite: 'auto', props };
     });
   }
   // Refresh `a` from the engine; resolve its finished promise / queue its
