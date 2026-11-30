@@ -2902,6 +2902,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "justify-items" => { to.justify_items = from.justify_items; to.justify_items_flags = from.justify_items_flags; }
         "justify-self" => { to.justify_self = from.justify_self; to.justify_self_flags = from.justify_self_flags; }
         "order" => to.order = from.order,
+        "reading-flow" => to.reading_flow = from.reading_flow,
+        "reading-order" => to.reading_order = from.reading_order,
         "place-content" => {
             copy_property("align-content", from, to);
             copy_property("justify-content", from, to);
@@ -4777,6 +4779,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
             if name == "transform-style" { matches!(k.as_str(), "flat" | "preserve-3d") }
             else { rabbithole_gfx::blend_mode_index(&k).is_some() }
         })));
+    }
+    if matches!(name, "reading-flow" | "reading-order") {
+        return Some(props::flex::reading_flow_value(name, &values::components(value)).is_some());
     }
     if crate::props::flex::alignment_property(name) {
         return Some(crate::props::flex::specified_alignment(name, &values::components(value)).is_some());

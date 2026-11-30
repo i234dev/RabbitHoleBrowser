@@ -8,6 +8,7 @@
 use rabbithole_dom::{BoundaryPoint, Document, NodeId};
 use rabbithole_net::Url;
 use rabbithole_script::{EventDetail, EventInit, HostEnv};
+use rabbithole_style::{Display, Position, ReadingFlow, Visibility};
 
 use crate::forms::{control_kind, set_attr, ControlKind};
 use crate::select::SelectStart;
@@ -225,15 +226,24 @@ fn shadow_delegates_focus(doc: &Document, node: NodeId) -> bool {
     doc.shadow_root(node).and_then(|root| doc.shadow_info.get(&root)).is_some_and(|info| info.delegates_focus)
 }
 
+fn focus_rank(index: i32) -> (bool, i32) {
+    (index <= 0, index.max(0))
+}
+
+struct FocusCandidate {
+    rank: (bool, i32),
+    node: NodeId,
+    include: bool,
+    enter_scope: bool,
+}
+
 impl Page {
     /// Local sequential-focus candidates, with positive tabindex values first.
     /// Hidden and inert subtrees do not enter the keyboard navigation order.
     pub fn sequential_focus_order(&self) -> Vec<NodeId> {
-        let doc = &self.doc;
-        let rank = |index: i32| if index > 0 { (0, index) } else { (1, 0) };
-        if doc.shadow_roots.is_empty() {
-            let mut candidates: Vec<_> = doc.descendants(Document::ROOT)
-                .filter_map(|node| self.sequential_tab_index(node).map(|index| (rank(index), node))).collect();
+        if self.doc.shadow_roots.is_empty() && !self.styles.any_reading_flow {
+            let mut candidates: Vec<_> = self.doc.descendants(Document::ROOT)
+                .filter_map(|node| self.sequential_tab_index(node).map(|index| (focus_rank(index), node))).collect();
             candidates.sort_by_key(|&(rank, _)| rank);
             return candidates.into_iter().map(|(_, node)| node).collect();
         }
@@ -241,43 +251,115 @@ impl Page {
         self.sequential_focus_scope(Document::ROOT)
     }
 
-    // A host and a slot own focus scopes. Their tabindex orders that entire
-    // scope in the containing scope, and descendant indexes are local.
-    fn sequential_focus_scope(&self, owner: NodeId) -> Vec<NodeId> {
+    fn reading_flow(&self, node: NodeId) -> Option<ReadingFlow> {
+        let style = self.styles.get(node)?;
+        style.reading_flow.applies(style.display).then_some(style.reading_flow)
+    }
+
+    fn focus_scope_owner(&self, node: NodeId) -> bool {
+        owns_focus_scope(&self.doc, node) || self.styles.any_reading_flow && self.reading_flow(node).is_some()
+    }
+
+    // Ordinary tabindex ranking is local to each focus scope. A reading
+    // flow container orders whole item scopes, each with its own local rank.
+    fn local_focus_scope(&self, owner: NodeId) -> Vec<FocusCandidate> {
+        if let Some(flow) = self.reading_flow(owner) {
+            return self.reading_flow_scope(owner, flow);
+        }
         let doc = &self.doc;
-        let rank = |index: i32| if index > 0 { (0, index) } else { (1, 0) };
-        let scope = |owner: NodeId| {
-            let mut walk = doc.flat_children(owner);
-            walk.reverse();
-            let mut candidates = Vec::new();
-            while let Some(node) = walk.pop() {
-                let owns_scope = owns_focus_scope(doc, node);
-                let focusable = self.sequential_tab_index(node).is_some();
-                let index = doc.explicit_tab_index(node).unwrap_or(0);
-                if owns_scope {
-                    if index >= 0 {
-                        let delegates = shadow_delegates_focus(doc, node);
-                        candidates.push((rank(index), node, focusable && !delegates, true));
-                    }
-                } else {
-                    if focusable {
-                        candidates.push((rank(index), node, true, false));
-                    }
-                    walk.extend(doc.flat_children(node).into_iter().rev());
+        let mut walk = doc.flat_children(owner);
+        walk.reverse();
+        let mut candidates = Vec::new();
+        while let Some(node) = walk.pop() {
+            let scope = self.focus_scope_owner(node);
+            let focusable = self.sequential_tab_index(node).is_some();
+            let index = doc.explicit_tab_index(node).unwrap_or(0);
+            if scope {
+                if index >= 0 {
+                    candidates.push(FocusCandidate {
+                        rank: focus_rank(index),
+                        node,
+                        include: focusable && !shadow_delegates_focus(doc, node),
+                        enter_scope: true,
+                    });
                 }
+            } else {
+                if focusable {
+                    candidates.push(FocusCandidate { rank: focus_rank(index), node, include: true, enter_scope: false });
+                }
+                walk.extend(doc.flat_children(node).into_iter().rev());
             }
-            candidates.sort_by_key(|&(rank, ..)| rank);
-            candidates
-        };
-        let mut pending = scope(owner);
+        }
+        candidates.sort_by_key(|candidate| candidate.rank);
+        candidates
+    }
+
+    fn reading_flow_scope(&self, owner: NodeId, flow: ReadingFlow) -> Vec<FocusCandidate> {
+        let doc = &self.doc;
+        let mut walk = doc.flat_child_elements(owner);
+        walk.reverse();
+        let mut items = Vec::new();
+        while let Some(node) = walk.pop() {
+            let Some(style) = self.styles.get(node) else { continue };
+            if style.display == Display::None {
+                continue;
+            }
+            if owns_focus_scope(doc, node) && doc.explicit_tab_index(node).is_some_and(|index| index < 0) {
+                continue;
+            }
+            if style.display == Display::Contents {
+                // Slots and other boxless wrappers expose their composed
+                // children as items in the same CSS formatting context.
+                walk.extend(doc.flat_child_elements(node).into_iter().rev());
+                continue;
+            }
+            let order_modified = flow != ReadingFlow::SourceOrder;
+            let positioned = order_modified && matches!(style.position, Position::Absolute | Position::Fixed);
+            let order = if order_modified && !positioned { style.order } else { 0 };
+            items.push(((positioned, style.reading_order, order), node));
+        }
+        items.sort_by_key(|&(rank, _)| rank);
+
+        let mut candidates = Vec::new();
+        let mut seen_wrappers = std::collections::HashSet::new();
+        for (_, node) in items {
+            let mut contents = Vec::new();
+            let mut ancestor = doc.flat_parent(node).filter(|&node| node != owner);
+            while let Some(wrapper) = ancestor {
+                if !seen_wrappers.insert(wrapper) {
+                    break;
+                }
+                if doc.explicit_tab_index(wrapper).is_some_and(|index| index >= 0)
+                    && self.styles.get(wrapper).is_some_and(|style| style.visibility == Visibility::Visible)
+                    && !doc.is_inert(wrapper) && !shadow_delegates_focus(doc, wrapper)
+                {
+                    contents.push(wrapper);
+                }
+                ancestor = doc.flat_parent(wrapper).filter(|&node| node != owner);
+            }
+            for wrapper in contents.into_iter().rev() {
+                candidates.push(FocusCandidate { rank: focus_rank(0), node: wrapper, include: true, enter_scope: false });
+            }
+            candidates.push(FocusCandidate {
+                rank: focus_rank(0),
+                node,
+                include: self.sequential_tab_index(node).is_some() && !shadow_delegates_focus(doc, node),
+                enter_scope: true,
+            });
+        }
+        candidates
+    }
+
+    fn sequential_focus_scope(&self, owner: NodeId) -> Vec<NodeId> {
+        let mut pending = self.local_focus_scope(owner);
         pending.reverse();
         let mut candidates = Vec::new();
-        while let Some((_, node, focusable, owns_scope)) = pending.pop() {
-            if focusable {
+        while let Some(FocusCandidate { node, include, enter_scope, .. }) = pending.pop() {
+            if include {
                 candidates.push(node);
             }
-            if owns_scope {
-                pending.extend(scope(node).into_iter().rev());
+            if enter_scope {
+                pending.extend(self.local_focus_scope(node).into_iter().rev());
             }
         }
         candidates
@@ -315,7 +397,7 @@ impl Page {
         let mut current_scopes = Vec::new();
         let mut ancestor = Some(current);
         while let Some(node) = ancestor {
-            if owns_focus_scope(doc, node) {
+            if self.focus_scope_owner(node) {
                 current_scopes.push(node);
             }
             ancestor = doc.flat_parent(node);
@@ -325,7 +407,7 @@ impl Page {
         let mut previous = None;
         while let Some(node) = walk.pop() {
             let focusable = || self.sequential_tab_index(node).is_some() && !shadow_delegates_focus(doc, node);
-            if owns_focus_scope(doc, node) && !current_scopes.contains(&node) {
+            if self.focus_scope_owner(node) && !current_scopes.contains(&node) {
                 if doc.explicit_tab_index(node).is_some_and(|index| index < 0) || forward && !found {
                     continue;
                 }
@@ -362,7 +444,6 @@ impl Page {
     }
 
     fn rendered_focusable(&self, n: NodeId) -> bool {
-        use rabbithole_style::{Display, Visibility};
         let doc = &self.doc;
         let Some(style) = self.styles.get(n) else { return false };
         if !is_focusable(doc, n) || style.visibility != Visibility::Visible || style.display == Display::Contents {

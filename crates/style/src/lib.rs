@@ -93,6 +93,7 @@ pub struct StyledTree {
     pub any_first_line: bool,
     pub any_position_area: bool,
     pub any_motion_path: bool,
+    pub any_reading_flow: bool,
     /// @position-try names belong to the tree scope that owns the sheet.
     pub position_tries: HashMap<NodeId, HashMap<String, Vec<Declaration>>>,
     pub font_faces: Vec<FontFace>,
@@ -152,6 +153,7 @@ impl StyledTree {
             any_first_line: false,
             any_position_area: false,
             any_motion_path: false,
+            any_reading_flow: false,
             position_tries: HashMap::new(),
             font_faces: Vec::new(),
             color_profiles: Vec::new(),

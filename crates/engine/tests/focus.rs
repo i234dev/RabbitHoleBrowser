@@ -187,3 +187,66 @@ fn pointer_focus_follows_shadow_delegates_and_slotted_ancestors() {
     click(&engine, &mut page, slotted);
     assert_eq!(page.state.focused, Some(editor));
 }
+
+#[test]
+fn reading_flow_orders_slotted_items_with_shadow_focus_and_local_tabindex() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+      <button id=before>Before</button>
+      <div id=host style="display:grid;reading-flow:grid-order">
+        <template shadowrootmode=open shadowrootdelegatesfocus>
+          <slot></slot>
+          <button id=second style="order:2">Second</button>
+        </template>
+        <div id=wrapper tabindex=0 style="display:contents">
+          <div id=third tabindex=0 style="order:3">
+            <button id=local2 tabindex=2>Local 2</button>
+            <button id=local1 tabindex=1>Local 1</button>
+          </div>
+          <button id=first tabindex=7 style="order:1">First</button>
+        </div>
+      </div>
+      <button id=after>After</button>
+    "#);
+    assert_eq!(order(&page), ["before", "wrapper", "first", "second", "third", "local1", "local2", "after"]);
+    let first = page.doc.element_by_id("first").unwrap();
+    engine.focus_element(&mut page, Some(first));
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers::default());
+    let active = engine.eval_in_page(&mut page, r#"document.activeElement.id + '/' + document.getElementById('host').shadowRoot.activeElement.id"#);
+    assert_eq!(active, "'host/second'");
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers { shift: true, ..Modifiers::default() });
+    assert_eq!(page.state.focused, Some(first));
+}
+
+#[test]
+fn reading_flow_applies_cascaded_reading_order_and_preserves_ordinary_css_order() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+      <div id=source style="display:flex;reading-flow:source-order">
+        <button id=a style="order:-5">A</button>
+        <button id=b style="reading-order:-2">B</button>
+      </div>
+      <div style="display:flex;flex-flow:row-reverse wrap-reverse;reading-flow:flex-flow">
+        <button id=c>C</button>
+        <button id=d style="order:-1">D</button>
+        <button id=e style="reading-order:-1">E</button>
+      </div>
+      <div style="display:grid;reading-flow:grid-order">
+        <button id=f style="order:-10;position:absolute">F</button>
+        <button id=g style="order:1">G</button>
+      </div>
+    "#);
+    assert_eq!(order(&page), ["b", "a", "e", "d", "c", "g", "f"]);
+    let css = engine.eval_in_page(&mut page, r#"
+        CSS.supports('reading-flow', 'source-order') &&
+        CSS.supports('reading-order', 'calc(2 + 3)') &&
+        !CSS.supports('reading-order', '1.2') &&
+        !CSS.supports('reading-flow', 'source-order normal') &&
+        getComputedStyle(document.getElementById('source')).readingFlow === 'source-order' &&
+        getComputedStyle(document.getElementById('b')).readingOrder === '-2'
+    "#);
+    assert_eq!(css, "true");
+    engine.eval_in_page(&mut page, "document.getElementById('a').style.setProperty('reading-order', '-3')");
+    engine.restyle(&mut page);
+    assert_eq!(order(&page), ["a", "b", "e", "d", "c", "g", "f"]);
+}
