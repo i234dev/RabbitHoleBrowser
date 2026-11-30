@@ -1350,9 +1350,13 @@ impl<'a> Layouter<'a> {
     /// Lay out the grid items of `b`; returns the content height.
     pub(crate) fn layout_grid(&mut self, b: &mut LayoutBox, cb: &Cb) -> f32 {
         self.grid_layouts += 1;
-        if self.grid_publication.enabled() { b.used_grid_tracks = [None, None]; }
+        let uses_lanes = b.style.grid_lanes || subgrid::inherits_stacking(b);
+        if self.grid_publication.enabled() {
+            b.used_grid_tracks = [None, None];
+            b.grid_uses_lanes = uses_lanes;
+        }
         b.subgrid_baselines = None;
-        if b.style.grid_lanes || subgrid::inherits_stacking(b) {
+        if uses_lanes {
             return self.layout_grid_lanes(b, cb);
         }
         let style = b.style.clone();

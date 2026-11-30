@@ -1708,8 +1708,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.paint_float_or_atomic(c);
             }
         }
-        let atomic_items = b.formatting == Formatting::Grid
-            || (b.formatting == Formatting::Flex && b.grid_items_overlap);
+        let atomic_items = match b.formatting {
+            Formatting::Grid => !b.grid_uses_lanes || b.grid_items_overlap,
+            Formatting::Flex => b.grid_items_overlap,
+            _ => false,
+        };
         if atomic_items && b.lines.is_empty() {
             // Grid items paint as inline blocks in order-modified document
             // order (Grid2 §6.5). Ink can overlap even when areas do not.
