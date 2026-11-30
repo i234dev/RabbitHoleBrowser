@@ -1943,6 +1943,49 @@ fn dom_token_list_indexed_getter() {
     );
 }
 
+#[test]
+fn dom_token_list_iterators_track_attribute_changes() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const names = ['keys', 'values', 'entries', 'forEach', Symbol.iterator];
+        const reflections = [
+            ['div', 'class', 'classList'],
+            ['form', 'rel', 'relList'],
+            ['iframe', 'sandbox', 'sandbox'],
+            ['link', 'sizes', 'sizes'],
+            ['script', 'blocking', 'blocking'],
+            ['output', 'for', 'htmlFor'],
+        ];
+        const results = [];
+        for (const [tag, attribute, property] of reflections) {
+            const element = document.createElement(tag);
+            element.setAttribute(attribute, 'x x y');
+            const list = element[property];
+            const it = list.entries();
+            const first = it.next().value.join(':');
+            element.getAttributeNode(attribute).value = 'x z w';
+            const rest = [...it].map(pair => pair.join(':')).join(',');
+            const visited = [];
+            list.forEach((token, index, owner) => visited.push(`${index}:${token}:${owner === list}`));
+            const good = names.every(name => list[name] === Array.prototype[name])
+                && first === '0:x' && rest === '1:z,2:w' && list[1] === 'z'
+                && visited.join(',') === '0:x:true,1:z:true,2:w:true'
+                && list === element[property];
+            results.push(good);
+        }
+        const el = document.createElement('div');
+        el.className = Array.from({length: 256}, (_, index) => `token${index}`).join(' ');
+        const list = el.classList;
+        results.push([...list].length === 256 && [...list.keys()][255] === 255);
+        el.removeAttribute('class');
+        results.push(list.length === 0 && list[255] === undefined && [...list].length === 0);
+        window.result = results.join('|');
+        "#,
+    );
+    assert_eq!(out, "'true|true|true|true|true|true|true|true'");
+}
+
 /// `navigator.connection`, the battery manager and `navigator.mediaDevices`
 /// are event targets: media players subscribe to connection `change` at
 /// startup, and a plain object there aborted their whole bundle.
