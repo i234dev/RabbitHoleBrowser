@@ -2038,6 +2038,52 @@ fn dom_node_conformance_details() {
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
+#[test]
+fn inserting_a_foreign_fragment_keeps_its_document_and_observer_identity() {
+    let (mut env, mut host) = setup("<div id=target></div>");
+    let out = run(&mut env, &mut host, r#"
+        const source = document.implementation.createHTMLDocument();
+        const target = document.querySelector('#target');
+        for (const method of ['appendChild', 'insertBefore', 'replaceChildren']) {
+            target.innerHTML = '<i></i>';
+            const old = target.firstChild;
+            const fragment = source.createDocumentFragment();
+            const a = source.createElement('a');
+            const b = source.createTextNode('b');
+            fragment.append(a, b);
+            const watcher = new MutationObserver(() => {});
+            watcher.observe(fragment, { childList: true });
+            watcher.observe(target, { childList: true });
+            target[method](fragment, ...(method === 'insertBefore' ? [old] : []));
+            const records = watcher.takeRecords();
+            const [extraction, insertion] = records;
+            console.log(method,
+                fragment.ownerDocument === source, fragment.childNodes.length,
+                a.ownerDocument === document, b.ownerDocument === document,
+                a.parentNode === target, a.nextSibling === b,
+                records.length, extraction.target === fragment,
+                extraction.removedNodes.length, extraction.removedNodes[0] === a,
+                extraction.removedNodes[1] === b, insertion.target === target,
+                insertion.addedNodes[0] === a, insertion.addedNodes[1] === b,
+                insertion.removedNodes[0] === old);
+            watcher.disconnect();
+        }
+        const adopted = source.createDocumentFragment();
+        const node = source.createElement('b');
+        adopted.appendChild(node);
+        console.log(document.adoptNode(adopted) === adopted,
+                    adopted.ownerDocument === document,
+                    adopted.firstChild === node, node.ownerDocument === document);
+    "#);
+    assert_eq!(out, [
+        "appendChild true 0 true true true true 2 true 2 true true true true true false",
+        "insertBefore true 0 true true true true 2 true 2 true true true true true false",
+        "replaceChildren true 0 true true true true 2 true 2 true true true true true true",
+        "true true true true",
+    ]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
 /// Remove the last script reference without allocating more JS objects, so
 /// that a collected object's slot cannot be reused before the assertion.
 fn release_observer_global(host: &mut ScriptHost) -> rabbithole_js::ObjectId {
