@@ -454,6 +454,8 @@ pub enum BorderStyle {
     Dashed,
     Dotted,
     Double,
+    Groove,
+    Ridge,
 }
 
 impl BorderStyle {

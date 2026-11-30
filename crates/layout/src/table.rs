@@ -876,10 +876,12 @@ impl<'a> Layouter<'a> {
         }
         fn style_rank(s: BorderStyle) -> u8 {
             match s {
-                BorderStyle::Double => 5,
-                BorderStyle::Solid => 4,
-                BorderStyle::Dashed => 3,
-                BorderStyle::Dotted => 2,
+                BorderStyle::Double => 6,
+                BorderStyle::Solid => 5,
+                BorderStyle::Dashed => 4,
+                BorderStyle::Dotted => 3,
+                BorderStyle::Ridge => 2,
+                BorderStyle::Groove => 1,
                 BorderStyle::None | BorderStyle::Hidden => 0,
             }
         }

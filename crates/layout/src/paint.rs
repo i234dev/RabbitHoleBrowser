@@ -539,6 +539,8 @@ fn style_code(s: BorderStyle) -> u8 {
         BorderStyle::Dashed => 1,
         BorderStyle::Dotted => 2,
         BorderStyle::Double => 3,
+        BorderStyle::Groove => 6,
+        BorderStyle::Ridge => 7,
     }
 }
 
