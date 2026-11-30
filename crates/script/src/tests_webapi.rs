@@ -382,6 +382,32 @@ fn custom_element_lifecycle_reactions() {
 }
 
 #[test]
+fn scoped_registry_definitions_and_pending_promises_are_independent() {
+    let out = result_of("<!doctype html><body>", r#"
+        const first = new CustomElementRegistry(), second = new CustomElementRegistry();
+        class Global extends HTMLElement {}
+        class First extends HTMLElement {}
+        class Second extends HTMLElement {}
+        const pending = first.whenDefined('x-registry');
+        const other = second.whenDefined('x-registry');
+        const pendingIsShared = pending === first.whenDefined('x-registry');
+        customElements.define('x-registry', Global);
+        const isolatedBeforeDefine = first.get('x-registry') === undefined
+            && second.getName(Global) === null;
+        first.define('x-registry', First);
+        second.define('x-registry', Second);
+        let duplicate;
+        try { first.define('x-registry', Second); } catch (e) { duplicate = e.name; }
+        Promise.all([pending, other, customElements.whenDefined('x-registry')]).then(([a, b, g]) => {
+            window.result = [pendingIsShared, pending !== other, isolatedBeforeDefine,
+                first.getName(First) === 'x-registry', second.getName(First) === null,
+                a === First, b === Second, g === Global, duplicate].join('|');
+        });
+    "#);
+    assert_eq!(out, "'true|true|true|true|true|true|true|true|NotSupportedError'");
+}
+
+#[test]
 fn custom_element_reaction_order() {
     let (mut env, mut host) = setup("<html><body><x-pre a=1></x-pre></body></html>");
     run(
