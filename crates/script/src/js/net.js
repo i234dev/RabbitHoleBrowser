@@ -193,12 +193,13 @@
   // `new Response(readableStream)`: the stream is the body; reading the
   // response drains it (chunks: BufferSource or string).
   const streamBodies = new WeakMap();
+  const transferredBodies = new WeakSet();
   const liveBodies = new WeakMap();
   const bodyFinalizers = new FinalizationRegistry(detach => detach());
   const isDisturbed = g.__rhStreams.isDisturbed;
   const isStream = (b) => !!(b && typeof b === 'object' && g.ReadableStream && b instanceof g.ReadableStream);
   const bodyStream = (value) => streamBodies.get(value) ?? bodies.get(value);
-  const bodyUsed = (value) => N.fetchBodyUsed(value) || isDisturbed(bodyStream(value));
+  const bodyUsed = (value) => N.fetchBodyUsed(value) || transferredBodies.has(value) || isDisturbed(bodyStream(value));
   function bodyUnusable(value) {
     const stream = bodyStream(value);
     return bodyUsed(value) || !!stream?.locked;
@@ -266,25 +267,96 @@
       cancel() { endLiveBody(response, state); },
     });
   }
-  async function drain(stream) {
+  async function drain(stream, signal) {
     const reader = stream.getReader();
+    const abort = () => reader.cancel(signal.reason).catch(() => {});
+    if (signal) {
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    }
     const parts = [];
     let n = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      let u8;
-      if (typeof value === 'string') u8 = new TextEncoder().encode(value);
-      else if (value instanceof ArrayBuffer) u8 = new Uint8Array(value);
-      else if (ArrayBuffer.isView(value)) u8 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      else throw new TypeError('Failed to read the body: the stream yielded a chunk that is not a BufferSource');
-      parts.push(u8);
-      n += u8.length;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (signal?.aborted) throw signal.reason;
+        if (done) break;
+        let u8;
+        if (typeof value === 'string') u8 = new TextEncoder().encode(value);
+        else if (value instanceof ArrayBuffer) u8 = new Uint8Array(value);
+        else if (ArrayBuffer.isView(value)) u8 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        else throw new TypeError('Failed to read the body: the stream yielded a chunk that is not a BufferSource');
+        parts.push(u8);
+        n += u8.length;
+      }
+    } finally {
+      if (signal) signal.removeEventListener('abort', abort);
     }
     const out = new Uint8Array(n);
     let o = 0;
     for (const p of parts) { out.set(p, o); o += p.length; }
     return out;
+  }
+
+  const requestInitNames = ['body', 'cache', 'credentials', 'duplex', 'headers', 'integrity',
+    'keepalive', 'method', 'mode', 'priority', 'redirect', 'referrer', 'referrerPolicy',
+    'signal', 'window'];
+  function snapshotRequestInit(init) {
+    if (init == null) return init;
+    if (typeof init !== 'object' && typeof init !== 'function') throw new TypeError('Request init must be a dictionary');
+    const values = Object.create(null);
+    for (const name of requestInitNames) {
+      const value = init[name];
+      if (value !== undefined) values[name] = value;
+    }
+    return values;
+  }
+  function transferRequestBody(stream) {
+    const reader = stream.getReader();
+    let cancelled = false;
+    return new g.ReadableStream({
+      type: g.__rhStreams.isByteStream(stream) ? 'bytes' : undefined,
+      async pull(controller) {
+        const { value, done } = await reader.read();
+        if (cancelled) return;
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      cancel(reason) { cancelled = true; return reader.cancel(reason); },
+    }, { highWaterMark: 0 });
+  }
+  if (g.Request) {
+    const NativeRequest = g.Request;
+    const Request = function Request(input, init = undefined) {
+      if (!new.target || !arguments.length) throw new TypeError("Request requires new and a URL");
+      const options = snapshotRequestInit(init);
+      const body = options?.body;
+      const streaming = isStream(body);
+      const source = input instanceof NativeRequest && body == null ? input : null;
+      if (source && bodyUnusable(source)) throw new TypeError('Request body is already used or locked');
+      if (streaming) {
+        if (body.locked || isDisturbed(body)) throw new TypeError('Request body is already used or locked');
+        if (options.duplex === undefined) throw new TypeError('A streaming Request body requires duplex');
+        options.body = new Uint8Array(0);
+      }
+      const result = Reflect.construct(NativeRequest, [input, options], new.target);
+      if (streaming) {
+        if (result.keepalive || !['same-origin', 'cors'].includes(result.mode)) {
+          throw new TypeError('Request options do not allow a streaming body');
+        }
+        streamBodies.set(result, body);
+      } else if (source) {
+        const sourceBody = source.body;
+        if (sourceBody) {
+          streamBodies.set(result, transferRequestBody(sourceBody));
+          transferredBodies.add(source);
+        }
+      }
+      return result;
+    };
+    Request.prototype = NativeRequest.prototype;
+    Object.defineProperty(NativeRequest.prototype, 'constructor', { value: Request, writable: true, configurable: true });
+    define('Request', Request);
   }
   if (g.Response) {
     const NativeResponse = g.Response;
@@ -375,7 +447,14 @@
     const requestClone = g.Request.prototype.clone;
     hidden(g.Request.prototype, 'clone', function clone() {
       if (bodyUnusable(this)) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used or locked");
-      return requestClone.call(this);
+      const clone = requestClone.call(this);
+      const stream = streamBodies.get(this);
+      if (stream) {
+        const [left, right] = stream.tee();
+        streamBodies.set(this, left);
+        streamBodies.set(clone, right);
+      }
+      return clone;
     });
   }
   defaults(g.Response, { ok: function () { return this.status >= 200 && this.status < 300; }, status: 200, statusText: '', type: 'default', url: '', redirected: false, headers: () => new g.Headers() });
@@ -387,10 +466,18 @@
     if (!arguments.length) return Promise.reject(new TypeError('fetch requires a URL'));
     let signal;
     try {
+      init = snapshotRequestInit(init);
       const fromInit = init ? init.signal : undefined;
       signal = fromInit !== undefined ? fromInit : (input instanceof g.Request ? input.signal : undefined);
       if (signal !== undefined && signal !== null && !(signal instanceof g.AbortSignal)) throw new TypeError('Invalid fetch signal.');
       if (signal && signal.aborted) return Promise.reject(signal.reason);
+      const inheritsBody = input instanceof g.Request && init?.body == null;
+      if (inheritsBody && bodyUnusable(input)) throw new TypeError('Request body is already used or locked');
+      const inputStream = inheritsBody && streamBodies.get(input);
+      if (isStream(init?.body) || inputStream) {
+        const request = new g.Request(input, init);
+        return drain(request.body, request.signal).then(bytes => fetch(request, { body: bytes }));
+      }
     } catch (e) { return Promise.reject(e); }
     if (!signal) return fetchNative.call(this, input, init);
     return new Promise((resolve, reject) => {
