@@ -36,6 +36,29 @@ fn computed_style_serves_custom_properties() {
 }
 
 #[test]
+fn computed_padding_shorthand_serializes_used_percentages_and_compresses_sides() {
+    let (e, mut page) = load(r#"
+        <!doctype html><style>
+            @function --ten() returns <length> { result: 10px; }
+            #fixed { padding: --ten(); }
+            #mixed { padding: 10% 12px 10% 12px; }
+            #hidden { display: none; padding: 5% 7px; }
+        </style>
+        <div id=fixed></div>
+        <div id=wrap style="width: 200px"><div id=mixed></div><div id=hidden></div></div>
+    "#);
+    let r = eval(&e, &mut page, r#"
+        const byId = id => document.getElementById(id);
+        const fixed = getComputedStyle(byId('fixed')).padding;
+        const mixed = getComputedStyle(byId('mixed'));
+        const before = mixed.padding;
+        byId('wrap').style.width = '100px';
+        [fixed, before, mixed.padding, mixed.paddingTop, getComputedStyle(byId('hidden')).padding].join('|');
+    "#);
+    assert_eq!(r, "10px|20px 12px|10px 12px|10px|5% 7px");
+}
+
+#[test]
 fn env_insets_position_fixed_boxes() {
     let (e, mut page) = load(
         "<!doctype html><style>:root { --sab: env(safe-area-inset-bottom, 50px); --sae: env(safe-area-inset-right, 50px) } \

@@ -770,6 +770,27 @@ fn length_css(l: &Length, base: f32) -> String {
     }
 }
 
+fn quad(values: &[String]) -> String {
+    let mut count = values.len();
+    if count == 4 && values[3] == values[1] { count = 3; }
+    if count == 3 && values[2] == values[0] { count = 2; }
+    if count == 2 && values[1] == values[0] { count = 1; }
+    values[..count].join(" ")
+}
+
+fn padding_lengths(s: &ComputedStyle) -> [&Length; 4] {
+    [&s.padding.top, &s.padding.right, &s.padding.bottom, &s.padding.left]
+}
+
+fn padding_css(s: &ComputedStyle, used: Option<[f32; 4]>) -> String {
+    let lengths = padding_lengths(s);
+    let values: [String; 4] = std::array::from_fn(|i| match (lengths[i], used) {
+        (Length::Percent(_) | Length::Calc(..) | Length::Math(_), Some(edges)) => px(edges[i]),
+        (length, _) => position_css(length),
+    });
+    quad(&values)
+}
+
 fn display_css(d: Display) -> &'static str {
     match d {
         Display::None => "none",
@@ -838,6 +859,7 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         "margin-right" => pct(&s.margin.right),
         "margin-bottom" => pct(&s.margin.bottom),
         "margin-left" => pct(&s.margin.left),
+        "padding" => !matches!(s.display, Display::None | Display::Contents) && padding_lengths(&s).into_iter().any(pct),
         "padding-top" => pct(&s.padding.top),
         "padding-right" => pct(&s.padding.right),
         "padding-bottom" => pct(&s.padding.bottom),
@@ -870,6 +892,10 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
     }
     // Percentage margins and paddings resolve to their used values (of
     // grid items, against the grid area).
+    if prop == "padding" && needs_box {
+        let used = with_env(|env| env.used_box_edges(n.node)).map(|(_, padding)| padding);
+        return Some(padding_css(&s, used));
+    }
     let edge = match prop {
         "margin-top" => Some((true, 0)), "margin-right" => Some((true, 1)), "margin-bottom" => Some((true, 2)), "margin-left" => Some((true, 3)),
         "padding-top" => Some((false, 0)), "padding-right" => Some((false, 1)), "padding-bottom" => Some((false, 2)), "padding-left" => Some((false, 3)),
@@ -881,7 +907,7 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         }
     }
     let r = if needs_box { with_env(|env| env.node_rect(n.node)).unwrap_or_default() } else { Default::default() };
-    let pct_padding = [&s.padding.top, &s.padding.right, &s.padding.bottom, &s.padding.left].into_iter().any(|l| pct(l));
+    let pct_padding = padding_lengths(&s).into_iter().any(pct);
     let cb = if needs_box && prop != "transform" && (!matches!(prop, "width" | "height" | "inline-size" | "block-size") || pct_padding) {
         containing_block(n, s.position, false)
     } else {
@@ -1107,6 +1133,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "margin-right" => length_css(&s.margin.right, cb.w),
         "margin-bottom" => length_css(&s.margin.bottom, cb.w),
         "margin-left" => length_css(&s.margin.left, cb.w),
+        "padding" => padding_css(s, None),
         "padding-top" => length_css(&s.padding.top, cb.w),
         "padding-right" => length_css(&s.padding.right, cb.w),
         "padding-bottom" => length_css(&s.padding.bottom, cb.w),
