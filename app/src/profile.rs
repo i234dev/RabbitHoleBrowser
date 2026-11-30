@@ -59,6 +59,15 @@ impl Profile {
         self.dir.join("localstorage.txt")
     }
 
+    /// Load the web storage owned by this profile. A locked or unavailable
+    /// IndexedDB directory leaves the engine's isolated memory store intact.
+    pub fn configure_web_storage(&self, engine: &mut rabbithole_engine::Engine) {
+        engine.set_local_storage_path(self.local_storage_path());
+        if let Err(error) = engine.set_indexed_db_storage_path(self.dir.join("indexed-db")) {
+            eprintln!("RabbitHole IndexedDB profile storage: {error}");
+        }
+    }
+
     /// Load the persisted cookie jar (empty when missing).
     pub fn load_cookies(&self) -> Arc<Mutex<CookieJar>> {
         let jar = CookieJar::load(&self.cookies_path()).unwrap_or_default();

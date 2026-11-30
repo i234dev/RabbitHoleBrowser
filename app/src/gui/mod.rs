@@ -270,7 +270,7 @@ impl App {
         engine.loader.fetcher.cookies = Some(cookies.clone());
         let settings = Settings::load(&profile.settings_path());
         if !options.private {
-            engine.set_local_storage_path(profile.local_storage_path());
+            profile.configure_web_storage(&mut engine);
         }
         let ui_font = engine.fonts.select(Family::Sans, 400, false);
         let ui_font_bold = engine.fonts.select(Family::Sans, 700, false);
