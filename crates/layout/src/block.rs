@@ -661,16 +661,61 @@ impl<'a> Layouter<'a> {
     /// padding or BFC boundary separates them) and the margins of empty
     /// blocks collapsing through on the way (CSS 2.1 §8.3.1).
     pub(crate) fn top_margins(&self, b: &LayoutBox, cbw: f32, cb_h: Option<f32>) -> Margins {
-        if self.collapses_through(b, cb_h) {
-            return self.all_margins(b, cbw, cb_h);
+        self.measure_top_margins(b, cbw, cb_h).0
+    }
+
+    /// Measure the adjoining top margins and whether they collapse through
+    /// the box together. Computing emptiness separately at every link of
+    /// the leading margin chain repeatedly walks the same descendants.
+    fn measure_top_margins(&self, b: &LayoutBox, cbw: f32, cb_h: Option<f32>) -> (Margins, bool) {
+        use rabbithole_style::{MARGIN_TRIM_BLOCK_END, MARGIN_TRIM_BLOCK_START};
+
+        let top = Margins::of(b.style.margin.top.resolve_or_zero(cbw));
+        let through_margins = || top.add(b.style.margin.bottom.resolve_or_zero(cbw));
+        let mut through = self.can_collapse_through(b, cb_h);
+        if b.formatting != Formatting::Block {
+            through &= b.formatting == Formatting::Inline && inline_content_is_empty(b);
+            return (if through { through_margins() } else { top }, through);
         }
-        let m = Margins::of(b.style.margin.top.resolve_or_zero(cbw));
-        if !b.flow.is_in_flow() || !self.top_collapsible(b, cbw) {
-            return m;
+        let trim = b.style.margin_trim;
+        let mut leading = trim & MARGIN_TRIM_BLOCK_START == 0 && b.flow.is_in_flow() && self.top_collapsible(b, cbw);
+        if !through && !leading {
+            return (top, false);
         }
         let inner_w = self.inner_width_estimate(b, cbw);
         let inner_h = self.inner_height_estimate(b, cb_h);
-        m.join(self.leading_child_margins(b, inner_w, inner_h))
+        let mut empty_children = Margins::default();
+        let mut leading_margins = Margins::default();
+        for child in b.children.iter().filter(|child| child.is_in_flow()) {
+            leading &= Self::can_adjoin_block_top(child);
+            if !through && !leading {
+                break;
+            }
+            let (margin, empty) = self.measure_top_margins(child, inner_w, inner_h);
+            if through && empty {
+                empty_children = empty_children.join(margin);
+            }
+            through &= empty;
+            if leading {
+                if empty && child.style.clear != Clear::None {
+                    leading = false;
+                } else {
+                    leading_margins = leading_margins.join(margin);
+                    leading = empty;
+                }
+            }
+        }
+        if through {
+            let outer = through_margins();
+            let trimmed = trim & (MARGIN_TRIM_BLOCK_START | MARGIN_TRIM_BLOCK_END) != 0;
+            (if trimmed { outer } else { outer.join(empty_children) }, true)
+        } else {
+            (top.join(leading_margins), false)
+        }
+    }
+
+    fn can_adjoin_block_top(b: &LayoutBox) -> bool {
+        matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table | BoxKind::Image)
     }
 
     /// Margins of `b`'s leading in-flow children that adjoin its content
@@ -682,50 +727,37 @@ impl<'a> Layouter<'a> {
             // `margin-trim: block-start`: they are trimmed to zero.
             return m;
         }
-        for c in b.children.iter().filter(|c| c.is_in_flow()) {
-            if !matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Table | BoxKind::Image) {
+        for child in b.children.iter().filter(|child| child.is_in_flow()) {
+            if !Self::can_adjoin_block_top(child) {
                 break;
             }
-            if self.collapses_through(c, inner_h) {
-                if c.style.clear != Clear::None {
-                    break;
-                }
-                m = m.join(self.all_margins(c, inner_w, inner_h));
-                continue;
+            let (margin, empty) = self.measure_top_margins(child, inner_w, inner_h);
+            if empty && child.style.clear != Clear::None {
+                break;
             }
-            m = m.join(self.top_margins(c, inner_w, inner_h));
-            break;
+            m = m.join(margin);
+            if !empty {
+                break;
+            }
         }
         m
     }
 
-    /// All margins of a box whose margins collapse through it, including its
-    /// (empty) descendants'.
-    fn all_margins(&self, b: &LayoutBox, cbw: f32, cb_h: Option<f32>) -> Margins {
-        let mut m = Margins::of(b.style.margin.top.resolve_or_zero(cbw)).add(b.style.margin.bottom.resolve_or_zero(cbw));
-        // (Trimmed children's margins are zero.)
-        if b.formatting == Formatting::Block && b.style.margin_trim & (rabbithole_style::MARGIN_TRIM_BLOCK_START | rabbithole_style::MARGIN_TRIM_BLOCK_END) == 0 {
-            let inner_w = self.inner_width_estimate(b, cbw);
-            let inner_h = self.inner_height_estimate(b, cb_h);
-            for c in b.children.iter().filter(|c| c.is_in_flow()) {
-                m = m.join(self.all_margins(c, inner_w, inner_h));
-            }
+    fn can_collapse_through(&self, b: &LayoutBox, cb_h: Option<f32>) -> bool {
+        if !b.flow.is_in_flow() || b.bfc_root || !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+            return false;
         }
-        m
+        let s = &b.style;
+        zero_or_auto_height(s.height, cb_h) && zero_or_auto_height(s.min_height, cb_h)
+            && !(s.border_width.top > 0.0 || s.border_width.bottom > 0.0)
+            && is_zero_len(s.padding.top) && is_zero_len(s.padding.bottom)
     }
 
     /// Is `b` an empty block whose top and bottom margins are adjoining
     /// (zero/auto height, zero min-height, no borders/padding vertically,
     /// no line boxes and only such children; not a BFC root)?
     pub(crate) fn collapses_through(&self, b: &LayoutBox, cb_h: Option<f32>) -> bool {
-        if !b.flow.is_in_flow() || b.bfc_root || !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
-            return false;
-        }
-        let s = &b.style;
-        if !zero_or_auto_height(s.height, cb_h) || !zero_or_auto_height(s.min_height, cb_h) {
-            return false;
-        }
-        if s.border_width.top > 0.0 || s.border_width.bottom > 0.0 || !is_zero_len(s.padding.top) || !is_zero_len(s.padding.bottom) {
+        if !self.can_collapse_through(b, cb_h) {
             return false;
         }
         match b.formatting {
@@ -1441,8 +1473,12 @@ impl<'a> Layouter<'a> {
                 }
                 Flow::InFlow => {
                     b.children[i].clamped = false;
-                    let empty = self.collapses_through(&b.children[i], cb.height);
-                    let child_top = if trim_start && leading { Margins::default() } else { self.top_margins(&b.children[i], cb.width, cb.height) };
+                    let child = &b.children[i];
+                    let (child_top, empty) = if trim_start && leading {
+                        (Margins::default(), self.collapses_through(child, cb.height))
+                    } else {
+                        self.measure_top_margins(child, cb.width, cb.height)
+                    };
                     // Hypothetical position of the border edge (no clearance).
                     let mut top = if at_top { content_y } else { cursor + pending.join(child_top).resolve() };
                     let mut clearance = false;
