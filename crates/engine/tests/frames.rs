@@ -156,6 +156,18 @@ fn iframe_lazy_attribute_does_not_defer_loads_when_scripting_is_disabled() {
 }
 
 #[test]
+fn a_foreign_frame_document_returns_its_own_location() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"<iframe srcdoc="<p>child</p>"></iframe>"#);
+    let result = eval(&e, &mut page, r#"
+        const frame = document.querySelector('iframe');
+        const child = frame.contentDocument;
+        [child.location === frame.contentWindow.location, child.location.href, document.location.href].join();
+    "#);
+    assert_eq!(result, "true,about:srcdoc,https://example.test/");
+}
+
+#[test]
 fn reloading_a_hidden_lazy_frame_preserves_its_deferred_navigation() {
     let recorder = record_frame_requests();
     let mut e = engine();
