@@ -1199,6 +1199,12 @@ impl<'a> Layouter<'a> {
             // Inline-level flex and grid containers and tables align by
             // their first baseline set.
             match b.formatting {
+                // Grid lanes do not yet publish a first baseline set. Keep
+                // their existing inline alignment until their lane baselines
+                // can be selected in placement order.
+                Formatting::Grid if style.grid_lanes || crate::grid::subgrid::inherits_stacking(b) => {
+                    b.children.iter().rev().filter(|c| c.is_in_flow()).find_map(|c| c.last_baseline())
+                }
                 Formatting::Flex | Formatting::Grid | Formatting::Table | Formatting::TableWrapper => b.first_baseline(),
                 _ => b.last_baseline(),
             }
