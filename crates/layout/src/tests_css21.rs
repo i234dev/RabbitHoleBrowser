@@ -307,6 +307,36 @@ fn caption_min_content_sets_the_table_width_floor() {
 }
 
 #[test]
+fn saturated_table_percentages_use_available_width_in_block_layout() {
+    let fx = Fx::new(
+        r#"<div class=container>
+             <table id=block_table><tr><td class=percent><div></div></td><td class=auto><div></div></td></tr></table>
+             <table id=captioned_table><caption>Caption</caption>
+               <tr><td class=percent><div></div></td><td class=auto><div></div></td></tr>
+             </table>
+             <table id=empty_auto_column><tr><td class=percent><div></div></td><td></td></tr></table>
+           </div>
+           <div class=container>
+             <table id=float_table style='float:left'>
+               <tr><td class=percent><div></div></td><td class=auto><div></div></td></tr>
+             </table>
+           </div>
+           <div class=container style='display:flex;clear:both'>
+             <table id=flex_table style='flex:0 0 auto'>
+               <tr><td class=percent><div></div></td><td class=auto><div></div></td></tr>
+             </table>
+           </div>"#,
+        &format!("{RESET} .container {{ width:590px }} table {{ border-spacing:10px }} td {{ padding:0 }} .percent {{ width:100% }} .percent div {{ width:30px }} .auto div {{ width:100px }}"),
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "block_table").w, 590.0, t);
+    assert_px!(fx.rect(&t, "captioned_table").w, 590.0, t);
+    assert_px!(fx.rect(&t, "float_table").w, 590.0, t);
+    assert_px!(fx.rect(&t, "flex_table").w, 160.0, t);
+    assert_px!(fx.rect(&t, "empty_auto_column").w, 60.0, t);
+}
+
+#[test]
 fn vertical_align_in_cells() {
     let fx = Fx::new(
         "<table><tr><td id=tall style='height:100px'></td><td id=top style='vertical-align:top'><div id=t1 style='height:10px'></div></td>\

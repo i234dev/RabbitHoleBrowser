@@ -78,7 +78,12 @@ impl<'a> Layouter<'a> {
         let flex_limit_pct = b.formatting == Formatting::Flex
             && crate::flex::wraps_columns(&b.style)
             && (pct(b.style.min_height) || pct(b.style.max_height));
-        if forced_h.is_none() && !repeat_pct && !flex_limit_pct {
+        let table_available = cb_w.filter(|_| b.formatting == Formatting::Table && b.style.width.is_auto()).map(|width| {
+            let style = &b.style;
+            (width - horizontal_extras(style, width)
+                - style.margin.left.resolve_or_zero(width) - style.margin.right.resolve_or_zero(width)).max(0.0)
+        });
+        if forced_h.is_none() && !repeat_pct && !flex_limit_pct && table_available.is_none() {
             if let Some(c) = b.intrinsic_cache {
                 return c;
             }
@@ -111,7 +116,7 @@ impl<'a> Layouter<'a> {
         let saved_repeat = repeat_pct.then(|| std::mem::replace(&mut self.repeat_cb, (cb_w, outer_h)));
         let mut result = if b.formatting == Formatting::Table {
             // A table is never narrower than its columns.
-            let (min, max) = self.table_intrinsic(b);
+            let (min, max) = self.table_intrinsic(b, table_available);
             match style.width {
                 Length::Px(w) => {
                     let w = adj(w).max(min);
@@ -197,7 +202,9 @@ impl<'a> Layouter<'a> {
         // only through a percentage height.
         reads_outer |= children_read && (style.height.has_percent() || b.kind == BoxKind::AnonymousBlock);
         self.intrinsic_cb_used = saved_used || reads_outer;
-        let cacheable = !reads_outer;
+        // A table's own available width does not belong in its intrinsic
+        // contribution to other formatting contexts.
+        let cacheable = !reads_outer && table_available.is_none();
         result = self.finish_intrinsic(&style, result, adj);
         if cacheable {
             b.intrinsic_cache = Some(result);
@@ -267,7 +274,7 @@ impl<'a> Layouter<'a> {
                 }
                 Formatting::Flex => self.flex_intrinsic(b, outer_h),
                 Formatting::Grid => self.grid_intrinsic(b),
-                Formatting::Table => self.table_intrinsic(b),
+                Formatting::Table => self.table_intrinsic(b, None),
                 Formatting::TableWrapper => {
                     let caption_min = self.table_caption_min_width(b);
                     if let Some(table) = b.children.iter_mut().find(|c| c.formatting == Formatting::Table) {

@@ -740,7 +740,7 @@ impl<'a> Layouter<'a> {
 
     /// [`Self::intrinsic_in`] of a box whose width is computed in a
     /// containing block `cbw` wide.
-    fn intrinsic_for_width(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>) -> (f32, f32) {
+    pub(crate) fn intrinsic_for_width(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>) -> (f32, f32) {
         self.intrinsic_cb_w = Some(cbw);
         let r = self.intrinsic_in(b, cb_h);
         self.intrinsic_cb_w = None;
