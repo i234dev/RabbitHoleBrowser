@@ -1319,6 +1319,48 @@ impl LayoutTree {
         Some(b)
     }
 
+    /// Whether the box intersects the viewport and its ancestor scrollports,
+    /// allowing the given distance ahead of scrollable edges for lazy loads.
+    pub fn near_scrollports(&self, doc: &rabbithole_dom::Document, node: NodeId, viewport: Rect, margin: f32) -> bool {
+        let Some(path) = guided_path(&self.root, doc, node) else { return false };
+        let mut ancestor_boxes = Vec::with_capacity(path.len());
+        let mut b = &self.root;
+        for i in path {
+            ancestor_boxes.push(b);
+            b = &b.children[i];
+        }
+        if b.clamped {
+            return false;
+        }
+        let mut bounds = b.transformed_bounds(b.rect);
+        let mut fixed = b.fixed;
+        for ancestor in ancestor_boxes.into_iter().rev() {
+            if ancestor.clamped {
+                return false;
+            }
+            if !fixed && ancestor.clips {
+                let padding = ancestor.padding_rect();
+                let distance = if ancestor.scroll_container { margin } else { 0.0 };
+                let (clip_x, clip_y) = ancestor.overflow_clip_axes();
+                let left = if clip_x { bounds.x.max(padding.x - distance) } else { bounds.x };
+                let right = if clip_x { bounds.right().min(padding.right() + distance) } else { bounds.right() };
+                let top = if clip_y { bounds.y.max(padding.y - distance) } else { bounds.y };
+                let bottom = if clip_y { bounds.bottom().min(padding.bottom() + distance) } else { bounds.bottom() };
+                if right < left || bottom < top {
+                    return false;
+                }
+                bounds = Rect::new(left, top, right - left, bottom - top);
+            }
+            bounds = ancestor.transformed_bounds(bounds);
+            fixed |= ancestor.fixed;
+        }
+        if fixed {
+            bounds = bounds.translate(viewport.x, viewport.y);
+        }
+        bounds.right() >= viewport.x - margin && bounds.x <= viewport.right() + margin
+            && bounds.bottom() >= viewport.y - margin && bounds.y <= viewport.bottom() + margin
+    }
+
     /// A generated box and its physical border rectangle in document coordinates.
     pub fn box_in_document(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Rect)> {
         let (b,coordinates) = self.box_and_coordinates(doc,node)?;
