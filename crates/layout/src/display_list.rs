@@ -2038,9 +2038,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
-    /// The outer halves of a collapsed-border table's edge cell borders
-    /// along its non-uniform sides, each along its cell (the top and bottom
-    /// ones cover the table's corners).
+    /// Cell halves drawn along non-uniform outer sides or into empty rows.
     fn paint_collapsed_edges(&mut self, table: &LayoutBox, edges: &[crate::tree::CollapsedEdge]) {
         for e in edges {
             let Some(row) = table.children.get(e.path.0).and_then(|c| match e.path.1 { Some(j) => c.children.get(j), None => Some(c) }) else { continue };
@@ -2055,10 +2053,27 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 2 => (Rect::new(x0 - before, c.bottom(), x1 - x0 + before + after, w), [0.0, 0.0, w, 0.0]),
                 _ => (Rect::new(c.x - w, c.y - before, w, c.h + before + after), [0.0, 0.0, 0.0, w]),
             };
-            if !self.visible(&rect) {
+            let clip = if let Some((part, index)) = e.gap_boundary {
+                let Some(row) = table.children.get(part).and_then(|part| match index { Some(index) => part.children.get(index), None => Some(part) }) else { continue };
+                let gap = match e.side {
+                    0 => Rect::new(rect.x, row.rect.y, rect.w, (c.y - row.rect.y).max(0.0)),
+                    _ => Rect::new(rect.x, c.bottom(), rect.w, (row.rect.bottom() - c.bottom()).max(0.0)),
+                };
+                Some(rect.intersect(&gap))
+            } else {
+                None
+            };
+            let visible = clip.unwrap_or(rect);
+            if visible.is_empty() || !self.visible(&visible) {
                 continue;
             }
+            if let Some(clip) = clip {
+                self.list.push(DisplayItem::PushClip(clip));
+            }
             self.list.push(DisplayItem::Border { rect, widths, colors: [e.color; 4], styles: [e.style; 4], radii: [(0.0, 0.0); 4] });
+            if clip.is_some() {
+                self.list.push(DisplayItem::PopClip);
+            }
         }
     }
 
