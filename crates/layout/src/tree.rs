@@ -345,6 +345,9 @@ pub struct LayoutBox {
     /// A grid container whose items' areas overlap: its items then paint
     /// atomically (as inline blocks) so later items cover earlier ones.
     pub grid_items_overlap: bool,
+    /// The used Grid layout has a stacking axis, including one inherited
+    /// through a subgrid after its temporary track sources are restored.
+    pub(crate) grid_uses_lanes: bool,
     pub colspan: u32,
     /// Whether this box establishes a block formatting context.
     pub bfc_root: bool,
@@ -494,6 +497,7 @@ impl LayoutBox {
             static_pos: (0.0, 0.0),
             static_align: None,
             grid_items_overlap: false,
+            grid_uses_lanes: false,
             colspan: 1,
             bfc_root: false,
             clips: false,
