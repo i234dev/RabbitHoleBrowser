@@ -129,6 +129,7 @@
     }
     get name() { return this[S].name; }
     postMessage(message) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
       if (this[S].closed) throw domError("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError');
       const data = g.structuredClone(message);
       for (const c of channels) {
