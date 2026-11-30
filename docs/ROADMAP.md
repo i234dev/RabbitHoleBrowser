@@ -99,13 +99,16 @@ color texture and optional DEPTH_COMPONENT16 storage. WebGL2 read/draw bindings
 are independent; feedback loops and invalid attachments are checked before
 pixels change. Joint regressions render distinct instances into an FBO, sample
 the result onto the page and verify that the default canvas remains unchanged.
+WebGL2 blits copy color between single-sample buffers and depth between
+matching 16-bit attachments. A page fixture verifies copies to the default
+canvas buffer.
 This remains a partial experimental implementation, not full WebGL2 conformance.
 
 Next: broader shader grammar and rendering state, real integer shader types
 (including `gl_InstanceID`), integer attributes/uniforms, mixed/minified texture
 filtering and mipmaps, each with pixel regressions and workload validation.
 Depth-only FBOs, color renderbuffers, multiple color attachments/MRT, stencil,
-blits and multisampling remain open, alongside 3D textures, UBOs, queries,
+and multisampling remain open, alongside 3D textures, UBOs, queries,
 synchronization and transform feedback. Exposed unsupported commands must keep
 reporting errors until implemented.
 

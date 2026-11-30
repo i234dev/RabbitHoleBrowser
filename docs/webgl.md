@@ -165,9 +165,16 @@ are checked before drawing changes pixels. Sampling a texture attached to the
 current draw FBO is rejected. Deleted attachments remain alive while referenced
 by inactive FBOs; deletion detaches them from current framebuffer bindings.
 
+WebGL2 can copy color between single-sample framebuffer attachments and the
+default drawing buffer with `blitFramebuffer`. It supports nearest and linear
+color filtering, flipped or clipped rectangles, and nearest copies between
+matching 16-bit depth attachments. Read and draw buffer selections and scissor
+limit the copies. Validation precedes pixel writes, including copies that
+request both color and depth.
+
 This subset requires one color texture attachment and optional matching depth.
 Depth-only FBOs, color renderbuffers, stencil, multiple color attachments/MRT,
-blits and multisampling remain unsupported. Unsupported commands report errors;
+and multisampling remain unsupported. Unsupported commands report errors;
 this milestone does not establish complete WebGL2 conformance.
 
 ## Texture filtering
@@ -182,7 +189,7 @@ textures also need clamp-to-edge wrapping for completeness.
 
 ## Current limits
 
-Stencil, culling, points/lines, multiple color attachments/MRT, blits,
+Stencil, culling, points/lines, multiple color attachments/MRT,
 multisampling, cube maps, mipmaps and compressed textures remain unsupported. GLSL loops,
 switch, arrays, integer variables, derivatives and discard are unavailable. Context creation does not imply that arbitrary
 WebGL applications can run.
@@ -207,7 +214,9 @@ uses GLSL 3.00, VAOs and uint32 indices. The
 texture while preserving a second canvas. The
 [joint pipeline demo](../tests/pages/webgl-pipeline.html) renders two indexed
 instances into a texture, then presents it alongside the unchanged default
-canvas snapshot. Backend tests assert pixel values for clipping, interpolation,
+canvas snapshot. The [blit demo](../tests/pages/webgl-blit.html) copies an
+offscreen result into the default buffer and presents its pixels on the page.
+Backend tests assert pixel values for clipping, interpolation,
 depth, blending, textures, math built-ins, user helpers, instancing and invalid operations.
 Script tests cover API conversion, resource ownership, readback, context exclusivity,
 resize and canvas integration; engine tests verify actual page pixels.
