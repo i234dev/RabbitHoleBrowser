@@ -181,6 +181,7 @@ dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 6px - 2em
 html|*[popover]:not(:popover-open):not(html|dialog[open]) { display: none; }
 html|*:popover-open { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas; }
 html|dialog:popover-open { display: block; }
+::backdrop { position: fixed; inset: 0; }
 :popover-open::backdrop { pointer-events: none !important; background: transparent; }
 dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 details > summary::marker { content: "\25B8 "; }

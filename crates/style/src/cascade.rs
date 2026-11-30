@@ -1590,10 +1590,11 @@ fn apply_declarations(
         style.line_height = Some((n * style.font_size).max(0.0));
     }
 
-    // Top-layer elements generate a positioned box even if their authored
-    // display does not generate a box or their position is in-flow.
+    // Top-layer elements and their backdrops are positioned and blockified.
+    // Backdrops do not themselves have an active overlay.
     style.overlay = !pseudo && doc.top_layer.contains(&node);
-    if style.overlay {
+    let backdrop = pseudo && local.first().is_some_and(|m| m.pseudo == Some(PseudoElement::Backdrop));
+    if style.overlay || backdrop {
         if !matches!(style.position, Position::Absolute | Position::Fixed) {
             style.position = Position::Absolute;
         }
