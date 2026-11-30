@@ -818,13 +818,35 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
-        // The extra goes evenly to the unassigned columns after each
-        // has room for its own half of any collapsed cell border.
-        let floor = |c: usize| border_floors.get(c).copied().unwrap_or(0.0);
-        let used: f32 = widths.iter().enumerate().map(|(c, width)| width.unwrap_or_else(|| floor(c))).sum();
-        let free = widths.iter().filter(|x| x.is_none()).count();
-        let each = if free > 0 { ((w - used) / free as f32).max(0.0) } else { 0.0 };
-        let mut out: Vec<f32> = widths.iter().enumerate().map(|(c, width)| width.unwrap_or_else(|| floor(c) + each)).collect();
+        let used: f32 = widths.iter().flatten().sum();
+        let free = widths.iter().filter(|width| width.is_none()).count();
+        let available = (w - used).max(0.0);
+        let mut share = if free > 0 { available / free as f32 } else { 0.0 };
+        let unassigned = widths.iter().zip(&border_floors)
+            .filter_map(|(width, &floor)| width.is_none().then_some(floor));
+        if unassigned.clone().any(|floor| floor > share) {
+            let mut floors: Vec<_> = unassigned.collect();
+            // Keep the remaining column widths as equal as possible. Pin a
+            // column only if its own border will not fit at the equal share.
+            if floors.iter().sum::<f32>() <= available {
+                floors.sort_unstable_by(|a, b| b.total_cmp(a));
+                let mut remaining = available;
+                let mut unpinned = free;
+                for floor in floors {
+                    if floor <= share {
+                        break;
+                    }
+                    remaining -= floor;
+                    unpinned -= 1;
+                    share = if unpinned > 0 { remaining / unpinned as f32 } else { 0.0 };
+                }
+            } else {
+                border_floors.clear();
+            }
+        }
+        let mut out: Vec<f32> = widths.iter().enumerate().map(|(c, width)| {
+            width.unwrap_or_else(|| share.max(border_floors.get(c).copied().unwrap_or(0.0)))
+        }).collect();
         let total: f32 = out.iter().sum();
         if free == 0 && total < w && total > 0.0 {
             // All columns sized: the extra goes to them proportionally.

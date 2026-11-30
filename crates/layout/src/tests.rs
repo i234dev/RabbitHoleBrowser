@@ -1693,6 +1693,19 @@ fn fixed_table_auto_columns_reserve_their_collapsed_border_halves() {
 }
 
 #[test]
+fn fixed_table_auto_columns_share_width_equally_when_half_borders_fit() {
+    let fx = Fixture::new(
+        "<table><tr><td></td><td class=middle></td><td></td></tr></table>",
+        "table { table-layout: fixed; border-collapse: collapse; width: 400px } \
+         td { padding: 0 24px } .middle { width: 80px; border-left: 72px solid orange }",
+    );
+    let tree = fx.layout();
+    let cells = fx.find(&tree, "td");
+    assert_eq!(cells.iter().map(|cell| cell.rect.w).collect::<Vec<_>>(), [118.0, 164.0, 118.0]);
+    assert_eq!(fx.find(&tree, "table")[0].rect.w, 400.0);
+}
+
+#[test]
 fn collapsed_table_outer_borders_contribute_to_container_and_caption_widths() {
     let css = "body { margin: 0 } #outer { position: absolute; border: 4px solid green } \
                table { border-collapse: collapse } td { width: 100px; height: 30px; border: 4px solid orange; padding: 1px }";
