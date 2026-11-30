@@ -736,9 +736,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Inline shadow hosts can have only implicit fragments. A block child
     /// can also split the host's inline box into empty pieces. Record the
     /// host under the descendant that supplies its hit geometry.
-    fn record_inline_shadow_hosts(&mut self, rect: Rect, node: NodeId) {
+    fn record_inline_shadow_hosts(&mut self, rect: Rect, node: NodeId, line_fragments: &[Fragment]) {
         let doc = self.ctx.doc;
-        if doc.shadow_roots.is_empty() || rect.is_empty() {
+        if rect.is_empty() {
             return;
         }
         let mut hosts = Vec::new();
@@ -748,9 +748,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 let Some(style) = self.ctx.styles.get(ancestor) else { break };
                 match style.display {
                     Display::Inline => {
+                        let has_inline_box = || line_fragments.iter().any(|f| {
+                            f.node == Some(ancestor) && matches!(f.kind, FragmentKind::InlineBox { .. })
+                        });
                         if doc.shadow_root(ancestor).is_some()
                             && style.pointer_events != PointerEvents::None
                             && style.visibility != Visibility::Hidden
+                            && !has_inline_box()
                         {
                             hosts.push(ancestor);
                         }
@@ -1888,13 +1892,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn paint_background_and_border(&mut self, b: &'t LayoutBox, skip_bg: bool) {
-        let in_flow_block = b.node.filter(|_| b.flow == Flow::InFlow && matches!(b.kind, BoxKind::Block | BoxKind::Table));
+        let in_flow_block = b.node.filter(|_| !self.ctx.doc.shadow_roots.is_empty()
+            && b.flow == Flow::InFlow && matches!(b.kind, BoxKind::Block | BoxKind::Table));
         if let Some(p) = b.col_pieces.as_deref().filter(|_| self.piece_geom.is_none()) {
             // Broken across columns: each fragment is a slice of the
             // unfragmented box (`box-decoration-break: slice`).
             for piece in &p.pieces {
                 if let Some(node) = in_flow_block {
-                    self.record_inline_shadow_hosts(piece.rect, node);
+                    self.record_inline_shadow_hosts(piece.rect, node, &[]);
                 }
                 if b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
                     self.record_hit(piece.rect, b.node);
@@ -1917,7 +1922,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let pieced = self.piece_geom.is_some();
         if !pieced {
             if let Some(node) = in_flow_block {
-                self.record_inline_shadow_hosts(b.rect, node);
+                self.record_inline_shadow_hosts(b.rect, node, &[]);
             }
         }
         if !pieced && b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
@@ -2830,8 +2835,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         if !f.inert {
                             let mut node = f.node;
                             let doc = self.ctx.doc;
-                            if *src != crate::tree::NO_SRC && !doc.shadow_roots.is_empty() {
-                                if let Some(parent) = doc.parent(*src as NodeId) {
+                            if !doc.shadow_roots.is_empty() {
+                                if let Some(parent) = crate::tree::text_src(*src).and_then(|source| doc.parent(source)) {
                                     // Flattening a slot omits its box, but
                                     // a hit on fallback text targets its
                                     // parent slot. Direct shadow-root text
@@ -2842,9 +2847,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                         _ => node,
                                     };
                                 }
-                            }
-                            if let Some(node) = node {
-                                self.record_inline_shadow_hosts(f.rect, node);
+                                if let Some(node) = node {
+                                    self.record_inline_shadow_hosts(f.rect, node, &line.fragments);
+                                }
                             }
                             self.record_hit(f.rect, node);
                         }
