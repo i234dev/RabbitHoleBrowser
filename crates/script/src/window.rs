@@ -257,7 +257,7 @@ fn loc_reload(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
     if u.scheme == "about" && u.path == "blank" {
         return Ok(Value::Undefined);
     }
-    with_env(|env| env.navigate(u, true));
+    with_env(|env| env.reload_document(u));
     Ok(Value::Undefined)
 }
 
