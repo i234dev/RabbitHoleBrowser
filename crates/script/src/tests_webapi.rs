@@ -643,6 +643,35 @@ fn reflected_flags_dataset_deletion_and_text_replacement_run_correct_reactions()
 }
 
 #[test]
+fn cssom_filter_alias_uses_one_canonical_inline_declaration() {
+    let (mut env, mut host) = setup("<div></div>");
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        class XStyleAlias extends HTMLElement {
+            static observedAttributes = ['style'];
+            attributeChangedCallback(name, old, value) { trace.push(value); }
+        }
+        customElements.define('x-style-alias', XStyleAlias);
+        const el = document.createElement('x-style-alias');
+        el.style.webkitFilter = 'grayscale(20%)';
+        el.style.setProperty('-webkit-filter', 'grayscale(30%)', 'important');
+        console.log(el.style.filter, el.style.webkitFilter, el.style.getPropertyPriority('filter'), el.style.length, el.style.item(0));
+        console.log(el.style.removeProperty('-webkit-filter'), el.style.length);
+        console.log(trace.join('|'));
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('div { -webkit-filter: grayscale(10%) }');
+        const style = sheet.cssRules[0].style;
+        style.webkitFilter = 'grayscale(40%)';
+        console.log(style.getPropertyValue('-webkit-filter'), style.cssText);
+    "#);
+    assert_eq!(out, [
+        "grayscale(30%) grayscale(30%) important 1 filter", "grayscale(30%) 0",
+        "filter: grayscale(20%);|filter: grayscale(30%) !important;|",
+        "grayscale(40%) filter: grayscale(40%);",
+    ]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",
