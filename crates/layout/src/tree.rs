@@ -706,20 +706,18 @@ impl LayoutBox {
     /// Transform matrix of this box (document coordinates), if any.
     pub fn transform_matrix(&self) -> Option<Matrix> {
         if let Some(m) = self.wm_transform {
-            // A horizontal subtree inside a vertical flow returns to the
-            // page's text axes. Preserve its fractional origin so glyphs
-            // snap once in device space, after both writing-mode mappings.
-            if self.style.writing_mode.is_vertical()
-                && self.children.first().is_some_and(|inner| !inner.style.writing_mode.is_vertical())
-            {
-                return Some(m);
-            }
             // Quarter turns map the pixel grid onto itself: keep the
             // contents on whole pixels (not a squeezed composition's).
             if m[..4].iter().any(|v| *v != 0.0 && v.abs() != 1.0) {
                 return Some(m);
             }
-            return Some([m[0], m[1], m[2], m[3], m[4].round(), m[5].round()]);
+            // A return to horizontal flow maps the surrounding inline axis
+            // onto device y. Keep that offset until the glyph baseline is
+            // snapped. The perpendicular box edges keep their pixel snap.
+            let horizontal = self.style.writing_mode.is_vertical()
+                && self.children.first().is_some_and(|inner| !inner.style.writing_mode.is_vertical());
+            let x = if horizontal { m[4] } else { m[4].round() };
+            return Some([m[0], m[1], m[2], m[3], x, m[5].round()]);
         }
         if !self.style.has_transform() {
             return None;
