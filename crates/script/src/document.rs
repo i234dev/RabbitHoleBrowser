@@ -539,6 +539,9 @@ fn d_adopt_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
         }
         if n.doc == d {
             node::remove_node(realm, n);
+            if crate::shadow::has_pending_reactions() {
+                rabbithole_js::request_post_native();
+            }
         } else {
             node::adopt(realm, n, d);
         }

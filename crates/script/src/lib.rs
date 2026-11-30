@@ -362,6 +362,7 @@ impl ScriptHost {
             dirty: false,
             ready_state,
             loading: ready_state == "loading",
+            parser_snapshot_nodes: env.doc().node_count(),
             current_script: None,
             running_module_script: false,
             focused: None,

@@ -154,7 +154,6 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
         }
         if !q.is_empty() {
             sstate(|s| s.ce_queue.extend(q));
-            rabbithole_js::request_post_native();
         }
     }
     if has_shadow {
