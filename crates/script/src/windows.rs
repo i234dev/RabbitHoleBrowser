@@ -161,6 +161,16 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     let url = if raw.is_empty() { None } else {
         Some(crate::host::resolve_url(&raw).ok_or_else(|| crate::misc::dom_exception(realm, "SyntaxError", "Invalid URL passed to window.open."))?)
     };
+    let noreferrer = feature(&features, "noreferrer");
+    let noopener = noreferrer || feature(&features, "noopener");
+    if !noopener {
+        if let Some(target) = crate::frames::named_child_target(&name) {
+            if let Some(url) = url {
+                with_env(|env| env.navigate_frame(target, &url.to_string()));
+            }
+            return crate::frames::window_for(realm, Some(target));
+        }
+    }
     let local_target = matches!(name.to_ascii_lowercase().as_str(), "_self" | "_parent" | "_top");
     let context = with_env(|env| env.window_context());
     if local_target && context.is_none() {
@@ -182,8 +192,6 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
         if let Some(url) = url { with_env(|env| env.open_window(url)); }
         return Ok(Value::Null);
     };
-    let noreferrer = feature(&features, "noreferrer");
-    let noopener = noreferrer || feature(&features, "noopener");
     let request = with_env(|env| WindowOpenRequest {
         source: context.id, source_origin: env.security_origin(), source_url: env.document_url(),
         source_base_url: env.base_url(), url, name, noopener, noreferrer,

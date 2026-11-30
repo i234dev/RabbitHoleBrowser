@@ -152,6 +152,8 @@ pub struct ChildFrame {
     pending_since: Option<std::time::Instant>,
     /// The page shows a previous source; the current one must be loaded.
     stale: bool,
+    /// The initial about:blank load event was deferred with a nonblank source.
+    deferred_initial_load: bool,
     /// This navigation was initiated with `loading=lazy` and does not delay its owner.
     lazy_load: bool,
     lazy_navigation: Option<LazyFrameNavigation>,
@@ -689,7 +691,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
                     changed = true;
                 }
             }
@@ -854,7 +856,8 @@ impl Engine {
         // Keep the initial document available synchronously and queue its
         // load. The no-src insertion steps can deliver it synchronously;
         // document.open() replaces it with the new parser's load instead.
-        child.script.frame_initial_load_pending = frame_source(&page.doc, node, &fallback_base) == FrameSource::Blank;
+        let deferred_initial_load = frame_source(&page.doc, node, &fallback_base) != FrameSource::Blank;
+        child.script.frame_initial_load_pending = !deferred_initial_load;
         {
             let mut reg = self.frames.borrow_mut();
             let e = reg.entries.entry(id).or_default();
@@ -869,12 +872,13 @@ impl Engine {
         if let Some(i) = existing {
             // Its document is still loading: show about:blank meanwhile.
             page.frames.children[i].page = Some(Box::new(child));
+            page.frames.children[i].deferred_initial_load = deferred_initial_load;
             page.frames.children[i].dirty = true;
             return Some(id);
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
         Some(id)
     }
 
@@ -1218,6 +1222,7 @@ impl Engine {
         // A child's load script can remove its own container via parent.
         // Never publish it into a shifted sibling slot after that callback.
         let Some(i) = page.frames.children.iter().position(|frame| frame.id == id) else { return };
+        page.frames.children[i].deferred_initial_load = false;
         if let Some(old) = page.frames.children[i].page.replace(Box::new(child)) {
             let mut reg = self.frames.borrow_mut();
             for g in &old.frames.children {
@@ -1266,11 +1271,19 @@ impl Engine {
         }
     }
 
-    /// Cancel the old receiver before a ready response can install its
-    /// document. Starting a network navigation here cannot run child JS.
+    /// Apply a navigation before frame synchronization can install the
+    /// request it supersedes, or before a later `src` change overtakes it.
     pub(crate) fn replace_pending_frame_navigation(&self, page: &mut Page, id: u64, url: &Url) -> bool {
         if url.scheme == "javascript" { return false; }
-        let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id && (c.pending.is_some() || c.lazy_load && c.stale)) else { return false };
+        let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) else { return false };
+        if c.pending.is_none() && !(c.lazy_load && c.stale) {
+            let blank_lazy_frame = c.source == FrameSource::Blank
+                && page.doc.is_element(c.node, "iframe")
+                && page.doc.attr(c.node, "loading").is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
+            if !blank_lazy_frame {
+                return false;
+            }
+        }
         c.replaced_load = true;
         let node = c.node;
         self.navigate_frame_node(page, node, url.clone());
@@ -1284,15 +1297,30 @@ impl Engine {
         }
         // A navigation to a fragment of the frame's current document (a
         // hash router setting `location = '#/'` while it loads) stays in
-        // that document: no new fetch, no second `load` on the iframe.
+        // that document: no new fetch. If it was the initial blank
+        // document, deliver the load delayed by the now canceled source.
         if let Some(i) = Self::child_index(page, node) {
-            let same_document = url.fragment.is_some()
-                && page.frames.children[i].pending.is_none()
-                && page.frames.children[i].page.as_ref().is_some_and(|p| p.url.without_fragment() == url.without_fragment());
+            let c = &page.frames.children[i];
+            let id = c.id;
+            let same_document = url.fragment.is_some() && c.pending.is_none()
+                && c.page.as_ref().is_some_and(|p| p.location_url().without_fragment() == url.without_fragment());
             if same_document {
                 if let Some(Some(o)) = self.with_child(page, i, |child| self.navigate_fragment(child, url.clone(), true, false)) {
-                    if let Some(c) = page.frames.children.get_mut(i) {
+                    if let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) {
                         c.dirty |= o.relayout;
+                        if c.lazy_load && c.stale {
+                            c.stale = false;
+                            if std::mem::take(&mut c.deferred_initial_load) {
+                                if let Some(child) = c.page.as_mut() {
+                                    child.script.frame_initial_load_pending = true;
+                                }
+                            }
+                        }
+                        if let Some(child) = c.page.as_ref() {
+                            if let Some(entry) = self.frames.borrow_mut().entries.get_mut(&c.id) {
+                                entry.url = child.location_url().to_string();
+                            }
+                        }
                     }
                     return;
                 }

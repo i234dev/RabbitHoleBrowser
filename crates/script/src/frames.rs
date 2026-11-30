@@ -85,6 +85,13 @@ pub(crate) fn window_for(realm: &mut Realm, id: Option<u64>) -> JsResult<Value> 
     }
 }
 
+pub(crate) fn named_child_target(name: &str) -> Option<u64> {
+    if name.is_empty() || name.starts_with('_') {
+        return None;
+    }
+    with_env(|env| env.frame_named_child(env.frame_id(), name))
+}
+
 /// Deliver a message posted by another frame: a `MessageEvent` on window.
 pub(crate) fn deliver(realm: &mut Realm, data: &str, origin: &str, source: u64) -> JsResult<Value> {
     api_call(realm, "deliver", &[Value::str(data), Value::str(origin), Value::Number(source as f64)])

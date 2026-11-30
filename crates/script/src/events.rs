@@ -2065,9 +2065,19 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if n.doc != 0 {
                 return;
             }
-            let href = with_doc(0, |doc| doc.attr(n.node, "href").map(|s| s.to_string()));
-            if let Some(u) = href.and_then(|h| resolve_url(&h)) {
-                crate::window::navigate_to(realm, u, false);
+            let (href, target) = with_doc(0, |doc| {
+                let href = doc.attr(n.node, "href").map(str::to_owned);
+                let noopener = doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("noopener") || token.eq_ignore_ascii_case("noreferrer")));
+                let target = if noopener { None } else { doc.attr(n.node, "target").map(str::to_owned) };
+                (href, target)
+            });
+            if let Some(url) = href.and_then(|href| resolve_url(&href)) {
+                if let Some(id) = target.as_deref().and_then(crate::frames::named_child_target) {
+                    with_env(|env| env.navigate_frame(id, &url.to_string()));
+                } else {
+                    crate::window::navigate_to(realm, url, false);
+                }
             }
         }
         Activation::Summary => {
