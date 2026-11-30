@@ -7,12 +7,13 @@ use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::cookies::{CookieContext, CookieJar};
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 use crate::RequestHeaderValue;
+use crate::h1::Framing;
 use crate::headers::{native_response_headers, native_response_value};
 use crate::url::{percent_decode, percent_encode_component, site_of, Url};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -479,13 +480,14 @@ const FETCH_BODY_CHUNK_BYTES: usize = 32 * 1024;
 type BodyChunk = Result<Vec<u8>, FetchError>;
 type BodyReply = mpsc::Sender<BodyChunk>;
 
-/// The producer can finish a small HTTP/1 response while script only uses
-/// its headers. A waiting read receives the next data as soon as it arrives.
+/// A bounded HTTP/1 buffer lets short responses release their connections
+/// even if script only uses the headers. Pending reads bypass the buffer.
 #[derive(Default)]
 struct BufferedBody {
     available: Vec<u8>,
     waiting: VecDeque<BodyReply>,
     end: Option<Result<(), FetchError>>,
+    reader_closed: bool,
 }
 
 impl BufferedBody {
@@ -515,53 +517,110 @@ impl BufferedBody {
     }
 }
 
-fn pump_small_body(mut body: Box<dyn Read + Send>, state: Arc<Mutex<BufferedBody>>, length: usize) {
-    let mut buffer = vec![0; length];
-    let mut remaining = length;
-    let end = loop {
-        if Arc::strong_count(&state) == 1 && state.lock().unwrap().waiting.is_empty() {
-            return;
+#[derive(Default)]
+struct BufferedBodyState {
+    body: Mutex<BufferedBody>,
+    space_ready: Condvar,
+}
+
+struct BufferedBodyReader {
+    state: Arc<BufferedBodyState>,
+    abort: Option<BodyAbort>,
+}
+
+impl BufferedBodyReader {
+    fn read(&self, reply: BodyReply) {
+        self.state.body.lock().unwrap().read(reply);
+        self.state.space_ready.notify_one();
+    }
+}
+
+impl Drop for BufferedBodyReader {
+    fn drop(&mut self) {
+        let reader_idle = {
+            let mut body = self.state.body.lock().unwrap();
+            body.reader_closed = true;
+            body.end.is_none() && body.waiting.is_empty()
+        };
+        self.state.space_ready.notify_one();
+        if reader_idle {
+            // A speculative read may be blocked on a slow server.
+            abort_body(self.abort.take());
         }
-        match body.read(&mut buffer) {
+    }
+}
+
+fn pump_buffered_body(
+    mut body: Box<dyn Read + Send>,
+    state: Arc<BufferedBodyState>,
+    capacity: usize,
+    mut remaining: usize,
+) {
+    let mut chunk = vec![0; capacity];
+    let end = loop {
+        let want = {
+            let buffer = state.body.lock().unwrap();
+            let buffer = state.space_ready.wait_while(buffer, |buffer| {
+                buffer.available.len() == capacity && remaining != 0 && !buffer.reader_closed
+            }).unwrap();
+            if buffer.reader_closed && buffer.waiting.is_empty() {
+                return;
+            }
+            if remaining == 0 {
+                // Check EOF without putting a byte past the body limit in the queue.
+                1
+            } else {
+                (capacity - buffer.available.len()).min(remaining.saturating_add(1))
+            }
+        };
+        match body.read(&mut chunk[..want]) {
             Ok(0) => break Ok(()),
             Ok(n) if n <= remaining => {
                 remaining -= n;
-                state.lock().unwrap().enqueue(&buffer[..n]);
+                state.body.lock().unwrap().enqueue(&chunk[..n]);
             }
             Ok(_) => break Err(FetchError::TooLarge),
             Err(error) => break Err(FetchError::Io(error.to_string())),
         }
     };
     drop(body);
-    state.lock().unwrap().finish(end);
+    state.body.lock().unwrap().finish(end);
+}
+
+fn abort_body(abort: Option<BodyAbort>) {
+    if let Some(abort) = abort {
+        std::thread::spawn(move || abort.cancel());
+    }
 }
 
 enum ApiBodySource {
-    Demand(mpsc::Sender<BodyReply>),
-    Buffered(Arc<Mutex<BufferedBody>>),
+    Demand { commands: mpsc::Sender<BodyReply>, abort: Option<BodyAbort> },
+    Buffered(BufferedBodyReader),
 }
 
-/// Handle to the response body. Larger or unbounded bodies are pulled on
-/// demand. A small fixed-length HTTP/1 body can be read ahead independently.
+/// Handle to the response body. Eligible HTTP/1 bodies can read ahead up to
+/// one chunk. Other bodies read on demand.
 pub struct ApiBodyStream {
     source: ApiBodySource,
-    abort: Option<BodyAbort>,
 }
 
 impl ApiBodyStream {
     pub fn read(&self) -> mpsc::Receiver<BodyChunk> {
         let (reply, result) = mpsc::channel();
         match &self.source {
-            ApiBodySource::Demand(commands) => { let _ = commands.send(reply); }
-            ApiBodySource::Buffered(state) => state.lock().unwrap().read(reply),
+            ApiBodySource::Demand { commands, .. } => { let _ = commands.send(reply); }
+            ApiBodySource::Buffered(reader) => reader.read(reply),
         }
         result
     }
 
     pub fn cancel(self) {
-        drop(self.source);
-        if let Some(abort) = self.abort {
-            std::thread::spawn(move || abort.cancel());
+        match self.source {
+            ApiBodySource::Demand { commands, abort } => {
+                drop(commands);
+                abort_body(abort);
+            }
+            ApiBodySource::Buffered(mut reader) => abort_body(reader.abort.take()),
         }
     }
 }
@@ -928,7 +987,7 @@ struct Hop {
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
-    fixed_h1_body: bool,
+    h1_framing: Option<Framing>,
     body_abort: Option<BodyAbort>,
 }
 
@@ -939,7 +998,7 @@ struct Outcome {
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
-    fixed_h1_body: bool,
+    h1_framing: Option<Framing>,
     kind: ResponseType,
     url_list: Vec<Url>,
     body_abort: Option<BodyAbort>,
@@ -1353,8 +1412,7 @@ impl Fetcher {
         }
         let encoded = !crate::coding::content_codings(&resp.headers).is_empty();
         let content_length = if encoded { None } else { resp.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.trim_matches([' ', '\t']).parse::<u64>().ok()) };
-        let fixed_h1_body = resp.protocol == "http/1.1" && content_length.is_some()
-            && !resp.headers.iter().any(|(name, _)| name == "transfer-encoding");
+        let h1_framing = resp.h1_framing.filter(|_| !encoded);
         let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body) };
         let body: Box<dyn Read + Send> = match &cache {
             Some(c) if cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {
@@ -1369,7 +1427,7 @@ impl Fetcher {
             }),
             _ => decoded,
         };
-        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, fixed_h1_body, body_abort: resp.body_abort })
+        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
     }
 
     fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
@@ -1545,7 +1603,7 @@ impl Fetcher {
                     RedirectMode::Manual => {
                         let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
-                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, fixed_h1_body: hop.fixed_h1_body, kind, url_list, body_abort: hop.body_abort });
+                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -1596,7 +1654,7 @@ impl Fetcher {
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
-            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, fixed_h1_body: hop.fixed_h1_body, kind, url_list, body_abort: hop.body_abort });
+            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -1706,7 +1764,7 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, fixed_h1_body, kind, url_list, body_abort } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
@@ -1718,19 +1776,28 @@ impl Fetcher {
                 redirected: url_list.len() > 1,
                 url_list,
             };
-            let small_length = content_length.and_then(|length| usize::try_from(length).ok())
-                .filter(|&length| fixed_h1_body && has_body && (1..=FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body)).contains(&length));
-            if let Some(length) = small_length {
-                let state = Arc::new(Mutex::new(BufferedBody::default()));
-                let stream = ApiBodyStream { source: ApiBodySource::Buffered(state.clone()), abort: body_abort };
+            let lookahead = match (has_body, h1_framing) {
+                (true, Some(Framing::Length(length))) => usize::try_from(length).ok()
+                    .filter(|&length| (1..=FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body)).contains(&length))
+                    .map(|length| (length, length)),
+                (true, Some(Framing::Close)) => {
+                    let capacity = FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body.saturating_add(1));
+                    Some((capacity, fetcher.max_body))
+                }
+                _ => None,
+            };
+            if let Some((capacity, limit)) = lookahead {
+                let state = Arc::new(BufferedBodyState::default());
+                let reader = BufferedBodyReader { state: state.clone(), abort: body_abort };
+                let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
                 if heads.send(Ok(ApiStreamResponse { head, body: Some(stream) })).is_ok() {
-                    pump_small_body(body, state, length);
+                    pump_buffered_body(body, state, capacity, limit);
                 }
                 return;
             }
             let (commands, reads) = mpsc::channel::<BodyReply>();
-            let source = ApiBodySource::Demand(commands);
-            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source, abort: body_abort }) })).is_err() || !has_body {
+            let source = ApiBodySource::Demand { commands, abort: body_abort };
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }) })).is_err() || !has_body {
                 return;
             }
             let mut remaining = fetcher.max_body;
@@ -1793,7 +1860,7 @@ fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (Stri
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), fixed_h1_body: false, body_abort: None }
+    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).
@@ -2044,6 +2111,40 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_body_lookahead_waits_for_buffer_space() {
+        struct ObservedBody {
+            source: std::io::Cursor<&'static [u8]>,
+            reads: mpsc::Sender<usize>,
+        }
+
+        impl Read for ObservedBody {
+            fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.source.read(data)?;
+                let _ = self.reads.send(count);
+                Ok(count)
+            }
+        }
+
+        let (reads, observed) = mpsc::channel();
+        let body = ObservedBody { source: std::io::Cursor::new(b"abcdefgh"), reads };
+        let state = Arc::new(BufferedBodyState::default());
+        let reader = BufferedBodyReader { state: state.clone(), abort: None };
+        let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
+        let pump = std::thread::spawn(move || pump_buffered_body(Box::new(body), state, 4, 16));
+        let deadline = Duration::from_secs(2);
+
+        for expected in [b"abcd", b"efgh"] {
+            assert_eq!(observed.recv_timeout(deadline).unwrap(), expected.len());
+            assert_eq!(observed.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
+            let actual = stream.read().recv_timeout(deadline).unwrap().unwrap();
+            assert_eq!(actual, expected.as_slice());
+        }
+        assert_eq!(observed.recv_timeout(deadline).unwrap(), 0);
+        assert!(stream.read().recv_timeout(deadline).unwrap().unwrap().is_empty());
+        pump.join().unwrap();
+    }
 
     #[test]
     fn response_header_octets_survive_http1_and_cached_api_views() {
