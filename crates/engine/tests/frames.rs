@@ -1700,6 +1700,23 @@ fn same_origin_frames_share_detached_documents_and_their_live_ranges() {
 }
 
 #[test]
+fn bridged_focus_respects_prevent_scroll_in_the_child_document() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(&mut e, r#"
+        <iframe id=child height=100 srcdoc="<button id='offscreen' style='position:absolute;top:210px'>Focus</button>"></iframe>
+    "#);
+    eval(&e, &mut page, r#"
+        const doc = document.getElementById('child').contentDocument;
+        const button = doc.getElementById('offscreen');
+        button.focus({preventScroll: true});
+    "#);
+    assert_eq!(child(&mut page, 0).page_scroll.1, 0.0);
+    eval(&e, &mut page, "button.blur(); button.focus()");
+    assert!(child(&mut page, 0).page_scroll.1 > 0.0);
+}
+
+#[test]
 fn srcdoc_loads_before_its_owner_and_reloads_on_an_identical_assignment() {
     let mut engine = engine();
     let mut page = load(&mut engine, r#"<iframe id="f" srcdoc="<script>window.ready=1</script>"></iframe>

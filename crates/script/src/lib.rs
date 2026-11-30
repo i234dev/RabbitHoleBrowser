@@ -269,8 +269,10 @@ pub enum FrameCall {
     /// Create an event of interface `iface` (`MouseEvent`, ...) with type
     /// `ty` and the init dictionary `init` (JSON) and dispatch it at `node`.
     Dispatch { node: NodeId, iface: String, ty: String, init: String },
-    /// Call a no-argument method of the node: `click`, `focus`, `blur`.
+    /// Call a no-argument method of the node: `click` or `blur`.
     Method { node: NodeId, name: String },
+    /// Focus a node, preserving the caller's scroll option across the bridge.
+    Focus { node: NodeId, prevent_scroll: bool },
     /// Read global property `name` of the frame's window.
     GetGlobal { name: String },
     /// Resolve the iframe element in the parent document.
