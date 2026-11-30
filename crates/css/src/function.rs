@@ -260,7 +260,9 @@ impl Component {
                 "url" => name == "url" && matches!(trim(inner), [Token::String(_)]),
                 "transform-function" | "transform-list" => ["matrix", "translate", "scale", "rotate", "skew", "perspective"].iter().any(|prefix| name.starts_with(prefix)),
                 "integer" | "number" | "length" | "length-percentage" | "percentage" | "angle" | "time" | "resolution" => {
-                    MATH_FUNCTIONS.contains(&name.as_str()) && inner.iter().any(|t| self.matches_one(std::slice::from_ref(t)))
+                    MATH_FUNCTIONS.contains(&name.as_str()) && inner.iter().any(|t| {
+                        matches!(t, Token::Number(_)) && self.name == "integer" || self.matches_one(std::slice::from_ref(t))
+                    })
                 }
                 _ => false,
             };
