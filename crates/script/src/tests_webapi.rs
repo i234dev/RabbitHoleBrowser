@@ -607,6 +607,42 @@ fn parsed_fragment_upgrades_observe_all_siblings_before_reacting() {
 }
 
 #[test]
+fn reflected_flags_dataset_deletion_and_text_replacement_run_correct_reactions() {
+    let (mut env, mut host) = setup("<main id=host><a href=/></a><img></main>");
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        class XFlags extends HTMLElement {
+            static observedAttributes = ['data-foo-bar', 'draggable', 'spellcheck'];
+            attributeChangedCallback(name, old, value) { trace.push(`${name}:${old}:${value}`); }
+            disconnectedCallback() { trace.push('disconnect'); }
+        }
+        customElements.define('x-flags', XFlags);
+        const el = document.createElement('x-flags');
+        const host = document.getElementById('host');
+        host.append(el);
+        el.draggable = true;
+        el.draggable = false;
+        el.spellcheck = true;
+        el.spellcheck = false;
+        console.log(el.draggable, el.spellcheck, el.getAttribute('draggable'), el.getAttribute('spellcheck'));
+        console.log(host.querySelector('a').draggable, host.querySelector('img').draggable);
+        el.dataset.fooBar = 'kept';
+        delete el.dataset['foo-bar'];
+        console.log(el.dataset.fooBar);
+        delete el.dataset.fooBar;
+        delete el.dataset.fooBar;
+        host.innerText = 'replace';
+        host.append(el);
+        el.outerText = 'replace';
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(out, [
+        "false false false false", "true true", "kept",
+        "draggable:null:true|draggable:true:false|spellcheck:null:true|spellcheck:true:false|data-foo-bar:null:kept|data-foo-bar:kept:null|disconnect|disconnect",
+    ]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",

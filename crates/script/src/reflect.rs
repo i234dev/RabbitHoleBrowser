@@ -46,6 +46,8 @@ pub(crate) enum Reflect {
     NullableStr,
     Popover,
     Bool,
+    Draggable,
+    Spellcheck,
     /// `long` with its default.
     Long(i32),
     /// `long` limited to only non-negative numbers (default usually -1).
@@ -258,6 +260,31 @@ fn reflect_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
         Reflect::Popover => raw.as_deref().map(rabbithole_dom::Document::popover_mode).map(Value::str).unwrap_or(Value::Null),
         Reflect::NullableStr => raw.as_deref().map(Value::str).unwrap_or(Value::Null),
         Reflect::Bool => Value::Bool(raw.is_some()),
+        Reflect::Draggable => Value::Bool(match raw.as_deref() {
+            Some(value) if value.eq_ignore_ascii_case("true") => true,
+            Some(value) if value.eq_ignore_ascii_case("false") => false,
+            _ => with_doc(n.doc, |doc| match doc.tag(n.node) {
+                Some("img") => true,
+                Some("a") => doc.attr(n.node, "href").is_some(),
+                Some("object") => doc.attr(n.node, "type").is_some_and(|kind| kind.to_ascii_lowercase().starts_with("image/")),
+                _ => false,
+            }),
+        }),
+        Reflect::Spellcheck => Value::Bool(with_doc(n.doc, |doc| {
+            let mut element = Some(n.node);
+            while let Some(node) = element {
+                if let Some(value) = doc.attr(node, "spellcheck") {
+                    if value.is_empty() || value.eq_ignore_ascii_case("true") {
+                        return true;
+                    }
+                    if value.eq_ignore_ascii_case("false") {
+                        return false;
+                    }
+                }
+                element = doc.parent(node);
+            }
+            false
+        })),
         Reflect::Long(d) => {
             let v = raw.as_deref().and_then(parse_integer).filter(|v| (-MAX_INT - 1..=MAX_INT).contains(v));
             Value::Number(v.unwrap_or(*d as i64) as f64)
@@ -318,6 +345,10 @@ fn reflect_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
         Reflect::Bool => {
             let b = realm.to_boolean(&v);
             crate::element::set_attribute(realm, n, &spec.attr, if b { Some("") } else { None });
+        }
+        Reflect::Draggable | Reflect::Spellcheck => {
+            let value = if realm.to_boolean(&v) { "true" } else { "false" };
+            set(realm, value);
         }
         Reflect::NullableStr | Reflect::Popover if v.is_nullish() => {
             if crate::element::get_attribute(n, &spec.attr).is_some() {
