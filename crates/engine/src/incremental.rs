@@ -83,7 +83,7 @@ pub struct IncrementalState {
     dl_dirty: bool,
     /// Rasterized inline `<svg>` roots that use filters: rasterized again
     /// when their content changes.
-    filtered_svgs: HashSet<NodeId>,
+    pub(crate) filtered_svgs: HashSet<NodeId>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
     /// Canvases (element, 2D surface) whose drawing is taken when the
