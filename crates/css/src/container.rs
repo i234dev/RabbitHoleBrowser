@@ -172,7 +172,7 @@ impl<'a> Parser<'a, '_> {
             Token::OpenParen => {
                 self.pos += 1;
                 let inner = self.group()?;
-                let starts_condition = matches!(inner.first(), Some(Token::OpenParen))
+                let starts_condition = matches!(inner.first(), Some(Token::OpenParen | Token::Function(_)))
                     || matches!(inner.first(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("not"));
                 if starts_condition {
                     let mut sub = Parser { toks: &inner, pos: 0, style: self.style };
@@ -557,6 +557,10 @@ mod tests {
         let size = ContainerInfo { both_axes: true, ..inline.clone() };
         assert_eq!(eval("(orientation: landscape) and (aspect-ratio > 2/1)", &size), Some(true));
         assert_eq!(eval("style(--x: 1)", &size), None);
+        assert_eq!(
+            parse(&Tokenizer::tokenize("(style(--x: parent))")).unwrap().condition,
+            Condition::Style("--x".into(), Some(vec![Token::Ident("parent".into())])),
+        );
         assert_eq!(eval("style(color: red)", &size), None);
         let q = parse(&Tokenizer::tokenize("--bar not style(--bar: baz)")).unwrap();
         assert_eq!(q.condition, Condition::Not(Box::new(Condition::Style("--bar".into(), Some(vec![Token::Ident("baz".into())])))));
