@@ -82,7 +82,12 @@ pub enum Rollback {
 
 /// A rollback keyword used as an entire declaration value.
 pub fn rollback_keyword(d: &Declaration) -> Option<Rollback> {
-    match d.value.as_slice() {
+    value_rollback_keyword(&d.value)
+}
+
+/// A rollback keyword after computed value substitution.
+pub fn value_rollback_keyword(value: &[Token]) -> Option<Rollback> {
+    match function::trim(value) {
         [Token::Ident(s)] if s.eq_ignore_ascii_case("revert-layer") => Some(Rollback::Layer),
         [Token::Ident(s)] if s.eq_ignore_ascii_case("revert") => Some(Rollback::Origin),
         [Token::Ident(s)] if s.eq_ignore_ascii_case("revert-rule") => Some(Rollback::Rule),

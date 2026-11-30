@@ -1268,6 +1268,26 @@ fn custom_function_cycles_check_unread_bindings_and_preserve_outer_fallbacks() {
 }
 
 #[test]
+fn custom_function_results_apply_rollback_in_the_calling_cascade() {
+    let (doc, tree) = styled(
+        "<section><div></div></section>",
+        "@function --layer() { result: revert-layer; }\
+         @function --rule() { result: revert-rule; }\
+         @function --origin() { result: revert; }\
+         @layer one { div { --width: 10px; } }\
+         @layer two { div { --width: 30px; } div { --width: --layer(); } }\
+         section { --margin: 9px; }\
+         div { --height: 11px; --margin: 30px; }\
+         div { --height: 31px; --height: --rule(); --margin: --origin();\
+           width: var(--width); height: var(--height); margin-left: var(--margin); }",
+    );
+    let div = style_of(&doc, &tree, "div");
+    assert_eq!(div.width, Length::Px(10.0));
+    assert_eq!(div.height, Length::Px(11.0));
+    assert_eq!(div.margin.left, Length::Px(9.0));
+}
+
+#[test]
 fn unknown_custom_function_is_invalid_at_computed_value_time() {
     assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
 }
