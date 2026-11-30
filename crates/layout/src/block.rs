@@ -37,6 +37,8 @@ pub(crate) enum WidthMode {
     ShrinkToFit,
     /// Use this content width (table cells, flex items).
     Fixed(f32),
+    /// Fill the table wrapper, with the caption minimum as a border-box floor.
+    TableGrid(f32),
 }
 
 
@@ -1534,8 +1536,15 @@ impl<'a> Layouter<'a> {
         let style = b.style.clone();
         // A width imposed by the parent (flex items, cells): nothing else
         // about the width matters.
-        if let WidthMode::Fixed(w) = mode {
-            return (self.clamp_width(&style, w.max(0.0), cbw, pb_h), ml.unwrap_or(0.0), mr.unwrap_or(0.0));
+        match mode {
+            WidthMode::Fixed(w) => {
+                return (self.clamp_width(&style, w.max(0.0), cbw, pb_h), ml.unwrap_or(0.0), mr.unwrap_or(0.0));
+            }
+            WidthMode::TableGrid(caption_min) => {
+                let width = self.clamp_width(&style, (cbw - pb_h).max(0.0), cbw, pb_h);
+                return (width.max(caption_min - pb_h), ml.unwrap_or(0.0), mr.unwrap_or(0.0));
+            }
+            _ => {}
         }
         if matches!(style.width, Length::Math(_)) {
             if let Some(r) = self.compute_sizing_keyword_width(&style, cbw, pb_h, ml, mr, mode) {
@@ -1627,7 +1636,7 @@ impl<'a> Layouter<'a> {
             specified = Some(self.clamp_width(&style, shrink_to_fit(min, max, avail), cbw, pb_h));
         }
         match mode {
-            WidthMode::Fixed(w) => (self.clamp_width(&style, w.max(0.0), cbw, pb_h), ml.unwrap_or(0.0), mr.unwrap_or(0.0)),
+            WidthMode::Fixed(_) | WidthMode::TableGrid(_) => unreachable!("fixed widths are resolved before general block sizing"),
             WidthMode::ShrinkToFit => {
                 let (ml, mr) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
                 let w = match specified {
