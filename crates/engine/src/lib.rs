@@ -148,9 +148,34 @@ pub struct ScriptSource {
     pub is_module: bool,
     pub defer: bool,
     pub is_async: bool,
+    /// An external script already fetched, including an empty response.
+    pub fetched: bool,
     /// An external script whose fetch failed (network error or HTTP
     /// error status): it does not run and gets an `error` event.
     pub failed: bool,
+}
+
+impl ScriptSource {
+    fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
+        self.fetched = true;
+        match result {
+            Ok(resp) if resp.status < 400 => {
+                self.source = decode_text(&resp.body, resp.charset.as_deref());
+            }
+            failed => {
+                if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
+                    if let Some(url) = &self.url {
+                        match failed {
+                            Ok(resp) => eprintln!("[script] failed to load {url}: HTTP {}", resp.status),
+                            Err(error) => eprintln!("[script] failed to load {url}: {error}"),
+                        }
+                    }
+                }
+                self.source.clear();
+                self.failed = true;
+            }
+        }
+    }
 }
 
 /// A fetched web font (from `@font-face`).
@@ -1190,17 +1215,27 @@ impl Loader {
     fn collect_scripts(&self, doc: &Document, fallback_base: &Url) -> Vec<ScriptSource> {
         let mut out = self.plan_scripts(doc, fallback_base);
         let initiator = self.initiator.clone().unwrap_or_else(|| fallback_base.clone());
-        self.fetch_script_sources(&initiator, &mut out);
+        self.fetch_non_async_script_sources(&initiator, &mut out);
         out
     }
 
     /// Fetch the sources of external scripts planned without them (see
     /// [`Loader::defer_scripts`]). `page_url` is the document's URL.
     pub fn fetch_script_sources(&self, page_url: &Url, scripts: &mut [ScriptSource]) {
+        self.fetch_script_sources_matching(page_url, scripts, true);
+    }
+
+    /// Fetch classic and deferred scripts before handing the document to
+    /// its script host. The engine starts async downloads separately.
+    pub fn fetch_non_async_script_sources(&self, page_url: &Url, scripts: &mut [ScriptSource]) {
+        self.fetch_script_sources_matching(page_url, scripts, false);
+    }
+
+    fn fetch_script_sources_matching(&self, page_url: &Url, scripts: &mut [ScriptSource], include_async: bool) {
         let external: Vec<(usize, Url)> = scripts
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.source.is_empty())
+            .filter(|(_, s)| (include_async || !s.is_async) && !s.fetched && !s.failed && s.source.is_empty())
             .filter_map(|(i, s)| s.url.clone().map(|u| (i, u)))
             .collect();
         if external.is_empty() {
@@ -1212,27 +1247,15 @@ impl Loader {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
         let results = fetcher.fetch_many_for(&urls, 6, Destination::Script, Some(page_url));
-        for ((idx, url), r) in external.iter().zip(results) {
-            match r {
-                Ok(resp) if resp.status < 400 => {
-                    scripts[*idx].source = decode_text(&resp.body, resp.charset.as_deref());
-                }
-                Ok(resp) => {
-                    if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
-                        eprintln!("[script] failed to load {url}: HTTP {}", resp.status);
-                    }
-                    scripts[*idx].source.clear();
-                    scripts[*idx].failed = true;
-                }
-                Err(e) => {
-                    if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
-                        eprintln!("[script] failed to load {url}: {e}");
-                    }
-                    scripts[*idx].source.clear();
-                    scripts[*idx].failed = true;
-                }
-            }
+        for ((idx, _), result) in external.into_iter().zip(results) {
+            scripts[idx].finish_fetch(&result);
         }
+    }
+
+    fn fetch_async_script(&self, url: Url, initiator: &Url) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
+        let mut fetcher = self.fetcher.clone();
+        fetcher.max_body = MAX_SCRIPT_BYTES;
+        fetcher.request_async(Request::get(url).with_dest(Destination::Script).with_referer(initiator.clone()))
     }
 
     /// The document's scripts in order; inline ones with their source,
@@ -1275,6 +1298,7 @@ impl Loader {
                 is_module,
                 defer: el.attr("defer").is_some() || is_module,
                 is_async: el.attr("async").is_some(),
+                fetched: false,
                 failed: false,
             });
             match el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {

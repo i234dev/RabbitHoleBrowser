@@ -138,6 +138,7 @@ pub struct HostState {
     pub parser_snapshot_nodes: usize,
     pub current_script: Option<NodeRef>,
     pub running_module_script: bool,
+    pub running_async_script: bool,
     pub focused: Option<NodeId>,
     pub extra_docs: Vec<AuxiliaryDocument>,
     pub window: ObjectId,

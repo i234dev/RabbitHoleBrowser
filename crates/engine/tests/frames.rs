@@ -5,6 +5,7 @@
 use rabbithole_engine::layout::DisplayItem;
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Modifiers, Page, Viewport};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -61,6 +62,10 @@ impl FrameRequestRecorder {
 }
 
 fn record_frame_requests() -> FrameRequestRecorder {
+    record_frame_requests_with_gates(HashMap::new())
+}
+
+fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()>>) -> FrameRequestRecorder {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     server.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", server.local_addr().unwrap());
@@ -94,16 +99,104 @@ fn record_frame_requests() -> FrameRequestRecorder {
                     }
                 }
             }
-            let (content_type, body) = if path.ends_with(".svg") {
-                ("image/svg+xml", r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#)
-            } else {
-                ("text/html", "<p>")
+            let (status, content_type, body) = match path.as_str() {
+                "/async/block.js" => ("200 OK", "text/javascript", "mark('block:' + document.readyState)"),
+                "/async/defer.js" => ("200 OK", "text/javascript", "mark('defer')"),
+                "/async/slow.js" => ("200 OK", "text/javascript", "mark('slow'); Promise.resolve().then(() => mark('slow job'))"),
+                "/async/fast.js" => ("200 OK", "text/javascript", "mark('fast:' + document.currentScript.id); document.write('<p id=ignored>'); Promise.resolve().then(() => mark('fast job'))"),
+                "/async/child.js" => ("200 OK", "text/javascript", "parent.mark('child script')"),
+                "/async/missing.js" => ("404 Not Found", "text/javascript", "mark('unexpected')"),
+                path if path.ends_with(".svg") => ("200 OK", "image/svg+xml", r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#),
+                _ => ("200 OK", "text/html", "<p>"),
             };
+            let gate = gates.remove(path.as_str());
             if path != "/favicon.ico" && tx.send((path, referrer)).is_err() { break; }
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let respond = move || {
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            };
+            if let Some(gate) = gate {
+                std::thread::spawn(move || {
+                    if gate.recv_timeout(Duration::from_secs(8)).is_ok() {
+                        respond();
+                    }
+                });
+            } else {
+                respond();
+            }
         }
     });
     FrameRequestRecorder { origin, requests, _stop: stop }
+}
+
+#[test]
+fn async_scripts_allow_parsing_and_nearby_frames_to_finish_before_window_load() {
+    let (release_slow, slow_gate) = mpsc::channel();
+    let (release_child, child_gate) = mpsc::channel();
+    let recorder = record_frame_requests_with_gates(HashMap::from([
+        ("/async/slow.js", slow_gate),
+        ("/async/child.js", child_gate),
+    ]));
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <script>
+            var log = [];
+            function mark(value) { log.push(value); }
+            document.addEventListener('DOMContentLoaded', () => mark('dom:' + document.readyState));
+            window.onload = () => {
+                mark('window:' + document.readyState);
+                document.getElementById('far').scrollIntoView();
+            };
+        </script>
+        <script defer src="/async/defer.js"></script>
+        <script src="/async/block.js"></script>
+        <script async src="/async/slow.js" onload="mark('slow load')"></script>
+        <script async id=fast src="/async/fast.js" onload="mark('fast load')"></script>
+        <script async src="/async/missing.js" onerror="mark('missing error')"></script>
+        <iframe loading=lazy src="/async/near" onload="mark('near')"></iframe>
+        <iframe onload="mark('child load')"
+            srcdoc="<script async src='/async/child.js'></script>
+                    <script>document.addEventListener('DOMContentLoaded', () => parent.mark('child parsed'));</script>">
+        </iframe>
+        <div style="height:6000px"></div>
+        <iframe id=far loading=lazy src="/async/far" onload="mark('far')"></iframe>
+    "#, page_url, Viewport { width: 800.0, height: 600.0 });
+
+    let wait = |page: &mut Page, js: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while eval(&e, page, js) != "true" {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {js}: {}", eval(&e, page, "log.join()"));
+            e.tick(page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&mut page, "['fast load', 'missing error', 'near', 'child parsed'].every(x => log.includes(x))");
+    let early = eval(&e, &mut page, "log.join()");
+    assert!(early.starts_with("block:loading,defer,dom:interactive"));
+    assert!(early.contains("fast:fast,fast job,fast load"));
+    assert!(!early.contains("slow") && !early.contains("window:") && !early.contains("child load"));
+    assert_eq!(eval(&e, &mut page, "String(document.getElementById('ignored') === null)"), "true");
+    let mut paths = recorder.paths();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while paths.len() < 7 && std::time::Instant::now() < deadline {
+        e.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+        paths.extend(recorder.paths());
+    }
+    paths.sort_unstable();
+    assert_eq!(paths, ["/async/block.js", "/async/child.js", "/async/defer.js", "/async/fast.js", "/async/missing.js", "/async/near", "/async/slow.js"]);
+
+    release_slow.send(()).unwrap();
+    wait(&mut page, "log.includes('slow load')");
+    assert_eq!(eval(&e, &mut page, "document.readyState"), "interactive");
+    assert!(recorder.paths().is_empty());
+
+    release_child.send(()).unwrap();
+    wait(&mut page, "log.includes('far')");
+    settle(&e, &mut page);
+    assert_eq!(recorder.paths(), ["/async/far"]);
+    let late = eval(&e, &mut page, "log.slice(log.indexOf('slow')).join()");
+    assert_eq!(late, "slow,slow job,slow load,child script,child load,window:complete,far");
 }
 
 #[test]

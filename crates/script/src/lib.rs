@@ -440,6 +440,7 @@ impl ScriptHost {
             parser_snapshot_nodes: env.doc().node_count(),
             current_script: None,
             running_module_script: false,
+            running_async_script: false,
             focused: None,
             extra_docs: Vec::new(),
             window: realm.global(),
@@ -663,6 +664,12 @@ impl ScriptHost {
         if let Some(n) = node {
             st.ran_scripts.insert(n);
         }
+    }
+
+    /// External async scripts cannot implicitly reopen a parsed document
+    /// through document.write, including during their microtask checkpoint.
+    pub fn set_running_async_script(&mut self, running: bool) {
+        self.state.borrow_mut().running_async_script = running;
     }
 
     /// Mark script elements present at load time as executed by the engine

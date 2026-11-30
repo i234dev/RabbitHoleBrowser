@@ -606,7 +606,7 @@ impl Page {
         self.frames.children.iter().any(|c| {
             !c.replaced_load && !c.lazy_load
                 && (c.pending.is_some() || c.page.as_ref().is_some_and(|p|
-                    p.script.waiting_for_frame_load || p.script.frame_initial_load_pending || p.script.frame_load_pending))
+                    p.script.waiting_for_load || p.script.frame_initial_load_pending || p.script.frame_load_pending))
         })
     }
 
@@ -617,7 +617,7 @@ impl Page {
 
     /// Any frame load still in progress (this page or below)?
     pub fn frames_loading(&self) -> bool {
-        self.frames.children.iter().any(|c| c.pending.is_some() || c.page.as_ref().map(|p| p.script.frame_load_pending || p.script.frame_initial_load_pending || p.frames_loading()).unwrap_or(false))
+        self.frames.children.iter().any(|c| c.pending.is_some() || c.page.as_ref().map(|p| p.script.waiting_for_load || p.script.frame_load_pending || p.script.frame_initial_load_pending || p.frames_loading()).unwrap_or(false))
     }
 
     pub(crate) fn frames_next_due(&self) -> Option<f64> {
@@ -1299,7 +1299,7 @@ impl Engine {
         }
         // Nested eager frames may still delay this document's window load.
         // (A script-only document's owner fires `load` for its image.)
-        if !script_only && page.script.host.is_some() && !page.frames.children[i].page.as_ref().is_some_and(|p| p.script.waiting_for_frame_load) {
+        if !script_only && page.script.host.is_some() && !page.frames.children[i].page.as_ref().is_some_and(|p| p.script.waiting_for_load) {
             let o = self.dispatch_event(page, node, "load", EventInit::simple(false, false));
             out.merge(o);
         }
