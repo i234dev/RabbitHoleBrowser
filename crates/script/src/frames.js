@@ -189,17 +189,33 @@
         const href = location.href;
         // Reloading the initial blank document must leave its iframe's
         // pending attribute navigation alone.
-        if (href && href !== 'about:blank') info(id, 'navigate', href);
+        if (href && href.split('#', 1)[0] !== 'about:blank') info(id, 'navigate', href);
       },
       toString() { return this.href; },
     };
+    function navigationResult() {
+      // The navigating document cannot observe a reload or navigation
+      // promise settle after a cross-document commit.
+      return { committed: new Promise(() => {}), finished: new Promise(() => {}) };
+    }
     const navigation = {
       reload() {
         location.reload();
-        // As with the local Navigation object, a cross-document reload
-        // does not resolve its promises in the source document.
-        return { committed: new Promise(() => {}), finished: new Promise(() => {}) };
+        return navigationResult();
       },
+      navigate(url) {
+        if (!sameOrigin(id)) throw new DOMException('Cannot navigate through a cross-origin Navigation', 'SecurityError');
+        location.assign(url);
+        return navigationResult();
+      },
+    };
+    function updateHistory(replace, args) {
+      if (!sameOrigin(id)) throw new DOMException('Cannot access a cross-origin History', 'SecurityError');
+      info(id, 'history', replace, serialize(args));
+    }
+    const history = {
+      pushState(...args) { updateHistory(false, args); },
+      replaceState(...args) { updateHistory(true, args); },
     };
     for (const key of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) {
       const descriptor = { enumerable: true, get() { return new URL(location.href)[key]; } };
@@ -279,6 +295,7 @@
           if (child >= 0) return windowFor(child);
           if (sameOrigin(id)) {
             if (key === 'navigation') return navigation;
+            if (key === 'history') return history;
             // DOM interfaces: the frame's nodes are reached through this
             // realm's wrappers (and its prototypes), so its interface
             // objects are this realm's (`new frame.contentWindow.MouseEvent`
@@ -354,6 +371,11 @@
     const f = g[name];
     if (typeof f !== 'function') throw new TypeError(name + ' is not a function');
     return toForeign(f.apply(g, deserialize(args)));
+  }
+  function foreignHistory(replace, args) {
+    const history = g.history;
+    const method = replace ? history.replaceState : history.pushState;
+    Reflect.apply(method, history, deserialize(args));
   }
   // Re-create an event from another realm and dispatch it at `node`.
   function foreignDispatch(node, iface, type, init) {
@@ -497,6 +519,6 @@
     g.dispatchEvent(ev);
   }
 
-  return { serialize, deserialize, windowFor, deliver, foreignGet, foreignSet, foreignHas, foreignCall, foreignDispatch, eventInit,
+  return { serialize, deserialize, windowFor, deliver, foreignGet, foreignSet, foreignHas, foreignCall, foreignHistory, foreignDispatch, eventInit,
     registerWindow(proxy) { ids.set(proxy, -1); } };
 })

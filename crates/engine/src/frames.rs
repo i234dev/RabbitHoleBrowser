@@ -413,6 +413,7 @@ impl Engine {
     /// gone, or running script itself.
     pub(crate) fn call_in_frame(&self, page: &mut Page, id: u64, call: rabbithole_script::FrameCall) -> Option<rabbithole_script::FrameReply> {
         let origin = page_origin(page);
+        let history = matches!(&call, rabbithole_script::FrameCall::History { .. });
         let mut call = Some(call);
         let mut run = |child: &mut Page| {
             if page_origin(child) != origin {
@@ -428,6 +429,13 @@ impl Engine {
                 let mut env = EngineEnv { engine: self, page: child };
                 host.frame_call(&mut env, call.take()?)
             };
+            if history {
+                if let Some(href) = host.location_override() {
+                    if let Some(entry) = self.frames.borrow_mut().entries.get_mut(&id) {
+                        entry.url = href;
+                    }
+                }
+            }
             child.script.host = Some(host);
             // Restyled and repainted on the next sync (or layout query).
             child.script.dom_dirty = true;
@@ -699,7 +707,7 @@ impl Engine {
             e.parent = Some(id);
             e.name = page.doc.attr(c.node, "name").map(|s| s.to_string());
             if let Some(p) = &c.page {
-                e.url = p.url.to_string();
+                e.url = p.script.host.as_ref().and_then(|host| host.location_override()).unwrap_or_else(|| p.url.to_string());
             }
         }
         drop(reg);
@@ -1262,7 +1270,7 @@ impl Engine {
     /// document. Starting a network navigation here cannot run child JS.
     pub(crate) fn replace_pending_frame_navigation(&self, page: &mut Page, id: u64, url: &Url) -> bool {
         if url.scheme == "javascript" { return false; }
-        let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id && c.pending.is_some()) else { return false };
+        let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id && (c.pending.is_some() || c.lazy_load && c.stale)) else { return false };
         c.replaced_load = true;
         let node = c.node;
         self.navigate_frame_node(page, node, url.clone());
