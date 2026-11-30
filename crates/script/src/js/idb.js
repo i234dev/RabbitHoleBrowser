@@ -28,7 +28,10 @@
     const t = keyType(v);
     if (t === null) throw err('DataError', 'The parameter is not a valid key.');
     if (t === 2) return new Date(v.getTime());
-    if (t === 4) return new Uint8Array(ArrayBuffer.isView(v) ? v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength) : v.slice(0)).buffer;
+    if (t === 4) {
+      if (N.bufferSourceDetached(v)) throw err('DataError', 'The parameter is not a valid key.');
+      return new Uint8Array(ArrayBuffer.isView(v) ? v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength) : v.slice(0)).buffer;
+    }
     if (t === 5) {
       if (seen.includes(v)) throw err('DataError', 'The parameter is not a valid key.');
       return v.map((x) => toKey(x, seen.concat([v])));
