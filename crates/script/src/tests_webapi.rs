@@ -306,6 +306,44 @@ fn shadow_event_path_ends_before_a_host_that_matches_related_target() {
 }
 
 #[test]
+fn shadow_event_dispatch_keeps_the_original_tree_after_reparenting() {
+    let out = result_of(
+        "<div id=host></div>",
+        r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode: 'closed'});
+        const target = root.appendChild(document.createElement('button'));
+        const outer = new Event('outer');
+        const exit = new MouseEvent('exit', {relatedTarget: host});
+        const enter = new MouseEvent('enter', {relatedTarget: host});
+        const log = [];
+
+        target.addEventListener('exit', () => {
+            log.push(window.event === outer);
+            host.appendChild(target);
+        });
+        target.addEventListener('exit', () => log.push(window.event === outer));
+        host.addEventListener('outer', () => {
+            target.dispatchEvent(exit);
+            log.push(window.event === outer, exit.target === null, exit.relatedTarget === null);
+        });
+        host.dispatchEvent(outer);
+        log.push(window.event === undefined);
+
+        target.addEventListener('enter', e => {
+            log.push(window.event === e);
+            root.appendChild(target);
+        });
+        target.addEventListener('enter', e => log.push(window.event === e));
+        target.dispatchEvent(enter);
+        log.push(enter.target === target, enter.relatedTarget === host, window.event === undefined);
+        window.result = log.every(Boolean) + ':' + log.length;
+        "#,
+    );
+    assert_eq!(out, "'true:11'");
+}
+
+#[test]
 fn custom_element_lifecycle_reactions() {
     let out = result_of(
         "<html><body><x-pre a=1></x-pre></body></html>",
