@@ -2384,12 +2384,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // Clip the placed image to the overflow clip edge (the content box
         // by default: `overflow: clip; overflow-clip-margin: content-box`)
         // on clipped axes, and compute the source sub-rectangle shown.
-        let edge = if b.style.overflow_x.clips() || b.style.overflow_y.clips() { Self::overflow_clip_edge(b).0 } else { placed };
+        let (clip_x, clip_y) = (b.style.overflow_x.clips(), b.style.overflow_y.clips());
+        let (edge, radii) = if clip_x || clip_y { Self::overflow_clip_edge(b) } else { (placed, [(0.0, 0.0); 4]) };
         let clip = Rect::new(
-            if b.style.overflow_x.clips() { edge.x } else { placed.x },
-            if b.style.overflow_y.clips() { edge.y } else { placed.y },
-            if b.style.overflow_x.clips() { edge.w } else { placed.w },
-            if b.style.overflow_y.clips() { edge.h } else { placed.h },
+            if clip_x { edge.x } else { placed.x },
+            if clip_y { edge.y } else { placed.y },
+            if clip_x { edge.w } else { placed.w },
+            if clip_y { edge.h } else { placed.h },
         );
         let shown = placed.intersect(&clip);
         if shown.is_empty() || dw <= 0.0 || dh <= 0.0 {
@@ -2401,6 +2402,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             shown.w / dw * iw,
             shown.h / dh * ih,
         );
+        // Replaced content uses the curve of its overflow clip edge. The
+        // rectangular intersection above only computes the sampled region.
+        let rounded = clip_x && clip_y && background::has_radii(&radii);
+        if rounded {
+            self.list.push(DisplayItem::PushClipRounded(edge, radii));
+        }
         self.list.push(DisplayItem::Image {
             rect: shown,
             src,
@@ -2410,6 +2417,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         });
         if self.list.selection.is_some() {
             self.paint_replaced_selection(b, shown);
+        }
+        if rounded {
+            self.list.push(DisplayItem::PopClip);
         }
     }
 
