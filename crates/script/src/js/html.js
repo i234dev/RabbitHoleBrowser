@@ -704,17 +704,7 @@
     acc(O, 'labels', function () { return labelsFor(this); });
     acc(O, 'htmlFor', function () { let m = tokenLists.get(this); if (!m) { m = {}; tokenLists.set(this, m); } return m.for || (m.for = makeTokenList(this, 'for')); });
   }
-  if (g.HTMLMeterElement) {
-    const num = (el, a, d) => { const n = parseFloat(el.getAttribute(a)); return Number.isFinite(n) ? n : d; };
-    const M = g.HTMLMeterElement;
-    acc(M, 'min', function () { return num(this, 'min', 0); }, function (v) { this.setAttribute('min', v); });
-    acc(M, 'max', function () { return Math.max(num(this, 'max', 1), this.min); }, function (v) { this.setAttribute('max', v); });
-    acc(M, 'value', function () { return Math.min(Math.max(num(this, 'value', 0), this.min), this.max); }, function (v) { this.setAttribute('value', v); });
-    acc(M, 'low', function () { return Math.min(Math.max(num(this, 'low', this.min), this.min), this.max); }, function (v) { this.setAttribute('low', v); });
-    acc(M, 'high', function () { return Math.min(Math.max(num(this, 'high', this.max), this.low), this.max); }, function (v) { this.setAttribute('high', v); });
-    acc(M, 'optimum', function () { return Math.min(Math.max(num(this, 'optimum', (this.min + this.max) / 2), this.min), this.max); }, function (v) { this.setAttribute('optimum', v); });
-    acc(M, 'labels', function () { return labelsFor(this); });
-  }
+  acc(g.HTMLMeterElement, 'labels', function () { return labelsFor(this); });
   if (g.HTMLProgressElement) {
     acc(g.HTMLProgressElement, 'position', function () { return this.hasAttribute('value') ? this.value / this.max : -1; });
     acc(g.HTMLProgressElement, 'labels', function () { return labelsFor(this); });
@@ -725,7 +715,7 @@
     acc(F, 'form', function () { return this.closest('form'); });
     acc(F, 'elements', function () { const l = this.querySelectorAll('button, fieldset, input, object, output, select, textarea'); Object.setPrototypeOf(l, HTMLFormControlsCollection.prototype); return l; });
   }
-  for (const C of [g.HTMLObjectElement, g.HTMLLegendElement, g.HTMLOptionElement].filter(Boolean)) acc(C, 'form', function () { return this.closest('form'); });
+  for (const C of [g.HTMLObjectElement, g.HTMLOptionElement].filter(Boolean)) acc(C, 'form', function () { return this.closest('form'); });
   // headingOffset / headingReset (HTML headingoffset): the attributes.
   acc(g.HTMLElement, 'headingOffset', function () {
     const v = parseInt(this.getAttribute('headingoffset'), 10);
@@ -1056,7 +1046,11 @@
   if (g.HTMLDataListElement) acc(g.HTMLDataListElement, 'options', function () { return Object.setPrototypeOf(Array.from(this.querySelectorAll('option')), g.HTMLCollection.prototype); });
   if (g.HTMLOptGroupElement) acc(g.HTMLOptGroupElement, 'label', function () { return this.getAttribute('label') || ''; }, function (v) { this.setAttribute('label', v); });
   if (g.HTMLLabelElement) acc(g.HTMLLabelElement, 'form', function () { const c = this.control; return c ? c.form || null : null; });
-  if (g.HTMLLegendElement) acc(g.HTMLLegendElement, 'form', function () { const f = this.parentNode; return f && f.localName === 'fieldset' ? f.form : null; });
+  acc(g.HTMLLegendElement, 'form', function () {
+    const fieldset = this.parentElement;
+    return fieldset && fieldset.localName === 'fieldset' && fieldset.namespaceURI === 'http://www.w3.org/1999/xhtml'
+      ? fieldset.form : null;
+  });
   if (g.HTMLSelectedContentElement) void 0;
   if (g.HTMLDialogElement) {
     acc(g.HTMLDialogElement, 'returnValue', function () { return this[SRV] || ''; }, function (v) { this[SRV] = String(v); });

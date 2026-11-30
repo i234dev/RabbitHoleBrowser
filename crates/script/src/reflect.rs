@@ -62,6 +62,10 @@ pub(crate) enum Reflect {
     Double(f64),
     /// `double` limited to only positive numbers, with its default.
     PosDouble(f64),
+    /// The current value of a progress bar, limited by its maximum.
+    ProgressValue,
+    /// One of the six points on a meter's gauge.
+    MeterValue,
     /// A URL resolved against the document base.
     Url,
     /// Like `Url`, but the document URL when absent or empty (`formAction`).
@@ -168,6 +172,31 @@ pub(crate) fn parse_float(s: &str) -> Option<f64> {
     Some(if v == 0.0 { 0.0 } else { v })
 }
 
+fn numeric_attribute(n: NodeRef, attr: &str) -> Option<f64> {
+    crate::element::get_attribute(n, attr).as_deref().and_then(parse_float)
+}
+
+fn meter_value(n: NodeRef, attr: &str, candidate: Option<f64>) -> f64 {
+    if attr == "min" {
+        return candidate.unwrap_or(0.0);
+    }
+    let min = numeric_attribute(n, "min").unwrap_or(0.0);
+    if attr == "max" {
+        return candidate.unwrap_or(1.0).max(min);
+    }
+    let max = numeric_attribute(n, "max").unwrap_or(1.0).max(min);
+    match attr {
+        "value" => candidate.unwrap_or(0.0).clamp(min, max),
+        "low" => candidate.unwrap_or(min).clamp(min, max),
+        "high" => {
+            let low = numeric_attribute(n, "low").unwrap_or(min).clamp(min, max);
+            candidate.unwrap_or(max).clamp(low, max)
+        }
+        "optimum" => candidate.unwrap_or_else(|| min.midpoint(max)).clamp(min, max),
+        _ => unreachable!("unknown meter attribute: {attr}"),
+    }
+}
+
 fn url_value(raw: Option<String>) -> Value {
     match raw {
         Some(r) => {
@@ -209,6 +238,12 @@ fn reflect_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
         }),
         Reflect::Double(d) => Value::Number(raw.as_deref().and_then(parse_float).unwrap_or(*d)),
         Reflect::PosDouble(d) => Value::Number(raw.as_deref().and_then(parse_float).filter(|v| *v > 0.0).unwrap_or(*d)),
+        Reflect::ProgressValue => {
+            let max = numeric_attribute(n, "max").filter(|v| *v > 0.0).unwrap_or(1.0);
+            let value = raw.as_deref().and_then(parse_float).unwrap_or(0.0);
+            Value::Number(value.clamp(0.0, max))
+        }
+        Reflect::MeterValue => Value::Number(meter_value(n, &spec.attr, raw.as_deref().and_then(parse_float))),
         Reflect::Url => url_value(raw),
         Reflect::UrlOrDocument => match raw {
             Some(r) if !r.is_empty() => url_value(Some(r)),
@@ -273,7 +308,7 @@ fn reflect_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
             let x = realm.to_uint32(v)? as i64;
             set(realm, &(if (1..=MAX_INT).contains(&x) { x } else { *d as i64 }).to_string());
         }
-        Reflect::Double(_) | Reflect::PosDouble(_) => {
+        Reflect::Double(_) | Reflect::PosDouble(_) | Reflect::ProgressValue | Reflect::MeterValue => {
             let x = realm.to_number(v)?;
             if !x.is_finite() {
                 return realm.type_error("The provided double value is non-finite.");
@@ -457,6 +492,10 @@ pub(crate) fn install(realm: &mut Realm) {
     def("HTMLTextAreaElement", "rows", "rows", Reflect::PosULongFallback(2));
     def("HTMLSelectElement", "size", "size", Reflect::ULong(0));
     def("HTMLProgressElement", "max", "max", Reflect::PosDouble(1.0));
+    def("HTMLProgressElement", "value", "value", Reflect::ProgressValue);
+    for attr in ["min", "max", "value", "low", "high", "optimum"] {
+        def("HTMLMeterElement", attr, attr, Reflect::MeterValue);
+    }
     // Grouping, text and tables.
     def("HTMLOListElement", "start", "start", Reflect::Long(1));
     def("HTMLLIElement", "value", "value", Reflect::Long(0));
