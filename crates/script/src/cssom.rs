@@ -4,7 +4,7 @@ use crate::element::{get_attribute, make_proxy, set_attribute};
 use rabbithole_js::V;
 use crate::env::with_env;
 use crate::host::*;
-use rabbithole_css::{parse_declaration_list, Declaration, Token};
+use rabbithole_css::{parse_declaration_list, Declaration, PseudoElement, Token};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
@@ -814,7 +814,7 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         return None;
     }
     if prop.starts_with("--") {
-        let tokens = with_env(|env| env.computed_custom_property(n.node, prop))?;
+        let tokens = with_env(|env| env.computed_custom_property(n.node, None, prop))?;
         return Some(tokens_to_css(&tokens).trim().to_string());
     }
     // Style first (cheap: computed on demand when the DOM changed); the
@@ -1394,15 +1394,35 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
 }
 
 
+#[derive(Clone, Copy)]
+struct ComputedReference {
+    node: NodeRef,
+    pseudo: Option<PseudoElement>,
+}
+
+fn computed_reference(realm: &mut Realm, value: &Value) -> JsResult<ComputedReference> {
+    host_obj(realm, value).and_then(|id| realm.host_data::<ComputedReference>(id).copied())
+        .ok_or_else(|| realm.throw_type_error("Illegal invocation"))
+}
+
 /// A retained computed declaration observes stylesheet edits in the same task.
-fn read_computed_value(realm: &mut Realm, node: NodeRef, property: &str) -> JsResult<Value> {
+fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property: &str) -> JsResult<Value> {
     let flush = {
         let host = state();
         let host = host.borrow();
         if host.render.sheets_pending { host.factories.get("flushSheets").cloned() } else { None }
     };
     if let Some(flush) = flush { realm.call(flush, Value::Undefined, &[])?; }
-    Ok(Value::str(&computed_value(node, property).unwrap_or_default()))
+    let ComputedReference { node, pseudo } = reference;
+    let value = match pseudo.filter(|_| node.doc == 0) {
+        Some(pseudo) if property.starts_with("--") => with_env(|env| env.computed_custom_property(node.node, Some(pseudo), property))
+            .map(|tokens| tokens_to_css(&tokens).trim().to_owned()),
+        Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
+            .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
+            .or_else(|| computed_value(node, property)),
+        None => computed_value(node, property),
+    };
+    Ok(Value::str(&value.unwrap_or_default()))
 }
 
 /// `domEpoch(node)`: the mutation counter of the node's document, which
@@ -1420,7 +1440,7 @@ pub(crate) fn computed_value_native(realm: &mut Realm, _: Value, args: &[Value])
         return Err(realm.throw_type_error("computedValue: parameter 1 is not of type 'Element'."));
     };
     let prop = arg_str(realm, args, 1)?;
-    read_computed_value(realm, n, &prop)
+    read_computed_value(realm, ComputedReference { node: n, pseudo: None }, &prop)
 }
 
 /// `exSize(element)`: the x-height of the element's font in px (what an
@@ -1434,7 +1454,7 @@ pub(crate) fn ex_size_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
 }
 
 fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = style_target(realm, args)?;
+    let reference = computed_reference(realm, &arg(args, 0))?;
     let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
     match key.as_str() {
         "getPropertyValue" | "getPropertyPriority" | "item" | "length" | "cssText" | "setProperty" | "removeProperty" | "toString" => {
@@ -1443,7 +1463,7 @@ fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         _ => {}
     }
     let prop = camel_to_kebab(&key);
-    read_computed_value(realm, n, &prop)
+    read_computed_value(realm, reference, &prop)
 }
 
 fn cs_has(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -1459,9 +1479,9 @@ fn cs_set(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> 
 }
 
 fn cs_get_property_value(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "getPropertyValue")?;
+    let reference = computed_reference(realm, &this)?;
     let prop = prop_name(arg_str(realm, args, 0)?.trim());
-    read_computed_value(realm, n, &prop)
+    read_computed_value(realm, reference, &prop)
 }
 
 fn cs_empty(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1478,7 +1498,20 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     };
     let p = proto("CSSStyleDeclaration");
     let target = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(target, Box::new(n));
+    let pseudo = if matches!(arg(args, 1).v(), V::Null | V::Undefined) {
+        None
+    } else {
+        match arg_str(realm, args, 1)?.to_ascii_lowercase().as_str() {
+            ":before" | "::before" => Some(PseudoElement::Before),
+            ":after" | "::after" => Some(PseudoElement::After),
+            ":first-letter" | "::first-letter" => Some(PseudoElement::FirstLetter),
+            ":first-line" | "::first-line" => Some(PseudoElement::FirstLine),
+            "::marker" => Some(PseudoElement::Marker),
+            "::placeholder" => Some(PseudoElement::Placeholder),
+            _ => None,
+        }
+    };
+    realm.set_host_data(target, Box::new(ComputedReference { node: n, pseudo }));
     realm.set_class_name(target, "CSSStyleDeclaration");
     realm.define_method(target, "getPropertyValue", 1, cs_get_property_value);
     realm.define_method(target, "getPropertyPriority", 1, cs_empty);

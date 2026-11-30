@@ -263,6 +263,15 @@ fn page_scroll_event_reaches_document_and_window_listeners() {
     assert_eq!(e.eval_in_page(&mut page, "log.join(',')"), "'d:true:true:700,w:true:700,on'");
 }
 
+#[test]
+fn computed_pseudo_properties_observe_nested_declaration_changes() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style id=s>.target::after { --value: first; @media (width > 0px) { --value: nested; } }</style><div class=target></div>");
+    assert_eq!(e.eval_in_page(&mut page, "var target = document.querySelector('.target'); var style = getComputedStyle(target, '::after'); style.getPropertyValue('--value')"), "'nested'");
+    assert_eq!(e.eval_in_page(&mut page, "document.getElementById('s').sheet.cssRules[0].cssRules[0].cssRules[0].style.setProperty('--value', 'changed'); style.getPropertyValue('--value')"), "'changed'");
+    assert_eq!(e.eval_in_page(&mut page, "getComputedStyle(target).getPropertyValue('--value')"), "''");
+}
+
 /// Script scrolling (`scrollTo`, `scrollBy`, `scrollTop =`) fires one
 /// `scroll` event at the document on the next task turn, as the viewport
 /// does; infinite lists that load on `scroll` depend on it. Several moves
