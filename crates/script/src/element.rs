@@ -3079,6 +3079,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(dialog, "show", 0, dialog_show);
     realm.define_method(dialog, "showModal", 0, dialog_show_modal);
     realm.define_method(dialog, "close", 0, dialog_close);
+    realm.define_method(dialog, "requestClose", 0, dialog_request_close);
     let tsec = proto("HTMLTableSectionElement");
     realm.define_method(tsec, "insertRow", 1, table_insert_row);
     let table = proto("HTMLTableElement");
@@ -3469,49 +3470,139 @@ fn dismiss_popovers_for_dialog(realm: &mut Realm, dialog: NodeRef) {
 }
 
 fn dialog_show(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "show")?;
-    if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_some()) {
-        if with_doc(n.doc, |doc| doc.is_modal(n.node)) {
-            return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is already open as a modal dialog."));
-        }
-        return Ok(Value::Undefined);
-    }
-    set_attribute(realm, n, "open", Some(""));
-    dismiss_popovers_for_dialog(realm, n);
-    Ok(Value::Undefined)
+    show_dialog(realm, this, false)
 }
 
 /// `showModal()`: open the dialog in the top layer (painted above the
 /// page over its `::backdrop`, `:modal`).
 fn dialog_show_modal(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "showModal")?;
-    let (open, modal, connected) = with_doc(n.doc, |doc| (doc.attr(n.node, "open").is_some(), doc.is_modal(n.node), doc.is_connected(n.node)));
-    if with_doc(n.doc, |doc| doc.popover_open(n.node)) {
-        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is showing as a popover."));
+    show_dialog(realm, this, true)
+}
+
+fn show_dialog(realm: &mut Realm, this: Value, modal: bool) -> JsResult<Value> {
+    let n = this_node(realm, &this, if modal { "showModal" } else { "show" })?;
+    let (open, was_modal, connected, popover) = with_doc(n.doc, |doc| {
+        (doc.attr(n.node, "open").is_some(), doc.is_modal(n.node), doc.is_connected(n.node), doc.popover_open(n.node))
+    });
+    if open {
+        if modal == was_modal { return Ok(Value::Undefined); }
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is already open in a different mode."));
     }
-    if open && modal {
+    if modal && (!connected || popover) {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog cannot be opened as modal."));
+    }
+    let host = state();
+    if !host.borrow_mut().dialog_transitions.insert(n) {
         return Ok(Value::Undefined);
     }
-    if open {
-        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is already open as a non-modal dialog."));
+    let allowed = crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "closed", "open", true);
+    host.borrow_mut().dialog_transitions.remove(&n);
+    if !allowed || node_of(realm, &this) != Some(n) || with_doc(n.doc, |doc| {
+        doc.attr(n.node, "open").is_some() || modal && (!doc.is_connected(n.node) || doc.popover_open(n.node))
+    }) {
+        return Ok(Value::Undefined);
     }
-    if !connected {
-        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is not connected."));
+    queue_dialog_toggle(realm, n, "closed", "open");
+    if modal {
+        with_doc(n.doc, |doc| doc.top_layer.push(n.node));
     }
-    with_doc(n.doc, |doc| doc.top_layer.push(n.node));
     set_attribute(realm, n, "open", Some(""));
     dismiss_popovers_for_dialog(realm, n);
     Ok(Value::Undefined)
 }
 
-fn dialog_close(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn dialog_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "close")?;
-    if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
-        return Ok(Value::Undefined);
+    let value = arg_str_opt(realm, args, 0)?;
+    close_dialog(realm, n, value)?;
+    Ok(Value::Undefined)
+}
+
+fn dialog_request_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "requestClose")?;
+    let value = arg_str_opt(realm, args, 0)?;
+    request_dialog_close(realm, n, value)?;
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Option<String>) -> JsResult<()> {
+    if with_doc(node.doc, |doc| !doc.is_connected(node.node) || doc.attr(node.node, "open").is_none()) {
+        return Ok(());
     }
+    let host = state();
+    if !host.borrow_mut().dialog_close_requests.insert(node) {
+        return Ok(());
+    }
+    let canceled = crate::events::dispatch(realm, TargetKey::Node(node), "cancel", crate::EventInit::simple(false, true), true).default_prevented;
+    host.borrow_mut().dialog_close_requests.remove(&node);
+    if !canceled {
+        close_dialog(realm, node, value)?;
+    }
+    Ok(())
+}
+
+fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>) -> JsResult<()> {
+    if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
+        return Ok(());
+    }
+    let host = state();
+    if !host.borrow_mut().dialog_transitions.insert(n) {
+        return Ok(());
+    }
+    crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "open", "closed", false);
+    host.borrow_mut().dialog_transitions.remove(&n);
+    if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
+        return Ok(());
+    }
+    queue_dialog_toggle(realm, n, "open", "closed");
     with_doc(n.doc, |doc| doc.top_layer.retain(|&t| t != n.node));
     set_attribute(realm, n, "open", None);
-    crate::events::dispatch(realm, TargetKey::Node(n), "close", crate::EventInit::simple(false, false), true);
+    let dialog = wrap(realm, n);
+    let _root = realm.root(dialog.clone());
+    if let Some(value) = value {
+        let callback = state().borrow().factories.get("dialogReturnValue").cloned();
+        if let Some(callback) = callback {
+            call_logged(realm, &callback, Value::Undefined, &[dialog.clone(), Value::str(&value)], "dialog return value");
+        }
+    }
+    let close = realm.new_native_function("closeDialogEvent", 1, fire_dialog_close);
+    crate::window::add_timer(realm, Value::Object(close), 0.0, vec![dialog], false);
+    Ok(())
+}
+
+fn queue_dialog_toggle(realm: &mut Realm, dialog: NodeRef, old: &'static str, new: &'static str) {
+    let wrapper = wrap(realm, dialog);
+    let _root = realm.root(wrapper.clone());
+    let object = wrapper.as_object().unwrap();
+    let host = state();
+    let pending = host.borrow_mut().dialog_toggle_tasks.remove(&object);
+    let old = if let Some((timer, previous)) = pending {
+        crate::window::clear_timer(realm, timer);
+        previous
+    } else {
+        old
+    };
+    let toggle = realm.new_native_function("toggleDialogEvent", 3, fire_dialog_toggle);
+    let timer = crate::window::add_timer(realm, Value::Object(toggle), 0.0, vec![wrapper, Value::str(old), Value::str(new)], false);
+    host.borrow_mut().dialog_toggle_tasks.insert(object, (timer, old));
+}
+
+fn fire_dialog_toggle(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let wrapper = arg(args, 0);
+    let Some(node) = node_of(realm, &wrapper) else {
+        return Ok(Value::Undefined);
+    };
+    state().borrow_mut().dialog_toggle_tasks.remove(&wrapper.as_object().unwrap());
+    let old = arg_str(realm, args, 1)?;
+    let new = arg_str(realm, args, 2)?;
+    crate::events::fire_dialog_toggle(realm, node, "toggle", &old, &new, false);
+    Ok(Value::Undefined)
+}
+
+fn fire_dialog_close(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(node) = node_of(realm, &arg(args, 0)) {
+        crate::events::dispatch(realm, TargetKey::Node(node), "close", crate::EventInit::simple(false, false), true);
+    }
     Ok(Value::Undefined)
 }
 

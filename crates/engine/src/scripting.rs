@@ -1483,6 +1483,20 @@ impl Engine {
         self.settle(page, false)
     }
 
+    pub(crate) fn close_request(&self, page: &mut Page, dialog: Option<NodeId>) -> Option<ScriptOutcome> {
+        let mut host = page.script.host.take()?;
+        let handled = {
+            let mut env = EngineEnv { engine: self, page };
+            host.realm().begin_task();
+            let handled = host.close_request(&mut env, dialog);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+            handled
+        };
+        page.script.host = Some(host);
+        handled.then(|| self.settle(page, false))
+    }
+
     /// Navigate an existing document to a fragment without replacing DOM,
     /// realm, child contexts or service-worker client. The embedder chooses
     /// history push/traversal; this method refuses a different resource URL.

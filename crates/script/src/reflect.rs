@@ -68,6 +68,7 @@ pub(crate) enum Reflect {
     MeterValue,
     /// The IDL value for an autofill token list on a control.
     Autocomplete,
+    DialogClosedBy,
     /// A URL resolved against the document base.
     Url,
     /// Like `Url`, but the document URL when absent or empty (`formAction`).
@@ -290,6 +291,7 @@ fn reflect_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
                 && crate::element::get_attribute(n, "type").is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"));
             Value::str(&autocomplete_value(raw.as_deref().unwrap_or_default(), hidden))
         }
+        Reflect::DialogClosedBy => Value::str(with_doc(n.doc, |doc| doc.dialog_closed_by(n.node))),
         Reflect::Url => url_value(raw),
         Reflect::UrlOrDocument => match raw {
             Some(r) if !r.is_empty() => url_value(Some(r)),
@@ -542,6 +544,7 @@ pub(crate) fn install(realm: &mut Realm) {
     def("HTMLSelectElement", "size", "size", Reflect::ULong(0));
     def("HTMLProgressElement", "max", "max", Reflect::PosDouble(1.0));
     def("HTMLProgressElement", "value", "value", Reflect::ProgressValue);
+    def("HTMLDialogElement", "closedBy", "closedby", Reflect::DialogClosedBy);
     for attr in ["min", "max", "value", "low", "high", "optimum"] {
         def("HTMLMeterElement", attr, attr, Reflect::MeterValue);
     }

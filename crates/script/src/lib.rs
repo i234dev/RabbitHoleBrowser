@@ -351,6 +351,9 @@ impl ScriptHost {
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),
             constructing_form_data: Default::default(),
+            dialog_transitions: Default::default(),
+            dialog_close_requests: Default::default(),
+            dialog_toggle_tasks: Default::default(),
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
             listeners: HashMap::default(),
             listener_counts: HashMap::default(),
@@ -623,6 +626,21 @@ impl ScriptHost {
             events::submit_from_activation(realm, NodeRef::main(form), submitter);
             shadow::flush(realm);
         });
+    }
+
+    pub fn close_request(&mut self, env: &mut dyn HostEnv, dialog: Option<NodeId>) -> bool {
+        self.enter(env, |realm| {
+            if let Some(dialog) = dialog {
+                let _ = element::request_dialog_close(realm, NodeRef::main(dialog), None);
+                shadow::flush(realm);
+                return true;
+            }
+            let callback = state().borrow().factories.get("closeWatcherRequest").cloned();
+            let Some(callback) = callback else { return false };
+            let result = host::call_logged(realm, &callback, Value::Undefined, &[], "close request");
+            shadow::flush(realm);
+            realm.to_boolean(&result)
+        })
     }
 
     pub fn popover_action(&mut self, env: &mut dyn HostEnv, target: NodeId, dismiss: bool) -> bool {

@@ -1067,10 +1067,7 @@
   if (g.HTMLSelectedContentElement) void 0;
   if (g.HTMLDialogElement) {
     acc(g.HTMLDialogElement, 'returnValue', function () { return this[SRV] || ''; }, function (v) { this[SRV] = String(v); });
-    acc(g.HTMLDialogElement, 'closedBy', function () { const v = (this.getAttribute('closedby') || '').toLowerCase(); return ['any', 'closerequest', 'none'].includes(v) ? v : 'auto'; }, function (v) { this.setAttribute('closedby', v); });
-    method(g.HTMLDialogElement, 'requestClose', function (rv) { if (!this.open) return; if (this.dispatchEvent(new Event('cancel', { cancelable: true }))) this.close(rv); });
-    const close = g.HTMLDialogElement.prototype.close;
-    method(g.HTMLDialogElement, 'close', function (rv) { if (rv !== undefined) this.returnValue = rv; if (this.open) close.call(this); }, true);
+    N.setFactory('dialogReturnValue', (dialog, value) => { dialog[SRV] = value; });
   }
   if (g.HTMLDetailsElement) acc(g.HTMLDetailsElement, 'name', function () { return this.getAttribute('name') || ''; }, function (v) { this.setAttribute('name', v); });
 
