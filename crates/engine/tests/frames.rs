@@ -187,11 +187,13 @@ fn reloading_a_hidden_lazy_frame_preserves_its_deferred_navigation() {
     let reveal = eval(&e, &mut page, r#"
         var framesToReveal = document.querySelectorAll('iframe');
         framesToReveal[0].contentWindow.location.reload();
-        var result = framesToReveal[1].contentWindow.navigation.reload();
+        var target = framesToReveal[1].contentWindow;
+        var PromiseCtor = target.Promise;
+        var result = target.navigation.reload();
         var blank = Array.from(framesToReveal, f => f.contentWindow.location.href).join();
         framesToReveal[0].hidden = false;
         framesToReveal[1].hidden = false;
-        [blank, result.committed instanceof Promise, result.finished instanceof Promise].join();
+        [blank, result.committed instanceof PromiseCtor, result.finished instanceof PromiseCtor].join();
     "#);
     assert_eq!(reveal, "about:blank,about:blank,true,true");
     settle(&e, &mut page);
