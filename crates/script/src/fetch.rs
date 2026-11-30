@@ -908,6 +908,7 @@ fn status_text(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
         304 => "Not Modified",
@@ -1876,10 +1877,7 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
 /// Perform a request through the environment synchronously.
 pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<rabbithole_net::Response, String> {
     if url.starts_with("blob:") {
-        return match (method, blob_url_response(url)) {
-            ("GET", Some(r)) => Ok(r),
-            _ => Err(format!("Failed to fetch: {url}")),
-        };
+        return blob_url_request(url, method, headers);
     }
     // Fetch-standard semantics (CORS, credentials, opaque responses) are
     // applied by the network layer for requests with a mode.
@@ -2027,7 +2025,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             return Ok(Value::Object(p));
         }
     }
-    let result = if url.starts_with("blob:") { do_fetch(&url, &method, &headers, body.as_deref().unwrap_or_default()) } else { with_env(|env| env.fetch(request)) };
+    let result = if url.starts_with("blob:") { blob_url_request(&url, &request.method, &request.headers) } else { with_env(|env| env.fetch(request)) };
     match result {
         Ok(resp) => {
             let value = reply_object(realm, resp.into());
@@ -2555,15 +2553,65 @@ fn url_revoke_object_url(realm: &mut Realm, _this: Value, args: &[Value]) -> JsR
 pub(crate) fn blob_url_response(url: &str) -> Option<rabbithole_net::Response> {
     let key = url.split('#').next().unwrap_or(url);
     let (bytes, ty) = state().borrow().blob_urls.get(key).cloned()?;
+    let ty = rabbithole_net::mime::from_content_type_headers(std::iter::once(ty.as_str()));
     let u = Url::parse_absolute(url).or_else(|| Url::parse_absolute("about:blank"))?;
+    let (content_type, charset) = rabbithole_net::parse_content_type(&ty);
     Some(rabbithole_net::Response {
         url: u,
         status: 200,
-        content_type: ty.clone(),
-        charset: None,
+        content_type,
+        charset,
         headers: vec![("content-type".into(), ty), ("content-length".into(), bytes.len().to_string())],
         body: bytes,
     })
+}
+
+fn blob_url_request(url: &str, method: &str, headers: &[(String, String)]) -> Result<rabbithole_net::Response, String> {
+    if method != "GET" {
+        return Err("Only GET can read a blob URL".into());
+    }
+    let mut response = blob_url_response(url).ok_or("Unknown blob URL")?;
+    let mut ranges = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("range"));
+    let Some((_, value)) = ranges.next() else { return Ok(response) };
+    if ranges.next().is_some() {
+        return Err("A blob URL accepts only one byte range".into());
+    }
+    let length = response.body.len();
+    let (start, end) = parse_blob_byte_range(value, length).ok_or("Invalid blob byte range")?;
+    let range_length = end - start + 1;
+    response.body.copy_within(start..=end, 0);
+    response.body.truncate(range_length);
+    response.status = 206;
+    response.headers.retain(|(name, _)| name != "content-length");
+    response.headers.push(("content-length".into(), range_length.to_string()));
+    response.headers.push(("content-range".into(), format!("bytes {start}-{end}/{length}")));
+    Ok(response)
+}
+
+fn parse_blob_byte_range(value: &str, length: usize) -> Option<(usize, usize)> {
+    let (unit, numbers) = value.split_once('=')?;
+    if length == 0 || unit.trim_matches([' ', '\t']) != "bytes" {
+        return None;
+    }
+    let (first, last) = numbers.split_once('-')?;
+    let position = |value: &str| -> Option<Option<usize>> {
+        let value = value.trim_matches([' ', '\t']);
+        if value.is_empty() {
+            return Some(None);
+        }
+        value.bytes().try_fold(0usize, |number, digit| {
+            digit.is_ascii_digit().then(|| number.saturating_mul(10).saturating_add(usize::from(digit - b'0')))
+        }).map(Some)
+    };
+    let final_index = length - 1;
+    match (position(first)?, position(last)?) {
+        (Some(start), end) => {
+            let end = end.unwrap_or(final_index).min(final_index);
+            (start <= end).then_some((start, end))
+        }
+        (None, Some(suffix)) if suffix != 0 => Some((length.saturating_sub(suffix), final_index)),
+        _ => None,
+    }
 }
 
 // -------------------------------------------------------- TextEncoder/Decoder
@@ -3084,10 +3132,7 @@ fn xhr_request(realm: &Realm, o: ObjectId, body: Option<&[u8]>) -> Result<Reques
 
 fn xhr_perform(request: Request) -> Result<rabbithole_net::Response, String> {
     if request.url.scheme == "blob" {
-        if request.method != "GET" {
-            return Err("Only GET can read a blob URL".into());
-        }
-        return blob_url_response(&request.url.to_string()).ok_or_else(|| "Unknown blob URL".into());
+        return blob_url_request(&request.url.to_string(), &request.method, &request.headers);
     }
     with_env(|env| env.fetch(request))
 }
