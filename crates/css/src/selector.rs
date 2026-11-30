@@ -210,6 +210,8 @@ pub enum PseudoElement {
     SpellingError,
     GrammarError,
     TargetText,
+    /// Anonymous details summary box, with no author-facing selector.
+    DetailsSummary,
 }
 
 static HIGHLIGHT_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

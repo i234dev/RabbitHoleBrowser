@@ -2079,6 +2079,18 @@ impl Document {
         if zero { 0 } else { -1 }
     }
 
+    /// The authored summary that labels an HTML details disclosure, if any.
+    pub fn first_details_summary(&self, id: NodeId) -> Option<NodeId> {
+        self.child_elements(id).find(|&child| {
+            self.element(child).is_some_and(|e| e.ns == Namespace::Html && e.tag == "summary")
+        })
+    }
+
+    pub fn has_default_details_summary(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|e| e.ns == Namespace::Html && e.tag == "details")
+            && self.shadow_root(id).is_none() && self.first_details_summary(id).is_none()
+    }
+
     pub fn tag(&self, id: NodeId) -> Option<&str> {
         self.element(id).map(|e| e.tag.as_str())
     }

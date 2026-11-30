@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::background::{self, box_radii, BoxGeometry};
 use crate::tree::{BoxKind, DecorationInfo, Flow, Formatting, Fragment, FragmentKind, LayoutBox, LayoutTree, TablePaint};
 use crate::LayoutContext;
+use rabbithole_css::PseudoElement;
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{Color, FillRule, FontId, Image, Matrix, Paint, PathSeg, Point, Radii, Rect};
 use rabbithole_style::{BorderStyle, Display, ObjectFit, PointerEvents, Shadow, TextDecorationStyle, Visibility};
@@ -404,6 +405,8 @@ pub struct HitList {
     pub entries: Vec<HitEntry>,
     /// Flattened `clip-path` shapes of [`HitScope::Shape`] scopes.
     pub shapes: Vec<(rabbithole_gfx::path::Polylines, FillRule)>,
+    /// Paint-order entries for anonymous summaries, which hit their details host.
+    details_summaries: Vec<usize>,
 }
 
 impl HitList {
@@ -434,6 +437,24 @@ impl HitList {
             }
         }
         out
+    }
+
+    /// Whether a hit on this details host came from its anonymous summary.
+    pub fn hits_details_summary(&self, host: NodeId, vx: f32, vy: f32, page_scroll: (f32, f32)) -> bool {
+        if self.details_summaries.is_empty() {
+            return false;
+        }
+        let doc = (vx + page_scroll.0, vy + page_scroll.1);
+        let mut memo = vec![None; self.scopes.len()];
+        self.entries.iter().enumerate().rev().filter(|(_, entry)| entry.node == host)
+            .find(|(_, entry)| {
+                let point = match entry.scope {
+                    None => Some(doc),
+                    Some(scope) => self.scope_point(scope, doc, (vx, vy), &mut memo),
+                };
+                point.is_some_and(|(x, y)| entry.rect.contains(x, y))
+            })
+            .is_some_and(|(index, _)| self.details_summaries.binary_search(&index).is_ok())
     }
 
     fn scope_point(&self, s: u32, doc: (f32, f32), view: (f32, f32), memo: &mut Vec<Option<Option<(f32, f32)>>>) -> Option<(f32, f32)> {
@@ -734,6 +755,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if rect.w > 0.0 && rect.h > 0.0 {
                 self.hits.entries.push(HitEntry { rect, node, scope: self.scope });
             }
+        }
+    }
+
+    fn record_box_hit(&mut self, rect: Rect, b: &LayoutBox) {
+        let entry = self.hits.entries.len();
+        self.record_hit(rect, b.node);
+        if b.pseudo == Some(PseudoElement::DetailsSummary) && self.hits.entries.len() != entry {
+            self.hits.details_summaries.push(entry);
         }
     }
 
@@ -1778,8 +1807,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn text_mask_items(&mut self, b: &'t LayoutBox) -> Vec<DisplayItem> {
         let start = self.list.items.len();
         let (hits, scopes, scope) = (self.hits.entries.len(), self.hits.scopes.len(), self.scope);
+        let summaries = self.hits.details_summaries.len();
         self.paint_phase(b, Phase::Content);
         self.hits.entries.truncate(hits);
+        self.hits.details_summaries.truncate(summaries);
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
         self.list
@@ -1942,7 +1973,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     self.record_inline_shadow_hosts(piece.rect, node, &[]);
                 }
                 if b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
-                    self.record_hit(piece.rect, b.node);
+                    self.record_box_hit(piece.rect, b);
                 }
                 if b.style.visibility == Visibility::Hidden || !self.visible(&piece.rect) {
                     continue;
@@ -1966,7 +1997,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
         }
         if !pieced && b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
-            self.record_hit(b.rect, b.node);
+            self.record_box_hit(b.rect, b);
         }
         let style = &b.style;
         let rect = self.piece_geom.map_or(b.rect, |g| g.0);
