@@ -46,6 +46,8 @@ pub struct PointerState {
     /// Element of the last press: keyboard scrolling starts there when
     /// nothing is focused (browsers' "scroll target").
     pub scroll_target: Option<NodeId>,
+    /// Where the next Tab search starts after a non-focusable click.
+    pub(crate) sequential_focus_start: Option<NodeId>,
     /// Target and button of the press in progress.
     pub down: Option<(NodeId, u8)>,
     /// The open popover related to the initial press (None for an outside press).
@@ -367,6 +369,9 @@ impl Page {
 
     /// The next or previous candidate in the current page's focus order.
     pub fn next_sequential_focus(&self, current: Option<NodeId>, forward: bool) -> Option<NodeId> {
+        let current = current.or_else(|| self.pointer.sequential_focus_start.filter(|&node| {
+            node < self.doc.node_count() && self.doc.is_connected(node)
+        }));
         let candidates = self.sequential_focus_order();
         let position = current.and_then(|node| candidates.iter().position(|&n| n == node));
         if position.is_none() {
@@ -792,6 +797,7 @@ impl Engine {
                 let focus = page.click_focus_target(target);
                 out.merge(self.focus_element(page, focus));
                 if out.navigation.is_none() && document.is_for(&page.doc) && page.doc.is_connected(target) {
+                    page.pointer.sequential_focus_start = page.state.focused.is_none().then_some(target);
                     self.begin_pointer_selection(page, (x, y), target, m.shift, count, &mut out);
                 }
             }
