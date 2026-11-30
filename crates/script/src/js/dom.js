@@ -106,7 +106,11 @@
   acc(AttrC, 'ownerElement', function () { const s = attrState(this); return s.el && s.el.hasAttribute(s.name) ? s.el : null; }, undefined, true);
   acc(AttrC, 'specified', function () { return true; }, undefined, true);
   acc(AttrC, 'nodeType', function () { return 2; }, undefined, true);
-  acc(AttrC, 'parentNode', function () { return null; }, undefined, true);
+  // An attribute is its own tree root even when it has an owner element.
+  for (const key of ['parentNode', 'parentElement', 'firstChild', 'lastChild', 'previousSibling', 'nextSibling']) {
+    acc(AttrC, key, function () { return null; }, undefined, true);
+  }
+  acc(AttrC, 'isConnected', function () { return false; }, undefined, true);
   acc(AttrC, 'childNodes', function () { return Object.setPrototypeOf([], g.NodeList.prototype); }, undefined, true);
   acc(AttrC, 'ownerDocument', function () {
     const s = attrState(this);
@@ -508,9 +512,7 @@
       for (const n of partiallyContained(this)) if (n.nodeType !== 3 && n.nodeType !== 4) throw domError("Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.", 'InvalidStateError');
       if ([9, 10, 11].includes(newParent.nodeType)) throw domError("Failed to execute 'surroundContents' on 'Range': The node provided is of invalid type.", 'InvalidNodeTypeError');
       const frag = this.extractContents();
-      if (!(newParent instanceof AttrC)) {
-        while (newParent.firstChild) newParent.firstChild.remove();
-      }
+      while (newParent.firstChild) newParent.firstChild.remove();
       this.insertNode(newParent);
       newParent.appendChild(frag);
       this.selectNode(newParent);
