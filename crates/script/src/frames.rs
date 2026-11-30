@@ -62,7 +62,7 @@ pub(crate) fn install(realm: &mut Realm) {
 /// The document of frame `id` as a node of this realm (same-origin
 /// frames), or null.
 pub(crate) fn frame_document_value(realm: &mut Realm, id: u64) -> Value {
-    if id >= crate::host::FRAME_DOC as u64 || with_env(|env| env.frame_document(id).is_none()) {
+    if id >= crate::host::FRAME_DOC as u64 || with_env(|env| !env.frame_exists(id) || env.frame_document(id).is_none()) {
         return Value::Null;
     }
     crate::host::wrap(realm, crate::host::NodeRef { doc: crate::host::FRAME_DOC | id as u32, node: rabbithole_dom::Document::ROOT })

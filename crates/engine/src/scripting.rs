@@ -824,6 +824,9 @@ impl HostEnv for EngineEnv<'_> {
             anc.script.dom_dirty = true;
             return Some(&mut anc.doc);
         }
+        if !self.engine.frames.borrow().exists(id) {
+            return self.page.frames.retired_document(id, &origin);
+        }
         let child = crate::frames::find_frame_page_mut(self.page, id)?;
         if crate::frames::page_origin(child) != origin {
             return None;
