@@ -11,6 +11,9 @@ use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
+#[path = "frames/focus_transfer.rs"]
+mod focus_transfer;
+
 fn engine() -> Engine {
     let mut e = Engine::new_bundled_fonts_only();
     e.scripting = true;
