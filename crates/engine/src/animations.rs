@@ -1619,6 +1619,7 @@ struct Animation {
     id: u64,
     node: NodeId,
     name: String,
+    name_scope: Option<NodeId>,
     frames: Vec<Keyframe>,
     animates_transform: bool,
     clock: Clock,
@@ -1974,13 +1975,14 @@ impl Engine {
             if running || (old_names.contains(&spec.name.as_str()) && before.is_some() && page.anim.base.contains_key(&node)) {
                 continue;
             }
-            let Some(raw) = page.styles.keyframes.get(&spec.name).cloned() else { continue };
+            let name_scope = page.doc.containing_shadow_root(node);
+            let Some((_definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
             let parent = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
             let viewport = (page.viewport.width, page.viewport.height);
             let root_fs = page.styles.root_font_size;
             let mut frames: Vec<Keyframe> = Vec::new();
             let mut animates_transform = false;
-            for (offsets, decls) in &raw {
+            for (offsets, decls) in raw {
                 let styled = rabbithole_style::cascade::apply_over(after, &parent, decls, root_fs, viewport);
                 let declared: Vec<Prop> = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).collect();
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
@@ -2002,6 +2004,7 @@ impl Engine {
                 id: page.anim.next_id,
                 node,
                 name: spec.name.clone(),
+                name_scope,
                 frames,
                 animates_transform,
                 clock,
@@ -2269,9 +2272,8 @@ impl Engine {
         if let Some(a) = page.anim.animations.iter().find(|a| a.id == id) {
             let keyframes = page
                 .styles
-                .keyframes
-                .get(&a.name)
-                .map(|raw| {
+                .keyframes_for(&page.doc, a.name_scope, &a.name)
+                .map(|(_, raw)| {
                     let mut out: Vec<(f64, Vec<rabbithole_css::Declaration>)> = Vec::new();
                     for (offsets, decls) in raw {
                         for o in offsets {

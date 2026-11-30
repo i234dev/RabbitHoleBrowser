@@ -1452,10 +1452,10 @@ impl StyleEngine {
         tree.keyframes.clear();
         tree.position_tries.clear();
         for sheet in author {
+            let scopes = if sheet.shadow_scopes.is_empty() { &[Document::ROOT][..] } else { &sheet.shadow_scopes };
             let mut tries = Vec::new();
             sheet.position_tries(&self.env, &mut tries);
             for (name, declarations) in tries {
-                let scopes = if sheet.shadow_scopes.is_empty() { &[Document::ROOT][..] } else { &sheet.shadow_scopes };
                 for scope in scopes {
                     tree.position_tries.entry(*scope).or_default().insert(name.into(), declarations.to_vec());
                 }
@@ -1463,10 +1463,10 @@ impl StyleEngine {
             let mut kf = Vec::new();
             sheet.keyframes(&mut kf);
             for (name, frames) in kf {
-                tree.keyframes.insert(
-                    name.to_string(),
-                    frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect(),
-                );
+                let frames: Rc<[_]> = frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect();
+                for scope in scopes {
+                    tree.keyframes.entry(*scope).or_default().insert(name.into(), frames.clone());
+                }
             }
         }
         self.aux_dirty = false;
