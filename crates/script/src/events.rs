@@ -697,12 +697,12 @@ ev_getter!(ev_cancel_bubble, propagation_stopped, |b: &bool| Value::Bool(*b));
 
 /// Shared-frame dispatch stores the Window that owns the listeners. A
 /// different realm observes that frame through its stable WindowProxy.
-fn expose_event_target(realm: &mut Realm, value: Value) -> JsResult<Value> {
+fn expose_event_target(realm: &mut Realm, value: Value, observer: Option<u16>) -> JsResult<Value> {
     let Some(id) = value.as_object() else { return Ok(value) };
     if !crate::agent::multi_realm(realm) || realm.heap.try_get(id).and_then(|object| object.class_name()) != Some("Window") {
         return Ok(value);
     }
-    let caller = realm.frame_realm(0).unwrap_or(realm.current_realm);
+    let caller = observer.unwrap_or_else(|| realm.frame_realm(0).unwrap_or(realm.current_realm));
     let source = crate::agent::table(realm).and_then(|table| {
         table.entries.iter().enumerate().find_map(|(index, entry)| {
             let entry = entry.as_ref()?;
@@ -722,12 +722,12 @@ fn expose_event_target(realm: &mut Realm, value: Value) -> JsResult<Value> {
 
 fn ev_target(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let value = event_data(realm, &this)?.target.clone();
-    expose_event_target(realm, value)
+    expose_event_target(realm, value, None)
 }
 
 fn ev_current_target(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let value = event_data(realm, &this)?.current_target.clone();
-    expose_event_target(realm, value)
+    expose_event_target(realm, value, None)
 }
 
 fn ev_focus_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -736,7 +736,7 @@ fn ev_focus_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         let id = this.as_object()?;
         realm.obj(id).props.get(&PropertyKey::Symbol(slot)).map(|view| view.value.clone())
     }).unwrap_or(Value::Null);
-    expose_event_target(realm, value)
+    expose_event_target(realm, value, None)
 }
 
 fn ev_return_value(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -849,7 +849,7 @@ fn ev_composed_path(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
         max = max.min(cur);
     }
     if crate::agent::multi_realm(realm) {
-        out = out.into_iter().map(|value| expose_event_target(realm, value)).collect::<JsResult<Vec<_>>>()?;
+        out = out.into_iter().map(|value| expose_event_target(realm, value, None)).collect::<JsResult<Vec<_>>>()?;
     }
     Ok(realm.new_array_value(out))
 }
@@ -1774,6 +1774,22 @@ fn with_window_event<R>(realm: &mut Realm, eid: ObjectId, in_shadow_tree: bool, 
     result
 }
 
+fn call_event_function(realm: &mut Realm, entry: &EventPathEntry, function: Value, arguments: &[Value]) -> JsResult<Value> {
+    let current = entry.invocation_target.clone();
+    if entry.key == TargetKey::Window && crate::agent::multi_realm(realm) {
+        let id = function.as_object().expect("callable event callback");
+        let observer = realm.function_realm(id).unwrap_or(realm.current_realm);
+        if observer != realm.current_realm {
+            // A once listener may already have been removed before resolving
+            // the WindowProxy, which can run JavaScript.
+            let _callback_root = realm.root_object(id);
+            let current = expose_event_target(realm, current, Some(observer))?;
+            return realm.call(function, current, arguments);
+        }
+    }
+    realm.call(function, current, arguments)
+}
+
 fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, checkpoint: bool) -> bool {
     let key = entry.key;
     let current = &entry.invocation_target;
@@ -1793,7 +1809,7 @@ fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, 
     };
     let special_error = fields.is_some();
     with_window_event(realm, eid, entry.in_shadow_tree, |realm| {
-        match realm.call(h, current.clone(), fields.as_deref().unwrap_or(&[ev])) {
+        match call_event_function(realm, entry, h, fields.as_deref().unwrap_or(&[ev])) {
             Ok(v) => {
                 if matches!(v.v(), V::Bool(cancel) if cancel == special_error) && ty != "mouseover" {
                     if let Some(d) = realm.host_data_mut::<EventData>(eid) {
@@ -1817,7 +1833,6 @@ fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, 
 /// Returns whether any ran.
 fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, capture: bool, checkpoint: bool) -> bool {
     let key = entry.key;
-    let current = &entry.invocation_target;
     let mut ran = false;
     let ev = Value::Object(eid);
     let snapshot: Vec<Listener> = {
@@ -1866,7 +1881,7 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
         realm.begin_task();
         with_window_event(realm, eid, entry.in_shadow_tree, |realm| {
             let r = if realm.is_callable(&cb) {
-                realm.call(cb, current.clone(), &[ev.clone()])
+                call_event_function(realm, entry, cb, &[ev.clone()])
             } else {
                 match realm.get_str(cb.clone(), "handleEvent") {
                     Ok(h) if realm.is_callable(&h) => realm.call(h, cb, &[ev.clone()]),
