@@ -1297,329 +1297,38 @@ impl<'a> Layouter<'a> {
             return;
         }
         let cell_styles: Vec<Rc<ComputedStyle>> = g.cells.iter().map(|c| orig(cell_ref(table, c))).collect();
-        let row_styles: Vec<Rc<ComputedStyle>> = g.rows.iter().map(|p| orig(row_ref(table, *p))).collect();
-        let group_style = |r: usize| -> Option<Rc<ComputedStyle>> { g.row_group[r].map(|i| orig(&table.children[i])) };
-        // Candidate border: (width, style, color, origin rank).
-        type Cand = (f32, BorderStyle, Color, u8);
-        fn side(s: &ComputedStyle, k: usize, rank: u8) -> Cand {
-            let (w, st, c) = match k {
-                0 => (s.border_width.top, s.border_style.top, s.border_color.top),
-                1 => (s.border_width.right, s.border_style.right, s.border_color.right),
-                2 => (s.border_width.bottom, s.border_style.bottom, s.border_color.bottom),
-                _ => (s.border_width.left, s.border_style.left, s.border_color.left),
-            };
-            (if st.is_visible() { w } else { 0.0 }, st, c, rank)
-        }
-        fn style_rank(s: BorderStyle) -> u8 {
-            match s {
-                BorderStyle::Double => 6,
-                BorderStyle::Solid => 5,
-                BorderStyle::Dashed => 4,
-                BorderStyle::Dotted => 3,
-                BorderStyle::Ridge => 2,
-                BorderStyle::Groove => 1,
-                BorderStyle::None | BorderStyle::Hidden => 0,
-            }
-        }
-        fn better(a: Cand, b: Cand) -> Cand {
-            // `hidden` suppresses every other border (CSS 2.1 §17.6.2.1).
-            if a.1 == BorderStyle::Hidden {
-                return a;
-            }
-            if b.1 == BorderStyle::Hidden {
-                return b;
-            }
-            let ka = (a.0, style_rank(a.1), a.3);
-            let kb = (b.0, style_rank(b.1), b.3);
-            if kb.0 > ka.0 || (kb.0 == ka.0 && (kb.1 > ka.1 || (kb.1 == ka.1 && kb.2 > ka.2))) {
-                b
-            } else {
-                a
-            }
-        }
-        // Two cells' borders differing only in colour: the one nearer the
-        // start (left in ltr, right in rtl: the previous column) and the
-        // top wins (CSS 2.1 §17.6.2.1, rule 5).
-        fn earlier_wins(own: Cand, earlier: Cand) -> Cand {
-            let b = better(own, earlier);
-            if b.1 != BorderStyle::Hidden && own.1 != BorderStyle::Hidden && b == own && own.0 == earlier.0 && style_rank(own.1) == style_rank(earlier.1) && own.3 == earlier.3 {
-                earlier
-            } else {
-                b
-            }
-        }
-        const CELL: u8 = 6;
-        const ROW: u8 = 5;
-        const GROUP: u8 = 4;
-        const COL: u8 = 3;
-        const COLGROUP: u8 = 2;
-        const TABLE: u8 = 1;
-        // Column and column-group styles per column (their boxes carry no
-        // borders: read them from the cascade).
-        let mut col_style: Vec<Option<Rc<ComputedStyle>>> = vec![None; ncols];
-        let mut colgroup: Vec<Option<(usize, Rc<ComputedStyle>)>> = vec![None; ncols];
-        for x in &g.col_boxes {
-            let bx = match x.path.1 {
-                Some(j) => &table.children[x.path.0].children[j],
-                None => &table.children[x.path.0],
-            };
-            let st = orig(bx);
-            let is_group = x.path.1.is_none() && bx.style.display == Display::TableColumnGroup;
-            for k in x.first..(x.first + x.span).min(ncols) {
-                if is_group {
-                    colgroup[k] = Some((x.path.0, st.clone()));
-                } else {
-                    col_style[k] = Some(st.clone());
-                }
-            }
-        }
-        let has_cols = !g.col_boxes.is_empty();
-        let group_id = |k: usize| colgroup[k].as_ref().map(|(i, _)| *i);
-        let col_side = |cand: Cand, k: usize, sd: usize| -> Cand {
-            let mut cand = cand;
-            if let Some(cs) = &col_style[k] {
-                cand = better(cand, side(cs, sd, COL));
-            }
-            cand
-        };
-        let group_side = |cand: Cand, k: usize, sd: usize| -> Cand {
-            match &colgroup[k] {
-                Some((_, gs)) => better(cand, side(gs, sd, COLGROUP)),
-                None => cand,
-            }
-        };
-        let mut new_cells: Vec<[Cand; 4]> = Vec::with_capacity(g.cells.len());
-        for (i, c) in g.cells.iter().enumerate() {
-            let s = &cell_styles[i];
-            let last_row = c.row + c.rowspan - 1;
-            let last_col = c.col + c.colspan - 1;
-            // Top.
-            let mut top = side(s, 0, CELL);
-            top = better(top, side(&row_styles[c.row], 0, ROW));
-            if c.row > 0 {
-                if let Some(j) = g.slots[c.row - 1][c.col] {
-                    top = earlier_wins(top, side(&cell_styles[j], 2, CELL));
-                }
-                top = better(top, side(&row_styles[c.row - 1], 2, ROW));
-            }
-            if c.row == 0 || g.row_group[c.row - 1] != g.row_group[c.row] {
-                if let Some(gs) = group_style(c.row) {
-                    top = better(top, side(&gs, 0, GROUP));
-                }
-                if c.row > 0 {
-                    if let Some(gs) = group_style(c.row - 1) {
-                        top = better(top, side(&gs, 2, GROUP));
-                    }
-                }
-            }
-            if c.row == 0 {
-                if has_cols {
-                    for k in c.col..=last_col.min(ncols - 1) {
-                        top = group_side(col_side(top, k, 0), k, 0);
-                    }
-                }
-                top = better(top, side(&tstyle, 0, TABLE));
-            }
-            // Bottom.
-            let mut bottom = side(s, 2, CELL);
-            bottom = better(bottom, side(&row_styles[last_row], 2, ROW));
-            if last_row + 1 < nrows {
-                if let Some(j) = g.slots[last_row + 1][c.col] {
-                    bottom = better(bottom, side(&cell_styles[j], 0, CELL));
-                }
-                bottom = better(bottom, side(&row_styles[last_row + 1], 0, ROW));
-            }
-            if last_row + 1 == nrows || g.row_group[last_row + 1] != g.row_group[last_row] {
-                if let Some(gs) = group_style(last_row) {
-                    bottom = better(bottom, side(&gs, 2, GROUP));
-                }
-                if last_row + 1 < nrows {
-                    if let Some(gs) = group_style(last_row + 1) {
-                        bottom = better(bottom, side(&gs, 0, GROUP));
-                    }
-                }
-            }
-            if last_row + 1 == nrows {
-                if has_cols {
-                    for k in c.col..=last_col.min(ncols - 1) {
-                        bottom = group_side(col_side(bottom, k, 2), k, 2);
-                    }
-                }
-                bottom = better(bottom, side(&tstyle, 2, TABLE));
-            }
-            // Left.
-            let mut left = side(s, 3, CELL);
-            if has_cols && c.col < ncols {
-                left = col_side(left, c.col, 3);
-                if c.col > 0 {
-                    left = col_side(left, c.col - 1, 1);
-                }
-                if c.col == 0 || group_id(c.col - 1) != group_id(c.col) {
-                    left = group_side(left, c.col, 3);
-                    if c.col > 0 {
-                        left = group_side(left, c.col - 1, 1);
-                    }
-                }
-            }
-            if c.col > 0 {
-                if let Some(j) = g.slots[c.row][c.col - 1] {
-                    left = earlier_wins(left, side(&cell_styles[j], 1, CELL));
-                }
-            } else {
-                left = better(left, side(&row_styles[c.row], 3, ROW));
-                if let Some(gs) = group_style(c.row) {
-                    left = better(left, side(&gs, 3, GROUP));
-                }
-                left = better(left, side(&tstyle, 3, TABLE));
-            }
-            // Right.
-            let mut right = side(s, 1, CELL);
-            if has_cols && last_col < ncols {
-                right = col_side(right, last_col, 1);
-                if last_col + 1 < ncols {
-                    right = col_side(right, last_col + 1, 3);
-                }
-                if last_col + 1 == ncols || group_id(last_col + 1) != group_id(last_col) {
-                    right = group_side(right, last_col, 1);
-                    if last_col + 1 < ncols {
-                        right = group_side(right, last_col + 1, 3);
-                    }
-                }
-            }
-            if last_col + 1 < ncols {
-                if let Some(j) = g.slots[c.row][last_col + 1] {
-                    right = better(right, side(&cell_styles[j], 3, CELL));
-                }
-            } else {
-                right = better(right, side(&row_styles[c.row], 1, ROW));
-                if let Some(gs) = group_style(c.row) {
-                    right = better(right, side(&gs, 1, GROUP));
-                }
-                right = better(right, side(&tstyle, 1, TABLE));
-            }
-            new_cells.push([top, right, bottom, left]);
-        }
-        // Halves: the cell after a grid line (below / right) takes the
-        // larger half; at the table edge the cell takes the inner half.
-        let half_lo = |w: f32| (w / 2.0).floor();
-        let half_hi = |w: f32| w - (w / 2.0).floor();
-        let mut tb: [Cand; 4] = [(0.0, BorderStyle::None, Color::TRANSPARENT, 0); 4];
+        let new_cells = collapsed_border_winners(table, &g, &tstyle, &cell_styles, &orig);
+        // Table sizing uses the outer halves and cell sizing uses the
+        // inner halves. Additional segment painting is planned separately.
+        let mut tb: [BorderCandidate; 4] = [(0.0, BorderStyle::None, Color::TRANSPARENT, 0); 4];
         let mut tw = [0.0f32; 4];
         for (i, c) in g.cells.iter().enumerate() {
             let [top, right, bottom, left] = new_cells[i];
             let mut s = (*cell_styles[i]).clone();
             let last_col = c.col + c.colspan - 1;
             let last_row = c.row + c.rowspan - 1;
-            s.border_width = Edges { top: half_hi(top.0), right: half_lo(right.0), bottom: half_lo(bottom.0), left: half_hi(left.0) };
+            s.border_width = Edges { top: later_border_half(top.0), right: earlier_border_half(right.0), bottom: earlier_border_half(bottom.0), left: later_border_half(left.0) };
             s.border_style = Edges { top: top.1, right: right.1, bottom: bottom.1, left: left.1 };
             s.border_color = Edges { top: top.2, right: right.2, bottom: bottom.2, left: left.2 };
-            if c.row == 0 && half_lo(top.0) >= tw[0] {
-                tw[0] = half_lo(top.0);
+            if c.row == 0 && earlier_border_half(top.0) >= tw[0] {
+                tw[0] = earlier_border_half(top.0);
                 tb[0] = top;
             }
-            if last_col + 1 == ncols && half_hi(right.0) >= tw[1] {
-                tw[1] = half_hi(right.0);
+            if last_col + 1 == ncols && later_border_half(right.0) >= tw[1] {
+                tw[1] = later_border_half(right.0);
                 tb[1] = right;
             }
-            if last_row + 1 == nrows && half_hi(bottom.0) >= tw[2] {
-                tw[2] = half_hi(bottom.0);
+            if last_row + 1 == nrows && later_border_half(bottom.0) >= tw[2] {
+                tw[2] = later_border_half(bottom.0);
                 tb[2] = bottom;
             }
-            if c.col == 0 && half_lo(left.0) >= tw[3] {
-                tw[3] = half_lo(left.0);
+            if c.col == 0 && earlier_border_half(left.0) >= tw[3] {
+                tw[3] = earlier_border_half(left.0);
                 tb[3] = left;
             }
             cell_mut(table, c).style = Rc::new(s);
         }
-        // Sides along which the edge cells' outer halves differ (a border on
-        // some cells only, mixed styles or colors) are painted per cell; the
-        // table paints the uniform ones.
-        let mut edges: Vec<crate::tree::CollapsedEdge> = Vec::new();
-        let mut segmented = [false; 4];
-        for side in 0..4 {
-            let outer = |c: &Cand| if side == 0 || side == 3 { half_lo(c.0) } else { half_hi(c.0) };
-            let on_side = |c: &CellInfo| match side {
-                0 => c.row == 0,
-                1 => c.col + c.colspan == ncols,
-                2 => c.row + c.rowspan == nrows,
-                _ => c.col == 0,
-            };
-            let uniform = g.cells.iter().enumerate().filter(|(_, c)| on_side(c)).all(|(i, _)| {
-                let cand = new_cells[i][side];
-                let w = outer(&cand);
-                (w == tw[side] && cand.1 == tb[side].1 && cand.2 == tb[side].2) || (w <= 0.0 && tw[side] <= 0.0)
-            });
-            if uniform {
-                continue;
-            }
-            segmented[side] = true;
-            for (i, c) in g.cells.iter().enumerate().filter(|(_, c)| on_side(c)) {
-                let cand = new_cells[i][side];
-                let w = outer(&cand);
-                if w > 0.0 && cand.1.is_visible() {
-                    // At a break in the outer border, extend its band
-                    // across the full width of a matching perpendicular
-                    // border. The other half crosses into the next cell.
-                    let (start, end, limit, fixed, cross) = match side {
-                        0 => (c.col, c.col + c.colspan, ncols, 0, [3, 1]),
-                        1 => (c.row, c.row + c.rowspan, nrows, ncols - 1, [0, 2]),
-                        2 => (c.col, c.col + c.colspan, ncols, nrows - 1, [3, 1]),
-                        _ => (c.row, c.row + c.rowspan, nrows, 0, [0, 2]),
-                    };
-                    let joins = |slot: usize, cross_side: usize| {
-                        let neighbor = if side == 0 || side == 2 { g.slots[fixed][slot] } else { g.slots[slot][fixed] };
-                        let cross = new_cells[i][cross_side];
-                        if cross.1 == cand.1 && cross.2 == cand.2 && neighbor.is_none_or(|j| outer(&new_cells[j][side]) <= 0.0) {
-                            cross.0
-                        } else {
-                            0.0
-                        }
-                    };
-                    let before = if start > 0 { half_lo(joins(start - 1, cross[0])) } else { 0.0 };
-                    let after = if end < limit { half_hi(joins(end, cross[1])) } else { 0.0 };
-                    edges.push(crate::tree::CollapsedEdge {
-                        path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8, width: w, join: (before, after), gap_boundary: None, style: cand.1, color: cand.2,
-                    });
-                }
-            }
-        }
-        // An empty row has no cell to paint the other half of the border.
-        // Find contiguous vacant tracks once, including rows with no
-        // originating cells only if no earlier cell spans them.
-        let empty_row = |r: usize| row_ref(table, g.rows[r]).children.is_empty() && g.slots[r].iter().all(Option::is_none);
-        let mut gaps = Vec::new();
-        let mut r = 0;
-        while r < nrows {
-            if !empty_row(r) {
-                r += 1;
-                continue;
-            }
-            let start = r;
-            while r < nrows && empty_row(r) {
-                r += 1;
-            }
-            if gaps.is_empty() {
-                gaps.resize(nrows, None);
-            }
-            gaps[start..r].fill(Some((g.rows[start], g.rows[r - 1])));
-        }
-        if !gaps.is_empty() {
-            for (i, c) in g.cells.iter().enumerate() {
-                let above = c.row.checked_sub(1).and_then(|r| gaps[r]).map(|(first, _)| first);
-                let below = gaps.get(c.row + c.rowspan).copied().flatten().map(|(_, last)| last);
-                for (side, boundary) in [(0, above), (2, below)] {
-                    let Some(RowPath(group, row)) = boundary else { continue };
-                    let cand = new_cells[i][side];
-                    let width = if side == 0 { half_lo(cand.0) } else { half_hi(cand.0) };
-                    if width > 0.0 && cand.1.is_visible() {
-                        edges.push(crate::tree::CollapsedEdge {
-                            path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8,
-                            width, join: (0.0, 0.0), gap_boundary: Some((group, row)), style: cand.1, color: cand.2,
-                        });
-                    }
-                }
-            }
-        }
+        let (segmented, edges) = collapsed_border_segments(table, &g, &new_cells, tw, tb);
         table.table_paint = if edges.is_empty() && !segmented.iter().any(|s| *s) {
             None
         } else {
@@ -1633,6 +1342,336 @@ impl<'a> Layouter<'a> {
         ts.border_color = Edges { top: tb[0].2, right: tb[1].2, bottom: tb[2].2, left: tb[3].2 };
         table.style = Rc::new(ts);
     }
+}
+
+// Collapsed border candidate: width, style, color, and origin rank.
+type BorderCandidate = (f32, BorderStyle, Color, u8);
+
+/// Find the winners on the sides of each cell in this grid. Cell identities
+/// use tree paths independently of their track indices in the grid.
+fn collapsed_border_winners(
+    table: &LayoutBox,
+    g: &Grid,
+    tstyle: &ComputedStyle,
+    cell_styles: &[Rc<ComputedStyle>],
+    orig: &impl Fn(&LayoutBox) -> Rc<ComputedStyle>,
+) -> Vec<[BorderCandidate; 4]> {
+    let nrows = g.rows.len();
+    let ncols = g.ncols;
+    let row_styles: Vec<Rc<ComputedStyle>> = g.rows.iter().map(|p| orig(row_ref(table, *p))).collect();
+    let group_style = |r: usize| -> Option<Rc<ComputedStyle>> { g.row_group[r].map(|i| orig(&table.children[i])) };
+    fn side(s: &ComputedStyle, k: usize, rank: u8) -> BorderCandidate {
+        let (w, st, c) = match k {
+            0 => (s.border_width.top, s.border_style.top, s.border_color.top),
+            1 => (s.border_width.right, s.border_style.right, s.border_color.right),
+            2 => (s.border_width.bottom, s.border_style.bottom, s.border_color.bottom),
+            _ => (s.border_width.left, s.border_style.left, s.border_color.left),
+        };
+        (if st.is_visible() { w } else { 0.0 }, st, c, rank)
+    }
+    fn style_rank(s: BorderStyle) -> u8 {
+        match s {
+            BorderStyle::Double => 6,
+            BorderStyle::Solid => 5,
+            BorderStyle::Dashed => 4,
+            BorderStyle::Dotted => 3,
+            BorderStyle::Ridge => 2,
+            BorderStyle::Groove => 1,
+            BorderStyle::None | BorderStyle::Hidden => 0,
+        }
+    }
+    fn better(a: BorderCandidate, b: BorderCandidate) -> BorderCandidate {
+        // `hidden` suppresses every other border (CSS 2.1 §17.6.2.1).
+        if a.1 == BorderStyle::Hidden {
+            return a;
+        }
+        if b.1 == BorderStyle::Hidden {
+            return b;
+        }
+        let ka = (a.0, style_rank(a.1), a.3);
+        let kb = (b.0, style_rank(b.1), b.3);
+        if kb.0 > ka.0 || (kb.0 == ka.0 && (kb.1 > ka.1 || (kb.1 == ka.1 && kb.2 > ka.2))) {
+            b
+        } else {
+            a
+        }
+    }
+    // Two cells' borders differing only in colour: the one nearer the
+    // start (left in ltr, right in rtl: the previous column) and the
+    // top wins (CSS 2.1 §17.6.2.1, rule 5).
+    fn earlier_wins(own: BorderCandidate, earlier: BorderCandidate) -> BorderCandidate {
+        let b = better(own, earlier);
+        if b.1 != BorderStyle::Hidden && own.1 != BorderStyle::Hidden && b == own && own.0 == earlier.0 && style_rank(own.1) == style_rank(earlier.1) && own.3 == earlier.3 {
+            earlier
+        } else {
+            b
+        }
+    }
+    const CELL: u8 = 6;
+    const ROW: u8 = 5;
+    const GROUP: u8 = 4;
+    const COL: u8 = 3;
+    const COLGROUP: u8 = 2;
+    const TABLE: u8 = 1;
+    // Column and column-group styles per column (their boxes carry no
+    // borders: read them from the cascade).
+    let mut col_style: Vec<Option<Rc<ComputedStyle>>> = vec![None; ncols];
+    let mut colgroup: Vec<Option<(usize, Rc<ComputedStyle>)>> = vec![None; ncols];
+    for x in &g.col_boxes {
+        let bx = match x.path.1 {
+            Some(j) => &table.children[x.path.0].children[j],
+            None => &table.children[x.path.0],
+        };
+        let st = orig(bx);
+        let is_group = x.path.1.is_none() && bx.style.display == Display::TableColumnGroup;
+        for k in x.first..(x.first + x.span).min(ncols) {
+            if is_group {
+                colgroup[k] = Some((x.path.0, st.clone()));
+            } else {
+                col_style[k] = Some(st.clone());
+            }
+        }
+    }
+    let has_cols = !g.col_boxes.is_empty();
+    let group_id = |k: usize| colgroup[k].as_ref().map(|(i, _)| *i);
+    let col_side = |cand: BorderCandidate, k: usize, sd: usize| -> BorderCandidate {
+        let mut cand = cand;
+        if let Some(cs) = &col_style[k] {
+            cand = better(cand, side(cs, sd, COL));
+        }
+        cand
+    };
+    let group_side = |cand: BorderCandidate, k: usize, sd: usize| -> BorderCandidate {
+        match &colgroup[k] {
+            Some((_, gs)) => better(cand, side(gs, sd, COLGROUP)),
+            None => cand,
+        }
+    };
+    let mut new_cells: Vec<[BorderCandidate; 4]> = Vec::with_capacity(g.cells.len());
+    for (i, c) in g.cells.iter().enumerate() {
+        let s = &cell_styles[i];
+        let last_row = c.row + c.rowspan - 1;
+        let last_col = c.col + c.colspan - 1;
+        // Top.
+        let mut top = side(s, 0, CELL);
+        top = better(top, side(&row_styles[c.row], 0, ROW));
+        if c.row > 0 {
+            if let Some(j) = g.slots[c.row - 1][c.col] {
+                top = earlier_wins(top, side(&cell_styles[j], 2, CELL));
+            }
+            top = better(top, side(&row_styles[c.row - 1], 2, ROW));
+        }
+        if c.row == 0 || g.row_group[c.row - 1] != g.row_group[c.row] {
+            if let Some(gs) = group_style(c.row) {
+                top = better(top, side(&gs, 0, GROUP));
+            }
+            if c.row > 0 {
+                if let Some(gs) = group_style(c.row - 1) {
+                    top = better(top, side(&gs, 2, GROUP));
+                }
+            }
+        }
+        if c.row == 0 {
+            if has_cols {
+                for k in c.col..=last_col.min(ncols - 1) {
+                    top = group_side(col_side(top, k, 0), k, 0);
+                }
+            }
+            top = better(top, side(tstyle, 0, TABLE));
+        }
+        // Bottom.
+        let mut bottom = side(s, 2, CELL);
+        bottom = better(bottom, side(&row_styles[last_row], 2, ROW));
+        if last_row + 1 < nrows {
+            if let Some(j) = g.slots[last_row + 1][c.col] {
+                bottom = better(bottom, side(&cell_styles[j], 0, CELL));
+            }
+            bottom = better(bottom, side(&row_styles[last_row + 1], 0, ROW));
+        }
+        if last_row + 1 == nrows || g.row_group[last_row + 1] != g.row_group[last_row] {
+            if let Some(gs) = group_style(last_row) {
+                bottom = better(bottom, side(&gs, 2, GROUP));
+            }
+            if last_row + 1 < nrows {
+                if let Some(gs) = group_style(last_row + 1) {
+                    bottom = better(bottom, side(&gs, 0, GROUP));
+                }
+            }
+        }
+        if last_row + 1 == nrows {
+            if has_cols {
+                for k in c.col..=last_col.min(ncols - 1) {
+                    bottom = group_side(col_side(bottom, k, 2), k, 2);
+                }
+            }
+            bottom = better(bottom, side(tstyle, 2, TABLE));
+        }
+        // Left.
+        let mut left = side(s, 3, CELL);
+        if has_cols && c.col < ncols {
+            left = col_side(left, c.col, 3);
+            if c.col > 0 {
+                left = col_side(left, c.col - 1, 1);
+            }
+            if c.col == 0 || group_id(c.col - 1) != group_id(c.col) {
+                left = group_side(left, c.col, 3);
+                if c.col > 0 {
+                    left = group_side(left, c.col - 1, 1);
+                }
+            }
+        }
+        if c.col > 0 {
+            if let Some(j) = g.slots[c.row][c.col - 1] {
+                left = earlier_wins(left, side(&cell_styles[j], 1, CELL));
+            }
+        } else {
+            left = better(left, side(&row_styles[c.row], 3, ROW));
+            if let Some(gs) = group_style(c.row) {
+                left = better(left, side(&gs, 3, GROUP));
+            }
+            left = better(left, side(tstyle, 3, TABLE));
+        }
+        // Right.
+        let mut right = side(s, 1, CELL);
+        if has_cols && last_col < ncols {
+            right = col_side(right, last_col, 1);
+            if last_col + 1 < ncols {
+                right = col_side(right, last_col + 1, 3);
+            }
+            if last_col + 1 == ncols || group_id(last_col + 1) != group_id(last_col) {
+                right = group_side(right, last_col, 1);
+                if last_col + 1 < ncols {
+                    right = group_side(right, last_col + 1, 3);
+                }
+            }
+        }
+        if last_col + 1 < ncols {
+            if let Some(j) = g.slots[c.row][last_col + 1] {
+                right = better(right, side(&cell_styles[j], 3, CELL));
+            }
+        } else {
+            right = better(right, side(&row_styles[c.row], 1, ROW));
+            if let Some(gs) = group_style(c.row) {
+                right = better(right, side(&gs, 1, GROUP));
+            }
+            right = better(right, side(tstyle, 1, TABLE));
+        }
+        new_cells.push([top, right, bottom, left]);
+    }
+    new_cells
+}
+
+/// Halves of a winning border. The later side takes the larger half.
+fn earlier_border_half(width: f32) -> f32 {
+    (width / 2.0).floor()
+}
+
+fn later_border_half(width: f32) -> f32 {
+    width - earlier_border_half(width)
+}
+
+/// Plan the pieces that the table paints separately from its uniform
+/// borders. These pieces use cell and row paths, so painting can position
+/// them from the final rectangles without feeding them back into sizing.
+fn collapsed_border_segments(
+    table: &LayoutBox,
+    g: &Grid,
+    new_cells: &[[BorderCandidate; 4]],
+    outer_widths: [f32; 4],
+    outer_winners: [BorderCandidate; 4],
+) -> ([bool; 4], Vec<crate::tree::CollapsedEdge>) {
+    let nrows = g.rows.len();
+    let ncols = g.ncols;
+    // Sides along which the edge cells' outer halves differ (a border on
+    // some cells only, mixed styles or colors) are painted per cell; the
+    // table paints the uniform ones.
+    let mut edges: Vec<crate::tree::CollapsedEdge> = Vec::new();
+    let mut segmented = [false; 4];
+    for side in 0..4 {
+        let outer = |c: &BorderCandidate| if side == 0 || side == 3 { earlier_border_half(c.0) } else { later_border_half(c.0) };
+        let on_side = |c: &CellInfo| match side {
+            0 => c.row == 0,
+            1 => c.col + c.colspan == ncols,
+            2 => c.row + c.rowspan == nrows,
+            _ => c.col == 0,
+        };
+        let uniform = g.cells.iter().enumerate().filter(|(_, c)| on_side(c)).all(|(i, _)| {
+            let cand = new_cells[i][side];
+            let w = outer(&cand);
+            (w == outer_widths[side] && cand.1 == outer_winners[side].1 && cand.2 == outer_winners[side].2) || (w <= 0.0 && outer_widths[side] <= 0.0)
+        });
+        if uniform {
+            continue;
+        }
+        segmented[side] = true;
+        for (i, c) in g.cells.iter().enumerate().filter(|(_, c)| on_side(c)) {
+            let cand = new_cells[i][side];
+            let w = outer(&cand);
+            if w > 0.0 && cand.1.is_visible() {
+                // At a break in the outer border, extend its band
+                // across the full width of a matching perpendicular
+                // border. The other half crosses into the next cell.
+                let (start, end, limit, fixed, cross) = match side {
+                    0 => (c.col, c.col + c.colspan, ncols, 0, [3, 1]),
+                    1 => (c.row, c.row + c.rowspan, nrows, ncols - 1, [0, 2]),
+                    2 => (c.col, c.col + c.colspan, ncols, nrows - 1, [3, 1]),
+                    _ => (c.row, c.row + c.rowspan, nrows, 0, [0, 2]),
+                };
+                let joins = |slot: usize, cross_side: usize| {
+                    let neighbor = if side == 0 || side == 2 { g.slots[fixed][slot] } else { g.slots[slot][fixed] };
+                    let cross = new_cells[i][cross_side];
+                    if cross.1 == cand.1 && cross.2 == cand.2 && neighbor.is_none_or(|j| outer(&new_cells[j][side]) <= 0.0) {
+                        cross.0
+                    } else {
+                        0.0
+                    }
+                };
+                let before = if start > 0 { earlier_border_half(joins(start - 1, cross[0])) } else { 0.0 };
+                let after = if end < limit { later_border_half(joins(end, cross[1])) } else { 0.0 };
+                edges.push(crate::tree::CollapsedEdge {
+                    path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8, width: w, join: (before, after), gap_boundary: None, style: cand.1, color: cand.2,
+                });
+            }
+        }
+    }
+    // An empty row has no cell to paint the other half of the border.
+    // Find contiguous vacant tracks once, including rows with no
+    // originating cells only if no earlier cell spans them.
+    let empty_row = |r: usize| row_ref(table, g.rows[r]).children.is_empty() && g.slots[r].iter().all(Option::is_none);
+    let mut gaps = Vec::new();
+    let mut r = 0;
+    while r < nrows {
+        if !empty_row(r) {
+            r += 1;
+            continue;
+        }
+        let start = r;
+        while r < nrows && empty_row(r) {
+            r += 1;
+        }
+        if gaps.is_empty() {
+            gaps.resize(nrows, None);
+        }
+        gaps[start..r].fill(Some((g.rows[start], g.rows[r - 1])));
+    }
+    if !gaps.is_empty() {
+        for (i, c) in g.cells.iter().enumerate() {
+            let above = c.row.checked_sub(1).and_then(|r| gaps[r]).map(|(first, _)| first);
+            let below = gaps.get(c.row + c.rowspan).copied().flatten().map(|(_, last)| last);
+            for (side, boundary) in [(0, above), (2, below)] {
+                let Some(RowPath(group, row)) = boundary else { continue };
+                let cand = new_cells[i][side];
+                let width = if side == 0 { earlier_border_half(cand.0) } else { later_border_half(cand.0) };
+                if width > 0.0 && cand.1.is_visible() {
+                    edges.push(crate::tree::CollapsedEdge {
+                        path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8,
+                        width, join: (0.0, 0.0), gap_boundary: Some((group, row)), style: cand.1, color: cand.2,
+                    });
+                }
+            }
+        }
+    }
+    (segmented, edges)
 }
 
 /// A cell with no in-flow content (for `empty-cells: hide`).
