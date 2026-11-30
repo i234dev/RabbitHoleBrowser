@@ -619,7 +619,9 @@ fn activation_element(doc: &Document, target: NodeId) -> Option<NodeId> {
         let Some(el) = doc.element(n) else { continue };
         match el.tag.as_str() {
             "a" | "area" if el.attr("href").is_some() => return Some(n),
-            "button" | "label" => return Some(n),
+            "button" => return Some(n),
+            // Only a label that can forward the click has a default action.
+            "label" if labeled_control(doc, n).is_some() => return Some(n),
             "input" => return Some(n),
             "summary" => {
                 let parent = doc.parent(n)?;

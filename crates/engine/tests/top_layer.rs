@@ -409,6 +409,42 @@ fn removing_a_popover_closes_its_external_stack_children_silently() {
 }
 
 #[test]
+fn a_label_without_a_control_can_activate_its_popover_button() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><style>
+            label {display:block;width:120px;height:24px}
+        </style>
+        <button id=invoker popovertarget=panel>
+            <label id=plain>Open menu</label>
+            <label id=associated for=check>Toggle checkbox</label>
+        </button>
+        <input id=check type=checkbox><div id=panel popover>Popover</div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    eval(&engine, &mut page, r#"
+        var plain = document.querySelector('#plain'), panel = document.querySelector('#panel');
+        var clickedLabels = [];
+        document.querySelector('#invoker').addEventListener('click', e => clickedLabels.push(e.target.id));
+        plain.addEventListener('click', e => e.preventDefault(), {once:true});
+    "#);
+    let click = |engine: &Engine, page: &mut Page, id: &str| {
+        let node = page.doc.element_by_id(id).unwrap();
+        let r = page.client_rect_of(node).unwrap();
+        let result = engine.click_at(page, r.x + r.w / 2.0, r.y + r.h / 2.0, Default::default());
+        assert_eq!(result.clicked, Some(node));
+    };
+    click(&engine, &mut page, "plain");
+    assert_eq!(eval(&engine, &mut page, "panel.matches(':popover-open')"), "false");
+    click(&engine, &mut page, "plain");
+    assert_eq!(eval(&engine, &mut page, "[panel.matches(':popover-open'), clickedLabels.join(':')].join()"), "true,plain:plain");
+    eval(&engine, &mut page, "panel.hidePopover()");
+    click(&engine, &mut page, "associated");
+    assert_eq!(eval(&engine, &mut page, "[panel.matches(':popover-open'), document.querySelector('#check').checked].join()"), "false,true");
+}
+
+#[test]
 fn clicking_inside_a_nested_popover_does_not_reactivate_its_outer_button() {
     let mut engine = engine();
     let mut page = engine.load_html(
