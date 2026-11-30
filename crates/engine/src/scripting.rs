@@ -1385,13 +1385,15 @@ impl Engine {
         // An agent made for this document by a same-origin frame that ran
         // first (its first realm is this document's), or an ancestor's.
         let agent = page.script.agent.clone().filter(|_| page.script.realm_serial.is_none()).or_else(|| self.shared_agent_for(page));
-        let host = {
+        let mut host = {
             let mut env = EngineEnv { engine: self, page };
             match &agent {
                 Some(agent) => ScriptHost::new_in_agent(&mut env, agent),
                 None => ScriptHost::new(&mut env),
             }
         };
+        // A static document can receive focus before a script host exists.
+        host.set_focused(page.state.focused);
         page.script.agent = Some(host.agent());
         page.script.realm_serial = Some(host.realm_serial());
         host
