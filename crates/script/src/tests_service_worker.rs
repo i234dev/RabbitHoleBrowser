@@ -325,7 +325,8 @@ fn service_worker_fetch_policy_getters_are_rooted_and_roundtrip_through_clone() 
         fetch(request).then(r => r.text()).then(t => result = t);
     "#);
     drive_fetch(&mut env, &mut host, 15);
-    assert_eq!(run(&mut env, &mut host, "console.log(result, effects.join(','));"), ["same-origin|omit|error mode,credentials"]);
+    // RequestInit dictionary members are read in lexicographical order.
+    assert_eq!(run(&mut env, &mut host, "console.log(result, effects.join(','));"), ["same-origin|omit|error credentials,mode"]);
 }
 
 #[test]
