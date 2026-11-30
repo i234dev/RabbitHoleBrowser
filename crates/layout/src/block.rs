@@ -2255,7 +2255,7 @@ impl<'a> Layouter<'a> {
     fn layout_absolute(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>) {
         let fixed_cb = std::mem::take(&mut self.fixed_cb);
         // A top-layer box is positioned as a sibling of the document root.
-        let top_layer = c.style.overlay;
+        let top_layer = c.is_top_layer_root();
         let saved_rtl = self.abs_cb_rtl;
         let (cb, static_rect) = if top_layer {
             c.static_pos = (0.0, 0.0);
@@ -2736,7 +2736,7 @@ pub(crate) fn content_bounds(b: &LayoutBox) -> Rect {
 /// contains absolutely positioned boxes; `fixed_in`: fixed ones)?
 #[inline]
 fn contained_out_of_flow(c: &LayoutBox, abs_in: bool, fixed_in: bool) -> bool {
-    if c.style.overlay {
+    if c.is_top_layer_root() {
         return false;
     }
     if c.flow != Flow::Absolute {
@@ -2938,7 +2938,7 @@ pub(crate) fn scroll_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
     crate::table::translate_contents(b, dx, dy);
     fn unscroll(b: &mut LayoutBox, dx: f32, dy: f32) {
         for c in &mut b.children {
-            if c.style.overlay {
+            if c.is_top_layer_root() {
                 continue;
             }
             if c.flow == Flow::Absolute {
@@ -2958,7 +2958,7 @@ pub(crate) fn scroll_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
 
 /// Max right / bottom extents of the tree (border boxes and lines).
 fn bounds(b: &LayoutBox) -> (f32, f32) {
-    if b.style.overlay || b.fixed && b.flow == Flow::Absolute {
+    if b.is_top_layer_root() || b.fixed && b.flow == Flow::Absolute {
         return (0.0, 0.0);
     }
     let mut r = b.rect.right();
