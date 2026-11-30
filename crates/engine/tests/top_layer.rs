@@ -284,11 +284,16 @@ fn hidden_backdrop_does_not_target_the_modal_from_a_click_on_inert_content() {
         Viewport { width: 800.0, height: 600.0 },
     );
     eval(&engine, &mut page, r#"
-        const panel = document.getElementById('panel'), targets = [];
+        const panel = document.getElementById('panel'), targets = [], moves = [];
         panel.showModal();
         document.addEventListener('click', event => targets.push(event.target === document ? 'document' : event.target.id));
+        for (const type of ['mouseover', 'mousemove']) {
+            document.addEventListener(type, event => { if (event.target === document) moves.push(type); });
+        }
     "#);
     render(&engine, &mut page);
+    engine.pointer_move(&mut page, 75.0, 75.0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "moves.join(',')"), "mouseover,mousemove");
     engine.click_at(&mut page, 75.0, 75.0, Default::default());
     engine.click_at(&mut page, 220.0, 75.0, Default::default());
     assert_eq!(eval(&engine, &mut page, "targets.join(',')"), "document,panel");
