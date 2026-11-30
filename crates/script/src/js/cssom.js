@@ -953,16 +953,26 @@
     }
     if (!el.isConnected) return null;
     const source = isLink ? el.href : el.textContent;
+    const children = isLink ? null : el.childNodes;
     let rec = ownerSheets.get(el);
-    if (rec && rec.source === source) return rec.sheet;
+    if (rec && rec.source === source && (isLink ||
+        (rec.children.length === children.length && rec.children.every((node, i) => node === children[i])))) {
+      return rec.sheet;
+    }
     const sheet = Object.create(CSSStyleSheet.prototype);
     hidden(sheet, S, {
       rules: [], owner: el, href: isLink ? el.href : null, constructed: false, disabled: false,
       media: el.getAttribute('media') || '', adopters: new Set(), loaded: false,
     });
     if (!isLink) sheet[S].source = source;
-    if (rec && rec.sheet[S].dirty) N.setSheetText(el, null);
-    ownerSheets.set(el, { source, sheet });
+    if (rec) {
+      // Replacing a style's text nodes creates a new sheet even when the
+      // text is identical. Pending CSSOM edits still belong to the old one.
+      pendingSheets.delete(rec.sheet);
+      if (rec.sheet[S].dirty) N.setSheetText(el, null);
+      rec.sheet[S].owner = null;
+    }
+    ownerSheets.set(el, { source, sheet, children: children && Array.from(children) });
     return sheet;
   }
   for (const name of ['HTMLStyleElement', 'HTMLLinkElement']) {
