@@ -103,6 +103,29 @@ fn easing_composite_and_keyframe_offsets() {
 }
 
 #[test]
+fn effect_easing_keeps_sampling_precision_after_serialization() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><div id=t></div><script>
+        const t = document.getElementById('t');
+        const a = t.animate({ color: ['black', 'orange'] }, {
+            duration: 1000, easing: 'cubic-bezier(0, 0.2333333333333333, 1, 0.2333333333333333)',
+        });
+        a.pause();
+        a.currentTime = 500;
+        console.log(getComputedStyle(t).color, a.effect.getTiming().easing);
+        a.effect.updateTiming({ easing: 'cubic-bezier(0, 1.8333333333333333, 1, 1.8333333333333333)' });
+        console.log(getComputedStyle(t).color, a.effect.getComputedTiming().easing);
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec![
+        "rgb(77, 50, 0) cubic-bezier(0, 0.233333, 1, 0.233333)",
+        "rgb(255, 248, 0) cubic-bezier(0, 1.833333, 1, 1.833333)",
+    ]);
+}
+
+#[test]
 fn css_animation_objects_control_rendering() {
     let mut e = engine();
     let mut p = load(
