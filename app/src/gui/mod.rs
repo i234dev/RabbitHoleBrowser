@@ -371,6 +371,30 @@ impl App {
         }
     }
 
+    fn clear_profile_storage(&self, host: Option<&str>) -> std::io::Result<()> {
+        let cache = self.engine.service_workers.cache_storage();
+        let indexed_db = &self.engine.indexed_db;
+        let mut local = self.engine.local_storage.lock().map_err(|_| std::io::Error::other("localStorage unavailable"))?;
+        let mut origins = local.origins();
+        origins.extend(indexed_db.origins());
+        origins.extend(cache.origins());
+        if let Some(host) = host {
+            origins.retain(|origin| Url::parse(origin).is_some_and(|url| url.host == host));
+        }
+        origins.sort_unstable();
+        origins.dedup();
+
+        let db_saved = indexed_db.clear_origins(&origins);
+        let caches_saved = cache.clear_origins(&origins);
+        if host.is_some() {
+            for origin in &origins { local.clear_origin(origin); }
+        } else {
+            local.clear_all();
+        }
+        let local_saved = local.save();
+        db_saved.and(caches_saved).and(local_saved)
+    }
+
     /// The main window owns the session and the crash marker.
     pub(crate) fn is_main_window(&self) -> bool {
         !self.options.private && !self.options.new_window
@@ -1151,12 +1175,12 @@ impl App {
                         if let Ok(mut jar) = self.cookies.lock() {
                             jar.clear();
                         }
-                        if let Ok(mut ls) = self.engine.local_storage.lock() {
-                            ls.clear_all();
-                            ls.save();
-                        }
+                        let cleared = self.clear_profile_storage(None);
                         self.save_cookies();
-                        "Cookies and site data cleared".to_string()
+                        match cleared {
+                            Ok(()) => "Cookies and site data cleared".to_string(),
+                            Err(error) => format!("Some site data could not be cleared ({error})"),
+                        }
                     }
                     "clear-cache" => {
                         self.engine.loader.clear_caches();
@@ -1170,18 +1194,14 @@ impl App {
                         if let Ok(mut jar) = self.cookies.lock() {
                             jar.clear_host(&host);
                         }
-                        if let Ok(mut ls) = self.engine.local_storage.lock() {
-                            for o in ls.origins() {
-                                if Url::parse(&o).map(|u| u.host == host).unwrap_or(false) {
-                                    ls.clear_origin(&o);
-                                }
-                            }
-                            ls.save();
-                        }
+                        let cleared = self.clear_profile_storage(Some(&host));
                         self.zoom_levels.levels.remove(&host);
                         self.save_zoom();
                         self.save_cookies();
-                        format!("Cleared data of {host}")
+                        match cleared {
+                            Ok(()) => format!("Cleared data of {host}"),
+                            Err(error) => format!("Some data for {host} could not be cleared ({error})"),
+                        }
                     }
                     _ => String::new(),
                 };
@@ -2134,7 +2154,7 @@ impl App {
         if !self.options.private {
             self.history.flush(&self.profile.history_path());
             if let Ok(mut ls) = self.engine.local_storage.lock() {
-                ls.save();
+                let _ = ls.save();
             }
         }
         self.save_zoom();
@@ -2278,7 +2298,7 @@ impl ApplicationHandler<UserEvent> for App {
         if !self.options.private {
             self.history.flush(&self.profile.history_path());
             if let Ok(mut ls) = self.engine.local_storage.lock() {
-                ls.save();
+                let _ = ls.save();
             }
         }
         self.save_zoom();
