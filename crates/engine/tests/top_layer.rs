@@ -288,6 +288,40 @@ fn invoker_commands_share_activation_and_can_be_canceled() {
 }
 
 #[test]
+fn enter_activates_popover_command_buttons_when_keydown_and_click_are_allowed() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html>
+        <button id=invoker commandfor=panel command=show-popover>Open</button>
+        <div id=panel popover>
+          <button id=dismiss type=button autofocus commandfor=panel command=hide-popover>Close</button>
+        </div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    eval(&engine, &mut page, r#"
+        const invoker = document.querySelector('#invoker'), dismiss = document.querySelector('#dismiss');
+        const panel = document.querySelector('#panel'), activations = [];
+        panel.addEventListener('command', e => activations.push(e.command + ':' + e.source.id));
+        invoker.addEventListener('click', e => activations.push('click:' + e.isTrusted));
+        invoker.addEventListener('keydown', e => e.preventDefault(), { once: true });
+        invoker.addEventListener('click', e => e.preventDefault(), { once: true });
+        invoker.focus();
+    "#);
+    for (state, activations) in [
+        ("false|invoker", ""),
+        ("false|invoker", "click:true"),
+        ("true|dismiss", "click:true,click:true,show-popover:invoker"),
+        ("false|invoker", "click:true,click:true,show-popover:invoker,hide-popover:dismiss"),
+    ] {
+        engine.key_input(&mut page, "Enter", "Enter", true, Default::default());
+        engine.key_input(&mut page, "Enter", "Enter", false, Default::default());
+        assert_eq!(eval(&engine, &mut page, "[panel.matches(':popover-open'), document.activeElement.id].join('|')"), state);
+        assert_eq!(eval(&engine, &mut page, "activations.join(',')"), activations);
+    }
+}
+
+#[test]
 fn dialog_command_sources_retarget_across_shadow_roots() {
     let mut engine = engine();
     let mut page = engine.load_html(

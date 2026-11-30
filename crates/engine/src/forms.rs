@@ -1,8 +1,8 @@
 //! HTML forms: the form data set, submission requests (GET/POST,
 //! urlencoded/multipart) and control state stored in the DOM.
 
-use crate::{Engine, Page, ScriptOutcome};
-use rabbithole_dom::{Document, NodeId};
+use crate::{Engine, Modifiers, Page, ScriptOutcome};
+use rabbithole_dom::{Document, Namespace, NodeId};
 use rabbithole_net::{Body, Request};
 
 /// A file chosen for an `<input type=file>` (kept outside the DOM).
@@ -94,6 +94,18 @@ fn blocks_implicit_submission(doc: &Document, node: NodeId) -> bool {
 }
 
 impl Engine {
+    /// Activate a focused button on Enter after the keydown default is allowed.
+    pub fn button_enter_default(&self, page: &mut Page, node: NodeId, modifiers: Modifiers) -> Option<ScriptOutcome> {
+        let is_button = page.doc.element(node).is_some_and(|e| e.ns == Namespace::Html && e.tag == "button");
+        if !is_button && !page.doc.is_submit_button(node) {
+            return None;
+        }
+        if !page.doc.is_connected(node) || page.doc.is_inert(node) || page.doc.form_control_disabled(node) {
+            return Some(ScriptOutcome::default());
+        }
+        Some(self.click_element(page, node, None, modifiers).1)
+    }
+
     /// Enter in a text field clicks the first owned submit button. In its
     /// absence the form submits only when it has at most one text field.
     pub fn implicit_form_submit(&self, page: &mut Page, control: NodeId) -> ScriptOutcome {

@@ -1915,8 +1915,8 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
     if m.ctrl || m.alt || m.meta { return out; }
     let Some(focused) = page.state.focused else { return out };
     if key == "Enter" {
-        if page.doc.is_submit_button(focused) && !page.doc.form_control_disabled(focused) {
-            out.merge(engine.click_element(page, focused, None, m).1);
+        if let Some(activation) = engine.button_enter_default(page, focused, m) {
+            out.merge(activation);
             return out;
         }
         if page.doc.is_element(focused, "input") {
