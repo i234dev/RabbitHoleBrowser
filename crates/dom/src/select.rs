@@ -130,6 +130,10 @@ impl Document {
         self.option_states.get(&option).map_or_else(|| self.attr(option, "selected").is_some(), |s| s.selected)
     }
 
+    pub fn first_selected_option(&self, select: NodeId) -> Option<NodeId> {
+        self.select_options(select).into_iter().find(|&node| self.is_option_selected(node))
+    }
+
     pub fn option_disabled(&self, option: NodeId) -> bool {
         self.attr(option, "disabled").is_some()
             || self.parent(option).is_some_and(|p| self.is_element(p, "optgroup") && self.attr(p, "disabled").is_some())

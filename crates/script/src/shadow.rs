@@ -7,7 +7,7 @@
 
 use crate::env::with_env;
 use crate::host::*;
-use crate::node;
+use crate::node::{self, ChildListChange};
 use rabbithole_dom::{valid_custom_element_name, Document, NodeId, ShadowInfo};
 use rabbithole_js::{JsResult, Realm, Value, CONFIGURABLE, ENUMERABLE};
 
@@ -140,30 +140,44 @@ fn subtree_elements(n: NodeRef) -> Vec<NodeRef> {
 
 /// Called for every child-list mutation (from `node::record_child_list`):
 /// queue custom element reactions and slot re-assignment checks.
-pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeRef], moving: bool) -> bool {
+pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeRef], change: ChildListChange) -> bool {
+    let moving = change == ChildListChange::Move;
+    let cloned = change == ChildListChange::ClonedReplacement;
     let defs = !moving && any_definitions();
     let has_shadow = with_doc(parent.doc, |doc| !doc.shadow_roots.is_empty());
     if !defs && !has_shadow {
         return false;
     }
     let connected = is_connected(parent);
-    if defs && connected {
+    if defs && (connected || cloned) {
         let mut q = Vec::new();
-        for r in removed {
-            for e in subtree_elements(*r) {
-                if state().borrow().ce_upgraded.contains(&e) {
-                    q.push(CeReaction::Disconnected(e));
+        if connected {
+            for r in removed {
+                for e in subtree_elements(*r) {
+                    if state().borrow().ce_upgraded.contains(&e) {
+                        q.push(CeReaction::Disconnected(e));
+                    }
                 }
             }
         }
+        let removal_count = q.len();
         for a in added {
             for e in subtree_elements(*a) {
                 // (Elements of documents without a browsing context are not
                 // upgraded there; those already upgraded get callbacks.)
-                if (e.doc == 0 && definition_for(e).is_some()) || state().borrow().ce_upgraded.contains(&e) {
+                let can_upgrade = e.doc == 0 && definition_for(e).is_some();
+                if connected && (can_upgrade || state().borrow().ce_upgraded.contains(&e)) {
                     q.push(CeReaction::Connected(e));
+                } else if cloned && can_upgrade {
+                    q.push(CeReaction::Upgrade(e));
                 }
             }
+        }
+        if cloned {
+            // Cloning enqueues upgrades before replace-all enqueues the old
+            // children's disconnections. A connected clone's upgrade also
+            // delivers its connection before moving to the next element.
+            q.rotate_left(removal_count);
         }
         if !q.is_empty() {
             sstate(|s| s.ce_queue.extend(q));

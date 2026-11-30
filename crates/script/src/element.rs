@@ -33,9 +33,16 @@ fn attr_name_for(n: NodeRef, name: &str) -> std::borrow::Cow<'_, str> {
 
 pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Option<&str>) {
     let name = attr_name_for(n, name);
-    let (old, close_popover, aria) = with_doc(n.doc, |doc| {
+    let (old, close_popover, aria, changed_selection) = with_doc(n.doc, |doc| {
         let old = doc.attr(n.node, &name).map(|s| s.to_string());
         let aria = name.starts_with("aria-") && doc.attr_namespace(n.node, &name).is_none();
+        let select = if option_selection_attribute(&name) && old.is_some() != value.is_some()
+            && matches!(doc.tag(n.node), Some("option" | "optgroup")) {
+            doc.option_select(n.node).filter(|&select| doc.attr(select, "multiple").is_none())
+        } else {
+            None
+        };
+        let previous_selection = select.and_then(|select| doc.first_selected_option(select));
         let close_popover = name == "popover" && doc.popover_open(n.node)
             && old.as_deref().map(Document::popover_mode) != value.map(Document::popover_mode);
         if close_popover {
@@ -43,7 +50,8 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         } else {
             doc.set_attr(n.node, &name, value);
         }
-        (old, close_popover, aria)
+        let changed_selection = select.filter(|&select| doc.first_selected_option(select) != previous_selection);
+        (old, close_popover, aria, changed_selection)
     });
     if aria {
         crate::aria::attribute_changed(n, &name);
@@ -56,6 +64,9 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
     }
     node::record_attribute(realm, n, &name, old);
+    if let Some(node) = changed_selection {
+        update_selectedcontent(realm, NodeRef { doc: n.doc, node });
+    }
     if n.doc == 0 {
         mark_dirty();
         if name == "inert" && value.is_some() {
@@ -176,7 +187,7 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         Some((k, _)) => k,
         None => qname.clone(),
     };
-    if ns.is_none() && name == "popover" {
+    if ns.is_none() && (name == "popover" || option_selection_attribute(&name)) {
         set_attribute(realm, n, &name, Some(&value));
         return Ok(Value::Undefined);
     }
@@ -2414,7 +2425,7 @@ fn options_of(n: NodeRef) -> Vec<NodeId> {
 
 fn select_value(n: NodeRef) -> String {
     with_doc(n.doc, |doc| {
-        doc.select_options(n.node).into_iter().find(|&o| doc.is_option_selected(o))
+        doc.first_selected_option(n.node)
             .map(|o| doc.option_value(o))
             .unwrap_or_default()
     })
@@ -2429,6 +2440,10 @@ fn set_select_value(realm: &mut Realm, n: NodeRef, v: &str) {
     if n.doc == 0 { mark_dirty(); }
 }
 
+fn option_selection_attribute(name: &str) -> bool {
+    matches!(name, "selected" | "disabled")
+}
+
 fn update_selectedcontent(realm: &mut Realm, select: NodeRef) {
     let changes = with_doc(select.doc, |doc| {
         if doc.attr(select.node, "multiple").is_some() { return Vec::new(); }
@@ -2437,13 +2452,13 @@ fn update_selectedcontent(realm: &mut Realm, select: NodeRef) {
                 && doc.selectedcontent_select(node) == Some(select.node)
         }).collect();
         if targets.is_empty() { return Vec::new(); }
-        let option = doc.select_options(select.node).into_iter().find(|&node| doc.is_option_selected(node));
+        let option = doc.first_selected_option(select.node);
         targets.into_iter().map(|target| (target, doc.replace_selectedcontent(target, option))).collect()
     });
     let nodes = |ids: Vec<NodeId>| ids.into_iter().map(|node| NodeRef { doc: select.doc, node }).collect();
     for (node, (added, removed)) in changes {
         let target = NodeRef { doc: select.doc, node };
-        node::record_child_list_at(realm, target, nodes(added), nodes(removed), Some((None, None)));
+        node::record_cloned_replacement(realm, target, nodes(added), nodes(removed));
     }
     if crate::shadow::has_pending_reactions() {
         rabbithole_js::request_post_native();
@@ -2774,7 +2789,14 @@ pub(crate) fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
         let tag = tag_of(cr).unwrap_or_default();
         match tag.as_str() {
             "select" => {
-                with_doc(cr.doc, |doc| doc.reset_select(cr.node));
+                let changed = with_doc(cr.doc, |doc| {
+                    let previous = doc.first_selected_option(cr.node);
+                    doc.reset_select(cr.node);
+                    previous != doc.first_selected_option(cr.node)
+                });
+                if changed {
+                    update_selectedcontent(realm, cr);
+                }
                 if cr.doc == 0 { mark_dirty(); }
             }
             _ => {
@@ -4081,7 +4103,7 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
     let ns = ns_arg(realm, args, 0)?;
     let local = arg_str(realm, args, 1)?;
     if let Some((k, _)) = find_attr_ns(n, ns.as_deref(), &local) {
-        if ns.is_none() && k == "popover" {
+        if ns.is_none() && (k == "popover" || option_selection_attribute(&k)) {
             set_attribute(realm, n, &k, None);
             return Ok(Value::Undefined);
         }
