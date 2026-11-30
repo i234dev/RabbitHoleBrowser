@@ -1059,6 +1059,39 @@ fn streams_readable_writable_transform() {
 }
 
 #[test]
+fn response_body_consumption_does_not_assimilate_internal_results() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const response = new Response(new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new Uint8Array([104, 105]));
+                    controller.close();
+                },
+            }));
+            const buffered = new Response(new Uint8Array([1, 2, 3]));
+            const received = [];
+            const sink = new WritableStream({ write(chunk) { received.push(...chunk); } });
+            let assimilations = 0;
+            Object.prototype.then = resolve => {
+                assimilations++;
+                delete Object.prototype.then;
+                resolve(undefined);
+            };
+            try {
+                const text = await response.text();
+                await buffered.body.pipeTo(sink);
+                console.log(text, response.bodyUsed, received.join(), buffered.bodyUsed, assimilations);
+            } finally {
+                delete Object.prototype.then;
+            }
+            const result = await ReadableStream.from([1]).getReader().read();
+            console.log(Object.getPrototypeOf(result) === Object.prototype, result.value, result.done);
+        })();
+    "#);
+    assert_eq!(out, ["hi true 1,2,3 true 0", "true 1 false"]);
+}
+
+#[test]
 fn fetch_form_data_decodes_mime_and_preserves_binary_parts() {
     let out = logs_of("<body></body>", r#"
         (async () => {

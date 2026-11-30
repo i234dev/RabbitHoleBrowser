@@ -196,7 +196,7 @@
   const transferredBodies = new WeakSet();
   const liveBodies = new WeakMap();
   const bodyFinalizers = new FinalizationRegistry(detach => detach());
-  const { cloneBody, isDisturbed } = g.__rhStreams;
+  const { acquireBodyReader, cloneBody, isDisturbed, readBodyChunk } = g.__rhStreams;
   const isStream = (b) => !!(b && typeof b === 'object' && g.ReadableStream && b instanceof g.ReadableStream);
   const bodyStream = (value) => streamBodies.get(value) ?? bodies.get(value);
   const bodyUsed = (value) => N.fetchBodyUsed(value) || transferredBodies.has(value) || isDisturbed(bodyStream(value));
@@ -256,7 +256,7 @@
             endLiveBody(response, state);
             controller.close();
           } else {
-            controller.enqueue(new Uint8Array(chunk));
+            controller.enqueue(new Uint8Array(chunk.buffer));
           }
         }, error => {
           if (state.closed) return;
@@ -269,7 +269,7 @@
   }
   const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
   async function drain(stream, signal) {
-    const reader = stream.getReader();
+    const reader = acquireBodyReader(stream);
     const abort = () => reader.cancel(signal.reason).catch(() => {});
     if (signal) {
       if (signal.aborted) abort();
@@ -279,7 +279,7 @@
     let n = 0;
     try {
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readBodyChunk(reader);
         if (signal?.aborted) throw signal.reason;
         if (done) break;
         if (typedArrayName.call(value) !== 'Uint8Array') {
@@ -292,11 +292,11 @@
     } finally {
       if (signal) signal.removeEventListener('abort', abort);
     }
-    if (parts.length === 1) return parts[0];
+    if (parts.length === 1) return { __proto__: null, bytes: parts[0] };
     const out = new Uint8Array(n);
     let o = 0;
     for (const p of parts) { out.set(p, o); o += p.length; }
-    return out;
+    return { __proto__: null, bytes: out };
   }
 
   const requestInitNames = ['body', 'cache', 'credentials', 'duplex', 'headers', 'integrity',
@@ -313,12 +313,12 @@
     return values;
   }
   function transferRequestBody(stream) {
-    const reader = stream.getReader();
+    const reader = acquireBodyReader(stream);
     let cancelled = false;
     return new g.ReadableStream({
       type: g.__rhStreams.isByteStream(stream) ? 'bytes' : undefined,
       async pull(controller) {
-        const { value, done } = await reader.read();
+        const { value, done } = await readBodyChunk(reader);
         if (cancelled) return;
         if (done) controller.close();
         else controller.enqueue(value);
@@ -392,7 +392,6 @@
   }
   for (const C of [g.Request, g.Response]) {
     if (!C) continue;
-    const takeBytes = C.prototype.arrayBuffer;
     for (const m of ['text', 'json', 'arrayBuffer', 'blob', 'formData', 'bytes']) {
       const orig = C.prototype[m];
       if (typeof orig !== 'function') continue;
@@ -405,7 +404,7 @@
         const sb = bodyStream(this) ?? (C === g.Response && N.hasNetworkFetchBody(this) ? this.body : undefined);
         if (sb) {
           const headers = this.headers;
-          return drain(sb).then((bytes) => {
+          return drain(sb).then(({ bytes }) => {
             const tmp = new g.Response(bytes, { headers });
             return m === 'bytes' ? orig.call(tmp).then((b) => new Uint8Array(b)) : orig.call(tmp);
           });
@@ -431,10 +430,9 @@
           type: 'bytes',
           start(c) { if (consumed) c.close(); },
           pull(c) {
-            return takeBytes.call(self).then((b) => {
-              if (b.byteLength) c.enqueue(new Uint8Array(b));
-              c.close();
-            }, (e) => c.error(e));
+            const buffer = N.takeFetchBodyBytes(self);
+            if (buffer.byteLength) c.enqueue(new Uint8Array(buffer));
+            c.close();
           },
         });
         if (consumed) stream.getReader();
@@ -477,7 +475,7 @@
       const inputStream = inheritsBody && streamBodies.get(input);
       if (isStream(init?.body) || inputStream) {
         const request = new g.Request(input, init);
-        return drain(request.body, request.signal).then(bytes => fetch(request, { body: bytes }));
+        return drain(request.body, request.signal).then(({ bytes }) => fetch(request, { body: bytes }));
       }
     } catch (e) { return Promise.reject(e); }
     if (!signal) return fetchNative.call(this, input, init);
