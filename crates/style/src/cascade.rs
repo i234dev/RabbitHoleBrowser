@@ -976,10 +976,30 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
             if !seen.insert(name) || !has_call(&m.decl.value) {
                 continue;
             }
-            let evaluate = site.evaluation(m.tree, local, pseudo);
-            match vars.get(name).and_then(|v| substitute_value(v, &vars, 0, Some(evaluate))) {
-                Some(v) if wide_keyword(&v).is_none() => computed.insert(name, Rc::from(v)),
-                Some(v) if matches!(wide_keyword(&v), Some(Wide::Inherit | Wide::Unset)) => {
+            let evaluate = |decl: &Matched, value: &[Token]| {
+                substitute_value(value, &vars, 0, Some(site.evaluation(decl.tree, local, pseudo)))
+            };
+            let mut value = vars.get(name).and_then(|v| evaluate(&m, v));
+            if let Some(kind) = value.as_deref().and_then(rabbithole_css::value_rollback_keyword) {
+                let mut removed = vec![(m, kind)];
+                value = Some(vec![Token::Ident("inherit".into())]);
+                let alternatives = local.iter().rev().filter(|d| d.decl.name == name).skip(1);
+                for candidate in alternatives {
+                    if removed.iter().any(|(winner, kind)| rollback_removes(winner, candidate, *kind)) {
+                        continue;
+                    }
+                    let alternate = evaluate(candidate, &candidate.decl.value);
+                    if let Some(kind) = alternate.as_deref().and_then(rabbithole_css::value_rollback_keyword) {
+                        removed.push((*candidate, kind));
+                    } else {
+                        value = alternate;
+                        break;
+                    }
+                }
+            }
+            match value {
+                Some(v) if wide_keyword(rabbithole_css::function::trim(&v)).is_none() => computed.insert(name, Rc::from(v)),
+                Some(v) if matches!(wide_keyword(rabbithole_css::function::trim(&v)), Some(Wide::Inherit | Wide::Unset)) => {
                     match parent_vars.get(name) {
                         Some(v) => computed.insert(name, Rc::from(v)),
                         None => computed.remove(name),
@@ -1222,27 +1242,28 @@ fn set_current_color_dependency(style: &mut ComputedStyle, prop: &'static str, d
     }
 }
 
-/// Resolve winning rollback declarations in a sorted declaration list.
-/// `revert-rule` drops the declarations of the winning rule, including
-/// one ordered run of declarations in a nested style block.
-fn roll_back(local: &mut Vec<Matched>) {
+fn rollback_removes(winner: &Matched, other: &Matched, kind: Rollback) -> bool {
     let origin = |r: Rank| match r {
         Rank::UaNormal | Rank::UaImportant => 0,
         Rank::ShadowNormal | Rank::ShadowImportant => 1,
         Rank::AuthorNormal | Rank::AuthorImportant => 2,
         Rank::PartNormal | Rank::PartImportant => 3,
     };
-    let removes = |winner: &Matched, other: &Matched, kind| {
-        if origin(other.rank) != origin(winner.rank) {
-            return false;
-        }
-        match kind {
-            Rollback::Origin => true,
-            // !important reverses layer precedence but not the rollback boundary.
-            Rollback::Layer => layer_index(other) >= layer_index(winner),
-            Rollback::Rule => other.order == winner.order && other.tree == winner.tree,
-        }
-    };
+    if origin(other.rank) != origin(winner.rank) {
+        return false;
+    }
+    match kind {
+        Rollback::Origin => true,
+        // !important reverses layer precedence but not the rollback boundary.
+        Rollback::Layer => layer_index(other) >= layer_index(winner),
+        Rollback::Rule => other.order == winner.order && other.tree == winner.tree,
+    }
+}
+
+/// Resolve winning rollback declarations in a sorted declaration list.
+/// `revert-rule` drops the declarations of the winning rule, including
+/// one ordered run of declarations in a nested style block.
+fn roll_back(local: &mut Vec<Matched>) {
     let mut removed = vec![false; local.len()];
     // `all: revert[-layer]` rolls back every property it wins for: the
     // declarations before it from the same origin (and later layers).
@@ -1257,7 +1278,7 @@ fn roll_back(local: &mut Vec<Matched>) {
             if n.starts_with("--") || n == "direction" || n == "unicode-bidi" {
                 continue;
             }
-            if removes(&local[i], &local[j], kind) {
+            if rollback_removes(&local[i], &local[j], kind) {
                 removed[j] = true;
             }
         }
@@ -1276,7 +1297,7 @@ fn roll_back(local: &mut Vec<Matched>) {
                 if local[j].decl.name != name {
                     continue;
                 }
-                if removes(&local[w], &local[j], kind) {
+                if rollback_removes(&local[w], &local[j], kind) {
                     removed[j] = true;
                 }
             }
