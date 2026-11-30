@@ -1712,9 +1712,13 @@ pub struct ComputedStyle {
 
     pub margin: Edges<Length>,
     pub padding: Edges<Length>,
+    /// The used widths, zero where the border style is none or hidden.
     pub border_width: Edges<f32>,
+    /// The widths before the border style is applied, for inheritance.
+    pub(crate) computed_border_width: Edges<f32>,
     pub border_style: Edges<BorderStyle>,
     pub border_color: Edges<Color>,
+    pub(crate) border_color_is_current: Edges<bool>,
     /// Single radius for all corners, px.
     pub border_radius: f32,
     /// top/right/bottom/left offsets for positioned boxes.
@@ -2195,8 +2199,10 @@ impl ComputedStyle {
             margin: Edges::all(Length::ZERO),
             padding: Edges::all(Length::ZERO),
             border_width: Edges::all(0.0),
+            computed_border_width: Edges::all(3.0),
             border_style: Edges::all(BorderStyle::None),
             border_color: Edges::all(Color::BLACK),
+            border_color_is_current: Edges::all(true),
             border_radius: 0.0,
             inset: Edges::all(Length::Auto),
             box_sizing: BoxSizing::ContentBox,

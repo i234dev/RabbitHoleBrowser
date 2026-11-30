@@ -1064,10 +1064,6 @@ fn layer_index(m: &Matched) -> u32 {
 fn current_color_longhand(name: &str) -> Option<&'static str> {
     Some(match name {
         "background-color" => "background-color",
-        "border-top-color" => "border-top-color",
-        "border-right-color" => "border-right-color",
-        "border-bottom-color" => "border-bottom-color",
-        "border-left-color" => "border-left-color",
         "outline-color" => "outline-color",
         "text-decoration-color" => "text-decoration-color",
         "text-shadow" => "text-shadow",
@@ -1345,11 +1341,6 @@ fn apply_declarations(
     crate::values::set_scheme_dark(style.color_scheme_dark);
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
-    // `border-*-color` is not inherited; its initial value is currentcolor.
-    // `border-*-width` starts as `medium`; the computed width is zero
-    // where the style is none/hidden (resolved after all declarations).
-    style.border_color = Edges::all(style.color);
-    style.border_width = Edges::all(3.0);
     for (i, (name, value, base)) in resolved.iter().enumerate() {
         if matches!(*name, "font-size" | "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
             continue;
@@ -1371,8 +1362,6 @@ fn apply_declarations(
                     apply_property(n2, v2, &mut style, parent, &ctx);
                 }
             }
-            style.border_color = Edges::all(style.color);
-            style.border_width = Edges::all(3.0);
         }
     }
 
@@ -1392,16 +1381,7 @@ fn apply_declarations(
     if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(n, v, _)| *n == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {
         style.text_align = TextAlign::Start;
     }
-    for (w, st) in [
-        (&mut style.border_width.top, style.border_style.top),
-        (&mut style.border_width.right, style.border_style.right),
-        (&mut style.border_width.bottom, style.border_style.bottom),
-        (&mut style.border_width.left, style.border_style.left),
-    ] {
-        if !st.is_visible() {
-            *w = 0.0;
-        }
-    }
+    resolve_borders(&mut style);
     // `-webkit-line-clamp` only clamps a vertical `-webkit-box`, which is
     // then laid out as a block of lines (like Blink); the standard
     // `line-clamp` clamps any block container.
@@ -1550,6 +1530,7 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
     if decls.iter().any(|d| d.name.starts_with("text-") || d.name == "color") {
         apply_decorations(&mut style, parent);
     }
+    resolve_borders(&mut style);
     style.resolve_spacing_pct();
     style
 }
@@ -2487,11 +2468,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "padding-bottom" => to.padding.bottom = from.padding.bottom,
         "padding-left" => to.padding.left = from.padding.left,
         "border" => {
-            to.border_width = from.border_width;
+            to.computed_border_width = from.computed_border_width;
             to.border_style = from.border_style;
             to.border_color = from.border_color;
+            to.border_color_is_current = from.border_color_is_current;
         }
-        "border-width" => to.border_width = from.border_width,
+        "border-width" => to.computed_border_width = from.computed_border_width,
         "border-top" | "border-right" | "border-bottom" | "border-left" | "border-top-width" | "border-right-width" | "border-bottom-width"
         | "border-left-width" | "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" | "border-top-color"
         | "border-right-color" | "border-bottom-color" | "border-left-color" => {
@@ -2501,37 +2483,23 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 Some("bottom") => 2,
                 _ => 3,
             };
-            let get = |e: &Edges<f32>| match side {
-                0 => e.top,
-                1 => e.right,
-                2 => e.bottom,
-                _ => e.left,
-            };
             let all = prop.matches('-').count() == 1;
             if all || prop.ends_with("-width") {
-                set_side(&mut to.border_width, side, get(&from.border_width));
+                set_side(&mut to.computed_border_width, side, from.computed_border_width.as_array()[side]);
             }
             if all || prop.ends_with("-style") {
-                let st = match side {
-                    0 => from.border_style.top,
-                    1 => from.border_style.right,
-                    2 => from.border_style.bottom,
-                    _ => from.border_style.left,
-                };
-                set_side(&mut to.border_style, side, st);
+                set_side(&mut to.border_style, side, from.border_style.as_array()[side]);
             }
             if all || prop.ends_with("-color") {
-                let c = match side {
-                    0 => from.border_color.top,
-                    1 => from.border_color.right,
-                    2 => from.border_color.bottom,
-                    _ => from.border_color.left,
-                };
-                set_side(&mut to.border_color, side, c);
+                set_side(&mut to.border_color, side, from.border_color.as_array()[side]);
+                set_side(&mut to.border_color_is_current, side, from.border_color_is_current.as_array()[side]);
             }
         }
         "border-style" => to.border_style = from.border_style,
-        "border-color" => to.border_color = from.border_color,
+        "border-color" => {
+            to.border_color = from.border_color;
+            to.border_color_is_current = from.border_color_is_current;
+        }
         "border-radius" => {
             to.border_radius = from.border_radius;
             to.border_radii = from.border_radii;
@@ -3127,7 +3095,7 @@ fn color_of(c: &[Token], style: &ComputedStyle) -> Option<Color> {
     }
 }
 
-fn parse_edges<T: Copy>(comps: &[&[Token]], f: impl Fn(&[Token]) -> Option<T>) -> Option<Edges<T>> {
+fn parse_edges<'a, T: Copy>(comps: &[&'a [Token]], f: impl Fn(&'a [Token]) -> Option<T>) -> Option<Edges<T>> {
     let vals: Option<Vec<T>> = comps.iter().map(|c| f(c)).collect();
     let v = vals?;
     Some(match v.len() {
@@ -3137,6 +3105,47 @@ fn parse_edges<T: Copy>(comps: &[&[Token]], f: impl Fn(&[Token]) -> Option<T>) -
         4 => Edges { top: v[0], right: v[1], bottom: v[2], left: v[3] },
         _ => return None,
     })
+}
+
+const BORDER_COLORS: [&str; 4] = ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"];
+
+fn border_color_sides(name: &str) -> &'static [usize] {
+    match name {
+        "border" | "border-color" => &[0, 1, 2, 3],
+        "border-top" | "border-top-color" => &[0],
+        "border-right" | "border-right-color" => &[1],
+        "border-bottom" | "border-bottom-color" => &[2],
+        "border-left" | "border-left-color" => &[3],
+        _ => &[],
+    }
+}
+
+fn set_border_color(style: &mut ComputedStyle, parent: &ComputedStyle, side: usize, value: &[Token], color: ColorValue) {
+    match color {
+        ColorValue::CurrentColor => {
+            set_side(&mut style.border_color_is_current, side, true);
+            track_current_color(style, parent, BORDER_COLORS[side], &[]);
+        }
+        ColorValue::Color(color) => {
+            set_side(&mut style.border_color_is_current, side, false);
+            set_side(&mut style.border_color, side, color);
+            track_current_color(style, parent, BORDER_COLORS[side], value);
+        }
+    }
+}
+
+fn resolve_borders(style: &mut ComputedStyle) {
+    // Only the used widths are zero for `none` and `hidden`; inheritance
+    // takes the computed widths regardless of the parent's border styles.
+    let widths = style.computed_border_width.as_array();
+    let styles = style.border_style.as_array();
+    let current = style.border_color_is_current.as_array();
+    for side in 0..4 {
+        set_side(&mut style.border_width, side, if styles[side].is_visible() { widths[side] } else { 0.0 });
+        if current[side] {
+            set_side(&mut style.border_color, side, style.color);
+        }
+    }
 }
 
 fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
@@ -3745,6 +3754,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             *style = fresh;
         } else {
             copy_property(name, from, style);
+            for &side in border_color_sides(name) {
+                track_current_color(style, parent, BORDER_COLORS[side], value);
+            }
         }
         return;
     }
@@ -4000,31 +4012,24 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     bstyle = Some(s);
                 } else if let Some(w) = border_width(c, ctx).filter(|_| width.is_none()) {
                     width = Some(w);
-                } else if let Some(col) = color_of(c, style).filter(|_| color.is_none()) {
-                    color = Some(col);
+                } else if let Some(col) = values::parse_color_component(c).filter(|_| color.is_none()) {
+                    color = Some((*c, col));
                 } else {
                     return;
                 }
             }
             let w = width.unwrap_or(3.0);
             let s = bstyle.unwrap_or(BorderStyle::None);
-            let col = color.unwrap_or(style.color);
-            let sides: &[usize] = match name {
-                "border" => &[0, 1, 2, 3],
-                "border-top" => &[0],
-                "border-right" => &[1],
-                "border-bottom" => &[2],
-                _ => &[3],
-            };
-            for &side in sides {
-                set_side(&mut style.border_width, side, w);
+            let (value, color) = color.unwrap_or((&[], ColorValue::CurrentColor));
+            for &side in border_color_sides(name) {
+                set_side(&mut style.computed_border_width, side, w);
                 set_side(&mut style.border_style, side, s);
-                set_side(&mut style.border_color, side, col);
+                set_border_color(style, parent, side, value, color);
             }
         }
         "border-width" => {
             if let Some(e) = parse_edges(&comps, |c| border_width(c, ctx)) {
-                style.border_width = e;
+                style.computed_border_width = e;
             }
         }
         "border-style" => {
@@ -4034,13 +4039,15 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "border-color" => {
-            if let Some(e) = parse_edges(&comps, |c| color_of(c, style)) {
-                style.border_color = e;
+            if let Some(edges) = parse_edges(&comps, |c| values::parse_color_component(c).map(|color| (c, color))) {
+                for (side, (value, color)) in edges.as_array().into_iter().enumerate() {
+                    set_border_color(style, parent, side, value, color);
+                }
             }
         }
         "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
             if let Some(w) = border_width(c0, ctx) {
-                set_side(&mut style.border_width, side_index(name), w);
+                set_side(&mut style.computed_border_width, side_index(name), w);
             }
         }
         "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
@@ -4049,8 +4056,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
-            if let Some(c) = color_of(c0, style) {
-                set_side(&mut style.border_color, side_index(name), c);
+            if let Some(color) = values::parse_color_component(c0) {
+                set_border_color(style, parent, side_index(name), c0, color);
             }
         }
         "box-sizing" => {
