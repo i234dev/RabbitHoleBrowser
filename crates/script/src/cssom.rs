@@ -1038,6 +1038,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::props::grid_css::shorthand(prop, &get).unwrap_or_default()
         }
         "display" => display_css(s.display).to_string(),
+        "overlay" => if s.overlay { "auto" } else { "none" }.into(),
         "reading-flow" => s.reading_flow.keyword().to_string(),
         "reading-order" => s.reading_order.to_string(),
         "table-layout" => if s.table_layout_fixed { "fixed" } else { "auto" }.into(),
@@ -1476,6 +1477,9 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
     };
     if let Some(flush) = flush { realm.call(flush, Value::Undefined, &[])?; }
     let ComputedReference { node, pseudo } = reference;
+    if property == "overlay" && pseudo.is_some() {
+        return Ok(Value::str("none"));
+    }
     if property.starts_with("--") {
         let tokens = with_env(|env| {
             if node.doc == 0 {
@@ -1578,6 +1582,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
             ":after" | "::after" => Some(PseudoElement::After),
             ":first-letter" | "::first-letter" => Some(PseudoElement::FirstLetter),
             ":first-line" | "::first-line" => Some(PseudoElement::FirstLine),
+            "::backdrop" => Some(PseudoElement::Backdrop),
             "::marker" => Some(PseudoElement::Marker),
             "::placeholder" => Some(PseudoElement::Placeholder),
             _ => None,

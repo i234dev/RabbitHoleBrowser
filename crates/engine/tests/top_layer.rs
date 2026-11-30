@@ -499,6 +499,29 @@ fn removing_a_modal_ancestor_drops_modal_state_but_preserves_the_open_attribute(
 }
 
 #[test]
+fn computed_overlay_follows_the_top_layer_and_ignores_author_values() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=panel style='overlay:auto!important'>Dialog</dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    let result = eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel');
+        const style = getComputedStyle(panel);
+        const backdrop = getComputedStyle(panel, '::backdrop');
+        const overlays = () => [style.overlay, backdrop.overlay].join(',');
+        const closed = overlays();
+        panel.showModal();
+        panel.style.setProperty('overlay', 'none', 'important');
+        const modal = overlays();
+        panel.close();
+        [CSS.supports('overlay', 'auto'), CSS.supports('overlay', 'fixed'), closed, modal, overlays()].join('|');
+    "#);
+    assert_eq!(result, "true|false|none,none|auto,none|none,none");
+}
+
+#[test]
 fn hidden_backdrop_does_not_target_the_modal_from_a_click_on_inert_content() {
     let mut engine = engine();
     let mut page = engine.load_html(

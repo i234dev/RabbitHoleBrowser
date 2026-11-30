@@ -1733,6 +1733,8 @@ pub struct ComputedStyle {
     /// positions distinguish hypothetical block and inline-level boxes.
     pub display_before_blockification: Display,
     pub position: Position,
+    /// UA-controlled overlay of an element currently rendered in the top layer.
+    pub overlay: bool,
     pub position_area: crate::props::anchor::PositionArea,
     pub anchor_scope: crate::props::anchor::AnchorScope,
     pub anchor_names: Option<std::rc::Rc<[String]>>,
@@ -2224,6 +2226,7 @@ impl ComputedStyle {
             display: Display::Inline,
             display_before_blockification: Display::Inline,
             position: Position::Static,
+            overlay: false,
             position_area: Default::default(),
             anchor_scope: Default::default(),
             anchor_names: None,
