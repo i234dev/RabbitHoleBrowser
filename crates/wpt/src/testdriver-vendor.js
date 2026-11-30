@@ -59,13 +59,20 @@
       console.log("@@TD@@" + JSON.stringify(Object.assign({ id, action, sender: contextPath(self), realm, target: contextPath(target), targetRealm: target.__rhTestDriverRealm }, data)));
     });
   }
-  function centerOf(el) {
-    const r = el.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  function inViewCenter(el) {
+    const view = el.ownerDocument.defaultView;
+    const rects = Array.from(el.getClientRects());
+    const rect = rects.find(r => r.width !== 0 && r.height !== 0) || rects[0];
+    if (!rect || !view) throw new Error("Element origin has no client rectangle");
+    const left = Math.max(0, rect.left);
+    const right = Math.min(view.innerWidth, rect.right);
+    const top = Math.max(0, rect.top);
+    const bottom = Math.min(view.innerHeight, rect.bottom);
+    return { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
   }
   internal.in_automation = true;
-  internal.click = function (element, coords) {
-    const c = coords || centerOf(element);
+  internal.click = async function (element, coords) {
+    const c = coords || inViewCenter(element);
     return request("click", { x: c.x, y: c.y }, element.ownerDocument.defaultView);
   };
   internal.send_keys = function (element, keys) {
@@ -73,7 +80,7 @@
     return request("keys", { keys: String(keys) }, element.ownerDocument.defaultView);
   };
   // WebDriver actions: element origins become viewport coordinates here.
-  internal.action_sequence = function (actions, context) {
+  internal.action_sequence = async function (actions, context) {
     const sources = (actions || []).map(function (src) {
       return {
         type: src.type,
@@ -81,8 +88,8 @@
           const out = Object.assign({}, a);
           if (a.type === "pointerMove" || a.type === "scroll") {
             let x = a.x || 0, y = a.y || 0;
-            if (a.origin && typeof a.origin === "object" && a.origin.getBoundingClientRect) {
-              const c = centerOf(a.origin);
+            if (a.origin && typeof a.origin === "object" && a.origin.getClientRects) {
+              const c = inViewCenter(a.origin);
               x += c.x; y += c.y;
               out.origin = "viewport";
             } else if (a.origin === "pointer") {
