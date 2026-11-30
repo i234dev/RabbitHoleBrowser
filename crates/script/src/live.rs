@@ -473,6 +473,28 @@ fn selection_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     }
 }
 
+fn textarea_selection_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if node_arg(realm, &arg(args, 0))?.doc != 0 {
+        return Ok(Value::str(""));
+    }
+    let Some(focused) = state().borrow().focused else { return Ok(Value::str("")); };
+    Ok(with_doc(0, |doc| {
+        let is_textarea = doc.element(focused).is_some_and(|element| {
+            element.ns == rabbithole_dom::Namespace::Html && element.tag == "textarea"
+        });
+        if !is_textarea || doc.tree_root(focused) != Document::ROOT {
+            return Value::str("");
+        }
+        let selection = doc.control_selection(focused);
+        if selection.start == selection.end {
+            return Value::str("");
+        }
+        let value = doc.control_value(focused).map(str::to_owned).unwrap_or_else(|| doc.text_content(focused));
+        let units = value.encode_utf16().skip(selection.start).take(selection.end - selection.start).collect();
+        Value::String(rabbithole_js::JsStr::from_units(units))
+    }))
+}
+
 /// `caretPositionFromPoint(x, y)`: `[textNode, offset]` nearest to a
 /// viewport point, or `null`.
 fn caret_position_from_point(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -551,6 +573,7 @@ pub(crate) fn install(realm: &mut Realm, natives: rabbithole_js::ObjectId) {
     realm.define_method(natives, "selectionSync", 2, selection_sync);
     realm.define_method(natives, "selectionSet", 4, selection_set);
     realm.define_method(natives, "selectionText", 1, selection_text);
+    realm.define_method(natives, "textareaSelectionText", 1, textarea_selection_text);
     realm.define_method(natives, "caretPositionFromPoint", 2, caret_position_from_point);
     realm.define_method(natives, "setHighlights", 1, set_highlights);
 }

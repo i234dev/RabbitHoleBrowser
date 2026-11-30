@@ -1043,10 +1043,12 @@
       return comparePoints(r.startContainer, r.startOffset, node, 0) <= 0 && comparePoints(r.endContainer, r.endOffset, node, len) >= 0;
     }
     toString() {
-      const r = selRange(this[S]);
-      if (!r || r.collapsed) return '';
+      const state = this[S];
+      const r = selRange(state);
+      // A focused textarea keeps its selection separately from document ranges.
+      if (!r || r.collapsed) return N.textareaSelectionText(state.doc);
       // As rendered (line breaks, collapsed white space), like innerText.
-      const t = N.selectionText(this[S].doc);
+      const t = N.selectionText(state.doc);
       return t === null ? r.toString() : t;
     }
   }
