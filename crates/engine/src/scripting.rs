@@ -96,6 +96,8 @@ pub struct ScriptState {
     /// the document (bubbling to the window) on the next task turn, once
     /// per turn however many times the position changed.
     pub scroll_event_pending: bool,
+    /// An instant viewport scroll completed and its `scrollend` is pending.
+    scrollend_event_pending: bool,
     /// A style update found that this focused element no longer renders.
     pub(crate) focus_fixup_pending: Option<NodeId>,
 }
@@ -701,10 +703,7 @@ impl HostEnv for EngineEnv<'_> {
         let max_y = (self.page.content_height() - vp.height).max(0.0);
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         let (x, y) = (finite(x).clamp(0.0, max_x), finite(y).clamp(0.0, max_y));
-        if (x, y) != self.page.page_scroll {
-            self.page.script.scroll_event_pending = true;
-        }
-        self.engine.set_page_scroll(self.page, x, y);
+        self.engine.set_instant_page_scroll(self.page, x, y);
         self.page.requested_scroll = Some((x, y));
     }
     fn fetch(&mut self, req: Request) -> Result<Response, String> {
@@ -1836,11 +1835,15 @@ impl Engine {
         let anim_out = self.dispatch_animation_events(page);
         let scroll_anim_out = self.advance_scroll_animations(page);
         let link_out = self.fire_link_events(page);
-        let scroll_out = if std::mem::take(&mut page.script.scroll_event_pending) {
+        let scrollend_document = std::mem::take(&mut page.script.scrollend_event_pending).then(|| page.doc.weak_identity());
+        let mut scroll_out = if std::mem::take(&mut page.script.scroll_event_pending) {
             self.dispatch_window_event(page, "scroll")
         } else {
             ScriptOutcome::default()
         };
+        if scrollend_document.is_some_and(|document| document.is_for(&page.doc)) {
+            scroll_out.merge(self.dispatch_event(page, Document::ROOT, "scrollend", plain_init(false)));
+        }
         let mut out = self.flush_focus_fixup(page);
         let (result, script_out) = if let Some(deadline) = console_deadline {
             let now = self.start.elapsed().as_secs_f64() * 1000.0;
@@ -2107,9 +2110,21 @@ impl Engine {
         }
         self.sync_frames(page);
         if let Some(y) = page.fragment_scroll(url.fragment.as_deref().unwrap_or("")) {
-            self.set_page_scroll(page, 0.0, y);
+            self.set_instant_page_scroll(page, 0.0, y);
         }
         Some(ScriptOutcome::default())
+    }
+
+    /// Queue the viewport events for a scroll that starts and finishes in
+    /// this operation. The embedder's scroll-position updates also use
+    /// `set_page_scroll` directly when a gesture is still in progress.
+    fn set_instant_page_scroll(&self, page: &mut Page, x: f32, y: f32) {
+        if page.page_scroll == (x, y) {
+            return;
+        }
+        page.script.scroll_event_pending = true;
+        page.script.scrollend_event_pending = true;
+        self.set_page_scroll(page, x, y);
     }
 
     /// Dispatch a window-level event (`resize`, `scroll`, `hashchange`, ...).
@@ -2313,7 +2328,7 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || self.script.scroll_event_pending
+        if !self.script.link_events.is_empty() || self.script.scroll_event_pending || self.script.scrollend_event_pending
             || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
             due = Some(0.0);
         }
