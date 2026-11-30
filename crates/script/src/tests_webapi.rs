@@ -981,6 +981,23 @@ fn cssom_nested_rules_keep_declaration_runs_in_order() {
 }
 
 #[test]
+fn cssom_replaces_owner_sheet_when_identical_text_nodes_are_replaced() {
+    let out = logs_of(
+        "<html><head><style id=s>.a { color: red; }</style></head></html>",
+        r#"
+        const owner = document.getElementById('s');
+        const source = owner.innerHTML;
+        const previous = owner.sheet;
+        previous.cssRules[0].style.color = 'olivedrab';
+        console.log(owner.sheet === previous, owner.sheet.cssRules[0].style.color);
+        owner.innerHTML = source;
+        console.log(owner.sheet === previous, owner.sheet.cssRules[0].style.color);
+        "#,
+    );
+    assert_eq!(out, vec!["true olivedrab", "false red"]);
+}
+
+#[test]
 fn cssom_functions_expose_and_serialize_mutable_typed_signatures() {
     let out = logs_of(
         "<html></html>",
