@@ -222,6 +222,57 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn details_toggle_events_are_queued_once_for_all_activation_paths() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html>
+        <details id=scripted><summary>JavaScript</summary></details>
+        <details id=authored><summary>Authored</summary></details>
+        <details id=generated>Content</details>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const detailEvents = [];
+        function watchDetails(element) {
+            element.addEventListener('toggle', e => {
+                detailEvents.push([e.target.id, e.oldState, e.newState, e.source === null,
+                    e instanceof ToggleEvent && e.isTrusted && !e.bubbles && !e.cancelable].join(':'));
+            });
+        }
+        const scriptedDetails = document.querySelector('#scripted');
+        const authoredDetails = document.querySelector('#authored');
+        const parsedDetails = new DOMParser().parseFromString('<details id=parsed open>', 'text/html').querySelector('details');
+        watchDetails(parsedDetails);
+        watchDetails(scriptedDetails);
+        watchDetails(authoredDetails);
+        watchDetails(document.querySelector('#generated'));
+        scriptedDetails.open = true;
+        scriptedDetails.setAttribute('open', 'same boolean state');
+        scriptedDetails.removeAttributeNS(null, 'open');
+        authoredDetails.querySelector('summary').click();
+        detailEvents.length
+    "#), "0");
+
+    let generated = page.doc.element_by_id("generated").unwrap();
+    let rect = page.client_rect_of(generated).unwrap();
+    engine.click_at(&mut page, rect.x + 4.0, rect.y + 4.0, Default::default());
+    assert!(page.doc.attr(generated, "open").is_some());
+    assert_eq!(eval(&engine, &mut page, "detailEvents.length"), "0");
+
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, "detailEvents.join('|')"), concat!(
+        "parsed:closed:open:true:true|",
+        "scripted:closed:closed:true:true|",
+        "authored:closed:open:true:true|",
+        "generated:closed:open:true:true",
+    ));
+    eval(&engine, &mut page, "authoredDetails.open = true; scriptedDetails.open = false;");
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, "detailEvents.length"), "4");
+}
+
+#[test]
 fn imperative_popover_options_validate_source_and_no_op_toggles() {
     let mut engine = engine();
     let mut page = engine.load_html(

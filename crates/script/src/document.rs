@@ -803,6 +803,7 @@ pub(crate) fn new_aux_document_from(realm: &mut Realm, doc: Document) -> Value {
         st.extra_docs.push(doc.into());
         st.extra_docs.len() as u32
     };
+    crate::element::queue_pending_details_toggles(realm, key);
     wrap(realm, NodeRef { doc: key, node: Document::ROOT })
 }
 

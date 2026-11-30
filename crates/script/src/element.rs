@@ -100,6 +100,9 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         let changed_selection = select.filter(|&select| doc.first_selected_option(select) != previous_selection);
         (old, close_popover, aria, changed_selection)
     });
+    if name == "open" {
+        queue_pending_details_toggles(realm, n.doc);
+    }
     if aria {
         crate::aria::attribute_changed(n, &name);
     }
@@ -137,6 +140,21 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
 pub(crate) fn get_attribute(n: NodeRef, name: &str) -> Option<String> {
     let name = attr_name_for(n, name);
     with_doc(n.doc, |doc| doc.attr(n.node, &name).map(|s| s.to_string()))
+}
+
+pub(crate) fn toggle_details(realm: &mut Realm, n: NodeRef) {
+    let open = with_doc(n.doc, |doc| doc.element(n.node).filter(|e| e.ns == rabbithole_dom::Namespace::Html && e.tag == "details")
+        .map(|e| e.attr("open").is_some()));
+    if let Some(open) = open {
+        set_attribute(realm, n, "open", if open { None } else { Some("") });
+    }
+}
+
+pub(crate) fn queue_pending_details_toggles(realm: &mut Realm, doc: u32) {
+    for (node, open) in with_doc(doc, Document::take_details_toggles) {
+        let (old, new) = if open { ("closed", "open") } else { ("open", "closed") };
+        queue_element_toggle(realm, NodeRef { doc, node }, old, new, None);
+    }
 }
 
 // ------------------------------------------------------------------ Element
@@ -234,7 +252,7 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         Some((k, _)) => k,
         None => qname.clone(),
     };
-    if ns.is_none() && (name == "popover" || option_selection_attribute(&name)) {
+    if ns.is_none() && (matches!(name.as_str(), "popover" | "open") || option_selection_attribute(&name)) {
         set_attribute(realm, n, &name, Some(&value));
         return Ok(Value::Undefined);
     }
@@ -3831,14 +3849,14 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool, source: Option<NodeR
     if !host.borrow_mut().dialog_transitions.insert(n) {
         return Ok(Value::Undefined);
     }
-    let allowed = crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "closed", "open", true, source);
+    let allowed = crate::events::fire_element_toggle(realm, n, "beforetoggle", "closed", "open", true, source);
     host.borrow_mut().dialog_transitions.remove(&n);
     if !allowed || node_of(realm, &this) != Some(n) || with_doc(n.doc, |doc| {
         doc.attr(n.node, "open").is_some() || modal && (!doc.is_connected(n.node) || doc.popover_open(n.node))
     }) {
         return Ok(Value::Undefined);
     }
-    queue_dialog_toggle(realm, n, "closed", "open", source);
+    queue_element_toggle(realm, n, "closed", "open", source);
     if modal {
         with_doc(n.doc, |doc| doc.top_layer.push(n.node));
     }
@@ -3989,13 +4007,13 @@ pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>,
     if !host.borrow_mut().dialog_transitions.insert(n) {
         return Ok(());
     }
-    crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "open", "closed", false, source);
+    crate::events::fire_element_toggle(realm, n, "beforetoggle", "open", "closed", false, source);
     host.borrow_mut().dialog_transitions.remove(&n);
     if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
         return Ok(());
     }
     let was_modal = with_doc(n.doc, |doc| doc.is_modal(n.node));
-    queue_dialog_toggle(realm, n, "open", "closed", source);
+    queue_element_toggle(realm, n, "open", "closed", source);
     with_doc(n.doc, |doc| doc.top_layer.retain(|&t| t != n.node));
     set_attribute(realm, n, "open", None);
     let dialog = wrap(realm, n);
@@ -4037,12 +4055,12 @@ pub(crate) fn activate_dialog_command(realm: &mut Realm, target: NodeRef, source
     }
 }
 
-fn queue_dialog_toggle(realm: &mut Realm, dialog: NodeRef, old: &'static str, new: &'static str, source: Option<NodeRef>) {
-    let wrapper = wrap(realm, dialog);
+fn queue_element_toggle(realm: &mut Realm, node: NodeRef, old: &'static str, new: &'static str, source: Option<NodeRef>) {
+    let wrapper = wrap(realm, node);
     let _root = realm.root(wrapper.clone());
     let object = wrapper.as_object().unwrap();
     let host = state();
-    let pending = host.borrow_mut().dialog_toggle_tasks.remove(&object);
+    let pending = host.borrow_mut().element_toggle_tasks.remove(&object);
     let old = if let Some((timer, previous)) = pending {
         crate::window::clear_timer(realm, timer);
         previous
@@ -4050,21 +4068,21 @@ fn queue_dialog_toggle(realm: &mut Realm, dialog: NodeRef, old: &'static str, ne
         old
     };
     let source = source.map(|source| wrap(realm, source)).unwrap_or(Value::Null);
-    let toggle = realm.new_native_function("toggleDialogEvent", 4, fire_dialog_toggle);
+    let toggle = realm.new_native_function("toggleElementEvent", 4, fire_element_toggle);
     let timer = crate::window::add_timer(realm, Value::Object(toggle), 0.0, vec![wrapper, Value::str(old), Value::str(new), source], false);
-    host.borrow_mut().dialog_toggle_tasks.insert(object, (timer, old));
+    host.borrow_mut().element_toggle_tasks.insert(object, (timer, old));
 }
 
-fn fire_dialog_toggle(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+fn fire_element_toggle(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let wrapper = arg(args, 0);
     let Some(node) = node_of(realm, &wrapper) else {
         return Ok(Value::Undefined);
     };
-    state().borrow_mut().dialog_toggle_tasks.remove(&wrapper.as_object().unwrap());
+    state().borrow_mut().element_toggle_tasks.remove(&wrapper.as_object().unwrap());
     let old = arg_str(realm, args, 1)?;
     let new = arg_str(realm, args, 2)?;
     let source = node_of(realm, &arg(args, 3));
-    crate::events::fire_dialog_toggle(realm, node, "toggle", &old, &new, false, source);
+    crate::events::fire_element_toggle(realm, node, "toggle", &old, &new, false, source);
     Ok(Value::Undefined)
 }
 
@@ -4187,7 +4205,7 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
     let ns = ns_arg(realm, args, 0)?;
     let local = arg_str(realm, args, 1)?;
     if let Some((k, _)) = find_attr_ns(n, ns.as_deref(), &local) {
-        if ns.is_none() && (k == "popover" || option_selection_attribute(&k)) {
+        if ns.is_none() && (matches!(k.as_str(), "popover" | "open") || option_selection_attribute(&k)) {
             set_attribute(realm, n, &k, None);
             return Ok(Value::Undefined);
         }

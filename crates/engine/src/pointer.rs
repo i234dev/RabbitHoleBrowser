@@ -855,6 +855,24 @@ impl Engine {
         handled.then(|| self.settle(page, false))
     }
 
+    fn toggle_details_from_user(&self, page: &mut Page, node: NodeId) -> ScriptOutcome {
+        let Some(mut host) = page.script.host.take() else {
+            let open = page.doc.attr(node, "open").is_some();
+            set_attr(&mut page.doc, node, "open", if open { None } else { Some("") });
+            self.restyle(page);
+            return ScriptOutcome { relayout: true, ..ScriptOutcome::default() };
+        };
+        {
+            let mut env = EngineEnv { engine: self, page };
+            host.realm().begin_task();
+            host.toggle_details(&mut env, node);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+        }
+        page.script.host = Some(host);
+        self.settle(page, false)
+    }
+
     /// Escape requests closure of the top layer or a script close watcher.
     pub fn cancel_modal(&self, page: &mut Page) -> Option<ScriptOutcome> {
         let target = page.doc.last_close_request_target();
@@ -1334,11 +1352,7 @@ impl Engine {
             None
         };
         if let Some(details) = details {
-            let open = page.doc.attr(details, "open").is_some();
-            set_attr(&mut page.doc, details, "open", if open { None } else { Some("") });
-            self.restyle(page);
-            out.relayout = true;
-            self.dispatch_into(page, &mut out, details, "toggle", EventInit::simple(false, false));
+            out.merge(self.toggle_details_from_user(page, details));
             return (ClickAction::Changed, out);
         }
         let action = match tag.as_str() {

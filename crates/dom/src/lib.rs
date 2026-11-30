@@ -354,6 +354,8 @@ pub struct Document {
     pub pending_srcdoc: std::collections::HashSet<NodeId>,
     /// Assigning src can replace deferred navigation even when the text is unchanged.
     pub pending_iframe_src: std::collections::HashSet<NodeId>,
+    /// Ordered notifications of changes to the presence of a details open attribute.
+    pending_details_toggles: Vec<(NodeId, bool)>,
     autofocus: DocumentAutofocus,
     /// Quirks mode decided by the parser from the DOCTYPE.
     pub quirks_mode: QuirksMode,
@@ -494,6 +496,7 @@ impl Document {
             parsed_svg_script_text: HashMap::new(),
             pending_srcdoc: Default::default(),
             pending_iframe_src: Default::default(),
+            pending_details_toggles: Vec::new(),
             autofocus: DocumentAutofocus::default(),
             quirks_mode: QuirksMode::NoQuirks,
             allow_declarative_shadow_roots: false,
@@ -660,7 +663,11 @@ impl Document {
 
     fn create_html_element(&mut self, tag: String, prefix: Option<String>, attrs: Vec<(String, String)>) -> NodeId {
         let is = attrs.iter().find(|(name, _)| name == "is").map(|(_, value)| value.clone());
+        let open_details = tag == "details" && attrs.iter().any(|(name, _)| name == "open");
         let element = self.create(NodeData::Element(ElementData { tag, attrs, ns: Namespace::Html, prefix }));
+        if open_details {
+            self.pending_details_toggles.push((element, true));
+        }
         if let Some(is) = is {
             self.custom_element_is.insert(element, is);
         }
@@ -1317,6 +1324,9 @@ impl Document {
         }
         self.nodes[copy].data = std::mem::replace(&mut other.nodes[root].data, NodeData::Comment(String::new()));
         self.record_initial_dialog_close_order(copy);
+        if self.element(copy).is_some_and(|e| e.ns == Namespace::Html && e.tag == "details" && e.attr("open").is_some()) {
+            self.pending_details_toggles.push((copy, true));
+        }
         if self.lookup.active() {
             self.lookup.mark_dirty(copy);
         }
@@ -1400,6 +1410,14 @@ impl Document {
         self.set_attr_inner(id, name, value, false);
     }
 
+    pub fn has_pending_details_toggles(&self) -> bool {
+        !self.pending_details_toggles.is_empty()
+    }
+
+    pub fn take_details_toggles(&mut self) -> Vec<(NodeId, bool)> {
+        std::mem::take(&mut self.pending_details_toggles)
+    }
+
     /// Script delivers the popover's closing events after committing the
     /// attribute mutation, with the old top-layer state still available.
     pub fn set_popover_attribute(&mut self, id: NodeId, value: Option<&str>) {
@@ -1412,6 +1430,7 @@ impl Document {
         let is_html = self.is_html;
         let NodeData::Element(el) = &mut self.nodes[id].data else { return };
         let name = if is_html && el.ns == Namespace::Html { name.to_ascii_lowercase() } else { name.to_string() };
+        let details_open = name == "open" && el.ns == Namespace::Html && el.tag == "details";
         if name == "src" && el.tag == "iframe" && el.ns == Namespace::Html
             && el.attr("srcdoc").is_none() && (value.is_some() || el.attr("src").is_some())
         {
@@ -1456,6 +1475,9 @@ impl Document {
         }
         if let Some(entry) = &mut self.history.pending {
             entry.attribute(id, &name, old.as_deref(), value, false);
+        }
+        if details_open && old.is_some() != value.is_some() {
+            self.pending_details_toggles.push((id, value.is_some()));
         }
         if name == "open" && self.is_element(id, "dialog") {
             if old.is_none() && value.is_some() {

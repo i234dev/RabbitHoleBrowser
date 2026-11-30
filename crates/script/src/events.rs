@@ -542,8 +542,8 @@ struct SourcedEventData {
     source: Option<NodeRef>,
 }
 
-pub(crate) fn fire_dialog_toggle(realm: &mut Realm, dialog: NodeRef, ty: &str, old: &str, new: &str, cancelable: bool, source: Option<NodeRef>) -> bool {
-    let target = TargetKey::Node(dialog);
+pub(crate) fn fire_element_toggle(realm: &mut Realm, node: NodeRef, ty: &str, old: &str, new: &str, cancelable: bool, source: Option<NodeRef>) -> bool {
+    let target = TargetKey::Node(node);
     if !any_listener_on_path(realm, target, ty) {
         return true;
     }
@@ -2404,8 +2404,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
         Activation::Summary => {
             let details = with_doc(n.doc, |doc| doc.parent(n.node));
             if let Some(d) = details {
-                let dw = wrap(realm, NodeRef { doc: n.doc, node: d });
-                let _ = realm.invoke(dw, "toggleAttribute", &[Value::str("open")]);
+                crate::element::toggle_details(realm, NodeRef { doc: n.doc, node: d });
             }
         }
         Activation::Label => {
