@@ -988,9 +988,11 @@ fn sr_custom_element_registry(realm: &mut Realm, this: Value, _: &[Value]) -> Js
     let owner = if root.doc == 0 {
         Some(state())
     } else if let Some(frame) = frame_id_of(root.doc) {
-        crate::frames::shared_realm(realm, frame)
+        let frame_owner = crate::frames::shared_realm(realm, frame)
             .and_then(|index| crate::agent::table(realm)?.entries.get(index as usize)?.as_ref())
-            .map(|entry| entry.state.clone())
+            .map(|entry| entry.state.clone());
+        // The separate-agent document bridge exposes its wrapper's registry.
+        Some(frame_owner.unwrap_or_else(state))
     } else {
         AuxiliaryDocument::lookup(root.doc).or_else(|| FrameDocument::lookup(root.doc)?.retired())
             .and_then(|document| crate::agent::table(realm)?.entries.iter().flatten()
