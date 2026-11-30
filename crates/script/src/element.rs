@@ -1754,15 +1754,7 @@ fn set_script_focus(realm: &mut Realm, target: Option<NodeId>) {
     }
     state().borrow_mut().focused = target;
     with_env(|env| env.focus_node(target));
-    if let Some(p) = prev {
-        crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(p)), "blur", crate::EventInit::simple(false, false), true);
-        crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(p)), "focusout", crate::EventInit::simple(true, false), true);
-    }
-    if let Some(target) = target {
-        let target = TargetKey::Node(NodeRef::main(target));
-        crate::events::dispatch(realm, target, "focus", crate::EventInit::simple(false, false), true);
-        crate::events::dispatch(realm, target, "focusin", crate::EventInit::simple(true, false), true);
-    }
+    crate::events::dispatch_focus_change(realm, prev, target);
 }
 
 fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1772,15 +1764,11 @@ fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     }
     let focused = state().borrow().focused;
     // (A host that delegates focus blurs the focused element inside it.)
-    let n = match focused {
-        Some(f) if f == n.node => n,
-        Some(f) if n.doc == 0 && with_doc(0, |doc| delegating_root(doc, n.node).is_some_and(|root| shadow_including_ancestor(doc, root, f))) => NodeRef::main(f),
-        _ => return Ok(Value::Undefined),
-    };
-    state().borrow_mut().focused = None;
-    with_env(|env| env.focus_node(None));
-    crate::events::dispatch(realm, TargetKey::Node(n), "blur", crate::EventInit::simple(false, false), true);
-    crate::events::dispatch(realm, TargetKey::Node(n), "focusout", crate::EventInit::simple(true, false), true);
+    if n.doc == 0 && focused.is_some_and(|f| f == n.node || with_doc(0, |doc| {
+        delegating_root(doc, n.node).is_some_and(|root| shadow_including_ancestor(doc, root, f))
+    })) {
+        set_script_focus(realm, None);
+    }
     Ok(Value::Undefined)
 }
 
