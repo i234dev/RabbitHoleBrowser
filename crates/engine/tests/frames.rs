@@ -1125,13 +1125,14 @@ fn unreferenced_bridged_frame_wrappers_and_listener_cycles_are_collected() {
 
     let mut e = engine();
     e.shared_frame_agents = false;
-    let mut page = load(&mut e, r#"<iframe srcdoc="<p>probe</p>"></iframe>"#);
+    let mut page = load(&mut e, r#"<iframe srcdoc="<p class='probe'>probe</p>"></iframe>"#);
     eval(&e, &mut page, r#"
         (() => {
             const frame = document.querySelector('iframe');
             const probe = frame.contentDocument.querySelector('p');
             probe.addEventListener('probe', () => probe.textContent);
             globalThis.frameProbe = probe;
+            globalThis.frameClasses = probe.classList;
             frame.remove();
         })();
     "#);
@@ -1141,6 +1142,9 @@ fn unreferenced_bridged_frame_wrappers_and_listener_cycles_are_collected() {
         realm.get_str(Value::Object(realm.global()), "frameProbe").unwrap().as_object().unwrap()
     };
     eval(&e, &mut page, "delete globalThis.frameProbe; void 0");
+    page.script.host.as_mut().unwrap().gc();
+    assert_eq!(eval(&e, &mut page, "frameClasses[0]"), "probe");
+    eval(&e, &mut page, "delete globalThis.frameClasses; void 0");
     let host = page.script.host.as_mut().unwrap();
     host.gc();
     assert!(host.realm().heap.try_get(probe).is_none());

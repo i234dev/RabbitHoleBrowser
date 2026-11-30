@@ -265,6 +265,9 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     if child.doc == target_doc {
         return child;
     }
+    // Repointing the last wrapper must leave the source document alive
+    // through the remaining adoption steps.
+    let _source_frame = FrameDocument::lookup(child.doc);
     remove_node(realm, child);
     // (Main document, script-created documents and same-origin frame
     // documents all go through `with_doc`.)
@@ -334,7 +337,9 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
             if let Some(h) = realm.host_data_mut::<crate::host::HeldNode>(target) {
                 *h = crate::host::HeldNode::in_owner(to, h.serial);
             }
-            crate::element::repoint_token_lists(realm, obj, from, to);
+            if !move_roots {
+                crate::element::repoint_token_lists(realm, obj, from, to);
+            }
             st.wrappers.insert(to, obj);
         }
         if let Some(l) = st.listeners.remove(&TargetKey::Node(from)) {
@@ -365,6 +370,9 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
     drop(st);
     for (from, to, wrapper, handlers) in moved_roots {
         move_frame_roots(realm, from, to, wrapper, &handlers);
+        if let Some(wrapper) = wrapper {
+            crate::element::repoint_token_lists(realm, wrapper, from, to);
+        }
     }
 }
 
