@@ -579,9 +579,8 @@ impl FrameRegistry {
         let selection = self.focused.get(&root).copied().unwrap_or(FocusSelection::Legacy(root));
         let selected = selection.context();
         let activate = match update {
-            FocusUpdate::ClearElement => selected.is_some_and(|selected| {
-                frame == selected || self.child_towards(frame, selected).is_some()
-            }),
+            FocusUpdate::ClearElement => matches!(selection, FocusSelection::Legacy(selected)
+                if frame == selected || self.child_towards(frame, selected).is_some()),
             FocusUpdate::ActivateContext => true,
             FocusUpdate::KeepContext => false,
         };

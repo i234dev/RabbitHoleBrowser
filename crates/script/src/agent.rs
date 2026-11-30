@@ -593,6 +593,7 @@ pub(crate) fn in_node_realm(realm: &mut Realm, this: &Value, args: &[Value], nat
 /// its retired document.
 pub(crate) fn release_document(state: &Rc<RefCell<HostState>>) {
     let Ok(mut st) = state.try_borrow_mut() else { return };
+    st.focused = None;
     st.listeners.clear();
     st.listener_counts.clear();
     st.inline_handlers.clear();
