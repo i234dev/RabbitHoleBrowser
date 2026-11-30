@@ -234,12 +234,12 @@ pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, HpackError> {
 #[derive(Debug, Default)]
 struct DynamicTable {
     /// Newest first.
-    entries: VecDeque<(String, String)>,
+    entries: VecDeque<(Vec<u8>, Vec<u8>)>,
     size: usize,
     max_size: usize,
 }
 
-fn entry_size(name: &str, value: &str) -> usize {
+fn entry_size(name: &[u8], value: &[u8]) -> usize {
     name.len() + value.len() + 32
 }
 
@@ -262,7 +262,7 @@ impl DynamicTable {
         }
     }
 
-    fn insert(&mut self, name: String, value: String) {
+    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
         let sz = entry_size(&name, &value);
         if sz > self.max_size {
             // An entry larger than the table empties it (RFC 7541 4.4).
@@ -276,15 +276,15 @@ impl DynamicTable {
     }
 
     /// 1-based HPACK index across static + dynamic tables.
-    fn get(&self, index: usize) -> Option<(&str, &str)> {
+    fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
         if index == 0 {
             return None;
         }
         if index <= STATIC_TABLE.len() {
             let (n, v) = STATIC_TABLE[index - 1];
-            return Some((n, v));
+            return Some((n.as_bytes(), v.as_bytes()));
         }
-        self.entries.get(index - STATIC_TABLE.len() - 1).map(|(n, v)| (n.as_str(), v.as_str()))
+        self.entries.get(index - STATIC_TABLE.len() - 1).map(|(n, v)| (n.as_slice(), v.as_slice()))
     }
 }
 
@@ -312,25 +312,40 @@ impl Decoder {
 
     /// Dynamic table entries, newest first (for tests).
     pub fn table_entries(&self) -> Vec<(String, String)> {
-        self.table.entries.iter().cloned().collect()
+        self.table.entries.iter().map(|(name, value)| {
+            (String::from_utf8_lossy(name).into_owned(), String::from_utf8_lossy(value).into_owned())
+        }).collect()
     }
 
-    fn read_string(buf: &[u8], pos: &mut usize) -> Result<String, HpackError> {
+    fn read_string(buf: &[u8], pos: &mut usize) -> Result<Vec<u8>, HpackError> {
         let huff = buf.get(*pos).ok_or(HpackError::Truncated)? & 0x80 != 0;
         let len = decode_int(buf, pos, 7)?;
         let end = pos.checked_add(len).ok_or(HpackError::Truncated)?;
         let raw = buf.get(*pos..end).ok_or(HpackError::Truncated)?;
         *pos = end;
-        let bytes = if huff { huffman_decode(raw)? } else { raw.to_vec() };
-        // Header values are octets; keep invalid UTF-8 lossily.
-        Ok(match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        })
+        if huff { huffman_decode(raw) } else { Ok(raw.to_vec()) }
     }
 
     /// Decode one complete header block.
     pub fn decode(&mut self, buf: &[u8]) -> Result<Vec<(String, String)>, HpackError> {
+        Ok(self.decode_octets(buf)?.into_iter().map(|(name, value)| {
+            (String::from_utf8_lossy(&name).into_owned(), String::from_utf8_lossy(&value).into_owned())
+        }).collect())
+    }
+
+    pub(crate) fn decode_byte_strings(&mut self, buf: &[u8]) -> Result<Vec<(String, String)>, HpackError> {
+        Ok(self.decode_octets(buf)?.into_iter().map(|(name, value)| {
+            let name = String::from_utf8(name).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+            let value = if value.is_ascii() {
+                String::from_utf8(value).expect("ASCII header value")
+            } else {
+                crate::headers::byte_string(&value)
+            };
+            (name, value)
+        }).collect())
+    }
+
+    fn decode_octets(&mut self, buf: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, HpackError> {
         let mut out = Vec::new();
         let mut pos = 0;
         let mut list_size = 0usize;
@@ -341,14 +356,14 @@ impl Decoder {
                 // Indexed header field.
                 let idx = decode_int(buf, &mut pos, 7)?;
                 let (n, v) = self.table.get(idx).ok_or(HpackError::BadIndex(idx))?;
-                (n.to_string(), v.to_string())
+                (n.to_vec(), v.to_vec())
             } else if b & 0xc0 == 0x40 {
                 // Literal with incremental indexing.
                 let idx = decode_int(buf, &mut pos, 6)?;
                 let name = if idx == 0 {
                     Self::read_string(buf, &mut pos)?
                 } else {
-                    self.table.get(idx).ok_or(HpackError::BadIndex(idx))?.0.to_string()
+                    self.table.get(idx).ok_or(HpackError::BadIndex(idx))?.0.to_vec()
                 };
                 let value = Self::read_string(buf, &mut pos)?;
                 self.table.insert(name.clone(), value.clone());
@@ -370,7 +385,7 @@ impl Decoder {
                 let name = if idx == 0 {
                     Self::read_string(buf, &mut pos)?
                 } else {
-                    self.table.get(idx).ok_or(HpackError::BadIndex(idx))?.0.to_string()
+                    self.table.get(idx).ok_or(HpackError::BadIndex(idx))?.0.to_vec()
                 };
                 let value = Self::read_string(buf, &mut pos)?;
                 (name, value)
@@ -443,9 +458,9 @@ impl Encoder {
             }
         }
         for (i, (n, v)) in self.table.entries.iter().enumerate() {
-            if n == name {
+            if n.as_slice() == name.as_bytes() {
                 let idx = STATIC_TABLE.len() + 1 + i;
-                if v.as_bytes() == value {
+                if v.as_slice() == value {
                     return (Some(idx), Some(idx));
                 }
                 name_idx.get_or_insert(idx);
@@ -486,13 +501,10 @@ impl Encoder {
             }
             // Values that change every request (paths, referers) would
             // only churn the table; index them only when small.
-            // The local dynamic table stores UTF-8. Values with other
-            // octets can still be sent as literals without indexing.
-            let indexed_value = std::str::from_utf8(value).ok().filter(|value| {
-                entry_size(name, value) <= self.table.max_size / 2
-                    && !matches!(name, ":path" | "content-length" | "if-none-match" | "if-modified-since")
-            });
-            let (prefix, flag) = if indexed_value.is_some() { (6, 0x40) } else { (4, 0x00) };
+            let index_it = std::str::from_utf8(value).is_ok()
+                && entry_size(name.as_bytes(), value) <= self.table.max_size / 2
+                && !matches!(name, ":path" | "content-length" | "if-none-match" | "if-modified-since");
+            let (prefix, flag) = if index_it { (6, 0x40) } else { (4, 0x00) };
             match name_idx {
                 Some(i) => encode_int(&mut out, i, prefix, flag),
                 None => {
@@ -501,8 +513,8 @@ impl Encoder {
                 }
             }
             self.write_string(&mut out, value);
-            if let Some(value) = indexed_value {
-                self.table.insert(name.to_owned(), value.to_owned());
+            if index_it {
+                self.table.insert(name.as_bytes().to_vec(), value.to_vec());
             }
         }
         out
@@ -686,6 +698,16 @@ mod tests {
         let mut d = Decoder::new(4096);
         assert_eq!(d.decode(&block).unwrap(), h(&[("x-a", "b")]));
         assert_eq!(d.table_size(), 0);
+    }
+
+    #[test]
+    fn response_header_octets_survive_hpack_dynamic_indexing() {
+        let mut decoder = Decoder::new(4096);
+        let block = b"\x40\x05x-raw\x03x\x80x\x40\x06x-utf8\x04x\xc3\xa9x";
+        let expected = h(&[("x-raw", "x\u{80}x"), ("x-utf8", "x\u{c3}\u{a9}x")]);
+        assert_eq!(decoder.decode_byte_strings(block).unwrap(), expected);
+        assert_eq!(decoder.table_size(), 5 + 3 + 32 + 6 + 4 + 32);
+        assert_eq!(decoder.decode_byte_strings(&[0xbf, 0xbe]).unwrap(), expected);
     }
 
     #[test]

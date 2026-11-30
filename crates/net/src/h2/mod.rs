@@ -783,7 +783,7 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
 fn handle_header_block(inner: &Inner, decoder: &mut hpack::Decoder, id: u32, end_stream: bool, block: &[u8]) -> Result<(), (u32, String)> {
     // Always decode, even for streams we already dropped, to keep the
     // HPACK table in sync.
-    let fields = decoder.decode(block).map_err(|e| (COMPRESSION_ERROR, e.to_string()))?;
+    let fields = decoder.decode_byte_strings(block).map_err(|e| (COMPRESSION_ERROR, e.to_string()))?;
     let mut st = inner.st.lock().unwrap();
     if id % 2 == 0 {
         return Err((PROTOCOL_ERROR, "HEADERS on a server-initiated stream".into()));
