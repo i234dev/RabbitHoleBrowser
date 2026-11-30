@@ -383,6 +383,52 @@ fn window_proxies_expose_builtins_and_named_frames() {
 }
 
 #[test]
+fn abort_timeouts_follow_the_iframe_that_supplied_the_interface() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, r#"<iframe id="live"></iframe>
+        <iframe id="removed" srcdoc="<iframe></iframe>"></iframe>"#);
+    let result = eval(&engine, &mut page, r#"
+        var activeFrame = document.querySelector('#live');
+        var removedFrame = document.querySelector('#removed');
+        var liveInterface = activeFrame.contentWindow.AbortSignal;
+        var removedInterface = removedFrame.contentWindow[0].AbortSignal;
+        var activeSignal = liveInterface.timeout(0);
+        var detachedSignal = removedInterface.timeout(0);
+        var abortEvents = [];
+        activeSignal.onabort = () => abortEvents.push(activeSignal.reason.name);
+        detachedSignal.onabort = () => abortEvents.push('detached');
+        removedFrame.remove();
+        [liveInterface === activeFrame.contentWindow.AbortSignal,
+         liveInterface !== removedInterface, activeSignal instanceof liveInterface].join(',');
+    "#);
+    assert_eq!(result, "true,true,true");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "[activeSignal.aborted, detachedSignal.aborted, ...abortEvents].join(',')"),
+        "true,false,TimeoutError");
+}
+
+#[test]
+fn a_saved_abort_timeout_does_not_run_in_the_iframes_next_document() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, r#"<iframe id="child" srcdoc="<p>first</p>"></iframe>"#);
+    eval(&engine, &mut page, r#"
+        var frame = document.querySelector('#child');
+        var proxy = frame.contentWindow;
+        var oldInterface = proxy.AbortSignal;
+        var oldTimeout = oldInterface.timeout;
+        frame.srcdoc = '<p>second</p>';
+    "#);
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, r#"
+        var oldSignal = oldTimeout(0);
+        var newSignal = proxy.AbortSignal.timeout(0);
+        [proxy === frame.contentWindow, proxy.AbortSignal !== oldInterface, proxy.document.body.textContent].join(',');
+    "#), "true,true,second");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "[oldSignal.aborted, newSignal.aborted].join(',')"), "false,true");
+}
+
+#[test]
 fn resized_frame_is_painted_whole() {
     // A frame whose box grows after it was painted (reCAPTCHA's challenge
     // frame) must not keep the old raster's source rectangle.

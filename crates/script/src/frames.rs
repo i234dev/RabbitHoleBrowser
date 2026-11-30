@@ -225,6 +225,7 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "closed" => Value::Bool(!with_env(|env| env.frame_exists(id))),
         "href" => Value::str(&with_env(|env| env.frame_url(id)).unwrap_or_default()),
         "document" => frame_document_value(realm, id),
+        "abortSignal" => crate::misc::frame_abort_signal(realm, id, arg(args, 2)),
         "name" => match with_env(|env| env.frame_name_of(id)) {
             Some(n) => Value::str(&n),
             None => Value::Null,
