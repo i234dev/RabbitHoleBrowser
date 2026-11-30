@@ -2222,7 +2222,7 @@ fn svg_transform_text(s: &rabbithole_style::ComputedStyle, attribute: Option<&st
     if !s.has_transform() && !s.transform_specified {
         return None;
     }
-    let matrix = |[a, b, c, d, x, y]| format!("matrix({a}, {b}, {c}, {d}, {x}, {y})");
+    let matrix = |[a, b, c, d, x, y]: [f32; 6]| format!("matrix({a}, {b}, {c}, {d}, {x}, {y})");
     let mut out = String::new();
     for op in s.transform_ops().iter() {
         let f = match op {
