@@ -3165,7 +3165,8 @@ impl Page {
     fn client_fragment_rect(&self, node: NodeId, mut r: Rect) -> Rect {
         let mut cur = Some(node);
         while let Some(n) = cur {
-            if let Some(s) = self.styles.get(n).filter(|s| s.has_transform()) {
+            let style = self.styles.get(n);
+            if let Some(s) = style.as_ref().filter(|s| s.has_transform()) {
                 let motion = if s.has_motion_path() {
                     self.layout.motion_matrix_in_document(&self.doc, n)
                 } else { None };
@@ -3178,6 +3179,17 @@ impl Page {
                     let full = rabbithole_style::multiply_matrix(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], m), [1.0, 0.0, 0.0, 1.0, -ox, -oy]);
                     r = rabbithole_gfx::path::transform_rect_bounds(&full, r);
                 }
+            }
+            // Layout stores viewport-fixed boxes in viewport coordinates.
+            // Convert back to document space before CSSOM subtracts scroll.
+            if style.is_some_and(|s| s.position == rabbithole_style::Position::Fixed)
+                && self.layout.box_of(&self.doc, n).is_some_and(|b| b.fixed)
+            {
+                return r.translate(self.page_scroll.0, self.page_scroll.1);
+            }
+            // The top layer is painted outside the DOM ancestors' transforms.
+            if self.doc.top_layer.contains(&n) {
+                break;
             }
             cur = self.doc.flat_parent(n);
         }

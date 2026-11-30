@@ -78,6 +78,35 @@ fn client_geometry_tracks_detachment_and_display_changes() {
 }
 
 #[test]
+fn client_geometry_keeps_viewport_fixed_boxes_in_place_during_scroll() {
+    let (engine, mut page) = load(r#"
+        <div id=fixed style="position:fixed;top:20px;left:30px"><span id=inline>Fixed text</span></div>
+        <div style="position:absolute;top:700px;left:0;transform:translateY(10px)">
+            <div id=contained style="position:fixed;top:10px;left:0">Local fixed box</div>
+        </div>
+        <dialog id=modal><span id=inside>Centered dialog</span></dialog>
+        <div style="height:2000px"></div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        const find = id => document.getElementById(id);
+        const top = id => find(id).getBoundingClientRect().top;
+        const lineTop = id => find(id).getClientRects()[0].top;
+        const near = (a, b) => Math.abs(a - b) < 0.01;
+        find('modal').showModal();
+        const props = [top('fixed'), lineTop('inline'), top('modal'), lineTop('inside')];
+        const containedTop = top('contained');
+        window.scrollTo(0, 300);
+        const scrolled = [top('fixed'), lineTop('inline'), top('modal'), lineTop('inside')];
+        [window.scrollY === 300,
+         near(scrolled[0], 20),
+         near(scrolled[2], (innerHeight - find('modal').offsetHeight) / 2),
+         props.every((value, i) => near(value, scrolled[i])),
+         near(top('contained'), containedTop - 300)].join(',');
+    "#);
+    assert_eq!(result, "true,true,true,true,true");
+}
+
+#[test]
 fn svg_fallback_stays_within_a_rendered_svg_subtree() {
     let (engine, mut page) = load(r#"
       <div style="width:380px;height:96px">
