@@ -367,7 +367,22 @@ impl FrameDocument {
         FRAME_ARENAS.with(|arenas| arenas.borrow().get(&doc)?.upgrade().map(Self))
     }
 
-    fn retired(&self) -> Option<AuxiliaryDocument> {
+    pub(crate) fn matches(&self, identity: &rabbithole_dom::DocumentWeak) -> bool {
+        &self.0.identity == identity
+    }
+
+    /// The owning realm addresses this arena as its main document.
+    pub(crate) fn local_doc(&self) -> u32 {
+        if self.0.retired.borrow().is_none() && with_env(|env| {
+            env.frame_id() == self.0.frame && self.0.identity.is_for_live_points(env.doc())
+        }) {
+            0
+        } else {
+            self.0.id
+        }
+    }
+
+    pub(crate) fn retired(&self) -> Option<AuxiliaryDocument> {
         self.0.retired.borrow().clone()
     }
 }

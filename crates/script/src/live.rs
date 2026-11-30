@@ -66,7 +66,10 @@ impl PointLocation {
     }
 
     fn local_doc(&self) -> Option<u32> {
-        if self.frame_arena.is_some() || Rc::ptr_eq(&self.freed, &state().borrow().live_freed) {
+        if let Some(arena) = &self.frame_arena {
+            return Some(arena.local_doc());
+        }
+        if Rc::ptr_eq(&self.freed, &state().borrow().live_freed) {
             return Some(self.doc);
         }
         if let Some(arena) = &self.auxiliary {
@@ -80,10 +83,8 @@ impl PointLocation {
         let here = crate::env::with_env(|env| env.frame_id());
         if target == here {
             Some(0)
-        } else if target < u64::from(FRAME_DOC) {
-            Some(FRAME_DOC | target as u32)
         } else {
-            None
+            frame_doc_ref(target)
         }
     }
 
@@ -104,7 +105,8 @@ impl Drop for PointOwner {
     fn drop(&mut self) {
         let location = &self.location;
         location.unregister();
-        if let Some(arena) = &location.auxiliary {
+        let auxiliary = location.auxiliary.clone().or_else(|| location.frame_arena.as_ref()?.retired());
+        if let Some(arena) = auxiliary {
             if let Ok(mut doc) = arena.0.try_borrow_mut() {
                 doc.remove_live_point(location.slot);
                 return;
@@ -163,6 +165,18 @@ impl LivePoint {
         let object = realm.new_object_with_proto(Some(proto("__LiveBoundary")));
         realm.set_host_data(object, Box::new(self.clone()));
         Value::Object(object)
+    }
+
+    /// The opposite side of the frame bridge can still hold this point
+    /// after the context replaces its document. Keep the matching arena.
+    fn retain_frame_arena(&self) {
+        let mut owner = self.0.borrow_mut();
+        let location = &mut owner.location;
+        if location.frame_arena.is_none() {
+            location.frame_arena = location.local_doc()
+                .and_then(FrameDocument::lookup)
+                .filter(|arena| arena.matches(&location.identity));
+        }
     }
 
     fn shared_id(&self) -> u64 {
@@ -231,7 +245,10 @@ impl SharedRange {
     pub(crate) fn wrapper(&self, realm: &mut Realm) -> JsResult<Value> {
         let factory = state().borrow().factories.get("sharedRange").cloned();
         let Some(factory) = factory else { return Ok(Value::Undefined) };
+        self.start.retain_frame_arena();
+        self.end.retain_frame_arena();
         let a = self.start.wrapper(realm);
+        let _start = realm.root(a.clone());
         let b = self.end.wrapper(realm);
         realm.call(factory,Value::Undefined,&[self.key(),Value::Null,a,b])
     }
