@@ -357,6 +357,49 @@ fn pointer_capture_release_and_disconnection_resume_hit_testing() {
 }
 
 #[test]
+fn pointer_capture_survives_state_preserving_moves_but_not_reattachment() {
+    let mut e = engine(true);
+    for (mutation, preserves_capture) in [
+        ("holder.remove(); document.body.append(holder)", false),
+        ("document.body.append(holder)", false),
+        ("document.body.moveBefore(holder, null)", true),
+    ] {
+        let mut page = load(&mut e, r#"
+            <div id=press style="position:absolute;inset:0 auto auto 0;width:90px;height:90px"></div>
+            <div id=holder><div id=held style="position:absolute;inset:0 auto auto 100px;width:90px;height:90px"></div></div>
+            <div id=outside style="position:absolute;inset:0 auto auto 200px;width:90px;height:90px"></div>
+            <script>
+            const press = document.getElementById('press'), held = document.getElementById('held');
+            const holder = document.getElementById('holder'), events = [];
+            let pointerId;
+            press.addEventListener('pointerdown', event => {
+                pointerId = event.pointerId;
+                held.setPointerCapture(pointerId);
+            });
+            for (const type of ['gotpointercapture','lostpointercapture','pointerup']) {
+                document.addEventListener(type, event => {
+                    events.push(type + ':' + (event.target === document ? 'document' : event.target.id));
+                });
+            }
+            </script>
+        "#);
+        let mods = Modifiers::default();
+        e.pointer_down(&mut page, 25.0, 25.0, 0, mods);
+        e.pointer_move(&mut page, 225.0, 25.0, mods);
+        let script = format!("{mutation}; held.hasPointerCapture(pointerId)");
+        assert_eq!(eval(&e, &mut page, &script), preserves_capture.to_string(), "{mutation}");
+        let up = e.pointer_up(&mut page, 225.0, 25.0, 0, mods);
+        let (target, events) = if preserves_capture {
+            ("held", "gotpointercapture:held,pointerup:held,lostpointercapture:held")
+        } else {
+            ("outside", "gotpointercapture:held,lostpointercapture:held,pointerup:outside")
+        };
+        assert_eq!(up.target, page.doc.element_by_id(target), "{mutation}");
+        assert_eq!(eval(&e, &mut page, "events.join(',')"), events, "{mutation}");
+    }
+}
+
+#[test]
 fn pointer_capture_inside_a_frame_keeps_delivery_outside_its_bounds() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"

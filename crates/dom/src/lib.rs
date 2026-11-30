@@ -416,6 +416,7 @@ pub struct Document {
     pub fallback_base: Option<String>,
     /// Elements painted above the document, in opening order.
     pub top_layer: Vec<NodeId>,
+    pending_pointer_capture: Option<NodeId>,
     close_order: HashMap<NodeId, u64>,
     next_close_sequence: u64,
     open_popovers: HashMap<NodeId, OpenPopover>,
@@ -526,6 +527,7 @@ impl Document {
             url: None,
             fallback_base: None,
             top_layer: Vec::new(),
+            pending_pointer_capture: None,
             close_order: HashMap::new(),
             next_close_sequence: 0,
             open_popovers: HashMap::new(),
@@ -979,6 +981,16 @@ impl Document {
 
     // ------------------------------------------------------------ mutation
 
+    /// Requested target for the document's mouse pointer. Detaching the
+    /// target or an ancestor clears the request even if it is reinserted.
+    pub fn pending_pointer_capture(&self) -> Option<NodeId> {
+        self.pending_pointer_capture
+    }
+
+    pub fn set_pending_pointer_capture(&mut self, target: Option<NodeId>) {
+        self.pending_pointer_capture = target.filter(|&target| self.is_connected(target));
+    }
+
     /// Detach `child` from its parent (it stays allocated; `parent` becomes
     /// None). No-op for the document node.
     pub fn detach(&mut self, child: NodeId) {
@@ -992,6 +1004,11 @@ impl Document {
 
     fn detach_inner(&mut self, child: NodeId, moving: bool, report_selectedcontent: bool) -> Option<NodeId> {
         let parent = self.nodes[child].parent?;
+        if !moving && self.pending_pointer_capture.is_some_and(|target| {
+            self.is_shadow_including_inclusive_ancestor(child, target)
+        }) {
+            self.pending_pointer_capture = None;
+        }
         let select = self.select_for_option_change(parent, child);
         let display = select.filter(|&select| report_selectedcontent && self.attr(select, "multiple").is_none()
             && self.selectedcontent_elements(select).next().is_some());
