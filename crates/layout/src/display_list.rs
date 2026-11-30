@@ -471,7 +471,7 @@ impl DisplayList {
     }
 }
 
-pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>) -> DisplayList {
+pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>) -> DisplayList {
     let mut list = DisplayList::default();
     // The selection and custom highlights (nothing to do, and no
     // per-fragment cost, without them).
@@ -554,6 +554,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
     let mut p = Painter {
         list: &mut list,
         ctx,
+        filter_resources,
         bounds,
         root,
         skip_root_bg: root_bg_painted,
@@ -613,6 +614,7 @@ struct Painter<'l, 't, 'a> {
     /// The selected parts of text fragments (`None`: nothing selected).
     sel: Option<crate::selection::HighlightPaint<'l>>,
     ctx: &'l LayoutContext<'a>,
+    filter_resources: Option<&'l dyn rabbithole_svg::FilterResources>,
     bounds: Rect,
     root: &'t LayoutBox,
     skip_root_bg: bool,
@@ -1058,7 +1060,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             return;
         }
-        let backdrop_urls = crate::filter::resolve_urls(root, &root.style.backdrop_filters, self.ctx, &[]);
+        let backdrop_urls = crate::filter::resolve_urls(root, &root.style.backdrop_filters, self.ctx, &[], self.filter_resources);
         if !root.style.backdrop_filters.is_empty() && root.style.visibility != Visibility::Hidden && !matches!(backdrop_urls, Some(None)) {
             let r = root.rect;
             // Shaped corners / `border-shape` bound the backdrop too.
@@ -1092,7 +1094,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // `filter`: the painted items move into a filtered group (not
         // around sticky descendants, whose items are patched in place).
         // A `url()` that names no `<filter>` disables the whole list.
-        let url_filters = crate::filter::resolve_urls(root, &root.style.filters, self.ctx, &self.list.items[filter_start.0..]);
+        let url_filters = crate::filter::resolve_urls(root, &root.style.filters, self.ctx, &self.list.items[filter_start.0..], self.filter_resources);
         if !root.style.filters.is_empty() && self.list.sticky.len() == filter_start.1 && !matches!(url_filters, Some(None)) {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
             let e = crate::filter::spread(&root.style.filters);

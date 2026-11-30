@@ -63,7 +63,7 @@ fn items(ops: &[FilterOp]) -> Vec<FilterItem> {
 /// Resolve the `url()` entries of a box's filter list: `None` without
 /// any, `Some(None)` when one does not name a `<filter>` element (the
 /// whole list is then ignored).
-pub(crate) fn resolve_urls(b: &crate::tree::LayoutBox, ops: &[FilterOp], ctx: &crate::LayoutContext, items: &[crate::display_list::DisplayItem]) -> Option<Option<Arc<UrlFilters>>> {
+pub(crate) fn resolve_urls(b: &crate::tree::LayoutBox, ops: &[FilterOp], ctx: &crate::LayoutContext, items: &[crate::display_list::DisplayItem], resources: Option<&dyn rabbithole_svg::FilterResources>) -> Option<Option<Arc<UrlFilters>>> {
     if !ops.iter().any(|o| matches!(o, FilterOp::Url(_))) {
         return None;
     }
@@ -88,13 +88,24 @@ pub(crate) fn resolve_urls(b: &crate::tree::LayoutBox, ops: &[FilterOp], ctx: &c
                 let (def, tree) = rabbithole_svg::SvgTree::data_url_filter(id)?;
                 return Some((id.clone(), def, tree));
             }
-            let node = doc.element_by_id(id)?;
+            let local;
+            let target = if id.contains('#') {
+                let resources = resources?;
+                if let Some((def, tree)) = resources.filter(id) {
+                    return Some((id.clone(), def, tree));
+                }
+                local = resources.local_filter_id(id)?;
+                &local
+            } else {
+                id
+            };
+            let node = doc.element_by_id(target)?;
             if !doc.tag(node)?.eq_ignore_ascii_case("filter") {
                 return None;
             }
             let svg = doc.ancestor_or_self(node, |a| doc.is_element(a, "svg"))?;
-            let tree = Arc::new(rabbithole_svg::SvgTree::from_dom(doc, svg, &style_of)?);
-            let def = tree.filter(id)?;
+            let tree = Arc::new(rabbithole_svg::SvgTree::from_dom_with_resources(doc, svg, &style_of, None, resources)?);
+            let def = tree.filter(target)?;
             Some((id.clone(), def, tree))
         })();
         match found {

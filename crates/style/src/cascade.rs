@@ -3721,6 +3721,13 @@ const SVG_PROPS: &[&str] = &[
 ];
 
 fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) {
+    let resolved_filter;
+    let value = if matches!(name, "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter") {
+        resolved_filter = props::effects::resolve_filter_urls(value, ctx);
+        resolved_filter.as_deref().unwrap_or(value)
+    } else {
+        value
+    };
     if SVG_PROPS.contains(&name) || name == "clip-path" || name == "filter" {
         let v = value.to_vec();
         match style.svg_props.iter_mut().find(|(n, _)| n == name) {
