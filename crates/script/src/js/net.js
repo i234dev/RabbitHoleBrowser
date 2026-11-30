@@ -409,7 +409,10 @@
             return m === 'bytes' ? orig.call(tmp).then((b) => new Uint8Array(b)) : orig.call(tmp);
           });
         }
-        if (m === 'bytes') return orig.call(this).then((b) => new Uint8Array(b));
+        if (m === 'bytes') {
+          const realm = N.realmGlobalOf(this);
+          return orig.call(this).then((buffer) => new realm.Uint8Array(buffer));
+        }
         return orig.apply(this, arguments);
       });
     }

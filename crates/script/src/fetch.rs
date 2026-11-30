@@ -1170,8 +1170,14 @@ fn body_array_buffer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
             return rejected(realm, "TypeError", &msg);
         }
     };
-    let ab = make_array_buffer(realm, bytes);
-    resolved(realm, ab)
+    let receiver_realm = if crate::agent::multi_realm(realm) {
+        this.as_object().map(|id| crate::agent::object_realm(realm, id)).unwrap_or(realm.current_realm)
+    } else {
+        realm.current_realm
+    };
+    let buffer = realm.in_realm(receiver_realm, |realm| make_array_buffer(realm, bytes));
+    realm.native_root(buffer.clone());
+    resolved(realm, buffer)
 }
 
 fn body_blob(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
