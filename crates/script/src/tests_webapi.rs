@@ -1119,6 +1119,76 @@ fn indexeddb_aborted_upgrade_restores_visible_version_before_events() {
 }
 
 #[test]
+fn indexeddb_transactions_hold_conflicting_connections_and_abort_only_their_own_writes() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        function open(version, create) {
+          return new Promise((resolve, reject) => {
+            const req = indexedDB.open('concurrent', version);
+            req.onupgradeneeded = () => create(req.result);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+        }
+        (async () => {
+          const a = await open(1, db => { db.createObjectStore('shared'); db.createObjectStore('other'); });
+          const b = await open(1);
+          let aborted = false, captured = false;
+          const discarded = a.transaction('shared', 'readwrite');
+          const store = discarded.objectStore('shared');
+          store.put('temporary', 1).onsuccess = () => discarded.abort();
+          const pending = store.put('also temporary', 2);
+          a.addEventListener('error', event => { captured = event.target === pending; }, true);
+          const abortDone = new Promise(resolve => { discarded.onabort = () => { aborted = true; resolve(); }; });
+
+          const independent = b.transaction('other', 'readwrite');
+          independent.objectStore('other').put('permanent', 1);
+          const committed = new Promise(resolve => { independent.oncomplete = resolve; });
+
+          const reader = b.transaction('shared');
+          const read = new Promise(resolve => {
+            const req = reader.objectStore('shared').get(1);
+            req.onsuccess = () => resolve(aborted && req.result === undefined);
+          });
+          const [, , isolated] = await Promise.all([abortDone, committed, read]);
+          const permanent = await new Promise(resolve => {
+            const req = a.transaction('other').objectStore('other').get(1);
+            req.onsuccess = () => resolve(req.result);
+          });
+          console.log('isolated', isolated, permanent, captured, pending.error.name);
+          a.close(); b.close();
+        })();
+        "#,
+    );
+    assert_eq!(out, ["isolated true permanent true AbortError"]);
+}
+
+#[test]
+fn indexeddb_upgrade_waits_for_the_connection_to_close() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const first = indexedDB.open('blocked-upgrade', 1);
+        first.onupgradeneeded = () => first.result.createObjectStore('store');
+        first.onsuccess = () => {
+          let closed = false;
+          const original = first.result;
+          original.onversionchange = event => console.log('versionchange', event.oldVersion, event.newVersion);
+          const next = indexedDB.open('blocked-upgrade', 2);
+          next.onblocked = () => {
+            console.log('blocked', original.version, closed);
+            setTimeout(() => { closed = true; original.close(); }, 0);
+          };
+          next.onupgradeneeded = () => console.log('upgrading', next.result.version, closed);
+          next.onsuccess = () => { console.log('opened', next.result.version); next.result.close(); };
+        };
+        "#,
+    );
+    assert_eq!(out, ["versionchange 1 2", "blocked 1 false", "upgrading 2 true", "opened 2"]);
+}
+
+#[test]
 fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
     let out = logs_of(
         "<html><body></body></html>",

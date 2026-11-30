@@ -1343,11 +1343,18 @@ fn clear_targets(realm: &mut Realm, eid: ObjectId, path: &[(TargetKey, Value, Va
 
 /// Dispatch an existing Event object.
 pub(crate) fn dispatch_object(realm: &mut Realm, key: TargetKey, eid: ObjectId, target_override: Option<Value>) -> DispatchResult {
+    dispatch_with_parents(realm, key, eid, target_override, &[])
+}
+
+fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, target_override: Option<Value>, parents: &[ObjectId]) -> DispatchResult {
     let (composed, ty) = {
         let d = realm.host_data::<EventData>(eid).expect("event data");
         (d.composed, d.ty.clone())
     };
     let mut path = build_path(realm, key, composed, &ty);
+    if let TargetKey::Object(target) = key {
+        path.extend(parents.iter().map(|&parent| (TargetKey::Object(parent), Value::Object(parent), Value::Object(target))));
+    }
     if let Some(t) = target_override {
         // dispatchEvent on a non-node target object (keep its identity).
         if !matches!(key, TargetKey::Node(_)) {
@@ -1477,6 +1484,22 @@ pub(crate) fn dispatch_object(realm: &mut Realm, key: TargetKey, eid: ObjectId, 
         return DispatchResult { default_prevented, handled, default_action: DefaultAction::None };
     }
     DispatchResult { default_prevented, handled, default_action: if default_prevented { DefaultAction::None } else { default_action } }
+}
+
+/// IndexedDB events propagate along the request, transaction and connection.
+pub(crate) fn dispatch_idb_event(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let (Some(target), Some(event)) = (arg(args, 0).as_object(), arg(args, 1).as_object()) else {
+        return Err(realm.throw_type_error("Expected a request or transaction and an event"));
+    };
+    let Some(data) = realm.host_data::<EventData>(event) else {
+        return Err(realm.throw_type_error("Expected an event"));
+    };
+    if data.dispatching || !data.initialized {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "Cannot dispatch an uninitialized or already dispatching event"));
+    }
+    let parents: Vec<_> = args.iter().skip(2).take(2).filter_map(Value::as_object).collect();
+    let result = dispatch_with_parents(realm, TargetKey::Object(target), event, None, &parents);
+    Ok(Value::Bool(!result.default_prevented))
 }
 
 fn stopped(realm: &Realm, eid: ObjectId) -> bool {
