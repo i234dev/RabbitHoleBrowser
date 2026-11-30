@@ -66,7 +66,9 @@ fn closed_dialog_image_button_loads_before_its_first_activation() {
     assert_eq!(page.title, "false");
     assert!(page.images.get(&button).is_some_and(|image| !image.broken));
     engine.eval_in_page(&mut page, "panel.showModal()");
-    let rect = page.rect_of(button).expect("image button in open dialog");
+    let rect = page.layout_rect_of(button).expect("image button in open dialog");
+    assert_eq!((rect.w, rect.h), (20.0, 10.0));
+    assert_eq!(page.node_at_viewport(rect.x + 7.0, rect.y + 3.0), Some(button));
     engine.click_at(&mut page, rect.x + 7.0, rect.y + 3.0, Default::default());
     assert_eq!(engine.eval_in_page(&mut page, "JSON.stringify([panel.open, panel.returnValue])"), "'[false,\"7,3\"]'");
 }

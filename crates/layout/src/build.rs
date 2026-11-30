@@ -535,7 +535,9 @@ impl<'a> Builder<'a> {
                 return None;
             }
         }
-        if REPLACED.contains(&tag) && !object_fallback && image_alt.is_none() {
+        let image_button = tag == "input" && doc.is_image_submit_button(node)
+            && self.ctx.images.get(&node).is_some_and(|image| !image.broken);
+        if (REPLACED.contains(&tag) || image_button) && !object_fallback && image_alt.is_none() {
             if let Some(b) = self.build_replaced(node, tag, &style) {
                 out.push(b);
             }
