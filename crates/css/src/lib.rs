@@ -228,12 +228,15 @@ pub struct MediaAlternative {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaFeature {
+    Width(f32),
+    Height(f32),
     MinWidth(f32),
     MaxWidth(f32),
     MinHeight(f32),
     MaxHeight(f32),
     /// `(orientation: landscape)` etc. — stored as (name, value)
     Other(String, String),
+    Condition(Box<MediaQuery>),
     /// Something we could not understand; evaluates to false.
     Unknown,
 }
@@ -269,6 +272,8 @@ impl MediaAlternative {
             Some(_) => false,
         };
         let features_ok = self.features.iter().all(|f| match f {
+            MediaFeature::Width(w) => env.width == *w,
+            MediaFeature::Height(h) => env.height == *h,
             MediaFeature::MinWidth(w) => env.width >= *w,
             MediaFeature::MaxWidth(w) => env.width <= *w,
             MediaFeature::MinHeight(h) => env.height >= *h,
@@ -290,6 +295,7 @@ impl MediaAlternative {
                 ("min-resolution", _) | ("max-resolution", _) | ("-webkit-min-device-pixel-ratio", _) => false,
                 _ => false,
             },
+            MediaFeature::Condition(query) => query.evaluate(env),
             MediaFeature::Unknown => false,
         });
         let result = type_ok && features_ok;
@@ -1132,7 +1138,14 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
 }
 
 
-fn parse_media_tokens(toks: &[Token]) -> MediaQuery {
+pub fn parse_media_tokens(toks: &[Token]) -> MediaQuery {
+    parse_media_tokens_at_depth(toks, 0)
+}
+
+fn parse_media_tokens_at_depth(toks: &[Token], nesting: usize) -> MediaQuery {
+    if nesting >= 64 {
+        return MediaQuery { alternatives: vec![MediaAlternative { features: vec![MediaFeature::Unknown], ..Default::default() }] };
+    }
     let toks: Vec<&Token> = toks.iter().filter(|t| **t != Token::Whitespace).collect();
     if toks.is_empty() {
         return MediaQuery::always();
@@ -1180,7 +1193,15 @@ fn parse_media_tokens(toks: &[Token]) -> MediaQuery {
                         j += 1;
                     }
                     let inner = &part[i + 1..j.saturating_sub(1).max(i + 1)];
-                    alt.features.push(parse_media_feature(inner));
+                    let is_condition = matches!(inner.first(), Some(Token::OpenParen))
+                        || matches!(inner.first(), Some(Token::Ident(word)) if word.eq_ignore_ascii_case("not"));
+                    let feature = if is_condition {
+                        let nested: Vec<_> = inner.iter().map(|t| (**t).clone()).collect();
+                        MediaFeature::Condition(Box::new(parse_media_tokens_at_depth(&nested, nesting + 1)))
+                    } else {
+                        parse_media_feature(inner)
+                    };
+                    alt.features.push(feature);
                     i = j;
                 }
                 _ => {
@@ -1336,6 +1357,10 @@ fn parse_media_feature_folded(inner: &[&Token]) -> MediaFeature {
         Some(Token::Colon) => {
             let value = &inner[2..];
             match (name.as_str(), value.first()) {
+                ("width", Some(Token::Dimension(v, u))) => MediaFeature::Width(to_px(*v, u)),
+                ("height", Some(Token::Dimension(v, u))) => MediaFeature::Height(to_px(*v, u)),
+                ("width", Some(Token::Number(v))) if *v == 0.0 => MediaFeature::Width(0.0),
+                ("height", Some(Token::Number(v))) if *v == 0.0 => MediaFeature::Height(0.0),
                 ("min-width", Some(Token::Dimension(v, u))) => MediaFeature::MinWidth(to_px(*v, u)),
                 ("max-width", Some(Token::Dimension(v, u))) => MediaFeature::MaxWidth(to_px(*v, u)),
                 ("min-height", Some(Token::Dimension(v, u))) => MediaFeature::MinHeight(to_px(*v, u)),

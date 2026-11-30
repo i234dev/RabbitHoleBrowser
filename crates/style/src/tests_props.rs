@@ -1234,6 +1234,19 @@ fn typed_custom_functions_resolve_argument_values_and_defaults() {
 }
 
 #[test]
+fn custom_function_conditions_use_local_bindings_and_ignore_cyclic_values() {
+    let (doc, tree) = styled(
+        "<div></div>",
+        "@function --value(--x: 5px) {\
+           --cycle: var(--cycle, 1px);\
+           result: if(style(--x: 5px): var(--cycle, 7px); else: 0px);\
+         }\
+         div { width: --value(); }",
+    );
+    assert_eq!(style_of(&doc, &tree, "div").width, Length::Px(7.0));
+}
+
+#[test]
 fn unknown_custom_function_is_invalid_at_computed_value_time() {
     assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
 }

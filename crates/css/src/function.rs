@@ -52,7 +52,7 @@ pub fn function_contents(tokens: &[Token]) -> Option<(&[Token], &[Token])> {
     None
 }
 
-fn split_on<'a>(tokens: &'a [Token], separator: &Token) -> Vec<&'a [Token]> {
+pub fn split_on<'a>(tokens: &'a [Token], separator: &Token) -> Vec<&'a [Token]> {
     let mut parts = Vec::new();
     let mut nesting = Nesting::default();
     let mut start = 0;
@@ -66,6 +66,17 @@ fn split_on<'a>(tokens: &'a [Token], separator: &Token) -> Vec<&'a [Token]> {
     }
     parts.push(trim(&tokens[start..]));
     parts
+}
+
+pub fn split_at_first<'a>(tokens: &'a [Token], separator: &Token) -> Option<(&'a [Token], &'a [Token])> {
+    let mut nesting = Nesting::default();
+    for (i, token) in tokens.iter().enumerate() {
+        if token == separator && nesting.is_empty() {
+            return Some((trim(&tokens[..i]), trim(&tokens[i + 1..])));
+        }
+        nesting.feed(token);
+    }
+    None
 }
 
 /// Each argument occupies a comma-separated position. A whole argument

@@ -2124,6 +2124,11 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 out.extend(evaluation?.call(name, args, vars, depth)?);
                 i = value.len() - rest.len();
             }
+            Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("if") => {
+                let (body, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
+                out.extend(evaluation?.conditional(body, vars, depth)?);
+                i = value.len() - rest.len();
+            }
             t => {
                 out.push(t.clone());
                 i += 1;
