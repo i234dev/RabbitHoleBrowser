@@ -191,7 +191,6 @@ fn path_matches(cookie_path: &str, req_path: &str) -> bool {
 
 /// Parse an HTTP date (RFC 1123 / RFC 850 / asctime) into Unix seconds.
 pub fn parse_http_date(s: &str) -> Option<u64> {
-    let s = s.trim();
     let toks: Vec<&str> = s.split(|c: char| c == ' ' || c == '-' || c == ',' || c == '\t').filter(|t| !t.is_empty()).collect();
     // Find day, month, year, time among the tokens (RFC 6265 §5.1.1 algorithm).
     let mut day = None;
@@ -208,14 +207,15 @@ pub fn parse_http_date(s: &str) -> Option<u64> {
                 }
             }
         }
-        if month.is_none() && t.len() >= 3 {
-            let m3 = t[..3].to_ascii_lowercase();
-            let idx = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-                .iter()
-                .position(|m| *m == m3);
-            if let Some(i) = idx {
-                month = Some(i as u64 + 1);
-                continue;
+        if month.is_none() {
+            if let Some(prefix) = t.get(..3) {
+                let idx = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+                    .iter()
+                    .position(|m| prefix.eq_ignore_ascii_case(m));
+                if let Some(i) = idx {
+                    month = Some(i as u64 + 1);
+                    continue;
+                }
             }
         }
         if let Ok(n) = t.parse::<u64>() {

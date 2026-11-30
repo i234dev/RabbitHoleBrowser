@@ -287,7 +287,7 @@ pub(crate) fn unsafe_header_names<'a>(headers: impl Iterator<Item = (&'a str, &'
 /// must match the request origin (`*` only without credentials), and
 /// `Access-Control-Allow-Credentials: true` is needed with credentials.
 pub fn cors_check(resp_headers: &[(String, String)], origin: &str, include_credentials: bool) -> Result<(), String> {
-    let get = |n: &str| resp_headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.trim());
+    let get = |n: &str| resp_headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.trim_matches([' ', '\t']));
     let acao = get("access-control-allow-origin").ok_or_else(|| "No 'Access-Control-Allow-Origin' header is present on the requested resource".to_string())?;
     if acao == "*" && !include_credentials {
         return Ok(());
@@ -302,7 +302,7 @@ pub fn cors_check(resp_headers: &[(String, String)], origin: &str, include_crede
 }
 
 fn split_list(v: Option<&str>) -> Vec<String> {
-    v.map(|v| v.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default()
+    v.map(|v| v.split(',').map(|t| t.trim_matches([' ', '\t']).to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default()
 }
 
 /// Result of a successful preflight, cached per (origin, URL, credentials).
@@ -341,7 +341,7 @@ pub fn check_preflight(status: u16, resp_headers: &[(String, String)], origin: &
     let get = |n: &str| resp_headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     let methods = split_list(get("access-control-allow-methods"));
     let headers = split_list(get("access-control-allow-headers"));
-    let max_age = get("access-control-max-age").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(5).min(7200);
+    let max_age = get("access-control-max-age").and_then(|v| v.trim_matches([' ', '\t']).parse::<u64>().ok()).unwrap_or(5).min(7200);
     let r = PreflightResult {
         any_method: methods.iter().any(|m| m == "*"),
         any_header: headers.iter().any(|h| h == "*"),
@@ -448,6 +448,16 @@ mod tests {
         assert!(is_forbidden_request_header("Sec-Fetch-Mode"));
         assert!(is_forbidden_request_header("Cookie"));
         assert!(!is_forbidden_request_header("X-Requested-With"));
+    }
+
+    #[test]
+    fn response_header_octets_only_trim_http_whitespace() {
+        let origin = "https://a.com";
+        let allowed = hv(&[("access-control-allow-origin", " https://a.com\t")]);
+        assert!(cors_check(&allowed, origin, false).is_ok());
+
+        let retained = hv(&[("access-control-allow-origin", "\u{a0}https://a.com\u{85}")]);
+        assert!(cors_check(&retained, origin, false).is_err());
     }
 
     #[test]
