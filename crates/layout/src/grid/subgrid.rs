@@ -398,6 +398,7 @@ pub(super) fn item_edges(b:&LayoutBox,it:&mut GridItem,column_gap:f32,row_gap:f3
         let (start,end)=if rows {it.area.row} else {it.area.col};
         let (before,after)=item_layer(&tracks,start as usize,end as usize,gap);
         if rows {it.edges.margin.top+=before;it.edges.margin.bottom+=after;}
+        else if tracks.flipped {it.edges.margin.left+=after;it.edges.margin.right+=before;}
         else {it.edges.margin.left+=before;it.edges.margin.right+=after;}
     }
 }
@@ -535,6 +536,19 @@ fn inset(source:Option<AxisInheritance>,before:f32,after:f32)->Option<AxisInheri
 fn install(b:&mut LayoutBox,columns:Option<AxisInheritance>,rows:Option<AxisInheritance>,reference:f32,saved:&mut Vec<Saved>) {
     let (use_columns,use_rows)=requests(b);
     let edges=ItemEdges::new(&b.style,reference);
+    // Number inherited inline lines in the local writing mode, after any
+    // wrapper has mapped the parent's block tracks into local columns.
+    let columns = match columns {
+        Some(AxisInheritance::Tracks(tracks))
+            if use_columns && !b.wm_wrapper && b.style.direction == rabbithole_style::Direction::Rtl
+                && !tracks.flipped && !b.children.iter().any(|c| requests(c).0) =>
+        {
+            let mut tracks = tracks.reversed();
+            tracks.flipped = true;
+            Some(AxisInheritance::Tracks(Arc::new(tracks)))
+        }
+        other => other,
+    };
     let columns=if use_columns {inset(columns,edges.margin.left+b.style.padding.left.resolve_or_zero(reference)+b.style.border_width.left,edges.margin.right+b.style.padding.right.resolve_or_zero(reference)+b.style.border_width.right)} else {None};
     let rows=if use_rows {inset(rows,edges.margin.top+b.style.padding.top.resolve_or_zero(reference)+b.style.border_width.top,edges.margin.bottom+b.style.padding.bottom.resolve_or_zero(reference)+b.style.border_width.bottom)} else {None};
     saved.push(Saved{style:b.style.clone(),columns:b.grid_columns.clone(),rows:b.grid_rows.clone()});
@@ -580,15 +594,6 @@ impl<'a> Layouter<'a> {
         let (column_request,row_request)=requests(b);
         if (!column_request||columns.is_none())&&(!row_request||rows.is_none()) {return body(self,b);}
         let reference=scope_reference(&columns,reference);
-        // An RTL subgrid numbers the shared columns from the right (§7.1);
-        // one that shares columns further does not flip them.
-        let columns=match columns {
-            Some(AxisInheritance::Tracks(tracks)) if column_request&&!b.wm_wrapper&&b.style.direction==rabbithole_style::Direction::Rtl&&!tracks.flipped&&!tracks.crossed_axes&&!b.children.iter().any(|c|requests(c).0) => {
-                let mut flipped=tracks.reversed();flipped.flipped=true;
-                Some(AxisInheritance::Tracks(Arc::new(flipped)))
-            }
-            other=>other,
-        };
         let mut layers=1usize;let mut node=&*b;
         while node.wm_wrapper {let Some(inner)=node.children.first() else {break;};layers=layers.saturating_add(1);node=inner;}
         self.grid_work.charge(source_work(&columns).saturating_add(source_work(&rows)).saturating_mul(layers.saturating_mul(2)));
