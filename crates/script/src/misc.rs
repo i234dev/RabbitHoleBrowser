@@ -942,19 +942,24 @@ fn abort_signal_any(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         }
         signals.push(o);
     }
+    dependent_abort_signal(realm, &signals).map(Value::Object)
+}
+
+pub(crate) fn dependent_abort_signal(realm: &mut Realm, signals: &[ObjectId]) -> JsResult<ObjectId> {
     let result = new_abort_signal(realm);
-    for &s in &signals {
+    let _root = realm.root_object(result);
+    for &s in signals {
         if get_hidden(realm, s, "__aborted").truthy() {
             let reason = get_hidden(realm, s, "__reason");
             set_hidden(realm, result, "__aborted", Value::Bool(true));
             set_hidden(realm, result, "__reason", reason);
-            return Ok(Value::Object(result));
+            return Ok(result);
         }
     }
     set_hidden(realm, result, "__dependent", Value::Bool(true));
     let weak_ctor = realm.get_str(Value::Object(realm.global()), "WeakRef")?;
     let mut sources: Vec<ObjectId> = Vec::new();
-    for &s in &signals {
+    for &s in signals {
         let from = if get_hidden(realm, s, "__dependent").truthy() { signal_list(realm, s, "__sources") } else { vec![s] };
         for src in from {
             if sources.contains(&src) {
@@ -968,7 +973,7 @@ fn abort_signal_any(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             }
         }
     }
-    Ok(Value::Object(result))
+    Ok(result)
 }
 
 // ----------------------------------------------------------- Notification
