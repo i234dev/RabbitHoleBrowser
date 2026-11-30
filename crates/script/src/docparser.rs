@@ -93,7 +93,10 @@ pub(crate) fn foreign_op(realm: &mut Realm, op: crate::DocumentOp) -> crate::Fra
         crate::DocumentOp::Close => close(realm, 0),
     };
     match r {
-        Ok(()) => crate::FrameReply::Undefined,
+        Ok(()) => {
+            crate::shadow::flush(realm);
+            crate::FrameReply::Undefined
+        }
         Err(ev) => {
             let name = realm.get_str(ev.clone(), "name").ok().map(|v| realm.to_rust_string(v).unwrap_or_default()).unwrap_or_default();
             let message = realm.get_str(ev, "message").ok().map(|v| realm.to_rust_string(v).unwrap_or_default()).unwrap_or_default();

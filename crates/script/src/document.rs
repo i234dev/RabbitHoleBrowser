@@ -59,8 +59,7 @@ fn d_body_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
         (Some(o), _) => {
             let parent = with_doc(d, |doc| doc.parent(o));
             if let Some(p) = parent {
-                insert_node(realm, NodeRef { doc: d, node: p }, new, Some(o))?;
-                node::remove_node(realm, NodeRef { doc: d, node: o });
+                node::replace_child(realm, NodeRef { doc: d, node: p }, new, NodeRef { doc: d, node: o })?;
             }
         }
         (None, Some(html)) => insert_node(realm, NodeRef { doc: d, node: html }, new, None)?,
@@ -716,6 +715,7 @@ fn write_html(realm: &mut Realm, d: u32, html: &str) -> JsResult<Value> {
         }
     }
     crate::docparser::write(realm, d, html)?;
+    crate::shadow::flush(realm);
     Ok(Value::Undefined)
 }
 
@@ -729,6 +729,7 @@ fn d_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         return realm.invoke(Value::Object(w), "open", args);
     }
     crate::docparser::open(realm, d)?;
+    crate::shadow::flush(realm);
     Ok(this)
 }
 
@@ -737,6 +738,7 @@ fn d_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
 fn d_close(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     crate::docparser::close(realm, d)?;
+    crate::shadow::flush(realm);
     Ok(Value::Undefined)
 }
 

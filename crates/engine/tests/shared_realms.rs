@@ -137,6 +137,38 @@ fn custom_element_prototype_fallback_uses_new_target_realm() {
 }
 
 #[test]
+fn frame_dom_mutations_deliver_custom_element_reactions_before_returning() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<title>Frame</title>"));
+    let result = check(&e, &mut page, "f", r#"
+        const w = f.contentWindow;
+        const d = w.document;
+        const reactions = [];
+        class XFrame extends w.HTMLElement {
+            constructor() { super(); reactions.push('construct:' + this.isConnected); }
+            connectedCallback() { reactions.push('connect:' + this.parentNode.localName); }
+            disconnectedCallback() { reactions.push('disconnect:' + (d.body && d.body.id)); }
+        }
+        w.customElements.define('x-frame-reaction', XFrame);
+        const text = d.querySelector('title');
+        text.append(d.createElement('x-frame-reaction'));
+        text.text = 'new title';
+        d.body.append(d.createElement('x-frame-reaction'));
+        const replacement = d.createElement('body');
+        replacement.id = 'replaced';
+        replacement.append(d.createElement('x-frame-reaction'));
+        d.body = replacement;
+        const host = d.createElement('div');
+        host.attachShadow({mode: 'open'}).innerHTML = '<x-frame-reaction></x-frame-reaction>';
+        const template = d.createElement('template');
+        template.innerHTML = '<x-frame-reaction></x-frame-reaction>';
+        d.open();
+        reactions.join('|');
+    "#);
+    assert_eq!(result, "construct:false|connect:title|disconnect:|construct:false|connect:body|construct:false|disconnect:replaced|connect:body|construct:false|disconnect:null");
+}
+
+#[test]
 fn a_frame_calls_into_its_parent_while_the_parent_runs() {
     let mut e = engine();
     let inner = "<script>function relay(n) { return parent.back(n) + 1; } function leaf(n) { return n * 2; }</script>";

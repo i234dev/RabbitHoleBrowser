@@ -1239,6 +1239,7 @@ fn n_text_content_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         set_character_data(realm, n, &v);
     } else if !is_leaf {
         set_text_content(realm, n, &v);
+        crate::shadow::flush(realm);
     }
     Ok(Value::Undefined)
 }
@@ -1516,16 +1517,20 @@ fn n_replace_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     if old.doc != n.doc {
         return foreign_child_error(realm, n, new, true).map(|_| Value::Undefined);
     }
-    ensure_insert_validity(realm, n, new, Some(old.node), true)?;
+    replace_child(realm, n, new, old)?;
+    Ok(arg(args, 1))
+}
+
+pub(crate) fn replace_child(realm: &mut Realm, parent: NodeRef, new: NodeRef, old: NodeRef) -> JsResult<()> {
+    ensure_insert_validity(realm, parent, new, Some(old.node), true)?;
     // The reference child: the replaced node's next sibling, or the next
     // sibling of the inserted node when that is it.
-    let next = with_doc(n.doc, |doc| match doc.next_sibling(old.node) {
-        Some(nx) if new.doc == n.doc && nx == new.node => doc.next_sibling(new.node),
+    let next = with_doc(parent.doc, |doc| match doc.next_sibling(old.node) {
+        Some(nx) if new.doc == parent.doc && nx == new.node => doc.next_sibling(new.node),
         nx => nx,
     });
     remove_node(realm, old);
-    insert_node_checked(realm, n, new, next, false)?;
-    Ok(arg(args, 1))
+    insert_node_checked(realm, parent, new, next, false)
 }
 
 fn n_remove(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
