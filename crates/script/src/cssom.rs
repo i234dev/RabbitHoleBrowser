@@ -731,7 +731,7 @@ pub(crate) fn style_object(realm: &mut Realm, wrapper: ObjectId, n: NodeRef) -> 
     }
     let p = proto("CSSStyleDeclaration");
     let target = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(target, Box::new(n));
+    crate::host::hold_node(realm, target, n);
     realm.set_class_name(target, "CSSStyleDeclaration");
     let proxy = make_proxy(realm, target, &[("get", style_get), ("set", style_set), ("has", style_has), ("ownKeys", style_own_keys)]);
     set_hidden(realm, wrapper, "__style", proxy.clone());
@@ -1433,8 +1433,18 @@ struct ComputedReference {
     pseudo: Option<PseudoElement>,
 }
 
+struct HeldComputedReference {
+    node: crate::host::HeldNode,
+    pseudo: Option<PseudoElement>,
+}
+
 fn computed_reference(realm: &mut Realm, value: &Value) -> JsResult<ComputedReference> {
-    host_obj(realm, value).and_then(|id| realm.host_data::<ComputedReference>(id).copied())
+    host_obj(realm, value)
+        .and_then(|id| realm.host_data::<HeldComputedReference>(id))
+        .and_then(|reference| reference.node.resolve(realm).map(|node| ComputedReference {
+            node,
+            pseudo: reference.pseudo,
+        }))
         .ok_or_else(|| realm.throw_type_error("Illegal invocation"))
 }
 
@@ -1555,7 +1565,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
             _ => None,
         }
     };
-    realm.set_host_data(target, Box::new(ComputedReference { node: n, pseudo }));
+    realm.set_host_data(target, Box::new(HeldComputedReference { node: crate::host::HeldNode::new(n), pseudo }));
     realm.set_class_name(target, "CSSStyleDeclaration");
     realm.define_method(target, "getPropertyValue", 1, cs_get_property_value);
     realm.define_method(target, "getPropertyPriority", 1, cs_empty);

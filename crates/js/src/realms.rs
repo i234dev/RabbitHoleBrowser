@@ -102,6 +102,9 @@ impl Realm {
         std::mem::swap(&mut self.regexp_pristine, &mut rec.regexp_pristine);
         self.realms[cur as usize] = Some(rec);
         self.current_realm = r;
+        if let Some(hook) = self.on_realm_switch {
+            hook(self);
+        }
     }
 
     /// Create a new realm with its own intrinsics and global object
@@ -111,9 +114,15 @@ impl Realm {
         if self.realms.is_empty() {
             self.realms.push(None);
         }
-        let id = self.realms.len() as u16;
+        // (A collected realm's index is reused: nothing refers to it.)
+        let reuse = self.free_realms.pop();
+        let id = reuse.unwrap_or(self.realms.len() as u16);
         let (intrinsics, global) = Self::bootstrap_intrinsics(&mut self.heap, id);
-        self.realms.push(Some(Box::new(RealmRecord { intrinsics, global, global_lex: Default::default(), regexp_pristine: None })));
+        let rec = Some(Box::new(RealmRecord { intrinsics, global, global_lex: Default::default(), regexp_pristine: None }));
+        match reuse {
+            Some(r) => self.realms[r as usize] = rec,
+            None => self.realms.push(rec),
+        }
         let prev = self.current_realm;
         self.switch_realm(id);
         self.install_builtins();
@@ -202,10 +211,108 @@ impl Realm {
         Ok(self.same_intrinsic_in(default, r))
     }
 
-    /// GC roots of the realms that are not running.
+    /// The realm of the code `depth` JavaScript frames below the innermost
+    /// one (1: the caller of the running function), if there is such a
+    /// frame. Natives push no frame: inside a native, 0 is its caller.
+    pub fn frame_realm(&self, depth: usize) -> Option<u16> {
+        let f = self.frames.iter().rev().nth(depth)?;
+        // SAFETY: a frame's code is alive while the frame is (see `Frame::code`).
+        Some(unsafe { f.code.as_ref() }.realm.get())
+    }
+
+    /// The realm whose code entered the innermost run loop (HTML's entry
+    /// realm, approximately).
+    pub fn entry_realm(&self) -> u16 {
+        if self.realms.is_empty() { self.current_realm } else { self.entry_realm }
+    }
+
+    /// GC roots of the realms that are not running (weak realms aside, see
+    /// [`Realm::set_realm_weak`]).
     pub(crate) fn trace_realms(&self, out: &mut Vec<ObjectId>) {
-        for rec in self.realms.iter().flatten() {
+        for (r, rec) in self.realms.iter().enumerate() {
+            let Some(rec) = rec else { continue };
+            if self.weak_realms.get(r).is_some_and(Option::is_some) {
+                continue;
+            }
             rec.trace(out);
         }
+        // A weak realm that is running is strong while it runs (see
+        // `prepare_weak_realms`), with its host roots.
+        if let Some(Some(extra)) = self.weak_realms.get(self.current_realm as usize) {
+            out.extend(extra.iter().copied());
+        }
+    }
+
+    /// Make realm `r` weak: from now on it lives only while one of its
+    /// functions is reachable (with `roots`, host objects that live with
+    /// it); once a collection finds none, it is dropped and
+    /// [`Realm::on_realm_collected`] is called. For a frame's realm whose
+    /// document is gone. The running realm stays alive while it runs.
+    pub fn set_realm_weak(&mut self, r: u16, roots: Vec<ObjectId>) {
+        if r == 0 && self.realms.is_empty() {
+            return;
+        }
+        let r = r as usize;
+        if self.weak_realms.len() <= r {
+            self.weak_realms.resize_with(r + 1, || None);
+        }
+        self.weak_realms[r] = Some(roots);
+    }
+
+    /// Hand the weak realms (but the running one) and their roots to the
+    /// collector, before a cycle starts.
+    pub(crate) fn prepare_weak_realms(&mut self) {
+        if self.weak_realms.iter().all(Option::is_none) {
+            return;
+        }
+        let mut list = Vec::new();
+        for (r, extra) in self.weak_realms.iter().enumerate() {
+            let Some(extra) = extra else { continue };
+            if r == self.current_realm as usize {
+                // Running: strong this cycle (its record is in the fields).
+                continue;
+            }
+            let Some(rec) = self.realms.get(r).and_then(Option::as_ref) else { continue };
+            let mut roots = extra.clone();
+            rec.trace(&mut roots);
+            roots.extend(self.template_cache.values().filter(|(_, tr)| *tr as usize == r).map(|(o, _)| *o));
+            list.push((r as u16, roots));
+        }
+        self.heap.set_weak_realms(list);
+    }
+
+    /// Drop the weak realms the last marking did not reach.
+    pub(crate) fn reap_realms(&mut self) {
+        let dead = self.heap.take_dead_realms();
+        for r in dead {
+            if r == self.current_realm {
+                continue;
+            }
+            let i = r as usize;
+            if let Some(slot) = self.realms.get_mut(i) {
+                *slot = None;
+            }
+            if let Some(w) = self.weak_realms.get_mut(i) {
+                *w = None;
+            }
+            self.template_cache.retain(|_, (_, tr)| *tr != r);
+            self.free_realms.push(r);
+            if let Some(hook) = self.on_realm_collected {
+                hook(self, r);
+            }
+        }
+    }
+
+    /// Realms alive in this agent (made and not collected).
+    pub fn live_realm_count(&self) -> usize {
+        if self.realms.is_empty() {
+            return 1;
+        }
+        1 + self.realms.iter().enumerate().filter(|(r, rec)| rec.is_some() && *r != self.current_realm as usize).count()
+    }
+
+    /// Is realm `r` collected (or never made)?
+    pub fn realm_collected(&self, r: u16) -> bool {
+        r != self.current_realm && !self.realms.is_empty() && self.realms.get(r as usize).is_none_or(Option::is_none)
     }
 }

@@ -36,7 +36,7 @@ fn mo_observe(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
         return Err(realm.throw_type_error("Illegal invocation"));
     };
     let wrapper = host_obj(realm, &arg(args, 0));
-    let Some((target_object, target)) = wrapper.and_then(|id| realm.host_data::<NodeRef>(id).map(|&node| (id, node))) else {
+    let Some((target_object, target)) = wrapper.and_then(|id| crate::host::node_data(realm, id).map(|node| (id, node))) else {
         return Err(realm.throw_type_error("parameter 1 is not of type 'Node'."));
     };
     let opts = arg(args, 1);

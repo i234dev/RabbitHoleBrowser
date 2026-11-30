@@ -2993,7 +2993,7 @@ fn synchronous_file_readers_are_scoped_to_workers_and_copy_blob_bytes() {
     let (mut env, mut page) = setup("<body></body>");
     assert_eq!(run(&mut env, &mut page, "console.log(typeof FileReaderSync)"), ["undefined"]);
     for shared in [false, true] {
-        let mut worker = crate::ScriptHost::new_inner(&mut env, Some(("reader".into(), shared, 1)));
+        let mut worker = crate::ScriptHost::new_inner(&mut env, Some(("reader".into(), shared, 1)), None);
         let out = run(&mut env, &mut worker, r#"
             const r = new FileReaderSync(), b = new Blob([new Uint8Array([0xff,0xfe,65,0])]);
             const copy = new Uint8Array(r.readAsArrayBuffer(b));

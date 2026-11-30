@@ -11,6 +11,27 @@
   const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
+  // Nodes of every realm of the agent (same-origin frames), not only this one's.
+  const nodeKind = N.nodeKind;
+  const isNode = (v) => nodeKind(v) !== 0 || v instanceof g.Node;
+  // A DOMException another realm's DOM method threw for this realm's API
+  // (a Range of this realm acting on a frame's nodes) is this realm's: the
+  // algorithm runs in the API's realm.
+  const ownRealmError = (e) => (e !== null && typeof e === 'object' && !(e instanceof g.DOMException) && Object.prototype.toString.call(e) === '[object DOMException]') ? domError(e.message, e.name) : e;
+  // Methods that create objects in their receiver's realm (DOM: nodes are
+  // created in their node document's realm): called with a receiver of
+  // another realm of the agent, run that realm's method. NO: not another.
+  const NO = {};
+  function inRealmOf(self, iface, name, args) {
+    if (self === null || typeof self !== 'object') return NO;
+    const other = N.realmGlobalOf(self);
+    if (other === g) return NO;
+    const C = other[iface];
+    const f = C && C.prototype[name];
+    return typeof f === 'function' ? Reflect.apply(f, self, args) : NO;
+  }
+  // A Range of another realm of the agent.
+  const isForeignRange = (v) => v !== null && typeof v === 'object' && Object.prototype.toString.call(v) === '[object Range]';
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -119,13 +140,21 @@
   method(AttrC, 'getRootNode', function () { return this; }, true);
   if (g.Document) {
     method(g.Document, 'createAttribute', function (name) {
+      const elsewhere = inRealmOf(this, 'Document', 'createAttribute', arguments);
+      if (elsewhere !== NO) return elsewhere;
       name = String(name);
       if (!/^[^\0\t\n\f\r \/=>]+$/.test(name)) throw domError(`The localName provided ('${name}') contains an invalid character.`, 'InvalidCharacterError');
       const a = Object.create(AttrC.prototype);
       hidden(a, S, { el: null, doc: this, name: name.toLowerCase(), value: '' });
       return a;
     }, true);
-    method(g.Document, 'createAttributeNS', function (ns, qname) { const a = Object.create(AttrC.prototype); hidden(a, S, { el: null, doc: this, name: String(qname), value: '' }); return a; }, true);
+    method(g.Document, 'createAttributeNS', function (ns, qname) {
+      const elsewhere = inRealmOf(this, 'Document', 'createAttributeNS', arguments);
+      if (elsewhere !== NO) return elsewhere;
+      const a = Object.create(AttrC.prototype);
+      hidden(a, S, { el: null, doc: this, name: String(qname), value: '' });
+      return a;
+    }, true);
   }
   const E = g.Element;
   method(E, 'getAttributeNode', function (name) { name = String(name).toLowerCase(); return this.hasAttribute(name) ? attrNode(this, name) : null; }, true);
@@ -201,12 +230,16 @@
   class DOMImplementation {
     constructor() { ILLEGAL(); }
     createDocumentType(name, publicId, systemId) {
+      const elsewhere = inRealmOf(this, 'DOMImplementation', 'createDocumentType', arguments);
+      if (elsewhere !== NO) return elsewhere;
       name = String(name);
       // DOM "valid doctype name".
       if (/[\0\t\n\f\r >]/.test(name)) throw domError(`Failed to execute 'createDocumentType' on 'DOMImplementation': The qualified name provided ('${name}') contains the invalid name-start character.`, 'InvalidCharacterError');
       return N.createDoctype(this[S], name, String(publicId), String(systemId));
     }
     createDocument(ns, qname, doctype) {
+      const elsewhere = inRealmOf(this, 'DOMImplementation', 'createDocument', arguments);
+      if (elsewhere !== NO) return elsewhere;
       // DOM §4.5.1: an XML document with the doctype and the element.
       if (arguments.length < 2) throw new TypeError(`Failed to execute 'createDocument' on 'DOMImplementation': 2 arguments required, but only ${arguments.length} present.`);
       const d = N.createXMLDocument(ns === null || ns === undefined ? '' : String(ns));
@@ -218,6 +251,8 @@
       return d;
     }
     createHTMLDocument(title) {
+      const elsewhere = inRealmOf(this, 'DOMImplementation', 'createHTMLDocument', arguments);
+      if (elsewhere !== NO) return elsewhere;
       const d = new g.DOMParser().parseFromString('<!doctype html><html><head></head><body></body></html>', 'text/html');
       if (title !== undefined) { const t = d.createElement('title'); t.textContent = String(title); d.head.appendChild(t); }
       return d;
@@ -321,7 +356,7 @@
     if (args.length < required) throw new TypeError(`Failed to execute '${method}' on 'Range': ${required} arguments required, but only ${args.length} present.`);
   }
   function rangeNode(node) {
-    if (!(node instanceof g.Node)) throw new TypeError("parameter 1 is not of type 'Node'.");
+    if (!isNode(node)) throw new TypeError("parameter 1 is not of type 'Node'.");
     return node;
   }
   const index = (n) => { let i = 0; while ((n = n.previousSibling)) i++; return i; };
@@ -400,7 +435,7 @@
     const ranges = eventRanges.get(this);
     if (!ranges) return [];
     if (!receiver) return ranges.slice();
-    const root = receiver === g ? document : receiver instanceof g.Node ? nodeRoot.call(receiver) : null;
+    const root = receiver === g ? document : isNode(receiver) ? nodeRoot.call(receiver) : null;
     return ranges.filter(r => nodeRoot.call(r[S].sc) === root && nodeRoot.call(r[S].ec) === root);
   });
 
@@ -496,11 +531,11 @@
       let ref = null, parent;
       if (text) {
         parent = s.sc.parentNode;
-        N.checkRangeInsertion(parent, node, s.sc);
+        try { N.checkRangeInsertion(parent, node, s.sc); } catch (e) { throw ownRealmError(e); }
         ref = s.sc.splitText(s.so);
       } else { parent = s.sc; ref = s.sc.childNodes[s.so] || null; }
       if (ref === node) ref = node.nextSibling;
-      parent.insertBefore(node, ref);
+      try { parent.insertBefore(node, ref); } catch (e) { throw ownRealmError(e); }
       if (this.collapsed) { s.ec = parent; s.eo = (ref ? index(ref) : parent.childNodes.length); }
     }
     surroundContents(newParent) {
@@ -812,7 +847,7 @@
     if (offset > nodeLength(node)) throw domError(`Failed to execute '${method}' on 'Selection': There is no child at offset ${offset}.`, 'IndexSizeError');
   }
   function selNode(node, method, pos) {
-    if (!(node instanceof g.Node)) throw new TypeError(`Failed to execute '${method}' on 'Selection': parameter ${pos} is not of type 'Node'.`);
+    if (!isNode(node)) throw new TypeError(`Failed to execute '${method}' on 'Selection': parameter ${pos} is not of type 'Node'.`);
     return node;
   }
   function selArgs(args, required, method) {
@@ -915,13 +950,13 @@
     }
     addRange(range) {
       selArgs(arguments, 1, 'addRange');
-      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (!(range instanceof Range || isForeignRange(range))) throw new TypeError("Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.");
       if (!inDoc(this[S], range.startContainer) || selRange(this[S])) return;
       setSel(this[S], range, false);
     }
     removeRange(range) {
       selArgs(arguments, 1, 'removeRange');
-      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (!(range instanceof Range || isForeignRange(range))) throw new TypeError("Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.");
       if (selRange(this[S]) !== range) throw domError("Failed to execute 'removeRange' on 'Selection': The given range isn't in document.", 'NotFoundError');
       setSel(this[S], null);
     }
@@ -1202,6 +1237,15 @@
     try {
       const r = typeof st.filter === 'function' ? st.filter.call(undefined, node) : st.filter.acceptNode(node);
       return Number(r);
+    } catch (e) {
+      // Calling a callback interface of another realm (a same-origin
+      // frame's object) fails with that realm's TypeError (WebIDL: prepare
+      // to run script with the callback's realm).
+      if (e instanceof TypeError && st.filter !== null && typeof st.filter === 'object') {
+        const other = N.realmGlobalOf(st.filter);
+        if (other !== g && typeof other.TypeError === 'function') throw new other.TypeError(e.message);
+      }
+      throw e;
     } finally { st.active = false; }
   }
   class TreeWalker {
@@ -1210,7 +1254,7 @@
     get whatToShow() { return this[S].what; }
     get filter() { return this[S].filter; }
     get currentNode() { return this[S].current; }
-    set currentNode(n) { if (!(n instanceof g.Node)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'."); this[S].current = n; }
+    set currentNode(n) { if (!isNode(n)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': The provided value is not of type 'Node'."); this[S].current = n; }
     parentNode() {
       let n = this[S].current;
       while (n && n !== this[S].root) { n = n.parentNode; if (n && acceptNode(this, n) === 1) { this[S].current = n; return n; } }
@@ -1325,13 +1369,13 @@
   define('NodeIterator', NodeIterator);
   const filterOf = (f) => (f === undefined ? null : f);
   method(g.Document, 'createTreeWalker', function (root, what = 0xFFFFFFFF, filter = null) {
-    if (!(root instanceof g.Node)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
+    if (!isNode(root)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
     const w = Object.create(TreeWalker.prototype);
     hidden(w, S, { root, what: what >>> 0, filter: filterOf(filter), current: root, active: false });
     return w;
   }, true);
   method(g.Document, 'createNodeIterator', function (root, what = 0xFFFFFFFF, filter = null) {
-    if (!(root instanceof g.Node)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
+    if (!isNode(root)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
     const it = Object.create(NodeIterator.prototype);
     hidden(it, S, { root, what: what >>> 0, filter: filterOf(filter), ref: N.liveIteratorPosition(root, root, true), cand: N.liveIteratorPosition(root, root, true), active: false });
     return it;
@@ -1689,7 +1733,7 @@
   class XPathExpression {
     constructor() { ILLEGAL(); }
     evaluate(contextNode, type = 0, result = null) {
-      if (!(contextNode instanceof g.Node) && !(contextNode instanceof g.Attr)) throw new TypeError("Failed to execute 'evaluate' on 'XPathExpression': parameter 1 is not of type 'Node'.");
+      if (!isNode(contextNode) && !(contextNode instanceof g.Attr)) throw new TypeError("Failed to execute 'evaluate' on 'XPathExpression': parameter 1 is not of type 'Node'.");
       const v = xeval(this[S].ast, { node: contextNode, pos: 1, size: 1, resolver: this[S].resolver });
       let t = Number(type) >>> 0;
       if (t === 0) t = Array.isArray(v) ? 4 : typeof v === 'number' ? 1 : typeof v === 'string' ? 2 : 3;
@@ -1721,7 +1765,7 @@
   // its transforms produce no result.
   class XSLTProcessor {
     constructor() { const p = Object.create(new.target ? new.target.prototype : XSLTProcessor.prototype); hidden(p, S, { params: new Map(), sheet: null }); return p; }
-    importStylesheet(node) { if (!(node instanceof g.Node)) throw new TypeError("Failed to execute 'importStylesheet' on 'XSLTProcessor': parameter 1 is not of type 'Node'."); this[S].sheet = node; }
+    importStylesheet(node) { if (!isNode(node)) throw new TypeError("Failed to execute 'importStylesheet' on 'XSLTProcessor': parameter 1 is not of type 'Node'."); this[S].sheet = node; }
     transformToFragment() { return null; }
     transformToDocument() { return null; }
     setParameter(ns, name, value) { this[S].params.set(`${ns || ''}|${name}`, value); }
