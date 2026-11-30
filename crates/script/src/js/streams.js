@@ -688,6 +688,9 @@
   define('TextDecoderStream', TextDecoderStream);
   define('CompressionStream', CompressionStream);
   define('DecompressionStream', DecompressionStream);
-  hidden(g, '__rhStreams', { isDisturbed: (s) => !!(s && s[S] && s[S].disturbed) });
+  hidden(g, '__rhStreams', {
+    isDisturbed: (s) => !!(s && s[S] && s[S].disturbed),
+    isByteStream: (s) => !!s?.[S]?.controller?.[S]?.bytes,
+  });
   void isAbort; void queueTask;
 })();

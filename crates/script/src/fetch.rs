@@ -1442,6 +1442,7 @@ struct RequestParts {
     method: String,
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
+    body_from_input: bool,
 }
 
 fn request_id(realm: &Realm, value: &Value) -> Option<ObjectId> {
@@ -1477,7 +1478,12 @@ fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<Req
             (u, "GET".to_string(), Vec::new(), None)
         }
     };
+    let mut body_from_input = source.is_some() && body.is_some();
     if init.is_object() {
+        let duplex = dict_value(realm, init, "duplex")?;
+        if !duplex.is_undefined() && realm.to_rust_string(duplex)? != "half" {
+            return realm.type_error("Invalid Request duplex");
+        }
         let m = dict_value(realm, init, "method")?;
         if !m.is_undefined() {
             let m = to_byte_string(realm, m)?;
@@ -1494,6 +1500,7 @@ fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<Req
         if !bv.is_nullish() {
             let (b, ct) = body_bytes_from_value(realm, &bv)?;
             body = Some(b);
+            body_from_input = false;
             if let Some(ct) = ct {
                 if !headers.iter().any(|(k, _)| k == "content-type") {
                     headers.push(("content-type".into(), ct));
@@ -1516,7 +1523,7 @@ fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<Req
         return realm.type_error("Request URLs cannot contain credentials");
     }
     url = parsed.to_string();
-    Ok(RequestParts { url, method, headers, body })
+    Ok(RequestParts { url, method, headers, body, body_from_input })
 }
 
 fn request_init_member(realm: &mut Realm, init: &Value, input: &Value, name: &str) -> JsResult<Value> {
@@ -1578,7 +1585,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let (init, overridden) = navigation_init(realm, &navigation, arg(args, 1))?;
     let parts_input = navigation.as_ref().map(|request| make_navigation_request(realm, request)).unwrap_or_else(|| input.clone());
     realm.native_root(parts_input.clone());
-    let RequestParts { url, method, headers, body } = request_parts(realm, &parts_input, &init)?;
+    let RequestParts { url, method, headers, body, .. } = request_parts(realm, &parts_input, &init)?;
     let window = dict_value(realm, &init, "window")?;
     if !window.is_nullish() {
         return realm.type_error("Request init window must be null");
@@ -1674,7 +1681,7 @@ fn request_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         }
         return Ok(request);
     }
-    let RequestParts { url, method, headers, body } = request_parts(realm, &this, &Value::Undefined)?;
+    let RequestParts { url, method, headers, body, .. } = request_parts(realm, &this, &Value::Undefined)?;
     let request = make_request(realm, &url, &method, headers, body);
     realm.native_root(request.clone());
     if let Some(o) = request.as_object() {
@@ -1895,7 +1902,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     let parts_input = navigation.as_ref().map(|request| make_navigation_request(realm, request)).unwrap_or_else(|| input.clone());
     realm.native_root(parts_input.clone());
-    let RequestParts { url, method, headers, body } = match request_parts(realm, &parts_input, &init) {
+    let RequestParts { url, method, headers, body, body_from_input } = match request_parts(realm, &parts_input, &init) {
         Ok(p) => p,
         Err(e) => {
             realm.native_root(e.clone());
@@ -1991,6 +1998,13 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let reason = realm.get_str(signal, "reason")?;
             realm.call(Value::Object(reject), Value::Undefined, &[reason])?;
             return Ok(Value::Object(p));
+        }
+    }
+    if body_from_input {
+        // Navigation validation may have used a temporary native Request with
+        // the authority snapshot. Consume the original Request's body.
+        if let Some(owner) = request_id(realm, &input) {
+            realm.host_data_mut::<BodyData>(owner).unwrap().used = true;
         }
     }
     if !url.starts_with("blob:") {
