@@ -330,6 +330,12 @@ impl Page {
         style.reading_flow.applies(style.display).then_some(style.reading_flow)
     }
 
+    fn focusable_reading_flow_wrapper(&self, node: NodeId) -> bool {
+        self.doc.explicit_tab_index(node).is_some_and(|index| index >= 0)
+            && self.styles.get(node).is_some_and(|style| style.visibility == Visibility::Visible)
+            && !self.doc.is_inert(node) && !shadow_delegates_focus(&self.doc, node)
+    }
+
     fn focus_scope_owner(&self, node: NodeId) -> bool {
         owns_focus_scope(&self.doc, node) || self.styles.any_reading_flow && self.reading_flow(node).is_some()
     }
@@ -407,9 +413,7 @@ impl Page {
                 if !seen_wrappers.insert(wrapper) {
                     break;
                 }
-                let include = doc.explicit_tab_index(wrapper).is_some_and(|index| index >= 0)
-                    && self.styles.get(wrapper).is_some_and(|style| style.visibility == Visibility::Visible)
-                    && !doc.is_inert(wrapper) && !shadow_delegates_focus(doc, wrapper);
+                let include = self.focusable_reading_flow_wrapper(wrapper);
                 if include || !popovers.popovers(wrapper).is_empty() {
                     contents.push((wrapper, include));
                 }
@@ -530,14 +534,26 @@ impl Page {
         let Some(style) = self.styles.get(n) else { return false };
         let focusable = is_focusable(doc, n)
             || doc.has_default_details_summary(n) && !style.content_visibility_hidden && !doc.is_inert(n);
-        focusable && self.focus_target_is_rendered(n)
+        focusable && style.display != Display::Contents && self.focus_target_is_rendered(n)
     }
 
     pub(crate) fn focus_target_is_rendered(&self, n: NodeId) -> bool {
         let doc = &self.doc;
         let Some(style) = self.styles.get(n) else { return false };
-        if style.visibility != Visibility::Visible || matches!(style.display, Display::None | Display::Contents) {
+        if style.visibility != Visibility::Visible || style.display == Display::None {
             return false;
+        }
+        if style.display == Display::Contents {
+            // Reading-flow keeps eligible boxless item wrappers in its
+            // focus order. They can retain focus without their own box.
+            if !self.styles.any_reading_flow || !self.focusable_reading_flow_wrapper(n) {
+                return false;
+            }
+            let owner = std::iter::successors(doc.flat_parent(n), |&node| doc.flat_parent(node))
+                .find(|&node| !self.styles.get(node).is_some_and(|style| style.display == Display::Contents));
+            if owner.and_then(|node| self.reading_flow(node)).is_none() {
+                return false;
+            }
         }
         let mut child = n;
         while let Some(parent) = doc.flat_parent(child) {
