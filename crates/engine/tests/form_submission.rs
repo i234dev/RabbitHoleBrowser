@@ -122,3 +122,21 @@ fn navigation_encodes_the_entry_list_modified_by_formdata_listeners() {
     assert!(first < upload && upload < last);
     assert!(multipart.contains("payload") && !multipart.contains("name=\"original\""));
 }
+
+#[test]
+fn autocomplete_reflects_raw_writes_and_normalizes_the_idl_value() {
+    let (engine, mut page) = setup("<!doctype html><form autocomplete=off><input><textarea></textarea><select></select></form>");
+    assert_eq!(
+        engine.eval_in_page(&mut page, r#"
+            const form = document.forms[0], [input, text, select] = form.elements;
+            input.autocomplete = '  SECTION-Order  Billing  HOME  TEL  WebAuthn ';
+            text.autocomplete = 'work name';
+            select.autocomplete = '  shipping Country  ';
+            const canonical = input.autocomplete, reflected = input.getAttribute('autocomplete');
+            input.type = 'hidden';
+            input.autocomplete = 'on';
+            [form.autocomplete, canonical, reflected, input.autocomplete, text.autocomplete, select.autocomplete].join('|')
+        "#),
+        "'off|section-order billing home tel webauthn|  SECTION-Order  Billing  HOME  TEL  WebAuthn |||shipping country'",
+    );
+}

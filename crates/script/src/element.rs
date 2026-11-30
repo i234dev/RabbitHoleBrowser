@@ -3142,7 +3142,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(input, "stepUp", 0, e_noop);
     realm.define_method(input, "stepDown", 0, e_noop);
     realm.define_method(input, "showPicker", 0, e_noop);
-    for (p, at) in [("name", "name"), ("placeholder", "placeholder"), ("min", "min"), ("max", "max"), ("step", "step"), ("pattern", "pattern"), ("accept", "accept"), ("autocomplete", "autocomplete"), ("alt", "alt"), ("dirName", "dirname")] {
+    for (p, at) in [("name", "name"), ("placeholder", "placeholder"), ("min", "min"), ("max", "max"), ("step", "step"), ("pattern", "pattern"), ("accept", "accept"), ("alt", "alt"), ("dirName", "dirname")] {
         reflect(realm, input, p, at, Reflect::Str);
     }
     for (p, at) in [("disabled", "disabled"), ("required", "required"), ("readOnly", "readonly"), ("multiple", "multiple"), ("autofocus", "autofocus"), ("indeterminate", "data-rh-indeterminate")] {
@@ -3167,7 +3167,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(ta, "checkValidity", 0, input_check_validity);
     realm.define_method(ta, "reportValidity", 0, input_check_validity);
     realm.define_method(ta, "setCustomValidity", 1, input_set_custom_validity);
-    for (p, at) in [("name", "name"), ("placeholder", "placeholder"), ("wrap", "wrap"), ("autocomplete", "autocomplete")] {
+    for (p, at) in [("name", "name"), ("placeholder", "placeholder"), ("wrap", "wrap")] {
         reflect(realm, ta, p, at, Reflect::Str);
     }
     for (p, at) in [("disabled", "disabled"), ("required", "required"), ("readOnly", "readonly"), ("autofocus", "autofocus")] {
@@ -3192,9 +3192,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(sel, "checkValidity", 0, node_true);
     realm.define_method(sel, "reportValidity", 0, node_true);
     realm.define_method(sel, "setCustomValidity", 1, e_noop);
-    for (p, at) in [("name", "name"), ("autocomplete", "autocomplete")] {
-        reflect(realm, sel, p, at, Reflect::Str);
-    }
+    reflect(realm, sel, "name", "name", Reflect::Str);
     for (p, at) in [("disabled", "disabled"), ("required", "required"), ("multiple", "multiple"), ("autofocus", "autofocus")] {
         reflect(realm, sel, p, at, Reflect::Bool);
     }
