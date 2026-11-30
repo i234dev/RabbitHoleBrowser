@@ -1227,11 +1227,11 @@
     }
     return false;
   }
-  function checkPopover(element, open) {
-    if (element.popover === null) throw domError('The element has no popover attribute.', 'NotSupportedError');
-    if (!element.ownerDocument.defaultView) throw domError('The document is not active.', 'InvalidStateError');
+  function checkPopover(element, open, attributeChanged) {
+    if (element.popover === null && !attributeChanged) throw domError('The element has no popover attribute.', 'NotSupportedError');
     if (N.popoverState(element) === open) return false;
-    if (!element.isConnected || element.matches(':modal') || element.ownerDocument.fullscreenElement === element)
+    if (open && (!element.isConnected || !element.ownerDocument.defaultView) ||
+        element.matches(':modal') || element.ownerDocument.fullscreenElement === element)
       throw domError('The element cannot change its popover state.', 'InvalidStateError');
     return true;
   }
@@ -1241,13 +1241,14 @@
       if (N.popoverState(stack[i])) changePopover(stack[i], false, null, restoreFocus);
     }
   }
-  function changePopover(element, open, source, restoreFocus = true) {
-    if (!checkPopover(element, open) || changingPopovers.has(element)) return;
+  function changePopover(element, open, source, restoreFocus = true, attributeChanged = false) {
+    if (changingPopovers.has(element) || !checkPopover(element, open, attributeChanged)) return;
     const oldState = open ? 'closed' : 'open', newState = open ? 'open' : 'closed';
     const doc = element.ownerDocument;
     if (open && element.popover !== 'manual' && closingPopoverStacks.has(doc))
       throw domError('The popover stack is being dismissed.', 'InvalidStateError');
-    const markClosing = !open && element.popover !== 'manual' && !closingPopoverStacks.has(doc);
+    const closingMode = open ? null : N.popoverOpenMode(element);
+    const markClosing = !open && closingMode !== 'manual' && !closingPopoverStacks.has(doc);
     if (markClosing) closingPopoverStacks.add(doc);
     changingPopovers.add(element);
     try {
@@ -1264,16 +1265,15 @@
           if (element.popover !== mode) throw domError('The popover mode changed while updating the top layer.', 'InvalidStateError');
         }
       } else {
-        const mode = N.popoverOpenMode(element);
-        if (mode === 'hint') dismissPopoverStack(element, 'hint', element, restoreFocus);
-        if (mode === 'auto') {
+        if (closingMode === 'hint') dismissPopoverStack(element, 'hint', element, restoreFocus);
+        if (closingMode === 'auto') {
           if (N.popoverHintParent(element) === element) dismissPopoverStack(element, 'hint', null, restoreFocus);
           dismissPopoverStack(element, 'auto', element, restoreFocus);
         }
-        if (!checkPopover(element, false)) return;
+        if (!N.popoverState(element)) return;
         fireBeforeToggle();
       }
-      if (!checkPopover(element, open)) return;
+      if (open ? !checkPopover(element, true) : !N.popoverState(element)) return;
       const focused = doc.activeElement;
       const firstInStack = open && element.popover !== 'manual' &&
         !N.openPopovers(element, 'hint').length && !N.openPopovers(element, 'auto').length;
@@ -1293,6 +1293,7 @@
       if (markClosing) closingPopoverStacks.delete(doc);
     }
   }
+  N.setFactory('popoverAttributeChanged', (element) => { changePopover(element, false, null, true, true); });
   N.setFactory('popoverAction', (element, dismiss, restoreFocus) => {
     if (dismiss) { changePopover(element, false, null, restoreFocus); return true; }
     const target = element.popoverTargetElement;

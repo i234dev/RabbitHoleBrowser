@@ -33,10 +33,16 @@ fn attr_name_for(n: NodeRef, name: &str) -> std::borrow::Cow<'_, str> {
 
 pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Option<&str>) {
     let name = attr_name_for(n, name);
-    let old = with_doc(n.doc, |doc| {
+    let (old, close_popover) = with_doc(n.doc, |doc| {
         let old = doc.attr(n.node, &name).map(|s| s.to_string());
-        doc.set_attr(n.node, &name, value);
-        old
+        let close_popover = name == "popover" && doc.popover_open(n.node)
+            && old.as_deref().map(Document::popover_mode) != value.map(Document::popover_mode);
+        if close_popover {
+            doc.set_popover_attribute(n.node, value);
+        } else {
+            doc.set_attr(n.node, &name, value);
+        }
+        (old, close_popover)
     });
     crate::shadow::on_attribute(n, &name, old.clone(), value);
     crate::media::note_attribute(n, &name);
@@ -53,6 +59,15 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
             if focused.is_some_and(|node| with_doc(n.doc, |doc| doc.is_inert(node))) {
                 set_script_focus(realm, None);
             }
+        }
+    }
+    if close_popover {
+        let factory = state().borrow().factories.get("popoverAttributeChanged").cloned();
+        if let Some(factory) = factory {
+            let element = wrap(realm, n);
+            call_logged(realm, &factory, Value::Undefined, &[element], "popover attribute change");
+        } else {
+            with_doc(n.doc, |doc| doc.set_popover_open(n.node, false));
         }
     }
 }
@@ -157,6 +172,10 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         Some((k, _)) => k,
         None => qname.clone(),
     };
+    if ns.is_none() && name == "popover" {
+        set_attribute(realm, n, &name, Some(&value));
+        return Ok(Value::Undefined);
+    }
     let old = with_doc(n.doc, |doc| {
         let old = doc.attr(n.node, &name).map(|s| s.to_string());
         let lower = doc.is_html;
@@ -3784,6 +3803,10 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
     let ns = ns_arg(realm, args, 0)?;
     let local = arg_str(realm, args, 1)?;
     if let Some((k, _)) = find_attr_ns(n, ns.as_deref(), &local) {
+        if ns.is_none() && k == "popover" {
+            set_attribute(realm, n, &k, None);
+            return Ok(Value::Undefined);
+        }
         let old = with_doc(n.doc, |doc| {
             let old = doc.attr(n.node, &k).map(|s| s.to_string());
             let lower = doc.is_html;
