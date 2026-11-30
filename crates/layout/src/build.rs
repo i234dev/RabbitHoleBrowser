@@ -27,6 +27,22 @@ pub(crate) struct Builder<'a> {
     /// Run-in boxes waiting to become the first inline box of the block
     /// (keyed by its element) they run into.
     run_ins: RefCell<HashMap<NodeId, LayoutBox>>,
+    /// Box values waiting for their descendants, in ancestor order. The
+    /// recursive walk keeps the bulky box values off the native stack.
+    pending: RefCell<Vec<PendingBox>>,
+}
+
+struct PendingBox {
+    layout: LayoutBox,
+    leading: Vec<LayoutBox>,
+}
+
+struct PreparedElement<'a> {
+    tag: &'a str,
+    style: Rc<ComputedStyle>,
+    kind: BoxKind,
+    no_generated: bool,
+    image_alt: Option<&'a str>,
 }
 
 /// Counter and quote state around a box's subtree.
@@ -47,6 +63,7 @@ impl<'a> Builder<'a> {
             ops: std::cell::Cell::new(0),
             snapshot: reuse.map(|r| r.uses_counters).unwrap_or(false),
             run_ins: RefCell::new(HashMap::new()),
+            pending: RefCell::new(Vec::new()),
         }
     }
 
@@ -253,14 +270,7 @@ impl<'a> Builder<'a> {
             }
             if block_container {
                 if let Some(target) = self.run_in_target(child, &children[i + 1..], parent_style.white_space) {
-                    // Built as an inline box, inserted into the target.
-                    let Some(style) = self.ctx.styles.get(child) else { continue };
-                    let mut inline = (**style).clone();
-                    inline.display = Display::Inline;
-                    let mut boxes = Vec::new();
-                    self.build_element_inner(child, &Rc::new(inline), false, &mut boxes);
-                    if let Some(b) = boxes.into_iter().next() {
-                        self.run_ins.borrow_mut().insert(target, b);
+                    if self.build_run_in(child, target) {
                         continue;
                     }
                 }
@@ -270,9 +280,7 @@ impl<'a> Builder<'a> {
                     if t.is_empty() {
                         continue;
                     }
-                    let mut b = LayoutBox::new(BoxKind::Text, Some(child), parent_style.clone());
-                    b.text = Some(Rc::from(t.as_str()));
-                    out.push(b);
+                    Self::push_dom_text(&mut out, child, parent_style, t);
                 }
                 NodeData::Element(_) => {
                     self.build_element(child, parent_style, in_table_row, &mut out);
@@ -281,6 +289,28 @@ impl<'a> Builder<'a> {
             }
         }
         out
+    }
+
+    #[inline(never)]
+    fn push_dom_text(out: &mut Vec<LayoutBox>, node: NodeId, style: &Rc<ComputedStyle>, text: &str) {
+        let mut layout = LayoutBox::new(BoxKind::Text, Some(node), style.clone());
+        layout.text = Some(Rc::from(text));
+        out.push(layout);
+    }
+
+    #[inline(never)]
+    fn build_run_in(&self, node: NodeId, target: NodeId) -> bool {
+        let Some(style) = self.ctx.styles.get(node) else { return false };
+        let mut inline = (**style).clone();
+        inline.display = Display::Inline;
+        let mut boxes = Vec::new();
+        self.build_element_inner(node, &Rc::new(inline), false, &mut boxes);
+        if let Some(layout) = boxes.into_iter().next() {
+            self.run_ins.borrow_mut().insert(target, layout);
+            true
+        } else {
+            false
+        }
     }
 
     /// The block element a run-in `node` runs into (CSS 2.1 §9.2.3): the
@@ -331,7 +361,6 @@ impl<'a> Builder<'a> {
     }
 
     fn build_element(&self, node: NodeId, _parent_style: &Rc<ComputedStyle>, in_table_row: bool, out: &mut Vec<LayoutBox>) {
-        let doc = self.doc();
         let style = match self.ctx.styles.get(node) {
             Some(s) => s.clone(),
             None => return,
@@ -343,58 +372,18 @@ impl<'a> Builder<'a> {
             if let Some(r) = self.reuse {
                 r.open(node);
             }
-            // The element has no box, but its `::before` / `::after` do
-            // (CSS Display 3 §2.5).
-            let before = self.build_pseudo(node, PseudoElement::Before, in_table_row);
-            let children = self.build_children(node, &style, in_table_row);
-            let after = self.build_pseudo(node, PseudoElement::After, in_table_row);
-            out.extend(before);
-            out.extend(children);
-            out.extend(after);
+            // The element has no box, but its generated content does.
+            self.push_pseudo(out, node, PseudoElement::Before, in_table_row);
+            out.extend(self.build_children(node, &style, in_table_row));
+            self.push_pseudo(out, node, PseudoElement::After, in_table_row);
             return;
         }
         if matches!(style.display, Display::TableColumn | Display::TableColumnGroup) {
-            // Columns only matter inside tables (widths, backgrounds); the
-            // fix-up drops them elsewhere. They have no borders or padding.
-            // (Their counter properties still apply.)
-            self.apply_counters(&style);
-            let mut b = LayoutBox::new(BoxKind::Block, Some(node), Rc::new(without_box_edges(&style)));
-            b.formatting = Formatting::None;
-            if style.display == Display::TableColumnGroup {
-                for c in doc.child_elements(node) {
-                    if let Some(cs) = self.ctx.styles.get(c) {
-                        if cs.display == Display::TableColumn {
-                            self.apply_counters(cs);
-                            let mut col = LayoutBox::new(BoxKind::Block, Some(c), Rc::new(without_box_edges(cs)));
-                            col.formatting = Formatting::None;
-                            b.children.push(col);
-                        }
-                    }
-                }
-            }
-            out.push(b);
+            self.build_table_column(node, &style, out);
             return;
         }
-        let has_run_in = !self.run_ins.borrow().is_empty() && self.run_ins.borrow().contains_key(&node);
-        if let Some(r) = self.reuse.filter(|_| !has_run_in && !matches!(doc.tag(node),Some("frame"|"frameset"))) {
-            if let Some(b) = r.take(node, &style).and_then(|b| if b.run_in_host { r.give_back(b); None } else { Some(b) }) {
-                if !b.counter_touch {
-                    out.push(b);
-                    return;
-                }
-                // The subtree uses counters: reusable when it would see the
-                // same counter state as when it was built.
-                let io = b.counter_io.clone();
-                if let Some(io) = io.filter(|io| io.before.0 == *self.counters.borrow() && io.before.1 == *self.quotes.borrow()) {
-                    *self.counters.borrow_mut() = io.after.0.clone();
-                    *self.quotes.borrow_mut() = io.after.1.clone();
-                    self.ops.set(self.ops.get() + 1);
-                    self.used_counters.set(true);
-                    out.push(b);
-                    return;
-                }
-                r.give_back(b);
-            }
+        if self.reuse.is_some() && self.reuse_element(node, &style, out) {
+            return;
         }
         let ops0 = self.ops.get();
         if crate::incremental::debug_timing() {
@@ -417,8 +406,78 @@ impl<'a> Builder<'a> {
         }
     }
 
+    #[inline(never)]
+    fn push_pseudo(&self, out: &mut Vec<LayoutBox>, node: NodeId, which: PseudoElement, in_table_row: bool) {
+        out.extend(self.build_pseudo(node, which, in_table_row));
+    }
+
+    #[inline(never)]
+    fn build_table_column(&self, node: NodeId, style: &Rc<ComputedStyle>, out: &mut Vec<LayoutBox>) {
+        let doc = self.doc();
+        // Columns only matter inside tables (widths, backgrounds); the
+        // fix-up drops them elsewhere. They have no borders or padding.
+        // (Their counter properties still apply.)
+        self.apply_counters(style);
+        let mut b = LayoutBox::new(BoxKind::Block, Some(node), Rc::new(without_box_edges(style)));
+        b.formatting = Formatting::None;
+        if style.display == Display::TableColumnGroup {
+            for c in doc.child_elements(node) {
+                if let Some(cs) = self.ctx.styles.get(c) {
+                    if cs.display == Display::TableColumn {
+                        self.apply_counters(cs);
+                        let mut col = LayoutBox::new(BoxKind::Block, Some(c), Rc::new(without_box_edges(cs)));
+                        col.formatting = Formatting::None;
+                        b.children.push(col);
+                    }
+                }
+            }
+        }
+        out.push(b);
+    }
+
+    #[inline(never)]
+    fn reuse_element(&self, node: NodeId, style: &Rc<ComputedStyle>, out: &mut Vec<LayoutBox>) -> bool {
+        let doc = self.doc();
+        let has_run_in = !self.run_ins.borrow().is_empty() && self.run_ins.borrow().contains_key(&node);
+        if let Some(r) = self.reuse.filter(|_| !has_run_in && !matches!(doc.tag(node),Some("frame"|"frameset"))) {
+            if let Some(b) = r.take(node, style).and_then(|b| if b.run_in_host { r.give_back(b); None } else { Some(b) }) {
+                if !b.counter_touch {
+                    out.push(b);
+                    return true;
+                }
+                // The subtree uses counters: reusable when it would see the
+                // same counter state as when it was built.
+                let io = b.counter_io.clone();
+                if let Some(io) = io.filter(|io| io.before.0 == *self.counters.borrow() && io.before.1 == *self.quotes.borrow()) {
+                    *self.counters.borrow_mut() = io.after.0.clone();
+                    *self.quotes.borrow_mut() = io.after.1.clone();
+                    self.ops.set(self.ops.get() + 1);
+                    self.used_counters.set(true);
+                    out.push(b);
+                    return true;
+                }
+                r.give_back(b);
+            }
+        }
+        false
+    }
+
     /// Build a fresh box for an element (after the reuse check).
     fn build_element_inner(&self, node: NodeId, style: &Rc<ComputedStyle>, _in_table_row: bool, out: &mut Vec<LayoutBox>) {
+        let Some(prepared) = self.prepare_element(node, style, out) else { return };
+        let style = &prepared.style;
+        let children = match prepared.tag {
+            "input" | "select" | "textarea" => self.build_control_children(node, prepared.tag, style),
+            _ if style.content_visibility_hidden => Vec::new(),
+            "img" => self.build_alt_text(style, prepared.image_alt),
+            "frameset" => self.build_frameset_children(node, style),
+            _ => self.build_children(node, style, prepared.kind == BoxKind::TableRow),
+        };
+        self.finish_element(node, prepared, children, out);
+    }
+
+    #[inline(never)]
+    fn prepare_element(&self, node: NodeId, style: &Rc<ComputedStyle>, out: &mut Vec<LayoutBox>) -> Option<PreparedElement<'a>> {
         let doc = self.doc();
         let tag = doc.tag(node).unwrap_or("");
         let style = crate::frameset::style(doc,node,style,(self.ctx.viewport_width,self.ctx.viewport_height))
@@ -460,25 +519,25 @@ impl<'a> Builder<'a> {
                     },
                 };
                 out.push(b);
-                return;
+                return None;
             }
         }
         if REPLACED.contains(&tag) && !object_fallback && image_alt.is_none() {
             if let Some(b) = self.build_replaced(node, tag, &style) {
                 out.push(b);
             }
-            return;
+            return None;
         }
         if tag == "wbr" {
             // A line break opportunity (HTML §4.5.29).
             let mut t = LayoutBox::new(BoxKind::Text, None, style.clone());
             t.text = Some(Rc::from("\u{200B}"));
             out.push(t);
-            return;
+            return None;
         }
         if tag == "br" {
             out.push(LayoutBox::new(BoxKind::LineBreak, Some(node), style));
-            return;
+            return None;
         }
 
         let out_of_flow = matches!(style.position, Position::Absolute | Position::Fixed);
@@ -588,20 +647,31 @@ impl<'a> Builder<'a> {
             m.bfc_root = true;
             m
         });
-        let before = if no_generated { None } else { self.build_pseudo(node, PseudoElement::Before, kind == BoxKind::TableRow) };
-        let mut children = match tag {
-            "input" => self.build_input(node, &style),
+        let mut leading = Vec::new();
+        leading.extend(marker_box);
+        if !no_generated {
+            leading.extend(self.build_pseudo(node, PseudoElement::Before, kind == BoxKind::TableRow));
+        }
+        self.pending.borrow_mut().push(PendingBox { layout: b, leading });
+        Some(PreparedElement { tag, style, kind, no_generated, image_alt })
+    }
+
+    #[inline(never)]
+    fn build_control_children(&self, node: NodeId, tag: &str, style: &Rc<ComputedStyle>) -> Vec<LayoutBox> {
+        let doc = self.doc();
+        match tag {
+            "input" => self.build_input(node, style),
             "select" => {
-                let (kids, min_w) = self.build_select(node, &style);
+                let (kids, min_w) = self.build_select(node, style);
                 if let Some(w) = min_w {
                     // Wide enough for the longest option (a menu sizes to
                     // its options, not to the selected one).
-                    let mut s = (*style).clone();
+                    let mut s = (**style).clone();
                     s.min_width = rabbithole_style::Length::Px(match s.min_width {
                         rabbithole_style::Length::Px(m) => m.max(w),
                         _ => w,
                     });
-                    b.style = Rc::new(s);
+                    self.pending.borrow_mut().last_mut().expect("prepared box").layout.style = Rc::new(s);
                 }
                 kids
             }
@@ -612,7 +682,7 @@ impl<'a> Builder<'a> {
                 let mut t;
                 if value.is_empty() {
                     let ph = doc.attr(node, "placeholder").unwrap_or("");
-                    t = LayoutBox::new(BoxKind::Text, None, self.placeholder_style(node, &style));
+                    t = LayoutBox::new(BoxKind::Text, None, self.placeholder_style(node, style));
                     t.text = Some(Rc::from(if ph.is_empty() { "\u{200B}" } else { ph }));
                 } else {
                     t = LayoutBox::new(BoxKind::Text, None, style.clone());
@@ -620,28 +690,36 @@ impl<'a> Builder<'a> {
                 }
                 vec![t]
             }
-            // `content-visibility: hidden`: no contents at all.
-            _ if style.content_visibility_hidden => Vec::new(),
-            "img" => image_alt.into_iter().map(|alt| Self::text_box(style.clone(), alt)).collect(),
-            "frameset" => {
-                let mut children=Vec::new();
-                for child in doc.child_elements(node)
-                    .filter(|&child|matches!(doc.tag(child),Some("frame"|"frameset")))
-                    .take(crate::frameset::capacity(&style)) {
-                    self.build_element(child,&style,false,&mut children);
-                }
-                children
-            }
-            _ => self.build_children(node, &style, kind == BoxKind::TableRow),
-        };
+            _ => unreachable!("not a form control"),
+        }
+    }
+
+    #[inline(never)]
+    fn build_alt_text(&self, style: &Rc<ComputedStyle>, alt: Option<&str>) -> Vec<LayoutBox> {
+        alt.into_iter().map(|text| Self::text_box(style.clone(), text)).collect()
+    }
+
+    fn build_frameset_children(&self, node: NodeId, style: &Rc<ComputedStyle>) -> Vec<LayoutBox> {
+        let doc = self.doc();
+        let mut children = Vec::new();
+        for child in doc.child_elements(node)
+            .filter(|&child| matches!(doc.tag(child), Some("frame" | "frameset")))
+            .take(crate::frameset::capacity(style)) {
+            self.build_element(child, style, false, &mut children);
+        }
+        children
+    }
+
+    #[inline(never)]
+    fn finish_element(&self, node: NodeId, prepared: PreparedElement<'a>, mut children: Vec<LayoutBox>, out: &mut Vec<LayoutBox>) {
+        let doc = self.doc();
+        let PreparedElement { tag, style, kind, no_generated, .. } = prepared;
         let after = if no_generated { None } else { self.build_pseudo(node, PseudoElement::After, kind == BoxKind::TableRow) };
         self.counters.borrow_mut().leave();
-        if let Some(bf) = before {
-            children.insert(0, bf);
-        }
-        // (The `::marker` comes before `::before`.)
-        if let Some(m) = marker_box {
-            children.insert(0, m);
+        let PendingBox { layout: mut b, mut leading } = self.pending.borrow_mut().pop().expect("prepared box");
+        if !leading.is_empty() {
+            leading.append(&mut children);
+            children = leading;
         }
         // A run-in is the first inline box of the block it runs into.
         let run_in = if self.run_ins.borrow().is_empty() { None } else { self.run_ins.borrow_mut().remove(&node) };
@@ -655,7 +733,7 @@ impl<'a> Builder<'a> {
         let is_table_part = matches!(
             style.display,
             Display::Table | Display::InlineTable | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
-        ) && !(out_of_flow || floated) || matches!(style.display, Display::Table);
+        ) && b.flow.is_in_flow() || matches!(style.display, Display::Table);
         if !is_table_part {
             children = self.fix_misparented(children, &style, kind == BoxKind::Inline);
         }
