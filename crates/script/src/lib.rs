@@ -477,6 +477,7 @@ impl ScriptHost {
             pending_script_events: Vec::new(),
             pending_script_fetches: Vec::new(),
             pending_fetches: Vec::new(),
+            keepalive_bytes: None,
             pending_fetch_reads: Vec::new(),
             deferred_natives: Vec::new(),
             modules: Default::default(),

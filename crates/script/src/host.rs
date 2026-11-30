@@ -198,6 +198,7 @@ pub struct HostState {
     pub pending_script_fetches: Vec<(NodeRef, String, bool, std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>)>,
     /// `fetch()` / async XHR requests running in the background.
     pub pending_fetches: Vec<crate::fetch::PendingFetch>,
+    pub keepalive_bytes: Option<Rc<std::cell::Cell<usize>>>,
     pub pending_fetch_reads: Vec<crate::fetch::PendingFetchRead>,
     pub deferred_natives: Vec<ObjectId>,
     /// Module cache and import map.

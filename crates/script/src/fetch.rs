@@ -822,6 +822,36 @@ pub(crate) struct BodyData {
 
 struct NetworkBody {
     reader: Option<rabbithole_net::fetch::ApiBodyStream>,
+    keepalive: Option<KeepaliveReservation>,
+}
+
+/// The upload counts against its client group until the fetch finishes,
+/// including the interval after a streaming response exposes its headers.
+struct KeepaliveReservation {
+    total: std::rc::Rc<std::cell::Cell<usize>>,
+    bytes: usize,
+}
+
+impl Drop for KeepaliveReservation {
+    fn drop(&mut self) {
+        self.total.set(self.total.get() - self.bytes);
+    }
+}
+
+fn reserve_keepalive(request: &Request, keepalive: bool) -> Result<Option<KeepaliveReservation>, ()> {
+    if !keepalive || !request.url.is_http() {
+        return Ok(None);
+    }
+    let bytes = request.body.as_ref().map_or(0, |body| body.data.len());
+    if bytes == 0 {
+        return Ok(None);
+    }
+    let state = state();
+    let mut state = state.borrow_mut();
+    let total = state.keepalive_bytes.get_or_insert_with(Default::default);
+    let next = total.get().checked_add(bytes).filter(|&size| size <= 64 * 1024).ok_or(())?;
+    total.set(next);
+    Ok(Some(KeepaliveReservation { total: total.clone(), bytes }))
 }
 
 pub(crate) struct PendingFetchRead {
@@ -998,7 +1028,9 @@ pub(crate) fn fetch_cancel_body(realm: &mut Realm, _: Value, args: &[Value]) -> 
 }
 
 fn take_network_body_reader(realm: &mut Realm, owner: ObjectId) -> Option<rabbithole_net::fetch::ApiBodyStream> {
-    realm.host_data_mut::<BodyData>(owner)?.network.as_mut()?.reader.take()
+    let body = realm.host_data_mut::<BodyData>(owner)?.network.as_mut()?;
+    drop(body.keepalive.take());
+    body.reader.take()
 }
 
 fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
@@ -1783,13 +1815,17 @@ pub(crate) struct PendingFetch {
     pub sink: FetchSink,
     pub promise: Option<ObjectId>,
     pub cancellation: Option<std::rc::Rc<crate::service_worker::FetchCancellation>>,
+    keepalive: Option<KeepaliveReservation>,
 }
-fn reply_object(realm: &mut Realm, reply: FetchReply) -> Value {
+fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<KeepaliveReservation>) -> Value {
     let r = reply.response;
     let url = if matches!(reply.response_type.as_str(), "opaque" | "opaqueredirect") { String::new() } else { r.url.to_string() };
     let (body, network) = match reply.body {
-        FetchReplyBody::Buffered => ((r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body), None),
-        FetchReplyBody::Network(reader) => (reader.as_ref().map(|_| Vec::new()), reader.map(|reader| NetworkBody { reader: Some(reader) })),
+        FetchReplyBody::Buffered => {
+            drop(keepalive);
+            ((r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body), None)
+        }
+        FetchReplyBody::Network(reader) => (reader.as_ref().map(|_| Vec::new()), reader.map(|reader| NetworkBody { reader: Some(reader), keepalive })),
     };
     let value = make_response(realm, &url, r.status, &reply.status_text, r.headers, body, &reply.response_type);
     if let Some(o) = value.as_object() {
@@ -1839,7 +1875,7 @@ fn build_request(url: &str, method: &str, headers: &[(String, String)], body: Op
 /// Deliver finished background requests (called from the timer loop).
 /// Returns whether any completed.
 pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
-    let ready: Vec<(FetchSink, Result<FetchReply, String>, bool)> = {
+    let ready = {
         let st = state();
         let mut st = st.borrow_mut();
         let mut out = Vec::new();
@@ -1861,20 +1897,21 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                 Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; continue; }
             };
             let request = st.pending_fetches.remove(i);
-            out.push((request.sink, result, timed_out));
+            out.push((request.sink, result, timed_out, request.keepalive));
         }
         out
     };
     let any = !ready.is_empty();
-    for (sink, r, timed_out) in ready {
+    for (sink, r, timed_out, keepalive) in ready {
         match sink {
             FetchSink::Promise(resolve, reject, _url) => {
                 match r {
                     Ok(resp) => {
-                        let resp_obj = reply_object(realm, resp);
+                        let resp_obj = reply_object(realm, resp, keepalive);
                         let _ = realm.call(resolve.clone(), Value::Undefined, &[resp_obj]);
                     }
                     Err(e) => {
+                        drop(keepalive);
                         let err = realm.new_error("TypeError", &format!("Failed to fetch: {e}"));
                         let _ = realm.call(reject.clone(), Value::Undefined, &[err]);
                     }
@@ -1929,7 +1966,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     let (p, resolve, reject) = realm.new_promise();
     for id in [p, resolve, reject] { realm.native_root(Value::Object(id)); }
-    let request = (|| -> JsResult<Request> {
+    let request = (|| -> JsResult<(Request, bool)> {
         let mut req = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { source.clone() } else { build_request(&url, &method, &headers, body.as_deref()).map_err(|e| realm.throw_type_error(&e))? };
         // Dangling markup mitigation: a network error.
         if let V::String(s) = input.v() {
@@ -1999,9 +2036,10 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
                 }
             }
         }
-        Ok(req)
+        let keepalive = request_init_member(realm, &init, &input, "keepalive")?;
+        Ok((req, realm.to_boolean(&keepalive)))
     })();
-    let request = match request {
+    let (request, keepalive) = match request {
         Ok(req) => req,
         Err(e) => { realm.call(Value::Object(reject), Value::Undefined, &[e])?; return Ok(Value::Object(p)); }
     };
@@ -2023,6 +2061,14 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             realm.host_data_mut::<BodyData>(owner).unwrap().used = true;
         }
     }
+    let keepalive = match reserve_keepalive(&request, keepalive) {
+        Ok(reservation) => reservation,
+        Err(()) => {
+            let error = realm.new_error("TypeError", "The keepalive request body exceeds the group quota");
+            realm.call(Value::Object(reject), Value::Undefined, &[error])?;
+            return Ok(Value::Object(p));
+        }
+    };
     if !url.starts_with("blob:") {
         let interception = crate::service_worker::intercept_fetch(&request);
         let (rx, cancellation) = if let Some((rx, token)) = interception {
@@ -2039,14 +2085,15 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let (resolve, reject) = (Value::Object(resolve), Value::Object(reject));
             crate::host::root_value(realm, &resolve);
             crate::host::root_value(realm, &reject);
-            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation });
+            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive });
             return Ok(Value::Object(p));
         }
     }
     let result = if url.starts_with("blob:") { blob_url_request(&url, &request.method, &request.headers) } else { with_env(|env| env.fetch(request)) };
+    drop(keepalive);
     match result {
         Ok(resp) => {
-            let value = reply_object(realm, resp.into());
+            let value = reply_object(realm, resp.into(), None);
             realm.call(Value::Object(resolve), Value::Undefined, &[value])?;
         }
         Err(e) => {
@@ -3213,7 +3260,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             });
             if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None });
                 return Ok(Value::Undefined);
             }
         }
