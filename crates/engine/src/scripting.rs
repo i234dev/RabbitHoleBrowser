@@ -1538,7 +1538,15 @@ impl Engine {
             let no_validate = doc.attr(form, "novalidate").is_some()
                 || submitter.is_some_and(|node| doc.attr(node, "formnovalidate").is_some());
             if no_validate || !doc.form_controls(form).any(|node| rabbithole_css::selector::control_is_invalid(doc, node)) {
-                EngineEnv { engine: self, page }.submit_form(form, submitter);
+                if doc.submission_uses_dialog(form, submitter) {
+                    if let Some(dialog) = doc.submission_dialog(form) {
+                        page.doc.top_layer.retain(|&node| node != dialog);
+                        page.doc.set_attr(dialog, "open", None);
+                        page.script.dom_dirty = true;
+                    }
+                } else {
+                    EngineEnv { engine: self, page }.submit_form(form, submitter);
+                }
             }
         }
         self.settle(page, false)

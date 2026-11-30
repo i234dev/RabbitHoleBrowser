@@ -60,6 +60,13 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
+    /// Pointer coordinates relative to the target's padding edge.
+    fn mouse_offset(&mut self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+        let rect = self.node_rect(node)?;
+        let border = self.computed_style(node).map(|style| (style.border_width.left, style.border_width.top)).unwrap_or_default();
+        let (sx, sy) = self.scroll();
+        Some((x + sx - rect.x - border.0, y + sy - rect.y - border.1))
+    }
     /// `getClientRects()` boxes of a node (document coordinates): by
     /// default its border box alone.
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {

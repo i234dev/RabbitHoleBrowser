@@ -1162,7 +1162,7 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
         _ => event_class_for(event_type, &init),
     };
     let eid = create_event(realm, class, event_type, &init, trusted);
-    set_mouse_offset(realm, key, eid, &init);
+    set_mouse_offset(realm, key, eid, event_type, &init);
     if trusted && is_composed_ui_event(event_type) {
         if let Some(d) = realm.host_data_mut::<EventData>(eid) {
             d.composed = true;
@@ -1173,7 +1173,7 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
 
 /// `offsetX`/`offsetY` of a mouse event: the pointer relative to the
 /// target's padding edge.
-fn set_mouse_offset(realm: &mut Realm, key: TargetKey, eid: ObjectId, init: &EventInit) {
+fn set_mouse_offset(realm: &mut Realm, key: TargetKey, eid: ObjectId, event_type: &str, init: &EventInit) {
     let (x, y) = match &init.detail {
         Some(EventDetail::Mouse { x, y, .. }) | Some(EventDetail::MouseClick { x, y, .. }) | Some(EventDetail::Wheel { x, y, .. }) => (x, y),
         _ => return,
@@ -1182,13 +1182,11 @@ fn set_mouse_offset(realm: &mut Realm, key: TargetKey, eid: ObjectId, init: &Eve
     if n.doc != 0 {
         return;
     }
-    let geo = with_env(|env| {
-        let r = env.node_rect(n.node)?;
-        let b = env.computed_style(n.node).map(|s| (s.border_width.left, s.border_width.top)).unwrap_or((0.0, 0.0));
-        let (sx, sy) = env.scroll();
-        Some((x + sx - r.x - b.0, y + sy - r.y - b.1))
-    });
-    if let Some((ox, oy)) = geo {
+    let geo = with_env(|env| env.mouse_offset(n.node, *x, *y));
+    if let Some((mut ox, mut oy)) = geo {
+        if event_type == "click" && with_doc(n.doc, |doc| doc.is_image_submit_button(n.node)) {
+            (ox, oy) = (ox.trunc(), oy.trunc());
+        }
         realm.define_property(eid, "offsetX", Value::Number(ox as f64), ACC);
         realm.define_property(eid, "offsetY", Value::Number(oy as f64), ACC);
     }
@@ -2184,14 +2182,37 @@ pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitt
     }
     let document = with_doc(form.doc, |doc| doc.is_connected(form.node).then(|| doc.weak_identity()));
     let Some(document) = document else { return };
-    if !any_listener_on_path(realm, TargetKey::Node(form), "formdata") {
-        with_env(|env| env.submit_form(form.node, submitter));
-        return;
-    }
-    if let Ok(entries) = crate::fetch::submission_entries(realm, form, submitter) {
-        if with_doc(form.doc, |doc| document.is_for(doc) && doc.is_connected(form.node)) {
-            with_env(|env| env.submit_form_entries(form.node, submitter, &entries));
+    let entries = if any_listener_on_path(realm, TargetKey::Node(form), "formdata") {
+        let Ok(entries) = crate::fetch::submission_entries(realm, form, submitter) else { return };
+        Some(entries)
+    } else {
+        None
+    };
+    let (active, dialog_method, dialog) = with_doc(form.doc, |doc| {
+        let active = document.is_for(doc) && doc.is_connected(form.node);
+        let dialog_method = active && doc.submission_uses_dialog(form.node, submitter);
+        let dialog = if dialog_method { doc.submission_dialog(form.node) } else { None };
+        (active, dialog_method, dialog)
+    });
+    if !active { return; }
+    if dialog_method {
+        if let Some(dialog) = dialog {
+            let result = submitter.and_then(|node| with_doc(form.doc, |doc| {
+                if doc.is_image_submit_button(node) {
+                    let (x, y) = doc.image_submit_coordinates(node);
+                    Some(format!("{x},{y}"))
+                } else if doc.is_submit_button(node) {
+                    doc.attr(node, "value").map(str::to_owned)
+                } else {
+                    None
+                }
+            }));
+            let _ = crate::element::close_dialog(realm, NodeRef { doc: form.doc, node: dialog }, result);
         }
+    } else if let Some(entries) = entries {
+        with_env(|env| env.submit_form_entries(form.node, submitter, &entries));
+    } else {
+        with_env(|env| env.submit_form(form.node, submitter));
     }
 }
 

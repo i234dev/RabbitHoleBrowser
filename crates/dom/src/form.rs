@@ -11,6 +11,29 @@ impl Document {
             && matches!(e.tag.as_str(), "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"))
     }
 
+    pub fn is_image_submit_button(&self, node: NodeId) -> bool {
+        self.is_element(node, "input") && self.form_attribute(node, "type")
+            .is_some_and(|value| value.eq_ignore_ascii_case("image"))
+    }
+
+    pub fn image_submit_coordinates(&self, node: NodeId) -> (i32, i32) {
+        self.image_submit_coordinates.get(&node).copied().unwrap_or_default()
+    }
+
+    pub fn set_image_submit_coordinates(&mut self, node: NodeId, coordinates: (i32, i32)) {
+        self.image_submit_coordinates.insert(node, coordinates);
+    }
+
+    pub fn submission_uses_dialog(&self, form: NodeId, submitter: Option<NodeId>) -> bool {
+        submitter.and_then(|node| self.form_attribute(node, "formmethod"))
+            .or_else(|| self.form_attribute(form, "method"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("dialog"))
+    }
+
+    pub fn submission_dialog(&self, form: NodeId) -> Option<NodeId> {
+        self.parent(form).and_then(|parent| self.ancestor_or_self(parent, |node| self.is_element(node, "dialog")))
+    }
+
     pub fn is_submit_button(&self, node: NodeId) -> bool {
         let Some(element) = self.element(node).filter(|e| e.ns == Namespace::Html) else { return false };
         let ty = element.attr("type");

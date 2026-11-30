@@ -1005,10 +1005,11 @@ pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<Nod
             continue;
         }
         let name = el.attr("name").unwrap_or("").to_string();
-        if Some(n) == submitter && el.tag == "input" && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) {
+        if Some(n) == submitter && doc.is_image_submit_button(n) {
             let prefix = if name.is_empty() { String::new() } else { format!("{name}.") };
-            fields.push((format!("{prefix}x"), Text("0".into())));
-            fields.push((format!("{prefix}y"), Text("0".into())));
+            let (x, y) = doc.image_submit_coordinates(n);
+            fields.push((format!("{prefix}x"), Text(x.to_string())));
+            fields.push((format!("{prefix}y"), Text(y.to_string())));
             continue;
         }
         if name.is_empty() {
