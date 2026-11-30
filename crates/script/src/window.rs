@@ -1640,8 +1640,6 @@ impl CloneId for ObjectId {
 /// cross-origin frames.
 fn win_frame_element(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     let Some((parent, node)) = with_env(|env| env.frame_element()) else { return Ok(Value::Null) };
-    if parent >= crate::host::FRAME_DOC as u64 {
-        return Ok(Value::Null);
-    }
-    Ok(crate::host::wrap(realm, crate::host::NodeRef { doc: crate::host::FRAME_DOC | parent as u32, node }))
+    let Some(doc) = crate::host::frame_doc_ref(parent) else { return Ok(Value::Null) };
+    Ok(crate::host::wrap(realm, crate::host::NodeRef { doc, node }))
 }

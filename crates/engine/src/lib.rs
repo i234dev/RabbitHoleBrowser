@@ -1433,6 +1433,8 @@ pub struct Page {
     pub frame_id: u64,
     /// Nesting depth (0 = top-level page).
     pub frame_depth: u32,
+    /// Created only if another realm accesses this frame's DOM.
+    frame_document_handle: Option<rabbithole_script::FrameDocument>,
     /// `window.name` from the hosting iframe's `name` attribute.
     pub frame_name: Option<String>,
     /// Inherited origin (about:blank / srcdoc frames).
@@ -1451,6 +1453,9 @@ impl Drop for Page {
     fn drop(&mut self) {
         if self.frame_depth != 0 {
             self.doc.retire_frame_document();
+        }
+        if let Some(handle) = self.frame_document_handle.take() {
+            handle.retire(&mut self.doc, self.url.to_string(), self.base_url.to_string());
         }
         // Same-origin frames share an agent: other realms may still hold
         // this document's nodes. Its realm keeps the document for them.
@@ -1817,6 +1822,7 @@ impl Engine {
             incr: incremental::IncrementalState::default(),
             frame_id: frame.as_ref().map(|f| f.id).unwrap_or_else(frames::new_frame_id),
             frame_depth: frame.as_ref().map(|f| f.depth).unwrap_or(0),
+            frame_document_handle: None,
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),

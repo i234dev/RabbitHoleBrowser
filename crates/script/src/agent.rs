@@ -374,7 +374,7 @@ impl HostEnv for DetachedEnv<'_> {
 
 // ------------------------------------------------ nodes across realms
 
-use crate::host::{HeldNode, NodeRef, TargetKey, FRAME_DOC};
+use crate::host::{frame_id_of, HeldNode, NodeRef, TargetKey, FRAME_DOC};
 
 /// `n` (a node relative to the running realm) relative to realm entry
 /// `e`'s documents, if `e` can name its document.
@@ -386,7 +386,7 @@ fn relative_to(e: &RealmEntry, n: NodeRef) -> Option<NodeRef> {
         }
         if active.frame == e.frame { 0 } else { FRAME_DOC | active.frame as u32 }
     } else if n.doc & FRAME_DOC != 0 {
-        if (n.doc & !FRAME_DOC) as u64 == e.frame { 0 } else { n.doc }
+        if frame_id_of(n.doc) == Some(e.frame) { 0 } else { n.doc }
     } else {
         let aux = crate::host::AuxiliaryDocument::lookup(n.doc)?;
         let mut st = e.state.try_borrow_mut().ok()?;
@@ -407,8 +407,7 @@ fn relative_to(e: &RealmEntry, n: NodeRef) -> Option<NodeRef> {
 /// relative to it.
 fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
     let t = table(realm)?;
-    if n.doc & FRAME_DOC != 0 {
-        let frame = (n.doc & !FRAME_DOC) as u64;
+    if let Some(frame) = frame_id_of(n.doc) {
         if let Some(i) = t.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.attached && e.frame == frame)) {
             return Some((i, NodeRef::main(n.node)));
         }

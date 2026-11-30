@@ -1073,40 +1073,44 @@ fn same_origin_content_document_is_scriptable() {
 }
 
 #[test]
-fn old_frame_wrappers_cannot_access_another_document_in_the_same_context() {
+fn old_frame_wrappers_keep_their_document_in_the_bridged_mode() {
     let mut e = engine();
     e.shared_frame_agents = false;
-    let mut page = load(&mut e, r#"<iframe id="frame" srcdoc="<p id='probe'>old</p>"></iframe>"#);
+    let mut page = load(&mut e, r#"<iframe id="frame" srcdoc="<p id='probe' style='color:red'>old</p><iframe id='nested'></iframe>"></iframe>"#);
     assert_eq!(eval(&e, &mut page, r#"
         const frame = document.getElementById('frame');
-        let oldDoc = frame.contentDocument;
-        let old = oldDoc.getElementById('probe');
-        let style = getComputedStyle(old);
-        old.textContent;
-    "#), "old");
-    eval(&e, &mut page, r#"frame.srcdoc = "<p id='probe'>new</p>";"#);
+        const originalWindow = frame.contentWindow;
+        const oldDoc = frame.contentDocument;
+        const old = oldDoc.getElementById('probe');
+        const nested = oldDoc.getElementById('nested');
+        const style = old.style;
+        const computed = getComputedStyle(old);
+        const children = old.childNodes;
+        let oldHits = 0;
+        old.addEventListener('probe', () => oldHits++);
+        [old.textContent, nested.contentWindow !== null].join();
+    "#), "old,true");
+    eval(&e, &mut page, r#"frame.srcdoc = "<p id='probe' style='color:blue'>new</p><iframe id='nested'></iframe>";"#);
     settle(&e, &mut page);
     assert_eq!(eval(&e, &mut page, r#"
-        const fresh = frame.contentDocument.getElementById('probe');
-        let hits = 0;
-        fresh.addEventListener('probe', () => hits++);
-        function rejected(action) {
-            try { action(); } catch (error) { return error instanceof TypeError; }
-            return false;
-        }
-        const result = [
-            old !== fresh, oldDoc !== frame.contentDocument,
-            rejected(() => oldDoc.getElementById('probe')),
-            rejected(() => old.textContent),
-            rejected(() => old.dispatchEvent(new Event('probe'))),
-            rejected(() => style.color),
-            hits, fresh.textContent,
+        const freshDoc = frame.contentDocument;
+        const fresh = freshDoc.getElementById('probe');
+        let freshHits = 0;
+        fresh.addEventListener('probe', () => freshHits++);
+        old.dispatchEvent(new Event('probe'));
+        fresh.dispatchEvent(new Event('probe'));
+        [
+            frame.contentWindow === originalWindow, old !== fresh, oldDoc !== freshDoc,
+            oldDoc.getElementById('probe') === old, old.ownerDocument === oldDoc,
+            old.childNodes === children, old.textContent, fresh.textContent,
+            style.color, fresh.style.color, typeof computed.color,
+            oldHits, freshHits, nested.contentWindow === null,
+            oldDoc.defaultView === null, old.getBoundingClientRect().width
         ].join();
-        frame.remove();
-        result;
-    "#), "true,true,true,true,true,true,0,new");
+    "#), "true,true,true,true,true,true,old,new,red,blue,string,1,1,true,true,0");
+    eval(&e, &mut page, "frame.remove()");
     settle(&e, &mut page);
-    assert_eq!(eval(&e, &mut page, "String(rejected(() => old.textContent))"), "true");
+    assert_eq!(eval(&e, &mut page, "[old.textContent, fresh.textContent, frame.contentDocument === null].join()"), "old,new,true");
 }
 
 #[test]

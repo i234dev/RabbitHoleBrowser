@@ -306,7 +306,7 @@ fn editing_plaintext(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
 
 fn editing_author_white_space(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &arg(args, 0), "editingAuthorWhiteSpace")?;
-    let frame = (n.doc & FRAME_DOC != 0).then_some((n.doc & !FRAME_DOC) as u64);
+    let frame = frame_id_of(n.doc);
     Ok(Value::Bool((n.doc == 0 || frame.is_some()) && with_env(|env| env.author_white_space(frame, n.node))))
 }
 

@@ -831,10 +831,9 @@ fn anchor_style(node: NodeRef, prop: &str, frame: Option<u64>, style: std::rc::R
 
 /// Computed value of `prop` for a node, as a CSS string.
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
-    if n.doc & crate::host::FRAME_DOC != 0 {
+    if let Some(frame) = frame_id_of(n.doc) {
         // A same-origin frame's document. Grid templates have a dedicated
         // final-layout query; the other existing frame values use style.
-        let frame = (n.doc & !crate::host::FRAME_DOC) as u64;
         let s = with_env(|env| env.frame_computed_style(frame, n.node))?;
         let s = anchor_style(n,prop,Some(frame),s);
         if let Some(rows) = grid::axis(prop).filter(|_| matches!(s.display, Display::Grid | Display::InlineGrid)) {
@@ -926,7 +925,10 @@ pub(crate) fn computed_value_of_style(s: &ComputedStyle, prop: &str) -> String {
 }
 
 fn layout_rect(n: NodeRef) -> Option<rabbithole_gfx::Rect> {
-    with_env(|env| if n.doc == 0 { env.node_rect(n.node) } else { env.frame_node_rect((n.doc & !FRAME_DOC) as u64, n.node) })
+    if n.doc == 0 {
+        return with_env(|env| env.node_rect(n.node));
+    }
+    frame_id_of(n.doc).and_then(|frame| with_env(|env| env.frame_node_rect(frame, n.node)))
 }
 
 /// CSSOM returns the computed inset for unpositioned elements and elements
@@ -967,7 +969,9 @@ fn resolved_inset(n: NodeRef, s: &ComputedStyle, prop: &str) -> Option<String> {
 /// viewport for fixed, else the parent's content box.
 fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbithole_gfx::Rect {
     let viewport = || {
-        let (w, h) = with_env(|env| if n.doc == 0 { env.viewport() } else { env.frame_viewport((n.doc & !FRAME_DOC) as u64).unwrap_or_default() });
+        let (w, h) = with_env(|env| {
+            if n.doc == 0 { env.viewport() } else { frame_id_of(n.doc).and_then(|frame| env.frame_viewport(frame)).unwrap_or_default() }
+        });
         rabbithole_gfx::Rect { x: 0.0, y: 0.0, w, h }
     };
     let out_of_flow = matches!(position, Position::Fixed | Position::Absolute);
@@ -977,8 +981,9 @@ fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbi
         if !is_element {
             break;
         }
-        let frame = (n.doc & !FRAME_DOC) as u64;
-        let ps = with_env(|env| if n.doc == 0 { env.computed_style(p) } else { env.frame_computed_style(frame, p) });
+        let ps = with_env(|env| {
+            if n.doc == 0 { env.computed_style(p) } else { frame_id_of(n.doc).and_then(|frame| env.frame_computed_style(frame, p)) }
+        });
         if let Some(ps) = ps.filter(|ps| ps.display != Display::Contents && match position {
             Position::Fixed => ps.establishes_fixed_containing_block(),
             Position::Absolute => ps.position != Position::Static || ps.establishes_fixed_containing_block(),
@@ -1475,8 +1480,7 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
         let tokens = with_env(|env| {
             if node.doc == 0 {
                 env.computed_custom_property(node.node, pseudo, property)
-            } else if node.doc & FRAME_DOC != 0 {
-                let frame = (node.doc & !FRAME_DOC) as u64;
+            } else if let Some(frame) = frame_id_of(node.doc) {
                 env.frame_computed_custom_property(frame, node.node, pseudo, property)
             } else {
                 None

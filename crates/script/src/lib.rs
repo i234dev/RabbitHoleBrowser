@@ -22,7 +22,7 @@ mod misc;
 mod modules;
 mod live;
 pub use live::SharedRange;
-pub use host::AuxiliaryDocument;
+pub use host::{AuxiliaryDocument, FrameDocument};
 mod media;
 pub use rabbithole_media::video_stats::FrameTiming;
 pub use rabbithole_media::player::VideoReader;
@@ -411,6 +411,9 @@ impl ScriptHost {
         let state = Rc::new(RefCell::new(HostState {
             indexed_db: None,
             wrappers: HashMap::default(),
+            frame_retirement_epoch: 0,
+            frame_roots: Default::default(),
+            frame_roots_key: realm.new_private_symbol(rabbithole_js::JsStr::new("BridgeDocument.roots")),
             aria_references: Default::default(),
             child_lists: HashMap::default(),
             protos: HashMap::default(),
@@ -594,7 +597,10 @@ impl ScriptHost {
             realm.switch_realm(self.index);
         }
         let mark = realm.stack_mark();
-        let r = match rabbithole_js::panics::catch(|| f(&mut *realm)) {
+        let r = match rabbithole_js::panics::catch(|| {
+            host::release_retired_frame_roots(realm);
+            f(realm)
+        }) {
             Ok(r) => r,
             Err((msg, loc)) => {
                 let realm = self.agent.realm_mut();

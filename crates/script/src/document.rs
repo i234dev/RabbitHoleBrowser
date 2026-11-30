@@ -98,9 +98,8 @@ fn d_title_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 
 fn d_url(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    if d & crate::host::FRAME_DOC != 0 {
+    if let Some(id) = frame_id_of(d) {
         // A same-origin frame's document: the frame's URL.
-        let id = (d & !crate::host::FRAME_DOC) as u64;
         if let Some(u) = with_env(|env| env.frame_url(id)) {
             return Ok(Value::str(&u));
         }
@@ -171,9 +170,8 @@ fn d_ready_state(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
 
 fn d_default_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    if d & crate::host::FRAME_DOC != 0 {
-        // A same-origin frame's document: its window proxy.
-        return crate::frames::window_for(realm, Some((d & !crate::host::FRAME_DOC) as u64));
+    if let Some(frame) = frame_id_of(d) {
+        return crate::frames::window_for(realm, Some(frame));
     }
     if d != 0 {
         return Ok(Value::Null);
@@ -861,8 +859,8 @@ fn d_doctype(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// (DOMParser, createDocument, createHTMLDocument).
 fn d_location(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    if d & crate::host::FRAME_DOC != 0 {
-        let window = crate::frames::window_for(realm, Some((d & !crate::host::FRAME_DOC) as u64))?;
+    if let Some(frame) = frame_id_of(d) {
+        let window = crate::frames::window_for(realm, Some(frame))?;
         return realm.get_str(window, "location");
     }
     if d != 0 {

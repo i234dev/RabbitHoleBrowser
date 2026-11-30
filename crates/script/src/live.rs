@@ -36,6 +36,7 @@ struct PointOwner {
 
 struct PointLocation {
     auxiliary: Option<crate::AuxiliaryDocument>,
+    frame_arena: Option<FrameDocument>,
     frame: u64,
     doc: u32,
     slot: usize,
@@ -55,6 +56,7 @@ impl PointLocation {
     fn new(doc: u32, slot: usize, identity: DocumentWeak) -> Self {
         Self {
             auxiliary: crate::AuxiliaryDocument::lookup(doc),
+            frame_arena: FrameDocument::lookup(doc),
             frame: crate::env::with_env(|env| env.frame_id()),
             doc,
             slot,
@@ -64,7 +66,7 @@ impl PointLocation {
     }
 
     fn local_doc(&self) -> Option<u32> {
-        if Rc::ptr_eq(&self.freed, &state().borrow().live_freed) {
+        if self.frame_arena.is_some() || Rc::ptr_eq(&self.freed, &state().borrow().live_freed) {
             return Some(self.doc);
         }
         if let Some(arena) = &self.auxiliary {
@@ -73,7 +75,7 @@ impl PointLocation {
         let target = if self.doc == 0 {
             self.frame
         } else {
-            u64::from(self.doc & !FRAME_DOC)
+            frame_id_of(self.doc)?
         };
         let here = crate::env::with_env(|env| env.frame_id());
         if target == here {

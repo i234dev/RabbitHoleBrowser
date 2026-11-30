@@ -96,6 +96,9 @@ pub struct ObserverReg {
 pub struct HostState {
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
+    pub(crate) frame_retirement_epoch: u64,
+    pub(crate) frame_roots: HashMap<u32, FrameRoots>,
+    pub(crate) frame_roots_key: rabbithole_js::SymbolId,
     pub(crate) aria_references: crate::aria::ExplicitReferences,
     /// `childNodes` lists by parent, with the document epoch they were
     /// filled at (one NodeList per node, refreshed in place when the
@@ -295,10 +298,106 @@ pub(crate) fn parser_node_is_visible(position: Option<(NodeId, NodeId)>, node: N
     !position.is_some_and(|(cursor, end)| node > cursor && node < end)
 }
 
-/// Borrow the document a node belongs to.
-/// `NodeRef::doc` values with this bit name the document of a same-origin
-/// child frame (frame id in the low bits), owned by the engine.
+/// A frame node reference uses this bit. Shared-realm references may
+/// name a browsing context directly, while bridged references use the
+/// second bit to name one particular document of that context.
 pub(crate) const FRAME_DOC: u32 = 0x8000_0000;
+const FRAME_ARENA: u32 = 0x4000_0000;
+const BRIDGED_DOC: u32 = FRAME_DOC | FRAME_ARENA;
+
+thread_local! {
+    static FRAME_ARENAS: RefCell<HashMap<u32, std::rc::Weak<FrameDocumentData>>> = RefCell::new(HashMap::new());
+    static FRAME_RETIREMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A document shared across the same-origin frame bridge. While the
+/// Page owns its document the bridge reads it there. After navigation,
+/// any surviving wrappers keep the original arena accessible.
+#[derive(Clone, Debug)]
+pub struct FrameDocument(Rc<FrameDocumentData>);
+
+#[derive(Debug)]
+struct FrameDocumentData {
+    id: u32,
+    frame: u64,
+    identity: rabbithole_dom::DocumentWeak,
+    retired: RefCell<Option<AuxiliaryDocument>>,
+}
+
+impl Drop for FrameDocumentData {
+    fn drop(&mut self) {
+        let _ = FRAME_ARENAS.try_with(|arenas| arenas.borrow_mut().remove(&self.id));
+    }
+}
+
+impl FrameDocument {
+    pub fn new(frame: u64, document: &mut Document) -> Option<Self> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id < FRAME_ARENA).then_some(id + 1)
+        }).ok()? | BRIDGED_DOC;
+        let arena = Rc::new(FrameDocumentData {
+            id,
+            frame,
+            identity: document.live_point_identity(),
+            retired: RefCell::new(None),
+        });
+        FRAME_ARENAS.with(|arenas| arenas.borrow_mut().insert(id, Rc::downgrade(&arena)));
+        Some(Self(arena))
+    }
+
+    /// Retain the arena only if another owner, such as a JavaScript node
+    /// wrapper or range, can still use it.
+    pub fn retire(self, document: &mut Document, url: String, base: String) {
+        if Rc::strong_count(&self.0) > 1 {
+            document.url = Some(url);
+            if document.fallback_base.is_none() {
+                document.fallback_base = Some(base);
+            }
+            *self.0.retired.borrow_mut() = Some(std::mem::replace(document, Document::new()).into());
+            FRAME_RETIREMENTS.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+        }
+    }
+
+    pub(crate) fn lookup(doc: u32) -> Option<Self> {
+        if doc & BRIDGED_DOC != BRIDGED_DOC {
+            return None;
+        }
+        FRAME_ARENAS.with(|arenas| arenas.borrow().get(&doc)?.upgrade().map(Self))
+    }
+
+    fn retired(&self) -> Option<AuxiliaryDocument> {
+        self.0.retired.borrow().clone()
+    }
+}
+
+fn is_bridged_doc(doc: u32) -> bool {
+    doc & BRIDGED_DOC == BRIDGED_DOC
+}
+
+/// The current browsing context of a frame document, if it still has one.
+pub(crate) fn frame_id_of(doc: u32) -> Option<u64> {
+    if is_bridged_doc(doc) {
+        let arena = FrameDocument::lookup(doc)?;
+        let active = arena.0.retired.borrow().is_none();
+        return active.then_some(arena.0.frame);
+    }
+    (doc & FRAME_DOC != 0).then_some(u64::from(doc & !FRAME_DOC))
+}
+
+/// Script bindings address the document incarnation, not just its context.
+pub(crate) fn frame_doc_ref(frame: u64) -> Option<u32> {
+    if frame >= u64::from(FRAME_ARENA) {
+        return None;
+    }
+    with_env(|env| {
+        if let Some(arena) = env.frame_document_handle(frame) {
+            return Some(arena.0.id);
+        }
+        env.frame_document(frame).map(|_| FRAME_DOC | frame as u32)
+    })
+}
 
 /// Detached documents have no browsing context. Same-origin realms that
 /// receive one of their nodes must share the arena, with a realm-local id.
@@ -334,35 +433,44 @@ impl AuxiliaryDocument {
 
 pub(crate) fn with_doc<R>(doc: u32, f: impl FnOnce(&mut Document) -> R) -> R {
     if doc == 0 {
-        with_env(|env| f(env.doc()))
-    } else if doc & FRAME_DOC != 0 {
-        with_env(|env| match env.frame_document((doc & !FRAME_DOC) as u64) {
-            Some(d) => f(d),
-            // The frame went away: an empty document.
-            None => f(&mut Document::new()),
-        })
-    } else {
-        match AuxiliaryDocument::lookup(doc) {
-            Some(d) => f(&mut d.0.borrow_mut()),
-            None => f(&mut Document::new()),
+        return with_env(|env| f(env.doc()));
+    }
+    if let Some(arena) = FrameDocument::lookup(doc) {
+        if let Some(retired) = arena.retired() {
+            let mut document = retired.0.borrow_mut();
+            return f(&mut document);
         }
+        return with_env(|env| {
+            if let Some(current) = env.frame_document(arena.0.frame).filter(|d| arena.0.identity.is_for_live_points(d)) {
+                return f(current);
+            }
+            f(&mut Document::new())
+        });
+    }
+    if let Some(frame) = frame_id_of(doc) {
+        return with_env(|env| match env.frame_document(frame) {
+            Some(d) => f(d),
+            None => f(&mut Document::new()),
+        });
+    }
+    match AuxiliaryDocument::lookup(doc) {
+        Some(d) => f(&mut d.0.borrow_mut()),
+        None => f(&mut Document::new()),
     }
 }
 
 /// Read nodes while an event or collection already borrows the host state.
 pub(crate) fn with_doc_in_state<R>(st: &HostState, doc: u32, f: impl FnOnce(&Document) -> R) -> R {
-    if doc == 0 {
-        with_env(|env| f(env.doc()))
-    } else if doc & crate::host::FRAME_DOC != 0 {
-        with_env(|env| match env.frame_document((doc & !crate::host::FRAME_DOC) as u64) {
-            Some(d) => f(d),
-            None => f(&Document::new()),
-        })
-    } else {
-        match st.extra_docs.get((doc - 1) as usize) {
-            Some(d) => f(&d.0.borrow()),
-            None => f(&Document::new()),
-        }
+    if let Some(retired) = FrameDocument::lookup(doc).and_then(|arena| arena.retired()) {
+        let document = retired.0.borrow();
+        return f(&document);
+    }
+    if doc == 0 || doc & FRAME_DOC != 0 {
+        return with_doc(doc, |document| f(document));
+    }
+    match st.extra_docs.get((doc - 1) as usize) {
+        Some(d) => f(&d.0.borrow()),
+        None => f(&Document::new()),
     }
 }
 
@@ -528,22 +636,159 @@ fn is_svg_node(doc: &Document, node: NodeId) -> bool {
     }
 }
 
+/// The bridge keeps wrapper identity and callback edges together. The
+/// active frame roots the array; after retirement only a live JS object
+/// can keep the group reachable, and the cache itself is weak.
+pub(crate) struct FrameRoots {
+    array: ObjectId,
+    marker: std::rc::Weak<()>,
+    rooted: bool,
+}
+
+fn frame_roots(realm: &mut Realm, doc: u32) -> Option<ObjectId> {
+    let arena = FrameDocument::lookup(doc)?;
+    let st = state();
+    let (cached, key) = {
+        let st = st.borrow();
+        (st.frame_roots.get(&doc).and_then(|roots| roots.marker.upgrade().map(|_| roots.array)), st.frame_roots_key)
+    };
+    if let Some(id) = cached {
+        if realm.heap.upgrade_weak(id).is_some() {
+            return Some(id);
+        }
+    }
+    let array = realm.new_array(Vec::new());
+    let _root = realm.root_object(array);
+    let marker = realm.new_object();
+    let lifetime = Rc::new(());
+    let weak = Rc::downgrade(&lifetime);
+    realm.set_host_data(marker, Box::new(lifetime));
+    realm.define_property(array, rabbithole_js::PropertyKey::Symbol(key), Value::Object(marker), 0);
+    let rooted = arena.0.retired.borrow().is_none();
+    {
+        let mut st = st.borrow_mut();
+        if st.frame_roots.contains_key(&doc) {
+            clear_frame_caches(&mut st, |d| d == doc);
+        }
+        st.frame_roots.insert(doc, FrameRoots { array, marker: weak, rooted });
+    }
+    if rooted {
+        realm.extra_roots.push(Value::Object(array));
+    }
+    Some(array)
+}
+
+pub(crate) fn release_retired_frame_roots(realm: &mut Realm) {
+    let epoch = FRAME_RETIREMENTS.with(std::cell::Cell::get);
+    let st = state();
+    let mut st = st.borrow_mut();
+    if st.frame_retirement_epoch == epoch {
+        return;
+    }
+    st.frame_retirement_epoch = epoch;
+    let retired: std::collections::HashSet<_> = st.frame_roots
+        .iter_mut()
+        .filter_map(|(&doc, roots)| {
+            if roots.rooted && frame_id_of(doc).is_none() {
+                roots.rooted = false;
+                return Some(roots.array);
+            }
+            None
+        })
+        .collect();
+    if !retired.is_empty() {
+        realm.extra_roots.retain(|v| !v.as_object().is_some_and(|id| retired.contains(&id)));
+    }
+    let dead: std::collections::HashSet<_> = st.frame_roots.iter()
+        .filter_map(|(&doc, roots)| (roots.marker.strong_count() == 0).then_some(doc))
+        .collect();
+    if !dead.is_empty() {
+        clear_frame_caches(&mut st, |doc| dead.contains(&doc));
+        st.frame_roots.retain(|doc, _| !dead.contains(doc));
+    }
+}
+
+fn clear_frame_caches(st: &mut HostState, dead: impl Fn(u32) -> bool) {
+    st.wrappers.retain(|node, _| !dead(node.doc));
+    st.child_lists.retain(|node, _| !dead(node.doc));
+    st.listeners.retain(|target, _| !matches!(target, TargetKey::Node(node) if dead(node.doc)));
+    st.listener_counts.retain(|(target, _), _| !matches!(target, TargetKey::Node(node) if dead(node.doc)));
+    st.inline_handlers.retain(|(node, _), _| !dead(node.doc));
+}
+
+/// Associate a cached node or collection with its document's JS roots.
+pub(crate) fn root_frame_wrapper(realm: &mut Realm, doc: u32, wrapper: ObjectId) {
+    if !is_bridged_doc(doc) {
+        realm.extra_roots.push(Value::Object(wrapper));
+        return;
+    }
+    let _root = realm.root_object(wrapper);
+    let Some(array) = frame_roots(realm, doc) else { return };
+    let key = state().borrow().frame_roots_key;
+    let object = host_obj(realm, &Value::Object(wrapper)).unwrap_or(wrapper);
+    realm.define_property(object, rabbithole_js::PropertyKey::Symbol(key), Value::Object(array), 0);
+    add_root(realm, array, &Value::Object(wrapper));
+}
+
+pub(crate) fn root_listener(realm: &mut Realm, target: TargetKey, cb: &Value) {
+    if let TargetKey::Node(node) = target {
+        if let Some(roots) = frame_roots(realm, node.doc) {
+            add_root(realm, roots, cb);
+            return;
+        }
+    }
+    root_value(realm, cb);
+}
+
+pub(crate) fn unroot_listener(realm: &mut Realm, target: TargetKey, cb: &Value) {
+    if let TargetKey::Node(node) = target {
+        if let Some(roots) = frame_roots(realm, node.doc) {
+            remove_root(realm, roots, cb);
+            return;
+        }
+    }
+    unroot_value(realm, cb);
+}
+
+pub(crate) fn cached_child_list(realm: &mut Realm, n: NodeRef) -> Option<(ObjectId, u64, Option<NodeId>)> {
+    let st = state();
+    let st = st.borrow();
+    let cached = st.child_lists.get(&n).copied()?;
+    if !is_bridged_doc(n.doc) {
+        return Some(cached);
+    }
+    let roots = st.frame_roots.get(&n.doc)?;
+    let key = rabbithole_js::PropertyKey::Symbol(st.frame_roots_key);
+    roots.marker.upgrade()?;
+    realm.heap.upgrade_weak(cached.0)?;
+    let edge = realm.get_own_property(cached.0, &key)?;
+    (edge.value.as_object() == Some(roots.array)).then_some(cached)
+}
+
 /// Wrapper object for a node (cached).
 pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     let cached = state().borrow().wrappers.get(&n).copied();
     if let Some(id) = cached {
         let value = Value::Object(id);
-        if n.doc & FRAME_DOC == 0 || node_of(realm, &value) == Some(n) {
+        if n.doc & FRAME_DOC == 0 {
             return value;
+        }
+        if let Some(value) = realm.heap.upgrade_weak(id) {
+            if node_of(realm, &value) == Some(n) {
+                return value;
+            }
         }
         state().borrow_mut().wrappers.remove(&n);
     }
-    if n.doc & FRAME_DOC != 0 && crate::agent::table(realm).is_some() {
+    if let Some(frame) = frame_id_of(n.doc).filter(|_| crate::agent::table(realm).is_some()) {
         // A node of a frame whose realm shares this agent: that realm's
         // wrapper (one wrapper per node in the agent).
-        if let Some(index) = crate::frames::shared_realm(realm, (n.doc & !FRAME_DOC) as u64) {
+        if let Some(index) = crate::frames::shared_realm(realm, frame) {
             return realm.in_realm(index, |r| wrap(r, NodeRef::main(n.node)));
         }
+    }
+    if is_bridged_doc(n.doc) && FrameDocument::lookup(n.doc).is_none() {
+        return Value::Null;
     }
     let (proto_name, class_name) = with_doc(n.doc, |doc| match &doc.node(n.node).data {
         rabbithole_dom::NodeData::Document => ("Document", "HTMLDocument"),
@@ -578,7 +823,7 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     } else {
         id
     };
-    realm.extra_roots.push(Value::Object(wrapper));
+    root_frame_wrapper(realm, n.doc, wrapper);
     state().borrow_mut().wrappers.insert(n, wrapper);
     Value::Object(wrapper)
 }
@@ -621,6 +866,7 @@ pub(crate) struct HeldNode {
     pub(crate) serial: u64,
     /// A frame keeps its browsing-context id when it replaces its document.
     frame_document: Option<rabbithole_dom::DocumentWeak>,
+    frame_arena: Option<FrameDocument>,
 }
 
 impl HeldNode {
@@ -629,8 +875,9 @@ impl HeldNode {
     }
 
     pub(crate) fn in_owner(node: NodeRef, serial: u64) -> Self {
-        let frame_document = if node.doc & FRAME_DOC != 0 { frame_document_identity(node.doc) } else { None };
-        Self { node, serial, frame_document }
+        let frame_arena = FrameDocument::lookup(node.doc);
+        let frame_document = if frame_arena.is_none() { frame_document_identity(node.doc) } else { None };
+        Self { node, serial, frame_document, frame_arena }
     }
 
     pub(crate) fn resolve(&self, realm: &Realm) -> Option<NodeRef> {
@@ -639,7 +886,7 @@ impl HeldNode {
         } else {
             foreign_node(realm, self.node, self.serial)?
         };
-        if self.node.doc & FRAME_DOC != 0 && !self.frame_document.as_ref()?.is_active_frame_document() {
+        if self.node.doc & FRAME_DOC != 0 && self.frame_arena.is_none() && !self.frame_document.as_ref()?.is_active_frame_document() {
             return None;
         }
         Some(node)
@@ -647,7 +894,10 @@ impl HeldNode {
 }
 
 pub(crate) fn frame_document_identity(doc: u32) -> Option<rabbithole_dom::DocumentWeak> {
-    let frame = u64::from(doc & !FRAME_DOC);
+    if let Some(arena) = FrameDocument::lookup(doc) {
+        return Some(arena.0.identity.clone());
+    }
+    let frame = frame_id_of(doc)?;
     // Node ids and bindings survive document.open(), unlike layout stamps.
     with_env(|env| env.frame_document(frame).map(Document::live_point_identity))
 }
@@ -655,6 +905,13 @@ pub(crate) fn frame_document_identity(doc: u32) -> Option<rabbithole_dom::Docume
 /// Attach a node of the running realm to an object.
 pub(crate) fn hold_node(realm: &mut Realm, obj: ObjectId, node: NodeRef) {
     realm.set_host_data(obj, Box::new(HeldNode::new(node)));
+    if is_bridged_doc(node.doc) {
+        let _root = realm.root_object(obj);
+        if let Some(array) = frame_roots(realm, node.doc) {
+            let key = state().borrow().frame_roots_key;
+            realm.define_property(obj, rabbithole_js::PropertyKey::Symbol(key), Value::Object(array), 0);
+        }
+    }
 }
 
 /// The node of a wrapper (or node holder) `id`, as a node of the running
@@ -699,8 +956,10 @@ fn foreign_node(realm: &Realm, n: NodeRef, owner: u64) -> Option<NodeRef> {
     };
     let doc = if n.doc == 0 {
         frame_doc(e.frame)?
-    } else if n.doc & FRAME_DOC != 0 {
-        frame_doc((n.doc & !FRAME_DOC) as u64)?
+    } else if is_bridged_doc(n.doc) {
+        n.doc
+    } else if let Some(frame) = frame_id_of(n.doc) {
+        frame_doc(frame)?
     } else {
         let aux = e.state.try_borrow().ok()?.extra_docs.get((n.doc - 1) as usize)?.clone();
         aux.local_id()
@@ -739,6 +998,10 @@ pub(crate) fn root_value(realm: &mut Realm, v: &Value) {
         return;
     }
     let arr = state().borrow().root_array;
+    add_root(realm, arr, v);
+}
+
+fn add_root(realm: &mut Realm, arr: ObjectId, v: &Value) {
     if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
         elements.push(v.clone());
         *length = elements.len() as u32;
@@ -746,8 +1009,12 @@ pub(crate) fn root_value(realm: &mut Realm, v: &Value) {
 }
 
 pub(crate) fn unroot_value(realm: &mut Realm, v: &Value) {
-    let V::Object(target) = v.v() else { return };
     let arr = state().borrow().root_array;
+    remove_root(realm, arr, v);
+}
+
+fn remove_root(realm: &mut Realm, arr: ObjectId, v: &Value) {
+    let V::Object(target) = v.v() else { return };
     if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
         if let Some(pos) = elements.iter().rposition(|e| matches!(e.v(), V::Object(o) if o == target)) {
             elements.remove(pos);
