@@ -273,6 +273,8 @@ pub enum FrameCall {
     Method { node: NodeId, name: String },
     /// Read global property `name` of the frame's window.
     GetGlobal { name: String },
+    /// Resolve the iframe element in the parent document.
+    FrameElement,
     /// Assign a structured-clone value to a property in the frame's realm.
     SetGlobal { name: String, value: String },
     /// Test for a property in the frame's realm, without calling its getter.
@@ -302,6 +304,8 @@ pub enum FrameReply {
     Bool(bool),
     /// A node of a particular document of the frame.
     Node(NodeId, rabbithole_dom::DocumentWeak),
+    /// The frame element belongs to its owner frame.
+    FrameElement { parent: u64, node: NodeId },
     /// A node belonging to a detached document returned by a same-origin realm.
     AuxiliaryNode(AuxiliaryDocument, NodeId),
     /// Shared live endpoints of a same-origin DOM Range.

@@ -324,6 +324,7 @@
           const child = info(id, 'named', key);
           if (child >= 0) return windowFor(child);
           if (sameOrigin(id)) {
+            if (key === 'frameElement') return info(id, 'frameElement', 0);
             if (key === 'navigation') return navigation;
             if (key === 'history') return history;
             // DOM interfaces: the frame's nodes are reached through this

@@ -236,6 +236,12 @@ pub(crate) fn foreign(realm: &mut Realm, call: crate::FrameCall) -> crate::Frame
             realm.invoke(n, &name, &[]).map(|_| Value::Undefined)
         }
         FrameCall::GetGlobal { name } => api_call(realm, "foreignGet", &[Value::str(&name)]),
+        FrameCall::FrameElement => {
+            return match with_env(|env| env.frame_element()) {
+                Some((parent, node)) => FrameReply::FrameElement { parent, node },
+                None => FrameReply::Undefined,
+            };
+        }
         FrameCall::SetGlobal { name, value } => api_call(realm, "foreignSet", &[Value::str(&name), Value::str(&value)]),
         FrameCall::HasGlobal { name } => api_call(realm, "foreignHas", &[Value::str(&name)]),
         FrameCall::CallGlobal { name, args } => api_call(realm, "foreignCall", &[Value::str(&name), Value::str(&args)]),
@@ -278,6 +284,15 @@ fn reply_value(realm: &mut Realm, id: u64, r: Option<crate::FrameReply>) -> JsRe
             if crate::host::frame_document_identity(doc).as_ref() != Some(&document) {
                 return Ok(Value::Null);
             }
+            Ok(crate::host::wrap(realm, crate::host::NodeRef { doc, node }))
+        }
+        Some(FrameReply::FrameElement { parent, node }) => {
+            let doc = if with_env(|env| env.frame_id()) == parent {
+                0
+            } else {
+                let Some(doc) = crate::host::frame_doc_ref(parent) else { return Ok(Value::Null) };
+                doc
+            };
             Ok(crate::host::wrap(realm, crate::host::NodeRef { doc, node }))
         }
         Some(FrameReply::AuxiliaryNode(doc,node)) => {
@@ -344,6 +359,10 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "closed" => Value::Bool(!with_env(|env| env.frame_exists(id))),
         "href" => Value::str(&with_env(|env| env.frame_url(id)).unwrap_or_default()),
         "document" => frame_document_value(realm, id),
+        "frameElement" => match call_frame(id, crate::FrameCall::FrameElement) {
+            Some(reply @ crate::FrameReply::FrameElement { .. }) => reply_value(realm, id, Some(reply))?,
+            _ => Value::Null,
+        },
         "abortSignal" => crate::misc::frame_abort_signal(realm, id, arg(args, 2)),
         "name" => match with_env(|env| env.frame_name_of(id)) {
             Some(n) => Value::str(&n),
