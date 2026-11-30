@@ -1,5 +1,5 @@
 //! Service worker registrations and live worker realms, owned by an Engine.
-//! Storage is in-memory and survives documents in that Engine, not shutdown.
+//! Registrations are session-local. Cache Storage data lives in a separate handle.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -9,6 +9,7 @@ use rabbithole_dom::Document;
 use rabbithole_js::{JsResult, Realm, Value, ALL};
 use rabbithole_net::{Request, Url};
 
+use crate::cache_storage::{CacheEntry, CacheStorage, CacheStorageLimits, CacheStorageUsage, WriteError};
 use crate::env::{with_env, HostEnv};
 use crate::host::{arg, arg_str, state};
 use crate::workers::WorkerEnv;
@@ -23,41 +24,31 @@ impl std::fmt::Debug for ServiceWorkerRegistry {
     }
 }
 
-/// Cache Storage data budgets. Encoded UTF-8 keys, records, names and origin
-/// strings are charged; entry/cache counts separately bound container overhead.
-/// The default memory store belongs to one Engine; these are not a heap estimate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheStorageLimits {
-    pub max_total_bytes: usize,
-    pub max_origin_bytes: usize,
-    pub max_entries: usize,
-    pub max_caches: usize,
-}
-impl Default for CacheStorageLimits {
-    fn default() -> Self { Self { max_total_bytes: 64 * 1024 * 1024, max_origin_bytes: 16 * 1024 * 1024, max_entries: 16_384, max_caches: 256 } }
-}
-/// Current charged data bytes and global counts in this Cache Storage instance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CacheStorageUsage {
-    pub total_bytes: usize,
-    pub origin_bytes: usize,
-    pub entries: usize,
-    pub caches: usize,
-}
 impl ServiceWorkerRegistry {
-    /// Configure budgets without deleting existing data. Limits below current
-    /// usage fail and leave the previous configuration unchanged.
-    pub fn set_cache_storage_limits(&self, limits: CacheStorageLimits) -> Result<(), String> {
-        let mut s = self.0.borrow_mut();
-        let usage = cache_data_usage(&s, None).ok_or("Cache Storage usage overflow")?;
-        if !usage.fits(limits) { return Err("Cache Storage limits are below current usage".into()); }
-        s.cache_limits = limits;
+    /// Choose the shared data store before this registry acquires clients or
+    /// cache identities. The Service Worker registry itself stays local.
+    pub fn configure_cache_storage(&self, storage: CacheStorage) -> Result<(), String> {
+        let mut store = self.0.borrow_mut();
+        if store.cache_storage.same_store(&storage) {
+            return Ok(());
+        }
+        if !store.clients.is_empty() || !store.workers.is_empty() || store.cache_storage.has_cache_ids() {
+            return Err("Cannot replace Cache Storage after a registry has clients or cache identities".into());
+        }
+        store.cache_storage = storage;
         Ok(())
     }
+
+    pub fn cache_storage(&self) -> CacheStorage {
+        self.0.borrow().cache_storage.clone()
+    }
+
+    pub fn set_cache_storage_limits(&self, limits: CacheStorageLimits) -> Result<(), String> {
+        self.cache_storage().set_limits(limits)
+    }
+
     pub fn cache_storage_usage(&self, origin: &Url) -> CacheStorageUsage {
-        let s = self.0.borrow();
-        let usage = cache_data_usage(&s, None).expect("validated Cache Storage usage");
-        CacheStorageUsage { total_bytes: usage.bytes, origin_bytes: usage.origins.get(&origin.origin()).copied().unwrap_or(0), entries: usage.entries, caches: usage.caches }
+        self.cache_storage().usage(origin)
     }
 }
 
@@ -109,9 +100,7 @@ struct Store {
     runtimes: BTreeMap<u64, Runtime>,
     jobs: VecDeque<Job>,
     fetches: BTreeMap<u64, FetchTask>,
-    cache_limits: CacheStorageLimits,
-    cache_names: BTreeMap<String, Vec<(String, u64)>>,
-    caches: BTreeMap<u64, CacheRecord>,
+    cache_storage: CacheStorage,
 }
 /// Cancellation data shared between host bookkeeping only, never JS Values.
 #[derive(Default)]
@@ -139,62 +128,6 @@ struct FetchTask {
     result: Option<Result<crate::fetch::FetchReply, String>>,
     network: Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>>,
     lifetime_done: bool,
-}
-/// One cache: entries in insertion order, indexed by key and by URL.
-#[derive(Default)]
-struct CacheRecord {
-    origin: String,
-    /// Sequence number → entry (insertion order).
-    entries: BTreeMap<u64, CacheEntry>,
-    by_key: std::collections::HashMap<String, u64>,
-    by_url: std::collections::HashMap<String, std::collections::BTreeSet<u64>>,
-    /// Charged bytes of the entries.
-    bytes: usize,
-    next: u64,
-}
-/// A cached request/response pair: `meta` is the JSON of the request
-/// headers and response metadata, `body` the response bytes.
-struct CacheEntry {
-    key: String,
-    url: String,
-    meta: String,
-    body: Vec<u8>,
-}
-impl CacheEntry {
-    fn charge(&self) -> Option<usize> { self.key.len().checked_add(self.meta.len())?.checked_add(self.body.len()) }
-}
-impl CacheRecord {
-    fn new(origin: String) -> CacheRecord { CacheRecord { origin, ..Default::default() } }
-    fn remove(&mut self, key: &str) -> Option<CacheEntry> {
-        let seq = self.by_key.remove(key)?;
-        let entry = self.entries.remove(&seq)?;
-        if let Some(set) = self.by_url.get_mut(&entry.url) {
-            set.remove(&seq);
-            if set.is_empty() { self.by_url.remove(&entry.url); }
-        }
-        self.bytes -= entry.charge().unwrap_or(0);
-        Some(entry)
-    }
-    fn insert(&mut self, entry: CacheEntry) {
-        let bytes = entry.charge().unwrap_or(0);
-        // Replacing a key keeps its place.
-        let seq = match self.by_key.get(&entry.key) {
-            Some(&seq) => {
-                let old = self.entries.remove(&seq).unwrap();
-                self.bytes -= old.charge().unwrap_or(0);
-                if let Some(set) = self.by_url.get_mut(&old.url) {
-                    set.remove(&seq);
-                    if set.is_empty() { self.by_url.remove(&old.url); }
-                }
-                seq
-            }
-            None => { self.next += 1; self.next }
-        };
-        self.by_key.insert(entry.key.clone(), seq);
-        self.by_url.entry(entry.url.clone()).or_default().insert(seq);
-        self.bytes += bytes;
-        self.entries.insert(seq, entry);
-    }
 }
 struct Client {
     execution_ready: bool,
@@ -465,9 +398,8 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "swFetchDone", 1, fetch_done);
     realm.define_method(n, "cacheOperation", 4, cache_operation);
     realm.define_method(n, "storagePersisted", 0, storage_persisted);
-    realm.define_method(n, "cacheBatchOperation", 6, cache_batch_operation);
-    realm.define_method(n, "cacheQuery", 3, cache_query);
-    realm.define_method(n, "cacheBody", 2, cache_body);
+    realm.define_method(n, "cacheBatchOperation", 7, cache_batch_operation);
+    realm.define_method(n, "cacheQuery", 4, cache_query);
     realm.define_method(n, "swRegister", 4, register);
     realm.define_method(n, "swUnregister", 1, unregister);
     realm.define_method(n, "swSnapshot", 0, snapshot);
@@ -705,85 +637,24 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
     }
 }
 
-#[derive(Default)]
-struct CacheUsage {
-    bytes: usize,
-    origins: BTreeMap<String, usize>,
-    entries: usize,
-    caches: usize,
-}
-impl CacheUsage {
-    fn charge(&mut self, origin: &str, bytes: usize) -> Option<()> {
-        self.bytes = self.bytes.checked_add(bytes)?;
-        let used = self.origins.entry(origin.into()).or_default();
-        *used = used.checked_add(bytes)?;
-        Some(())
-    }
-    fn fits(&self, limits: CacheStorageLimits) -> bool {
-        self.bytes <= limits.max_total_bytes && self.origins.values().all(|bytes| *bytes <= limits.max_origin_bytes) && self.entries <= limits.max_entries && self.caches <= limits.max_caches
-    }
-}
-/// `replacement`: a cache's entry count and charged bytes after a pending
-/// change.
-fn cache_data_usage(s: &Store, replacement: Option<(u64, usize, usize)>) -> Option<CacheUsage> {
-    let mut usage = CacheUsage::default();
-    for (origin, names) in &s.cache_names {
-        usage.charge(origin, origin.len())?;
-        for (name, _) in names { usage.charge(origin, name.len())?; }
-    }
-    for (&id, cache) in &s.caches {
-        usage.caches = usage.caches.checked_add(1)?;
-        usage.charge(&cache.origin, cache.origin.len())?;
-        let (entries, bytes) = replacement.filter(|(changed, _, _)| *changed == id).map(|(_, n, b)| (n, b)).unwrap_or((cache.entries.len(), cache.bytes));
-        usage.entries = usage.entries.checked_add(entries)?;
-        usage.charge(&cache.origin, bytes)?;
-    }
-    Some(usage)
-}
-enum CacheWriteError { Identity, Quota }
-fn cache_replace(s: &mut Store, id: u64, origin: &str, removals: &[String], puts: Vec<CacheEntry>) -> Result<(), CacheWriteError> {
-    let cache = s.caches.get(&id).filter(|cache| cache.origin == origin).ok_or(CacheWriteError::Identity)?;
-    let new_bytes = puts.iter().try_fold(0usize, |sum, entry| sum.checked_add(entry.charge()?));
-    if new_bytes.is_none_or(|bytes| bytes > s.cache_limits.max_total_bytes || bytes > s.cache_limits.max_origin_bytes) { return Err(CacheWriteError::Quota); }
-    // Check the result before changing anything: quota errors cannot
-    // discard the previous value or partially commit addAll /
-    // remove-and-replace batches.
-    // Charged size of each touched key after the change (None: absent).
-    let mut overlay: std::collections::HashMap<&str, Option<usize>> = std::collections::HashMap::new();
-    let current = |overlay: &std::collections::HashMap<&str, Option<usize>>, key: &str| match overlay.get(key) {
-        Some(size) => *size,
-        None => cache.by_key.get(key).map(|seq| cache.entries[seq].charge().unwrap_or(0)),
-    };
-    let (mut entries, mut bytes) = (cache.entries.len(), cache.bytes);
-    for key in removals {
-        if let Some(size) = current(&overlay, key) {
-            entries -= 1;
-            bytes -= size;
-            overlay.insert(key, None);
-        }
-    }
-    for entry in &puts {
-        match current(&overlay, &entry.key) {
-            Some(size) => bytes -= size,
-            None => entries += 1,
-        }
-        let size = entry.charge().ok_or(CacheWriteError::Quota)?;
-        bytes = bytes.checked_add(size).ok_or(CacheWriteError::Quota)?;
-        overlay.insert(&entry.key, Some(size));
-    }
-    let usage = cache_data_usage(s, Some((id, entries, bytes))).ok_or(CacheWriteError::Quota)?;
-    if !usage.fits(s.cache_limits) { return Err(CacheWriteError::Quota); }
-    let cache = s.caches.get_mut(&id).unwrap();
-    for key in removals { cache.remove(key); }
-    for entry in puts { cache.insert(entry); }
-    Ok(())
-}
-fn cache_write_error(realm: &mut Realm, error: CacheWriteError) -> Value {
+fn cache_write_error(realm: &mut Realm, error: WriteError) -> Value {
     match error {
-        CacheWriteError::Identity => realm.throw_type_error("Invalid cache storage identity"),
-        CacheWriteError::Quota => exception(realm, "QuotaExceededError", "Cache Storage data budget exceeded"),
+        WriteError::Identity => realm.throw_type_error("Invalid cache storage identity"),
+        WriteError::Quota => exception(realm, "QuotaExceededError", "Cache Storage data budget exceeded"),
+        WriteError::Storage(_) => exception(realm, "UnknownError", "Cache Storage data could not be saved"),
     }
 }
+
+fn cache_for(realm: &mut Realm) -> JsResult<(CacheStorage, String)> {
+    let url = with_env(|env| env.document_url());
+    if !trustworthy(&url) {
+        return Err(exception(realm, "SecurityError", "Cache Storage requires a secure, non-opaque origin"));
+    }
+    let registry = registry(realm)?;
+    let storage = registry.borrow().cache_storage.clone();
+    Ok((storage, url.origin()))
+}
+
 fn cache_batch_strings(realm: &mut Realm, value: Value) -> JsResult<Vec<String>> {
     let length = realm.get_str(value.clone(), "length")?;
     realm.native_root(length.clone());
@@ -796,8 +667,8 @@ fn cache_batch_strings(realm: &mut Realm, value: Value) -> JsResult<Vec<String>>
     }
     values.into_iter().map(|value| realm.to_rust_string(value)).collect()
 }
-/// `(id, removals, keys, urls, metas, bodies)`: remove entries by key, then
-/// store the new ones (bodies are BufferSources), atomically.
+/// `(id, removals, keys, urls, metas, bodies, revision)`: commit the batch
+/// if the caller still has the current metadata revision.
 fn cache_batch_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = realm.to_number(arg(args, 0))? as u64;
     let removals = cache_batch_strings(realm, arg(args, 1))?;
@@ -815,65 +686,39 @@ fn cache_batch_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResul
     }
     bodies.resize(keys.len(), Vec::new());
     if keys.len() != metas.len() || keys.len() != urls.len() || keys.iter().collect::<std::collections::BTreeSet<_>>().len() != keys.len() { return Err(realm.throw_type_error("Invalid Cache Storage batch")); }
-    let url = with_env(|e| e.document_url());
-    if !trustworthy(&url) { return Err(exception(realm, "SecurityError", "Cache Storage requires a secure, non-opaque origin")); }
-    let store = registry(realm)?;
-    let puts = keys.into_iter().zip(urls).zip(metas).zip(bodies).map(|(((key, url), meta), body)| CacheEntry { key, url, meta, body }).collect();
-    let result = cache_replace(&mut store.borrow_mut(), id, &url.origin(), &removals, puts);
-    result.map(|_| Value::Undefined).map_err(|error| cache_write_error(realm, error))
+    let revision = realm.to_number(arg(args, 6))? as u64;
+    let (store, origin) = cache_for(realm)?;
+    let puts = keys.into_iter().zip(urls).zip(metas).zip(bodies).map(|(((key, url), meta), body)| CacheEntry { key, url, meta, body: body.into() }).collect();
+    store.replace(id, &origin, revision, &removals, puts).map(Value::Bool).map_err(|error| cache_write_error(realm, error))
 }
 
-/// `(id, url, ignoreSearch)`: `[{key, meta}]` of the entries stored for
-/// `url` (every entry when it is empty), in insertion order.
+/// `(id, url, ignoreSearch, bodies)`: a snapshot of metadata and, when
+/// requested, the paired response bytes. No JS objects cross threads.
 fn cache_query(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let id = realm.to_number(arg(args, 0))? as u64;
     let query = arg_str(realm, args, 1)?;
     let ignore_search = realm.to_boolean(&arg(args, 2));
-    let rows: Vec<(String, String)> = {
-        let store = cache_for(realm, id)?;
-        let s = store.borrow();
-        let cache = &s.caches[&id];
-        let strip = |u: &str| u.split('?').next().unwrap_or("").to_string();
-        if query.is_empty() {
-            cache.entries.values().map(|e| (e.key.clone(), e.meta.clone())).collect()
-        } else if ignore_search {
-            let q = strip(&query);
-            cache.entries.values().filter(|e| strip(&e.url) == q).map(|e| (e.key.clone(), e.meta.clone())).collect()
-        } else {
-            cache.by_url.get(&query).map(|seqs| seqs.iter().map(|seq| &cache.entries[seq]).map(|e| (e.key.clone(), e.meta.clone())).collect()).unwrap_or_default()
-        }
-    };
-    let out = rows.into_iter().map(|(key, meta)| object(realm, &[("key", Value::str(&key)), ("meta", Value::str(&meta))])).collect();
-    Ok(realm.new_array_value(out))
+    let bodies = realm.to_boolean(&arg(args, 3));
+    let (store, origin) = cache_for(realm)?;
+    let (revision, rows) = store.query(id, &origin, &query, ignore_search, bodies).map_err(|error| cache_write_error(realm, error))?;
+    let root_mark = realm.native_roots.len();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let body = row.body.map(|bytes| crate::fetch::make_array_buffer(realm, bytes.to_vec())).unwrap_or(Value::Undefined);
+        realm.native_root(body.clone());
+        let entry = object(realm, &[("key", Value::str(&row.key)), ("meta", Value::str(&row.meta)), ("body", body)]);
+        realm.native_root(entry.clone());
+        entries.push(entry);
+    }
+    let entries = realm.new_array_value(entries);
+    realm.native_root(entries.clone());
+    let snapshot = object(realm, &[("revision", Value::Number(revision as f64)), ("entries", entries)]);
+    realm.native_roots.truncate(root_mark);
+    Ok(snapshot)
 }
 
-/// `(id, key)`: the stored response bytes as a new ArrayBuffer.
-fn cache_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = realm.to_number(arg(args, 0))? as u64;
-    let key = arg_str(realm, args, 1)?;
-    let bytes = {
-        let store = cache_for(realm, id)?;
-        let s = store.borrow();
-        let cache = &s.caches[&id];
-        cache.by_key.get(&key).map(|seq| cache.entries[seq].body.clone()).unwrap_or_default()
-    };
-    Ok(crate::fetch::make_array_buffer(realm, bytes))
-}
-
-/// The store, after checking that cache `id` belongs to this origin.
-fn cache_for(realm: &mut Realm, id: u64) -> JsResult<Rc<RefCell<Store>>> {
-    let url = with_env(|e| e.document_url());
-    if !trustworthy(&url) { return Err(exception(realm, "SecurityError", "Cache Storage requires a secure, non-opaque origin")); }
-    let origin = url.origin();
-    let store = registry(realm)?;
-    if !store.borrow().caches.get(&id).is_some_and(|c| c.origin == origin) { return Err(realm.throw_type_error("Invalid cache storage identity")); }
-    Ok(store)
-}
-
-// Serialized response records cross realms without retaining any foreign GC
-// values. Cache objects keep their storage identity even after name deletion.
-/// No persistent storage bucket exists in this Engine's memory-only registry.
-/// A separate localStorage file is not a persistent origin-wide storage grant.
+/// A durable Cache Storage file does not grant persistent storage to the
+/// origin's entire storage bucket.
 fn storage_persisted(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let url = with_env(|env| env.document_url());
     if !trustworthy(&url) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
@@ -884,34 +729,12 @@ fn storage_persisted(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value
 fn cache_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let op = arg_str(realm, args, 0)?;
     let key = arg_str(realm, args, 2)?;
-    let url = with_env(|e| e.document_url());
-    if !trustworthy(&url) { return Err(exception(realm, "SecurityError", "Cache Storage requires a secure, non-opaque origin")); }
-    let origin = url.origin();
-    let store = registry(realm)?;
-    let mut s = store.borrow_mut();
+    let (store, origin) = cache_for(realm)?;
     match op.as_str() {
-        "names" => {
-            let names = s.cache_names.get(&origin).map(|names| names.iter().map(|(n, _)| Value::str(n)).collect()).unwrap_or_default();
-            Ok(realm.new_array_value(names))
-        }
-        "open" => {
-            if let Some(id) = s.cache_names.get(&origin).and_then(|names| names.iter().find(|(name, _)| name == &key).map(|(_, id)| *id)) { return Ok(Value::Number(id as f64)); }
-            let mut usage = cache_data_usage(&s, None).ok_or_else(|| exception(realm, "QuotaExceededError", "Cache Storage usage overflow"))?;
-            let name_bytes = key.len().checked_add(origin.len()).and_then(|bytes| bytes.checked_add(if s.cache_names.contains_key(&origin) { 0 } else { origin.len() }));
-            if name_bytes.and_then(|bytes| usage.charge(&origin, bytes)).is_none() { return Err(exception(realm, "QuotaExceededError", "Cache Storage usage overflow")); }
-            usage.caches = usage.caches.saturating_add(1);
-            if !usage.fits(s.cache_limits) { return Err(exception(realm, "QuotaExceededError", "Cache Storage data budget exceeded")); }
-            let id = s.id();
-            s.caches.insert(id, CacheRecord::new(origin.clone()));
-            s.cache_names.entry(origin).or_default().push((key, id));
-            Ok(Value::Number(id as f64))
-        }
-        "delete" => {
-            let names = s.cache_names.entry(origin).or_default();
-            let found = names.iter().position(|(name, _)| name == &key);
-            if let Some(i) = found { names.remove(i); }
-            Ok(Value::Bool(found.is_some()))
-        }
+        "names" => Ok(realm.new_array_value(store.names(&origin).iter().map(|name| Value::str(name)).collect())),
+        "find" => Ok(store.find(&origin, &key).map(|id| Value::Number(id as f64)).unwrap_or(Value::Undefined)),
+        "open" => store.open_cache(origin, key).map(|id| Value::Number(id as f64)).map_err(|error| cache_write_error(realm, error)),
+        "delete" => store.delete_cache(&origin, &key).map(Value::Bool).map_err(|error| cache_write_error(realm, error)),
         _ => Err(realm.throw_type_error("Unknown cache operation")),
     }
 }
