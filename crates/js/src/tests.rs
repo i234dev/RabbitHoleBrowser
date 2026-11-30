@@ -1301,6 +1301,26 @@ mod modules {
     }
 
     #[test]
+    fn deferred_namespaces_evaluate_even_when_a_property_is_absent() {
+        let files = [
+            ("a.js", "console.log('a evaluates');"),
+            ("b.js", "console.log('b evaluates');"),
+            ("main.js", r#"
+                import defer * as a from './a.js';
+                import defer * as b from './b.js';
+                const ordinary = { __proto__: null, [Symbol.toStringTag]: 'Deferred Module' };
+                function read(object) { return object.missing; }
+                console.log('before');
+                read(ordinary);
+                read(a);
+                read(b);
+                console.log('after');
+            "#),
+        ];
+        assert_eq!(ok(&files, "main.js"), "before|a evaluates|b evaluates|after");
+    }
+
+    #[test]
     fn dynamic_import_resolves_and_rejects() {
         let files = [
             ("a.js", "console.log('a runs'); export const x = 1;"),

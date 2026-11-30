@@ -695,18 +695,19 @@ impl Realm {
             }
             let Resolved::Found(r) = self.resolve_export(id, &name, &mut Vec::new()) else { continue };
             let target = self.resolution_value(r)?;
-            let (get, captures): (NativeFn, _) = if deferred {
-                (deferred_namespace_get, vec![target, Value::Object(ns)])
-            } else {
-                (namespace_get, vec![target])
-            };
-            let getter = self.new_native_function_full(&format!("get {name}"), 0, get, None, captures, false);
+            let getter = self.new_native_function_full(&format!("get {name}"), 0, namespace_get, None, vec![target], false);
             self.define_accessor_values(ns, name.as_str(), Some(Value::Object(getter)), None, ENUMERABLE);
         }
         let tag = if deferred { "Deferred Module" } else { "Module" };
         self.define_property(ns, PropertyKey::Symbol(SYM_TO_STRING_TAG), Value::str(tag), 0);
         self.obj_mut(ns).extensible = false;
-        self.obj_mut(ns).kind = ObjectKind::ModuleNamespace(deferred.then_some(id));
+        let object = self.obj_mut(ns);
+        object.kind = ObjectKind::ModuleNamespace(deferred.then_some(id));
+        if deferred {
+            // JIT property guards use the key-set identity. A prior ordinary
+            // object's absent property must never bypass module evaluation.
+            object.props.use_dictionary_storage();
+        }
         Ok(ns)
     }
 
@@ -1195,14 +1196,6 @@ impl Realm {
 
 /// Namespace property getter: capture 0 is a binding reference or value.
 fn namespace_get(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    let target = capture(realm, 0);
-    realm.read_import_slot(target)
-}
-
-fn deferred_namespace_get(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    // Inline caches can invoke this getter without going via [[Get]].
-    let ns = capture(realm, 1).as_object().expect("deferred namespace getter captures its namespace");
-    realm.namespace_ensure_evaluated(ns, None)?;
     let target = capture(realm, 0);
     realm.read_import_slot(target)
 }

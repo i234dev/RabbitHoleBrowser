@@ -740,6 +740,12 @@ impl PropertyMap {
         }
     }
 
+    /// Give an exotic object a key-set identity no ordinary shape can share.
+    pub(crate) fn use_dictionary_storage(&mut self) {
+        self.to_dict();
+        self.resync();
+    }
+
     /// Keys in spec order: integer indices ascending, then strings in
     /// insertion order, then symbols in insertion order.
     pub fn keys(&self) -> Vec<PropertyKey> {
