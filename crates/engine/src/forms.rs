@@ -1,7 +1,7 @@
 //! HTML forms: the form data set, submission requests (GET/POST,
 //! urlencoded/multipart) and control state stored in the DOM.
 
-use crate::Page;
+use crate::{Engine, Page, ScriptOutcome};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_net::{Body, Request};
 
@@ -84,6 +84,34 @@ pub fn control_kind(doc: &Document, node: NodeId) -> ControlKind {
 
 fn is_disabled(doc: &Document, node: NodeId) -> bool {
     doc.form_control_disabled(node)
+}
+
+fn blocks_implicit_submission(doc: &Document, node: NodeId) -> bool {
+    doc.is_element(node, "input") && !matches!(
+        doc.attr(node, "type").map(str::to_ascii_lowercase).as_deref(),
+        Some("hidden" | "checkbox" | "radio" | "file" | "range" | "color" | "button" | "reset" | "submit" | "image")
+    )
+}
+
+impl Engine {
+    /// Enter in a text field clicks the first owned submit button. In its
+    /// absence the form submits only when it has at most one text field.
+    pub fn implicit_form_submit(&self, page: &mut Page, control: NodeId) -> ScriptOutcome {
+        if !blocks_implicit_submission(&page.doc, control) {
+            return ScriptOutcome::default();
+        }
+        let Some(form) = page.form_of(control) else { return ScriptOutcome::default() };
+        if let Some(button) = page.default_submitter(form) {
+            if page.doc.form_control_disabled(button) {
+                return ScriptOutcome::default();
+            }
+            return self.click_element(page, button, None, Default::default()).1;
+        }
+        if page.doc.form_controls(form).filter(|&node| blocks_implicit_submission(&page.doc, node)).take(2).count() > 1 {
+            return ScriptOutcome::default();
+        }
+        self.submit_form_from_user(page, form, None)
+    }
 }
 
 /// Value of a `<select>`: selected options (respecting `multiple`).
@@ -331,9 +359,7 @@ impl Page {
     /// The submit button that `Enter` in a text field would trigger: the
     /// form's first submit control.
     pub fn default_submitter(&self, form: NodeId) -> Option<NodeId> {
-        self.doc
-            .descendants(form)
-            .find(|&n| control_kind(&self.doc, n) == ControlKind::Submit && !is_disabled(&self.doc, n))
+        self.doc.form_controls(form).find(|&n| self.doc.is_submit_button(n))
     }
 
     /// Build the submission request for a form.

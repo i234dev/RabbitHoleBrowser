@@ -616,6 +616,13 @@ impl ScriptHost {
         })
     }
 
+    pub fn submit_form_from_user(&mut self, env: &mut dyn HostEnv, form: NodeId, submitter: Option<NodeId>) {
+        self.enter(env, |realm| {
+            events::submit_from_activation(realm, NodeRef::main(form), submitter);
+            shadow::flush(realm);
+        });
+    }
+
     pub fn popover_action(&mut self, env: &mut dyn HostEnv, target: NodeId, dismiss: bool) -> bool {
         self.enter(env, |realm| {
             let changed = events::popover_action(realm, NodeRef::main(target), dismiss);

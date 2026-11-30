@@ -67,3 +67,32 @@ fn submitter_validation_and_form_data_use_the_same_owned_button() {
         "'invalid,submit,formdata,InvalidStateError|save|yes'",
     );
 }
+
+#[test]
+fn enter_and_native_click_share_validation_and_submit_events() {
+    let (engine, mut page) = setup(
+        "<!doctype html><button id=first form=f name=action value=first disabled>First</button>+         <form id=f action=/next><input id=field name=field required>+         <button id=second name=action value=second>Second</button></form>",
+    );
+    engine.eval_in_page(&mut page, r#"
+        var first = document.getElementById('first'), field = document.getElementById('field');
+        var results = [];
+        field.addEventListener('invalid', () => results.push('invalid'));
+        document.getElementById('f').addEventListener('submit', event => results.push(event.submitter.id));
+    "#);
+    let field = page.doc.element_by_id("field").unwrap();
+    assert!(engine.implicit_form_submit(&mut page, field).navigation.is_none());
+    assert_eq!(engine.eval_in_page(&mut page, "results.length"), "0");
+
+    engine.eval_in_page(&mut page, "first.disabled=false");
+    assert!(engine.implicit_form_submit(&mut page, field).navigation.is_none());
+    assert_eq!(engine.eval_in_page(&mut page, "results.join(',')"), "'invalid'");
+
+    engine.eval_in_page(&mut page, "field.value='yes'");
+    let navigation = engine.implicit_form_submit(&mut page, field).navigation.unwrap();
+    assert_eq!(navigation.request.url.query.as_deref(), Some("action=first&field=yes"));
+
+    let second = page.doc.element_by_id("second").unwrap();
+    let out = engine.click_element(&mut page, second, None, Default::default()).1;
+    assert_eq!(out.navigation.unwrap().request.url.query.as_deref(), Some("field=yes&action=second"));
+    assert_eq!(engine.eval_in_page(&mut page, "results.join(',')"), "'invalid,first,second'");
+}

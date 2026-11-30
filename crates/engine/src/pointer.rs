@@ -804,8 +804,11 @@ impl Engine {
                     ClickAction::Changed
                 }
                 ControlKind::Submit => match page.form_of(a) {
-                    Some(form) => ClickAction::Submit { form, submitter: Some(a) },
-                    None => ClickAction::None,
+                    Some(form) if page.doc.is_submit_button(a) && !page.doc.form_control_disabled(a) => {
+                        out.merge(self.submit_form_from_user(page, form, Some(a)));
+                        ClickAction::Changed
+                    }
+                    _ => ClickAction::None,
                 },
                 ControlKind::Reset => match page.form_of(a) {
                     Some(form) => {

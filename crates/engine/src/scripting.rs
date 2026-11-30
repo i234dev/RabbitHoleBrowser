@@ -1453,6 +1453,28 @@ impl Engine {
         out
     }
 
+    /// Run form validation, events and navigation for an actual user activation.
+    pub fn submit_form_from_user(&self, page: &mut Page, form: NodeId, submitter: Option<NodeId>) -> ScriptOutcome {
+        if let Some(mut host) = page.script.host.take() {
+            {
+                let mut env = EngineEnv { engine: self, page };
+                host.realm().begin_task();
+                host.submit_form_from_user(&mut env, form, submitter);
+                host.run_jobs(&mut env);
+                host.realm().set_deadline(None);
+            }
+            page.script.host = Some(host);
+        } else {
+            let doc = &page.doc;
+            let no_validate = doc.attr(form, "novalidate").is_some()
+                || submitter.is_some_and(|node| doc.attr(node, "formnovalidate").is_some());
+            if no_validate || !doc.form_controls(form).any(|node| rabbithole_css::selector::control_is_invalid(doc, node)) {
+                EngineEnv { engine: self, page }.submit_form(form, submitter);
+            }
+        }
+        self.settle(page, false)
+    }
+
     /// Navigate an existing document to a fragment without replacing DOM,
     /// realm, child contexts or service-worker client. The embedder chooses
     /// history push/traversal; this method refuses a different resource URL.
