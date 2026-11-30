@@ -1179,7 +1179,12 @@
     const before = node.previousSibling, after = node.nextSibling;
     return isBlock(before) && (!after || isBlock(after));
   }
-  const atomicEditingElements = new Set(['object', 'iframe', 'embed', 'meter', 'progress', 'audio', 'video', 'canvas']);
+  const atomicEditingElements = new Set(['iframe', 'embed', 'meter', 'progress', 'video', 'canvas']);
+  function isAtomicEditingElement(node) {
+    if (node.localName === 'audio') return node.hasAttribute('controls');
+    if (node.localName === 'object') return !!node.getAttribute('data');
+    return atomicEditingElements.has(node.localName);
+  }
   function deleteAdjacentElement(t, forward) {
     const { host, range } = t;
     if (!range.collapsed) return false;
@@ -1191,7 +1196,7 @@
         const parent = node.parentElement;
         const emptyParagraph = node.localName === 'div' && !node.hasChildNodes() && !node.attributes.length &&
           isBlock(node) && isBlock(node.previousSibling) && isBlock(node.nextSibling);
-        if ((node.contentEditable === 'false' || atomicEditingElements.has(node.localName) || isBlockSeparator(node) || emptyParagraph) &&
+        if ((node.contentEditable === 'false' || isAtomicEditingElement(node) || isBlockSeparator(node) || emptyParagraph) &&
             editingHost(parent) === host) {
           node.remove();
           if (!parent.hasChildNodes() && (parent === host || isBlock(parent))) {
