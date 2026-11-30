@@ -249,6 +249,31 @@ fn moving_a_shadow_host_to_a_frame_adopts_its_root_and_custom_element() {
 }
 
 #[test]
+fn appending_a_shadow_root_to_a_frame_moves_only_its_children() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<title>Frame</title>"));
+    let result = check(&e, &mut page, "f", r#"
+        const target = f.contentDocument;
+        const trace = [];
+        class XShadowFragmentChild extends HTMLElement {
+            disconnectedCallback() { trace.push('disconnected'); }
+            adoptedCallback(from, to) { trace.push('adopted:' + (from === document && to === target)); }
+            connectedCallback() { trace.push('connected:' + (this.ownerDocument === target)); }
+        }
+        customElements.define('x-shadow-fragment-child', XShadowFragmentChild);
+        const host = document.body.appendChild(document.createElement('div'));
+        const root = host.attachShadow({mode: 'open'});
+        const child = root.appendChild(document.createElement('x-shadow-fragment-child'));
+        trace.length = 0;
+        const returned = target.body.appendChild(root);
+        [...trace, returned === root, host.shadowRoot === root, root.ownerDocument === document,
+            root.host === host, root.childNodes.length, child.ownerDocument === target,
+            target.body.firstChild === child, child instanceof XShadowFragmentChild].join('|');
+    "#);
+    assert_eq!(result, "disconnected|adopted:true|connected:true|true|true|true|true|0|true|true|true");
+}
+
+#[test]
 fn custom_element_construction_errors_report_to_the_definition_global() {
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}<iframe id=owner srcdoc='<p>Owner</p>'></iframe>",
