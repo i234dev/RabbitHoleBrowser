@@ -1708,24 +1708,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.paint_float_or_atomic(c);
             }
         }
-        let atomic_items = b.formatting == Formatting::Grid
-            || (b.formatting == Formatting::Flex && b.grid_items_overlap);
-        if atomic_items && b.lines.is_empty() {
-            // Grid items paint as inline blocks in order-modified document
-            // order (Grid2 §6.5). Ink can overlap even when areas do not.
-            // Positioned descendants stay with the enclosing context.
+        if b.grid_items_overlap && matches!(b.formatting, crate::tree::Formatting::Grid | crate::tree::Formatting::Flex) && b.lines.is_empty() {
+            // Grid items paint as inline blocks (atomically), in
+            // order-modified document order (Grid2 §9.5 / §4.3). Their
+            // positioned descendants stay with the enclosing context.
+            // (Without overlapping areas only overflowing content could
+            // tell the difference; such grids keep the layered order.)
             if phase == Phase::Content {
-                let mut ordered = Vec::new();
-                let children = if b.children.windows(2).any(|pair| pair[0].style.order > pair[1].style.order) {
-                    ordered.extend(b.children.iter());
-                    ordered.sort_by_key(|c| c.style.order);
-                    None
-                } else {
-                    Some(b.children.iter())
-                };
-                for c in children.into_iter().flatten().chain(ordered).filter(|c| {
-                    c.flow == Flow::InFlow && !Self::is_deferred(c) && !c.clamped
-                }) {
+                let mut items: Vec<&'t LayoutBox> = b.children.iter().filter(|c| c.flow == Flow::InFlow && !Self::is_deferred(c)).collect();
+                if items.iter().any(|c| c.style.order != 0) {
+                    items.sort_by_key(|c| c.style.order);
+                }
+                for c in items {
                     if c.kind != BoxKind::Text {
                         self.paint_background_and_border(c, false);
                     }
