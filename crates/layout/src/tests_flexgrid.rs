@@ -621,6 +621,23 @@ fn grid_inline_grid_shrinks_to_fit() {
 }
 
 #[test]
+fn inline_grids_align_by_their_first_row_baseline() {
+    let html = "<div><span id=a><span></span><span></span></span><span id=b><span></span><span></span></span></div>";
+    let css = "#a, #b { display: inline-grid; grid-template-columns: 30px } \
+               #a { grid-template-rows: 8px 74px } \
+               #b { grid-template-rows: 8px 66px }";
+    let mut fx = Fx::new(html, css);
+    let t = fx.layout();
+    let a = fx.by_id(&t, "a");
+    let b = fx.by_id(&t, "b");
+    assert_near!(a.rect.h, 82.0);
+    assert_near!(b.rect.h, 74.0);
+    assert_near!(a.rect.y, b.rect.y);
+    assert_near!(a.baseline.unwrap(), 8.0);
+    assert_near!(b.baseline.unwrap(), 8.0);
+}
+
+#[test]
 fn grid_perf_1000_items() {
     let mut html = String::from("<div id=g>");
     for i in 0..1000 {
