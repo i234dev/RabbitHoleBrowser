@@ -2511,6 +2511,27 @@ fn declarative_shadow_clones_template_contents_and_clonable_roots() {
 }
 
 #[test]
+fn declarative_shadow_internals_keep_closed_roots_private_and_detached_controls_usable() {
+    let (mut env, mut host) = setup("<!doctype html><body><div id=container></div>");
+    let out = run(&mut env, &mut host, r#"
+        customElements.define('x-form-control', class extends HTMLElement {
+            static formAssociated = true;
+        });
+        const detached = document.createElement('div');
+        detached.innerHTML = '<x-form-control></x-form-control>';
+        console.log(detached.firstElementChild.attachInternals().form === null);
+        const container = document.getElementById('container');
+        container.setHTMLUnsafe('<x-private><template shadowrootmode=closed>hidden</template></x-private>');
+        const privateHost = container.firstElementChild;
+        const internals = privateHost.attachInternals();
+        console.log(internals.shadowRoot === null);
+        customElements.define('x-private', class extends HTMLElement {});
+        console.log(privateHost.shadowRoot === null, internals.shadowRoot.textContent);
+    "#);
+    assert_eq!(out, ["true", "true", "true hidden"]);
+}
+
+#[test]
 fn rtc_events_dispatch_candidates_and_structured_errors() {
     let (mut env, mut host) = setup("<!doctype html><body>");
     let out = run(&mut env, &mut host, r#"
