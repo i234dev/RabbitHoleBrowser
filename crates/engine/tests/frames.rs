@@ -1483,18 +1483,52 @@ fn an_exported_range_keeps_its_original_frame_document_after_navigation() {
     let inner = "<p id=text>alphabet</p><script>var live=document.createRange();live.setStart(text.firstChild,1);live.setEnd(text.firstChild,5)</script>";
     let mut page = load(&mut e, &format!(r#"<iframe id="child" srcdoc="{}"></iframe>"#, escape_attr(inner)));
     eval(&e, &mut page, r#"
-        const savedRange = child.contentWindow.live;
+        globalThis.savedRange = child.contentWindow.live;
         child.srcdoc = '<p id=text>replaced</p>';
     "#);
     settle(&e, &mut page);
     page.script.host.as_mut().unwrap().gc();
-    assert_eq!(eval(&e, &mut page, r#"
+    assert_eq!(eval(&e, &mut page, r#"(() => {
         const original = savedRange.startContainer;
         const fresh = child.contentDocument.getElementById('text').firstChild;
         original.insertData(0, 'x');
-        [savedRange.toString(), savedRange.startContainer === original,
-         original !== fresh, savedRange.startOffset, fresh.data].join('|');
-    "#), "lpha|true|true|2|replaced");
+        return [savedRange.toString(), savedRange.startContainer === original,
+                original !== fresh, savedRange.startOffset, fresh.data].join('|');
+    })()"#), "lpha|true|true|2|replaced");
+    let range = {
+        let realm = page.script.host.as_mut().unwrap().realm();
+        realm.get_str(rabbithole_script::js::Value::Object(realm.global()), "savedRange").unwrap().as_object().unwrap()
+    };
+    eval(&e, &mut page, "delete globalThis.savedRange; void 0");
+    let host = page.script.host.as_mut().unwrap();
+    host.gc();
+    assert!(host.realm().heap.try_get(range).is_none());
+}
+
+#[test]
+fn an_exported_range_can_move_to_the_owning_frame_before_it_navigates() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let inner = r#"<p id=text>alphabet</p><script>
+      var live = document.createRange();
+      live.selectNodeContents(parent.document.querySelector('p').firstChild);
+      function moveHome() {
+        live.setStart(text.firstChild, 1);
+        live.setEnd(text.firstChild, 5);
+      }
+    </script>"#;
+    let mut page = load(&mut e, &format!(r#"<p>outside</p><iframe id="child" srcdoc="{}"></iframe>"#, escape_attr(inner)));
+    assert_eq!(eval(&e, &mut page, r#"
+        const w = child.contentWindow;
+        const saved = w.live;
+        const before = saved.toString();
+        w.moveHome();
+        [before, saved === w.live, saved.toString()].join('|');
+    "#), "outside|true|lpha");
+    eval(&e, &mut page, "child.srcdoc = '<p>new</p>'");
+    settle(&e, &mut page);
+    page.script.host.as_mut().unwrap().gc();
+    assert_eq!(eval(&e, &mut page, "saved.toString()"), "lpha");
 }
 
 #[test]
