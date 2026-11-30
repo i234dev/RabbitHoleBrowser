@@ -2435,6 +2435,53 @@ fn declarative_shadow_takeover_preserves_options_and_nested_parsing() {
 }
 
 #[test]
+fn declarative_shadow_document_parser_permission_survives_open_and_clone() {
+    let (mut env, mut host) = setup("<!doctype html><body>");
+    let out = run(&mut env, &mut host, r#"
+        const html = '<div id=h><template shadowrootmode=open><b>shadow</b></template></div>';
+        const parse = new DOMParser();
+        const inert = parse.parseFromString(html, 'text/html', {includeShadowRoots:true});
+        const enabled = Document.parseHTMLUnsafe(html);
+        const describe = d => {
+            const h = d.getElementById('h');
+            return h.shadowRoot?.textContent ?? h.firstElementChild.content.textContent;
+        };
+        console.log(describe(inert), inert.getElementById('h').shadowRoot === null);
+        console.log(describe(enabled), enabled.getElementById('h').firstElementChild === null);
+        for (const d of [inert.cloneNode(false), enabled.cloneNode(false), document.implementation.createHTMLDocument('')]) {
+            d.open();
+            d.write(html);
+            d.close();
+            console.log(describe(d), !!d.getElementById('h').shadowRoot);
+        }
+    "#);
+    assert_eq!(out, ["shadow true", "shadow true", "shadow false", "shadow true", "shadow false"]);
+}
+
+#[test]
+fn declarative_shadow_clones_template_contents_and_clonable_roots() {
+    let (mut env, mut host) = setup(
+        "<!doctype html><body><template id=t><section><template><div>+         <template shadowrootmode=open shadowrootclonable><b>copied</b></template><i>light</i>+         </div><article><template shadowrootmode=open><b>original only</b></template></article>+         </template></section></template>",
+    );
+    let out = run(&mut env, &mut host, r#"
+        const fragment = document.getElementById('t').content;
+        const inner = f => f.querySelector('template').content;
+        const original = inner(fragment);
+        const clone = inner(fragment.cloneNode(true));
+        const destination = document.implementation.createHTMLDocument('');
+        const imported = inner(destination.importNode(fragment, true));
+        for (const copy of [clone, imported]) {
+            const root = copy.querySelector('div').shadowRoot;
+            console.log(root.textContent, root !== original.querySelector('div').shadowRoot,
+                        copy.querySelector('article').shadowRoot === null);
+        }
+        const shallow = original.querySelector('div').cloneNode(false);
+        console.log(shallow.childNodes.length, shallow.shadowRoot.textContent);
+    "#);
+    assert_eq!(out, ["copied true true", "copied true true", "0 copied"]);
+}
+
+#[test]
 fn rtc_events_dispatch_candidates_and_structured_errors() {
     let (mut env, mut host) = setup("<!doctype html><body>");
     let out = run(&mut env, &mut host, r#"
