@@ -47,6 +47,42 @@ impl Document {
         }
     }
 
+    pub fn button_type(&self, node: NodeId) -> &'static str {
+        let ty = self.form_attribute(node, "type");
+        if ty.is_some_and(|ty| ty.eq_ignore_ascii_case("reset")) {
+            "reset"
+        } else if self.is_submit_button(node) {
+            "submit"
+        } else {
+            "button"
+        }
+    }
+
+    pub fn button_command(&self, node: NodeId) -> &str {
+        let value = self.form_attribute(node, "command").unwrap_or_default();
+        if value.starts_with("--") { return value; }
+        ["toggle-popover", "show-popover", "hide-popover", "close", "request-close", "show-modal"]
+            .into_iter().find(|keyword| value.eq_ignore_ascii_case(keyword)).unwrap_or_default()
+    }
+
+    pub fn button_command_target(&self, source: NodeId) -> Option<NodeId> {
+        if let Some(&target) = self.explicit_command_targets.get(&source) {
+            return self.is_shadow_including_inclusive_ancestor(self.tree_root(target), source).then_some(target);
+        }
+        let id = self.form_attribute(source, "commandfor")?;
+        self.first_id_match(self.tree_root(source), id)
+    }
+
+    pub fn set_button_command_target(&mut self, source: NodeId, target: NodeId) {
+        self.explicit_command_targets.insert(source, target);
+    }
+
+    pub fn button_can_invoke_command(&self, node: NodeId) -> bool {
+        self.is_element(node, "button") && self.is_connected(node) && !self.form_control_disabled(node)
+            && (self.form_attribute(node, "type").is_some_and(|ty| ty.eq_ignore_ascii_case("button"))
+                || self.form_owner(node).is_none())
+    }
+
     pub fn form_control_disabled(&self, node: NodeId) -> bool {
         if self.attr(node, "disabled").is_some() {
             return true;

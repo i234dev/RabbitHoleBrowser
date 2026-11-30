@@ -751,7 +751,7 @@ impl ScriptHost {
     pub fn close_request(&mut self, env: &mut dyn HostEnv, dialog: Option<NodeId>, after: u64) -> bool {
         self.enter(env, |realm| {
             if let Some(dialog) = dialog {
-                let _ = element::request_dialog_close(realm, NodeRef::main(dialog), None);
+                let _ = element::request_dialog_close(realm, NodeRef::main(dialog), None, None);
                 shadow::flush(realm);
                 return true;
             }
@@ -768,6 +768,14 @@ impl ScriptHost {
             let changed = events::popover_action(realm, NodeRef::main(target), dismiss, restore_focus);
             shadow::flush(realm);
             changed
+        })
+    }
+
+    pub fn activate_button_command(&mut self, env: &mut dyn HostEnv, button: NodeId) -> bool {
+        self.enter(env, |realm| {
+            let handled = events::activate_button_command(realm, NodeRef::main(button));
+            shadow::flush(realm);
+            handled
         })
     }
 

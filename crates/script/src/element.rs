@@ -2109,8 +2109,7 @@ fn input_type_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
             crate::reflect::INPUT_TYPES.iter().find(|k| k.eq_ignore_ascii_case(&t)).unwrap_or(&"text").to_string()
         }
         "button" => {
-            let t = get_attribute(n, "type").unwrap_or_default();
-            ["submit", "reset", "button"].iter().find(|k| k.eq_ignore_ascii_case(&t)).unwrap_or(&"submit").to_string()
+            with_doc(n.doc, |doc| doc.button_type(n.node)).to_string()
         }
         "select" => if get_attribute(n, "multiple").is_some() { "select-multiple".into() } else { "select-one".into() },
         "textarea" => "textarea".into(),
@@ -3342,6 +3341,8 @@ pub(crate) fn install(realm: &mut Realm) {
     // --- HTMLButtonElement
     let button = define_class(realm, "HTMLButtonElement", Some("HTMLElement"), crate::host::html_element_ctor);
     realm.define_accessor(button, "popoverTargetElement", Some(popover_target_get), Some(popover_target_set), ACC);
+    realm.define_accessor(button, "commandForElement", Some(command_target_get), Some(command_target_set), ACC);
+    realm.define_accessor(button, "command", Some(button_command_get), Some(button_command_set), ACC);
     realm.define_accessor(button, "type", Some(input_type_get), Some(input_type_set), ACC);
     reflect(realm, button, "value", "value", Reflect::Str);
     realm.define_accessor(button, "form", Some(input_form), None, ACC);
@@ -3510,16 +3511,16 @@ fn dismiss_popovers_for_dialog(realm: &mut Realm, dialog: NodeRef) {
 }
 
 fn dialog_show(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    show_dialog(realm, this, false)
+    show_dialog(realm, this, false, None)
 }
 
 /// `showModal()`: open the dialog in the top layer (painted above the
 /// page over its `::backdrop`, `:modal`).
 fn dialog_show_modal(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    show_dialog(realm, this, true)
+    show_dialog(realm, this, true, None)
 }
 
-fn show_dialog(realm: &mut Realm, this: Value, modal: bool) -> JsResult<Value> {
+fn show_dialog(realm: &mut Realm, this: Value, modal: bool, source: Option<NodeRef>) -> JsResult<Value> {
     let n = this_node(realm, &this, if modal { "showModal" } else { "show" })?;
     let (open, was_modal, connected, popover) = with_doc(n.doc, |doc| {
         (doc.attr(n.node, "open").is_some(), doc.is_modal(n.node), doc.is_connected(n.node), doc.popover_open(n.node))
@@ -3537,14 +3538,14 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool) -> JsResult<Value> {
     if !host.borrow_mut().dialog_transitions.insert(n) {
         return Ok(Value::Undefined);
     }
-    let allowed = crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "closed", "open", true);
+    let allowed = crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "closed", "open", true, source);
     host.borrow_mut().dialog_transitions.remove(&n);
     if !allowed || node_of(realm, &this) != Some(n) || with_doc(n.doc, |doc| {
         doc.attr(n.node, "open").is_some() || modal && (!doc.is_connected(n.node) || doc.popover_open(n.node))
     }) {
         return Ok(Value::Undefined);
     }
-    queue_dialog_toggle(realm, n, "closed", "open");
+    queue_dialog_toggle(realm, n, "closed", "open", source);
     if modal {
         with_doc(n.doc, |doc| doc.top_layer.push(n.node));
     }
@@ -3655,18 +3656,18 @@ pub(crate) fn top_layer_focused_element(realm: &mut Realm, _: Value, args: &[Val
 fn dialog_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "close")?;
     let value = arg_str_opt(realm, args, 0)?;
-    close_dialog(realm, n, value)?;
+    close_dialog(realm, n, value, None)?;
     Ok(Value::Undefined)
 }
 
 fn dialog_request_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "requestClose")?;
     let value = arg_str_opt(realm, args, 0)?;
-    request_dialog_close(realm, n, value)?;
+    request_dialog_close(realm, n, value, None)?;
     Ok(Value::Undefined)
 }
 
-pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Option<String>) -> JsResult<()> {
+pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Option<String>, source: Option<NodeRef>) -> JsResult<()> {
     if with_doc(node.doc, |doc| !doc.is_connected(node.node) || doc.attr(node.node, "open").is_none()) {
         return Ok(());
     }
@@ -3677,12 +3678,12 @@ pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Opti
     let canceled = crate::events::dispatch(realm, TargetKey::Node(node), "cancel", crate::EventInit::simple(false, true), true).default_prevented;
     host.borrow_mut().dialog_close_requests.remove(&node);
     if !canceled {
-        close_dialog(realm, node, value)?;
+        close_dialog(realm, node, value, source)?;
     }
     Ok(())
 }
 
-pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>) -> JsResult<()> {
+pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>, source: Option<NodeRef>) -> JsResult<()> {
     if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
         return Ok(());
     }
@@ -3690,13 +3691,13 @@ pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>)
     if !host.borrow_mut().dialog_transitions.insert(n) {
         return Ok(());
     }
-    crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "open", "closed", false);
+    crate::events::fire_dialog_toggle(realm, n, "beforetoggle", "open", "closed", false, source);
     host.borrow_mut().dialog_transitions.remove(&n);
     if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
         return Ok(());
     }
     let was_modal = with_doc(n.doc, |doc| doc.is_modal(n.node));
-    queue_dialog_toggle(realm, n, "open", "closed");
+    queue_dialog_toggle(realm, n, "open", "closed", source);
     with_doc(n.doc, |doc| doc.top_layer.retain(|&t| t != n.node));
     set_attribute(realm, n, "open", None);
     let dialog = wrap(realm, n);
@@ -3718,7 +3719,27 @@ pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>)
     Ok(())
 }
 
-fn queue_dialog_toggle(realm: &mut Realm, dialog: NodeRef, old: &'static str, new: &'static str) {
+pub(crate) fn activate_dialog_command(realm: &mut Realm, target: NodeRef, source: NodeRef, command: &str) {
+    let (open, popover) = with_doc(target.doc, |doc| (doc.attr(target.node, "open").is_some(), doc.popover_open(target.node)));
+    if popover { return; }
+    match command {
+        "show-modal" if !open => {
+            let dialog = wrap(realm, target);
+            let _ = show_dialog(realm, dialog, true, Some(source));
+        }
+        "close" | "request-close" if open => {
+            let value = get_attribute(source, "value");
+            if command == "close" {
+                let _ = close_dialog(realm, target, value, Some(source));
+            } else {
+                let _ = request_dialog_close(realm, target, value, Some(source));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn queue_dialog_toggle(realm: &mut Realm, dialog: NodeRef, old: &'static str, new: &'static str, source: Option<NodeRef>) {
     let wrapper = wrap(realm, dialog);
     let _root = realm.root(wrapper.clone());
     let object = wrapper.as_object().unwrap();
@@ -3730,8 +3751,9 @@ fn queue_dialog_toggle(realm: &mut Realm, dialog: NodeRef, old: &'static str, ne
     } else {
         old
     };
-    let toggle = realm.new_native_function("toggleDialogEvent", 3, fire_dialog_toggle);
-    let timer = crate::window::add_timer(realm, Value::Object(toggle), 0.0, vec![wrapper, Value::str(old), Value::str(new)], false);
+    let source = source.map(|source| wrap(realm, source)).unwrap_or(Value::Null);
+    let toggle = realm.new_native_function("toggleDialogEvent", 4, fire_dialog_toggle);
+    let timer = crate::window::add_timer(realm, Value::Object(toggle), 0.0, vec![wrapper, Value::str(old), Value::str(new), source], false);
     host.borrow_mut().dialog_toggle_tasks.insert(object, (timer, old));
 }
 
@@ -3743,7 +3765,8 @@ fn fire_dialog_toggle(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<V
     state().borrow_mut().dialog_toggle_tasks.remove(&wrapper.as_object().unwrap());
     let old = arg_str(realm, args, 1)?;
     let new = arg_str(realm, args, 2)?;
-    crate::events::fire_dialog_toggle(realm, node, "toggle", &old, &new, false);
+    let source = node_of(realm, &arg(args, 3));
+    crate::events::fire_dialog_toggle(realm, node, "toggle", &old, &new, false, source);
     Ok(Value::Undefined)
 }
 
@@ -3904,6 +3927,43 @@ fn popover_target_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     let n = this_node(realm, &this, "popoverTargetElement")?;
     let target = with_doc(n.doc, |doc| doc.popover_target(n.node));
     Ok(target.map(|node| wrap(realm, NodeRef { doc: n.doc, node })).unwrap_or(Value::Null))
+}
+
+fn command_target_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let node = this_node(realm, &this, "commandForElement")?;
+    let target = with_doc(node.doc, |doc| doc.button_command_target(node.node));
+    Ok(wrap_opt(realm, node.doc, target))
+}
+
+fn command_target_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let source = this_node(realm, &this, "commandForElement")?;
+    let target = arg(args, 0);
+    if target.is_nullish() {
+        set_attribute(realm, source, "commandfor", None);
+    } else {
+        let Some(target) = node_of(realm, &target).filter(|node| with_doc(node.doc, |doc| {
+            doc.tag(node.node).is_some_and(|tag| !tag.starts_with('#'))
+        })) else {
+            return realm.type_error("commandForElement must be an Element");
+        };
+        set_attribute(realm, source, "commandfor", Some(""));
+        if source.doc == target.doc {
+            with_doc(source.doc, |doc| doc.set_button_command_target(source.node, target.node));
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn button_command_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let node = this_node(realm, &this, "command")?;
+    Ok(with_doc(node.doc, |doc| Value::str(doc.button_command(node.node))))
+}
+
+fn button_command_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let node = this_node(realm, &this, "command")?;
+    let command = arg_str(realm, args, 0)?;
+    set_attribute(realm, node, "command", Some(&command));
+    Ok(Value::Undefined)
 }
 
 fn popover_target_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
