@@ -276,6 +276,42 @@ fn pointer_capture_retargets_events_and_click_until_implicit_release() {
 }
 
 #[test]
+fn pointer_capture_keeps_default_details_summary_distinct_from_its_host() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <details id=defaultDetails style="line-height:20px;padding:10px">Body</details>
+        <details id=authorDetails><summary id=authorSummary>Label</summary>Body</details>
+        <script>
+        const defaultDetails = document.getElementById('defaultDetails');
+        const authorSummary = document.getElementById('authorSummary');
+        const capture = event => event.currentTarget.setPointerCapture(event.pointerId);
+        defaultDetails.addEventListener('pointerdown', capture, {once:true});
+        authorSummary.addEventListener('pointerdown', capture);
+        </script>
+    "#);
+    let mods = Modifiers::default();
+    let default_details = page.doc.element_by_id("defaultDetails").unwrap();
+    let rect = page.client_rect_of(default_details).unwrap();
+    let (x, y) = (rect.x + 16.0, rect.y + 16.0);
+    e.pointer_down(&mut page, x, y, 0, mods);
+    e.pointer_move(&mut page, x + 1.0, y, mods);
+    let up = e.pointer_up(&mut page, x + 1.0, y, 0, mods);
+    assert_eq!(up.clicked, Some(default_details));
+    assert!(page.doc.attr(default_details, "open").is_none());
+    e.click_at(&mut page, x, y, mods);
+    assert!(page.doc.attr(default_details, "open").is_some());
+
+    let author_details = page.doc.element_by_id("authorDetails").unwrap();
+    let author_summary = page.doc.element_by_id("authorSummary").unwrap();
+    let rect = page.client_rect_of(author_summary).unwrap();
+    e.pointer_down(&mut page, rect.x + 8.0, rect.y + 8.0, 0, mods);
+    e.pointer_move(&mut page, 300.0, 200.0, mods);
+    let up = e.pointer_up(&mut page, 300.0, 200.0, 0, mods);
+    assert_eq!(up.clicked, Some(author_summary));
+    assert!(page.doc.attr(author_details, "open").is_some());
+}
+
+#[test]
 fn pointer_capture_release_and_disconnection_resume_hit_testing() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"
