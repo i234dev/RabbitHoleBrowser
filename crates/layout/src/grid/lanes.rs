@@ -666,7 +666,7 @@ impl<'a> Layouter<'a> {
                 let child = &mut b.children[it.idx];
                 let (columns,rows)=subgrid::requests(child);
                 if columns||rows {gi=subgrid::rebase_item(&gi,&child.style,cbw,aw);}
-                let columns=columns.then(||subgrid::section(&tl,&col_pos,s,s+it.span,col_gap,it.fixed.is_some()));
+                let columns=columns.then(||subgrid::physical_columns(subgrid::section(&tl,&col_pos,s,s+it.span,col_gap,it.fixed.is_some()),mirror));
                 let rows=rows.then_some(subgrid::AxisInheritance::Stacking);
                 placed[i]=self.with_subgrid(child,columns,rows,aw,|this,child| {
                     subgrid::stretch_item(child,&mut gi);
@@ -701,7 +701,7 @@ impl<'a> Layouter<'a> {
                 let child=&mut b.children[it.idx];
                 let (columns,rows)=subgrid::requests(child);
                 let mut lane=*it;if columns||rows {lane.edges=subgrid::rebase_item(&item,&child.style,cbw,aw).edges;}
-                let columns=columns.then(||subgrid::section(&tl,&col_pos,s,s+it.span,col_gap,it.fixed.is_some()));
+                let columns=columns.then(||subgrid::physical_columns(subgrid::section(&tl,&col_pos,s,s+it.span,col_gap,it.fixed.is_some()),mirror));
                 let rows=rows.then_some(subgrid::AxisInheritance::Stacking);
                 let off=self.with_subgrid(child,columns,rows,aw,|this,child|this.lane_stack_align(child,&lane,it.align,free,aw,true,cb.height));
                 if it.align == ItemAlign::Stretch && free > 0.01 {

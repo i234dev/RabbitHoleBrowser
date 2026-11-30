@@ -588,14 +588,12 @@ fn inset(source:Option<AxisInheritance>,before:f32,after:f32)->Option<AxisInheri
 fn install(b:&mut LayoutBox,columns:Option<AxisInheritance>,rows:Option<AxisInheritance>,reference:f32,saved:&mut Vec<Saved>) {
     let (use_columns,use_rows)=requests(b);
     let edges=ItemEdges::new(&b.style,reference);
-    let lanes = b.style.grid_lanes || matches!((&columns, &rows),
-        (Some(AxisInheritance::Stacking), _) | (_, Some(AxisInheritance::Stacking)));
     // Number inherited inline lines in the local writing mode, after any
     // wrapper has mapped the parent's block tracks into local columns.
     let columns = match columns {
         Some(AxisInheritance::Tracks(tracks))
             if use_columns && !b.wm_wrapper && b.style.direction == rabbithole_style::Direction::Rtl
-                && !tracks.flipped && (!lanes || !b.children.iter().any(|c| requests(c).0)) =>
+                && !tracks.flipped =>
         {
             let mut tracks = tracks.reversed();
             tracks.flipped = true;
@@ -680,8 +678,11 @@ impl<'a> Layouter<'a> {
             return result;
         }
         let inline_size = geometry.inline;
+        let flipped=(!rows).then(||shared(b,false)).flatten().filter(|t|t.flipped).map(|t|t.sizes.len());
         if b.style.grid_lanes||inherits_stacking(b) {
-            return self.lane_axis_contributions(b,rows,inline_size,phase);
+            let mut result = self.lane_axis_contributions(b, rows, inline_size, phase);
+            if let Some(count) = flipped { reverse_contributions(&mut result, count); }
+            return result;
         }
         let style=b.style.clone();
         let col_gap=gap(b,false,inline_size.unwrap_or(0.));
@@ -689,7 +690,6 @@ impl<'a> Layouter<'a> {
         let row_gap=gap(b,true,block.unwrap_or(0.));
         let geometry=GridGeometry{inline:inline_size,block};
         let (items,mut cols,row_tracks)=self.place_items(b,&style,inline_size,block,col_gap,row_gap,0.,0.);
-        let flipped=(!rows).then(||shared(b,false)).flatten().filter(|t|t.flipped).map(|t|t.sizes.len());
         let mut result=if !rows {
             let estimate=flexible_estimate(&row_tracks,block,row_gap);
             self.projected_columns(b,&items,&cols,Some(estimate.as_ref().unwrap_or(&row_tracks)),col_gap,row_gap,inline_size.unwrap_or(0.),geometry,phase)

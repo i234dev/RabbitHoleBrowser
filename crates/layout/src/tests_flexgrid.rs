@@ -674,6 +674,24 @@ fn nested_subgrid_projects_track_positions_and_sizes_across_directions() {
 }
 
 #[test]
+fn rtl_grid_lanes_pass_physical_column_order_to_an_ltr_subgrid() {
+    let html = "<div id=grid><div id=subgrid><div id=item></div></div></div>";
+    let css = "#grid { display: grid-lanes; direction: rtl; width: 130px; \
+               grid-template-columns: 30px 50px; place-content: start } \
+               #subgrid { display: grid; direction: ltr; grid-template-columns: subgrid; \
+               grid-column: 1 / -1 } \
+               #item { grid-column: 1; height: 10px }";
+    let mut fx = Fx::new(html, css);
+    let t = fx.layout();
+    let grid = fx.by_id(&t, "grid");
+    let subgrid = fx.by_id(&t, "subgrid");
+    let item = fx.by_id(&t, "item");
+    assert_near!(subgrid.content_rect.x, grid.content_rect.x + 50.0);
+    assert_near!(item.rect.x, subgrid.content_rect.x);
+    assert_near!(item.rect.w, 50.0);
+}
+
+#[test]
 fn grid_perf_1000_items() {
     let mut html = String::from("<div id=g>");
     for i in 0..1000 {
