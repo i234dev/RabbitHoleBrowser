@@ -1064,6 +1064,20 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.flush_layout(child);
         child.layout_rect_of(node)
     }
+    fn frame_node_client_rect(&mut self, id: u64, node: NodeId) -> Option<Rect> {
+        self.with_frame_layout(Some(id), |page| {
+            let (sx, sy) = page.page_scroll;
+            page.client_rect_of(node).map(|rect| rect.translate(-sx, -sy))
+        })
+    }
+    fn frame_node_client_rects(&mut self, id: u64, node: NodeId) -> Vec<Rect> {
+        self.with_frame_layout(Some(id), |page| {
+            let (sx, sy) = page.page_scroll;
+            let mut rects = page.client_rects_of(node);
+            for rect in &mut rects { *rect = rect.translate(-sx, -sy); }
+            Some(rects)
+        }).unwrap_or_default()
+    }
     fn frame_used_grid_tracks(&mut self, id: u64, node: NodeId, rows: bool) -> Option<Rc<rabbithole_style::UsedGridTrackList>> {
         self.with_frame_layout(Some(id), |page| page.layout.used_grid_tracks(&page.doc,node,rows))
     }

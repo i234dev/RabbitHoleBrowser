@@ -328,6 +328,14 @@ pub trait HostEnv {
     fn frame_node_rect(&mut self, _id: u64, _node: NodeId) -> Option<Rect> {
         None
     }
+    /// The painted border box in the same-origin frame's viewport.
+    fn frame_node_client_rect(&mut self, id: u64, node: NodeId) -> Option<Rect> {
+        self.frame_node_rect(id, node)
+    }
+    /// The painted client fragments in the same-origin frame's viewport.
+    fn frame_node_client_rects(&mut self, id: u64, node: NodeId) -> Vec<Rect> {
+        self.frame_node_client_rect(id, node).into_iter().collect()
+    }
     /// The frame an `<iframe>` element hosts, creating its initial
     /// `about:blank` document right away when it has none yet (as browsers
     /// do on insertion).
