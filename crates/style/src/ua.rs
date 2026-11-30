@@ -177,7 +177,7 @@ details > summary:first-of-type { display: list-item; list-style-type: none; }
 details:not([open]) > :not(summary) { display: none; }
 marquee { display: block; overflow: hidden; white-space: nowrap; text-align: initial; }
 dialog { display: block; position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: Canvas; color: CanvasText; }
-dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); overflow: auto; }
+dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); overflow: auto; visibility: visible; }
 html|*[popover]:not(:popover-open):not(html|dialog[open]) { display: none; }
 html|*:popover-open { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas; }
 html|dialog:popover-open { display: block; }
