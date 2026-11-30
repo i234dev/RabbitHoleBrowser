@@ -264,6 +264,7 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     let old: Vec<NodeId> = with_doc(child.doc, |d| d.descendants(child.node).collect());
     let new: Vec<NodeId> = with_doc(target_doc, |d| d.descendants(copied).collect());
     let moves: Vec<(NodeRef, NodeRef)> = old.into_iter().zip(new).map(|(o, n)| (NodeRef { doc: child.doc, node: o }, NodeRef { doc: target_doc, node: n })).collect();
+    crate::live::adopt_live_points(&moves);
     repoint_wrappers(realm, &moves);
     // Inserting a fragment from another document moves its children out:
     // the source fragment is left empty.

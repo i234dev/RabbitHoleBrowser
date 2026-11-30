@@ -258,13 +258,29 @@ impl Clone for DocumentIdentity {
 pub struct DocumentWeak(std::sync::Weak<()>);
 impl DocumentWeak {
     pub fn is_for(&self, document: &Document) -> bool {
-        self.0.ptr_eq(&std::sync::Arc::downgrade(&document.identity.0))
+        self.0.as_ptr() == std::sync::Arc::as_ptr(&document.identity.0)
+    }
+
+    pub fn is_for_live_points(&self, document: &Document) -> bool {
+        document.live_point_identity.as_ref().is_some_and(|id| self.0.as_ptr() == std::sync::Arc::as_ptr(&id.0))
+    }
+}
+impl PartialEq for DocumentWeak {
+    fn eq(&self, other: &Self) -> bool { self.0.ptr_eq(&other.0) }
+}
+impl Eq for DocumentWeak {}
+impl std::hash::Hash for DocumentWeak {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0.as_ptr(), state);
     }
 }
 
 #[derive(Clone)]
 pub struct Document {
     identity: DocumentIdentity,
+    // Live range slots survive document.open(), which resets the history
+    // incarnation while retaining the DOM arena.
+    live_point_identity: Option<DocumentIdentity>,
     history: history::History,
     pub nodes: Vec<Node>,
     /// Incremented on every mutation made through the `Document` API.
@@ -409,6 +425,7 @@ impl Document {
     pub fn new() -> Self {
         Document {
             identity: DocumentIdentity::new(),
+            live_point_identity: None,
             history: history::History::default(),
             nodes: vec![Node {
                 parent: None,
@@ -465,6 +482,11 @@ impl Document {
     /// Mutation counter: changes whenever the tree, an attribute or text
     /// changes through this API.
     pub fn weak_identity(&self) -> DocumentWeak { DocumentWeak(std::sync::Arc::downgrade(&self.identity.0)) }
+
+    pub fn live_point_identity(&mut self) -> DocumentWeak {
+        let identity = self.live_point_identity.get_or_insert_with(DocumentIdentity::new);
+        DocumentWeak(std::sync::Arc::downgrade(&identity.0))
+    }
 
     /// document.open replaces an incarnation while retaining the arena/Realm.
     /// Ordinary DOM mutations preserve this identity.
