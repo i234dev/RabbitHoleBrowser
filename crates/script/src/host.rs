@@ -530,8 +530,13 @@ fn is_svg_node(doc: &Document, node: NodeId) -> bool {
 
 /// Wrapper object for a node (cached).
 pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
-    if let Some(id) = state().borrow().wrappers.get(&n) {
-        return Value::Object(*id);
+    let cached = state().borrow().wrappers.get(&n).copied();
+    if let Some(id) = cached {
+        let value = Value::Object(id);
+        if n.doc & FRAME_DOC == 0 || node_of(realm, &value) == Some(n) {
+            return value;
+        }
+        state().borrow_mut().wrappers.remove(&n);
     }
     if n.doc & FRAME_DOC != 0 && crate::agent::table(realm).is_some() {
         // A node of a frame whose realm shares this agent: that realm's
@@ -608,25 +613,43 @@ pub(crate) fn node_of(realm: &Realm, v: &Value) -> Option<NodeRef> {
 /// The host data of a node wrapper (or of an object holding a node, like
 /// `dataset` or a `style` declaration): the node, relative to the realm
 /// that made the object.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct HeldNode {
     pub(crate) node: NodeRef,
     /// The realm (serial, see [`crate::agent`]) whose documents `node` is
     /// relative to.
     pub(crate) serial: u64,
+    /// A frame keeps its browsing-context id when it replaces its document.
+    frame_document: Option<rabbithole_dom::DocumentWeak>,
 }
 
 impl HeldNode {
     pub(crate) fn new(node: NodeRef) -> Self {
-        Self { node, serial: crate::agent::active().serial }
+        Self::in_owner(node, crate::agent::active().serial)
     }
 
-    pub(crate) fn resolve(self, realm: &Realm) -> Option<NodeRef> {
-        if self.serial == crate::agent::active().serial {
-            return Some(self.node);
-        }
-        foreign_node(realm, self.node, self.serial)
+    pub(crate) fn in_owner(node: NodeRef, serial: u64) -> Self {
+        let frame_document = if node.doc & FRAME_DOC != 0 { frame_document_identity(node.doc) } else { None };
+        Self { node, serial, frame_document }
     }
+
+    pub(crate) fn resolve(&self, realm: &Realm) -> Option<NodeRef> {
+        let node = if self.serial == crate::agent::active().serial {
+            self.node
+        } else {
+            foreign_node(realm, self.node, self.serial)?
+        };
+        if self.node.doc & FRAME_DOC != 0 && !self.frame_document.as_ref()?.is_active_frame_document() {
+            return None;
+        }
+        Some(node)
+    }
+}
+
+pub(crate) fn frame_document_identity(doc: u32) -> Option<rabbithole_dom::DocumentWeak> {
+    let frame = u64::from(doc & !FRAME_DOC);
+    // Node ids and bindings survive document.open(), unlike layout stamps.
+    with_env(|env| env.frame_document(frame).map(Document::live_point_identity))
 }
 
 /// Attach a node of the running realm to an object.

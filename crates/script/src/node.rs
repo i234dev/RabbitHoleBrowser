@@ -328,7 +328,7 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
         if let Some(obj) = st.wrappers.remove(&from) {
             let target = host_obj(realm, &Value::Object(obj)).unwrap_or(obj);
             if let Some(h) = realm.host_data_mut::<crate::host::HeldNode>(target) {
-                h.node = to;
+                *h = crate::host::HeldNode::in_owner(to, h.serial);
             }
             crate::element::repoint_token_lists(realm, obj, from, to);
             st.wrappers.insert(to, obj);

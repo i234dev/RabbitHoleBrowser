@@ -1105,6 +1105,8 @@ fn et_dispatch_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 /// `dispatchEvent` at a node of a same-origin child frame's document.
 fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value) -> JsResult<Value> {
     let frame = (n.doc & !crate::host::FRAME_DOC) as u64;
+    let Some(document) = frame_document_identity(n.doc) else { return Ok(Value::Bool(true)); };
+    let document_still_current = || frame_document_identity(n.doc).as_ref() == Some(&document);
     let api = state().borrow().protos.get("__frames_api").copied();
     let (iface, init) = match api {
         Some(api) => {
@@ -1128,6 +1130,9 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
     // (Not for a document that is no longer fully active: its frame was
     // removed or navigated.)
     } && with_env(|env| env.frame_fully_active(frame));
+    if !document_still_current() {
+        return Ok(Value::Bool(true));
+    }
     match crate::frames::call_frame(frame, crate::FrameCall::Dispatch { node: n.node, iface, ty, init }) {
         Some(crate::FrameReply::Bool(not_cancelled)) => {
             if !not_cancelled {
@@ -1135,7 +1140,7 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
                     d.default_prevented = true;
                 }
             }
-            if local_listeners {
+            if local_listeners && document_still_current() {
                 let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
                 return Ok(Value::Bool(!r.default_prevented));
             }
@@ -1143,17 +1148,18 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
         }
         Some(crate::FrameReply::Error(m)) => {
             crate::host::log("error", &format!("Uncaught {m}"));
-            if local_listeners {
+            if local_listeners && document_still_current() {
                 let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
                 return Ok(Value::Bool(!r.default_prevented));
             }
             Ok(Value::Bool(true))
         }
-        // The frame is gone (or not scriptable): nothing listens.
-        _ => {
+        // A non-scriptable frame can still have local listeners.
+        _ if document_still_current() => {
             let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
             Ok(Value::Bool(!r.default_prevented))
         }
+        _ => Ok(Value::Bool(true)),
     }
 }
 

@@ -1449,6 +1449,9 @@ pub struct Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
+        if self.frame_depth != 0 {
+            self.doc.retire_frame_document();
+        }
         // Same-origin frames share an agent: other realms may still hold
         // this document's nodes. Its realm keeps the document for them.
         if let Some(host) = self.script.host.as_mut().filter(|h| h.shares_agent()) {

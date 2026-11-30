@@ -233,7 +233,7 @@ pub(crate) fn foreign(realm: &mut Realm, call: crate::FrameCall) -> crate::Frame
             // foreignGet/foreignCall use an empty array for a function.
             rabbithole_js::V::Object(o) if realm.obj(o).is_array() => FrameReply::Function,
             rabbithole_js::V::Object(_) => match crate::host::node_of(realm, &v) {
-                Some(n) if n.doc == 0 => FrameReply::Node(n.node),
+                Some(n) if n.doc == 0 => FrameReply::Node(n.node, with_env(|env| env.doc().live_point_identity())),
                 Some(n) => crate::AuxiliaryDocument::lookup(n.doc)
                     .map_or(FrameReply::Undefined, |doc| FrameReply::AuxiliaryNode(doc,n.node)),
                 None => crate::SharedRange::export(realm,v).map_or(FrameReply::Undefined,FrameReply::Range),
@@ -249,8 +249,14 @@ fn reply_value(realm: &mut Realm, id: u64, r: Option<crate::FrameReply>) -> JsRe
     match r {
         None | Some(FrameReply::Undefined) => Ok(Value::Undefined),
         Some(FrameReply::Bool(b)) => Ok(Value::Bool(b)),
-        Some(FrameReply::Node(node)) if id < crate::host::FRAME_DOC as u64 => Ok(crate::host::wrap(realm, crate::host::NodeRef { doc: crate::host::FRAME_DOC | id as u32, node })),
-        Some(FrameReply::Node(_)) => Ok(Value::Null),
+        Some(FrameReply::Node(node, document)) if id < crate::host::FRAME_DOC as u64 => {
+            let doc = crate::host::FRAME_DOC | id as u32;
+            if crate::host::frame_document_identity(doc).as_ref() != Some(&document) {
+                return Ok(Value::Null);
+            }
+            Ok(crate::host::wrap(realm, crate::host::NodeRef { doc, node }))
+        }
+        Some(FrameReply::Node(..)) => Ok(Value::Null),
         Some(FrameReply::AuxiliaryNode(doc,node)) => {
             let local = crate::host::NodeRef { doc: doc.local_id(), node };
             Ok(crate::host::wrap(realm,local))

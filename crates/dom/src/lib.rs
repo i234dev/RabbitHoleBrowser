@@ -247,17 +247,22 @@ pub fn valid_custom_element_name(name: &str) -> bool {
 
 /// Identity of one live document incarnation. A rendering/DOM clone owns a
 /// fresh identity, so snapshots cannot keep the original incarnation alive.
-struct DocumentIdentity(std::sync::Arc<()>);
+struct DocumentIdentity(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl DocumentIdentity {
-    fn new() -> Self { Self(std::sync::Arc::new(())) }
+    fn new() -> Self { Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))) }
 }
 impl Clone for DocumentIdentity {
     fn clone(&self) -> Self { Self::new() }
 }
 
 #[derive(Clone, Debug)]
-pub struct DocumentWeak(std::sync::Weak<()>);
+pub struct DocumentWeak(std::sync::Weak<std::sync::atomic::AtomicBool>);
 impl DocumentWeak {
+    /// Whether this document can still be resolved as the frame's document.
+    pub fn is_active_frame_document(&self) -> bool {
+        self.0.upgrade().is_some_and(|active| active.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     pub fn is_for(&self, document: &Document) -> bool {
         self.0.as_ptr() == std::sync::Arc::as_ptr(&document.identity.0)
     }
@@ -525,6 +530,14 @@ impl Document {
     /// Mutation counter: changes whenever the tree, an attribute or text
     /// changes through this API.
     pub fn weak_identity(&self) -> DocumentWeak { DocumentWeak(std::sync::Arc::downgrade(&self.identity.0)) }
+
+    /// Invalidate frame-relative bindings before this arena is dropped or
+    /// retained as an auxiliary document.
+    pub fn retire_frame_document(&self) {
+        if let Some(identity) = &self.live_point_identity {
+            identity.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     pub fn live_point_identity(&mut self) -> DocumentWeak {
         let identity = self.live_point_identity.get_or_insert_with(DocumentIdentity::new);

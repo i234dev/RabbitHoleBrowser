@@ -513,7 +513,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
         let Ok(mut st) = state.try_borrow_mut() else { continue };
         if let Some(obj) = wrapper {
             if let Some(h) = realm.host_data_mut::<HeldNode>(obj) {
-                *h = HeldNode { node: dest_ref, serial };
+                *h = HeldNode::in_owner(dest_ref, serial);
             }
             st.wrappers.insert(dest_ref, obj);
         }
@@ -551,7 +551,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
 /// realm of the method. None when the running realm is the wrapper's.
 pub(crate) fn in_node_realm(realm: &mut Realm, this: &Value, args: &[Value], native: fn(&mut Realm, Value, &[Value]) -> rabbithole_js::JsResult<Value>) -> Option<rabbithole_js::JsResult<Value>> {
     let id = crate::host::host_obj(realm, this)?;
-    let held = *realm.host_data::<HeldNode>(id)?;
+    let held = realm.host_data::<HeldNode>(id)?;
     if held.serial == active().serial || !multi_realm(realm) {
         return None;
     }
