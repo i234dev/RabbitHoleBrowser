@@ -483,7 +483,6 @@ impl ScriptHost {
             observer_links: None,
             mutation_job: None,
             mutation_job_queued: false,
-            ce_constructing: Vec::new(),
             ce_upgraded: std::collections::HashSet::default(),
             ce_failed: std::collections::HashSet::default(),
             location_override: None,

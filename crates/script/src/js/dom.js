@@ -337,8 +337,6 @@
     });
   }
 
-  // Legacy fallbacks until elements and documents track scoped registries.
-  for (const C of [g.Document, g.Element].filter(Boolean)) acc(C, 'customElementRegistry', function () { return this.nodeType === 1 && !this.localName.includes('-') && !this.shadowRoot ? null : g.customElements; });
   if (g.CustomElementRegistry) method(g.CustomElementRegistry, 'initialize', function (root) { if (root) this.upgrade(root); });
 
   // MutationRecord: natively built records carry own values.

@@ -408,6 +408,47 @@ fn scoped_registry_definitions_and_pending_promises_are_independent() {
 }
 
 #[test]
+fn scoped_shadow_markup_and_explicit_creation_use_their_own_definitions() {
+    let out = result_of("<!doctype html><body><div id=left></div><div id=right></div>", r#"
+        const leftRegistry = new CustomElementRegistry(), rightRegistry = new CustomElementRegistry();
+        const left = document.querySelector('#left').attachShadow({ mode: 'open', customElementRegistry: leftRegistry });
+        const right = document.querySelector('#right').attachShadow({ mode: 'closed', customElementRegistry: rightRegistry });
+        const detached = document.createElement('div').attachShadow({ mode: 'open', customElementRegistry: leftRegistry });
+        const reactions = [];
+        class Global extends HTMLElement {}
+        class Left extends HTMLElement {
+            connectedCallback() { reactions.push('left:' + this.id); }
+        }
+        class Right extends HTMLElement {
+            connectedCallback() { reactions.push('right:' + this.id); }
+        }
+        customElements.define('x-branch', Global);
+        left.innerHTML = '<x-branch id=parsed-left></x-branch>';
+        right.innerHTML = '<x-branch id=parsed-right></x-branch>';
+        detached.innerHTML = '<x-branch></x-branch>';
+        const leftNode = left.firstElementChild, rightNode = right.firstElementChild;
+        const isolated = left.customElementRegistry === leftRegistry && right.customElementRegistry === rightRegistry
+            && leftNode.customElementRegistry === leftRegistry && rightNode.customElementRegistry === rightRegistry
+            && !(leftNode instanceof Global) && !(rightNode instanceof Global);
+        leftRegistry.define('x-branch', Left);
+        rightRegistry.define('x-branch', Right);
+        const detachedBefore = !(detached.firstElementChild instanceof Left);
+        rightRegistry.upgrade(detached);
+        const unchanged = !(detached.firstElementChild instanceof Left);
+        leftRegistry.upgrade(detached);
+        const constructed = document.createElement('x-branch', { customElementRegistry: leftRegistry });
+        const global = document.createElement('x-branch');
+        right.append(constructed, global);
+        window.result = [isolated, leftNode instanceof Left, rightNode instanceof Right,
+            detachedBefore, unchanged, detached.firstElementChild instanceof Left,
+            constructed instanceof Left && constructed.customElementRegistry === leftRegistry,
+            global instanceof Global && global.customElementRegistry === customElements,
+            reactions.join(',')].join('|');
+    "#);
+    assert_eq!(out, "'true|true|true|true|true|true|true|true|left:parsed-left,right:parsed-right,left:'");
+}
+
+#[test]
 fn custom_element_reaction_order() {
     let (mut env, mut host) = setup("<html><body><x-pre a=1></x-pre></body></html>");
     run(

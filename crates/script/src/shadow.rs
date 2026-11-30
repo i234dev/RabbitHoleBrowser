@@ -8,8 +8,10 @@
 use crate::env::with_env;
 use crate::host::*;
 use crate::node::{self, ChildListChange};
-use rabbithole_dom::{valid_custom_element_name, Document, NodeId, ShadowInfo};
+use rabbithole_dom::{valid_custom_element_name, CustomElementRegistry as RegistryBinding, Document, DocumentWeak, NodeId, ShadowInfo};
 use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, CONFIGURABLE, ENUMERABLE};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -102,11 +104,26 @@ pub(crate) struct RegistryDefinitions {
     defining: bool,
 }
 
-#[derive(Clone)]
 struct Registry {
-    definitions: std::rc::Rc<std::cell::RefCell<RegistryDefinitions>>,
+    definitions: Rc<RefCell<RegistryDefinitions>>,
+    object: ObjectId,
     references: ObjectId,
-    scoped: bool,
+    scoped: Option<u64>,
+    agent: *const Realm,
+    /// Arena identity prevents navigation from replacing an associated document.
+    documents: RefCell<Vec<(DocumentWeak, HeldNode)>>,
+}
+
+thread_local! {
+    static SCOPED_REGISTRIES: RefCell<HashMap<u64, Weak<Registry>>> = RefCell::new(HashMap::new());
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        if let Some(id) = self.scoped {
+            let _ = SCOPED_REGISTRIES.try_with(|registries| registries.borrow_mut().remove(&id));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -162,11 +179,24 @@ pub(crate) fn definition_for(n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
 
 fn definition_at(doc: &Document, n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
     let element = doc.element(n.node).filter(|el| el.ns == rabbithole_dom::Namespace::Html)?;
-    sstate(|s| definition_in(s, n, &element.tag, doc.custom_element_is(n.node)))
+    let is = doc.custom_element_is(n.node);
+    match doc.custom_element_registry(n.node) {
+        RegistryBinding::Scoped(id) => {
+            let registry = scoped_registry(id)?;
+            let definition = lookup_definition(&registry.definitions.borrow(), &element.tag, is);
+            definition
+        }
+        RegistryBinding::Global => sstate(|s| definition_in(s, n, &element.tag, is)),
+        RegistryBinding::Null => None,
+    }
 }
 
 pub(crate) fn any_definitions() -> bool {
     sstate(|s| !s.global_registry.borrow().definitions.is_empty() || !s.foreign_defs.is_empty())
+        || SCOPED_REGISTRIES.with(|registries| {
+            registries.borrow().values().filter_map(Weak::upgrade)
+                .any(|registry| registry.agent == crate::agent::active().agent && !registry.definitions.borrow().definitions.is_empty())
+        })
 }
 
 /// The definition of custom element `n` in a realm's shadow state: its
@@ -175,7 +205,10 @@ pub(crate) fn definition_in(s: &ShadowState, n: NodeRef, tag: &str, is: Option<&
     if let Some(d) = s.foreign_defs.get(&n) {
         return Some(d.clone());
     }
-    let registry = s.global_registry.borrow();
+    lookup_definition(&s.global_registry.borrow(), tag, is)
+}
+
+fn lookup_definition(registry: &RegistryDefinitions, tag: &str, is: Option<&str>) -> Option<Rc<CeDefinition>> {
     match registry.definitions.get(tag) {
         Some(d) if d.extends.is_none() => Some(d.clone()),
         _ => is.and_then(|is| registry.definitions.get(is)).filter(|d| d.extends.as_deref() == Some(tag)).cloned(),
@@ -425,7 +458,7 @@ pub(crate) fn parser_construct_element(realm: &mut Realm, node: NodeId) {
 }
 
 /// Construct a parser token before exposing its attributes or connection.
-fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &CeDefinition, directly_construct: bool) -> Value {
+fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefinition>, directly_construct: bool) -> Value {
     let attributes = with_doc(n.doc, |doc| {
         let attributes = doc.element(n.node).expect("parser custom element").attrs.clone();
         doc.detach(n.node);
@@ -452,7 +485,7 @@ fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &CeDefinition, dir
 /// The initial load already has an allocated DOM snapshot. For a token
 /// after the defining script, stage its original children separately so
 /// construction, attributes and connection run before its contents arrive.
-fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition) -> bool {
+fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefinition>) -> bool {
     if !crate::host::is_later_parser_snapshot_node(n) {
         return false;
     }
@@ -488,8 +521,9 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition)
             // A retained wrapper or declarative shadow root already has
             // observable identity in the snapshot. Upgrade it in place.
             let directly_construct = doc.is_html && def.extends.is_none()
+                && doc.custom_element_registry(n.node) == RegistryBinding::Global
                 && !host.wrappers.contains_key(&n)
-                && host.ce_constructing.is_empty()
+                && crate::agent::table(realm).is_none_or(|agent| agent.ce_constructing.is_empty())
                 && doc.shadow_root(n.node).is_none();
             Some((parent, before, children, directly_construct))
         })
@@ -555,23 +589,24 @@ fn mark_slots_dirty(root: NodeRef) {
 // ------------------------------------------------------- reactions
 
 fn ready_ce_reactions(realm: &Realm) -> Vec<CeReaction> {
-    let state = state();
-    let mut st = state.borrow_mut();
-    let pending = std::mem::take(&mut st.shadow.ce_queue);
-    if st.ce_constructing.is_empty() || pending.is_empty() {
+    let pending = sstate(|state| std::mem::take(&mut state.ce_queue));
+    let Some(agent) = crate::agent::table(realm) else { return pending };
+    if agent.ce_constructing.is_empty() || pending.is_empty() {
         return pending;
     }
-    let constructing: Vec<_> = st.ce_constructing.iter()
+    let constructing: Vec<_> = agent.ce_constructing.iter()
         .filter_map(|entry| node_of(realm, &Value::Object(entry.wrapper)))
         .collect();
     let mut ready = Vec::new();
+    let mut deferred = Vec::new();
     for mut reaction in pending {
         if constructing.contains(reaction.target_mut()) {
-            st.shadow.ce_queue.push(reaction);
+            deferred.push(reaction);
         } else {
             ready.push(reaction);
         }
     }
+    sstate(|state| state.ce_queue.extend(deferred));
     ready
 }
 
@@ -594,7 +629,8 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                     if construct_snapshot_element(realm, n, &def) {
                         continue;
                     }
-                    let el = if n.doc == 0 { crate::host::upgrade_custom_element(realm, n, &def, false) } else { wrap(realm, n) };
+                    let scoped = with_doc(n.doc, |doc| matches!(doc.custom_element_registry(n.node), RegistryBinding::Scoped(_)));
+                    let el = if n.doc == 0 || scoped { crate::host::upgrade_custom_element(realm, n, &def, false) } else { wrap(realm, n) };
                     let live_node = node_of(realm, &el).unwrap_or(n);
                     if !state().borrow().ce_upgraded.contains(&live_node) {
                         continue;
@@ -746,10 +782,12 @@ fn e_attach_shadow(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     };
     let reference = dict_value(realm, &init, "referenceTarget")?;
     let reference = if reference.is_nullish() { None } else { Some(realm.to_rust_string(reference)?) };
+    let registry = registry_creation_option(realm, n.doc, &init, false)?;
     let root = with_doc(n.doc, |doc| {
         let root = doc.attach_shadow(n.node);
         doc.shadow_info.insert(root, info);
         doc.set_shadow_reference_target(root, reference);
+        doc.set_custom_element_registry(root, registry);
         NodeRef { doc: n.doc, node: root }
     });
     if n.doc == 0 {
@@ -988,31 +1026,47 @@ fn sr_host(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(wrap_opt(realm, r.doc, h))
 }
 
-fn sr_custom_element_registry(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let root = this_root(realm, &this)?;
-    if shadow_info(root).is_some_and(|info| info.keep_registry_null) {
-        return Ok(Value::Null);
-    }
-
+fn global_registry_owner(realm: &mut Realm, doc: u32) -> Option<Rc<RefCell<HostState>>> {
     // Adoption changes the owner document without changing the wrapper's
     // realm. Use the document's native registry, even if a page replaces
     // the public window property.
-    let owner = if root.doc == 0 {
+    if doc == 0 {
         Some(state())
-    } else if let Some(frame) = frame_id_of(root.doc) {
+    } else if let Some(frame) = frame_id_of(doc) {
         let frame_owner = crate::frames::shared_realm(realm, frame)
             .and_then(|index| crate::agent::table(realm)?.entries.get(index as usize)?.as_ref())
             .map(|entry| entry.state.clone());
         // The separate-agent document bridge exposes its wrapper's registry.
         Some(frame_owner.unwrap_or_else(state))
     } else {
-        AuxiliaryDocument::lookup(root.doc).or_else(|| FrameDocument::lookup(root.doc)?.retired())
+        AuxiliaryDocument::lookup(doc).or_else(|| FrameDocument::lookup(doc)?.retired())
             .and_then(|document| crate::agent::table(realm)?.entries.iter().flatten()
                 .find(|entry| entry.retired.as_ref() == Some(&document))
                 .map(|entry| entry.state.clone()))
-    };
-    Ok(owner.and_then(|owner| owner.borrow().protos.get("__customElements").copied())
-        .map_or(Value::Null, Value::Object))
+    }
+}
+
+pub(crate) fn custom_element_registry_value(realm: &mut Realm, node: NodeRef) -> Value {
+    let binding = with_doc(node.doc, |doc| doc.custom_element_registry(node.node));
+    match binding {
+        RegistryBinding::Scoped(id) => scoped_registry(id).map(|registry| registry.object),
+        RegistryBinding::Null => None,
+        RegistryBinding::Global => global_registry_owner(realm, node.doc)
+            .and_then(|owner| owner.borrow().protos.get("__customElements").copied()),
+    }.map_or(Value::Null, Value::Object)
+}
+
+fn sr_custom_element_registry(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let root = this_root(realm, &this)?;
+    Ok(custom_element_registry_value(realm, root))
+}
+
+fn e_custom_element_registry(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let node = this_node(realm, &this, "customElementRegistry")?;
+    if !with_doc(node.doc, |doc| doc.element(node.node).is_some_and(|e| !e.tag.starts_with('#'))) {
+        return Err(realm.throw_type_error("Illegal invocation: not an Element"));
+    }
+    Ok(custom_element_registry_value(realm, node))
 }
 
 fn sr_delegates_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1126,17 +1180,75 @@ fn sr_get_animations(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<V
 
 // ---------------------------------------------------- custom elements
 
-fn registry_receiver(realm: &mut Realm, this: &Value) -> JsResult<Registry> {
-    this.as_object().and_then(|object| realm.host_data::<Registry>(object)).cloned()
+fn registry_receiver(realm: &mut Realm, this: &Value) -> JsResult<Rc<Registry>> {
+    this.as_object().and_then(|object| realm.host_data::<Rc<Registry>>(object)).cloned()
         .ok_or_else(|| realm.throw_type_error("Illegal invocation: not a CustomElementRegistry"))
 }
 
-fn bind_registry(realm: &mut Realm, object: ObjectId, definitions: std::rc::Rc<std::cell::RefCell<RegistryDefinitions>>, scoped: bool) {
+fn scoped_registry(id: u64) -> Option<Rc<Registry>> {
+    SCOPED_REGISTRIES.with(|registries| registries.borrow().get(&id).and_then(Weak::upgrade))
+        .filter(|registry| registry.agent == crate::agent::active().agent)
+}
+
+pub(crate) fn retain_registry_in_document(realm: &mut Realm, doc: u32, binding: RegistryBinding) {
+    let RegistryBinding::Scoped(id) = binding else { return };
+    let Some(registry) = scoped_registry(id) else { return };
+    let identity = with_doc(doc, |doc| doc.live_point_identity());
+    if registry.documents.borrow().iter().any(|(known, _)| *known == identity) {
+        return;
+    }
+    registry.documents.borrow_mut().push((identity, HeldNode::new(NodeRef { doc, node: Document::ROOT })));
+    if let Some(owner) = global_registry_owner(realm, doc) {
+        add_root(realm, owner.borrow().root_array, &Value::Object(registry.object));
+    } else {
+        root_value(realm, &Value::Object(registry.object));
+    }
+}
+
+pub(crate) fn retain_registry_on_wrapper(realm: &mut Realm, node: NodeRef, wrapper: ObjectId) {
+    let binding = with_doc(node.doc, |doc| doc.custom_element_registry(node.node));
+    let RegistryBinding::Scoped(id) = binding else { return };
+    let Some(registry) = scoped_registry(id) else { return };
+    let _root = realm.root_object(wrapper);
+    let key = PropertyKey::Symbol(crate::agent::custom_element_registry_key(realm));
+    realm.define_property(wrapper, key, Value::Object(registry.object), 0);
+}
+
+pub(crate) fn registry_creation_option(realm: &mut Realm, doc: u32, options: &Value, customized_builtin: bool) -> JsResult<RegistryBinding> {
+    let option = dict_value(realm, options, "customElementRegistry")?;
+    if option.is_undefined() {
+        return Ok(RegistryBinding::Global);
+    }
+    if customized_builtin {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError", "An element cannot specify both is and customElementRegistry."));
+    }
+    if matches!(option.v(), rabbithole_js::V::Null) {
+        return Ok(RegistryBinding::Null);
+    }
+    let registry = registry_receiver(realm, &option)?;
+    if let Some(id) = registry.scoped {
+        let binding = RegistryBinding::Scoped(id);
+        retain_registry_in_document(realm, doc, binding);
+        return Ok(binding);
+    }
+    let owner = custom_element_registry_value(realm, NodeRef { doc, node: Document::ROOT });
+    if !realm.strict_equals(&option, &owner) {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError", "The global registry belongs to another document."));
+    }
+    Ok(RegistryBinding::Global)
+}
+
+fn bind_registry(realm: &mut Realm, object: ObjectId, definitions: Rc<RefCell<RegistryDefinitions>>, scoped: bool) {
     let _root = realm.root_object(object);
     let references = realm.new_array(Vec::new());
     let key = PropertyKey::Symbol(crate::agent::custom_element_definition_key(realm));
     realm.define_property(object, key, Value::Object(references), 0);
-    realm.set_host_data(object, Box::new(Registry { definitions, references, scoped }));
+    let scoped = scoped.then(crate::agent::next_serial);
+    let registry = Rc::new(Registry { object, definitions, references, scoped, agent: realm, documents: RefCell::default() });
+    if let Some(id) = scoped {
+        SCOPED_REGISTRIES.with(|registries| registries.borrow_mut().insert(id, Rc::downgrade(&registry)));
+    }
+    realm.set_host_data(object, Box::new(registry));
 }
 
 fn ce_registry_ctor(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
@@ -1171,7 +1283,7 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
     }
     let extends = dict_str(realm, &arg(args, 2), "extends")?.map(|e| e.to_ascii_lowercase());
     if let Some(ext) = &extends {
-        if registry.scoped || valid_custom_element_name(ext) || crate::host::element_class(ext, false).0 == "HTMLUnknownElement" {
+        if registry.scoped.is_some() || valid_custom_element_name(ext) || crate::host::element_class(ext, false).0 == "HTMLUnknownElement" {
             return Err(crate::misc::dom_exception(realm, "NotSupportedError", &format!("Failed to execute 'define' on 'CustomElementRegistry': \"{ext}\" is not a valid element to extend")));
         }
     }
@@ -1244,19 +1356,25 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
     };
     registry.definitions.borrow_mut().definitions.insert(name.clone(), std::rc::Rc::new(def));
     // Upgrade connected candidates in shadow-including tree order.
-    let candidates: Vec<NodeRef> = if registry.scoped { Vec::new() } else { with_env(|env| {
-        let doc = env.doc();
-        doc.shadow_including_descendants(Document::ROOT)
-            .into_iter()
-            .filter(|&n| match &extends {
-                None => doc.tag(n) == Some(name.as_str()),
-                Some(ext) => doc.tag(n) == Some(ext.as_str()) && doc.custom_element_is(n) == Some(name.as_str()),
-            })
-            .map(NodeRef::main)
-            .collect()
-    }) };
-    for n in candidates {
-        sstate(|s| s.ce_queue.push(CeReaction::Connected(n)));
+    let documents: Vec<NodeRef> = if registry.scoped.is_some() {
+        registry.documents.borrow().iter().filter_map(|(identity, doc)| {
+            let doc = doc.resolve(realm)?;
+            with_doc(doc.doc, |doc| identity.is_for_live_points(doc)).then_some(doc)
+        }).collect()
+    } else {
+        vec![NodeRef::main(Document::ROOT)]
+    };
+    let binding = registry.scoped.map_or(RegistryBinding::Global, RegistryBinding::Scoped);
+    for document in documents {
+        let candidates: Vec<NodeRef> = with_doc(document.doc, |doc| {
+            doc.shadow_including_descendants(Document::ROOT).into_iter()
+                .filter(|&n| doc.custom_element_registry(n) == binding && match &extends {
+                    None => doc.tag(n) == Some(name.as_str()),
+                    Some(ext) => doc.tag(n) == Some(ext.as_str()) && doc.custom_element_is(n) == Some(name.as_str()),
+                })
+                .map(|node| NodeRef { doc: document.doc, node }).collect()
+        });
+        sstate(|s| s.ce_queue.extend(candidates.into_iter().map(CeReaction::Connected)));
     }
     drain_ce_reactions(realm);
     // Resolve whenDefined promises.
@@ -1322,10 +1440,12 @@ fn ce_upgrade(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
     let Some(n) = node_of(realm, &arg(args, 0)) else {
         return Err(realm.throw_type_error("Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'."));
     };
-    if !registry.scoped {
-        queue_upgrades(n);
-        drain_ce_reactions(realm);
-    }
+    let binding = registry.scoped.map_or(RegistryBinding::Global, RegistryBinding::Scoped);
+    let candidates = subtree_elements(n).into_iter().filter(|&node| {
+        with_doc(node.doc, |doc| doc.custom_element_registry(node.node) == binding) && definition_for(node).is_some()
+    }).collect::<Vec<_>>();
+    sstate(|s| s.ce_queue.extend(candidates.into_iter().map(CeReaction::Upgrade)));
+    drain_ce_reactions(realm);
     Ok(Value::Undefined)
 }
 
@@ -1362,6 +1482,7 @@ pub(crate) fn install(realm: &mut Realm) {
     let el = proto("Element");
     realm.define_method(el, "attachShadow", 1, e_attach_shadow);
     realm.define_accessor(el, "shadowRoot", Some(e_shadow_root), None, ACC);
+    realm.define_accessor(el, "customElementRegistry", Some(e_custom_element_registry), None, ACC);
     realm.define_accessor(el, "assignedSlot", Some(n_assigned_slot), None, ACC);
     let text = proto("Text");
     realm.define_accessor(text, "assignedSlot", Some(n_assigned_slot), None, ACC);
