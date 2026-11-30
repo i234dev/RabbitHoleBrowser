@@ -616,7 +616,7 @@ impl<'a> Layouter<'a> {
                 let columns=columns.then_some(subgrid::AxisInheritance::Stacking);
                 let rows=rows.then(||subgrid::item_layer_source(subgrid::sizing_section_aligned(tl,s,s+it.span,gap,it.fixed.is_some(),row_available,align),&item,&child.style,true,cbw));
                 let mut nested=self.with_subgrid(child,columns,rows,cbw,|this,child| {
-                    if subgrid::shared(child,true).is_some() {this.subgrid_axis_contributions(child,true,Some(w),phase)}
+                    if subgrid::shared(child,true).is_some() {this.subgrid_axis_contributions(child,true,GridGeometry { inline: Some(w), block: None },phase)}
                     else {let h=this.lane_item_height(child,&lane,w,cbw);vec![Contribution{start:0,end:it.span.min(tl.tracks.len()),min:h,max:h,auto_min:false,minimum:h,baseline:None}]}
                 });
                 if it.fixed.is_none() {nested=subgrid::automatic_contributions(&mut self.grid_work,nested,it.span);}

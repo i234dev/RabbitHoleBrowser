@@ -2012,10 +2012,26 @@ impl<'a> Layouter<'a> {
                 else {let (positions,_)=subgrid::positions(rows,row_gap,geometry.block,style.align_content);Some(subgrid::section(rows,&positions,it.area.row.0 as usize,it.area.row.1 as usize,row_gap,it.row_names))}
             })};
             if column_request {
+                // A column subgrid can have its own rows. A definite parent
+                // row area can constrain them without making them inherited.
+                let block = if !row_request && !child.wm_wrapper {
+                    let area = ItemBases::new(it, None, rows.map(|r| (r, row_gap))).row_basis;
+                    let style = &child.style;
+                    let padding_border = it.edges.pb_v;
+                    let height = resolve_size(style.height, area, style.box_sizing == BoxSizing::BorderBox, padding_border);
+                    let stretch = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
+                        && !it.edges.auto.top && !it.edges.auto.bottom && style.height.is_auto();
+                    height.or_else(|| area.filter(|_| stretch).map(|height| {
+                        (height - padding_border - it.edges.margin_sum(Axis::Column)).max(0.0)
+                    })).map(|height| self.clamp_height(style, height, area, padding_border))
+                } else {
+                    None
+                };
                 let columns=column_geometry.unwrap();
                 let columns=subgrid::item_layer_source(columns,it,&child.style,false,reference);
                 let rows=if row_request {row_source} else {None};
-                let mut nested=self.with_subgrid(child,Some(columns),rows,reference,|this,child|this.subgrid_axis_contributions(child,false,None,phase));
+                let geometry = GridGeometry { inline: None, block };
+                let mut nested=self.with_subgrid(child,Some(columns),rows,reference,|this,child|this.subgrid_axis_contributions(child,false,geometry,phase));
                 if it.parent_lanes_auto {nested=subgrid::automatic_contributions(&mut self.grid_work,nested,(it.area.col.1-it.area.col.0)as usize);}
                 for c in &mut nested {c.start+=it.area.col.0 as usize;c.end+=it.area.col.0 as usize;}
                 self.grid_work.charge(nested.len());
@@ -2097,7 +2113,7 @@ impl<'a> Layouter<'a> {
             let mut nested=self.with_subgrid(child,columns,Some(rows),aw,|this,child| {
                 let mut item=*it;subgrid::stretch_item(child,&mut item);
                 let inner_w=this.grid_item_width(child,&item,aw,cbw);
-                this.subgrid_axis_contributions(child,true,Some(inner_w),phase)
+                this.subgrid_axis_contributions(child,true,GridGeometry { inline: Some(inner_w), block: None },phase)
             });
             for c in &mut nested {
                 c.start+=it.area.row.0 as usize;c.end+=it.area.row.0 as usize;
