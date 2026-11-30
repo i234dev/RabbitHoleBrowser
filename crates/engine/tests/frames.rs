@@ -50,8 +50,14 @@ fn escape_attr(s: &str) -> String {
 
 struct FrameRequestRecorder {
     origin: String,
-    requests: Receiver<String>,
+    requests: Receiver<(String, Option<String>)>,
     _stop: Sender<()>,
+}
+
+impl FrameRequestRecorder {
+    fn paths(&self) -> Vec<String> {
+        self.requests.try_iter().map(|(path, _)| path).collect()
+    }
 }
 
 fn record_frame_requests() -> FrameRequestRecorder {
@@ -78,11 +84,17 @@ fn record_frame_requests() -> FrameRequestRecorder {
                 continue;
             }
             let path = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
+            let mut referrer = None;
             loop {
                 line.clear();
                 if reader.read_line(&mut line).unwrap_or_default() == 0 || line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("referer") {
+                        referrer = Some(value.trim().to_owned());
+                    }
+                }
             }
-            if tx.send(path).is_err() { break; }
+            if tx.send((path, referrer)).is_err() { break; }
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\nConnection: close\r\n\r\n<p>");
         }
     });
@@ -108,7 +120,7 @@ fn lazy_iframes_wait_for_scrollports_and_request_the_latest_source_once() {
         <div class=spacer></div><iframe loading=lazy src="{0}/page-scroll"></iframe>
         <iframe id=eager loading=lazy src="{0}/promoted"></iframe>
     "#, recorder.origin));
-    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/near"]);
+    assert_eq!(recorder.paths(), ["/near"]);
     assert_eq!(eval(&e, &mut page, "String(parentLoaded)"), "true");
     assert_eq!(eval(&e, &mut page, "document.getElementById('nested').contentDocument.URL"), "about:blank");
 
@@ -119,15 +131,15 @@ fn lazy_iframes_wait_for_scrollports_and_request_the_latest_source_once() {
     let inner = page.doc.element_by_id("inner").unwrap();
     assert!(e.set_element_scroll(&mut page, inner, 0.0, 4000.0));
     settle(&e, &mut page);
-    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/nested"]);
+    assert_eq!(recorder.paths(), ["/nested"]);
 
     e.set_page_scroll(&mut page, 0.0, 4000.0);
     settle(&e, &mut page);
-    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/page-scroll"]);
+    assert_eq!(recorder.paths(), ["/page-scroll"]);
 
     eval(&e, &mut page, "document.getElementById('eager').loading = 'eager'");
     settle(&e, &mut page);
-    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/promoted"]);
+    assert_eq!(recorder.paths(), ["/promoted"]);
 }
 
 #[test]
@@ -140,7 +152,34 @@ fn iframe_lazy_attribute_does_not_defer_loads_when_scripting_is_disabled() {
         <iframe style="position:absolute;top:8000px" loading=lazy src="{}/no-scripts"></iframe>
     "#, recorder.origin));
     assert!(!page.frames_loading());
-    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/no-scripts"]);
+    assert_eq!(recorder.paths(), ["/no-scripts"]);
+}
+
+#[test]
+fn deferred_iframe_navigation_snapshots_url_and_referrer_policy() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/source-page", recorder.origin)).unwrap();
+    let mut page = e.load_html(&format!(r#"
+        <base href="{}/original/">
+        <style>iframe {{ position: absolute; top: 8000px }}</style>
+        <iframe id=old loading=lazy referrerpolicy=no-referrer src=one></iframe>
+        <iframe id=changed loading=lazy referrerpolicy=no-referrer src=two></iframe>
+    "#, recorder.origin), page_url.clone(), Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert!(recorder.paths().is_empty());
+
+    eval(&e, &mut page, r#"
+        var oldFrame = document.getElementById('old');
+        var changedFrame = document.getElementById('changed');
+        document.querySelector('base').href = '/changed/';
+        oldFrame.referrerPolicy = changedFrame.referrerPolicy = 'unsafe-url';
+    "#);
+    eval(&e, &mut page, "changedFrame.setAttribute('src', 'two'); oldFrame.loading = changedFrame.loading = 'eager';");
+    settle(&e, &mut page);
+    let mut requests = recorder.requests.try_iter().collect::<Vec<_>>();
+    requests.sort_unstable();
+    assert_eq!(requests, [("/changed/two".to_owned(), Some(page_url.to_string())), ("/original/one".to_owned(), None)]);
 }
 
 #[test]

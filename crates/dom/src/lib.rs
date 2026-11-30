@@ -330,6 +330,8 @@ pub struct Document {
     /// Assigning srcdoc starts a new navigation even if its text is unchanged.
     /// The frame synchronizer consumes assignments once per turn.
     pub pending_srcdoc: std::collections::HashSet<NodeId>,
+    /// Assigning src can replace deferred navigation even when the text is unchanged.
+    pub pending_iframe_src: std::collections::HashSet<NodeId>,
     /// Quirks mode decided by the parser from the DOCTYPE.
     pub quirks_mode: QuirksMode,
     /// Whether a document parser may attach declarative shadow roots.
@@ -458,6 +460,7 @@ impl Document {
             script_started: std::collections::HashSet::new(),
             parsed_svg_script_text: HashMap::new(),
             pending_srcdoc: Default::default(),
+            pending_iframe_src: Default::default(),
             quirks_mode: QuirksMode::NoQuirks,
             allow_declarative_shadow_roots: false,
             is_html: true,
@@ -1125,6 +1128,11 @@ impl Document {
         let is_html = self.is_html;
         let NodeData::Element(el) = &mut self.nodes[id].data else { return };
         let name = if is_html && el.ns == Namespace::Html { name.to_ascii_lowercase() } else { name.to_string() };
+        if name == "src" && el.tag == "iframe" && el.ns == Namespace::Html
+            && el.attr("srcdoc").is_none() && (value.is_some() || el.attr("src").is_some())
+        {
+            self.pending_iframe_src.insert(id);
+        }
         if name == "popovertarget" { self.explicit_popover_targets.remove(&id); }
         let old = match value {
             Some(v) => match el.attrs.iter_mut().find(|(k, _)| *k == name) {
