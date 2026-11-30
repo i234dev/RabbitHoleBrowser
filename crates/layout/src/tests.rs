@@ -1626,6 +1626,22 @@ fn table_rows_without_columns_fill_the_table_content_width() {
 }
 
 #[test]
+fn zero_column_rows_have_no_collapsed_border() {
+    let fx = Fixture::new(
+        "<table class=collapsed><tbody><tr></tr></tbody></table>\
+         <table><tbody><tr></tr></tbody></table>\
+         <table class=collapsed><tbody><tr><td></td></tr></tbody></table>",
+        "table { border: 10px solid green; border-spacing: 10px } \
+         .collapsed { border-collapse: collapse }",
+    );
+    let tree = fx.layout();
+    let tables = fx.find(&tree, "table");
+    assert_eq!((tables[0].rect.w, tables[0].rect.h), (0.0, 0.0));
+    assert_eq!((tables[1].rect.w, tables[1].rect.h), (20.0, 20.0));
+    assert!(tables[2].rect.w > 0.0 && tables[2].rect.h > 0.0);
+}
+
+#[test]
 fn table_rowspan_grows_nonempty_auto_rows_proportionally() {
     let fx = Fixture::new(
         "<table><tr><td><div style='height:45px'></div></td>\
