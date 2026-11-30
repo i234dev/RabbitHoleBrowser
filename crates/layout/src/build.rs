@@ -265,9 +265,8 @@ impl<'a> Builder<'a> {
             let style = Rc::new(style);
             let mut summary = LayoutBox::new(BoxKind::Block, Some(node), style.clone());
             summary.pseudo = Some(PseudoElement::DetailsSummary);
-            summary.formatting = Formatting::Inline;
             let label = if closed_details { "▸ Details" } else { "▾ Details" };
-            summary.children.push(Self::text_box(style, label));
+            self.finish_container(&mut summary, vec![Self::text_box(style, label)], false);
             out.push(summary);
         }
         // Flat tree: shadow trees replace their host's children and slots
