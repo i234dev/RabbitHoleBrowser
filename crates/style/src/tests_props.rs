@@ -1194,6 +1194,21 @@ fn part_functions_use_the_rule_scope_and_the_targets_container() {
 }
 
 #[test]
+fn typed_custom_functions_resolve_argument_values_and_defaults() {
+    let (doc, tree) = styled(
+        "<div></div>",
+        "@function --add(--x <length>, --by <length>: 2px) returns <length> {\
+            result: calc(var(--x) + var(--by));\
+         }\
+         @function --use(--x <length>: 8px, --y: var(--x)) { --x: 11px; result: var(--y); }\
+         div { width: --add(--add(30px), red); height: --use(); }",
+    );
+    let div = style_of(&doc, &tree, "div");
+    assert_eq!(div.width, Length::Px(34.0));
+    assert_eq!(div.height, Length::Px(8.0));
+}
+
+#[test]
 fn unknown_custom_function_is_invalid_at_computed_value_time() {
     assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
 }

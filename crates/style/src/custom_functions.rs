@@ -1,8 +1,10 @@
-//! Evaluation of parameterless CSS custom functions. A call has two
+//! Evaluation of CSS custom functions. A call has two
 //! independent contexts: its lexical tree scope and its styled element.
 
 use super::{substitute_value, MatchCtx, Matched, ScopeIndex, Vars};
+use crate::values::{parse_color_component, parse_length, LengthValue, Lin};
 use rabbithole_css::container::{self, StyleSource};
+use rabbithole_css::function::{arguments, trim, unbrace, wide_keyword, Syntax};
 use rabbithole_css::{FunctionRule, FunctionStatement, MatchState, MediaEnv, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::cell::Cell;
@@ -79,6 +81,7 @@ impl<'a> FunctionSite<'a> {
             declarations,
             active: None,
             locals: None,
+            defaults: None,
             pseudo,
         }
     }
@@ -112,6 +115,7 @@ struct Call<'a> {
     rule: &'a FunctionRule,
     scope: Option<NodeId>,
     values: HashMap<&'a str, &'a [Token]>,
+    arguments: Vec<Option<Vec<Token>>>,
     caller: Option<&'a Call<'a>>,
     parent: Option<&'a Call<'a>>,
 }
@@ -123,6 +127,9 @@ pub(super) struct FunctionEvaluation<'a> {
     declarations: &'a [Matched<'a>],
     active: Option<&'a Call<'a>>,
     locals: Option<&'a Call<'a>>,
+    /// Defaults can read other arguments but not descriptors of their own
+    /// call. The same frame becomes visible again when evaluating result.
+    defaults: Option<&'a Call<'a>>,
     pseudo: bool,
 }
 
@@ -134,20 +141,28 @@ impl<'a> FunctionEvaluation<'a> {
         Some(())
     }
 
-    pub(super) fn variable(self, name: &str, vars: &'a Vars) -> Option<(&'a [Token], Self)> {
+    pub(super) fn variable(self, name: &str, vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
         let mut current = self.locals;
         while let Some(frame) = current {
             current = frame.parent;
-            if let Some(value) = frame.values.get(name) {
-                if let [Token::Ident(keyword)] = *value {
-                    if keyword.eq_ignore_ascii_case("inherit") {
-                        continue;
-                    }
-                    if matches!(keyword.to_ascii_lowercase().as_str(), "initial" | "unset" | "revert" | "revert-layer") {
-                        return None;
+            let parameter = frame.rule.signature.parameters.iter().position(|p| p.name == name);
+            if self.defaults.is_none_or(|defaults| !std::ptr::eq(defaults, frame)) {
+                if let Some(value) = frame.values.get(name) {
+                    let scoped = Self { scope: frame.scope, locals: Some(frame), ..self };
+                    let value = substitute_value(value, vars, depth + 1, Some(scoped))?;
+                    match wide_keyword(&value) {
+                        Some("inherit") => continue,
+                        Some("initial") => return scoped.parameter(frame, parameter?, vars, depth),
+                        Some(_) => return None,
+                        None => return match parameter {
+                            Some(index) => compute_value(&frame.rule.signature.parameters[index].syntax, value),
+                            None => Some(value),
+                        },
                     }
                 }
-                return Some((value, Self { scope: frame.scope, locals: Some(frame), ..self }));
+            }
+            if let Some(index) = parameter {
+                return self.parameter(frame, index, vars, depth);
             }
         }
         let value = vars.get(name)?;
@@ -156,10 +171,23 @@ impl<'a> FunctionEvaluation<'a> {
             .rev()
             .find(|m| m.decl.name == name)
             .map_or(self.scope, |m| self.site.scope(m.tree));
-        Some((value, Self { scope, locals: None, ..self }))
+        substitute_value(value, vars, depth + 1, Some(Self { scope, locals: None, ..self }))
     }
 
-    pub(super) fn call(self, name: &str, vars: &Vars, depth: u32) -> Option<Vec<Token>> {
+    fn parameter(self, frame: &'a Call<'a>, index: usize, vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
+        if let Some(value) = &frame.arguments[index] {
+            return Some(value.clone());
+        }
+        let param = &frame.rule.signature.parameters[index];
+        let defaults = Self { scope: frame.scope, locals: Some(frame), defaults: Some(frame), ..self };
+        let value = substitute_value(unbrace(trim(param.default.as_deref()?)), vars, depth + 1, Some(defaults))?;
+        if wide_keyword(&value).is_some() {
+            return None;
+        }
+        compute_value(&param.syntax, value)
+    }
+
+    pub(super) fn call(self, name: &str, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
         let (scope, rule) = self.site.find(self.scope, name)?;
         let mut current = self.active;
         while let Some(frame) = current {
@@ -168,11 +196,52 @@ impl<'a> FunctionEvaluation<'a> {
             }
             current = frame.caller;
         }
+        let args = arguments(args);
+        let parameters = &rule.signature.parameters;
+        if args.len() > parameters.len() || args.iter().any(|arg| arg.is_empty()) || parameters[args.len()..].iter().any(|p| p.default.is_none()) {
+            return None;
+        }
+        // Arguments are evaluated in the calling frame. A failure is an
+        // invalid argument binding, which the callee can default or fall back from.
+        let arguments = parameters.iter().enumerate().map(|(index, param)| {
+            let value = substitute_value(unbrace(args.get(index)?), vars, depth + 1, Some(self))?;
+            compute_value(&param.syntax, value)
+        }).collect();
         let mut values = HashMap::new();
         self.site.collect(&rule.body, &mut values, self.pseudo);
         let result = *values.get("result")?;
-        let frame = Call { rule, scope, values, caller: self.active, parent: self.locals };
+        let frame = Call { rule, scope, values, arguments, caller: self.active, parent: self.locals };
         let next = FunctionEvaluation { scope, active: Some(&frame), locals: Some(&frame), ..self };
-        substitute_value(result, vars, depth + 1, Some(next))
+        let result = substitute_value(result, vars, depth + 1, Some(next))?;
+        compute_value(&rule.signature.returns, result)
     }
+}
+
+fn compute_value(syntax: &Syntax, mut value: Vec<Token>) -> Option<Vec<Token>> {
+    if !syntax.matches(&value) {
+        return None;
+    }
+    let tokens = trim(&value);
+    match syntax.single_type() {
+        Some("color") => { parse_color_component(tokens)?; }
+        Some("length" | "length-percentage" | "number" | "integer" | "percentage") if matches!(tokens.first(), Some(Token::Function(_))) => {
+            let length = parse_length(tokens)?;
+            match length {
+                LengthValue::Px(px) => value = vec![Token::Dimension(px, "px".into())],
+                LengthValue::Calc(lin) if lin.is_number && matches!(syntax.single_type(), Some("number" | "integer")) => {
+                    let number = if syntax.single_type() == Some("integer") { (lin.num + 0.5).floor() } else { lin.num };
+                    value = vec![Token::Number(number)];
+                }
+                LengthValue::Calc(lin) if pure_pixels(&lin) => value = vec![Token::Dimension(lin.px, "px".into())],
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Some(value)
+}
+
+fn pure_pixels(lin: &Lin) -> bool {
+    !lin.is_number && [lin.em, lin.rem, lin.percent, lin.vw, lin.vh, lin.vmin, lin.vmax, lin.ch, lin.ex, lin.ic, lin.lh]
+        .into_iter().all(|part| part == 0.0)
 }
