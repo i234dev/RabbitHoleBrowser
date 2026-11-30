@@ -1112,6 +1112,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "opacity" => format!("{}", s.opacity),
         "color" => s.color_components.as_ref().map_or_else(|| color_css(s.color), |c| c.to_css()),
         "background-color" => s.background_color_components.as_ref().map_or_else(|| color_css(s.background_color), |c| c.to_css()),
+        "border-color" => {
+            let colors = [s.border_color.top, s.border_color.right, s.border_color.bottom, s.border_color.left];
+            let count = if colors[1] != colors[3] { 4 }
+                else if colors[0] != colors[2] { 3 }
+                else if colors[0] != colors[1] { 2 }
+                else { 1 };
+            colors[..count].iter().copied().map(color_css).collect::<Vec<_>>().join(" ")
+        }
         "border-top-color" => color_css(s.border_color.top),
         "border-right-color" => color_css(s.border_color.right),
         "border-bottom-color" => color_css(s.border_color.bottom),

@@ -296,6 +296,27 @@ fn commit_styles_of_new_elements_and_finished_effects() {
 }
 
 #[test]
+fn committing_animated_border_color_delivers_the_inline_style_reaction() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html><body><script>
+        const trace = [];
+        class XAnimated extends HTMLElement {
+            static observedAttributes = ['style'];
+            attributeChangedCallback(name, old, value) { trace.push(`${name}:${old}:${value}`); }
+        }
+        customElements.define('x-animated-test', XAnimated);
+        const el = document.body.appendChild(document.createElement('x-animated-test'));
+        const animation = el.animate([{borderColor: 'blue'}], {duration: 100, fill: 'both'});
+        animation.finish();
+        animation.commitStyles();
+        animation.cancel();
+        console.log(getComputedStyle(el).borderTopColor, getComputedStyle(el).borderColor);
+        console.log(trace.join('|'));
+    </script>"#);
+    assert_eq!(logs(&mut p), ["rgb(0, 0, 255) rgb(0, 0, 255)", "style:null:border-color: rgb(0, 0, 255);"]);
+}
+
+#[test]
 fn css_animations_set_by_scripts_are_listed() {
     let mut e = engine();
     let mut p = load(
