@@ -260,6 +260,8 @@ impl MediaAlternative {
             MediaFeature::MaxHeight(h) => env.height <= *h,
             MediaFeature::Other(name, value) if is_numeric_feature(name) => numeric_feature(name, value),
             MediaFeature::Other(name, value) => match (name.as_str(), value.as_str()) {
+                ("width", "") => env.width > 0.0,
+                ("height", "") => env.height > 0.0,
                 ("orientation", "landscape") => env.width >= env.height,
                 ("orientation", "portrait") => env.width < env.height,
                 ("prefers-color-scheme", "light") => true,
@@ -1262,13 +1264,10 @@ fn parse_media_feature_folded(inner: &[&Token]) -> MediaFeature {
                 ("max-width", Some(Token::Dimension(v, u))) => MediaFeature::MaxWidth(to_px(*v, u)),
                 ("min-height", Some(Token::Dimension(v, u))) => MediaFeature::MinHeight(to_px(*v, u)),
                 ("max-height", Some(Token::Dimension(v, u))) => MediaFeature::MaxHeight(to_px(*v, u)),
-                ("min-width" | "max-width" | "min-height" | "max-height", Some(Token::Number(v))) if *v == 0.0 => {
-                    if name.starts_with("min") {
-                        MediaFeature::MinWidth(0.0)
-                    } else {
-                        MediaFeature::MaxWidth(0.0)
-                    }
-                }
+                ("min-width", Some(Token::Number(v))) if *v == 0.0 => MediaFeature::MinWidth(0.0),
+                ("max-width", Some(Token::Number(v))) if *v == 0.0 => MediaFeature::MaxWidth(0.0),
+                ("min-height", Some(Token::Number(v))) if *v == 0.0 => MediaFeature::MinHeight(0.0),
+                ("max-height", Some(Token::Number(v))) if *v == 0.0 => MediaFeature::MaxHeight(0.0),
                 (_, Some(Token::Ident(v))) => MediaFeature::Other(name, v.to_ascii_lowercase()),
                 (_, Some(Token::Number(v))) => MediaFeature::Other(name, format!("{v}")),
                 (_, Some(Token::Dimension(v, u))) => MediaFeature::Other(name, format!("{v}{u}")),
@@ -1283,11 +1282,12 @@ fn parse_media_feature_folded(inner: &[&Token]) -> MediaFeature {
                 inclusive = true;
                 k += 1;
             }
-            let (v, u) = match inner.get(k) {
-                Some(Token::Dimension(v, u)) => (*v, u.as_str()),
+            let px = match inner.get(k) {
+                Some(Token::Dimension(v, u)) => to_px(*v, u),
+                Some(Token::Number(v)) if *v == 0.0 => 0.0,
                 _ => return MediaFeature::Unknown,
             };
-            let px = to_px(v, u) + if inclusive { 0.0 } else if *c == '>' { 0.01 } else { -0.01 };
+            let px = px + if inclusive { 0.0 } else if *c == '>' { 0.01 } else { -0.01 };
             match (name.as_str(), c) {
                 ("width", '>') => MediaFeature::MinWidth(px),
                 ("width", '<') => MediaFeature::MaxWidth(px),
@@ -1385,6 +1385,17 @@ mod tests {
         let doc = rabbithole_html::parse("<div class=parent><span></span></div><span></span>");
         assert!(matches(&rules[1].selectors[0], &doc, doc.find_element("span").unwrap()));
         assert!(matches(&rules[3].selectors[0], &doc, doc.find_element("div").unwrap()));
+    }
+
+    #[test]
+    fn media_dimensions_accept_boolean_ranges_and_unitless_zero() {
+        let env = MediaEnv { width: 100., height: 0., screen: true, scripting: true };
+        let matches = |s| parse_media_query(s).evaluate(&env);
+        assert!(matches("(width)"));
+        assert!(!matches("(height)"));
+        assert!(matches("(width >= 0)"));
+        assert!(matches("(max-height: 0)"));
+        assert!(!matches("(width >= 1)"));
     }
 
     #[test]

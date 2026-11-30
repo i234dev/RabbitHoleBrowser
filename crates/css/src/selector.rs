@@ -1465,9 +1465,11 @@ fn element_parent(doc: &Document, node: NodeId) -> Option<(NodeId, bool)> {
 }
 
 fn compound_is_host(c: &Compound) -> bool {
+    let has_host = |list: &[Selector]| list.iter().any(|s| s.compounds.len() == 1 && s.pseudo_element.is_none() && compound_is_host(&s.compounds[0]));
     c.pseudos.iter().any(|p| match p {
         Pseudo::Host(_) | Pseudo::HostContext(_) => true,
-        Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Not(l) => l.iter().any(|s| s.compounds.len() == 1 && compound_is_host(&s.compounds[0])),
+        Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Not(l) => has_host(l),
+        Pseudo::Nesting(l) => has_host(l),
         _ => false,
     })
 }
@@ -1512,6 +1514,7 @@ fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state
     }
     let mut hostish = false;
     let mut ok = true;
+    let match_one = |list: &'s [Selector]| list.iter().filter_map(|s| featureless_selector(s, doc, host, state, matcher)).max();
     for p in &c.pseudos {
         match p {
             Pseudo::Host(list) => {
@@ -1523,13 +1526,11 @@ fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state
                 ok &= host_context_matches(list, doc, host, matcher);
             }
             Pseudo::Is(list) | Pseudo::Where(list) => {
-                let rs: Vec<Option<bool>> = list.iter().map(|s| featureless_selector(s, doc, host, state, matcher)).collect();
-                if rs.contains(&Some(true)) {
-                } else if rs.contains(&Some(false)) {
-                    ok = false;
-                } else {
-                    return None;
-                }
+                ok &= match_one(list)?;
+                hostish = true;
+            }
+            Pseudo::Nesting(list) => {
+                ok &= match_one(list)?;
                 hostish = true;
             }
             Pseudo::Not(list) => {
@@ -1582,6 +1583,11 @@ pub fn matches_slotted(sel: &Selector, doc: &Document, node: NodeId, slot: NodeI
 /// compound)?
 pub fn is_host_selector(sel: &Selector) -> bool {
     sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_))))
+}
+
+/// A logical or nesting selector can have both host and ordinary branches.
+pub fn may_match_host(sel: &Selector) -> bool {
+    sel.compounds.len() == 1 && compound_is_host(&sel.compounds[0])
 }
 
 /// Does a `:host` rule of `host`'s shadow tree (see [`is_host_selector`])
@@ -1927,8 +1933,9 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 _ => false,
             },
             Pseudo::Visited => !matcher.unvisited.get() && matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some() && state.visited.contains(&node),
-            Pseudo::Host(list) => doc.shadow_root(node).is_some() && (list.is_empty() || list.iter().any(|s| matcher.matches(s, node))),
-            Pseudo::HostContext(list) => doc.shadow_root(node).is_some() && host_context_matches(list, doc, node, matcher),
+            // Only the featureless host of the stylesheet's shadow tree
+            // matches these, never an ordinary candidate in that tree.
+            Pseudo::Host(_) | Pseudo::HostContext(_) => false,
             Pseudo::Slotted(_) => false,
             Pseudo::Part(_) => matcher.part_host.get(),
             Pseudo::Defined => doc.is_defined(node),
@@ -2273,6 +2280,23 @@ mod tests {
         assert!(m(":host .t") && m(":host > .t") && m(":is(:host, aside) .t") && m(":not(:not(:host)) .t"));
         assert!(!m("div:host .t") && !m(":not(aside) .t") && !m(":not(.foo:host) .t") && !m(":is(:host.host) .t"));
         assert!(!m("body :host .t") && !m(":not(:host > .foo) .t"));
+    }
+
+    #[test]
+    fn nesting_preserves_featureless_shadow_host_matching() {
+        let mut doc = rabbithole_html::parse("<div id=host></div>");
+        let host = doc.element_by_id("host").unwrap();
+        let root = doc.attach_shadow(host);
+        let child = doc.create_element("div", vec![("class".into(), "nested".into())]);
+        doc.append_child(root, child);
+        let sheet = crate::parse_stylesheet(":host { .nested { color: green } &::before { content: '' } }");
+        let env = crate::MediaEnv { width: 100., height: 100., screen: true, scripting: true };
+        let mut rules = Vec::new();
+        sheet.active_rules(&env, &mut rules);
+        assert!(matches(&rules[0].selectors[0], &doc, child));
+        let pseudo = &rules[1].selectors[0];
+        assert!(may_match_host(pseudo));
+        assert!(matches_host_rule(pseudo, &doc, host, &MatchState::default()));
     }
 
     #[test]
