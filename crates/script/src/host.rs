@@ -730,6 +730,23 @@ fn clear_frame_caches(st: &mut HostState, dead: impl Fn(u32) -> bool) {
     st.inline_handlers.retain(|(node, _), _| !dead(node.doc));
 }
 
+/// Keep the bridge document alive for a DOM object holding a reference
+/// to one of its nodes. This link does not root the referring object.
+pub(crate) fn hold_frame_roots(realm: &mut Realm, doc: u32, object: ObjectId) {
+    if is_bridged_doc(doc) {
+        set_frame_roots_edge(realm, doc, object);
+    }
+}
+
+fn set_frame_roots_edge(realm: &mut Realm, doc: u32, object: ObjectId) -> Option<ObjectId> {
+    let _root = realm.root_object(object);
+    let array = frame_roots(realm, doc);
+    let key = state().borrow().frame_roots_key;
+    let value = array.map(Value::Object).unwrap_or(Value::Null);
+    realm.define_property(object, rabbithole_js::PropertyKey::Symbol(key), value, 0);
+    array
+}
+
 /// Associate a cached node or collection with its document's JS roots.
 pub(crate) fn root_frame_wrapper(realm: &mut Realm, doc: u32, wrapper: ObjectId) {
     if !is_bridged_doc(doc) {
@@ -737,11 +754,10 @@ pub(crate) fn root_frame_wrapper(realm: &mut Realm, doc: u32, wrapper: ObjectId)
         return;
     }
     let _root = realm.root_object(wrapper);
-    let Some(array) = frame_roots(realm, doc) else { return };
-    let key = state().borrow().frame_roots_key;
     let object = host_obj(realm, &Value::Object(wrapper)).unwrap_or(wrapper);
-    realm.define_property(object, rabbithole_js::PropertyKey::Symbol(key), Value::Object(array), 0);
-    add_root(realm, array, &Value::Object(wrapper));
+    if let Some(array) = set_frame_roots_edge(realm, doc, object) {
+        add_root(realm, array, &Value::Object(wrapper));
+    }
 }
 
 /// An adopted node's wrapper and handlers follow it to the target
@@ -756,9 +772,8 @@ pub(crate) fn move_frame_roots(realm: &mut Realm, from: NodeRef, to: NodeRef, wr
         if let Some(array) = old_roots {
             remove_root(realm, array, &Value::Object(wrapper));
             if !is_bridged_doc(to.doc) {
-                let key = state().borrow().frame_roots_key;
                 let target = host_obj(realm, &Value::Object(wrapper)).unwrap_or(wrapper);
-                realm.define_property(target, rabbithole_js::PropertyKey::Symbol(key), Value::Null, 0);
+                set_frame_roots_edge(realm, to.doc, target);
             }
         } else if let Some(index) = realm.extra_roots.iter().rposition(|value| value.as_object() == Some(wrapper)) {
             realm.extra_roots.swap_remove(index);
@@ -767,6 +782,12 @@ pub(crate) fn move_frame_roots(realm: &mut Realm, from: NodeRef, to: NodeRef, wr
     for handler in handlers {
         root_listener(realm, TargetKey::Node(to), handler);
         unroot_listener(realm, TargetKey::Node(from), handler);
+    }
+}
+
+pub(crate) fn move_frame_reference(realm: &mut Realm, object: ObjectId, from: u32, to: u32) {
+    if is_bridged_doc(from) || is_bridged_doc(to) {
+        set_frame_roots_edge(realm, to, object);
     }
 }
 
@@ -945,13 +966,7 @@ pub(crate) fn frame_document_identity(doc: u32) -> Option<rabbithole_dom::Docume
 /// Attach a node of the running realm to an object.
 pub(crate) fn hold_node(realm: &mut Realm, obj: ObjectId, node: NodeRef) {
     realm.set_host_data(obj, Box::new(HeldNode::new(node)));
-    if is_bridged_doc(node.doc) {
-        let _root = realm.root_object(obj);
-        if let Some(array) = frame_roots(realm, node.doc) {
-            let key = state().borrow().frame_roots_key;
-            realm.define_property(obj, rabbithole_js::PropertyKey::Symbol(key), Value::Object(array), 0);
-        }
-    }
+    hold_frame_roots(realm, node.doc, obj);
 }
 
 /// The node of a wrapper (or node holder) `id`, as a node of the running

@@ -510,6 +510,7 @@ pub(crate) fn token_list(realm: &mut Realm, wrapper: ObjectId, n: NodeRef, attr:
     // DOMTokenList supports indexed properties: `list[i]` is the i-th
     // token of the current attribute value (read-only, live).
     realm.set_indexed_host_data(o, Box::new(TokenList { attribute: TokenListRef { node: n, attr }, cache: RefCell::new(None) }));
+    hold_frame_roots(realm, n.doc, o);
     realm.set_class_name(o, "DOMTokenList");
     set_hidden(realm, wrapper, &key, Value::Object(o));
     Value::Object(o)
@@ -523,6 +524,7 @@ pub(crate) fn repoint_token_lists(realm: &mut Realm, wrapper: ObjectId, from: No
         if list.attribute.node == from {
             list.attribute.node = to;
             *list.cache.get_mut() = None;
+            move_frame_reference(realm, object, from.doc, to.doc);
         }
     }
 }
