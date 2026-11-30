@@ -138,7 +138,17 @@
   }
   N.listenIdb((connection, oldVersion, newVersion) => {
     const db = connections.get(connection);
-    if (db && !db[S].closed) db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion }));
+    if (!db) return;
+    if (oldVersion === null) {
+      const st = db[S];
+      st.closed = true;
+      st.forcedClose = true;
+      dbs.delete(st.name);
+      for (const tx of st.txs) abortTx(tx, err('AbortError', 'The origin’s IndexedDB data was cleared.'));
+      closeConnectionIfIdle(db);
+    } else if (!db[S].closed) {
+      db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion }));
+    }
   });
   const deepCopy = (v) => g.structuredClone(v);
   function lowerBoundIdx(list, key, field = 'key') {
@@ -274,6 +284,10 @@
     if (st.finished) return;
     const db = st.db[S];
     const records = N.idb('startTx', stringify(db.name), st.ticket);
+    if (records === undefined) {
+      abortTx(tx, err('AbortError', 'The IndexedDB transaction was cancelled.'));
+      return;
+    }
     if (records === null) {
       setTimeout(() => startTransaction(tx), 4);
       return;
@@ -440,6 +454,7 @@
     const st = db[S];
     if (!st.closed || st.txs.size || !connections.delete(st.connection)) return;
     N.idb('close', stringify(st.name), st.connection);
+    if (st.forcedClose) task(() => N.dispatchIdbEvent(db, new Event('close')));
   }
 
   // ------------------------------------------------------------ factory
@@ -495,6 +510,9 @@
         return;
       case 'storageError':
         fail(req, err('UnknownError', reply[1]));
+        return;
+      case 'cancelled':
+        fail(req, err('AbortError', 'The IndexedDB request was cancelled.'));
         return;
       case 'deleted':
         dbs.delete(name);
