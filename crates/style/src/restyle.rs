@@ -199,7 +199,7 @@ struct InvalidationMap {
     has_has: bool,
     /// Tags, classes, ids and attribute names in `:has()` arguments: an
     /// inserted or removed subtree with none of them cannot change what a
-    /// `:has()` matches (unless `has_any`).
+    /// `:has()` matches (unless `has_any` or it changes an adjacency).
     /// (Indexed by kind: tags, ids, classes, attribute names.)
     has_features: [HashSet<String>; 4],
     /// Some compound in a `:has()` argument matches without any of those
@@ -216,6 +216,9 @@ struct InvalidationMap {
     /// Some `:has()` argument starts with `+` or `~`: preceding siblings of
     /// a changed element's ancestors are possible subjects.
     has_sib: bool,
+    /// A `+` in a `:has()` argument can flip even when the changed child
+    /// has none of the argument's features.
+    has_adjacent: bool,
     /// Features of the compounds carrying `:has()` (its possible subjects);
     /// `has_subjects_all` when some has none.
     has_subjects: Vec<Feature>,
@@ -395,9 +398,13 @@ impl InvalidationMap {
             } else {
                 own
             };
-            if i > 0 && matches!(sel.combinators[i - 1], Combinator::NextSibling | Combinator::SubsequentSibling) {
-                self.sibling_follow |= rel;
-                self.structural.add(rel, self.subject.as_ref());
+            if i > 0 {
+                let before = sel.combinators[i - 1];
+                if matches!(before, Combinator::NextSibling | Combinator::SubsequentSibling) {
+                    self.sibling_follow |= rel;
+                    self.structural.add(rel, self.subject.as_ref());
+                    self.has_adjacent |= in_has && before == Combinator::NextSibling;
+                }
             }
             self.add_compound(c, rel, in_has, if i == last { same } else { &[] });
         }
@@ -554,6 +561,7 @@ impl InvalidationMap {
                     self.has_outer |= rel;
                     let side = list.iter().any(|(comb, _)| matches!(comb, Combinator::NextSibling | Combinator::SubsequentSibling));
                     self.has_sib |= side;
+                    self.has_adjacent |= list.iter().any(|(comb, _)| *comb == Combinator::NextSibling);
                     if rel & !R_SELF != 0 && !in_has {
                         // The compound without its `:has()` (and without a
                         // pseudo-element, which the subject check ignores).
@@ -1681,9 +1689,11 @@ impl StyleEngine {
                     if !doc.is_connected(parent) {
                         continue;
                     }
-                    if inval.has_has && !has_done.contains(&parent) && inval.may_affect_has(doc, child) {
-                        // The inserted/removed subtree may satisfy or stop
-                        // satisfying a `:has()` of the parent chain.
+                    if inval.has_has && !has_done.contains(&parent)
+                        && ((inval.has_adjacent && doc.element(child).is_some()) || inval.may_affect_has(doc, child))
+                    {
+                        // A new or removed child can match an argument itself,
+                        // or change which existing elements are adjacent.
                         has_done.insert(parent);
                         m.has_scope(parent);
                         m.children(parent, R_SELF, None, &mut scoped);

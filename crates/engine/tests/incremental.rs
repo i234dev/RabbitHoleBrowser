@@ -460,6 +460,30 @@ fn has_arguments_matching_outside_the_subject() {
     let _ = a;
 }
 
+#[test]
+fn has_adjacency_tracks_insertions_without_matching_features() {
+    let (engine, mut page) = load(r#"<!doctype html><style>
+        .scope:has(.leaf:is(.left + .right .leaf)) { color: green }
+        .subject:has(+ .match) .label { color: blue }
+        </style>
+        <section id="scope" class="scope"><div class="left"></div>
+          <div id="right" class="right"><span class="leaf">leaf</span></div>
+        </section>
+        <section id="siblings"><div class="subject"><span class="label">label</span></div>
+          <div id="match" class="match"></div>
+        </section>"#);
+    let before = page.incr.stats.style_full;
+    for (parent, after) in [("scope", "right"), ("siblings", "match")] {
+        let (parent, after) = (id(&page, parent), id(&page, after));
+        let separator = page.doc.create_element("i", Vec::new());
+        page.doc.insert_before(parent, separator, Some(after));
+        check(&engine, &mut page, "unmatching insertion breaks :has() adjacency");
+        page.doc.detach(separator);
+        check(&engine, &mut page, "unmatching removal restores :has() adjacency");
+    }
+    assert_eq!(page.incr.stats.style_full, before);
+}
+
 /// Random DOM mutations against a stylesheet exercising every
 /// invalidation path; after each step the incremental result must equal
 /// a full recomputation.
