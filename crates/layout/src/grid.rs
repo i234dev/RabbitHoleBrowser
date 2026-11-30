@@ -1492,11 +1492,18 @@ impl<'a> Layouter<'a> {
             let (py0, py1) = (content_y - pad.top, content_y + content_h + pad.bottom);
             // A line's position as a start edge (after any gutter before it)
             // or as an end edge (before the gutter after the previous track).
-            let line_x = |pos: &[f32], tracks: &[Track], i: i32, end: bool| -> f32 {
+            let line = |pos: &[f32], list: &TrackList, extent: f32, i: i32, end: bool| -> f32 {
+                let tracks = &list.tracks;
                 if tracks.is_empty() {
                     return 0.0;
                 }
                 let i = i.clamp(0, tracks.len() as i32) as usize;
+                // A subgrid's outer lines are at its content edges. The
+                // track offsets retain the parent's geometry for alignment.
+                if list.inherited.is_some() {
+                    if i == 0 { return 0.0; }
+                    if i == tracks.len() { return extent; }
+                }
                 if (end && i > 0) || i == tracks.len() {
                     pos[i - 1] + tracks[i - 1].base
                 } else {
@@ -1545,14 +1552,14 @@ impl<'a> Layouter<'a> {
                     return None;
                 }
                 let (x0, x1) = if mirror {
-                    let x = |l, end| content_x + cbw - line_x(&col_pos, &cols.tracks, l, end);
+                    let x = |l, end| content_x + cbw - line(&col_pos, &cols, cbw, l, end);
                     (c1.map(|l| x(l, true)).unwrap_or(px0), c0.map(|l| x(l, false)).unwrap_or(px1))
                 } else {
-                    let x = |l, end| content_x + line_x(&col_pos, &cols.tracks, l, end);
+                    let x = |l, end| content_x + line(&col_pos, &cols, cbw, l, end);
                     (c0.map(|l| x(l, false)).unwrap_or(px0), c1.map(|l| x(l, true)).unwrap_or(px1))
                 };
-                let y0 = r0.map(|l| content_y + line_x(&row_pos, &rows.tracks, l, false)).unwrap_or(py0);
-                let y1 = r1.map(|l| content_y + line_x(&row_pos, &rows.tracks, l, true)).unwrap_or(py1);
+                let y0 = r0.map(|l| content_y + line(&row_pos, &rows, content_h, l, false)).unwrap_or(py0);
+                let y1 = r1.map(|l| content_y + line(&row_pos, &rows, content_h, l, true)).unwrap_or(py1);
                 Some(Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)))
             };
             for c in b.children.iter_mut() {
