@@ -134,7 +134,14 @@
       const data = g.structuredClone(message);
       for (const c of channels) {
         if (c === this || c[S].closed || c[S].name !== this[S].name) continue;
-        task(() => { if (!c[S].closed) c.dispatchEvent(new g.MessageEvent('message', { data: g.structuredClone(data), origin: origin() })); });
+        task(() => {
+          if (c[S].closed) return;
+          const event = new g.MessageEvent('message', { data: g.structuredClone(data), origin: origin() });
+          // MessageEventInit defaults undefined to null. The broadcast
+          // algorithm initializes data with the deserialized value itself.
+          if (data === undefined) Object.defineProperty(event, 'data', { value: data, configurable: true, enumerable: true });
+          c.dispatchEvent(event);
+        });
       }
     }
     close() { this[S].closed = true; channels.delete(this); }
