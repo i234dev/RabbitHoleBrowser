@@ -380,8 +380,8 @@ fn popover_backdrop_lets_pointer_releases_reach_a_disabled_invoker() {
     );
     eval(&engine, &mut page, r#"
         var invoker = document.querySelector('#invoker'), panel = document.querySelector('#panel');
-        var closed = 0, activations = 0;
-        panel.addEventListener('beforetoggle', e => { if (e.newState === 'closed') closed++; });
+        var popoverCloseCount = 0, activations = 0;
+        panel.addEventListener('beforetoggle', e => { if (e.newState === 'closed') popoverCloseCount++; });
         panel.addEventListener('command', () => activations++);
         invoker.addEventListener('click', () => activations++);
         panel.showPopover();
@@ -391,7 +391,7 @@ fn popover_backdrop_lets_pointer_releases_reach_a_disabled_invoker() {
     engine.pointer_down(&mut page, 30.0, 20.0, 0, Default::default());
     assert_eq!(eval(&engine, &mut page, "panel.matches(':popover-open')"), "true");
     engine.pointer_up(&mut page, 30.0, 20.0, 0, Default::default());
-    assert_eq!(eval(&engine, &mut page, "[panel.matches(':popover-open'),closed,activations].join()"), "false,1,0");
+    assert_eq!(eval(&engine, &mut page, "[panel.matches(':popover-open'),popoverCloseCount,activations].join()"), "false,1,0");
 }
 
 #[test]
