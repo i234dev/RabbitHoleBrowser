@@ -67,3 +67,24 @@ The signed functional candidate APK from `7cb2bad8` reported version 0.2.57,
 passed 40 browser fixture checks on the handset, accepted touch navigation
 and scrolling, and reopened from a fresh process. Its SHA-256 was
 `30a1a0dda2de795753eae541551f8de680a618f1e38d641edf76386d0d9cbd59`.
+
+## Integrated conformance on 30 November
+
+The 0.2.57 candidate `5ab2d9b44ca485d3d413f0991b49ca4332006b8e` ran
+from 00:21 to 00:35 Europe/Madrid on the Dell i7-12700H under WSL2 x86-64
+with Cargo profile `ci`. The recorded runs used eight workers for test262
+and WPT. Web Platform Tests used corpus `831baf28d226911e47b2454d69e0c9e7348dd4d1`.
+
+| Check | Result | Conditions |
+| --- | ---: | --- |
+| test262 | 46,060 / 46,064 in each mode | Corpus `2e58f87d8350ad51224617a041c6e041d52f8444`, interpreter and forced JIT at threshold zero. The 7,614 skipped and four failing cases matched the baseline. All 1,200 eligible Intl cases passed. |
+| WPT CSS reftests | 17,066 / 19,627 | Automatic mouse actions, any matching reference, zero regressions against the committed baseline. |
+| WPT DOM | 64,583 / 65,775 across 784 pages | Loopback HTTP, zero regressions against the committed baseline. |
+| html5lib | 1,945 / 1,945 | 1,939 parser cases and six with script execution. |
+| WebAssembly spec | 66,757 / 66,757 | Corpus `92a3d806c7d70f5b63f125e6155b8d76304509f1`, `spec_full`. |
+
+The targeted WPT replay covered ten directories across DOM, shadow DOM,
+custom elements, Trusted Types, selectors, CSS functions, editing, script,
+iframes and images. The comparisons reported zero regressions against the
+committed baseline. The 38,226-page WPT total remains the historical
+[0.2.56 full run](wpt-2026-11-29-v0.2.56.md).

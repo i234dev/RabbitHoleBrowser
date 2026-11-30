@@ -55,7 +55,7 @@ pub const HOME_HTML: &str = concat!(
 "#,
     include_str!(concat!(env!("OUT_DIR"), "/home-metrics.html")),
     r#"
-  <p class="measurement-note">The JavaScript JIT is on by default on x86-64 (Windows and Linux); macOS on Apple silicon uses the interpreter. Experimental WebGL and Service Worker features have focused tests; they are not full conformance scores.</p>
+  <p class="measurement-note">The JavaScript JIT is on by default in the Windows and Linux x86-64, macOS Apple silicon, and Android arm64 builds. Experimental WebGL and Service Worker features have focused tests.</p>
   <h2>Try a few pages</h2>
   <ul class="links">
     <li><a href="https://example.com/">example.com</a> &ndash; the classic</li>
