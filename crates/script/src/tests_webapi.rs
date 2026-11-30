@@ -1076,6 +1076,20 @@ fn input_event_data_transfer_is_a_branded_prototype_getter() {
 }
 
 #[test]
+fn document_all_keeps_live_named_and_indexed_access_with_legacy_falsiness() {
+    let out = logs_of("<html><body><p id=p></p><textarea id=textarea></textarea></body></html>", r#"
+        const all = document.all;
+        const { p, textarea } = all;
+        console.log(all === document.all, typeof all, all == null, !all,
+          p === document.getElementById('p'), textarea === document.getElementById('textarea'),
+          all[0] === document.documentElement, all.item(0) === all[0]);
+        p.id = 'paragraph';
+        console.log(all.p === undefined, all.paragraph === p, 'paragraph' in all, 'p' in all);
+    "#);
+    assert_eq!(out, ["true undefined true true true true true true", "true true true false"]);
+}
+
+#[test]
 fn platform_apis() {
     let out = logs_of(
         "<html><body><div id=d></div></body></html>",
