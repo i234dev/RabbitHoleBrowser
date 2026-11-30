@@ -130,6 +130,8 @@
   // index: { name, keyPath, unique, multiEntry, records: [{key, primaryKey}] }
   const dbs = new Map();
   const connections = new Map();
+  const transactions = new Map();
+  const connectionRequests = new Map();
   const deepCopy = (v) => g.structuredClone(v);
   function lowerBoundIdx(list, key, field = 'key') {
     let lo = 0, hi = list.length;
@@ -185,6 +187,10 @@
     queueMicrotask(step);
   }
   const listenerThrew = () => !!(N.listenersThrew && N.listenersThrew());
+  function dispatchRequest(req, event) {
+    const tx = req[S].transaction;
+    return tx ? N.dispatchIdbEvent(req, event, tx, tx[S].db) : req.dispatchEvent(event);
+  }
   function succeed(req, result) {
     const st = req[S];
     st.readyState = 'done'; st.result = result; st.error = null;
@@ -192,7 +198,7 @@
     if (tx) tx[S].active = true;
     listenerThrew();
     let threw = false;
-    try { req.dispatchEvent(new Event('success')); } catch (e) { threw = true; }
+    try { dispatchRequest(req, new Event('success')); } catch (e) { threw = true; }
     if (tx && (listenerThrew() || threw) && !tx[S].commitRequested) { tx[S].active = false; abortTx(tx, err('AbortError', 'An exception was thrown in an event handler.')); return; }
     if (tx) deactivateSoon(tx, () => checkCommit(tx));
   }
@@ -204,7 +210,7 @@
     const ev = new Event('error', { bubbles: true, cancelable: true });
     listenerThrew();
     let notPrevented = true, threw = false;
-    try { notPrevented = req.dispatchEvent(ev); } catch (x) { threw = true; }
+    try { notPrevented = dispatchRequest(req, ev); } catch (x) { threw = true; }
     if (tx) {
       if (listenerThrew() || threw) { tx[S].active = false; abortTx(tx, err('AbortError', 'An exception was thrown in an event handler.')); return; }
       if (notPrevented) { tx[S].active = false; abortTx(tx, e); } else deactivateSoon(tx, () => checkCommit(tx));
@@ -233,67 +239,132 @@
   tag(IDBTransaction, 'IDBTransaction');
   N.installHandlers(IDBTransaction.prototype, ['abort', 'complete', 'error']);
   function newTx(db, scope, mode, durability) {
-    const tx = make(IDBTransaction, { db, scope, mode, durability: durability || 'default', active: true, finished: false, committing: false, pending: 0, queue: [], storeObjs: new Map(), error: null, snapshot: null, commitRequested: false });
-    // Rollback snapshot.
-    const data = dbs.get(db[S].name);
-    tx[S].snapshot = mode === 'readonly' ? null : snapshotDb(data);
+    const tx = make(IDBTransaction, { db, scope, mode, durability: durability || 'default', active: true,
+      started: false, finished: false, committing: false, runningRequest: false, queue: [],
+      storeObjs: new Map(), error: null, data: null, commitRequested: false });
     db[S].txs.add(tx);
+    const name = db[S].name;
+    if (!transactions.has(name)) transactions.set(name, []);
+    transactions.get(name).push(tx);
     // Deactivate at the end of the current task; auto-commit when idle.
     task(() => { tx[S].active = false; checkCommit(tx); });
+    processTransactions(name);
     return tx;
   }
-  function snapshotDb(data) {
-    return { version: data.version, stores: new Map(Array.from(data.stores, ([n, s]) => [n, { name: s.name, keyPath: s.keyPath, autoIncrement: s.autoIncrement, gen: s.gen, records: s.records.slice(), indexes: new Map(Array.from(s.indexes, ([k, i]) => [k, Object.assign({}, i, { records: i.records.slice() })])) }])) };
+  function copyStores(data, scope) {
+    const stores = new Map();
+    for (const name of scope) {
+      const store = data.stores.get(name);
+      const indexes = new Map();
+      for (const [key, index] of store.indexes) indexes.set(key, { ...index, records: index.records.slice() });
+      stores.set(name, { ...store, records: store.records.slice(), indexes });
+    }
+    return stores;
+  }
+  function conflicts(earlier, later) {
+    if (earlier.mode === 'readonly' && later.mode === 'readonly') return false;
+    return earlier.scope.some(name => later.scope.includes(name));
+  }
+  function processTransactions(name) {
+    const queue = transactions.get(name);
+    if (!queue) return;
+    const previous = [];
+    const committed = dbs.get(name);
+    for (const tx of queue) {
+      const st = tx[S];
+      if (!st.started && !st.finished && !previous.some(earlier => conflicts(earlier, st))) {
+        st.data = st.mode === 'readonly' ? committed : { version: committed.version, stores: copyStores(committed, st.scope) };
+        st.started = true;
+        runNextRequest(tx);
+        checkCommit(tx);
+      }
+      previous.push(st);
+    }
   }
   function schedule(tx, req, op) {
+    tx[S].queue.push({ req, op });
+    runNextRequest(tx);
+  }
+  function runNextRequest(tx) {
     const st = tx[S];
-    st.pending++;
+    if (!st.started || st.finished || st.runningRequest || !st.queue.length) return;
+    st.runningRequest = true;
     task(() => {
-      st.pending--;
+      st.runningRequest = false;
       if (st.finished) return;
+      const { req, op } = st.queue.shift();
       let result;
-      try { result = op(); } catch (e) { fail(req, e instanceof g.DOMException ? e : err('DataError', String(e && e.message || e))); return; }
+      try { result = op(); }
+      catch (e) {
+        fail(req, e instanceof g.DOMException ? e : err('DataError', String(e && e.message || e)));
+        runNextRequest(tx);
+        return;
+      }
       succeed(req, result);
+      runNextRequest(tx);
     });
   }
   function checkCommit(tx) {
     const st = tx[S];
-    if (st.finished || st.active || st.pending > 0) return;
+    if (!st.started || st.finished || st.committing || st.active || st.queue.length) return;
     st.committing = true;
     task(() => {
-      if (st.finished || st.pending > 0) { st.committing = false; return; }
+      if (st.finished) return;
+      const name = st.db[S].name;
+      if (st.mode === 'versionchange') dbs.set(name, st.data);
+      else if (st.mode === 'readwrite') {
+        const stores = dbs.get(name).stores;
+        for (const [key, value] of st.data.stores) stores.set(key, value);
+      }
       st.finished = true;
-      st.db[S].txs.delete(tx);
-      tx.dispatchEvent(new Event('complete'));
+      N.dispatchIdbEvent(tx, new Event('complete'), st.db);
       const r = st.onFinish; if (r) r(true);
-      processQueue();
+      releaseTransaction(tx);
     });
   }
   function abortTx(tx, e) {
     const st = tx[S];
     if (st.finished) return;
     st.finished = true;
+    st.active = false;
     st.error = e;
-    if (st.snapshot) {
-      const data = dbs.get(st.db[S].name);
-      if (data) { data.stores = st.snapshot.stores; data.version = st.snapshot.version; }
-      if (st.mode === 'versionchange') st.db[S].version = st.snapshot.version;
-    }
-    st.db[S].txs.delete(tx);
+    if (st.mode === 'versionchange') st.db[S].version = dbs.get(st.db[S].name)?.version ?? 0;
     task(() => {
-      tx.dispatchEvent(new Event('abort', { bubbles: true }));
+      for (const { req } of st.queue.splice(0)) {
+        req[S].readyState = 'done';
+        req[S].result = undefined;
+        req[S].error = err('AbortError', 'The transaction was aborted.');
+        dispatchRequest(req, new Event('error', { bubbles: true, cancelable: true }));
+      }
+      N.dispatchIdbEvent(tx, new Event('abort', { bubbles: true }), st.db);
       const r = st.onFinish; if (r) r(false);
-      processQueue();
+      releaseTransaction(tx);
     });
   }
-  function processQueue() {}
+  function releaseTransaction(tx) {
+    const db = tx[S].db, name = db[S].name;
+    db[S].txs.delete(tx);
+    const queue = transactions.get(name);
+    if (queue) {
+      const index = queue.indexOf(tx);
+      if (index !== -1) queue.splice(index, 1);
+      if (!queue.length) transactions.delete(name);
+    }
+    closeConnectionIfIdle(db);
+    processTransactions(name);
+  }
 
   // ------------------------------------------------------------- database
   class IDBDatabase extends EventTarget {
     constructor() { super(); ILLEGAL(); }
     get name() { return this[S].name; }
     get version() { return this[S].version; }
-    get objectStoreNames() { const d = dbs.get(this[S].name); return g.__rhDOMStringList(d && !this[S].closed ? Array.from(d.stores.keys()).sort() : []); }
+    get objectStoreNames() {
+      const st = this[S];
+      const upgrade = st.upgradeTx?.[S];
+      const data = upgrade && !upgrade.finished ? upgrade.data : dbs.get(st.name);
+      return g.__rhDOMStringList(data ? Array.from(data.stores.keys()).sort() : []);
+    }
     transaction(names, mode = 'readonly', options = {}) {
       const st = this[S];
       if (st.closed) throw err('InvalidStateError', "Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.");
@@ -308,7 +379,7 @@
     createObjectStore(name, options = {}) {
       const tx = versionTx(this, 'createObjectStore');
       name = String(name);
-      const data = dbs.get(this[S].name);
+      const data = tx[S].data;
       if (data.stores.has(name)) throw err('ConstraintError', "Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.");
       const keyPath = options.keyPath === undefined || options.keyPath === null ? null : options.keyPath;
       if (keyPath !== null && !validPath(keyPath)) throw err('SyntaxError', "Failed to execute 'createObjectStore' on 'IDBDatabase': The keyPath option is not a valid key path.");
@@ -319,12 +390,13 @@
     }
     deleteObjectStore(name) {
       const tx = versionTx(this, 'deleteObjectStore');
-      const data = dbs.get(this[S].name);
-      if (!data.stores.delete(String(name))) throw err('NotFoundError', "Failed to execute 'deleteObjectStore' on 'IDBDatabase': The specified object store was not found.");
+      const data = tx[S].data;
+      name = String(name);
+      if (!data.stores.delete(name)) throw err('NotFoundError', "Failed to execute 'deleteObjectStore' on 'IDBDatabase': The specified object store was not found.");
       tx[S].scope = tx[S].scope.filter((n) => n !== name);
       tx[S].storeObjs.delete(name);
     }
-    close() { this[S].closed = true; const set = connections.get(this[S].name); if (set) set.delete(this); }
+    close() { this[S].closed = true; closeConnectionIfIdle(this); }
   }
   tag(IDBDatabase, 'IDBDatabase');
   N.installHandlers(IDBDatabase.prototype, ['abort', 'close', 'error', 'versionchange']);
@@ -333,6 +405,16 @@
     if (!tx || tx[S].finished) throw err('InvalidStateError', `Failed to execute '${what}' on 'IDBDatabase': The database is not running a version change transaction.`);
     if (!tx[S].active) throw err('TransactionInactiveError', `Failed to execute '${what}' on 'IDBDatabase': The transaction is not active.`);
     return tx;
+  }
+  function closeConnectionIfIdle(db) {
+    const st = db[S];
+    if (!st.closed || st.txs.size) return;
+    const set = connections.get(st.name);
+    if (!set || !set.delete(db)) return;
+    if (!set.size) {
+      connections.delete(st.name);
+      scheduleConnectionRequest(st.name);
+    }
   }
 
   // ------------------------------------------------------------ factory
@@ -347,21 +429,13 @@
         version = Math.floor(version);
       }
       const req = newRequest(IDBOpenDBRequest, null, null);
-      task(() => openDb(req, name, version));
+      enqueueConnectionRequest(req, name, version, false);
       return req;
     }
     deleteDatabase(name) {
       name = String(name);
       const req = newRequest(IDBOpenDBRequest, null, null);
-      task(() => {
-        const old = dbs.get(name);
-        const oldVersion = old ? old.version : 0;
-        for (const c of connections.get(name) || []) c.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion: null }));
-        dbs.delete(name);
-        connections.delete(name);
-        req[S].readyState = 'done'; req[S].result = undefined;
-        req.dispatchEvent(new g.IDBVersionChangeEvent('success', { oldVersion, newVersion: null }));
-      });
+      enqueueConnectionRequest(req, name, null, true);
       return req;
     }
     databases() { return Promise.resolve(Array.from(dbs.values()).map((d) => ({ name: d.name, version: d.version }))); }
@@ -371,63 +445,107 @@
     }
   }
   tag(IDBFactory, 'IDBFactory');
-  function openDb(req, name, version) {
-    let data = dbs.get(name);
-    const oldVersion = data ? data.version : 0;
-    if (version === undefined) version = data ? data.version : 1;
-    if (data && version < data.version) { fail(req, err('VersionError', `The requested version (${version}) is less than the existing version (${data.version}).`)); return; }
-    if (!data) { data = { name, version: 0, stores: new Map() }; dbs.set(name, data); }
-    const db = make(IDBDatabase, { name, version: data.version, closed: false, txs: new Set(), upgradeTx: null });
-    if (!connections.has(name)) connections.set(name, new Set());
-    if (version > data.version) {
-      for (const c of connections.get(name)) if (!c[S].closed) c.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion: version }));
-      if (Array.from(connections.get(name)).some((c) => !c[S].closed)) req.dispatchEvent(new g.IDBVersionChangeEvent('blocked', { oldVersion, newVersion: version }));
-      connections.get(name).add(db);
-      data.version = version;
-      db[S].version = version;
-      const tx = make(IDBTransaction, { db, scope: Array.from(data.stores.keys()), mode: 'versionchange', durability: 'default', active: true, finished: false, committing: false, pending: 0, storeObjs: new Map(), error: null, snapshot: null, commitRequested: false });
-      tx[S].snapshot = snapshotDb(data);
-      tx[S].snapshot.version = oldVersion;
-      db[S].upgradeTx = tx;
-      db[S].txs.add(tx);
-      req[S].transaction = tx;
-      req[S].readyState = 'done';
-      req[S].result = db;
-      tx[S].onFinish = (ok) => {
-        req[S].transaction = null;
-        db[S].upgradeTx = null;
-        if (ok) { req.dispatchEvent(new Event('success')); }
-        else {
-          db[S].closed = true;
-          connections.get(name).delete(db);
-          if (oldVersion === 0) dbs.delete(name);
-          req[S].result = undefined;
-          req[S].error = err('AbortError', 'Version change transaction was aborted in upgradeneeded event handler.');
-          req.dispatchEvent(new Event('error', { bubbles: true, cancelable: true }));
-        }
-      };
-      try { req.dispatchEvent(new g.IDBVersionChangeEvent('upgradeneeded', { oldVersion, newVersion: version })); } catch (e) { abortTx(tx, e); return; }
-      tx[S].active = false;
-      checkCommit(tx);
+  function enqueueConnectionRequest(req, name, version, deleting) {
+    if (!connectionRequests.has(name)) connectionRequests.set(name, []);
+    connectionRequests.get(name).push({ req, version, deleting, scheduled: false, notified: false, blocked: false, upgrading: false });
+    scheduleConnectionRequest(name);
+  }
+  function scheduleConnectionRequest(name) {
+    const op = connectionRequests.get(name)?.[0];
+    if (!op || op.scheduled || op.upgrading) return;
+    op.scheduled = true;
+    task(() => {
+      op.scheduled = false;
+      if (connectionRequests.get(name)?.[0] === op) runConnectionRequest(name, op);
+    });
+  }
+  function finishConnectionRequest(name) {
+    const queue = connectionRequests.get(name);
+    queue.shift();
+    if (!queue.length) connectionRequests.delete(name);
+    else scheduleConnectionRequest(name);
+  }
+  function runConnectionRequest(name, op) {
+    const { req, deleting } = op;
+    const data = dbs.get(name);
+    const oldVersion = data?.version ?? 0;
+    const newVersion = deleting ? null : op.version ?? (oldVersion || 1);
+    if (!deleting && newVersion < oldVersion) {
+      fail(req, err('VersionError', 'The requested version (' + newVersion + ') is less than the existing version (' + oldVersion + ').'));
+      finishConnectionRequest(name);
       return;
     }
+    if ((deleting || newVersion > oldVersion) && connections.get(name)?.size) {
+      const eventInit = { oldVersion, newVersion };
+      if (!op.notified) {
+        op.notified = true;
+        for (const db of Array.from(connections.get(name))) {
+          if (!db[S].closed) db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', eventInit));
+        }
+        scheduleConnectionRequest(name);
+      } else if (!op.blocked) {
+        op.blocked = true;
+        req.dispatchEvent(new g.IDBVersionChangeEvent('blocked', eventInit));
+      }
+      return;
+    }
+    if (deleting) {
+      dbs.delete(name);
+      req[S].readyState = 'done';
+      req[S].result = undefined;
+      req.dispatchEvent(new g.IDBVersionChangeEvent('success', { oldVersion, newVersion }));
+      finishConnectionRequest(name);
+      return;
+    }
+    const db = make(IDBDatabase, { name, version: newVersion, closed: false, txs: new Set(), upgradeTx: null });
+    if (!connections.has(name)) connections.set(name, new Set());
     connections.get(name).add(db);
+    if (newVersion === oldVersion) {
+      succeed(req, db);
+      finishConnectionRequest(name);
+      return;
+    }
+    op.upgrading = true;
+    const scope = data ? Array.from(data.stores.keys()) : [];
+    const tx = make(IDBTransaction, { db, scope, mode: 'versionchange', durability: 'default', active: true,
+      started: true, finished: false, committing: false, runningRequest: false, queue: [], storeObjs: new Map(),
+      error: null, data: { name, version: newVersion, stores: copyStores(data, scope) }, commitRequested: false });
+    db[S].upgradeTx = tx;
+    db[S].txs.add(tx);
+    req[S].transaction = tx;
     req[S].readyState = 'done';
     req[S].result = db;
-    req.dispatchEvent(new Event('success'));
+    tx[S].onFinish = (ok) => {
+      req[S].transaction = null;
+      db[S].upgradeTx = null;
+      if (ok && !db[S].closed) succeed(req, db);
+      else {
+        db.close();
+        fail(req, err('AbortError', 'The database connection closed or its upgrade transaction was aborted.'));
+      }
+      finishConnectionRequest(name);
+    };
+    listenerThrew();
+    let threw = false;
+    try { req.dispatchEvent(new g.IDBVersionChangeEvent('upgradeneeded', { oldVersion, newVersion })); } catch (e) { threw = true; }
+    if ((listenerThrew() || threw) && !tx[S].commitRequested) {
+      abortTx(tx, err('AbortError', 'An exception was thrown in an event handler.'));
+      return;
+    }
+    deactivateSoon(tx, () => checkCommit(tx));
   }
 
   // ------------------------------------------------------- object stores
   function storeData(store) {
     const st = store[S];
-    const tx = st.tx;
-    if (tx[S].finished) throw err('TransactionInactiveError', 'The transaction has finished.');
-    const data = dbs.get(st.db[S].name);
+    const tx = st.tx[S];
+    if (tx.finished) throw err('TransactionInactiveError', 'The transaction has finished.');
+    const data = tx.data ?? dbs.get(st.db[S].name);
     const s = data && data.stores.get(st.name);
     if (!s) throw err('InvalidStateError', 'The object store has been deleted.');
     return s;
   }
-  function checkActive(tx, what) { if (!tx[S].active) throw err('TransactionInactiveError', `Failed to execute '${what}': The transaction is not active.`); }
+  function checkActive(tx, what) { if (!tx[S].active || tx[S].finished || tx[S].commitRequested) throw err('TransactionInactiveError', `Failed to execute '${what}': The transaction is not active.`); }
   function checkWritable(tx, what) { if (tx[S].mode === 'readonly') throw err('ReadOnlyError', `Failed to execute '${what}': The transaction is read-only.`); }
   // getAll()/getAllKeys() take (query, count) or an IDBGetAllOptions
   // dictionary { query, count, direction }.
@@ -499,7 +617,7 @@
     get name() { return this[S].name; }
     set name(v) {
       const tx = versionTx(this[S].db, 'name');
-      const data = dbs.get(this[S].db[S].name);
+      const data = tx[S].data;
       v = String(v);
       if (v === this[S].name) return;
       if (data.stores.has(v)) throw err('ConstraintError', 'An object store with the specified name already exists.');
@@ -521,22 +639,32 @@
       if (key !== undefined) key = toKey(key);
       const copy = deepCopy(value);
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => putRecord(s, copy, key, noOverwrite));
+      schedule(tx, req, () => putRecord(storeData(this), copy, key, noOverwrite));
       return req;
     }
     delete(query) {
       const tx = this[S].tx; checkActive(tx, 'delete'); checkWritable(tx, 'delete');
-      const s = storeData(this); const r = toRange(query);
+      storeData(this); const r = toRange(query);
       if (!r) throw err('DataError', 'No key or key range specified.');
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => { for (const rec of recordsIn(s.records, r)) { s.records.splice(s.records.indexOf(rec), 1); for (const idx of s.indexes.values()) indexRemovePrimary(idx, rec.key); } return undefined; });
+      schedule(tx, req, () => {
+        const s = storeData(this);
+        for (const rec of recordsIn(s.records, r)) {
+          s.records.splice(s.records.indexOf(rec), 1);
+          for (const idx of s.indexes.values()) indexRemovePrimary(idx, rec.key);
+        }
+      });
       return req;
     }
     clear() {
       const tx = this[S].tx; checkActive(tx, 'clear'); checkWritable(tx, 'clear');
-      const s = storeData(this);
+      storeData(this);
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => { s.records = []; for (const idx of s.indexes.values()) idx.records = []; return undefined; });
+      schedule(tx, req, () => {
+        const s = storeData(this);
+        s.records = [];
+        for (const idx of s.indexes.values()) idx.records = [];
+      });
       return req;
     }
     get(query) { return this._read('get', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? deepCopy(rec.value) : undefined; }, true); }
@@ -547,11 +675,11 @@
     count(query) { return this._read('count', query, (s, r) => recordsIn(s.records, r).length); }
     _read(what, query, fn, needKey) {
       const tx = this[S].tx; checkActive(tx, what);
-      const s = storeData(this);
+      storeData(this);
       const r = toRange(query);
       if (needKey && !r) throw err('DataError', `Failed to execute '${what}' on 'IDBObjectStore': No key or key range specified.`);
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => fn(s, r));
+      schedule(tx, req, () => fn(storeData(this), r));
       return req;
     }
     openCursor(query, direction = 'next') { return openCursor(this, query, direction, false); }
@@ -610,10 +738,11 @@
     _read(what, query, fn, needKey) {
       const store = this[S].store, tx = store[S].tx;
       checkActive(tx, what);
-      const s = storeData(store), idx = idxData(this), r = toRange(query);
+      idxData(this);
+      const r = toRange(query);
       if (needKey && !r) throw err('DataError', `Failed to execute '${what}' on 'IDBIndex': No key or key range specified.`);
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => fn(s, idx, r));
+      schedule(tx, req, () => fn(storeData(store), idxData(this), r));
       return req;
     }
     openCursor(query, direction = 'next') { return openCursor(this, query, direction, false); }
