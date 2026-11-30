@@ -196,6 +196,21 @@ fn shared_pointer_selection_stops_when_a_listener_focuses_a_control() {
 }
 
 #[test]
+fn shared_keyboard_selection_uses_the_editing_host_and_respects_cancellation() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, "<p>Outside</p><div id=editor contenteditable>Text</div>");
+    check(&engine, &mut page, "editor.focus(); getSelection().collapse(editor.firstChild, 0);");
+    let extend = rabbithole_engine::Modifiers { shift: true, ..Default::default() };
+    engine.key_input(&mut page, "ArrowRight", "ArrowRight", true, extend);
+    check(&engine, &mut page, "eq(getSelection().toString(), 'T', 'first character'); editor.addEventListener('keydown', event => { if (event.key === 'ArrowRight') event.preventDefault(); });");
+    engine.key_input(&mut page, "ArrowRight", "ArrowRight", true, extend);
+    check(&engine, &mut page, "eq(getSelection().toString(), 'T', 'cancelled extension');");
+    let all = rabbithole_engine::Modifiers { ctrl: true, ..Default::default() };
+    engine.key_input(&mut page, "a", "KeyA", true, all);
+    check(&engine, &mut page, "eq(getSelection().toString(), 'Text', 'select all stays in the editor');");
+}
+
+#[test]
 fn selectionchange_is_fired() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, PAGE);

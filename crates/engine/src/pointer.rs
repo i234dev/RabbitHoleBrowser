@@ -621,7 +621,7 @@ impl Engine {
         PointerUp { target, clicked, action, outcome: out }
     }
 
-    fn change_pointer_selection(&self, page: &mut Page, out: &mut ScriptOutcome, update: impl FnOnce(&mut Document)) {
+    pub(crate) fn change_document_selection(&self, page: &mut Page, out: &mut ScriptOutcome, update: impl FnOnce(&mut Document)) {
         let generation = page.doc.selection_generation();
         update(&mut page.doc);
         if page.doc.selection_generation() != generation {
@@ -645,7 +645,7 @@ impl Engine {
         if count >= 2 {
             let range = if count >= 3 { page.block_range_at(&page.fonts, dx, dy) } else { page.word_range_at(&page.fonts, dx, dy) };
             if let Some((start, end)) = range {
-                self.change_pointer_selection(page, out, |doc| doc.set_selection(start, end));
+                self.change_document_selection(page, out, |doc| doc.set_selection(start, end));
             }
             return;
         }
@@ -657,13 +657,13 @@ impl Engine {
                 return;
             }
             if prevented {
-                self.change_pointer_selection(page, out, Document::clear_selection);
+                self.change_document_selection(page, out, Document::clear_selection);
                 return;
             }
         }
         match start {
-            SelectStart::None => self.change_pointer_selection(page, out, Document::clear_selection),
-            SelectStart::All(a, b) => self.change_pointer_selection(page, out, |doc| doc.set_selection(a, b)),
+            SelectStart::None => self.change_document_selection(page, out, Document::clear_selection),
+            SelectStart::All(a, b) => self.change_document_selection(page, out, |doc| doc.set_selection(a, b)),
             SelectStart::At(point) if page.doc.is_connected(point.node) => {
                 let contain = page.select_contain_root(point.node);
                 self.start_selection_press(page, contain, out, |doc| doc.set_selection(point, point));
@@ -674,7 +674,7 @@ impl Engine {
 
     fn start_selection_press(&self, page: &mut Page, contain: Option<NodeId>, out: &mut ScriptOutcome, update: impl FnOnce(&mut Document)) {
         let press = SelectionPress { contain, focus: page.state.focused, document: page.doc.weak_identity() };
-        self.change_pointer_selection(page, out, update);
+        self.change_document_selection(page, out, update);
         if out.navigation.is_none() && press.document.is_for(&page.doc) && !self.selection_focus_changed(page, &press, out) {
             page.pointer.selection_press = Some(press);
         }
@@ -687,7 +687,7 @@ impl Engine {
         if let Some(control) = page.state.focused.filter(|&node| page.doc.supports_control_selection(node)) {
             if let Some(parent) = page.doc.parent(control) {
                 let caret = BoundaryPoint { node: parent, offset: page.doc.index_of(control) };
-                self.change_pointer_selection(page, out, |doc| doc.set_selection(caret, caret));
+                self.change_document_selection(page, out, |doc| doc.set_selection(caret, caret));
             }
         }
         true
@@ -706,7 +706,7 @@ impl Engine {
                     point = if page.doc.compare_points(point, start).is_lt() { start } else { BoundaryPoint { node: root, offset: page.doc.node_length(root) } };
                 }
                 if page.doc.selection().map(|s| s.focus()) != Some(point) {
-                    self.change_pointer_selection(page, out, |doc| doc.extend_selection(point));
+                    self.change_document_selection(page, out, |doc| doc.extend_selection(point));
                 }
             }
         }
