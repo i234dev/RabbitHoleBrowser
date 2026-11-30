@@ -1094,7 +1094,25 @@ pub fn serialize_type_selectors(source: &str, declarations: &[Token]) -> String 
             Token::Whitespace | Token::Comma | Token::Delim('>' | '+' | '~') => compound = selector,
             _ => compound = false,
         }
-        if *t == Token::Whitespace { result.push(' '); } else { result.push_str(raw); }
+        match t {
+            Token::Whitespace => result.push(' '),
+            // A comment immediately before an attribute case flag lives in
+            // the flag token's raw slice, but CSSOM separates it with a space.
+            Token::Ident(flag)
+                if raw.starts_with("/*")
+                    && (flag.eq_ignore_ascii_case("i") || flag.eq_ignore_ascii_case("s"))
+                    && matches!(i.checked_sub(1).and_then(token), Some(Token::Ident(_) | Token::String(_)))
+                    && matches!(
+                        (token(i + 1), token(i + 2)),
+                        (Some(Token::CloseBracket), _) | (Some(Token::Whitespace), Some(Token::CloseBracket))
+                    ) =>
+            {
+                result.push(' ');
+                result.push_str(flag);
+            }
+            Token::CloseBracket => result.push(']'),
+            _ => result.push_str(raw),
+        }
         i += 1;
     }
     result.trim().to_owned()
