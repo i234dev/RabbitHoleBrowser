@@ -445,25 +445,26 @@ impl Engine {
         ScriptOutcome::default()
     }
 
-    /// Escape with a modal dialog open: a cancelable `cancel` at the
-    /// topmost one, then (unless cancelled) it closes (`close` event).
-    /// None when no modal dialog is open.
+    /// Escape requests closure of the top layer or a script close watcher.
     pub fn cancel_modal(&self, page: &mut Page) -> Option<ScriptOutcome> {
         let top = page.doc.top_layer.iter().rev().copied().find(|&n| page.doc.is_connected(n) &&
-            (page.doc.is_modal(n) || page.doc.attr(n, "popover").is_some_and(|v| Document::popover_mode(v) != "manual")))?;
-        if page.doc.popover_open(top) { return Some(self.popover_action(page, top, true)); }
-        let mut out = ScriptOutcome::default();
-        let prevented = self.dispatch_into(page, &mut out, top, "cancel", EventInit::simple(false, true));
-        if !prevented && page.doc.top_layer.contains(&top) {
-            page.doc.top_layer.retain(|&n| n != top);
-            if page.doc.attr(top, "open").is_some() {
-                set_attr(&mut page.doc, top, "open", None);
-                self.restyle(page);
-                out.relayout = true;
-                self.dispatch_into(page, &mut out, top, "close", EventInit::simple(false, false));
+            (page.doc.is_modal(n) || page.doc.attr(n, "popover").is_some_and(|v| Document::popover_mode(v) != "manual")));
+        if let Some(popover) = top.filter(|&n| page.doc.popover_open(n)) {
+            return Some(self.popover_action(page, popover, true));
+        }
+        if let Some(dialog) = top {
+            if page.doc.dialog_closed_by(dialog) == "none" || page.doc.attr(dialog, "open").is_none() {
+                return Some(ScriptOutcome::default());
             }
         }
-        Some(out)
+        if let Some(outcome) = self.close_request(page, top) {
+            return Some(outcome);
+        }
+        let dialog = top?;
+        page.doc.top_layer.retain(|&node| node != dialog);
+        set_attr(&mut page.doc, dialog, "open", None);
+        self.restyle(page);
+        Some(ScriptOutcome { relayout: true, ..ScriptOutcome::default() })
     }
 
     /// Do scripts listen for `wheel` (any listener; `blocking`: one that

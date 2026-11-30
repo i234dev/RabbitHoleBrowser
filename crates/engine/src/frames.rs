@@ -1540,6 +1540,12 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
     if !pressed || out.default_prevented || out.navigation.is_some() {
         return out;
     }
+    if key == "Escape" {
+        if let Some(close) = engine.cancel_modal(page) {
+            out.merge(close);
+            return out;
+        }
+    }
     if let Some(edit) = engine.clipboard_key_default(page, key, m, paste)
         .or_else(|| engine.editable_key_default(page, key, m))
         .or_else(|| engine.document_selection_key_default(page, key, m)) {

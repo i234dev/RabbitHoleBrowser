@@ -488,6 +488,18 @@ struct ToggleData {
     source: Option<NodeRef>,
 }
 
+pub(crate) fn fire_dialog_toggle(realm: &mut Realm, dialog: NodeRef, ty: &str, old: &str, new: &str, cancelable: bool) -> bool {
+    let target = TargetKey::Node(dialog);
+    if !any_listener_on_path(realm, target, ty) {
+        return true;
+    }
+    let event = create_event(realm, "ToggleEvent", ty, &EventInit::simple(false, cancelable), true);
+    realm.host_data_mut::<EventData>(event).unwrap().toggle = Some(Box::new(ToggleData {
+        old_state: old.into(), new_state: new.into(), source: None,
+    }));
+    !dispatch_object(realm, target, event, None).default_prevented
+}
+
 fn toggle_event_ctor(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     if realm.new_target().is_undefined() || args.is_empty() {
         return Err(realm.throw_type_error("ToggleEvent requires construction with an event type"));

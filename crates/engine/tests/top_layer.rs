@@ -65,11 +65,41 @@ fn modal_dialog_is_painted_above_everything_over_its_backdrop() {
     assert_eq!(eval(&e, &mut page, "d.showModal(); document.querySelectorAll(':modal').length"), "1");
     // Escape: cancel, then close.
     assert!(e.cancel_modal(&mut page).is_some());
-    assert_eq!(eval(&e, &mut page, "[d.open, d.matches(':modal'), log.join('+')].join()"), "false,false,cancel+close");
+    assert_eq!(eval(&e, &mut page, "[d.open, d.matches(':modal'), log.join('+')].join()"), "false,false,cancel");
     let c = render(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "log.join('+')"), "cancel+close");
     assert_eq!(rgb(&c, 10, 10), (255, 0, 0));
     assert!(e.cancel_modal(&mut page).is_none());
     assert_eq!(eval(&e, &mut page, "d.show(); var r; try { d.showModal(); r = 'no'; } catch (x) { r = x.name; } d.close(); r"), "InvalidStateError");
+}
+
+#[test]
+fn dialog_cancel_is_non_reentrant_and_close_is_queued() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=dialog></dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        var dialog = document.getElementById('dialog'), log = [];
+        dialog.onbeforetoggle = event => log.push(event.newState + ':' + event.cancelable);
+        dialog.oncancel = event => {
+            log.push('cancel:' + event.isTrusted);
+            dialog.requestClose('nested');
+            event.preventDefault();
+        };
+        dialog.onclose = event => log.push('close:' + event.isTrusted);
+        const closedBy = dialog.closedBy;
+        dialog.showModal();
+        dialog.requestClose('blocked');
+        const canceled = [dialog.open, dialog.closedBy, dialog.returnValue].join(':');
+        dialog.oncancel = null;
+        dialog.requestClose('accepted');
+        [closedBy, canceled, dialog.open, dialog.returnValue, log.join(',')].join('|')
+    "#), "none|true:closerequest:|false|accepted|open:true,cancel:true,closed:false");
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, "log.join(',')"), "open:true,cancel:true,closed:false,close:true");
 }
 
 #[test]

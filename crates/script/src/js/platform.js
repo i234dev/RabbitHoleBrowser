@@ -605,18 +605,33 @@
     constructor(options = {}) {
       super();
       if (options.signal && options.signal.aborted) { hidden(this, S, { active: false }); return; }
-      hidden(this, S, { active: true });
+      hidden(this, S, { active: true, canceling: false });
       watchers.push(this);
       if (options.signal) options.signal.addEventListener('abort', () => this.destroy());
     }
-    requestClose() { if (!this[S].active) return; if (this.dispatchEvent(new Event('cancel', { cancelable: true }))) this.close(); }
+    requestClose() {
+      const state = this[S];
+      if (!state.active || state.canceling) return;
+      state.canceling = true;
+      try {
+        if (this.dispatchEvent(new Event('cancel', { cancelable: true }))) this.close();
+      } finally {
+        state.canceling = false;
+      }
+    }
     close() { if (!this[S].active) return; this.destroy(); this.dispatchEvent(new Event('close')); }
     destroy() { this[S].active = false; const i = watchers.indexOf(this); if (i >= 0) watchers.splice(i, 1); }
   }
   tag(CloseWatcher, 'CloseWatcher');
   N.installHandlers(CloseWatcher.prototype, ['cancel', 'close']);
   define('CloseWatcher', CloseWatcher);
-  g.addEventListener('keydown', (e) => { if (e.key === 'Escape' && watchers.length) watchers[watchers.length - 1].requestClose(); });
+  const requestCloseWatcher = CloseWatcher.prototype.requestClose;
+  N.setFactory('closeWatcherRequest', () => {
+    const watcher = watchers[watchers.length - 1];
+    if (!watcher) return false;
+    requestCloseWatcher.call(watcher);
+    return true;
+  });
 
   // ------------------------------------------------------------ DataTransfer
   class DataTransferItem {

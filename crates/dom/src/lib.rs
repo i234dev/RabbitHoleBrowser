@@ -718,6 +718,13 @@ impl Document {
         self.top_layer.contains(&node) && !self.popover_open(node)
     }
 
+    pub fn dialog_closed_by(&self, node: NodeId) -> &'static str {
+        let state = self.attr(node, "closedby");
+        ["any", "closerequest", "none"].into_iter()
+            .find(|keyword| state.is_some_and(|state| state.eq_ignore_ascii_case(keyword)))
+            .unwrap_or_else(|| if self.is_modal(node) { "closerequest" } else { "none" })
+    }
+
     pub fn set_popover_open(&mut self, node: NodeId, open: bool) {
         self.set_popover_open_from(node, open, None);
     }
