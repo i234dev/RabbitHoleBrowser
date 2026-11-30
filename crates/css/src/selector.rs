@@ -1927,9 +1927,9 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             },
             Pseudo::Hover => MatchState::is_or_contains(doc, state.hovered, node),
             Pseudo::Active => MatchState::is_or_contains(doc, state.active, node),
-            // A shadow host that delegates focus matches while focus is in
-            // its shadow tree.
-            Pseudo::Focus => state.focused == Some(node) || state.focused.is_some_and(|f| focus_in_delegating_host(doc, node, f)),
+            Pseudo::Focus => state.focused.is_some_and(|focused| {
+                focused == node || doc.shadow_root(node).is_some_and(|root| doc.is_shadow_including_inclusive_ancestor(root, focused))
+            }),
             Pseudo::FocusVisible => state.focus_visible && state.focused == Some(node),
             Pseudo::FocusWithin => MatchState::is_or_contains(doc, state.focused, node),
             Pseudo::Target => match (&state.target_id, el.id()) {
@@ -2243,9 +2243,15 @@ mod tests {
         let mut doc = rabbithole_html::parse("<div id=host></div>");
         let host = doc.element_by_id("host").unwrap();
         let root = doc.attach_shadow(host);
+        let nested_host = doc.create_element("div", Vec::new());
+        doc.append_child(root, nested_host);
+        let nested_root = doc.attach_shadow(nested_host);
         let inner = doc.create_element("input", Vec::new());
-        doc.append_child(root, inner);
+        doc.append_child(nested_root, inner);
         let state = MatchState { focused: Some(inner), hovered: Some(inner), ..MatchState::default() };
+        for node in [host, nested_host, inner] {
+            assert!(matches_with(&parse(":focus")[0], &doc, node, &state));
+        }
         assert!(matches_with(&parse(":focus-within")[0], &doc, host, &state));
         assert!(matches_with(&parse(":hover")[0], &doc, host, &state));
     }
@@ -2266,6 +2272,7 @@ mod tests {
         assert!(matches_with(&parse(":focus-within")[0], &doc, wrap, &state));
         assert!(!matches_with(&parse(":focus-within")[0], &doc, other, &state));
         assert!(matches_with(&parse(":focus-within")[0], &doc, host, &state));
+        assert!(!matches_with(&parse(":focus")[0], &doc, host, &state));
     }
 
     #[test]
@@ -2556,23 +2563,6 @@ pub fn auto_direction(doc: &Document, node: NodeId) -> Option<bool> {
         }
     }
     None
-}
-
-/// Is `focused` inside the shadow tree of `host`, a shadow host whose
-/// shadow root delegates focus?
-fn focus_in_delegating_host(doc: &Document, host: NodeId, focused: NodeId) -> bool {
-    let Some(root) = doc.shadow_root(host) else { return false };
-    if !doc.shadow_info.get(&root).is_some_and(|i| i.delegates_focus) {
-        return false;
-    }
-    let mut cur = Some(focused);
-    while let Some(c) = cur {
-        if c == root {
-            return true;
-        }
-        cur = doc.parent(c).or_else(|| doc.shadow_host(c));
-    }
-    false
 }
 
 /// The heading level of an h1–h6 element: its rank plus the
