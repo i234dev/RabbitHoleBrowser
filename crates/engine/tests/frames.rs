@@ -1602,6 +1602,30 @@ fn adopted_declarative_shadow_roots_use_the_owner_documents_global_registry() {
 }
 
 #[test]
+fn bridged_shadow_root_registry_matches_the_bridged_document_after_adoption() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(&mut e, r#"
+        <div id=null-host><template shadowrootmode=open shadowrootcustomelementregistry></template></div>
+        <iframe srcdoc="<!doctype html><body>"></iframe>
+    "#);
+    let output = eval(&e, &mut page, r#"(() => {
+        const destination = document.querySelector('iframe').contentDocument;
+        const host = document.createElement('div'), root = host.attachShadow({mode: 'closed'});
+        const nullHost = document.querySelector('#null-host'), nullRoot = nullHost.shadowRoot;
+        destination.body.appendChild(host);
+        destination.body.appendChild(nullHost);
+        return [
+            !!destination.customElementRegistry,
+            root.ownerDocument === destination,
+            root.customElementRegistry === destination.customElementRegistry,
+            nullRoot.customElementRegistry === null,
+        ].join(',');
+    })()"#);
+    assert_eq!(output, "true,true,true,true");
+}
+
+#[test]
 fn programmatic_focus_retargets_events_within_a_same_origin_frames_shadow_root() {
     let mut e = engine();
     e.shared_frame_agents = true;
