@@ -963,16 +963,15 @@ impl Canvas {
         let tile = (if collapse_x { area.w } else { tile.0 }, if collapse_y { area.h } else { tile.1 });
         let (repeat_x, repeat_y) = (repeat_x && !collapse_x, repeat_y && !collapse_y);
         let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
-        self.push_clip(area);
         let mut start_x = origin.x;
         let mut start_y = origin.y;
         let (mut end_x, mut end_y) = (origin.x + tile.0, origin.y + tile.1);
         if repeat_x {
-            start_x -= ((start_x - area.x) / tile.0).ceil().max(0.0) * tile.0;
+            start_x = first_image_tile(start_x, area.x, tile.0);
             end_x = area.right();
         }
         if repeat_y {
-            start_y -= ((start_y - area.y) / tile.1).ceil().max(0.0) * tile.1;
+            start_y = first_image_tile(start_y, area.y, tile.1);
             end_y = area.bottom();
         }
         let max_tiles = 4096;
@@ -1015,21 +1014,31 @@ impl Canvas {
         if !repeat_y {
             end_y = start_y + tile.1;
         }
+        if !(start_x < end_x && start_y < end_y) {
+            return;
+        }
+        self.push_clip(area);
         let mut count = 0;
         let mut y = start_y;
         while y < end_y && count < max_tiles {
             let mut x = start_x;
             while x < end_x && count < max_tiles {
                 let d = Rect::new(x, y, tile.0, tile.1);
-                if d.intersect(&area).is_empty() {
-                    x += tile.0;
-                    continue;
+                if !d.intersect(&area).is_empty() {
+                    self.draw_image_region(image, src, d, opacity);
+                    count += 1;
                 }
-                self.draw_image_region(image, src, d, opacity);
-                count += 1;
-                x += tile.0;
+                let next_x = x + tile.0;
+                if next_x <= x {
+                    break;
+                }
+                x = next_x;
             }
-            y += tile.1;
+            let next_y = y + tile.1;
+            if next_y <= y {
+                break;
+            }
+            y = next_y;
         }
         self.pop_clip();
     }
@@ -1227,7 +1236,16 @@ impl Canvas {
     }
 }
 
-/// Render a rounded box's coverage over `region` (device space).
+fn first_image_tile(origin: f32, clip_start: f32, step: f32) -> f32 {
+    if step < 0.5 {
+        // A transform can magnify a very small CSS tile. Rebase it near
+        // the clip, preserving the phase across large position offsets.
+        let phase = (clip_start as f64 - origin as f64).rem_euclid(step as f64);
+        return clip_start - phase as f32;
+    }
+    origin - ((origin - clip_start) / step).ceil().max(0.0) * step
+}
+
 /// Reduce each unresolved repeat axis to a single source sample, using the
 /// currently displayed frame of an animated image.
 fn filter_subpixel_tile(image: &Image, size: (u32, u32), smooth: bool) -> Image {
@@ -1252,6 +1270,7 @@ fn filter_subpixel_tile(image: &Image, size: (u32, u32), smooth: bool) -> Image 
     Image::new(w, h, pixels)
 }
 
+/// Render a rounded box's coverage over `region` (device space).
 fn shape_mask(shape: &RoundedBox, region: Rect) -> Mask {
     let x0 = region.x.floor() as i32;
     let y0 = region.y.floor() as i32;

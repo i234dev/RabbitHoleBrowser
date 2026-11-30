@@ -573,6 +573,18 @@ fn subpixel_image_repeats_preserve_opacity_and_the_other_axis() {
 }
 
 #[test]
+fn magnified_subpixel_tiles_keep_their_pattern() {
+    let image = crate::image::Image::new(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+    let mut c = Canvas::new(40, 1);
+    c.push_transform([8.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    c.draw_image_tiled(&image, Rect::new(0.0, 0.0, 5.0, 1.0), Point::new(-100_000_000.0, 0.0), (0.25, 1.0), true, false, 1.0);
+    for x in (0..40).step_by(2) {
+        assert_eq!(px(&c, x, 0), Color::rgb(255, 0, 0));
+        assert_eq!(px(&c, x + 1, 0), Color::rgb(0, 0, 255));
+    }
+}
+
+#[test]
 fn rounded_rect_path_matches_fast_path() {
     let r = Rect::new(5.0, 5.0, 50.0, 30.0);
     let radii = [(10.0, 6.0), (0.0, 0.0), (15.0, 15.0), (4.0, 4.0)];
