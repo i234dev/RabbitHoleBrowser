@@ -275,9 +275,6 @@ pub trait HostEnv {
     fn ensure_frame(&mut self, node: NodeId) -> Option<u64> {
         self.frame_of_element(node)
     }
-    /// Discard the browsing contexts of frame elements disconnected by a
-    /// child-list removal in the specified owner document.
-    fn discard_disconnected_frames(&mut self, _owner: u64) {}
     /// Initial `window.name` (the `name` attribute of the hosting iframe).
     fn frame_name(&self) -> Option<String> {
         None
