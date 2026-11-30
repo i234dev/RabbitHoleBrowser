@@ -37,7 +37,7 @@ impl Drop for FrameProxyLifetime {
     }
 }
 
-fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
+pub(crate) fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
     let proxy = state().borrow().frame_proxies.as_ref()?.borrow().get(&id)
         .and_then(|entry| entry.lifetime.upgrade().map(|_| entry.proxy))?;
     realm.heap.upgrade_weak(proxy)

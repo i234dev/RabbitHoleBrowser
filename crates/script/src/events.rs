@@ -681,12 +681,45 @@ ev_getter!(ev_bubbles, bubbles, |b: &bool| Value::Bool(*b));
 ev_getter!(ev_cancelable, cancelable, |b: &bool| Value::Bool(*b));
 ev_getter!(ev_composed, composed, |b: &bool| Value::Bool(*b));
 ev_getter!(ev_default_prevented, default_prevented, |b: &bool| Value::Bool(*b));
-ev_getter!(ev_target, target, |v: &Value| v.clone());
-ev_getter!(ev_current_target, current_target, |v: &Value| v.clone());
 ev_getter!(ev_is_trusted, is_trusted, |b: &bool| Value::Bool(*b));
 ev_getter!(ev_time_stamp, time_stamp, |t: &f64| Value::Number(*t));
 ev_getter!(ev_phase, phase, |p: &u8| Value::Number(*p as f64));
 ev_getter!(ev_cancel_bubble, propagation_stopped, |b: &bool| Value::Bool(*b));
+
+/// Shared-frame dispatch stores the Window that owns the listeners. A
+/// different realm observes that frame through its stable WindowProxy.
+fn expose_event_target(realm: &mut Realm, value: Value) -> JsResult<Value> {
+    let Some(id) = value.as_object() else { return Ok(value) };
+    if !crate::agent::multi_realm(realm) || realm.heap.try_get(id).and_then(|object| object.class_name()) != Some("Window") {
+        return Ok(value);
+    }
+    let caller = realm.frame_realm(0).unwrap_or(realm.current_realm);
+    let source = crate::agent::table(realm).and_then(|table| {
+        table.entries.iter().enumerate().find_map(|(index, entry)| {
+            let entry = entry.as_ref()?;
+            (entry.state.borrow().window == id).then_some((index as u16, entry.frame))
+        })
+    });
+    match source {
+        Some((index, frame)) if index != caller => {
+            if let Some(proxy) = crate::frames::cached_proxy(realm, frame) {
+                return Ok(proxy);
+            }
+            realm.in_realm(caller, |realm| crate::frames::window_for(realm, Some(frame)))
+        }
+        _ => Ok(value),
+    }
+}
+
+fn ev_target(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let value = event_data(realm, &this)?.target.clone();
+    expose_event_target(realm, value)
+}
+
+fn ev_current_target(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let value = event_data(realm, &this)?.current_target.clone();
+    expose_event_target(realm, value)
+}
 
 fn ev_return_value(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = event_data(realm, &this)?;
@@ -796,6 +829,9 @@ fn ev_composed_path(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
             cur -= 1;
         }
         max = max.min(cur);
+    }
+    if crate::agent::multi_realm(realm) {
+        out = out.into_iter().map(|value| expose_event_target(realm, value)).collect::<JsResult<Vec<_>>>()?;
     }
     Ok(realm.new_array_value(out))
 }
