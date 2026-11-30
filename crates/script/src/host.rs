@@ -96,6 +96,7 @@ pub struct ObserverReg {
 pub struct HostState {
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
+    pub(crate) aria_references: crate::aria::ExplicitReferences,
     /// `childNodes` lists by parent, with the document epoch they were
     /// filled at (one NodeList per node, refreshed in place when the
     /// document changed: `el.childNodes === el.childNodes`).
