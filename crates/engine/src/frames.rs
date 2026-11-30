@@ -1791,12 +1791,15 @@ pub(crate) fn frames_unpainted(page: &Page) -> bool {
 
 impl Engine {
     /// Keyboard input for a page without an embedder's editing machinery
-    /// (frames, WebDriver-style test automation): `keydown`/`keyup` to the
-    /// focused element and simple text editing.
+    /// (WebDriver-style test automation): route through focused frames to
+    /// the element receiving `keydown`/`keyup` and simple text editing.
     pub fn key_input(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers) -> ScriptOutcome {
         let ordinary_key_press = pressed && !m.ctrl && !m.alt && !m.meta;
         if ordinary_key_press {
             page.pointer.pointer_modality = false;
+        }
+        if let Some(outcome) = self.frame_key_event(page, key, code, pressed, m) {
+            return outcome;
         }
         key_into_page(self, page, key, code, pressed, m, None)
     }
