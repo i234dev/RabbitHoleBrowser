@@ -111,7 +111,7 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
             };
             let gate = gates.remove(path.as_str());
             if path != "/favicon.ico" && tx.send((path, referrer)).is_err() { break; }
-            let respond = move || {
+            let mut respond = move || {
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             };
             if let Some(gate) = gate {
