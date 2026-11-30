@@ -381,6 +381,48 @@ fn distribute_percentage_rows(table: &LayoutBox, rows: &[RowPath], heights: &mut
     extra - allocated
 }
 
+/// A specified table height grows body sections before header/footer
+/// sections, and prefers auto, fixed, then percentage sections within each.
+fn distribute_table_height(table: &LayoutBox, grid: &Grid, heights: &mut [f32], constrained: &[bool], target: f32, extra: f32) {
+    if grid.row_group.windows(2).all(|pair| pair[0] == pair[1]) {
+        let extra = distribute_percentage_rows(table, &grid.rows, heights, target, extra);
+        distribute_row_height(heights, constrained, extra);
+        return;
+    }
+    struct Section {
+        start: usize,
+        end: usize,
+        priority: (bool, u8),
+        height: f32,
+    }
+    let mut sections = Vec::new();
+    let mut start = 0;
+    for group in grid.row_group.chunk_by(|a, b| a == b) {
+        let end = start + group.len();
+        let style = group[0].map(|index| &table.children[index].style);
+        let non_body = style.is_some_and(|style| style.display != Display::TableRowGroup);
+        let constraint = style.map_or(0, |style| {
+            if style.height.is_auto() { 0 } else if style.height.has_percent() { 2 } else { 1 }
+        });
+        let height = heights[start..end].iter().sum();
+        sections.push(Section { start, end, priority: (non_body, constraint), height });
+        start = end;
+    }
+    let Some(priority) = sections.iter().map(|section| section.priority).min() else { return };
+    let selected = sections.iter().filter(|section| section.priority == priority);
+    let total: f32 = selected.clone().map(|section| section.height).sum();
+    let count = selected.clone().count() as f32;
+    for section in selected {
+        let share = if total > 0.0 { extra * section.height / total } else { extra / count };
+        if share <= 0.0 {
+            continue;
+        }
+        let range = section.start..section.end;
+        let extra = distribute_percentage_rows(table, &grid.rows[range.clone()], &mut heights[range.clone()], section.height + share, share);
+        distribute_row_height(&mut heights[range.clone()], &constrained[range], extra);
+    }
+}
+
 /// Column constraints of the automatic table layout algorithm.
 #[derive(Debug, Clone, Default)]
 struct Columns {
@@ -758,8 +800,7 @@ impl<'a> Layouter<'a> {
                 let used = if has_group_height { row_h.iter().sum::<f32>() + outer_spacing } else { rows_total };
                 let extra = target - used;
                 if extra > 0.01 {
-                    let extra = distribute_percentage_rows(b, &g.rows, &mut row_h, target - outer_spacing, extra);
-                    distribute_row_height(&mut row_h, &constrained, extra);
+                    distribute_table_height(b, &g, &mut row_h, &constrained, target - outer_spacing, extra);
                 }
             }
         }

@@ -1690,6 +1690,19 @@ fn percentage_rows_grow_before_auto_rows_for_a_definite_table_height() {
 }
 
 #[test]
+fn table_distributes_extra_height_to_auto_body_sections_first() {
+    let fx = Fixture::new(
+        "<table><thead><tr style='height:20px'><td></td></tr></thead>\
+         <tbody style='height:40px'><tr><td></td></tr></tbody>\
+         <tbody><tr><td></td></tr></tbody></table>",
+        "table { border-collapse: collapse; height: 100px } td { padding: 0 }",
+    );
+    let tree = fx.layout();
+    let heights: Vec<_> = fx.find(&tree, "tr").iter().map(|row| row.rect.h).collect();
+    assert_eq!(heights, [20.0, 40.0, 40.0]);
+}
+
+#[test]
 fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
     let fx = Fixture::new(
         "<table><tbody><tr><td></td><td></td></tr><tr><td></td><td></td></tr></tbody></table>",
