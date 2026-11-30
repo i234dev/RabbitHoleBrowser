@@ -1251,6 +1251,23 @@ fn custom_function_conditions_use_local_bindings_and_ignore_cyclic_values() {
 }
 
 #[test]
+fn custom_function_cycles_check_unread_bindings_and_preserve_outer_fallbacks() {
+    let (doc, tree) = styled(
+        "<div></div>",
+        "@function --local() { --unused: --local(); result: 100px; }\
+         @function --default(--x, --y: --default(1px)) { result: 100px; }\
+         @function --outer() { --a: --inner(); result: var(--a, 11px); }\
+         @function --inner() { result: var(--a); }\
+         div { --local: --local(); --default: --default(1px);\
+            width: var(--local, 7px); height: var(--default, 9px); margin-left: --outer(); }",
+    );
+    let div = style_of(&doc, &tree, "div");
+    assert_eq!(div.width, Length::Px(7.0));
+    assert_eq!(div.height, Length::Px(9.0));
+    assert_eq!(div.margin.left, Length::Px(11.0));
+}
+
+#[test]
 fn unknown_custom_function_is_invalid_at_computed_value_time() {
     assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
 }
