@@ -186,6 +186,7 @@ const MAX_DEPTH: usize = 64;
 struct Builder<'a> {
     doc: &'a Document,
     style_of: &'a dyn Fn(NodeId, &str) -> Option<String>,
+    resources: Option<&'a dyn crate::FilterResources>,
     rules: Vec<&'a StyleRule>,
     nodes: Vec<Node>,
     ids: HashMap<String, usize>,
@@ -197,12 +198,12 @@ struct Builder<'a> {
 
 /// Build the tree for the `<svg>` element `root`.
 pub fn build(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>) -> Option<Built> {
-    build_in(doc, root, style_of, None)
+    build_in(doc, root, style_of, None, None)
 }
 
 /// `viewport`: the size the root viewport takes (an image's concrete
 /// size), resolving percentages when there is no `viewBox`.
-pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>, viewport: Option<(f32, f32)>) -> Option<Built> {
+pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>, viewport: Option<(f32, f32)>, resources: Option<&dyn crate::FilterResources>) -> Option<Built> {
     if !doc.is_element(root, "svg") {
         return None;
     }
@@ -237,7 +238,7 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
     let vw = viewbox.map(|v| v.w).or(both.map(|b| b.0)).or(viewport.map(|v| v.0)).or(width).unwrap_or(300.0);
     let vh = viewbox.map(|v| v.h).or(both.map(|b| b.1)).or(viewport.map(|v| v.1)).or(height).unwrap_or(150.0);
 
-    let mut b = Builder { doc, style_of, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), viewport: (vw, vh), filters: HashMap::new() };
+    let mut b = Builder { doc, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), viewport: (vw, vh), filters: HashMap::new() };
     let root_idx = b.build_node(root, 0, true)?;
     b.resolve_filters();
     b.resolve_gradients();
@@ -605,7 +606,7 @@ impl<'a> Builder<'a> {
     fn build_filter(&self, n: NodeId) -> crate::filter::FilterDef {
         let attr = |x: NodeId, name: &str| self.attr(x, name).map(str::to_string);
         let spec = |x: NodeId| self.specified(x);
-        crate::filter::build_filter(self.doc, n, &attr, &spec, &decode_data_url)
+        crate::filter::build_filter(self.doc, n, &attr, &spec, &decode_data_url, self.resources)
     }
 
     /// Build the `<filter>` elements referenced from outside this `<svg>`.
@@ -627,7 +628,18 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
-            let Some(el) = self.doc.element_by_id(&id) else { continue };
+            let local = if id.contains('#') {
+                let Some(resources) = self.resources else { continue };
+                if let Some((filter, _)) = resources.filter(&id) {
+                    self.filters.insert(id, filter);
+                    continue;
+                }
+                let Some(local) = resources.local_filter_id(&id) else { continue };
+                local
+            } else {
+                id.clone()
+            };
+            let Some(el) = self.doc.element_by_id(&local) else { continue };
             if self.doc.tag(el).is_some_and(|t| t.eq_ignore_ascii_case("filter")) {
                 let f = self.build_filter(el);
                 self.filters.insert(id, std::sync::Arc::new(f));

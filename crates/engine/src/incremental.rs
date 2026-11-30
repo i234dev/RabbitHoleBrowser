@@ -585,7 +585,7 @@ impl Engine {
         page.background = canvas_background(&page.doc, &page.styles);
         if fresh || log.overflow || anim_full {
             crate::present::prune_pending_svgs(page);
-            rasterize_inline_svgs(&page.doc, &page.styles, &mut page.images, None, &mut page.incr.filtered_svgs, &mut page.incr.pending_svgs);
+            rasterize_inline_svgs(page, &self.loader, None);
         } else {
             // Only newly rendered elements can be SVGs without an image.
             let mut roots: Vec<NodeId> = std::mem::take(&mut newly_styled).into_iter().filter(|&n| page.doc.is_element(n, "svg")).collect();
@@ -625,7 +625,7 @@ impl Engine {
             }
             if !roots.is_empty() {
                 crate::present::prune_pending_svgs(page);
-                rasterize_inline_svgs(&page.doc, &page.styles, &mut page.images, Some(&roots), &mut page.incr.filtered_svgs, &mut page.incr.pending_svgs);
+                rasterize_inline_svgs(page, &self.loader, Some(&roots));
             }
         }
         if anim_full {
@@ -1369,7 +1369,8 @@ impl Engine {
         };
         let full_layout = rabbithole_layout::layout(&ctx);
         check_dump("layout", &full_layout.dump(), &page.layout.dump())?;
-        let full_dl = rabbithole_layout::build_display_list(&full_layout, &ctx);
+        let filters = crate::svg_filters::Resolver::for_page(&self.loader, page);
+        let full_dl = rabbithole_layout::build_display_list_with_resources(&full_layout, &ctx, None, &filters);
         check_dump("display list", &display_list_dump(&full_dl), &display_list_dump(&page.display_list))
     }
 }

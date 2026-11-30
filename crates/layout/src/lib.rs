@@ -139,14 +139,19 @@ pub fn layout(ctx: &LayoutContext) -> LayoutTree {
 
 /// Build a display list from a laid out tree.
 pub fn build_display_list(tree: &LayoutTree, ctx: &LayoutContext) -> DisplayList {
-    display_list::build(tree, ctx, None)
+    display_list::build(tree, ctx, None, None)
 }
 
 /// [`build_display_list`] with the highlight pseudo-element styles of the
 /// selection and of the custom highlights (see
 /// `StyleEngine::highlight_styles`).
 pub fn build_display_list_with_highlights(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>) -> DisplayList {
-    display_list::build(tree, ctx, highlights)
+    display_list::build(tree, ctx, highlights, None)
+}
+
+/// Build a display list using the enclosing document's SVG filter resources.
+pub fn build_display_list_with_resources(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: &dyn rabbithole_svg::FilterResources) -> DisplayList {
+    display_list::build(tree, ctx, highlights, Some(resources))
 }
 
 /// Rasterize a display list. `scroll_x/scroll_y` are subtracted from every

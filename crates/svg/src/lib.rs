@@ -21,6 +21,15 @@ pub use units::{parse_transform as parse_transform_attribute, ViewBox};
 use parse::Built;
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, Rect};
+use std::sync::Arc;
+
+/// Document-scoped resource resolution for SVG filters. Standalone image
+/// decoding can omit it, so it never implicitly starts network requests.
+pub trait FilterResources {
+    fn image(&self, url: &str) -> Option<filter::FilterImage>;
+    fn filter(&self, url: &str) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)>;
+    fn local_filter_id(&self, url: &str) -> Option<String>;
+}
 
 /// A parsed, renderable SVG document.
 pub struct SvgTree {
@@ -54,6 +63,10 @@ impl SvgTree {
     /// `fragment` (SVG 2 §8.11: its viewBox / preserveAspectRatio replace
     /// the root's).
     pub fn parse_view(xml: &str, viewport: Option<(f32, f32)>, fragment: Option<&str>) -> Option<SvgTree> {
+        Self::parse_view_with_resources(xml, viewport, fragment, None)
+    }
+
+    pub fn parse_view_with_resources(xml: &str, viewport: Option<(f32, f32)>, fragment: Option<&str>, resources: Option<&dyn FilterResources>) -> Option<SvgTree> {
         // Drop the XML prolog / DOCTYPE; the HTML parser treats the rest as
         // foreign content once the <svg> element starts.
         let start = xml.find("<svg").or_else(|| xml.find("<SVG"))?;
@@ -65,7 +78,7 @@ impl SvgTree {
         });
         let view_box = view.and_then(|v| doc.attr(v, "viewBox").or_else(|| doc.attr(v, "viewbox"))).and_then(units::parse_viewbox);
         let view_par = view.and_then(|v| doc.attr(v, "preserveAspectRatio").or_else(|| doc.attr(v, "preserveaspectratio")).map(|p| units::parse_aspect_ratio(Some(p))));
-        let mut built = parse::build_in(&doc, root, &|_, _| None, viewport.or(view_box.map(|v| (v.w, v.h))))?;
+        let mut built = parse::build_in(&doc, root, &|_, _| None, viewport.or(view_box.map(|v| (v.w, v.h))), resources)?;
         if let Some(vb) = view_box {
             built.viewbox = Some(vb);
         }
@@ -85,7 +98,11 @@ impl SvgTree {
     /// (its CSS size): percentages resolve against it when there is no
     /// `viewBox` or width / height attributes.
     pub fn from_dom_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>, viewport: (f32, f32)) -> Option<SvgTree> {
-        parse::build_in(doc, root, style_of, Some(viewport)).map(|built| SvgTree { built })
+        Self::from_dom_with_resources(doc, root, style_of, Some(viewport), None)
+    }
+
+    pub fn from_dom_with_resources(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>, viewport: Option<(f32, f32)>, resources: Option<&dyn FilterResources>) -> Option<SvgTree> {
+        parse::build_in(doc, root, style_of, viewport, resources).map(|built| SvgTree { built })
     }
 
     /// Do percentages depend on the size the SVG is laid out at (no
@@ -169,6 +186,13 @@ impl SvgTree {
     /// CSS boxes).
     pub fn filter(&self, id: &str) -> Option<std::sync::Arc<filter::FilterDef>> {
         self.built.filters.get(id).cloned()
+    }
+
+    /// An imported filter owns its source tree for local feImage references.
+    pub fn imported_filter(self: &Arc<Self>, id: &str) -> Option<Arc<filter::FilterDef>> {
+        let mut filter = (*self.filter(id)?).clone();
+        filter.source = Some(filter::SvgRef(self.clone()));
+        Some(Arc::new(filter))
     }
 
     /// Render the element `id` through `m` into a transparent `w`×`h`

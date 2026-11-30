@@ -20,10 +20,14 @@ pub fn parse_filter_list(comps: &[&[Token]], current: Color, ctx: &LengthContext
     for c in comps {
         if matches!(c.first(), Some(Token::Url(_))) || super::fn_name(c).as_deref() == Some("url") {
             let u = crate::cascade::url_of(c)?;
-            // `data:` URLs are kept whole (a filter of that SVG document);
-            // other URLs name an element of this document by fragment.
+            // A fragment-only URL names an element of this document. Keep
+            // the resource path of other references for the SVG loader.
             let u = u.trim();
-            let id = if u.len() > 5 && u[..5].eq_ignore_ascii_case("data:") { u.to_string() } else { u.rsplit_once('#').map(|(_, f)| f.to_string()).unwrap_or_default() };
+            let id = match u.split_once('#') {
+                Some(("", fragment)) => fragment,
+                Some(_) => u,
+                None => "",
+            }.to_string();
             out.push(FilterOp::Url(id));
             continue;
         }
@@ -79,6 +83,27 @@ pub fn parse_filter_list(comps: &[&[Token]], current: Color, ctx: &LengthContext
         out.push(op);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Absolutize external filter references while the declaration's stylesheet
+/// base is still available. Keep fragment-only references in the document.
+pub(crate) fn resolve_filter_urls(value: &[Token], ctx: &ApplyCtx) -> Option<Vec<Token>> {
+    let mut resolved = Vec::new();
+    let mut changed = false;
+    for part in values::components(value) {
+        if !resolved.is_empty() {
+            resolved.push(Token::Whitespace);
+        }
+        match crate::cascade::url_of(part) {
+            Some(url) if !url.trim().starts_with('#') && url.contains('#')
+                && !url.trim().get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) => {
+                resolved.push(Token::Url(ctx.url(url.trim())));
+                changed = true;
+            }
+            _ => resolved.extend_from_slice(part),
+        }
+    }
+    changed.then_some(resolved)
 }
 
 /// Largest px radius, for the compatibility `border_radius` field.

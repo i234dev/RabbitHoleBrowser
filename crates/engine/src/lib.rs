@@ -21,6 +21,7 @@ pub mod incremental;
 pub mod keyscroll;
 pub mod pointer;
 mod resources;
+mod svg_filters;
 mod present;
 pub mod reftest;
 pub mod scripting;
@@ -1379,6 +1380,7 @@ pub struct Page {
     pub image_state: images::ImageState,
     /// Stylesheets and web fonts loading in the background.
     pub(crate) resources: resources::ResourceLoads,
+    svg_filters: svg_filters::Cache,
     /// Hover / pressed-button state for pointer events.
     pub pointer: pointer::PointerState,
     /// Incremental style/layout state (see [`incremental`]).
@@ -1750,6 +1752,7 @@ impl Engine {
             sheet_signature: 0,
             image_state: images::ImageState::default(),
             resources: Default::default(),
+            svg_filters: Default::default(),
             incr: incremental::IncrementalState::default(),
             frame_id: frame.as_ref().map(|f| f.id).unwrap_or_else(frames::new_frame_id),
             frame_depth: frame.as_ref().map(|f| f.depth).unwrap_or(0),
@@ -1881,7 +1884,7 @@ impl Engine {
     /// and inner scroll offsets).
     pub fn rebuild_display_list(&self, page: &mut Page) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, .. } = page;
+        let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, display_list, incr, state, base_url: page_base, url, frame_origin, referrer_policy, svg_filters, .. } = page;
         let ctx = LayoutContext {
             doc,
             styles,
@@ -1896,7 +1899,11 @@ impl Engine {
         // Highlight styles, only while something is selected or
         // highlighted.
         let highlights = highlight_styles(doc, styles, incr, state, page_base);
-        let old = std::mem::replace(display_list, rabbithole_layout::build_display_list_with_highlights(layout, &ctx, highlights.as_ref()));
+        let filters = svg_filters::Resolver {
+            loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
+            document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters,
+        };
+        let old = std::mem::replace(display_list, rabbithole_layout::build_display_list_with_resources(layout, &ctx, highlights.as_ref(), &filters));
         incr.display_list_replaced(old);
         incr.mark_display_list_clean();
     }
@@ -2147,7 +2154,13 @@ impl rabbithole_gfx::image::VectorRender for SvgImageRender {
 /// only the elements `only`) that have no image yet.
 /// Roots using filters are added to `filtered` (they are rasterized again
 /// when their content changes).
-fn rasterize_inline_svgs(doc: &Document, styles: &StyledTree, images: &mut HashMap<NodeId, Arc<Image>>, only: Option<&[NodeId]>, filtered: &mut std::collections::HashSet<NodeId>, pending: &mut Vec<present::PendingSvg>) {
+fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId]>) {
+    let Page { doc, styles, images, incr, url, base_url, frame_origin, referrer_policy, svg_filters, .. } = page;
+    let filters = svg_filters::Resolver {
+        loader, page_url: url, inherited_origin: frame_origin.as_deref(), document: url,
+        base: base_url, referrer_policy: *referrer_policy, cache: svg_filters,
+    };
+    let (filtered, pending) = (&mut incr.filtered_svgs, &mut incr.pending_svgs);
     let mut roots = Vec::new();
     let candidates: Vec<NodeId> = match only {
         None => doc.shadow_including_descendants(Document::ROOT),
@@ -2188,7 +2201,7 @@ fn rasterize_inline_svgs(doc: &Document, styles: &StyledTree, images: &mut HashM
                 _ => s.svg_props.iter().find(|(n, _)| n == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
             }
         };
-        let Some(tree) = rabbithole_svg::SvgTree::from_dom(doc, n, &style_of) else { continue };
+        let Some(tree) = rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, None, Some(&filters)) else { continue };
         if tree.has_filters() {
             filtered.insert(n);
         }
@@ -2205,7 +2218,7 @@ fn rasterize_inline_svgs(doc: &Document, styles: &StyledTree, images: &mut HashM
         // is the viewport: percentages resolve against it and user units
         // are CSS px.
         let p = if tree.viewport_dependent() {
-            let tree = rabbithole_svg::SvgTree::from_dom_in(doc, n, &style_of, (w, h)).unwrap_or(tree);
+            let tree = rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, Some((w, h)), Some(&filters)).unwrap_or(tree);
             present::PendingSvg::new(n, tree, present::SvgRaster::Viewport(w, h, pw as f32 / w))
         } else {
             present::PendingSvg::new(n, tree, present::SvgRaster::Fixed(pw, ph))

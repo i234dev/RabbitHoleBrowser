@@ -110,6 +110,18 @@ impl PartialEq for SvgRef {
     }
 }
 
+#[derive(Clone)]
+pub enum FilterImage {
+    Raster(ImageRef),
+    Svg(SvgRef),
+}
+
+impl FilterImage {
+    pub fn parse_svg(text: &str, fragment: Option<&str>, resources: Option<&dyn crate::FilterResources>) -> Option<Self> {
+        parse_svg_image(text, fragment, resources).map(Self::Svg)
+    }
+}
+
 /// Parse an SVG `data:` URL (with an optional `#fragment`: a `<view>` id
 /// or `svgView(viewBox(…))`).
 fn svg_data_image(href: &str) -> Option<SvgRef> {
@@ -121,10 +133,13 @@ fn svg_data_image(href: &str) -> Option<SvgRef> {
     if !meta.contains("svg") {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes);
+    parse_svg_image(&String::from_utf8_lossy(&bytes), frag, None)
+}
+
+fn parse_svg_image(text: &str, frag: Option<&str>, resources: Option<&dyn crate::FilterResources>) -> Option<SvgRef> {
     let view_box = frag.and_then(|f| f.strip_prefix("svgView(viewBox(")).and_then(|r| r.split(')').next()).map(|v| parse_number_list(&v.replace(',', " ")));
     let view_id = frag.filter(|f| !f.starts_with("svgView("));
-    let mut tree = crate::SvgTree::parse_view(&text, None, view_id)?;
+    let mut tree = crate::SvgTree::parse_view_with_resources(text, None, view_id, resources)?;
     // feImage fits SVG images like `<image>`: the root's own
     // preserveAspectRatio does not apply.
     tree.built.par = crate::units::AspectRatio { align: None, slice: false };
@@ -195,6 +210,7 @@ pub struct FilterDef {
     pub width: Option<Length>,
     pub height: Option<Length>,
     pub primitives: Vec<Primitive>,
+    pub(crate) source: Option<SvgRef>,
 }
 
 /// What the filter is applied in: `m` maps user space to the pixels of the
@@ -480,8 +496,12 @@ impl FilterDef {
                         }
                     } else if let Some(img) = image {
                         draw_image(&mut out, &img.0, sub_user, *par, &env.m, sub);
-                    } else if let (Some(id), Some(render)) = (href, env.element) {
-                        if let Some(px) = render(id, &env.m, w, h) {
+                    } else if let Some(id) = href {
+                        let pixels = match (&self.source, env.fonts) {
+                            (Some(tree), Some(fonts)) => tree.0.render_element(fonts, id, &env.m, w, h),
+                            _ => env.element.and_then(|render| render(id, &env.m, w, h)),
+                        };
+                        if let Some(px) = pixels {
                             out = px;
                         }
                     }
@@ -653,7 +673,7 @@ fn draw_image(out: &mut Pixels, img: &Image, rect: Rect, par: AspectRatio, m: &M
 
 /// Parse the `<filter>` element `n`. `attr` looks attributes up ignoring
 /// case and `spec` gives an element's specified properties.
-pub(crate) fn build_filter(doc: &Document, n: NodeId, attr: &dyn Fn(NodeId, &str) -> Option<String>, spec: &dyn Fn(NodeId) -> Specified, decode: &dyn Fn(&str) -> Option<Image>) -> FilterDef {
+pub(crate) fn build_filter(doc: &Document, n: NodeId, attr: &dyn Fn(NodeId, &str) -> Option<String>, spec: &dyn Fn(NodeId) -> Specified, decode: &dyn Fn(&str) -> Option<Image>, resources: Option<&dyn crate::FilterResources>) -> FilterDef {
     // `href` inheritance of attributes and primitives.
     let mut chain = vec![n];
     let mut cur = n;
@@ -893,7 +913,14 @@ pub(crate) fn build_filter(doc: &Document, n: NodeId, attr: &dyn Fn(NodeId, &str
                 } else if let Some(svg) = svg_data_image(&href) {
                     PrimKind::Image { href: None, image: None, svg: Some(svg), par }
                 } else {
-                    PrimKind::Image { href: None, image: decode(&href).map(|i| ImageRef(Arc::new(i))), svg: None, par }
+                    let loaded = decode(&href).map(|i| FilterImage::Raster(ImageRef(Arc::new(i))))
+                        .or_else(|| resources.filter(|_| !href.is_empty()).and_then(|r| r.image(&href)));
+                    let (image, svg) = match loaded {
+                        Some(FilterImage::Raster(image)) => (Some(image), None),
+                        Some(FilterImage::Svg(svg)) => (None, Some(svg)),
+                        None => (None, None),
+                    };
+                    PrimKind::Image { href: None, image, svg, par }
                 };
                 (kind, vec![])
             }
@@ -944,7 +971,7 @@ pub(crate) fn build_filter(doc: &Document, n: NodeId, attr: &dyn Fn(NodeId, &str
             kind,
         });
     }
-    FilterDef { units_bbox, prim_bbox, x: len("x"), y: len("y"), width: len("width"), height: len("height"), primitives }
+    FilterDef { units_bbox, prim_bbox, x: len("x"), y: len("y"), width: len("width"), height: len("height"), primitives, source: None }
 }
 
 /// A filter region length: `em` against the filter's font size and
