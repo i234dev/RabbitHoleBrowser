@@ -198,16 +198,21 @@ pub(crate) struct ParamsData {
     pub owner: Option<ObjectId>,
 }
 
-fn decode_form(s: &str) -> String {
-    rabbithole_net::percent_decode(&s.replace('+', " "))
+fn decode_form(bytes: &[u8]) -> String {
+    let input: Vec<u8> = bytes.iter().map(|&byte| if byte == b'+' { b' ' } else { byte }).collect();
+    String::from_utf8_lossy(&rabbithole_net::url::percent_decode_to_bytes(&input)).into_owned()
 }
 
-pub(crate) fn parse_query(q: &str) -> Vec<(String, String)> {
-    q.split('&')
-        .filter(|p| !p.is_empty())
-        .map(|p| match p.split_once('=') {
-            Some((k, v)) => (decode_form(k), decode_form(v)),
-            None => (decode_form(p), String::new()),
+pub(crate) fn parse_query(query: &str) -> Vec<(String, String)> {
+    parse_form_encoded(query.as_bytes())
+}
+
+fn parse_form_encoded(body: &[u8]) -> Vec<(String, String)> {
+    body.split(|&byte| byte == b'&')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let mut fields = entry.splitn(2, |&byte| byte == b'=');
+            (decode_form(fields.next().unwrap_or_default()), decode_form(fields.next().unwrap_or_default()))
         })
         .collect()
 }
@@ -1160,7 +1165,7 @@ fn body_form_data(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let mime = body_mime(realm, this)?;
     let (essence, parameters) = mime.split_once(';').unwrap_or((&mime, ""));
     let fd = match essence {
-        "application/x-www-form-urlencoded" => make_form_data(realm, parse_query(&decode_utf8(&bytes))),
+        "application/x-www-form-urlencoded" => make_form_data(realm, parse_form_encoded(&bytes)),
         "multipart/form-data" => {
             let Some(boundary) = rabbithole_net::mime::parse_parameters(parameters).into_iter()
                 .find_map(|(name, value)| (name == "boundary").then_some(value))
@@ -1177,7 +1182,7 @@ fn body_form_data(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
                         let id = make_blob_object(realm, BlobData { bytes: entry.bytes.to_vec(), mime: entry.mime, file: Some(file) }, proto("File"));
                         FormValue::File(id.as_object().unwrap())
                     }
-                    None => FormValue::Text(decode_utf8(entry.bytes).into_owned()),
+                    None => FormValue::Text(String::from_utf8_lossy(entry.bytes).into_owned()),
                 };
                 (entry.name, value)
             }).collect();
