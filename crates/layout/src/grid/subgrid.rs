@@ -180,7 +180,7 @@ pub(super) fn through_wrapper(columns: Option<AxisInheritance>, rows: Option<Axi
     (inner_columns,inner_rows)
 }
 
-pub(super) fn requests(b: &LayoutBox) -> (bool,bool) {
+pub(crate) fn requests(b: &LayoutBox) -> (bool,bool) {
     if b.wm_wrapper {
         return b.children.first().map_or((false, false), |inner| {
             let (columns, rows) = requests(inner);
