@@ -30,8 +30,16 @@ pub struct StyleRule {
     pub layer: Option<std::sync::Arc<str>>,
     /// Enclosing `@container` queries (all must hold).
     pub container: Option<std::sync::Arc<Vec<container::ContainerQuery>>>,
+    /// Enclosing `@scope` bounds, from the outermost to the innermost.
+    pub scopes: Option<std::sync::Arc<Vec<StyleScope>>>,
     /// `RULE_USES_*` bits of the declarations, found once at parse time.
     pub flags: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct StyleScope {
+    pub start: Option<std::sync::Arc<Vec<Selector>>>,
+    pub end: Option<std::sync::Arc<Vec<Selector>>>,
 }
 
 /// Some declaration uses `attr()` substituted at computed-value time.
@@ -514,6 +522,22 @@ fn assign_container(rules: &mut Vec<Rule>, q: &container::ContainerQuery) {
     }
 }
 
+fn assign_scope(rules: &mut [Rule], scope: &StyleScope) {
+    for rule in rules {
+        match rule {
+            Rule::Style(style) => {
+                let mut scopes = vec![scope.clone()];
+                if let Some(inner) = &style.scopes {
+                    scopes.extend(inner.iter().cloned());
+                }
+                style.scopes = Some(std::sync::Arc::new(scopes));
+            }
+            Rule::Media { rules, .. } | Rule::Supports { rules, .. } => assign_scope(rules, scope),
+            _ => {}
+        }
+    }
+}
+
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
     // `<style>` text of XHTML documents wrapped in a CDATA section (the
     // XML parser drops the markers; our HTML parser keeps them as text).
@@ -551,6 +575,12 @@ struct Parser<'a> {
     namespaces: selector::Namespaces,
     toks: &'a [Token],
     pos: usize,
+}
+
+#[derive(Clone)]
+struct StyleContext {
+    selectors: std::sync::Arc<Vec<Selector>>,
+    scoped: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -609,7 +639,7 @@ impl<'a> Parser<'a> {
         self.parse_rule_context(top_level, None, 0)
     }
 
-    fn parse_rule_context(&mut self, top_level: bool, parent: Option<std::sync::Arc<Vec<Selector>>>, depth: usize) -> Vec<Rule> {
+    fn parse_rule_context(&mut self, top_level: bool, parent: Option<StyleContext>, depth: usize) -> Vec<Rule> {
         if depth > 64 { return Vec::new(); }
         let mut rules = Vec::new();
         let mut allow_namespace = top_level;
@@ -664,7 +694,7 @@ impl<'a> Parser<'a> {
                                         format!("#anon{n}")
                                     });
                                     // Register the layer even when it is empty.
-                                    rules.push(Rule::Style(StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: Some(std::sync::Arc::from(name.as_str())), container: None, flags: 0 }));
+                                    rules.push(Rule::Style(StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: Some(std::sync::Arc::from(name.as_str())), container: None, scopes: None, flags: 0 }));
                                     assign_layer(&mut inner_rules, &name);
                                     rules.extend(inner_rules);
                                 }
@@ -678,9 +708,15 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 "scope" => {
-                                    // Transparent grouping.
-                                    let mut sub = self.subparser(inner);
-                                    rules.extend(if let Some(p) = &parent { sub.parse_style_body(p.clone(), depth + 1) } else { sub.parse_rule_context(false, None, depth + 1) });
+                                    if let Some(scope) = self.scope_bounds(prelude, parent.as_ref()) {
+                                        // Bare declarations match the scope root with zero specificity.
+                                        let tokens = Tokenizer::tokenize(":where(:scope)");
+                                        let root = selector::SelectorParser::new(&tokens).parse_list().expect("scope root selector");
+                                        let context = StyleContext { selectors: std::sync::Arc::new(root), scoped: true };
+                                        let mut inner_rules = self.subparser(inner).parse_style_body(context, depth + 1);
+                                        assign_scope(&mut inner_rules, &scope);
+                                        rules.extend(inner_rules);
+                                    }
                                 }
                                 "position-try" if parent.is_none() => {
                                     if let Some(name) = position_try::name(prelude) {
@@ -750,7 +786,7 @@ impl<'a> Parser<'a> {
                             if name == "layer" && parent.is_none() {
                                 // `@layer a, b;` fixes the order of layers.
                                 for n in layer_names(prelude) {
-                                    rules.push(Rule::Style(StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: Some(std::sync::Arc::from(n.as_str())), container: None, flags: 0 }));
+                                    rules.push(Rule::Style(StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: Some(std::sync::Arc::from(n.as_str())), container: None, scopes: None, flags: 0 }));
                                 }
                             }
                         }
@@ -764,12 +800,17 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     let inner = self.consume_block();
-                    let mut sp = if let Some(p) = &parent { selector::SelectorParser::nested(prelude, p.clone()) } else { selector::SelectorParser::new(prelude) };
+                    let mut sp = match &parent {
+                        Some(p) if p.scoped => selector::SelectorParser::scoped(prelude, p.selectors.clone()),
+                        Some(p) => selector::SelectorParser::nested(prelude, p.selectors.clone()),
+                        None => selector::SelectorParser::new(prelude),
+                    };
                     sp.namespaces = self.namespaces.clone();
                     if let Some(selectors) = sp.parse_list() {
                         allow_import &= sp.unknown_pseudo;
                         let mut dp = self.subparser(inner);
-                        rules.extend(dp.parse_style_body(std::sync::Arc::new(selectors), depth + 1));
+                        let context = StyleContext { selectors: std::sync::Arc::new(selectors), scoped: false };
+                        rules.extend(dp.parse_style_body(context, depth + 1));
                     }
                 }
             }
@@ -777,12 +818,43 @@ impl<'a> Parser<'a> {
         rules
     }
 
+    fn scope_bounds(&self, tokens: &[Token], parent: Option<&StyleContext>) -> Option<StyleScope> {
+        let parse = |tokens, parent: Option<&StyleContext>| {
+            let mut parser = match parent {
+                Some(p) if p.scoped => selector::SelectorParser::scoped(tokens, p.selectors.clone()),
+                Some(p) => selector::SelectorParser::nested(tokens, p.selectors.clone()),
+                None => selector::SelectorParser::new(tokens),
+            };
+            parser.namespaces = self.namespaces.clone();
+            let selectors = parser.parse_list()?;
+            (!parser.unknown_pseudo && selectors.iter().all(|s| s.pseudo_element.is_none())).then(|| std::sync::Arc::new(selectors))
+        };
+        let (start, remaining) = match function::trim(tokens) {
+            [Token::OpenParen, tail @ ..] => {
+                let (start, remaining) = function::function_contents(tail)?;
+                (Some(parse(start, parent)?), function::trim(remaining))
+            }
+            remaining => (parent.map(|p| p.selectors.clone()), remaining),
+        };
+        let end = match remaining {
+            [] => None,
+            [Token::Ident(word), tail @ ..] if word.eq_ignore_ascii_case("to") => {
+                let [Token::OpenParen, tail @ ..] = function::trim(tail) else { return None };
+                let (end, rest) = function::function_contents(tail)?;
+                if !function::trim(rest).is_empty() { return None; }
+                Some(parse(end, None)?)
+            }
+            _ => return None,
+        };
+        Some(StyleScope { start, end })
+    }
+
     /// Preserve declaration runs around nested rules in source order. Parent
     /// selector lists are shared by the nesting AST rather than expanded.
-    fn parse_style_body(&mut self, parent: std::sync::Arc<Vec<Selector>>, depth: usize) -> Vec<Rule> {
+    fn parse_style_body(&mut self, parent: StyleContext, depth: usize) -> Vec<Rule> {
         if depth > 64 { return Vec::new(); }
         let mut budget = 4096;
-        if !parent.iter().all(|s| s.fits_nesting_budget(&mut budget)) { return Vec::new(); }
+        if !parent.selectors.iter().all(|s| s.fits_nesting_budget(&mut budget)) { return Vec::new(); }
         let mut rules = Vec::new();
         let mut declarations = Vec::new();
         loop {
@@ -804,7 +876,7 @@ impl<'a> Parser<'a> {
                 if !declarations.is_empty() {
                     let declarations = std::mem::take(&mut declarations);
                     let flags = rule_flags(&declarations);
-                    rules.push(Rule::Style(StyleRule { selectors: parent.as_ref().clone(), declarations, layer: None, container: None, flags }));
+                    rules.push(Rule::Style(StyleRule { selectors: parent.selectors.as_ref().clone(), declarations, layer: None, container: None, scopes: None, flags }));
                 }
                 rules.extend(sub.parse_rule_context(false, Some(parent.clone()), depth + 1));
             } else {
@@ -813,7 +885,7 @@ impl<'a> Parser<'a> {
         }
         if !declarations.is_empty() {
             let flags = rule_flags(&declarations);
-            rules.push(Rule::Style(StyleRule { selectors: parent.as_ref().clone(), declarations, layer: None, container: None, flags }));
+            rules.push(Rule::Style(StyleRule { selectors: parent.selectors.as_ref().clone(), declarations, layer: None, container: None, scopes: None, flags }));
         }
         rules
     }

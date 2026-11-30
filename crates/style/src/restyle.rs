@@ -18,7 +18,7 @@
 //! Rule matching uses an ancestor bloom filter to reject descendant/child
 //! selectors whose required ancestors cannot be present.
 
-use crate::cascade::{compute_element, DeclCache, ElementOut, MatchCtx, Matched, ScopeIndex, ShareCache, Vars};
+use crate::cascade::{compute_element, DeclCache, ElementOut, IndexedRule, MatchCtx, Matched, ScopeIndex, ShareCache, Vars};
 use crate::computed::*;
 use crate::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{Combinator, Compound, Pseudo, Selector, SelectorMatcher};
@@ -323,9 +323,22 @@ impl InvalidationMap {
     fn build(scopes: &ScopeIndex) -> InvalidationMap {
         let mut m = InvalidationMap::default();
         for r in std::iter::once(&scopes.doc).chain(scopes.shadow.iter()).flat_map(|ix| ix.rules.iter()) {
-            m.add_top_selector(&r.selector);
+            m.add_rule(r);
         }
         m
+    }
+
+    fn add_rule(&mut self, rule: &IndexedRule) {
+        self.add_top_selector(&rule.selector);
+        if let Some(scopes) = &rule.scopes {
+            for scope in scopes.iter() {
+                for selectors in scope.start.iter().chain(scope.end.iter()) {
+                    for selector in selectors.iter() {
+                        self.add_selector_unscoped(selector, R_SELF | R_DESC, false, &[]);
+                    }
+                }
+            }
+        }
     }
 
     /// Record a rule's selector (its subject compound gives the feature of
@@ -365,7 +378,7 @@ impl InvalidationMap {
     fn add_groups(&mut self, scopes: &ScopeIndex, groups: &[usize]) {
         for &g in groups {
             for r in scopes.shadow[g].rules.iter().filter(|r| !r.is_ua) {
-                self.add_top_selector(&r.selector);
+                self.add_rule(r);
             }
         }
     }

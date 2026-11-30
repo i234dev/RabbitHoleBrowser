@@ -1,7 +1,7 @@
 //! Cascade origin of whitespace formatting, queried only during editing.
 use super::*;
 
-type Key = (Rank, Specificity, u32);
+type Key = (Rank, Specificity, std::cmp::Reverse<u32>, u32);
 
 fn relevant(name: &str, component: &str) -> bool {
     matches!(name, "white-space" | "all") || name == component ||
@@ -12,14 +12,14 @@ fn relevant(name: &str, component: &str) -> bool {
 // that the normal cascade rollback algorithm sees a single property.
 fn winner(doc: &Document, node: NodeId, cx: &MatchCtx, component: &str) -> Option<bool> {
     let mut decls: Vec<(Key, Declaration)> = Vec::new();
-    let mut add = |d: &Declaration, rank: Rank, specificity: Specificity, order| {
+    let mut add = |d: &Declaration, rank: Rank, specificity: Specificity, proximity, order| {
         if relevant(&d.name, component) && supports_declaration(&d.name, &d.value) != Some(false) {
-            decls.push(((rank, specificity, order), Declaration {
+            decls.push(((rank, specificity, std::cmp::Reverse(proximity), order), Declaration {
                 name: component.to_owned(), value: d.value.clone(), important: d.important,
             }));
         }
     };
-    let mut sheet = |r: &IndexedRule, order, shadow| {
+    let mut sheet = |r: &IndexedRule, proximity, order, shadow| {
         for d in r.decls.iter() {
             let rank = match (r.is_ua, shadow, d.important) {
                 (true, _, false) => Rank::UaNormal,
@@ -29,7 +29,7 @@ fn winner(doc: &Document, node: NodeId, cx: &MatchCtx, component: &str) -> Optio
                 (_, false, false) => Rank::AuthorNormal,
                 (_, false, true) => Rank::AuthorImportant,
             };
-            add(d, rank, layered(r.specificity, r.layer, d.important), order);
+            add(d, rank, layered(r.specificity, r.layer, d.important), proximity, order);
         }
     };
     let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
@@ -37,17 +37,21 @@ fn winner(doc: &Document, node: NodeId, cx: &MatchCtx, component: &str) -> Optio
     index.candidates(doc, node, &mut candidates);
     for i in candidates {
         let r = &index.rules[i];
-        if r.selector.pseudo_element.is_none() && r.decls.iter().any(|d| relevant(&d.name, component)) &&
-            cx.matcher.matches(&r.selector, node) && r.container_matches(doc, node, cx) {
-            sheet(r, i as u32 + 1, false);
+        if r.selector.pseudo_element.is_none() && r.decls.iter().any(|d| relevant(&d.name, component)) {
+            if let Some(proximity) = r.match_proximity(doc, node, cx) {
+                sheet(r, proximity, i as u32 + 1, false);
+            }
         }
     }
     if let Some(root) = doc.shadow_root(node) {
         let ix = cx.scopes.for_scope(Some(root));
         for &i in &ix.host {
             let r = &ix.rules[i];
-            if r.selector.pseudo_element.is_none() && cx.matcher.matches_host_rule(&r.selector, node) && r.container_matches(doc, node, cx) {
-                sheet(r, i as u32 + 1, true);
+            let Some((scoped, proximity)) = r.scoped_state(doc, node, cx.opts.state) else { continue };
+            let matches = scoped.as_ref().map_or_else(|| cx.matcher.matches_host_rule(&r.selector, node),
+                |state| rabbithole_css::selector::matches_host_rule(&r.selector, doc, node, state));
+            if r.selector.pseudo_element.is_none() && matches && r.container_matches(doc, node, cx) {
+                sheet(r, proximity, i as u32 + 1, true);
             }
         }
     }
@@ -55,23 +59,24 @@ fn winner(doc: &Document, node: NodeId, cx: &MatchCtx, component: &str) -> Optio
         let ix = cx.scopes.for_scope(doc.containing_shadow_root(slot));
         for &i in &ix.slotted {
             let r = &ix.rules[i];
-            if matches_slotted(&r.selector, doc, node, slot, cx.opts.state) && r.container_matches(doc, node, cx) {
-                sheet(r, i as u32 + 1, true);
+            let Some((scoped, proximity)) = r.scoped_state(doc, slot, cx.opts.state) else { continue };
+            if matches_slotted(&r.selector, doc, node, slot, scoped.as_ref().unwrap_or(cx.opts.state)) && r.container_matches(doc, node, cx) {
+                sheet(r, proximity, i as u32 + 1, true);
             }
         }
     }
     if let Some(css) = presentational_css(doc, node) {
-        for d in parse_declaration_list(&css) { add(&d, Rank::AuthorNormal, Specificity(0, 0, 0), 0); }
+        for d in parse_declaration_list(&css) { add(&d, Rank::AuthorNormal, Specificity(0, 0, 0), u32::MAX, 0); }
     }
     if let Some(css) = doc.attr(node, "style") {
         for d in parse_declaration_list(css) {
-            add(&d, if d.important { Rank::AuthorImportant } else { Rank::AuthorNormal }, Specificity(u32::MAX, 0, 0), u32::MAX);
+            add(&d, if d.important { Rank::AuthorImportant } else { Rank::AuthorNormal }, Specificity(u32::MAX, 0, 0), u32::MAX, u32::MAX);
         }
     }
     decls.sort_by_key(|(key, _)| *key);
-    let mut matched: Vec<_> = decls.iter().map(|((rank, specificity, order), decl)| Matched {
+    let mut matched: Vec<_> = decls.iter().map(|((rank, specificity, proximity, order), decl)| Matched {
         tree: super::DeclarationTree::Element,
-        rank: *rank, specificity: *specificity, order: *order, decl, base: None, pseudo: None,
+        rank: *rank, specificity: *specificity, proximity: proximity.0, order: *order, decl, base: None, pseudo: None,
     }).collect();
     if matched.iter().any(|m| rollback_keyword(m.decl).is_some()) { roll_back(&mut matched); }
     let m = matched.last()?;
