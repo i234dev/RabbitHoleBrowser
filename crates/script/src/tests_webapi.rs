@@ -776,6 +776,22 @@ fn message_port_rejects_its_own_transfer_before_cloning() {
     assert_eq!(out, ["DataCloneError 1 4", "transferred 0", "closed DataCloneError", "received still connected"]);
 }
 
+#[test]
+fn broadcast_channel_requires_a_message_argument() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const sender = new BroadcastChannel('arity');
+        const receiver = new BroadcastChannel('arity');
+        receiver.onmessage = ({data}) => console.log('received', data === undefined);
+        try { sender.postMessage(); }
+        catch (error) { console.log(error.name); }
+        sender.postMessage(undefined);
+        "#,
+    );
+    assert_eq!(out, ["TypeError", "received true"]);
+}
+
 /// A page that replaces the timer globals (with wrappers that only queue
 /// the callbacks, as some app frameworks do until their scheduler starts)
 /// must not hold up the engine's own tasks: port messages, idle callbacks,
