@@ -85,7 +85,7 @@
       if (this.locked) return Promise.reject(new TypeError('Cannot pipe a locked stream'));
       if (dest.locked) return Promise.reject(new TypeError('Cannot pipe to a locked stream'));
       const { preventClose, preventAbort, preventCancel, signal } = options || {};
-      const reader = this.getReader();
+      const reader = new ReadableStreamDefaultReader(this);
       const writer = dest.getWriter();
       this[S].disturbed = true;
       return new Promise((resolve, reject) => {
@@ -108,7 +108,7 @@
         if (signal) { if (signal.aborted) { onAbort(); return; } signal.addEventListener('abort', onAbort); }
         const loop = () => {
           if (done) return;
-          writer.ready.then(() => reader.read()).then(({ value, done: end }) => {
+          writer.ready.then(() => read(reader, null, true)).then(({ value, done: end }) => {
             if (done) return;
             if (end) {
               if (!preventClose) writer.close().then(() => finish(), (e) => finish(e, true));
@@ -169,7 +169,7 @@
         }
         // A branch can be canceled while the source fills this view.
         const sourceView = view ? new Uint8Array(view.buffer.slice(0), view.byteOffset, view.byteLength) : undefined;
-        chunk = sourceView ? reader.read(sourceView) : reader.read();
+        chunk = read(reader, sourceView, true);
       } catch (error) {
         cancelSource(error);
         return;
@@ -276,7 +276,7 @@
           s.queue.push({ chunk: remaining, size: remaining.byteLength });
           s.queueSize += remaining.byteLength;
         }
-      } else reader[S].requests.shift().resolve({ value: chunk, done: false });
+      } else reader[S].requests.shift().resolve(chunk, false);
     } else {
       let sz = 1;
       try { sz = s.bytes ? chunk.byteLength : s.size(chunk); } catch (e) { errorStream(stream, e); throw e; }
@@ -291,7 +291,7 @@
     const n = Math.min(view.byteLength, src.byteLength);
     new Uint8Array(view.buffer, view.byteOffset, n).set(src.subarray(0, n));
     const Ctor = view.constructor;
-    req.resolve({ value: new Ctor(view.buffer, view.byteOffset, n / (Ctor.BYTES_PER_ELEMENT || 1)), done: false });
+    req.resolve(new Ctor(view.buffer, view.byteOffset, n / (Ctor.BYTES_PER_ELEMENT || 1)), false);
     return src.byteLength - n;
   }
   function closeController(c) {
@@ -310,7 +310,7 @@
     for (const req of r[S].requests) {
       const view = !canceled && req.view;
       req.closed = !!view;
-      req.resolve({ value: view ? closedView(view) : undefined, done: true });
+      req.resolve(view ? closedView(view) : undefined, true);
     }
     r[S].requests = [];
     r[S].resolveClosed();
@@ -385,12 +385,12 @@
       r[S].requests.shift();
       const v = req.view;
       const Ctor = v.constructor;
-      req.resolve({ value: new Ctor(v.buffer, v.byteOffset, bytesWritten / (Ctor.BYTES_PER_ELEMENT || 1)), done: false });
+      req.resolve(new Ctor(v.buffer, v.byteOffset, bytesWritten / (Ctor.BYTES_PER_ELEMENT || 1)), false);
     }
     respondWithNewView(view) {
       const { req, ctrl } = this[S];
       ctrl[S].stream[S].reader[S].requests.shift();
-      req.resolve({ value: view, done: false });
+      req.resolve(view, false);
     }
   }
   tag(ReadableStreamBYOBRequest, 'ReadableStreamBYOBRequest');
@@ -420,12 +420,17 @@
     if (stream[S].state === 'closed') st.resolveClosed();
     if (stream[S].state === 'errored') st.rejectClosed(stream[S].storedError);
   }
-  function read(r, view) {
+  const readResult = (value, done) => ({ value, done });
+  // Internal algorithms consume chunks without resolving a promise with a
+  // public result dictionary that can inherit a page-defined `then`.
+  const internalReadResult = (value, done) => ({ __proto__: null, value, done });
+  function read(r, view, internal = false) {
+    const result = internal ? internalReadResult : readResult;
     const st = r[S];
     if (!st.stream) return Promise.reject(new TypeError('This readable stream reader has been released and cannot be used to read from its previous owner stream'));
     const stream = st.stream;
     stream[S].disturbed = true;
-    if (stream[S].state === 'closed') return Promise.resolve({ value: view ? closedView(view) : undefined, done: true });
+    if (stream[S].state === 'closed') return Promise.resolve(result(view ? closedView(view) : undefined, true));
     if (stream[S].state === 'errored') return Promise.reject(stream[S].storedError);
     const c = stream[S].controller;
     if (c[S].queue.length > 0) {
@@ -433,7 +438,7 @@
       let value;
       if (view) {
         const left = new Promise((resolve) => {
-          const rest = fillByob({ view, resolve }, item.chunk);
+          const rest = fillByob({ view, resolve: (value, done) => resolve(result(value, done)) }, item.chunk);
           const consumed = item.size - rest;
           if (rest > 0) {
             item.chunk = item.chunk.subarray(consumed);
@@ -450,9 +455,12 @@
       c[S].queueSize -= item.size;
       value = item.chunk;
       if (c[S].closeRequested && c[S].queue.length === 0) closeStream(stream); else callPull(c);
-      return Promise.resolve({ value, done: false });
+      return Promise.resolve(result(value, false));
     }
-    return new Promise((resolve, reject) => { st.requests.push({ resolve, reject, view }); callPull(c); });
+    return new Promise((resolve, reject) => {
+      st.requests.push({ resolve: (value, done) => resolve(result(value, done)), reject, view });
+      callPull(c);
+    });
   }
   class ReadableStreamDefaultReader extends ReaderBase {
     constructor(stream) {
@@ -761,6 +769,8 @@
   const structuredClone = g.structuredClone;
   hidden(g, '__rhStreams', {
     cloneBody: (stream) => tee(stream, structuredClone),
+    acquireBodyReader: (stream) => new ReadableStreamDefaultReader(stream),
+    readBodyChunk: (reader) => read(reader, null, true),
     isDisturbed: (s) => !!(s && s[S] && s[S].disturbed),
     isByteStream: (s) => !!s?.[S]?.controller?.[S]?.bytes,
   });

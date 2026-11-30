@@ -999,6 +999,11 @@ pub(crate) fn has_network_fetch_body(realm: &mut Realm, _: Value, args: &[Value]
     fetch_body_flag(realm, args, |body| body.network.is_some())
 }
 
+pub(crate) fn fetch_take_body_bytes(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let bytes = take_body(realm, &arg(args, 0))?;
+    Ok(make_array_buffer(realm, bytes))
+}
+
 pub(crate) fn fetch_read_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(owner) = arg(args, 0).as_object() else {
         return rejected(realm, "TypeError", "Illegal invocation");
@@ -1058,7 +1063,11 @@ fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
                     drop(take_network_body_reader(realm, pending.owner));
                     Value::Null
                 } else {
-                    make_array_buffer(realm, bytes)
+                    let chunk = realm.new_object_with_proto(None);
+                    let _root = realm.root_object(chunk);
+                    let buffer = make_array_buffer(realm, bytes);
+                    realm.define_property(chunk, "buffer", buffer, ALL);
+                    Value::Object(chunk)
                 };
                 let _ = realm.call(pending.resolve.clone(), Value::Undefined, &[chunk]);
             }
