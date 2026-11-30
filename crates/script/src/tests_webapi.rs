@@ -1200,6 +1200,62 @@ fn streams_readable_writable_transform() {
 }
 
 #[test]
+fn aborted_network_response_consumers_reject_before_the_next_microtask() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut env = crate::tests::MockEnv::new("<body></body>");
+    env.url = rabbithole_net::Url::parse_absolute(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    let mut host = crate::ScriptHost::new(&mut env);
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+            if line.as_slice() == b"\r\n" { break; }
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").unwrap();
+    });
+    let mut output = run(&mut env, &mut host, r#"
+        (async () => {
+            const controller = new AbortController();
+            const reason = {aborted: true};
+            const response = await fetch('/body', {signal: controller.signal});
+            controller.abort(reason);
+            const methods = ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text', 'text'];
+            const order = [];
+            const results = methods.map(method => response[method]().then(
+                () => false,
+                error => { order.push(method); return error === reason; }
+            ));
+            Promise.resolve().then(() => order.push('checkpoint'));
+            const matched = (await Promise.all(results)).every(Boolean);
+            const unlocked = !response.bodyUsed && !response.body.locked;
+            const reader = response.body.getReader();
+            const lockError = await response.text().then(() => false, error => error instanceof TypeError);
+            reader.releaseLock();
+            console.log(matched, unlocked, lockError, order.join(','));
+        })().catch(error => console.log(String(error)));
+    "#);
+    let start = Instant::now();
+    while output.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        let before = env.logs.len();
+        host.run_timers(&mut env, 1000.0 + start.elapsed().as_secs_f64() * 1000.0);
+        host.run_jobs(&mut env);
+        output.extend(env.logs[before..].iter().filter(|(level, _)| level == "log").map(|(_, msg)| msg.clone()));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(output, ["true true true arrayBuffer,blob,bytes,formData,json,text,text,checkpoint"]);
+    server.join().unwrap();
+}
+
+#[test]
 fn response_body_consumption_does_not_assimilate_internal_results() {
     let out = logs_of("<body></body>", r#"
         (async () => {
