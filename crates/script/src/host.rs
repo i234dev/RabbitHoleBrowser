@@ -841,6 +841,40 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
     Ok(el)
 }
 
+/// Construct an autonomous initial parser token without an upgrade stack.
+/// The result can be a different element from the one created by `super()`.
+pub(crate) fn construct_autonomous_parser_element(realm: &mut Realm, token: NodeRef, def: &crate::shadow::CeDefinition) -> Value {
+    let constructor = def.ctor.as_object().expect("custom element constructor");
+    let result = realm.construct(def.ctor.clone(), &[], def.ctor.clone()).and_then(|element| {
+        let Some(node) = node_of(realm, &element) else {
+            return realm.type_error("An autonomous custom element constructor must return an HTMLElement");
+        };
+        let is_html = with_doc(node.doc, |doc| {
+            node.node < doc.node_count() && doc.element(node.node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Html && !e.tag.starts_with('#'))
+        });
+        if !is_html {
+            return realm.type_error("An autonomous custom element constructor must return an HTMLElement");
+        }
+        let valid = node.doc == token.doc && with_doc(node.doc, |doc| {
+            doc.element(node.node).is_some_and(|el| el.tag == def.name && el.attrs.is_empty())
+                && doc.first_child(node.node).is_none() && doc.parent(node.node).is_none()
+        });
+        if !valid {
+            return Err(crate::misc::dom_exception(realm, "NotSupportedError", "The custom element constructor returned an element with an invalid name, document, attributes, children, or parent."));
+        }
+        Ok(element)
+    });
+    match result {
+        Ok(element) => element,
+        Err(error) => {
+            let _error_root = error.as_object().map(|error| realm.root_object(error));
+            let element = wrap(realm, token);
+            failed_custom_element(realm, token, &element, constructor, true, error);
+            element
+        }
+    }
+}
+
 /// Run a custom element's constructor for an existing node (upgrade) if it
 /// has not run yet. Returns the element wrapper.
 pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate::shadow::CeDefinition, synchronous_creation: bool) -> Value {
@@ -891,40 +925,41 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
                 crate::shadow::call_callback(realm, &el, "attributeChangedCallback", &[Value::str(&name), Value::Null, Value::str(&value), namespace]);
             }
         }
-        Err(e) => {
-            // HTMLElement's constructor already marked it upgraded when
-            // super() ran; the rest of the constructor failed, so the
-            // element is "failed" (spec: no reactions, never retried).
-            {
-                let st = state();
-                let mut st = st.borrow_mut();
-                st.ce_upgraded.remove(&n);
-                st.shadow.instances.remove(&n);
-                st.ce_failed.insert(n);
-            }
-            with_doc(n.doc, |doc| doc.defined_custom.remove(&n.node));
-            if parser_creates && def.extends.is_none() {
-                if let V::Object(o) = el.v() {
-                    let p = proto("HTMLUnknownElement");
-                    realm.obj_mut(o).set_proto(Some(p));
-                    realm.set_class_name(o, "HTMLUnknownElement");
-                }
-            }
-            // Report the exception to the realm of the definition's
-            // constructor, even when another document owns the element.
-            let _error_root = e.as_object().map(|error| realm.root_object(error));
-            let definition_global = realm.function_realm(constructor).ok()
-                .map(|index| realm.realm_global(index)).unwrap_or_else(|| realm.global());
-            let report = realm.get_str(Value::Object(definition_global), "reportError").unwrap_or(Value::Undefined);
-            if realm.is_callable(&report) {
-                let _ = realm.call(report, Value::Undefined, &[e]);
-            } else {
-                let msg = realm.error_to_string(&e);
-                with_env(|env| env.log("error", &format!("Uncaught {msg} (custom element constructor)")));
-            }
-        }
+        Err(e) => failed_custom_element(realm, n, &el, constructor, parser_creates && def.extends.is_none(), e),
     }
     el
+}
+
+fn failed_custom_element(realm: &mut Realm, n: NodeRef, element: &Value, constructor: ObjectId, unknown: bool, error: Value) {
+    // `super()` may already have marked the element custom. Failed
+    // construction discards its pending reactions and cannot be retried.
+    {
+        let st = state();
+        let mut st = st.borrow_mut();
+        st.ce_upgraded.remove(&n);
+        st.shadow.instances.remove(&n);
+        st.ce_failed.insert(n);
+    }
+    with_doc(n.doc, |doc| doc.defined_custom.remove(&n.node));
+    if unknown {
+        if let Some(id) = host_obj(realm, element) {
+            let prototype = proto("HTMLUnknownElement");
+            realm.obj_mut(id).set_proto(Some(prototype));
+            realm.set_class_name(id, "HTMLUnknownElement");
+        }
+    }
+    // Report the exception to the realm of the definition's constructor,
+    // even when another document owns the element.
+    let _error_root = error.as_object().map(|error| realm.root_object(error));
+    let definition_global = realm.function_realm(constructor).ok()
+        .map(|index| realm.realm_global(index)).unwrap_or_else(|| realm.global());
+    let report = realm.get_str(Value::Object(definition_global), "reportError").unwrap_or(Value::Undefined);
+    if realm.is_callable(&report) {
+        let _ = realm.call(report, Value::Undefined, &[error]);
+    } else {
+        let msg = realm.error_to_string(&error);
+        with_env(|env| env.log("error", &format!("Uncaught {msg} (custom element constructor)")));
+    }
 }
 
 pub(crate) fn is_later_parser_snapshot_node(n: NodeRef) -> bool {
