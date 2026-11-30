@@ -1,6 +1,7 @@
 //! JavaScript integration: the engine implements [`HostEnv`] for a page and
 //! drives the [`ScriptHost`] (script execution at load, timers, events).
 
+use crate::frames::FrameNavigation;
 use crate::{Engine, Loader, Page, ScriptSource};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
@@ -17,6 +18,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 pub struct PendingNavigation {
     pub request: Request,
     pub replace: bool,
+    pub reload_srcdoc: bool,
 }
 
 /// A dialog a script asked for (`alert`, `confirm`, `prompt`).
@@ -374,7 +376,7 @@ impl EngineEnv<'_> {
                 return;
             }
         }
-        self.page.script.pending_navigation = Some(PendingNavigation { request, replace: false });
+        self.page.script.pending_navigation = Some(PendingNavigation { request, replace: false, reload_srcdoc: false });
     }
 
     fn with_frame_layout<T>(&mut self, frame: Option<u64>, read: impl FnOnce(&Page) -> Option<T>) -> Option<T> {
@@ -755,6 +757,7 @@ impl HostEnv for EngineEnv<'_> {
         self.page.script.pending_navigation = Some(PendingNavigation {
             request: Request::get(url).with_referer(self.page.url.clone()).with_referrer_policy(self.page.referrer_policy),
             replace,
+            reload_srcdoc: false,
         });
     }
     fn reload_document(&mut self, url: Url) {
@@ -762,6 +765,9 @@ impl HostEnv for EngineEnv<'_> {
             return;
         }
         self.navigate(url, true);
+        if let Some(nav) = self.page.script.pending_navigation.as_mut() {
+            nav.reload_srcdoc = self.page.srcdoc.is_some();
+        }
     }
     fn history_url_changed(&mut self, url: &str) {
         self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
@@ -1004,11 +1010,14 @@ impl HostEnv for EngineEnv<'_> {
         if let Some(u) = self.page.resolve(url) {
             if id == self.page.frame_id {
                 self.navigate(u, false);
-            } else if !self.engine.replace_pending_frame_navigation(self.page, id, &u) {
-                self.engine.frames.borrow_mut().navigations.push((id, u));
-                crate::frames::set_mail_pending();
+            } else {
+                self.queue_frame_navigation(id, FrameNavigation::Navigate(u));
             }
         }
+    }
+    fn reload_frame(&mut self, id: u64, url: &str) {
+        let Some(url) = self.page.resolve(url) else { return };
+        self.queue_frame_navigation(id, FrameNavigation::ReloadSrcdoc(url));
     }
     fn frame_of_element(&self, node: NodeId) -> Option<u64> {
         self.page.frames.get(node).map(|c| c.id)
@@ -1189,11 +1198,11 @@ impl HostEnv for EngineEnv<'_> {
         // A navigation the frame's realm starts from another frame's script
         // (`frame.contentWindow.location.href = ...`) is a navigation of
         // that frame, as through `navigate_frame`.
-        fn own_navigation(page: &mut Page, before: bool) -> Option<Url> {
+        fn own_navigation(page: &mut Page, before: bool) -> Option<PendingNavigation> {
             if before {
                 return None;
             }
-            page.script.pending_navigation.take().map(|n| n.request.url)
+            page.script.pending_navigation.take()
         }
         let nav;
         if let Some(anc) = crate::frames::ancestor_page(frame) {
@@ -1230,11 +1239,8 @@ impl HostEnv for EngineEnv<'_> {
             let _ = crate::frames::find_frame_page_mut(self.page, frame);
             nav = started;
         }
-        if let Some(url) = nav {
-            if !self.engine.replace_pending_frame_navigation(self.page, frame, &url) {
-                self.engine.frames.borrow_mut().navigations.push((frame, url));
-                crate::frames::set_mail_pending();
-            }
+        if let Some(nav) = nav {
+            self.queue_frame_navigation(frame, nav.into());
         }
         true
     }

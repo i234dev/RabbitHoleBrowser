@@ -217,7 +217,10 @@
         const href = location.href;
         // Reloading the initial blank document must leave its iframe's
         // pending attribute navigation alone.
-        if (href && href.split('#', 1)[0] !== 'about:blank') info(id, 'navigate', href);
+        const current = href.split('#', 1)[0];
+        if (href && current !== 'about:blank') {
+          info(id, current.split('?', 1)[0] === 'about:srcdoc' ? 'reload' : 'navigate', href);
+        }
       },
       toString() { return this.href; },
     };

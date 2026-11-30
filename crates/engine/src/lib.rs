@@ -263,10 +263,17 @@ fn document_referrer_policy(doc: &Document) -> Option<rabbithole_net::ReferrerPo
     policy
 }
 
+/// Original document resource and about base URL of a loaded srcdoc.
+struct SrcdocDocument {
+    html: String,
+    fallback_base: Url,
+}
+
 /// Everything needed to build a [`Page`]; plain data, `Send`.
 pub struct LoadedPage {
     pub url: Url,
     pub base_url: Url,
+    srcdoc: Option<Arc<SrcdocDocument>>,
     pub doc: Document,
     pub title: String,
     pub status: u16,
@@ -440,7 +447,12 @@ impl Loader {
     /// relative subresource URLs resolve (HTML "fallback base URL").
     pub fn load_srcdoc(&self, html: &str, url: Url, fallback_base: Url, viewport: Viewport) -> LoadedPage {
         let doc = rabbithole_html::parse_with_scripting(html, self.load_scripts);
-        self.load_document_with_base(doc, url, Some(fallback_base), viewport)
+        let srcdoc = (url.scheme == "about" && url.path == "srcdoc").then(|| {
+            Arc::new(SrcdocDocument { html: html.to_string(), fallback_base: fallback_base.clone() })
+        });
+        let mut loaded = self.load_document_with_base(doc, url, Some(fallback_base), viewport);
+        loaded.srcdoc = srcdoc;
+        loaded
     }
 
     /// Prepare a page from a parsed document (HTML or XML).
@@ -538,6 +550,7 @@ impl Loader {
         LoadedPage {
             url,
             base_url,
+            srcdoc: None,
             doc,
             title,
             status: 200,
@@ -1381,6 +1394,7 @@ pub struct Page {
     pub url: Url,
     /// Base for relative URLs (`<base href>` or the document URL).
     pub base_url: Url,
+    srcdoc: Option<Arc<SrcdocDocument>>,
     pub doc: Document,
     pub title: String,
     pub status: u16,
@@ -1791,6 +1805,7 @@ impl Engine {
             fonts,
             url: loaded.url,
             base_url: loaded.base_url,
+            srcdoc: loaded.srcdoc,
             doc: loaded.doc,
             title: loaded.title,
             status: loaded.status,
@@ -2748,6 +2763,7 @@ impl Page {
         let target = meta_refresh_target(self, scripting, immediate_only)?;
         self.script.declarative_refresh_document = Some(self.doc.weak_identity());
         Some(PendingNavigation {
+            reload_srcdoc: false,
             request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy),
             replace: true,
         })
