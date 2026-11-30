@@ -1458,6 +1458,12 @@ impl Engine {
         *self.local_storage.lock().unwrap() = LocalStorage::load(path);
     }
 
+    /// Load IndexedDB snapshots for this profile and persist future commits.
+    pub fn set_indexed_db_storage_path(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
+        self.indexed_db = rabbithole_script::IndexedDbRegistry::open(path)?;
+        Ok(())
+    }
+
     /// Configure Cache Storage data budgets without clearing existing entries.
     pub fn set_cache_storage_limits(&self, limits: rabbithole_script::CacheStorageLimits) -> Result<(), String> {
         self.service_workers.set_cache_storage_limits(limits)

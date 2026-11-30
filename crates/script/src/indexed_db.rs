@@ -3,6 +3,10 @@
 //! shared, including by the GUI's independent content threads.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rabbithole_js::{JsResult, Realm, Value, V};
@@ -11,7 +15,7 @@ use crate::env::with_env;
 use crate::host::{arg, arg_str, call_logged, root_value, state};
 
 type Ticket = u64;
-type Stores = BTreeMap<String, String>;
+type Stores = BTreeMap<String, Arc<str>>;
 
 #[derive(Clone, Debug, Default)]
 pub struct IndexedDbRegistry(Arc<Mutex<Registry>>);
@@ -21,12 +25,128 @@ struct Registry {
     next: Ticket,
     databases: BTreeMap<(String, String), Database>,
     notices: BTreeMap<Ticket, Vec<Notice>>,
+    disk: Option<Disk>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Committed {
     version: u64,
     stores: Stores,
+}
+
+const STORAGE_HEADER: &[u8] = b"RHIDB\0\x01";
+const MAX_ORIGIN_BYTES: usize = 256 * 1024 * 1024;
+
+impl Committed {
+    fn bytes(&self, origin: &str, name: &str) -> usize {
+        if self.version == 0 { return 0; }
+        let header = STORAGE_HEADER.len().saturating_add(32)
+            .saturating_add(origin.len()).saturating_add(name.len());
+        self.stores.iter().fold(header, |bytes, (name, data)| {
+            bytes.saturating_add(16).saturating_add(name.len()).saturating_add(data.len())
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Disk {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl Disk {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(dir.join(".lock"))?;
+        lock.try_lock()?;
+        Ok(Self { dir, _lock: lock })
+    }
+
+    fn path(&self, key: &(String, String)) -> PathBuf {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(key.0.as_bytes());
+        digest.update(&[0]);
+        digest.update(key.1.as_bytes());
+        let digest = digest.finish();
+        let mut name = String::new();
+        for byte in digest.as_ref() {
+            write!(name, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        name.push_str(".idb");
+        self.dir.join(name)
+    }
+
+    fn load(&self) -> io::Result<BTreeMap<(String, String), Database>> {
+        let mut databases = BTreeMap::new();
+        for file in std::fs::read_dir(&self.dir)? {
+            let file = file?;
+            let path = file.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("idb") { continue; }
+            if !file.file_type()?.is_file() { return Err(invalid_snapshot()); }
+            let bytes = std::fs::read(&path)?;
+            let (key, committed) = read_snapshot(&bytes)?;
+            if self.path(&key) != path { return Err(invalid_snapshot()); }
+            if committed.version != 0 {
+                databases.insert(key, Database { committed, ..Database::default() });
+            }
+        }
+        Ok(databases)
+    }
+
+    fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
+        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| {
+            file.write_all(STORAGE_HEADER)?;
+            write_string(file, &key.0)?;
+            write_string(file, &key.1)?;
+            file.write_all(&data.version.to_le_bytes())?;
+            file.write_all(&(data.stores.len() as u64).to_le_bytes())?;
+            for (name, value) in &data.stores {
+                write_string(file, name)?;
+                write_string(file, value)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn write_string(writer: &mut File, value: &str) -> io::Result<()> {
+    writer.write_all(&(value.len() as u64).to_le_bytes())?;
+    writer.write_all(value.as_bytes())
+}
+
+fn invalid_snapshot() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid IndexedDB snapshot")
+}
+
+fn read_number(reader: &mut &[u8]) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    reader.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_string(reader: &mut &[u8]) -> io::Result<String> {
+    let length = usize::try_from(read_number(reader)?).map_err(|_| invalid_snapshot())?;
+    let bytes = *reader;
+    let (value, remaining) = bytes.split_at_checked(length).ok_or_else(invalid_snapshot)?;
+    *reader = remaining;
+    Ok(std::str::from_utf8(value).map_err(|_| invalid_snapshot())?.to_owned())
+}
+
+fn read_snapshot(bytes: &[u8]) -> io::Result<((String, String), Committed)> {
+    let mut reader = bytes.strip_prefix(STORAGE_HEADER).ok_or_else(invalid_snapshot)?;
+    let key = (read_string(&mut reader)?, read_string(&mut reader)?);
+    let version = read_number(&mut reader)?;
+    let count = read_number(&mut reader)?;
+    if version > (1 << 53) - 1 || (version == 0 && count != 0) { return Err(invalid_snapshot()); }
+    let mut stores = Stores::new();
+    for _ in 0..count {
+        let name = read_string(&mut reader)?;
+        let value = read_string(&mut reader)?;
+        if stores.insert(name, Arc::from(value)).is_some() { return Err(invalid_snapshot()); }
+    }
+    if !reader.is_empty() { return Err(invalid_snapshot()); }
+    Ok((key, Committed { version, stores }))
 }
 
 #[derive(Debug, Default)]
@@ -78,19 +198,29 @@ impl Registry {
         self.next += 1;
         self.next
     }
+
+    fn usage(&self, origin: &str) -> usize {
+        self.databases.iter().filter(|((key, _), _)| key == origin)
+            .map(|((_, name), db)| db.committed.bytes(origin, name))
+            .fold(0, usize::saturating_add)
+    }
 }
 
 impl IndexedDbRegistry {
-    pub fn usage(&self, origin: &str) -> usize {
-        let registry = self.0.lock().unwrap();
-        registry.databases.iter().filter(|((key, _), _)| key == origin)
-            .map(|((_, name), db)| {
-                if db.committed.version == 0 { return 0; }
-                db.committed.stores.iter().fold(name.len(), |bytes, (name, data)| {
-                    bytes.saturating_add(name.len()).saturating_add(data.len())
-                })
-            }).fold(0, usize::saturating_add)
+    /// Open the databases associated with one browser profile. A second process
+    /// cannot write a stale copy of the same profile while this registry is live.
+    pub fn open(dir: PathBuf) -> io::Result<Self> {
+        let disk = Disk::open(dir)?;
+        let databases = disk.load()?;
+        let registry = Registry { disk: Some(disk), databases, ..Registry::default() };
+        Ok(Self(Arc::new(Mutex::new(registry))))
     }
+
+    pub fn usage(&self, origin: &str) -> usize {
+        self.0.lock().unwrap().usage(origin)
+    }
+
+    pub fn quota(&self) -> usize { MAX_ORIGIN_BYTES }
 }
 
 impl Binding {
@@ -200,7 +330,7 @@ fn stores(realm: &mut Realm, value: &Value) -> JsResult<Stores> {
         let [name, data] = pair.as_slice() else {
             return Err(realm.throw_type_error("Invalid IndexedDB store record"));
         };
-        stores.insert(string(realm, name)?, string(realm, data)?);
+        stores.insert(string(realm, name)?, Arc::from(string(realm, data)?));
     }
     Ok(stores)
 }
@@ -219,6 +349,7 @@ enum ConnectionState {
     Opened(Ticket, Committed),
     Upgrading(Ticket, Committed, u64),
     Deleted(u64),
+    StorageError(io::Error),
 }
 
 fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticket, id: Ticket) -> ConnectionState {
@@ -257,7 +388,14 @@ fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticke
         return ConnectionState::Wait;
     }
     if op.deleting {
-        db.committed = Committed::default();
+        let empty = Committed::default();
+        if let Some(disk) = &registry.disk {
+            if let Err(error) = disk.save(key, &empty) {
+                db.opens.pop_front();
+                return ConnectionState::StorageError(error);
+            }
+        }
+        db.committed = empty;
         db.opens.pop_front();
         return ConnectionState::Deleted(old);
     }
@@ -274,6 +412,7 @@ fn connection_reply(realm: &mut Realm, reply: ConnectionState) -> Value {
         ]),
         ConnectionState::WrongVersion(old) => realm.new_array_value(vec![Value::str("version"), number(old)]),
         ConnectionState::Deleted(old) => realm.new_array_value(vec![Value::str("deleted"), number(old)]),
+        ConnectionState::StorageError(error) => realm.new_array_value(vec![Value::str("storageError"), Value::str(&error.to_string())]),
         ConnectionState::Opened(connection, committed) => {
             let entries = snapshot(realm, &committed);
             realm.new_array_value(vec![Value::str("opened"), number(connection), number(committed.version), entries])
@@ -331,11 +470,12 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             let V::Number(version) = arg(args, 3).v() else { return Err(realm.throw_type_error("Expected an IndexedDB version")); };
             let version = version as u64;
             let records = stores(realm, &arg(args, 4))?;
-            if let Some(db) = state.databases.get_mut(&key) {
-                if db.opens.front().is_some_and(|op| op.id == ticket && op.owner == owner && op.upgrade_connection.is_some()) {
-                    db.committed = Committed { version, stores: records };
-                    return Ok(Value::Bool(true));
-                }
+            if state.databases.get(&key).and_then(|db| db.opens.front())
+                .is_some_and(|op| op.id == ticket && op.owner == owner && op.upgrade_connection.is_some())
+            {
+                let committed = Committed { version, stores: records };
+                persist(realm, &mut state, &key, committed)?;
+                return Ok(Value::Bool(true));
             }
             Ok(Value::Bool(false))
         }
@@ -377,10 +517,12 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
         }
         "commitTx" => {
             let records = stores(realm, &arg(args, 3))?;
-            if let Some(db) = state.databases.get_mut(&key) {
+            if let Some(db) = state.databases.get(&key) {
                 if let Some(tx) = db.transactions.iter().find(|tx| tx.id == ticket && tx.owner == owner && tx.started && tx.write) {
                     if records.keys().eq(tx.scope.iter()) {
-                        db.committed.stores.extend(records);
+                        let mut committed = db.committed.clone();
+                        committed.stores.extend(records);
+                        persist(realm, &mut state, &key, committed)?;
                         return Ok(Value::Bool(true));
                     }
                 }
@@ -395,4 +537,18 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
         }
         _ => Err(realm.throw_type_error("Unknown IndexedDB operation")),
     }
+}
+
+fn persist(realm: &mut Realm, registry: &mut Registry, key: &(String, String), data: Committed) -> JsResult<()> {
+    let existing = registry.databases.get(key).expect("validated database ticket").committed.bytes(&key.0, &key.1);
+    let usage = registry.usage(&key.0);
+    let proposed = usage.saturating_sub(existing).saturating_add(data.bytes(&key.0, &key.1));
+    if proposed > MAX_ORIGIN_BYTES && proposed > usage {
+        return Err(crate::misc::dom_exception(realm, "QuotaExceededError", "IndexedDB origin storage limit exceeded"));
+    }
+    if let Some(disk) = &registry.disk {
+        disk.save(key, &data).map_err(|error| crate::misc::dom_exception(realm, "UnknownError", &error.to_string()))?;
+    }
+    registry.databases.get_mut(key).expect("validated database ticket").committed = data;
+    Ok(())
 }

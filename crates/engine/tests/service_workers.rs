@@ -125,6 +125,84 @@ fn indexeddb_worker_receives_the_same_database_and_coordinates_an_upgrade() {
 }
 
 #[test]
+fn indexeddb_profile_reopens_committed_data_and_isolates_origins() {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let path = std::env::temp_dir().join(format!("rh-idb-profile-{}-{}",
+        std::process::id(), NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir(&path).unwrap();
+    let profile = Scratch(path);
+    let root = profile.0.join("indexeddb");
+    let html = "<!doctype html><body>IndexedDB profile test";
+    let first_origin = Server::new(&[("/", "text/html", html, &[])]);
+    let other_origin = Server::new(&[("/", "text/html", html, &[])]);
+    let viewport = Viewport { width: 640.0, height: 480.0 };
+
+    {
+        let mut engine = engine();
+        engine.set_indexed_db_storage_path(root.clone()).unwrap();
+        let mut page = engine.load(&first_origin.origin, viewport).unwrap();
+        engine.eval_in_page(&mut page, r#"
+          var finished = false;
+          const init = indexedDB.open('notes', 7);
+          init.onupgradeneeded = () => {
+            const store = init.result.createObjectStore('records', {keyPath: 'id', autoIncrement: true});
+            store.createIndex('byName', 'name');
+            store.add({name: 'keep', text: new Blob(['persisted'])});
+          };
+          init.onsuccess = () => {
+            const db = init.result;
+            const tx = db.transaction('records', 'readwrite');
+            tx.objectStore('records').add({name: 'discard'}).onsuccess = () => tx.abort();
+            tx.onabort = () => { db.close(); finished = true; };
+          };
+        "#);
+        wait(&engine, &mut page, "finished === true");
+        assert!(engine.indexed_db.usage(&first_origin.origin) > 0);
+    }
+    // A crash before publishing a staging file must leave the named snapshot readable.
+    std::fs::write(root.join(".interrupted-commit.tmp"), b"partial snapshot").unwrap();
+
+    let mut restarted = engine();
+    restarted.set_indexed_db_storage_path(root).unwrap();
+    let mut page = restarted.load(&first_origin.origin, viewport).unwrap();
+    restarted.eval_in_page(&mut page, r#"
+      var finished = false;
+      const request = indexedDB.open('notes');
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('records', 'readwrite');
+        const store = tx.objectStore('records');
+        const read = store.index('byName').get('keep');
+        const missing = store.index('byName').get('discard');
+        const newKey = store.add({name: 'second'});
+        tx.oncomplete = async () => {
+          const record = read.result;
+          finished = db.version === 7 && (await record.text.text()) === 'persisted'
+            && record.id === 1 && missing.result === undefined && newKey.result === 2;
+          db.close();
+        };
+      };
+    "#);
+    wait(&restarted, &mut page, "finished === true");
+
+    let mut unrelated = restarted.load(&other_origin.origin, viewport).unwrap();
+    restarted.eval_in_page(&mut unrelated, "var count; indexedDB.databases().then(dbs => count = dbs.length)");
+    wait(&restarted, &mut unrelated, "count === 0");
+
+    let mut other_profile = engine();
+    other_profile.set_indexed_db_storage_path(profile.0.join("other-profile")).unwrap();
+    let mut page = other_profile.load(&first_origin.origin, viewport).unwrap();
+    other_profile.eval_in_page(&mut page, "var count; indexedDB.databases().then(dbs => count = dbs.length)");
+    wait(&other_profile, &mut page, "count === 0");
+}
+
+#[test]
 fn real_service_worker_script_activates_and_survives_document_navigation() {
     let first = r#"<!doctype html><script>
       var installed = false, states = [];
