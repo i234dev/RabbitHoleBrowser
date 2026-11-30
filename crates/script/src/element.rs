@@ -2446,13 +2446,42 @@ fn option_selection_attribute(name: &str) -> bool {
     matches!(name, "selected" | "disabled")
 }
 
+pub(crate) fn queue_selectedcontent_update(realm: &mut Realm, select: NodeRef) {
+    let wrapper = wrap(realm, select);
+    let object = wrapper.as_object().expect("select wrapper");
+    if !state().borrow_mut().pending_selectedcontent_updates.insert(object) {
+        return;
+    }
+    let _root = realm.root(wrapper.clone());
+    let job = realm.new_native_function("", 1, run_selectedcontent_update);
+    realm.enqueue_callback(Value::Object(job), Value::Undefined, vec![wrapper]);
+}
+
+fn run_selectedcontent_update(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let wrapper = arg(args, 0);
+    let object = wrapper.as_object().expect("select wrapper in queued job");
+    if state().borrow_mut().pending_selectedcontent_updates.remove(&object) {
+        if let Some(select) = node_of(realm, &wrapper) {
+            update_selectedcontent(realm, select);
+            if select.doc == 0 { mark_dirty(); }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
 fn update_selectedcontent(realm: &mut Realm, select: NodeRef) {
+    {
+        let host = state();
+        let mut host = host.borrow_mut();
+        if !host.pending_selectedcontent_updates.is_empty() {
+            if let Some(&wrapper) = host.wrappers.get(&select) {
+                host.pending_selectedcontent_updates.remove(&wrapper);
+            }
+        }
+    }
     let changes = with_doc(select.doc, |doc| {
         if doc.attr(select.node, "multiple").is_some() { return Vec::new(); }
-        let targets: Vec<_> = doc.descendants(select.node).filter(|&node| {
-            doc.element(node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html && el.tag == "selectedcontent")
-                && doc.selectedcontent_select(node) == Some(select.node)
-        }).collect();
+        let targets: Vec<_> = doc.selectedcontent_elements(select.node).collect();
         if targets.is_empty() { return Vec::new(); }
         let option = doc.first_selected_option(select.node);
         targets.into_iter().map(|target| (target, doc.replace_selectedcontent(target, option))).collect()

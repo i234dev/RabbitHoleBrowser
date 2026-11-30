@@ -726,7 +726,7 @@ impl Document {
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
         self.append_child_inner(parent, child);
-        self.select_tree_changed(parent, child, true);
+        self.select_options_inserted(parent, child);
     }
 
     fn append_child_inner(&mut self, parent: NodeId, child: NodeId) {
@@ -967,11 +967,20 @@ impl Document {
     /// Detach `child` from its parent (it stays allocated; `parent` becomes
     /// None). No-op for the document node.
     pub fn detach(&mut self, child: NodeId) {
-        self.detach_inner(child, false);
+        let _ = self.detach_inner(child, false, false);
     }
 
-    fn detach_inner(&mut self, child: NodeId, moving: bool) {
-        let Some(parent) = self.nodes[child].parent else { return };
+    /// Detach the child and return a select whose display copy needs updating.
+    pub fn detach_with_selectedcontent_update(&mut self, child: NodeId) -> Option<NodeId> {
+        self.detach_inner(child, false, true)
+    }
+
+    fn detach_inner(&mut self, child: NodeId, moving: bool, report_selectedcontent: bool) -> Option<NodeId> {
+        let parent = self.nodes[child].parent?;
+        let select = self.select_for_option_change(parent, child);
+        let display = select.filter(|&select| report_selectedcontent && self.attr(select, "multiple").is_none()
+            && self.selectedcontent_elements(select).next().is_some());
+        let previous_selection = display.and_then(|select| self.first_selected_option(select));
         if !moving && !self.top_layer.is_empty() {
             let removed: Vec<_> = self.top_layer.iter().rev().copied().filter(|&node| {
                 self.is_shadow_including_inclusive_ancestor(child, node)
@@ -1003,7 +1012,11 @@ impl Document {
         c.next_sibling = None;
         if self.history.pending.is_some() { self.history_child(parent, child, prev, next, false); }
         self.record(Mutation::Children { parent, child });
-        self.select_tree_changed(parent, child, false);
+        if let Some(select) = select {
+            self.normalize_select(select);
+        }
+        display.filter(|&select| self.first_selected_option(select) != previous_selection
+            && self.selectedcontent_elements(select).next().is_some())
     }
 
     /// State-preserving move within one shadow-including tree.
@@ -1011,7 +1024,7 @@ impl Document {
         if child == parent || self.is_ancestor(child, parent) || reference == Some(child) {
             return;
         }
-        self.detach_inner(child, true);
+        let _ = self.detach_inner(child, true, false);
         self.insert_before(parent, child, reference);
     }
 
@@ -1044,7 +1057,7 @@ impl Document {
                 }
                 if self.history.pending.is_some() { self.history_child(parent, child, prev, Some(r), true); }
                 self.record(Mutation::Children { parent, child });
-                self.select_tree_changed(parent, child, true);
+                self.select_options_inserted(parent, child);
                 if matches!(self.autofocus, DocumentAutofocus::Candidates(_)) {
                     self.queue_autofocus_insertions(child);
                 }

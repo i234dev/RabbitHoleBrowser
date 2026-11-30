@@ -171,6 +171,8 @@ pub struct HostState {
     pub implicitly_focusable: HashSet<NodeRef>,
     pub mutation_records: HashMap<ObjectId, Vec<MutationRecord>>,
     pub pending_observers: Vec<ObjectId>,
+    /// Select wrappers with a queued selectedcontent update.
+    pub pending_selectedcontent_updates: HashSet<ObjectId>,
     /// Lazily created native callback shared by mutation notification jobs.
     pub mutation_job: Option<rabbithole_js::Root>,
     pub mutation_job_queued: bool,

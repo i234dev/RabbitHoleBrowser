@@ -100,6 +100,14 @@ impl Document {
         select
     }
 
+    /// Display copies that reflect this select's current option.
+    pub fn selectedcontent_elements(&self, select: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.descendants(select).filter(move |&node| {
+            self.element(node).is_some_and(|el| el.ns == Namespace::Html && el.tag == "selectedcontent")
+                && self.selectedcontent_select(node) == Some(select)
+        })
+    }
+
     /// Replace the display copy and return added and removed child nodes
     /// for the caller's mutation and custom-element notifications.
     pub fn replace_selectedcontent(&mut self, target: NodeId, option: Option<NodeId>) -> (Vec<NodeId>, Vec<NodeId>) {
@@ -190,7 +198,7 @@ impl Document {
         self.normalize_select(select);
     }
 
-    fn normalize_select(&mut self, select: NodeId) {
+    pub(super) fn normalize_select(&mut self, select: NodeId) {
         if self.attr(select, "multiple").is_some() { return; }
         let options = self.select_options(select);
         let mut last = None;
@@ -208,16 +216,16 @@ impl Document {
         }
     }
 
-    pub(super) fn select_tree_changed(&mut self, parent: NodeId, child: NodeId, inserted: bool) {
+    pub(super) fn select_for_option_change(&self, parent: NodeId, child: NodeId) -> Option<NodeId> {
         let select = if self.is_element(parent, "select") { Some(parent) } else { self.option_select(parent) };
-        if let Some(select) = select {
-            if !self.descendants(child).any(|n| self.is_element(n, "option")) { return; }
-            if inserted {
-                let root = child;
-                let selected: Vec<_> = self.select_options(select).into_iter()
-                    .filter(|&n| (n == root || self.is_ancestor(root, n)) && self.is_option_selected(n)).collect();
-                for n in selected { self.deselect_other_options(select, n); }
-            }
+        select.filter(|_| self.descendants(child).any(|n| self.is_element(n, "option")))
+    }
+
+    pub(super) fn select_options_inserted(&mut self, parent: NodeId, child: NodeId) {
+        if let Some(select) = self.select_for_option_change(parent, child) {
+            let selected: Vec<_> = self.select_options(select).into_iter()
+                .filter(|&n| (n == child || self.is_ancestor(child, n)) && self.is_option_selected(n)).collect();
+            for n in selected { self.deselect_other_options(select, n); }
             self.normalize_select(select);
         }
     }
