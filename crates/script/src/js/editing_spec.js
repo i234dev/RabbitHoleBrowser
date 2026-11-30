@@ -8696,12 +8696,17 @@ commands.insertparagraph = {
         // appendPlaceholderBreak.
         splitInlineChain = [];
         var linkAtSplit = false;
+        var linkEndsAfterSpace = false;
         for (var inline = getActiveRange().startContainer; inline && inline != container; inline = inline.parentNode) {
             if (isHtmlElement(inline, "a")) {
                 // Leave the link and its inner formats, while retaining
                 // formatting elements that surround the entire link.
                 splitInlineChain = [];
                 linkAtSplit = true;
+                var previous = getFirstEquivalentPoint(node, offset);
+                linkEndsAfterSpace = previous[0].nodeType == Node.TEXT_NODE && inline.contains(previous[0])
+                    && /[ \xa0]/.test(previous[0].data.charAt(previous[1] - 1));
+                if (linkEndsAfterSpace) break;
                 continue;
             }
             if (isHtmlElement(inline, formattingElementNames)
@@ -8807,6 +8812,9 @@ commands.insertparagraph = {
             var placeholder = containedInNewLineRange[0];
             for (var ancestor = placeholder.parentNode; ancestor && ancestor != newContainer; ancestor = ancestor.parentNode) {
                 if (isHtmlElement(ancestor, "a")) {
+                    if (linkEndsAfterSpace) {
+                        while (ancestor.parentNode != newContainer) ancestor = ancestor.parentNode;
+                    }
                     ancestor.parentNode.insertBefore(placeholder, ancestor);
                     ancestor.remove();
                     break;
