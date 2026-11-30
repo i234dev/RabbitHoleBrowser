@@ -1503,6 +1503,7 @@ impl TreeBuilder {
             clonable: flag("shadowrootclonable"),
             serializable: flag("shadowrootserializable"),
             delegates_focus: flag("shadowrootdelegatesfocus"),
+            keep_registry_null: flag("shadowrootcustomelementregistry"),
         });
         let reference = t.attrs.iter().find(|(name, _)| name == "shadowrootreferencetarget").map(|(_, value)| value.clone());
         self.doc.set_shadow_reference_target(root, reference);
