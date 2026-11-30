@@ -3026,8 +3026,6 @@ pub(crate) fn install(realm: &mut Realm) {
     reflect(realm, source, "media", "media", Reflect::Str);
     let time = proto("HTMLTimeElement");
     reflect(realm, time, "dateTime", "datetime", Reflect::Str);
-    let progress = proto("HTMLProgressElement");
-    reflect(realm, progress, "value", "value", Reflect::Double(0.0));
     let area = proto("HTMLAreaElement");
     realm.define_accessor(area, "href", Some(a_href_get), Some(a_href_set), ACC);
 
