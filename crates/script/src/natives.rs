@@ -807,6 +807,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);
     realm.define_method(o, "popoverAncestor", 2, crate::element::popover_ancestor);
     realm.define_method(o, "popoverHintParent", 1, crate::element::popover_hint_parent);
+    realm.define_method(o, "updatePopoverFocus", 3, crate::element::update_popover_focus);
+    realm.define_method(o, "topLayerFocusedElement", 1, crate::element::top_layer_focused_element);
     realm.define_method(o, "attrNamespace", 2, crate::element::attr_namespace_native);
     realm.define_method(o, "validateQName", 1, crate::document::validate_qname);
     realm.define_method(o, "setFragmentHTML", 4, crate::docparser::set_fragment_html);

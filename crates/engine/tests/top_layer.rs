@@ -222,6 +222,56 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn top_layer_focus_respects_shadow_delegation_and_dialog_tab_order() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><button id=prior>Prior</button><dialog id=panel><div id=first></div>\
+         <button tabindex=-1>Pointer only</button><button id=keyboard>Keyboard</button>\
+         <div id=delegate autofocus></div></dialog><dialog id=menu popover><button id=option>Option</button></dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel'), first = document.getElementById('first');
+        const host = document.getElementById('delegate'), prior = document.getElementById('prior');
+        const menu = document.getElementById('menu');
+        first.attachShadow({mode: 'open'}).innerHTML = '<button autofocus>Unrelated scope</button>';
+        host.attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<button id=inside>Delegated</button>';
+        prior.focus();
+        panel.showModal();
+        const delegated = [document.activeElement.id, host.shadowRoot.activeElement.id].join(',');
+        panel.close();
+        host.removeAttribute('autofocus');
+        panel.show();
+        const sequential = document.activeElement.id;
+        panel.close();
+        menu.showPopover();
+        const popover = document.activeElement.id;
+        menu.hidePopover();
+        [delegated, sequential, popover, document.activeElement.id].join('|');
+    "#), "delegate,inside|keyboard|option|prior");
+}
+
+#[test]
+fn popover_hidden_during_autofocus_keeps_both_toggle_events() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><div id=panel popover><input id=control autofocus></div>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel'), events = [];
+        panel.addEventListener('toggle', e => events.push(e.oldState + ':' + e.newState));
+        document.getElementById('control').addEventListener('focus', () => panel.removeAttribute('popover'), {once: true});
+        panel.showPopover();
+        [panel.hasAttribute('popover'), panel.matches(':popover-open')].join('|');
+    "#), "false|false");
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, "events.join(',')"), "open:closed,closed:open");
+}
+
+#[test]
 fn dialog_light_dismiss_distinguishes_overflow_from_empty_viewport() {
     let mut engine = engine();
     let mut page = engine.load_html(

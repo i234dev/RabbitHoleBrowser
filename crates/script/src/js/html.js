@@ -1205,27 +1205,22 @@
   // ---------------------------------------------------- HTMLElement misc
 
   const pendingPopoverToggles = new WeakMap();
-  const changingPopovers = new WeakSet();
+  const showingPopovers = new WeakSet();
+  const hidingPopovers = new WeakSet();
   const closingPopoverStacks = new WeakSet();
   const previousPopoverFocus = new WeakMap();
   const ToggleEventCtor = g.ToggleEvent;
-  function queuePopoverToggle(element, oldState, newState, source) {
-    const pending = pendingPopoverToggles.get(element);
+  function queuePopoverToggle(element, oldState, newState, source, coalesce = true) {
+    const pending = coalesce ? pendingPopoverToggles.get(element) : null;
     if (pending) {
       oldState = pending.oldState;
       clearTimeout(pending.timer);
     }
     const timer = setTimeout(() => {
-      pendingPopoverToggles.delete(element);
+      if (pendingPopoverToggles.get(element)?.timer === timer) pendingPopoverToggles.delete(element);
       element.dispatchEvent(new ToggleEventCtor('toggle', {oldState, newState, source}));
     }, 0);
-    pendingPopoverToggles.set(element, {oldState, timer});
-  }
-  function popoverContains(ancestor, node) {
-    for (let el = node; el; el = el.assignedSlot || el.parentNode || el.host) {
-      if (el === ancestor) return true;
-    }
-    return false;
+    if (coalesce) pendingPopoverToggles.set(element, {oldState, timer});
   }
   function checkPopover(element, open, attributeChanged) {
     if (element.popover === null && !attributeChanged) throw domError('The element has no popover attribute.', 'NotSupportedError');
@@ -1242,7 +1237,8 @@
     }
   }
   function changePopover(element, open, source, restoreFocus = true, attributeChanged = false) {
-    if (changingPopovers.has(element) || !checkPopover(element, open, attributeChanged)) return;
+    const transitions = open ? showingPopovers : hidingPopovers;
+    if (transitions.has(element) || !checkPopover(element, open, attributeChanged)) return;
     const oldState = open ? 'closed' : 'open', newState = open ? 'open' : 'closed';
     const doc = element.ownerDocument;
     if (open && element.popover !== 'manual' && closingPopoverStacks.has(doc))
@@ -1250,7 +1246,7 @@
     const closingMode = open ? null : N.popoverOpenMode(element);
     const markClosing = !open && closingMode !== 'manual' && !closingPopoverStacks.has(doc);
     if (markClosing) closingPopoverStacks.add(doc);
-    changingPopovers.add(element);
+    transitions.add(element);
     try {
       let ancestor = null;
       const fireBeforeToggle = () => element.dispatchEvent(new ToggleEventCtor('beforetoggle', {oldState,newState,source,cancelable:open}));
@@ -1274,22 +1270,23 @@
         fireBeforeToggle();
       }
       if (open ? !checkPopover(element, true) : !N.popoverState(element)) return;
-      const focused = doc.activeElement;
       const firstInStack = open && element.popover !== 'manual' &&
         !N.openPopovers(element, 'hint').length && !N.openPopovers(element, 'auto').length;
+      const focused = firstInStack ? N.topLayerFocusedElement(element) : null;
       N.popoverState(element, open, source, ancestor);
       if (open) {
         if (firstInStack) previousPopoverFocus.set(element, focused);
-        const autofocus = element.hasAttribute('autofocus') ? element : element.querySelector('[autofocus]');
-        if (autofocus) autofocus.focus();
+        N.updatePopoverFocus(element, true);
       } else {
         const previous = previousPopoverFocus.get(element);
         previousPopoverFocus.delete(element);
-        if (restoreFocus && previous && popoverContains(element, focused)) previous.focus();
+        N.updatePopoverFocus(element, false, restoreFocus ? previous : null);
       }
-      queuePopoverToggle(element, oldState, newState, source);
+      // Focusing can synchronously hide the newly opened element. Its
+      // close task is already queued and must be delivered separately.
+      queuePopoverToggle(element, oldState, newState, source, !open || N.popoverState(element));
     } finally {
-      changingPopovers.delete(element);
+      transitions.delete(element);
       if (markClosing) closingPopoverStacks.delete(doc);
     }
   }
