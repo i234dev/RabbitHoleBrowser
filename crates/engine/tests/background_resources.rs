@@ -110,6 +110,79 @@ fn painted(page: &Page, needle: &str) -> bool {
 }
 
 #[test]
+fn fetch_body_and_its_clone_read_before_the_server_finishes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let tail = Gate::default();
+    let server_tail = tail.clone();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        {
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nfirst").unwrap();
+        assert!(server_tail.wait());
+        socket.write_all(b"second").unwrap();
+    });
+
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    let mut page = engine.load_html("<!doctype html><p>Fetch control</p>", Url::parse(&origin).unwrap(), Viewport { width: 640.0, height: 480.0 });
+    eval(&engine, &mut page, r#"
+        var firstChunks = '', fullBodies = '', fetchFailure = '';
+        async function prefix(reader) {
+            const decoder = new TextDecoder();
+            let first = '';
+            while (first.length < 5) {
+                const { done, value } = await reader.read();
+                if (done) throw new Error('Body ended before first fragment');
+                first += decoder.decode(value);
+            }
+            return first;
+        }
+        async function rest(reader) {
+            const decoder = new TextDecoder();
+            let last = '';
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) return last;
+                last += decoder.decode(value);
+            }
+        }
+        (async () => {
+            const original = await fetch('/fragmented');
+            const copy = original.clone();
+            const left = original.body.getReader(), right = copy.body.getReader();
+            const [a, b] = await Promise.all([prefix(left), prefix(right)]);
+            firstChunks = a + '|' + b;
+            const [endA, endB] = await Promise.all([rest(left), rest(right)]);
+            fullBodies = (a + endA) + '|' + (b + endB);
+        })().catch(error => fetchFailure = String(error));
+    "#);
+    let mut wait = |condition| {
+        let end = Instant::now() + Duration::from_secs(8);
+        while eval(&engine, &mut page, condition) != "true" {
+            assert!(Instant::now() < end, "Fetch condition {condition} did not settle: {}", eval(&engine, &mut page, "fetchFailure"));
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait("firstChunks === 'first|first' && fullBodies === ''");
+    tail.open();
+    wait("fullBodies === 'firstsecond|firstsecond'");
+    server.join().unwrap();
+}
+
+#[test]
 fn idle_same_origin_frame_paints_images_and_dispatches_events() {
     let mut routes = Routes::new();
     route(&mut routes, "/warm.png", "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), false);
