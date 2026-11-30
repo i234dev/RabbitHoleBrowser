@@ -1770,6 +1770,23 @@ fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
 }
 
 #[test]
+fn table_rows_and_groups_without_cells_reserve_space_without_painting() {
+    let fx = Fixture::new(
+        "<table><tbody id=empty-group></tbody><tbody><tr id=empty-row></tr>\
+         <tr id=filled><td></td></tr></tbody></table>",
+        "body { margin: 0 } table { width: 30px; border-spacing: 0 } \
+         #empty-group, #empty-row { height: 20px; background: red } \
+         #filled { height: 20px; background: blue } td { padding: 0 }",
+    );
+    let mut canvas = Canvas::new(60, 80);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    let pixel = |y: usize| canvas.data[y * 60 + 10];
+    assert_eq!(pixel(10), 0xffffff);
+    assert_eq!(pixel(30), 0xffffff);
+    assert_eq!(pixel(50), 0x0000ff);
+}
+
+#[test]
 fn table_column_and_group_backgrounds_leave_separated_border_spacing_clear() {
     let fx = Fixture::new(
         "<table><colgroup><col><col></colgroup><tbody>\
