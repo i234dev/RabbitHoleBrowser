@@ -169,6 +169,27 @@ fn frame_dom_mutations_deliver_custom_element_reactions_before_returning() {
 }
 
 #[test]
+fn custom_element_construction_errors_report_to_the_definition_global() {
+    let mut e = engine();
+    let mut page = load(&mut e, &format!("{}<iframe id=owner srcdoc='<p>Owner</p>'></iframe>",
+        with_frame("<script>globalThis.Test = class extends HTMLElement { constructor() { throw new Error('test'); } };</script>")));
+    let result = check(&e, &mut page, "f", r#"
+        const definition = f.contentWindow;
+        const owner = document.getElementById('owner').contentWindow;
+        const seen = [];
+        definition.addEventListener('error', event => {
+            seen.push(event.target === definition, event.error instanceof definition.Error);
+            event.preventDefault();
+        });
+        owner.addEventListener('error', () => seen.push('owner'));
+        owner.customElements.define('x-definition-error', definition.Test);
+        const failed = owner.document.createElement('x-definition-error');
+        [failed instanceof owner.HTMLUnknownElement, ...seen].join(',');
+    "#);
+    assert_eq!(result, "true,true,true");
+}
+
+#[test]
 fn a_frame_calls_into_its_parent_while_the_parent_runs() {
     let mut e = engine();
     let inner = "<script>function relay(n) { return parent.back(n) + 1; } function leaf(n) { return n * 2; }</script>";
