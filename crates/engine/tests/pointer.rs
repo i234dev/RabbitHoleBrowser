@@ -432,3 +432,36 @@ fn cssom_hit_queries_retarget_the_full_stack_across_shadow_and_top_layer() {
     "#);
     assert_eq!(result, "true,true,true,true,true");
 }
+
+#[test]
+fn inline_shadow_hosts_follow_their_rendered_children_in_the_hit_stack() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=container></div>");
+    let result = eval(&e, &mut page, r#"
+        const container = document.getElementById('container');
+        function check(shadowHtml, lightHtml, targetInLight, disabled) {
+            const host = document.createElement('span');
+            if (disabled) host.style.pointerEvents = 'none';
+            const root = host.attachShadow({mode: 'closed'});
+            root.innerHTML = shadowHtml;
+            host.innerHTML = lightHtml;
+            container.replaceChildren(host);
+            const child = targetInLight ? host.firstElementChild : root.querySelector('.target');
+            const block = root.querySelector('div');
+            const expected = [child];
+            if (block) expected.push(block);
+            if (!disabled) expected.push(host);
+            expected.push(container, document.body, document.documentElement);
+            const hits = root.elementsFromPoint(5, 6);
+            return root.elementFromPoint(5, 6) === child && hits.length === expected.length &&
+                hits.every((node, i) => node === expected[i]);
+        }
+        [
+            check('<span class=target>text</span>', '', false, false),
+            check('<div><slot></slot></div>', '<span>assigned</span>', true, false),
+            check('<div><slot class=target>fallback</slot></div>', '', false, false),
+            check('<span class=target style="pointer-events:auto">text</span>', '', false, true),
+        ].join(',')
+    "#);
+    assert_eq!(result, "true,true,true,true");
+}

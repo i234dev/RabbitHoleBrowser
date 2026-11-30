@@ -8,7 +8,7 @@ use crate::tree::{BoxKind, DecorationInfo, Flow, Formatting, Fragment, FragmentK
 use crate::LayoutContext;
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{Color, FillRule, FontId, Image, Matrix, Paint, PathSeg, Point, Radii, Rect};
-use rabbithole_style::{BorderStyle, ObjectFit, PointerEvents, Shadow, TextDecorationStyle, Visibility};
+use rabbithole_style::{BorderStyle, Display, ObjectFit, PointerEvents, Shadow, TextDecorationStyle, Visibility};
 
 #[derive(Debug, Clone)]
 pub enum DisplayItem {
@@ -730,6 +730,41 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if rect.w > 0.0 && rect.h > 0.0 {
                 self.hits.entries.push(HitEntry { rect, node, scope: self.scope });
             }
+        }
+    }
+
+    /// Inline shadow hosts can have only implicit fragments. A block child
+    /// can also split the host's inline box into empty pieces. Record the
+    /// host under the descendant that supplies its hit geometry.
+    fn record_inline_shadow_hosts(&mut self, rect: Rect, node: NodeId) {
+        let doc = self.ctx.doc;
+        if doc.shadow_roots.is_empty() || rect.is_empty() {
+            return;
+        }
+        let mut hosts = Vec::new();
+        let mut parent = doc.flat_parent(node);
+        while let Some(ancestor) = parent {
+            if doc.tag(ancestor) != Some("slot") {
+                let Some(style) = self.ctx.styles.get(ancestor) else { break };
+                match style.display {
+                    Display::Inline => {
+                        if doc.shadow_root(ancestor).is_some()
+                            && style.pointer_events != PointerEvents::None
+                            && style.visibility != Visibility::Hidden
+                        {
+                            hosts.push(ancestor);
+                        }
+                    }
+                    Display::Contents => {}
+                    _ => break,
+                }
+            }
+            // A parent box above a block is recorded with that block's hit,
+            // so a descendant's hit cannot move the host above the block.
+            parent = doc.flat_parent(ancestor);
+        }
+        for host in hosts.into_iter().rev() {
+            self.record_hit(rect, Some(host));
         }
     }
 
@@ -1853,10 +1888,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn paint_background_and_border(&mut self, b: &'t LayoutBox, skip_bg: bool) {
+        let in_flow_block = b.node.filter(|_| b.flow == Flow::InFlow && matches!(b.kind, BoxKind::Block | BoxKind::Table));
         if let Some(p) = b.col_pieces.as_deref().filter(|_| self.piece_geom.is_none()) {
             // Broken across columns: each fragment is a slice of the
             // unfragmented box (`box-decoration-break: slice`).
             for piece in &p.pieces {
+                if let Some(node) = in_flow_block {
+                    self.record_inline_shadow_hosts(piece.rect, node);
+                }
                 if b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
                     self.record_hit(piece.rect, b.node);
                 }
@@ -1876,6 +1915,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             return;
         }
         let pieced = self.piece_geom.is_some();
+        if !pieced {
+            if let Some(node) = in_flow_block {
+                self.record_inline_shadow_hosts(b.rect, node);
+            }
+        }
         if !pieced && b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
             self.record_hit(b.rect, b.node);
         }
@@ -2798,6 +2842,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                         _ => node,
                                     };
                                 }
+                            }
+                            if let Some(node) = node {
+                                self.record_inline_shadow_hosts(f.rect, node);
                             }
                             self.record_hit(f.rect, node);
                         }
