@@ -815,7 +815,11 @@ fn d_doctype(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// (DOMParser, createDocument, createHTMLDocument).
 fn d_location(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    if d != 0 && d & crate::host::FRAME_DOC == 0 {
+    if d & crate::host::FRAME_DOC != 0 {
+        let window = crate::frames::window_for(realm, Some((d & !crate::host::FRAME_DOC) as u64))?;
+        return realm.get_str(window, "location");
+    }
+    if d != 0 {
         return Ok(Value::Null);
     }
     crate::window::location_getter(realm, this, args)
