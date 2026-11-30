@@ -688,6 +688,22 @@ fn grid_lanes_row_fit_tolerance_uses_intrinsic_content_height() {
 }
 
 #[test]
+fn grid_lanes_row_last_baseline_aligns_with_subgrid_items() {
+    let html = "<div id=g><div id=a>X</div><div id=sub><div id=b>X</div><div id=c>X</div></div></div>";
+    let css = "#g { display: grid-lanes; grid-template-rows: auto; height: 100px; \
+               align-items: last baseline; fit-tolerance: 0 } \
+               #sub { display: grid; grid-template-rows: subgrid; grid-auto-flow: column; \
+               align-items: last baseline } \
+               #a { font: 24px/1 sans-serif } #b { font: 32px/1 sans-serif } \
+               #c { font: 16px/1 sans-serif; padding-top: 8px }";
+    let fx = Fx::new(html, css);
+    let t = fx.layout();
+    let baseline = fx.by_id(&t, "a").last_baseline().unwrap();
+    assert_near!(fx.by_id(&t, "b").last_baseline().unwrap(), baseline);
+    assert_near!(fx.by_id(&t, "c").last_baseline().unwrap(), baseline);
+}
+
+#[test]
 fn grid_lanes_auto_tracks_share_space_with_gaps() {
     let html = "<div id=g><div id=a>Some text here</div><div id=b>More words in this one</div><div id=c>x</div><div id=d style='grid-column: span 2'>A spanning item with some long text in it</div></div>";
     let css = "#g { display: grid-lanes; grid-template-columns: auto auto auto; gap: 20px; width: 340px; padding: 20px } #g > div { padding: 10px }";
