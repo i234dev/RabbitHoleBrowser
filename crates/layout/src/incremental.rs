@@ -91,8 +91,8 @@ pub(crate) struct LayoutCache {
     /// to one; when its contents never depend on that height, both layouts
     /// are the same and both are served from this entry).
     pub alt_h: Option<Option<f32>>,
-    /// How much laying out the contents widened the box past `inner_w`
-    /// (a table wider than its specified width: its columns need it).
+    /// The width change from laying out the contents (e.g. overflowing
+    /// table columns expand it and collapsed columns shrink it).
     pub grown_w: f32,
 }
 

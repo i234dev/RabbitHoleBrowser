@@ -73,6 +73,12 @@ struct Grid {
     slots: Vec<Vec<Option<usize>>>,
 }
 
+fn has_collapsed_columns(table: &LayoutBox) -> bool {
+    !table.style.border_collapse && table.children.iter().filter(|part| is_column(part)).any(|part| {
+        part.style.visibility_collapse || part.children.iter().any(|column| is_column(column) && column.style.visibility_collapse)
+    })
+}
+
 fn row_ref(table: &LayoutBox, p: RowPath) -> &LayoutBox {
     match p.1 {
         Some(j) => &table.children[p.0].children[j],
@@ -242,6 +248,61 @@ fn build_grid(table: &LayoutBox, doc: &rabbithole_dom::Document) -> Grid {
         }
     }
     g
+}
+
+/// The visible widths and spacing before each grid line, with a count of
+/// visible tracks so that an empty span can be distinguished from width: 0.
+struct ProjectedColumns {
+    advances: Vec<(f32, usize)>,
+    spacing: f32,
+}
+
+impl ProjectedColumns {
+    fn new(table: &LayoutBox, grid: &Grid, widths: &[f32], spacing: f32) -> Option<Self> {
+        if table.style.border_collapse {
+            return None;
+        }
+        let mut collapsed = Vec::new();
+        for col in &grid.col_boxes {
+            let part = &table.children[col.path.0];
+            if part.style.visibility_collapse || col.path.1.is_some_and(|child| part.children[child].style.visibility_collapse) {
+                if collapsed.is_empty() {
+                    collapsed.resize(grid.ncols, false);
+                }
+                collapsed[col.first..col.first + col.span].fill(true);
+            }
+        }
+        if collapsed.is_empty() {
+            return None;
+        }
+        let mut advances = Vec::with_capacity(widths.len() + 1);
+        let mut end = (0.0, 0);
+        advances.push(end);
+        for (&width, collapsed) in widths.iter().zip(collapsed) {
+            if !collapsed {
+                end.0 += width + spacing;
+                end.1 += 1;
+            }
+            advances.push(end);
+        }
+        Some(Self { advances, spacing })
+    }
+
+    fn width(&self) -> f32 {
+        let (advance, count) = *self.advances.last().unwrap();
+        if count == 0 { 0.0 } else { advance + self.spacing }
+    }
+
+    fn span(&self, col: usize, span: usize, rtl: bool) -> (f32, f32, usize) {
+        let (start, before) = self.advances[col];
+        let (end, after) = self.advances[col + span];
+        let (total, count) = *self.advances.last().unwrap();
+        let visible = after - before;
+        let width = if visible == 0 { 0.0 } else { (end - start - self.spacing).max(0.0) };
+        let offset = if rtl { total - end } else { start };
+        let spacing = if count == 0 { 0.0 } else { self.spacing };
+        (offset + spacing, width, visible)
+    }
 }
 
 fn cell_ref<'t>(table: &'t LayoutBox, c: &CellInfo) -> &'t LayoutBox {
@@ -725,24 +786,34 @@ impl<'a> Layouter<'a> {
         out
     }
 
-    /// Lay out a table's rows; returns the content height. May widen the
-    /// table box when its columns do not fit the given width.
+    fn column_widths(&mut self, table: &mut LayoutBox, grid: &Grid, width: f32, spacing: f32) -> Vec<f32> {
+        let assignable = (width - spacing).max(0.0);
+        if uses_fixed_layout(&table.style) {
+            self.fixed_columns(table, grid, assignable)
+        } else {
+            let constraints = self.column_constraints(table, grid);
+            Self::distribute(&constraints, assignable)
+        }
+    }
+
+    /// Lay out a table's rows and return its content height.
     pub(crate) fn layout_table(&mut self, b: &mut LayoutBox, cb: &Cb) -> f32 {
         let g = build_grid(b, self.ctx.doc);
         let (hs, vs) = self.spacing(b);
         let n = g.ncols;
         let spacing = if n > 0 { (n + 1) as f32 * hs } else { 0.0 };
-        let widths = if uses_fixed_layout(&b.style) {
-            self.fixed_columns(b, &g, (cb.width - spacing).max(0.0))
-        } else {
-            let cols = self.column_constraints(b, &g);
-            Self::distribute(&cols, (cb.width - spacing).max(0.0))
-        };
+        let widths = self.column_widths(b, &g, cb.width, spacing);
         let table_w: f32 = widths.iter().sum::<f32>() + spacing;
         if table_w > cb.width + 0.01 {
             let extra = table_w - cb.width;
             b.rect.w += extra;
             b.content_rect.w += extra;
+        }
+        let projected = ProjectedColumns::new(b, &g, &widths, hs);
+        if let Some(columns) = &projected {
+            let width = (b.content_rect.w - table_w + columns.width()).max(0.0);
+            b.rect.w += width - b.content_rect.w;
+            b.content_rect.w = width;
         }
         let content_x = b.content_rect.x;
         let content_y = b.content_rect.y;
@@ -764,6 +835,13 @@ impl<'a> Layouter<'a> {
         let span_w = |c: usize, span: usize| -> f32 { widths[c..c + span].iter().sum::<f32>() + (span.saturating_sub(1)) as f32 * hs };
         // The left edge of `span` columns from `c`.
         let span_x = |c: usize, span: usize| -> f32 { if rtl { col_x[c + span - 1] } else { col_x[c] } };
+        let visible_span = |c, span| match &projected {
+            Some(columns) => {
+                let (x, width, visible) = columns.span(c, span, rtl);
+                (content_x + x, width, visible)
+            }
+            None => (span_x(c, span), span_w(c, span), span),
+        };
 
         // Pass 1: lay out cells (at y = 0) and measure them.
         let nrows = g.rows.len();
@@ -920,11 +998,11 @@ impl<'a> Layouter<'a> {
             }
         }
         let content_h = y - content_y;
-        let grid_x = if n > 0 { span_x(0, n) } else { content_x };
-        let grid_w = if n > 0 {
-            widths.iter().sum::<f32>() + (n - 1) as f32 * hs
+        let (grid_x, grid_w) = if n > 0 {
+            let (x, width, _) = visible_span(0, n);
+            (x, width)
         } else {
-            b.content_rect.w
+            (content_x, b.content_rect.w)
         };
         for (i, info) in g.cells.iter().enumerate() {
             let end = info.row + info.rowspan;
@@ -933,7 +1011,23 @@ impl<'a> Layouter<'a> {
             let base = row_base[info.row];
             let cell = cell_mut(b, info);
             let dy = row_y[info.row] - cell.rect.y;
-            cell.translate(0.0, dy);
+            let columns_collapsed = if let Some(columns) = &projected {
+                let (offset, width, count) = columns.span(info.col, info.colspan, rtl);
+                let dx = content_x + offset - span_x(info.col, info.colspan);
+                cell.translate(dx, dy);
+                let removed_w = cell.rect.w - width;
+                cell.rect.w = width;
+                cell.content_rect.w = (cell.content_rect.w - removed_w).max(0.0);
+                // Keep the content laid out at the original width, anchored
+                // to inline-start inside the projected cell.
+                if count != info.colspan && cell.style.direction == rabbithole_style::Direction::Rtl {
+                    translate_contents(cell, -removed_w, 0.0);
+                }
+                count != info.colspan
+            } else {
+                cell.translate(0.0, dy);
+                false
+            };
             let shift = match cell.style.vertical_align {
                 VerticalAlign::Top => 0.0,
                 VerticalAlign::Middle => (total_h - h) / 2.0,
@@ -950,7 +1044,7 @@ impl<'a> Layouter<'a> {
                     .fold((0.0, 0usize), |(height, count), r| (height + row_h[r], count + 1));
                 (height + count.saturating_sub(1) as f32 * vs, count)
             };
-            cell.table_tracks_collapsed = visible_rows != info.rowspan;
+            cell.table_tracks_collapsed = columns_collapsed || visible_rows != info.rowspan;
             let extra = used_h - cell.rect.h;
             cell.rect.h = used_h;
             cell.content_rect.h = (cell.content_rect.h + extra).max(0.0);
@@ -1018,7 +1112,8 @@ impl<'a> Layouter<'a> {
                 continue;
             }
             let span = cbx.span.min(n - cbx.first).max(1);
-            let r = Rect::new(span_x(cbx.first, span), gy, span_w(cbx.first, span), gh);
+            let (x, width, _) = visible_span(cbx.first, span);
+            let r = Rect::new(x, gy, width, gh);
             let bx = match cbx.path.1 {
                 Some(j) => &mut b.children[cbx.path.0].children[j],
                 None => &mut b.children[cbx.path.0],
@@ -1043,17 +1138,40 @@ impl<'a> Layouter<'a> {
         content_h
     }
 
+    fn projected_wrapper_width(&mut self, wrapper: &mut LayoutBox, cb: &Cb, caption_min: f32) -> Option<f32> {
+        let table = wrapper.children.iter_mut().find(|child| child.formatting == Formatting::Table)?;
+        if !has_collapsed_columns(table) {
+            return None;
+        }
+        let grid = build_grid(table, self.ctx.doc);
+        let hs = table.style.border_spacing.0;
+        let spacing = if grid.ncols > 0 { (grid.ncols + 1) as f32 * hs } else { 0.0 };
+        let extras = horizontal_extras(&table.style, cb.width);
+        let unprojected = self.compute_width(table, cb.width, cb.height, extras, Some(0.0), Some(0.0), WidthMode::TableGrid(caption_min)).0;
+        let widths = self.column_widths(table, &grid, unprojected, spacing);
+        let projected = ProjectedColumns::new(table, &grid, &widths, hs)?;
+        let tracks = widths.iter().sum::<f32>() + spacing;
+        let width = (unprojected - tracks).max(0.0) + projected.width() + extras;
+        Some(width.max(caption_min))
+    }
+
     /// Lay out a table wrapper's contents: captions above/below the table.
     pub(crate) fn layout_table_wrapper(&mut self, b: &mut LayoutBox, cb: &Cb) -> f32 {
         let content_y = b.content_rect.y;
         let caption_min = self.table_caption_min_width(b);
+        let mut caption_cb = *cb;
+        if let Some(width) = self.projected_wrapper_width(b, cb, caption_min) {
+            b.rect.w += width - b.content_rect.w;
+            b.content_rect.w = width;
+            caption_cb.width = width;
+        }
         // A wrapper given a height (a stretched or flexed flex item) passes
         // what its captions leave to its table (CSS Tables 3 §3.9.2).
         let table_h = cb.height.map(|h| {
             let mut captions = 0.0;
             for c in b.children.iter_mut().filter(|c| c.formatting != Formatting::Table && c.flow.is_in_flow()) {
                 let mut bfc = Bfc::new();
-                self.layout_block(c, cb, 0.0, &mut bfc, WidthMode::Fill);
+                self.layout_block(c, &caption_cb, 0.0, &mut bfc, WidthMode::Fill);
                 captions += c.rect.h + c.margin.top + c.margin.bottom;
             }
             (h - captions).max(0.0)
@@ -1072,8 +1190,8 @@ impl<'a> Layouter<'a> {
                 self.forced_content_height = None;
                 y = c.rect.bottom();
             } else if c.flow.is_in_flow() {
-                let mt = c.style.margin.top.resolve_or_zero(cb.width);
-                self.layout_block(c, cb, y + mt, &mut bfc, WidthMode::Fill);
+                let mt = c.style.margin.top.resolve_or_zero(caption_cb.width);
+                self.layout_block(c, &caption_cb, y + mt, &mut bfc, WidthMode::Fill);
                 y = c.rect.bottom() + c.margin.bottom;
             }
         }
