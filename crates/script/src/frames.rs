@@ -66,7 +66,7 @@ pub(crate) fn cache_bridge_object(realm: &mut Realm, cache: &BridgeObjectCache, 
     realm.define_property(target, key, Value::Object(marker), 0);
 }
 
-fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
+pub(crate) fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
     let st = state();
     let st = st.borrow();
     let key = PropertyKey::Symbol(st.frame_proxy_lifetime);
