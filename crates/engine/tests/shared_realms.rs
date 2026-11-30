@@ -328,7 +328,7 @@ fn window_event_targets_use_the_callers_window_identity() {
     let mut e = engine();
     let mut page = load(&mut e, &with_frame(r#"<script>
         window.addEventListener('probe', function (event) {
-            window.seen = this === window && event.target === window &&
+            window.seen = this === window && document.defaultView === window && event.target === window &&
                 event.currentTarget === window && event.composedPath()[0] === window;
         });
     </script>"#));
@@ -337,7 +337,8 @@ fn window_event_targets_use_the_callers_window_identity() {
         let observed, objectObserved;
         w.addEventListener('probe', function (event) {
             observed = this === w && event.target === w &&
-                event.currentTarget === w && event.composedPath()[0] === w;
+                event.currentTarget === w && event.composedPath()[0] === w &&
+                f.contentDocument.defaultView === w && w.document.defaultView === w;
         }, {once: true});
         const observer = {
             handleEvent(event) { objectObserved = this === observer && event.currentTarget === w; }
@@ -345,9 +346,10 @@ fn window_event_targets_use_the_callers_window_identity() {
         w.addEventListener('probe', observer);
         const event = new w.Event('probe');
         w.dispatchEvent(event);
-        [observed, objectObserved, w.seen, event.target === w, event.currentTarget === null].join(',');
+        [observed, objectObserved, w.seen, event.target === w, event.currentTarget === null,
+            document.defaultView === window, document.implementation.createHTMLDocument().defaultView === null].join(',');
     "#);
-    assert_eq!(result, "true,true,true,true,true");
+    assert_eq!(result, "true,true,true,true,true,true,true");
 }
 
 #[test]

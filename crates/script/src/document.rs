@@ -176,7 +176,8 @@ fn d_default_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     if d != 0 {
         return Ok(Value::Null);
     }
-    Ok(crate::events::window_value(realm))
+    let window = crate::events::window_value(realm);
+    crate::frames::expose_window(realm, window, None)
 }
 
 fn d_active_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

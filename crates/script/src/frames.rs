@@ -172,6 +172,30 @@ pub(crate) fn window_for(realm: &mut Realm, id: Option<u64>) -> JsResult<Value> 
     }
 }
 
+/// A Window observed from another realm is its stable WindowProxy.
+pub(crate) fn expose_window(realm: &mut Realm, value: Value, observer: Option<u16>) -> JsResult<Value> {
+    let Some(id) = value.as_object() else { return Ok(value) };
+    if !crate::agent::multi_realm(realm) || realm.heap.try_get(id).and_then(|object| object.class_name()) != Some("Window") {
+        return Ok(value);
+    }
+    let caller = observer.unwrap_or_else(|| realm.frame_realm(0).unwrap_or(realm.current_realm));
+    let source = crate::agent::table(realm).and_then(|table| {
+        table.entries.iter().enumerate().find_map(|(index, entry)| {
+            let entry = entry.as_ref()?;
+            (entry.state.borrow().window == id).then_some((index as u16, entry.frame))
+        })
+    });
+    match source {
+        Some((index, frame)) if index != caller => {
+            if let Some(proxy) = cached_proxy(realm, frame) {
+                return Ok(proxy);
+            }
+            realm.in_realm(caller, |realm| window_for(realm, Some(frame)))
+        }
+        _ => Ok(value),
+    }
+}
+
 pub(crate) fn named_child_target(name: &str) -> Option<u64> {
     if name.is_empty() || name.starts_with('_') {
         return None;
