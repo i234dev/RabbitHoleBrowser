@@ -1477,6 +1477,27 @@ fn a_same_origin_frames_range_keeps_its_identity_and_tracks_both_realms_edits() 
 }
 
 #[test]
+fn an_exported_range_keeps_its_original_frame_document_after_navigation() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let inner = "<p id=text>alphabet</p><script>var live=document.createRange();live.setStart(text.firstChild,1);live.setEnd(text.firstChild,5)</script>";
+    let mut page = load(&mut e, &format!(r#"<iframe id="child" srcdoc="{}"></iframe>"#, escape_attr(inner)));
+    eval(&e, &mut page, r#"
+        const savedRange = child.contentWindow.live;
+        child.srcdoc = '<p id=text>replaced</p>';
+    "#);
+    settle(&e, &mut page);
+    page.script.host.as_mut().unwrap().gc();
+    assert_eq!(eval(&e, &mut page, r#"
+        const original = savedRange.startContainer;
+        const fresh = child.contentDocument.getElementById('text').firstChild;
+        original.insertData(0, 'x');
+        [savedRange.toString(), savedRange.startContainer === original,
+         original !== fresh, savedRange.startOffset, fresh.data].join('|');
+    "#), "lpha|true|true|2|replaced");
+}
+
+#[test]
 fn editing_commands_use_the_current_frame_document_after_navigation() {
     let mut engine = engine();
     let mut page = load(&mut engine, r#"
