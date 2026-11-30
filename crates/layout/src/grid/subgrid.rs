@@ -78,6 +78,7 @@ pub(crate) struct SharedTracks {
     pub(super) sizes: Vec<f32>,
     pub(super) starts: Vec<f32>,
     pub(super) names: Vec<Vec<String>>,
+    named_areas: Option<Arc<Vec<super::NamedTrackArea>>>,
     pub(super) collapsed: Vec<bool>,
     pub(super) gap: f32,
     /// Placement-only geometry must not resolve cyclic percentage edges.
@@ -126,6 +127,12 @@ impl SharedTracks {
         let mut result=self.clone();
         result.starts=self.starts.iter().zip(&self.sizes).rev().map(|(p,s)| extent-p-s).collect();
         result.sizes.reverse();result.collapsed.reverse();result.names.reverse();
+        if let Some(areas) = &mut result.named_areas {
+            let last_line = result.sizes.len();
+            for area in Arc::make_mut(areas) {
+                area.lines = area.lines.map(|line| last_line - line);
+            }
+        }
         result.edge_before=self.edge_after.iter().rev().copied().collect();
         result.edge_after=self.edge_before.iter().rev().copied().collect();
         std::mem::swap(&mut result.inset_start,&mut result.inset_end);
@@ -223,10 +230,38 @@ pub(super) fn section(list:&TrackList, positions:&[f32], start:usize, end:usize,
     let origin=positions.get(start).copied().unwrap_or(0.);
     let before=|i:usize|list.inherited.as_ref().map_or(0.,|parent|if i==0 {parent.inset_start} else {parent.edge_before[i]+(gap-parent.gap)*0.5});
     let after=|i:usize|list.inherited.as_ref().map_or(0.,|parent|if i+1==parent.sizes.len() {parent.inset_end} else {parent.edge_after[i]+(gap-parent.gap)*0.5});
+    let mut line_names = if names { list.names[start..=end].to_vec() } else { vec![Vec::new(); end-start+1] };
+    let mut named_areas = Vec::new();
+    // Implicit names mark the part of a named area covered by this section.
+    // Authored line names are copied only where the corresponding line exists.
+    if let Some(areas) = list.named_areas.as_deref().filter(|_| names) {
+        for area in areas {
+            let [first, last] = area.lines;
+            let overlaps = first != last && first.min(last) < end && first.max(last) > start;
+            let lines = area.lines.map(|line| line.clamp(start, end) - start);
+            for (index, suffix) in ["start", "end"].into_iter().enumerate() {
+                let copied = (start..=end).contains(&area.lines[index]);
+                if copied == overlaps {
+                    continue;
+                }
+                let name = format!("{}-{suffix}", area.name);
+                let names = &mut line_names[lines[index]];
+                if overlaps {
+                    names.push(name);
+                } else if let Some(position) = names.iter().rposition(|other| other == &name) {
+                    names.remove(position);
+                }
+            }
+            if overlaps {
+                named_areas.push(super::NamedTrackArea { name: area.name.clone(), lines });
+            }
+        }
+    }
     let tracks=SharedTracks {
         sizes:list.tracks[start..end].iter().map(|t|t.base).collect(),
         starts:positions[start..end].iter().map(|p|p-origin).collect(),
-        names:if names {list.names[start..=end].to_vec()} else {vec![vec![];end-start+1]},
+        names:line_names,
+        named_areas:(!named_areas.is_empty()).then(|| Arc::new(named_areas)),
         collapsed:list.tracks[start..end].iter().map(|t|t.collapsed).collect(),
         gap,
         definite:list.inherited.as_ref().is_none_or(|parent|parent.definite),
@@ -275,7 +310,7 @@ pub(super) fn tracks(b:&LayoutBox,rows:bool,avail:Option<f32>,gap:f32,cb:(Option
         let mut track=Track::new(Sizing::Fixed(size),Sizing::Fixed(size));
         track.base=if collapsed {0.} else {size};track.limit=Some(track.base);track.collapsed=collapsed;track
     }).collect();
-    TrackList{tracks,names,css_names:Default::default(),inherited:Some(inherited)}
+    TrackList{tracks,names,css_names:Default::default(),named_areas:inherited.named_areas.clone(),inherited:Some(inherited)}
 }
 
 /// Grid2 §12.1's initial opposite-axis estimate uses definite maximum track
@@ -300,7 +335,7 @@ pub(super) fn fixed_section_aligned(list:&TrackList,start:usize,end:usize,gap:f3
         };
         if t.collapsed {t.base=0.;}t.limit=Some(t.base);t
     }).collect();
-    let fixed=TrackList{tracks,names:list.names.clone(),css_names:list.css_names.clone(),inherited:None};
+    let fixed=TrackList{tracks,names:list.names.clone(),css_names:list.css_names.clone(),named_areas:list.named_areas.clone(),inherited:None};
     let available=if list.tracks.iter().all(|t|matches!(t.max,Sizing::Fixed(_))) {available} else {None};
     let (positions,_)=positions(&fixed,gap,available,align);
     Some(section(&fixed,&positions,start,end,gap,names))
@@ -320,7 +355,7 @@ pub(super) fn sizing_section_aligned(list:&TrackList,start:usize,end:usize,gap:f
         if t.collapsed {t.base=0.;}
         t
     }).collect();
-    let probe=TrackList{tracks,names:list.names.clone(),css_names:list.css_names.clone(),inherited:list.inherited.clone()};
+    let probe=TrackList{tracks,names:list.names.clone(),css_names:list.css_names.clone(),named_areas:list.named_areas.clone(),inherited:list.inherited.clone()};
     let available=if list.tracks.iter().all(|t|matches!((t.min,t.max),(Sizing::Fixed(a),Sizing::Fixed(b)) if a==b)) {available} else {None};
     let (positions,_)=positions(&probe,gap,available,align);
     let mut source=section(&probe,&positions,start,end,gap,names);
@@ -664,7 +699,24 @@ mod tests {
 
     fn parent()->TrackList {
         let tracks=[100.,150.].into_iter().map(|size|{let mut t=Track::new(Sizing::Fixed(size),Sizing::Fixed(size));t.base=size;t.limit=Some(size);t}).collect();
-        TrackList{tracks,names:vec![vec!["first".into()],vec!["middle".into()],vec!["last".into()]],css_names:Default::default(),inherited:None}
+        TrackList{tracks,names:vec![vec!["first".into()],vec!["middle".into()],vec!["last".into()]],css_names:Default::default(),named_areas:None,inherited:None}
+    }
+
+    #[test]
+    fn section_clips_named_areas_and_preserves_explicit_name_scope() {
+        let mut parent = parent();
+        parent.names[0].push("manual-start".to_owned());
+        parent.names[2].push("manual-end".to_owned());
+        parent.add_named_area(Arc::from("overlap"), 0, 2);
+        parent.add_named_area(Arc::from("disjoint"), 0, 1);
+        let AxisInheritance::Tracks(section) = section(&parent, &[0., 150.], 1, 2, 50., true) else {
+            panic!("missing shared tracks");
+        };
+        assert_eq!(section.names[0], ["middle", "overlap-start"]);
+        assert_eq!(section.names[1], ["last", "manual-end", "overlap-end"]);
+        let areas = section.named_areas.as_ref().unwrap();
+        assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].lines, [0, 1]);
     }
     fn child()->LayoutBox {
         let mut style=ComputedStyle::initial();
@@ -746,7 +798,7 @@ mod tests {
 
     #[test]
     fn legacy_completion_requires_indefinite_standalone_axis_across_writing_modes() {
-        let unresolved=TrackList{tracks:vec![Track::new(Sizing::Auto,Sizing::Auto)],names:vec![vec![],vec![]],css_names:Default::default(),inherited:None};
+        let unresolved=TrackList{tracks:vec![Track::new(Sizing::Auto,Sizing::Auto)],names:vec![vec![],vec![]],css_names:Default::default(),named_areas:None,inherited:None};
         let source=sizing_section(&unresolved,0,1,0.,true);
         let mut b=child();
         b.grid_rows=Some(source.clone());
@@ -797,7 +849,7 @@ mod tests {
         let ctx=crate::LayoutContext{doc:&doc,styles:&styles,fonts:&fonts,images:&images,background_images:&backgrounds,scroll_offsets:&scrolls,viewport_width:800.,viewport_height:600.,page_scroll:(0.,0.)};
         let mut root=crate::build::Builder::new(&ctx,None).build_root();
         let probe=find_mut(&mut root,doc.element_by_id("probe").unwrap()).unwrap();
-        let mut tracks=TrackList{tracks:vec![Track::new(Sizing::Fixed(20.),Sizing::Fixed(20.))],names:vec![vec![],vec![]],css_names:Default::default(),inherited:None};
+        let mut tracks=TrackList{tracks:vec![Track::new(Sizing::Fixed(20.),Sizing::Fixed(20.))],names:vec![vec![],vec![]],css_names:Default::default(),named_areas:None,inherited:None};
         tracks.tracks[0].base=20.;
         // This is the real final-layout producer: section(), not the
         // placement-only sizing_section(). Its opposite axis is definite.
@@ -854,7 +906,7 @@ mod tests {
 
     #[test]
     fn initial_cross_axis_estimate_uses_the_definite_maximum() {
-        let list=TrackList{tracks:vec![Track::new(Sizing::Fixed(10.),Sizing::Fixed(100.)),Track::new(Sizing::Auto,Sizing::Auto)],names:vec![vec![],vec![],vec![]],css_names:Default::default(),inherited:None};
+        let list=TrackList{tracks:vec![Track::new(Sizing::Fixed(10.),Sizing::Fixed(100.)),Track::new(Sizing::Auto,Sizing::Auto)],names:vec![vec![],vec![],vec![]],css_names:Default::default(),named_areas:None,inherited:None};
         let Some(AxisInheritance::Tracks(axis))=fixed_section(&list,0,1,0.,true) else {panic!("missing definite maximum")};
         assert_eq!(axis.sizes,[100.]);
         assert!(fixed_section(&list,0,2,0.,true).is_none());
@@ -961,7 +1013,7 @@ mod tests {
 
     #[test]
     fn placement_only_tracks_do_not_resolve_percentage_edges() {
-        let list=TrackList{tracks:vec![Track::new(Sizing::Fixed(10.),Sizing::Auto)],names:vec![vec![],vec![]],css_names:Default::default(),inherited:None};
+        let list=TrackList{tracks:vec![Track::new(Sizing::Fixed(10.),Sizing::Auto)],names:vec![vec![],vec![]],css_names:Default::default(),named_areas:None,inherited:None};
         let source=Some(sizing_section(&list,0,1,0.,true));assert_eq!(scope_reference(&source,300.),0.);
         let list=parent();let source=Some(sizing_section(&list,0,1,50.,true));assert_eq!(scope_reference(&source,300.),100.);
     }
@@ -989,7 +1041,7 @@ mod tests {
     #[test]
     fn initial_and_used_geometry_keep_definite_distributed_gaps() {
         let tracks=vec![Track::new(Sizing::Fixed(50.),Sizing::Fixed(50.));2];
-        let mut list=TrackList{tracks,names:vec![vec![],vec![],vec![]],css_names:Default::default(),inherited:None};
+        let mut list=TrackList{tracks,names:vec![vec![],vec![],vec![]],css_names:Default::default(),named_areas:None,inherited:None};
         let Some(AxisInheritance::Tracks(initial))=fixed_section_aligned(&list,0,2,0.,true,Some(300.),ContentDistribution::SpaceBetween) else {panic!("missing initial geometry")};
         assert_eq!(initial.starts,[0.,250.]);assert_eq!(initial.extent(),300.);
         let AxisInheritance::Tracks(sizing)=sizing_section_aligned(&list,0,2,0.,true,Some(300.),ContentDistribution::SpaceBetween) else {panic!("missing sizing geometry")};
@@ -1002,7 +1054,7 @@ mod tests {
 
     #[test]
     fn an_indefinite_track_outside_the_span_prevents_initial_distribution() {
-        let list=TrackList{tracks:vec![Track::new(Sizing::Fixed(50.),Sizing::Fixed(50.)),Track::new(Sizing::Fixed(50.),Sizing::Fixed(50.)),Track::new(Sizing::Auto,Sizing::Auto)],names:vec![vec![],vec![],vec![],vec![]],css_names:Default::default(),inherited:None};
+        let list=TrackList{tracks:vec![Track::new(Sizing::Fixed(50.),Sizing::Fixed(50.)),Track::new(Sizing::Fixed(50.),Sizing::Fixed(50.)),Track::new(Sizing::Auto,Sizing::Auto)],names:vec![vec![],vec![],vec![],vec![]],css_names:Default::default(),named_areas:None,inherited:None};
         let Some(AxisInheritance::Tracks(initial))=fixed_section_aligned(&list,0,2,0.,true,Some(300.),ContentDistribution::SpaceBetween) else {panic!("missing fixed section")};
         assert_eq!(initial.starts,[0.,50.]);assert_eq!(initial.extent(),100.);
     }

@@ -916,7 +916,7 @@ impl<'a> Layouter<'a> {
         let col_gap = subgrid::gap(b,false,0.);
         if !row_lanes(b) {
             let (tl, items) = self.lanes_setup(b, &style, false, None, col_gap, 0.0, (0.0, 0.0));
-            let mut min_t = TrackList { tracks: tl.tracks.clone(), names: tl.names.clone(), css_names: tl.css_names.clone(), inherited: tl.inherited.clone() };
+            let mut min_t = TrackList { tracks: tl.tracks.clone(), names: tl.names.clone(), css_names: tl.css_names.clone(), named_areas: tl.named_areas.clone(), inherited: tl.inherited.clone() };
             self.size_column_lanes(b, &mut min_t, &items, GridSpace::MinContent, col_gap, 0.0, false);
             let mut max_t = tl;
             self.size_column_lanes(b, &mut max_t, &items, GridSpace::MaxContent, col_gap, 0.0, false);

@@ -638,6 +638,22 @@ fn inline_grids_align_by_their_first_row_baseline() {
 }
 
 #[test]
+fn subgrid_places_named_area_over_its_intersecting_tracks() {
+    let html = "<div id=grid><div id=subgrid><div id=nested><div id=item></div></div></div></div>";
+    let css = "#grid { display: grid; width: 350px; grid-template-columns: repeat(7, 50px); \
+               grid-template-areas: 'area area area area area area area' } \
+               #subgrid, #nested { display: grid; grid-template-columns: subgrid; \
+               grid-column: 2 / -2 } \
+               #item { grid-column: area; height: 20px }";
+    let mut fx = Fx::new(html, css);
+    let t = fx.layout();
+    let grid = fx.by_id(&t, "grid");
+    let item = fx.by_id(&t, "item");
+    assert_near!(item.rect.x, grid.content_rect.x + 100.0);
+    assert_near!(item.rect.w, 150.0);
+}
+
+#[test]
 fn grid_perf_1000_items() {
     let mut html = String::from("<div id=g>");
     for i in 0..1000 {
