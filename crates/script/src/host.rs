@@ -910,8 +910,12 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
                     realm.set_class_name(o, "HTMLUnknownElement");
                 }
             }
-            // Report the exception (window `error` event).
-            let report = realm.get_str(Value::Object(realm.global()), "reportError").unwrap_or(Value::Undefined);
+            // Report the exception to the realm of the definition's
+            // constructor, even when another document owns the element.
+            let _error_root = e.as_object().map(|error| realm.root_object(error));
+            let definition_global = realm.function_realm(constructor).ok()
+                .map(|index| realm.realm_global(index)).unwrap_or_else(|| realm.global());
+            let report = realm.get_str(Value::Object(definition_global), "reportError").unwrap_or(Value::Undefined);
             if realm.is_callable(&report) {
                 let _ = realm.call(report, Value::Undefined, &[e]);
             } else {
