@@ -2138,9 +2138,11 @@ impl<'a> Layouter<'a> {
             }),
             _=>None,
         };
-        let (min,max)=match resolve_size(child.style.width,Some(cbw),bb,it.edges.pb_h) {
-            Some(w) if !pct(child.style.width)&&child.wm_wrapper&&!bb&&it.edges.pb_h==0. =>{let w=w+wrapped_padding_border(child,cbw);(w,w)},
-            Some(w) if !pct(child.style.width)=>(w,w),
+        let preferred = resolve_size(child.style.width, Some(cbw), bb, it.edges.pb_h)
+            .filter(|_| !pct(child.style.width));
+        let (min,max)=match preferred {
+            Some(w) if child.wm_wrapper&&!bb&&it.edges.pb_h==0. =>{let w=w+wrapped_padding_border(child,cbw);(w,w)},
+            Some(w)=>(w,w),
             _ if ratio_width.is_some()=>{let w=ratio_width.unwrap_or(0.);(w,w)},
             // A percentage of the (still indefinite) grid area behaves as auto.
             // A compressible replaced item with a cyclic percentage width has
@@ -2153,7 +2155,10 @@ impl<'a> Layouter<'a> {
             _ if child.wm_wrapper&&bases.row_basis.is_some()=>self.wm_wrapper_intrinsic_in(child,bases.row_basis),
             _=>{let(min,max)=if bases.row_basis.is_some() {self.intrinsic_in(child,bases.row_basis)} else {self.intrinsic(child)};match child.style.width {Length::MinContent=>(min,min),Length::MaxContent=>(max,max),_=>(min,max)}}
         };
+        // Grid2 §12.5: a definite preferred size supplies the min-content
+        // contribution. A smaller minimum only affects auto-sized items.
         let min=match child.style.min_width {
+            _ if preferred.is_some() => min,
             Length::Px(m) if child.kind!=BoxKind::Image=>if bb {(m-it.edges.pb_h).max(0.).min(min)} else {m.min(min)},
             Length::Auto if child.kind!=BoxKind::Image&&crate::flex::is_scroll_container(&child.style)=>0.,
             // The automatic minimum fits an area of fixed maximum tracks.
