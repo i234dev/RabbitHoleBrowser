@@ -297,6 +297,12 @@ pub struct FrameRegistry {
 }
 
 impl FrameRegistry {
+    pub(crate) fn history_url_changed(&mut self, id: u64, url: &str) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.url = url.to_owned();
+        }
+    }
+
     pub fn parent(&self, id: u64) -> Option<u64> {
         self.entries.get(&id).and_then(|e| e.parent)
     }
@@ -469,7 +475,6 @@ impl Engine {
     /// gone, or running script itself.
     pub(crate) fn call_in_frame(&self, page: &mut Page, id: u64, call: rabbithole_script::FrameCall) -> Option<rabbithole_script::FrameReply> {
         let origin = frame_access_origin(page, self.shared_frame_agents)?;
-        let history = matches!(&call, rabbithole_script::FrameCall::History { .. });
         let mut call = Some(call);
         let mut run = |child: &mut Page| {
             if frame_access_origin(child, self.shared_frame_agents).as_ref() != Some(&origin) {
@@ -485,13 +490,6 @@ impl Engine {
                 let mut env = EngineEnv { engine: self, page: child };
                 host.frame_call(&mut env, call.take()?)
             };
-            if history {
-                if let Some(href) = host.location_override() {
-                    if let Some(entry) = self.frames.borrow_mut().entries.get_mut(&id) {
-                        entry.url = href;
-                    }
-                }
-            }
             child.script.host = Some(host);
             // Restyled and repainted on the next sync (or layout query).
             child.script.dom_dirty = true;

@@ -333,7 +333,8 @@ fn hist_update(realm: &mut Realm, args: &[Value], push: bool) -> JsResult<Value>
     };
     let href = target.to_string();
     record_url_change(realm, &href, !push, st_val);
-    state().borrow_mut().location_override = Some(href);
+    state().borrow_mut().location_override = Some(href.clone());
+    with_env(|env| env.history_url_changed(&href));
     Ok(Value::Undefined)
 }
 
