@@ -55,6 +55,30 @@ pub struct WireResponse {
     pub body: Box<dyn Read + Send>,
     /// "h2" or "http/1.1".
     pub protocol: &'static str,
+    pub(crate) body_abort: Option<BodyAbort>,
+}
+
+type AbortRead = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone)]
+pub(crate) struct BodyAbort(Arc<Mutex<Option<AbortRead>>>);
+
+impl BodyAbort {
+    fn new(abort: impl FnOnce() + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(abort)))))
+    }
+
+    pub(crate) fn cancel(self) {
+        let mut abort = self.0.lock().unwrap();
+        if let Some(action) = abort.take() {
+            action();
+        }
+    }
+
+    /// Disarm cancellation before the HTTP/1 connection can enter the pool.
+    fn finish(self) -> bool {
+        self.0.lock().unwrap().take().is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -297,6 +321,14 @@ impl Client {
     /// Send a request, choosing HTTP/2 or HTTP/1.1, with retries on
     /// stale connections and fallback after HTTP/2 failures.
     pub fn send(self: &Arc<Self>, req: &WireRequest, timeout: Duration) -> Result<WireResponse, ClientError> {
+        self.send_inner(req, timeout, false)
+    }
+
+    pub(crate) fn send_cancellable(self: &Arc<Self>, req: &WireRequest, timeout: Duration) -> Result<WireResponse, ClientError> {
+        self.send_inner(req, timeout, true)
+    }
+
+    fn send_inner(self: &Arc<Self>, req: &WireRequest, timeout: Duration, cancellable: bool) -> Result<WireResponse, ClientError> {
         let key = origin_key(req.url);
         let h2c = req.url.scheme == "http" && self.h2c.lock().unwrap().contains(&key);
         let h2_possible = req.url.scheme == "https" || h2c;
@@ -309,7 +341,7 @@ impl Client {
             let mut discovering = false;
             if h2_possible {
                 if let Some(conn) = self.live_h2(&key) {
-                    match self.send_h2(&conn, req) {
+                    match self.send_h2(&conn, req, cancellable) {
                         Ok(r) => return Ok(r),
                         Err(H2Error::Retryable(m)) => {
                             self.stats.retries.fetch_add(1, Ordering::Relaxed);
@@ -371,7 +403,7 @@ impl Client {
                     continue;
                 }
             }
-            match self.send_h1_or_discover(req, &key, h2c, discovering, deadline) {
+            match self.send_h1_or_discover(req, &key, h2c, discovering, deadline, cancellable) {
                 Ok(Some(r)) => return Ok(r),
                 Ok(None) => continue, // got an h2 connection, or stale reuse: retry
                 Err(e) => return Err(e),
@@ -380,7 +412,7 @@ impl Client {
         Err(last_err)
     }
 
-    fn send_h2(&self, conn: &H2Conn, req: &WireRequest) -> Result<WireResponse, H2Error> {
+    fn send_h2(&self, conn: &H2Conn, req: &WireRequest, cancellable: bool) -> Result<WireResponse, H2Error> {
         let authority = req.url.host_with_port();
         let mut path = if req.url.path.is_empty() { "/".to_string() } else { req.url.path.clone() };
         if let Some(q) = &req.url.query {
@@ -395,13 +427,14 @@ impl Client {
         }
         let r = conn.send_request(req.method, &req.url.scheme, &authority, &path, &headers, req.body, Some(prio))?;
         self.stats.h2_requests.fetch_add(1, Ordering::Relaxed);
-        Ok(WireResponse { status: r.status, headers: r.headers, body: Box::new(r.body), protocol: "h2" })
+        let body_abort = cancellable.then(|| BodyAbort::new(r.body.cancel_action()));
+        Ok(WireResponse { status: r.status, headers: r.headers, body: Box::new(r.body), protocol: "h2", body_abort })
     }
 
     /// HTTP/1.1 path. When `discovering`, the new connection's ALPN result
     /// decides the origin's protocol; an h2 result is registered and
     /// `Ok(None)` asks the caller to retry over it.
-    fn send_h1_or_discover(self: &Arc<Self>, req: &WireRequest, key: &str, h2c: bool, discovering: bool, deadline: Instant) -> Result<Option<WireResponse>, ClientError> {
+    fn send_h1_or_discover(self: &Arc<Self>, req: &WireRequest, key: &str, h2c: bool, discovering: bool, deadline: Instant, cancellable: bool) -> Result<Option<WireResponse>, ClientError> {
         let timeout = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         // Discovery connections do not wait for an HTTP/1.1 slot.
         let slot = if discovering {
@@ -480,6 +513,14 @@ impl Client {
         self.stats.h1_requests.fetch_add(1, Ordering::Relaxed);
         let framing = h1::framing(req.method, &head);
         let reusable = h1::keep_alive(&head, framing);
+        let body_abort = if cancellable && framing != h1::Framing::Empty {
+            conn.io.get_ref().tcp().try_clone().ok().map(|socket| BodyAbort::new(move || {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }))
+        } else {
+            None
+        };
+        let finish_abort = body_abort.clone();
         let me = self.clone();
         let k = key.to_string();
         let body = H1Body::new(
@@ -487,13 +528,16 @@ impl Client {
             framing,
             reusable,
             Box::new(move |c| {
-                if let Some(c) = c {
-                    me.put_idle(&k, c);
+                let reusable = finish_abort.is_none_or(BodyAbort::finish);
+                if reusable {
+                    if let Some(c) = c {
+                        me.put_idle(&k, c);
+                    }
                 }
                 drop(slot);
             }),
         );
-        Ok(Some(WireResponse { status: head.status, headers: head.headers, body: Box::new(body), protocol: "http/1.1" }))
+        Ok(Some(WireResponse { status: head.status, headers: head.headers, body: Box::new(body), protocol: "http/1.1", body_abort }))
     }
 }
 

@@ -455,6 +455,14 @@ pub struct H2Body {
     done: bool,
 }
 
+impl H2Body {
+    pub(crate) fn cancel_action(&self) -> impl FnOnce() + Send + 'static {
+        let conn = self.conn.clone();
+        let id = self.id;
+        move || conn.cancel(id)
+    }
+}
+
 impl Read for H2Body {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.done || buf.is_empty() {

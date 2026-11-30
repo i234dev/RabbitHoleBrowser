@@ -978,14 +978,14 @@ pub(crate) fn fetch_read_body(realm: &mut Realm, _: Value, args: &[Value]) -> Js
 
 pub(crate) fn fetch_cancel_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(owner) = arg(args, 0).as_object() else { return realm.type_error("Illegal invocation") };
-    close_network_body(realm, owner);
+    if let Some(reader) = take_network_body_reader(realm, owner) {
+        reader.cancel();
+    }
     Ok(Value::Undefined)
 }
 
-fn close_network_body(realm: &mut Realm, owner: ObjectId) {
-    if let Some(network) = realm.host_data_mut::<BodyData>(owner).and_then(|body| body.network.as_mut()) {
-        drop(network.reader.take());
-    }
+fn take_network_body_reader(realm: &mut Realm, owner: ObjectId) -> Option<rabbithole_net::fetch::ApiBodyStream> {
+    realm.host_data_mut::<BodyData>(owner)?.network.as_mut()?.reader.take()
 }
 
 fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
@@ -1010,7 +1010,7 @@ fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
         match outcome {
             Ok(bytes) => {
                 let chunk = if bytes.is_empty() {
-                    close_network_body(realm, pending.owner);
+                    drop(take_network_body_reader(realm, pending.owner));
                     Value::Null
                 } else {
                     make_array_buffer(realm, bytes)
@@ -1018,7 +1018,7 @@ fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
                 let _ = realm.call(pending.resolve.clone(), Value::Undefined, &[chunk]);
             }
             Err(message) => {
-                close_network_body(realm, pending.owner);
+                drop(take_network_body_reader(realm, pending.owner));
                 let error = realm.throw_type_error(&message);
                 let _ = realm.call(pending.reject.clone(), Value::Undefined, &[error]);
             }
