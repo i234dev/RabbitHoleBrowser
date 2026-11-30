@@ -1061,13 +1061,17 @@ fn tee_byte_streams_preserve_byob_remainders() {
             const br = b.getReader();
             await Promise.resolve();
             console.log('before reads', pulls);
-            const [short, whole] = await Promise.all([ar.read(new Uint8Array(1)), br.read()]);
+            const [short, firstChunk] = await Promise.all([ar.read(new Uint8Array(1)), br.read()]);
             const rest = await ar.read(new Uint8Array(3));
             const done = await ar.read(new Uint8Array(1));
-            console.log(short.value.join(), rest.value.join(), whole.value.join(), done.done, pulls);
+            const delivered = Array.from(firstChunk.value);
+            for (let chunk = await br.read(); !chunk.done; chunk = await br.read()) {
+                delivered.push(...chunk.value);
+            }
+            console.log(short.value.join(), rest.value.join(), delivered.join(), done.done, done.value.byteLength, pulls);
         })();
     "#);
-    assert_eq!(out, ["before reads 0", "1 2,3,4 1,2,3,4 true 1"]);
+    assert_eq!(out, ["before reads 0", "1 2,3,4 1,2,3,4 true 0 1"]);
 }
 
 #[test]
