@@ -276,7 +276,10 @@ pub trait HostEnv {
     }
     /// Computed value of custom property `name` (`--*`) on an element of
     /// this document. None: not set (or unsupported).
-    fn computed_custom_property(&mut self, _node: NodeId, _name: &str) -> Option<Vec<rabbithole_css::Token>> {
+    fn computed_custom_property(&mut self, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>, _name: &str) -> Option<Vec<rabbithole_css::Token>> {
+        None
+    }
+    fn computed_pseudo_style(&mut self, _node: NodeId, _pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         None
     }
     /// Computed style of a node of a same-origin frame's document.

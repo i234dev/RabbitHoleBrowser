@@ -1233,6 +1233,8 @@ pub struct StyleEngine {
     env: MediaEnv,
     /// Custom properties per element (inherited by children).
     vars: Vec<Option<Rc<Vars>>>,
+    /// Pseudo-elements with custom properties other than the element's.
+    pseudo_vars: HashMap<NodeId, Vec<(rabbithole_css::PseudoElement, Rc<Vars>)>>,
     /// Inputs and result of each element's last custom-property cascade.
     vars_memo: Vec<Option<crate::cascade::VarsMemo>>,
     /// Element uses `inherit` on a non-inherited property.
@@ -1310,6 +1312,13 @@ impl StyleEngine {
         crate::cascade::substitute_vars(vars.get(name)?, vars, 0)
     }
 
+    pub fn pseudo_custom_property(&self, node: NodeId, pseudo: rabbithole_css::PseudoElement, name: &str) -> Option<Vec<rabbithole_css::Token>> {
+        if let Some((_, vars)) = self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == pseudo)) {
+            return crate::cascade::substitute_vars(vars.get(name)?, vars, 0);
+        }
+        self.custom_property(node, name)
+    }
+
     pub fn new(author: &[Stylesheet], env: &MediaEnv) -> StyleEngine {
         let index = ScopeIndex::build(author, env);
         let inval = InvalidationMap::build(&index);
@@ -1325,6 +1334,7 @@ impl StyleEngine {
             has_cache: HashMap::new(),
             env: *env,
             vars: Vec::new(),
+            pseudo_vars: HashMap::new(),
             vars_memo: Vec::new(),
             inherit_dep: Vec::new(),
             need: Vec::new(),
@@ -1381,6 +1391,7 @@ impl StyleEngine {
         tree.first_letter = vec![None; n];
         tree.first_line = vec![None; n];
         self.vars = vec![None; n];
+        self.pseudo_vars.clear();
         self.vars_memo = (0..n).map(|_| None).collect();
         self.inherit_dep = vec![false; n];
         self.need = vec![0; n];
@@ -1930,6 +1941,11 @@ impl StyleEngine {
             if doc.is_connected(r) {
                 continue;
             }
+            if !self.pseudo_vars.is_empty() {
+                for d in doc.descendants(r) {
+                    self.pseudo_vars.remove(&d);
+                }
+            }
             if shadow {
                 clear_styles(doc, tree, r);
                 continue;
@@ -2032,6 +2048,11 @@ impl StyleEngine {
                     }
                 };
                 self.vars[node] = Some(vars.clone());
+                if !out.pseudo_vars.is_empty() {
+                    self.pseudo_vars.insert(node, out.pseudo_vars);
+                } else if !self.pseudo_vars.is_empty() {
+                    self.pseudo_vars.remove(&node);
+                }
                 let hidden = style.display.is_none();
                 let mut pseudo_changed = false;
                 for (slot, new) in [

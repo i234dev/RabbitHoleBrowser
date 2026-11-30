@@ -465,9 +465,22 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.page.styles.get(node).cloned().or_else(|| self.engine.unrendered_style(self.page, node))
     }
-    fn computed_custom_property(&mut self, node: NodeId, name: &str) -> Option<Vec<rabbithole_css::Token>> {
+    fn computed_custom_property(&mut self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         self.engine.flush_style(self.page);
-        self.page.incr.style_engine()?.custom_property(node, name)
+        let style = self.page.incr.style_engine()?;
+        match pseudo {
+            Some(pseudo) => style.pseudo_custom_property(node, pseudo, name),
+            None => style.custom_property(node, name),
+        }
+    }
+    fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
+        use rabbithole_css::PseudoElement::*;
+        self.engine.flush_style(self.page);
+        let styles = &self.page.styles;
+        match pseudo {
+            Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
+            _ => styles.pseudo(node, pseudo).cloned(),
+        }
     }
     fn anchor_style(&mut self, frame: Option<u64>, node: NodeId) -> Option<Rc<ComputedStyle>> {
         self.with_frame_layout(frame,|page| page.layout.resolved_anchor_styles.get(&node).cloned())

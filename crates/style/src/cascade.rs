@@ -499,6 +499,7 @@ pub fn style_chain(doc: &Document, author: &[Stylesheet], env: &MediaEnv, opts: 
 pub(crate) struct ElementOut {
     pub(crate) style: Rc<ComputedStyle>,
     pub(crate) vars: Rc<Vars>,
+    pub(crate) pseudo_vars: Vec<(PseudoElement, Rc<Vars>)>,
     pub(crate) before: Option<Rc<ComputedStyle>>,
     pub(crate) after: Option<Rc<ComputedStyle>>,
     pub(crate) marker: Option<Rc<ComputedStyle>>,
@@ -1086,7 +1087,7 @@ fn cascade_matched(
     let style = Rc::new(apply_declarations(&local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
@@ -1108,7 +1109,10 @@ fn cascade_matched(
             continue;
         }
         let root_fs = if is_root { out.style.font_size } else { root_font_size };
-        let vars = functions.map_or_else(|| out.vars.clone(), |site| custom_properties(&decls, &out.vars, None, Some(site), true));
+        let vars = custom_properties(&decls, &out.vars, None, functions, true);
+        if !Rc::ptr_eq(&vars, &out.vars) {
+            out.pseudo_vars.push((which, vars.clone()));
+        }
         let ps = apply_declarations(&decls, &vars, &out.style, root_fs, env, opts, false, true, functions);
         match which {
             PseudoElement::Before | PseudoElement::After => {
