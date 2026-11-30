@@ -1058,6 +1058,11 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
             }
         });
     }
+    if !is_template && n.doc == 0 && !is_connected(n) {
+        for child in &added {
+            crate::shadow::queue_upgrades(*child);
+        }
+    }
     record_child_list(realm, n, added, old);
     if n.doc == 0 {
         mark_dirty();

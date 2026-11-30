@@ -2445,6 +2445,7 @@ fn option_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     let n = this_node(realm, &this, "text")?;
     let v = arg_str(realm, args, 0)?;
     set_text_content(realm, n, &v);
+    crate::shadow::flush(realm);
     Ok(Value::Undefined)
 }
 
@@ -3880,6 +3881,7 @@ fn n_text_set_alias(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     let n = this_node(realm, &this, "text")?;
     let v = arg_str(realm, args, 0)?;
     set_text_content(realm, n, &v);
+    crate::shadow::flush(realm);
     Ok(Value::Undefined)
 }
 

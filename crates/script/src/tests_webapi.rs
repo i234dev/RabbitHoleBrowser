@@ -732,6 +732,46 @@ fn cssom_filter_alias_uses_one_canonical_inline_declaration() {
 }
 
 #[test]
+fn detached_fragment_upgrades_and_native_text_setters_deliver_reactions() {
+    let (mut env, mut host) = setup("<main></main>");
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        class XDetached extends HTMLElement {
+            constructor() { super(); trace.push('construct:' + this.isConnected); }
+            connectedCallback() { trace.push('connect:' + this.parentNode.localName); }
+            disconnectedCallback() { trace.push('disconnect'); }
+        }
+        customElements.define('x-detached-test', XDetached);
+        const cap = document.createElement('caption');
+        cap.innerHTML = '<x-detached-test></x-detached-test>';
+        console.log(cap.firstChild instanceof XDetached, trace.join(','));
+        const template = document.createElement('template');
+        template.innerHTML = '<x-detached-test></x-detached-test>';
+        console.log(template.content.firstChild instanceof XDetached, trace.length);
+        document.body.append(cap);
+        console.log(trace.join(','));
+        for (const [tag, property] of [['a', 'text'], ['option', 'text'], ['output', 'defaultValue'], ['output', 'value']]) {
+            const element = document.createElement(tag);
+            document.body.append(element);
+            const child = document.createElement('x-detached-test');
+            child.textContent = 'initial';
+            element.append(child);
+            trace.length = 0;
+            element[property] = 'updated';
+            console.log(element.textContent, trace.join(','));
+            if (property === 'value') {
+                element.defaultValue = 'new default';
+                console.log(element.value, element.defaultValue);
+            }
+        }
+    "#);
+    assert_eq!(out, [
+        "true construct:false", "false 1", "construct:false,connect:caption",
+        "updated disconnect", "updated disconnect", "updated disconnect", "updated disconnect", "updated new default",
+    ]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",

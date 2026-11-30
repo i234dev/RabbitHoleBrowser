@@ -840,8 +840,16 @@
   if (g.HTMLOutputElement) {
     const O = g.HTMLOutputElement;
     acc(O, 'type', function () { return 'output'; });
-    acc(O, 'defaultValue', function () { return this[SD] !== undefined ? this[SD] : this.textContent; }, function (v) { this[SD] = String(v); });
-    acc(O, 'value', function () { return this.textContent; }, function (v) { this.textContent = v; });
+    acc(O, 'defaultValue', function () { return this[SD] !== undefined ? this[SD] : this.textContent; }, function (v) {
+      const value = String(v);
+      if (this[SD] === undefined) this.textContent = value;
+      else this[SD] = value;
+    });
+    acc(O, 'value', function () { return this.textContent; }, function (v) {
+      const value = String(v);
+      if (this[SD] === undefined) this[SD] = this.textContent;
+      this.textContent = value;
+    });
     acc(O, 'form', function () { return formOwnerOf(this); });
     acc(O, 'labels', function () { return labelsFor(this); });
     acc(O, 'htmlFor', function () { return makeTokenList(this, 'for'); });
