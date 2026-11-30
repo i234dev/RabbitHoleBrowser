@@ -3297,6 +3297,44 @@ fn xhr_final_charset(xhr: &XhrData) -> Option<String> {
         .or_else(|| rabbithole_net::mime::charset(&xhr_response_mime(xhr)))
 }
 
+fn xhr_xml_mime(essence: &str) -> bool {
+    matches!(essence, "text/xml" | "application/xml") || essence.ends_with("+xml")
+}
+
+fn xhr_xml_encoding(bytes: &[u8]) -> Option<rabbithole_net::encoding::Encoding> {
+    use rabbithole_net::encoding::Encoding;
+    if bytes.starts_with(b"<\0?\0") {
+        return Some(Encoding::UTF_16LE);
+    }
+    if bytes.starts_with(b"\0<\0?") {
+        return Some(Encoding::UTF_16BE);
+    }
+    let declaration = bytes.strip_prefix(b"<?xml")?;
+    if !declaration.first().is_some_and(|&byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+        return None;
+    }
+    let end = declaration.windows(2).position(|bytes| bytes == b"?>")?;
+    let mut attributes = std::str::from_utf8(&declaration[..end]).ok()?.trim_ascii_start();
+    while !attributes.is_empty() {
+        let (name, value) = attributes.split_once('=')?;
+        let value = value.trim_ascii_start();
+        let quote = value.chars().next().filter(|&ch| matches!(ch, '\'' | '\"'))?;
+        let (value, rest) = value[1..].split_once(quote)?;
+        if name.trim_ascii_end() == "encoding" {
+            return Encoding::for_label(value);
+        }
+        attributes = rest.trim_ascii_start();
+    }
+    None
+}
+
+fn xhr_text_encoding(xhr: &XhrData, sniff_xml: bool) -> rabbithole_net::encoding::Encoding {
+    use rabbithole_net::encoding::Encoding;
+    xhr_final_charset(xhr).as_deref().and_then(Encoding::for_label)
+        .or_else(|| if sniff_xml { xhr_xml_encoding(&xhr.body) } else { None })
+        .unwrap_or(Encoding::UTF_8)
+}
+
 /// The XHR response as a document (`responseXML`, `response` with
 /// responseType "document"): XML MIME types parse as XML, HTML only for
 /// responseType "document"; otherwise null. The same document is returned
@@ -3316,9 +3354,9 @@ fn xhr_document(realm: &mut Realm, this: &Value, html_allowed: bool) -> JsResult
     }
     let mime = xhr_final_mime(xhr);
     let essence = mime.split(';').next().unwrap_or("");
-    let xml = essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml");
-    let mut doc = if xml {
-        let text = rabbithole_net::decode_text(&xhr.body, xhr_final_charset(xhr).as_deref());
+    let mut doc = if xhr_xml_mime(essence) {
+        let encoding = xhr_text_encoding(xhr, true);
+        let text = rabbithole_net::encoding::decode_with_bom(&xhr.body, encoding);
         let Ok(doc) = rabbithole_html::xml::try_parse_xml(&text) else { return Ok(Value::Null) };
         doc
     } else if html_allowed && essence == "text/html" {
@@ -3404,8 +3442,10 @@ fn xhr_response_text(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
     if xhr.ready_state < 3 {
         return Ok(Value::str(""));
     }
-    let charset = xhr_final_charset(xhr);
-    Ok(Value::str(&rabbithole_net::decode_text(&xhr.body, charset.as_deref())))
+    let mime = xhr_final_mime(xhr);
+    let essence = mime.split(';').next().unwrap_or("");
+    let encoding = xhr_text_encoding(xhr, xhr.response_type.is_empty() && xhr_xml_mime(essence));
+    Ok(Value::str(&rabbithole_net::encoding::decode_with_bom(&xhr.body, encoding)))
 }
 
 fn xhr_response(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
