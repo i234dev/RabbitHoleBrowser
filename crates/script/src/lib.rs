@@ -329,6 +329,7 @@ pub struct ScriptHost {
     state: Rc<RefCell<HostState>>,
     /// Dedicated / shared workers this realm started (see [`workers`]).
     workers: Vec<workers::WorkerInstance>,
+    pending_workers: Vec<workers::PendingWorker>,
     service_workers: Option<ServiceWorkerRegistry>,
 }
 
@@ -520,7 +521,7 @@ impl ScriptHost {
             }
             t.entries[index as usize] = Some(agent::RealmEntry { state: state.clone(), frame, serial, attached: true, retired: None });
         }
-        let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), service_workers: service_registry };
+        let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), pending_workers: Vec::new(), service_workers: service_registry };
         {
             let _h = HostGuard::enter(env, &host);
             let realm = host.agent.realm_mut();
@@ -1125,7 +1126,7 @@ impl ScriptHost {
             }
             ran
         });
-        let workers = !self.workers.is_empty() || self.has_worker_work();
+        let workers = !self.workers.is_empty() || !self.pending_workers.is_empty() || self.has_worker_work();
         let ran_workers = workers && self.pump_workers(env, now_ms);
         let ran_service_workers = self.pump_service_workers(env, now_ms);
         own | ran_workers | ran_service_workers

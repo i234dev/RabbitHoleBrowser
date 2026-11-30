@@ -17,11 +17,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
 use rabbithole_js::{JsResult, Realm, Value};
-use rabbithole_net::{Request, Response, Url};
+use rabbithole_net::{CredentialsMode, Destination, Request, RequestMode, Response, Url};
 use rabbithole_style::ComputedStyle;
 
 use crate::env::HostEnv;
@@ -61,6 +62,35 @@ pub(crate) struct WorkerInstance {
     doc: Document,
     inbox: Vec<String>,
     errors: Rc<RefCell<Vec<String>>>,
+}
+
+struct WorkerStart {
+    id: u32,
+    shared: Option<String>,
+    aliases: Vec<u32>,
+    url: Url,
+    name: String,
+    module: bool,
+    inbox: Vec<String>,
+}
+
+/// A controlled client's startup must wait for the service worker between tasks.
+pub(crate) struct PendingWorker {
+    start: WorkerStart,
+    fetch: WorkerScriptFetch,
+}
+
+struct WorkerScriptFetch {
+    reply: Receiver<Result<crate::fetch::FetchReply, String>>,
+    cancellation: Option<Rc<crate::service_worker::FetchCancellation>>,
+}
+
+impl Drop for WorkerScriptFetch {
+    fn drop(&mut self) {
+        if let Some(token) = &self.cancellation {
+            token.set(true);
+        }
+    }
 }
 
 /// The environment of a worker realm: no document of its own (an empty
@@ -298,13 +328,17 @@ impl ScriptHost {
                     WorkerOp::Send { id, text } => {
                         if let Some(w) = self.workers.iter_mut().find(|w| w.id == id || w.aliases.contains(&id)) {
                             w.inbox.push(text);
+                        } else if let Some(pending) = self.pending_workers.iter_mut().find(|w| w.start.id == id || w.start.aliases.contains(&id)) {
+                            pending.start.inbox.push(text);
                         }
                     }
                     WorkerOp::Terminate { id } => {
                         self.workers.retain(|w| w.id != id || w.shared.is_some());
+                        self.pending_workers.retain(|w| w.start.id != id || w.start.shared.is_some());
                     }
                 }
             }
+            progress |= self.finish_pending_workers(env);
             // Run each worker: messages in, timers, messages out.
             let mut i = 0;
             while i < self.workers.len() {
@@ -369,11 +403,15 @@ impl ScriptHost {
                 w.aliases.push(id);
                 return;
             }
+            if let Some(w) = self.pending_workers.iter_mut().find(|w| w.start.shared.as_ref() == Some(key)) {
+                w.start.aliases.push(id);
+                return;
+            }
         }
         let fail = |host: &mut ScriptHost, env: &mut dyn HostEnv, msg: String| {
             host.enter(env, |realm| call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&error_message(&msg, url))]));
         };
-        if self.workers.len() >= MAX_WORKERS {
+        if self.workers.len() + self.pending_workers.len() >= MAX_WORKERS {
             fail(self, env, "Too many workers".into());
             return;
         }
@@ -381,34 +419,81 @@ impl ScriptHost {
             fail(self, env, format!("Failed to load worker script at '{url}'"));
             return;
         };
-        // Same-origin (or data:/blob:) scripts only, as in browsers.
-        let source = if url.starts_with("blob:") || u.scheme == "data" {
-            let r = self.enter(env, |_| crate::fetch::do_fetch(url, "GET", &[], &[]));
-            r.ok().map(|r| rabbithole_net::decode_text(&r.body, r.charset.as_deref()))
-        } else if u.origin() != env.document_url().origin() {
+        let inline = url.starts_with("blob:") || u.scheme == "data";
+        if !inline && u.origin() != env.document_url().origin() {
             let origin = env.document_url().origin();
             fail(self, env, format!("Script at '{url}' cannot be accessed from origin '{origin}'"));
             return;
+        }
+        let start = WorkerStart { id, shared, aliases: Vec::new(), url: u, name: name.into(), module, inbox: Vec::new() };
+        let response = if inline {
+            self.enter(env, |_| crate::fetch::do_fetch(url, "GET", &[], &[]))
         } else {
-            match env.fetch(Request::get(u.clone()).with_referer(env.document_url())) {
-                Ok(r) if r.status < 400 => Some(rabbithole_net::decode_text(&r.body, r.charset.as_deref())),
-                _ => None,
+            let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
+            let mode = if module { RequestMode::Cors } else { RequestMode::SameOrigin };
+            let request = Request::get(start.url.clone())
+                .with_dest(destination)
+                .with_referer(env.document_url())
+                .with_mode(mode, CredentialsMode::SameOrigin);
+            match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
+                Ok(Some((reply, cancellation))) => {
+                    let fetch = WorkerScriptFetch { reply, cancellation: Some(cancellation) };
+                    self.pending_workers.push(PendingWorker { start, fetch });
+                    return;
+                }
+                Ok(None) => env.fetch(request),
+                Err(error) => Err(error),
             }
         };
-        let Some(source) = source else {
-            fail(self, env, format!("Failed to load worker script at '{url}'"));
-            return;
+        self.finish_worker(env, start, response);
+    }
+
+    fn finish_pending_workers(&mut self, env: &mut dyn HostEnv) -> bool {
+        let mut progress = false;
+        let mut index = 0;
+        while let Some(pending) = self.pending_workers.get(index) {
+            let response = match pending.fetch.reply.try_recv() {
+                Ok(result) => result.map(|reply| reply.response),
+                Err(TryRecvError::Disconnected) => Err("Worker startup response disconnected".into()),
+                Err(TryRecvError::Empty) => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let PendingWorker { start, mut fetch } = self.pending_workers.remove(index);
+            drop(fetch.cancellation.take());
+            self.finish_worker(env, start, response);
+            progress = true;
+        }
+        progress
+    }
+
+    fn finish_worker(&mut self, env: &mut dyn HostEnv, start: WorkerStart, response: Result<Response, String>) {
+        let WorkerStart { id, shared, aliases, url, name, module, inbox } = start;
+        let source_url = url.to_string();
+        let response = match response {
+            Ok(response) if response.status < 400 => response,
+            _ => {
+                let failure = error_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
+                self.enter(env, |realm| {
+                    for id in std::iter::once(id).chain(aliases) {
+                        call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&failure)]);
+                    }
+                });
+                return;
+            }
         };
+        let source = rabbithole_net::decode_text(&response.body, response.charset.as_deref());
         let errors = Rc::new(RefCell::new(Vec::new()));
         let mut doc = Document::new();
         let host = {
-            let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: u.clone(), errors: errors.clone(), service_worker: None };
-            let mut host = Box::new(ScriptHost::new_worker(&mut wenv, name, shared.is_some(), id));
-            let _ = host.run_script(&mut wenv, &source, url, module);
+            let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
+            let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
+            let _ = host.run_script(&mut wenv, &source, &source_url, module);
             host.run_jobs(&mut wenv);
             host
         };
-        self.workers.push(WorkerInstance { id, shared, aliases: Vec::new(), url: u, host, doc, inbox: Vec::new(), errors });
+        self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors });
     }
 
     /// Workers waiting to start or with messages to deliver.
@@ -418,7 +503,8 @@ impl ScriptHost {
 
     /// Earliest due time of the workers' timers.
     pub(crate) fn workers_next_due(&self) -> Option<f64> {
-        self.workers.iter().filter_map(|w| w.host.next_due()).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)))
+        let startup_poll = (!self.pending_workers.is_empty()).then(|| self.state.borrow().last_tick + 10.0);
+        self.workers.iter().filter_map(|w| w.host.next_due()).fold(startup_poll, |acc, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)))
     }
 }
 

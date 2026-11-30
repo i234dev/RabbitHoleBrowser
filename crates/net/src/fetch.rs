@@ -238,6 +238,8 @@ pub enum Destination {
     Image,
     Style,
     Script,
+    Worker,
+    SharedWorker,
     Font,
     /// `fetch()` / `XMLHttpRequest`.
     Empty,
@@ -252,6 +254,8 @@ impl Destination {
             Self::Image => "image",
             Self::Style => "style",
             Self::Script => "script",
+            Self::Worker => "worker",
+            Self::SharedWorker => "sharedworker",
             Self::Font => "font",
             Self::Empty => "",
         }
@@ -267,7 +271,7 @@ impl Destination {
         match self {
             Destination::Document | Destination::Frame | Destination::IFrame => Priority::Highest,
             Destination::Style => Priority::Highest,
-            Destination::Script => Priority::High,
+            Destination::Script | Destination::Worker | Destination::SharedWorker => Priority::High,
             Destination::Font => Priority::High,
             Destination::Empty => Priority::Medium,
             Destination::Image => Priority::Low,
@@ -279,7 +283,7 @@ impl Destination {
         match self {
             Destination::Document | Destination::Frame | Destination::IFrame => 0,
             Destination::Style => 1,
-            Destination::Script => 2,
+            Destination::Script | Destination::Worker | Destination::SharedWorker => 2,
             Destination::Font => 3,
             Destination::Empty => 4,
             Destination::Image => 5,
@@ -1704,6 +1708,7 @@ fn default_mode(dest: Destination) -> &'static str {
     match dest {
         Destination::Document | Destination::Frame | Destination::IFrame => "navigate",
         Destination::Image | Destination::Style | Destination::Script => "no-cors",
+        Destination::Worker | Destination::SharedWorker => "same-origin",
         Destination::Font | Destination::Empty => "cors",
     }
 }
@@ -1713,7 +1718,7 @@ fn default_accept(dest: Destination) -> &'static str {
         Destination::Document | Destination::Frame | Destination::IFrame => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::Style => "text/css,*/*;q=0.1",
-        Destination::Script | Destination::Font | Destination::Empty => "*/*",
+        Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::Font | Destination::Empty => "*/*",
     }
 }
 
