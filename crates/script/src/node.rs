@@ -268,6 +268,9 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     // Repointing the last wrapper must leave the source document alive
     // through the remaining adoption steps.
     let _source_frame = FrameDocument::lookup(child.doc);
+    let removed_from_connected_tree = crate::agent::multi_realm(realm)
+        && frame_id_of(child.doc).is_some()
+        && with_doc(child.doc, |d| d.parent(child.node).is_some_and(|parent| d.is_connected(parent)));
     remove_node(realm, child);
     // (Main document, script-created documents and same-origin frame
     // documents all go through `with_doc`.)
@@ -277,7 +280,7 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     let new: Vec<NodeId> = with_doc(target_doc, |d| d.descendants(copied).collect());
     let moves: Vec<(NodeRef, NodeRef)> = old.into_iter().zip(new).map(|(o, n)| (NodeRef { doc: child.doc, node: o }, NodeRef { doc: target_doc, node: n })).collect();
     crate::live::adopt_live_points(&moves);
-    repoint_wrappers(realm, &moves);
+    repoint_wrappers(realm, &moves, removed_from_connected_tree);
     crate::shadow::repoint_manual_slots(&moves);
     // Inserting a fragment from another document moves its children out:
     // the source fragment is left empty.
@@ -306,7 +309,7 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
 
 /// Make the wrappers, listeners and inline handlers of nodes that moved to
 /// another document's arena refer to their new identity.
-fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
+fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_from_connected_tree: bool) {
     let shared = crate::agent::multi_realm(realm);
     let st = state();
     let mut st = st.borrow_mut();
@@ -324,7 +327,7 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
     }
     if shared {
         drop(st);
-        crate::agent::repoint_shared(realm, moves);
+        crate::agent::repoint_shared(realm, moves, removed_from_connected_tree);
         return;
     }
     let mut moved_roots = Vec::new();

@@ -437,7 +437,7 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
 /// agent: every realm's wrapper, listeners and inline handlers of each
 /// moved node follow it, into the state of the realm owning its new
 /// document (one wrapper per node in the agent; see `owner_of`).
-pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
+pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_from_connected_tree: bool) {
     let Some(count) = table(realm).map(|t| t.entries.len()) else { return };
     // A node keeps the realm it was created in: one moving to a document of
     // another realm before any script saw it gets its wrapper (from its
@@ -456,6 +456,8 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
     }
     for &(from, to) in moves {
         let Some((dest, dest_ref)) = owner_of(realm, to) else { continue };
+        let removed_in_foreign_realm = removed_from_connected_tree
+            && owner_of(realm, from).is_some_and(|(source, _)| source != realm.current_realm as usize);
         // Custom element state (upgraded, failed, its definition) follows.
         let ce_names = crate::host::with_doc(to.doc, |doc| match doc.element(to.node) {
             Some(e) if e.ns == rabbithole_dom::Namespace::Html => Some((e.tag.clone(), doc.attr(to.node, "is").map(|t| t.to_ascii_lowercase()))),
@@ -518,6 +520,12 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
         }
         if upgraded {
             st.ce_upgraded.insert(dest_ref);
+            // Removal inspected the active realm's registry. A custom
+            // element owned by a different realm needs its disconnection
+            // in the destination queue before adoption and connection.
+            if removed_in_foreign_realm {
+                st.shadow.ce_queue.push(crate::shadow::CeReaction::Disconnected(dest_ref));
+            }
             if let Some(d) = definition {
                 // (The destination realm's registry may define the same
                 // name differently: the element keeps its own definition.)
