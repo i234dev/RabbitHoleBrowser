@@ -1390,6 +1390,8 @@ pub struct Page {
     pub frame_name: Option<String>,
     /// Inherited origin (about:blank / srcdoc frames).
     pub frame_origin: Option<String>,
+    /// The hosting sandbox disables scripting for this page.
+    pub(crate) frame_scripts_disabled: bool,
     /// Documents of this page's `<iframe>` elements.
     pub frames: frames::Frames,
     /// Running CSS transitions and animations.
@@ -1743,6 +1745,7 @@ impl Engine {
             frame_id: frame.as_ref().map(|f| f.id).unwrap_or_else(frames::new_frame_id),
             frame_depth: frame.as_ref().map(|f| f.depth).unwrap_or(0),
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
+            frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_origin: frame.and_then(|f| f.origin),
             frames: frames::Frames::default(),
             anim: animations::AnimationState::default(),
@@ -1934,6 +1937,7 @@ impl Engine {
             page.display_list.update_page_scroll((x, y), (page.viewport.width, page.viewport.height));
         }
         self.sync_lazy_images(page);
+        self.resume_visible_lazy_frames(page);
     }
 
     /// Scroll the innermost scroll container under (x, y) (document
@@ -1967,6 +1971,7 @@ impl Engine {
         } else {
             self.relayout_only(page);
         }
+        self.resume_visible_lazy_frames(page);
     }
 
     /// Scroll state of an element's box: (scroll offset, scroll size). A

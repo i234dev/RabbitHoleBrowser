@@ -29,6 +29,8 @@ const MAX_FRAMES_PER_PAGE: usize = 16;
 const MAX_DEPTH: u32 = 4;
 /// Largest frame raster (device pixels per side).
 const MAX_RASTER: f32 = 4096.0;
+/// Begin loading before the frame enters the viewport or an inner scroller.
+const LAZY_FRAME_MARGIN: f32 = 1250.0;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -143,6 +145,8 @@ pub struct ChildFrame {
     pending_since: Option<std::time::Instant>,
     /// The page shows a previous source; the current one must be loaded.
     stale: bool,
+    /// This navigation was initiated with `loading=lazy` and does not delay its owner.
+    lazy_load: bool,
     /// Content box size (CSS px) the child is laid out for.
     pub size: (f32, f32),
     /// The owner (an `<object>` showing an SVG image) paints its image:
@@ -157,6 +161,12 @@ pub struct ChildFrame {
     /// The child painted at device scale 1, kept to repaint only what
     /// changed (like the top-level page) instead of everything.
     canvas: Option<Canvas>,
+}
+
+impl ChildFrame {
+    fn needs_load(&self) -> bool {
+        (self.page.is_none() || self.stale) && self.pending.is_none()
+    }
 }
 
 /// Child frames of a page.
@@ -514,10 +524,15 @@ impl Page {
     /// finish after their own load-delaying descendants.
     pub(crate) fn has_load_delaying_frame(&self) -> bool {
         self.frames.children.iter().any(|c| {
-            !c.replaced_load && !self.doc.attr(c.node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy"))
+            !c.replaced_load && !c.lazy_load
                 && (c.pending.is_some() || c.page.as_ref().is_some_and(|p|
                     p.script.waiting_for_frame_load || p.script.frame_initial_load_pending || p.script.frame_load_pending))
         })
+    }
+
+    fn lazy_frame_near_viewport(&self, node: NodeId) -> bool {
+        let viewport = Rect::new(self.page_scroll.0, self.page_scroll.1, self.viewport.width, self.viewport.height);
+        self.layout.near_scrollports(&self.doc, node, viewport, LAZY_FRAME_MARGIN)
     }
 
     /// Any frame load still in progress (this page or below)?
@@ -547,6 +562,12 @@ impl Page {
 }
 
 impl Engine {
+    pub(crate) fn resume_visible_lazy_frames(&self, page: &mut Page) {
+        if page.frames.children.iter().any(|c| c.lazy_load && c.needs_load() && page.lazy_frame_near_viewport(c.node)) {
+            self.sync_frames(page);
+        }
+    }
+
     /// Reconcile the page's child frames with its `<iframe>` elements and
     /// their laid-out sizes; start loads, resize and repaint children.
     /// Called after every layout of the page.
@@ -626,6 +647,7 @@ impl Engine {
                     c.replaced_load = false;
                     c.pending = None;
                     c.stale = true;
+                    c.lazy_load = false;
                     if let Some(p) = c.page.as_mut() {
                         p.script.frame_load_pending = false;
                         p.script.frame_initial_load_pending = false;
@@ -634,7 +656,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
                     changed = true;
                 }
             }
@@ -676,6 +698,10 @@ impl Engine {
         for i in 0..page.frames.children.len() {
             let node = page.frames.children[i].node;
             let size = page.frame_content_rect(node).map(|r| (r.w.max(0.0), r.h.max(0.0)));
+            let lazy = page.frames.children[i].needs_load() && self.scripting && !page.frame_scripts_disabled
+                && page.doc.is_element(node, "iframe")
+                && page.doc.attr(node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy"));
+            let defer = lazy && !page.lazy_frame_near_viewport(node);
             let c = &mut page.frames.children[i];
             // Scripts of this document changed the frame's document.
             if let Some(p) = c.page.as_mut() {
@@ -698,12 +724,20 @@ impl Engine {
                     }
                 }
             }
-            if (c.page.is_none() || c.stale) && c.pending.is_none() {
+            if c.needs_load() {
+                c.lazy_load |= lazy;
+                if defer {
+                    c.stale = true;
+                    if c.page.is_none() {
+                        self.create_blank_frame(page, node);
+                    }
+                    continue;
+                }
                 c.stale = false;
                 let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
                 let mut loader = base_loader.clone();
                 // A sandboxed iframe without allow-scripts runs no scripts.
-                if page.doc.is_element(c.node, "iframe") && page.doc.attr(c.node, "sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-scripts"))) {
+                if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
                     loader.load_scripts = false;
                 }
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -768,7 +802,8 @@ impl Engine {
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
         let loaded = self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)) }));
+        let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -794,7 +829,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, lazy_load: false, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
         Some(id)
     }
 
@@ -1122,7 +1157,8 @@ impl Engine {
         };
         let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None } };
+        let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -1234,6 +1270,7 @@ impl Engine {
         std::thread::spawn(move || {
             let _ = tx.send(loader.load_request(&req, vp).map_err(|e| e.to_string()));
         });
+        c.stale = false;
         c.pending = Some(rx);
                 c.pending_since = Some(std::time::Instant::now());
     }
@@ -1362,6 +1399,7 @@ impl Engine {
         std::thread::spawn(move || {
             let _ = tx.send(loader.load_request(&req, vp).map_err(|e| e.to_string()));
         });
+        c.stale = false;
         c.pending = Some(rx);
                 c.pending_since = Some(std::time::Instant::now());
     }
@@ -1511,6 +1549,13 @@ pub(crate) struct FrameContext {
     pub depth: u32,
     pub name: Option<String>,
     pub origin: Option<String>,
+    pub scripts_disabled: bool,
+}
+
+fn frame_scripts_disabled(inherited: bool, doc: &Document, node: NodeId) -> bool {
+    inherited || (doc.is_element(node, "iframe") && doc.attr(node, "sandbox").is_some_and(|sandbox| {
+        !sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("allow-scripts"))
+    }))
 }
 
 fn frame_source(page: &Page, node: NodeId) -> FrameSource {

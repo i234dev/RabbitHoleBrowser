@@ -5,6 +5,10 @@
 use rabbithole_engine::layout::DisplayItem;
 use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Modifiers, Page, Viewport};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::Duration;
 
 fn engine() -> Engine {
     let mut e = Engine::new_bundled_fonts_only();
@@ -42,6 +46,101 @@ fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
 
 fn escape_attr(s: &str) -> String {
     s.replace('&', "&amp;").replace('"', "&quot;")
+}
+
+struct FrameRequestRecorder {
+    origin: String,
+    requests: Receiver<String>,
+    _stop: Sender<()>,
+}
+
+fn record_frame_requests() -> FrameRequestRecorder {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", server.local_addr().unwrap());
+    let (tx, requests) = mpsc::channel();
+    let (stop, closed) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Err(TryRecvError::Empty) = closed.try_recv() {
+            let mut stream = match server.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or_default() == 0 {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or_default() == 0 || line == "\r\n" { break; }
+            }
+            if tx.send(path).is_err() { break; }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\nConnection: close\r\n\r\n<p>");
+        }
+    });
+    FrameRequestRecorder { origin, requests, _stop: stop }
+}
+
+#[test]
+fn lazy_iframes_wait_for_scrollports_and_request_the_latest_source_once() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let mut page = load(&mut e, &format!(r#"
+        <style>
+            iframe {{ display: block; width: 150px; height: 100px; border: 0 }}
+            #outer, #inner {{ overflow: auto; width: 250px; height: 150px }}
+            .spacer {{ height: 4000px }}
+            #eager {{ position: absolute; top: 12000px }}
+        </style>
+        <script>var parentLoaded = false; addEventListener('load', () => parentLoaded = true)</script>
+        <iframe loading=lazy src="{0}/near"></iframe>
+        <div id=outer><div id=inner><div class=spacer></div>
+            <iframe id=nested loading=lazy src="{0}/superseded"></iframe>
+        </div></div>
+        <div class=spacer></div><iframe loading=lazy src="{0}/page-scroll"></iframe>
+        <iframe id=eager loading=lazy src="{0}/promoted"></iframe>
+    "#, recorder.origin));
+    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/near"]);
+    assert_eq!(eval(&e, &mut page, "String(parentLoaded)"), "true");
+    assert_eq!(eval(&e, &mut page, "document.getElementById('nested').contentDocument.URL"), "about:blank");
+
+    eval(&e, &mut page, &format!("document.getElementById('nested').src = '{}/nested'", recorder.origin));
+    settle(&e, &mut page);
+    assert!(recorder.requests.try_recv().is_err());
+
+    let inner = page.doc.element_by_id("inner").unwrap();
+    assert!(e.set_element_scroll(&mut page, inner, 0.0, 4000.0));
+    settle(&e, &mut page);
+    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/nested"]);
+
+    e.set_page_scroll(&mut page, 0.0, 4000.0);
+    settle(&e, &mut page);
+    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/page-scroll"]);
+
+    eval(&e, &mut page, "document.getElementById('eager').loading = 'eager'");
+    settle(&e, &mut page);
+    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/promoted"]);
+}
+
+#[test]
+fn iframe_lazy_attribute_does_not_defer_loads_when_scripting_is_disabled() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    e.scripting = false;
+    e.loader.load_scripts = false;
+    let page = load(&mut e, &format!(r#"
+        <iframe style="position:absolute;top:8000px" loading=lazy src="{}/no-scripts"></iframe>
+    "#, recorder.origin));
+    assert!(!page.frames_loading());
+    assert_eq!(recorder.requests.try_iter().collect::<Vec<_>>(), ["/no-scripts"]);
 }
 
 #[test]
