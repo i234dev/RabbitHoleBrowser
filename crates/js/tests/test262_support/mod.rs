@@ -80,7 +80,6 @@ pub const UNSUPPORTED_FEATURES: &[&str] = &[
     "nonextensible-applies-to-private",
     "await-dictionary",
     "error-stack-accessor",
-    "Iterator.prototype.join",
     // Standard but not implemented.
     "Temporal",
     // No browser implements proper tail calls.

@@ -26,6 +26,15 @@ fn iterator_helpers() {
 }
 
 #[test]
+fn iterator_join_preserves_utf16_code_units() {
+    let source = r#"
+        const joined = ['\uD800', '\uDC00'].values().join('\uDFFF');
+        console.log(joined.length, joined.charCodeAt(0), joined.charCodeAt(1), joined.charCodeAt(2));
+    "#;
+    assert_eq!(logs(source), "3 55296 57343 56320");
+}
+
+#[test]
 fn using_declarations() {
     let src = r#"
         const log = [];
