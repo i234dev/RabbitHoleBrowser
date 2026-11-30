@@ -48,11 +48,14 @@ fn escape_attr(s: &str) -> String {
 fn initial_blank_frames_fire_load_once_without_replacing_the_document() {
     let mut e = engine();
     let mut page = load(&mut e, r#"<script>
-        var loads = [];
+        var loads = [], loadInterfaces = [];
         for (var source of ['', 'about:blank']) {
             var f = document.createElement('iframe');
             if (source) f.src = source;
-            f.onload = function () { loads.push(this.contentDocument.body.textContent); };
+            f.onload = function (event) {
+                loads.push(this.contentDocument.body.textContent);
+                loadInterfaces.push(event.constructor === Event && event.isTrusted && !event.bubbles && !event.cancelable);
+            };
             document.body.appendChild(f);
             f.contentDocument.body.textContent = source || 'no src';
         }
@@ -61,6 +64,7 @@ fn initial_blank_frames_fire_load_once_without_replacing_the_document() {
     // No src: initial insertion fires synchronously. Explicit about:blank
     // navigates asynchronously, while keeping the same initial document.
     assert_eq!(eval(&e, &mut page, "loads.join('|')"), "|sync|about:blank");
+    assert_eq!(eval(&e, &mut page, "loadInterfaces.join('|')"), "true|true");
     assert_eq!(eval(&e, &mut page, "document.querySelector('iframe').contentDocument.body.textContent"), "no src");
     settle(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "loads.length"), "3");

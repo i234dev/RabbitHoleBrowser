@@ -1109,7 +1109,14 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
     if !any_listener_on_path(realm, key, event_type) {
         return DispatchResult { default_prevented: false, handled: false, default_action: default_action_for(realm, key, event_type) };
     }
-    let class = event_class_for(event_type, &init);
+    let class = match key {
+        TargetKey::Node(node) if event_type == "load" && with_doc(node.doc, |doc| {
+            doc.element(node.node).is_some_and(|element| {
+                element.ns == rabbithole_dom::Namespace::Html && element.tag == "iframe"
+            })
+        }) => "Event",
+        _ => event_class_for(event_type, &init),
+    };
     let eid = create_event(realm, class, event_type, &init, trusted);
     set_mouse_offset(realm, key, eid, &init);
     if trusted && is_composed_ui_event(event_type) {
