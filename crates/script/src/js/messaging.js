@@ -30,9 +30,9 @@
   class MessagePort extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
     postMessage(message, transfer) {
-      const st = this[S];
-      if (st.closed) return;
-      enqueuePeer(this, C.pack(message, transfer));
+      const closed = this[S].closed;
+      const packet = C.pack(message, transfer, this);
+      if (!closed) enqueuePeer(this, packet);
     }
     start() { this[S].started = true; flush(this); }
     close() { const st = this[S]; st.closed = true; if (st.entangled) { st.entangled[S].entangled = null; st.entangled.dispatchEvent(new Event('close')); } st.entangled = null; }

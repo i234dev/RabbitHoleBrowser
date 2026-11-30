@@ -405,8 +405,9 @@
 
   // The serializer, for the worker message routing (messaging.js,
   // worker.js; removed from the global after startup).
-  function pack(value, transfer) {
+  function pack(value, transfer, sourcePort) {
     const list = transferList(transfer);
+    if (sourcePort !== undefined && list.includes(sourcePort)) throw cloneError('Source MessagePort');
     const ports = list.filter(codec.isPort);
     const index = ports.length ? new Map(ports.map((port, i) => [port, i])) : null;
     const d = serialize(value, index, list.length ? new Set(list) : null);
