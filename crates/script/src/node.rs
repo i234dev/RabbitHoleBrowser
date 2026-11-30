@@ -1436,6 +1436,9 @@ fn n_remove_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
         return Err(crate::misc::dom_exception(realm, "NotFoundError", "The node to be removed is not a child of this node."));
     }
     remove_node(realm, child);
+    if crate::shadow::has_pending_reactions() {
+        rabbithole_js::request_post_native();
+    }
     Ok(arg(args, 0))
 }
 
@@ -1464,6 +1467,9 @@ fn n_replace_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
 fn n_remove(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "remove")?;
     remove_node(realm, n);
+    if crate::shadow::has_pending_reactions() {
+        rabbithole_js::request_post_native();
+    }
     Ok(Value::Undefined)
 }
 

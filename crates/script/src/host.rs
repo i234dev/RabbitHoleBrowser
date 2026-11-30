@@ -125,6 +125,8 @@ pub struct HostState {
     pub dirty: bool,
     pub ready_state: &'static str,
     pub loading: bool,
+    /// Arena length before the first script ran on the pre-parsed page.
+    pub parser_snapshot_nodes: usize,
     pub current_script: Option<NodeRef>,
     pub running_module_script: bool,
     pub focused: Option<NodeId>,
@@ -710,6 +712,7 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
                     .then(|| (name.to_owned(), value.clone(), namespace.map(str::to_owned)))
             }).collect())
     };
+    let parser_creates = synchronous_creation || is_later_parser_snapshot_node(n);
     let constructor = def.ctor.as_object().expect("custom element constructor");
     state().borrow_mut().ce_constructing.push(CustomElementConstruction { constructor, wrapper, consumed: false });
     let result = realm.construct(def.ctor.clone(), &[], def.ctor.clone());
@@ -745,10 +748,11 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
                 st.ce_failed.insert(n);
             }
             with_doc(n.doc, |doc| doc.defined_custom.remove(&n.node));
-            if synchronous_creation && def.extends.is_none() {
+            if parser_creates && def.extends.is_none() {
                 if let V::Object(o) = el.v() {
                     let p = proto("HTMLUnknownElement");
                     realm.obj_mut(o).set_proto(Some(p));
+                    realm.set_class_name(o, "HTMLUnknownElement");
                 }
             }
             // Report the exception (window `error` event).
@@ -762,6 +766,25 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
         }
     }
     el
+}
+
+fn is_later_parser_snapshot_node(n: NodeRef) -> bool {
+    let script = {
+        let host = state();
+        let st = host.borrow();
+        if !st.loading || st.running_module_script || n.doc != 0 || n.node >= st.parser_snapshot_nodes {
+            return false;
+        }
+        st.current_script.filter(|script| script.doc == n.doc && script.node < n.node)
+    };
+    // The loading pipeline executes a script on a DOM snapshot. Nodes
+    // from the original markup after a blocking script are parser
+    // creations, even though their arena slots already exist.
+    script.is_some_and(|script| with_doc(n.doc, |doc| {
+        doc.is_element(script.node, "script")
+            && (doc.attr(script.node, "src").is_none()
+                || doc.attr(script.node, "async").is_none() && doc.attr(script.node, "defer").is_none())
+    }))
 }
 
 pub(crate) fn arg(args: &[Value], i: usize) -> Value {

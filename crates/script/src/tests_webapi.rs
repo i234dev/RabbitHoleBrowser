@@ -381,6 +381,24 @@ fn custom_element_reaction_order() {
 }
 
 #[test]
+fn failed_snapshot_construction_uses_a_fallback_after_the_defining_script() {
+    let (mut env, mut host) = setup("<x-before></x-before><script id=def></script><x-after></x-after>");
+    host.set_current_script(env.doc.element_by_id("def"));
+    let out = run(&mut env, &mut host, r#"
+        window.onerror = () => true;
+        class XBefore extends HTMLElement { constructor() { super(); return {}; } }
+        class XAfter extends HTMLElement { constructor() { super(); return {}; } }
+        customElements.define('x-before', XBefore);
+        customElements.define('x-after', XAfter);
+        const before = document.querySelector('x-before');
+        const after = document.querySelector('x-after');
+        console.log(before instanceof XBefore, before instanceof HTMLUnknownElement,
+            after instanceof XAfter, after instanceof HTMLUnknownElement);
+    "#);
+    assert_eq!(out, ["true false false true"]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",
