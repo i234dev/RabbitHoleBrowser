@@ -1,18 +1,10 @@
 //! CSSOM serialization of float exclusion shapes. Specified positions retain
 //! their authored units. Computed positions resolve to length-percentage pairs.
-use super::{position_css as length, tokens_to_css};
+use super::{position_css as length, quad, tokens_to_css};
 use rabbithole_css::Token;
 use rabbithole_gfx::{PathSeg, Point};
 use rabbithole_style::{BasicShape, ClipPath, ControlAnchor, ControlPoint, Length, ShapeBox, ShapeCommand, ShapeRadius};
 use rabbithole_style::values::{components, ident};
-
-fn quad(values: &[String]) -> String {
-    let mut n = values.len();
-    if n == 4 && values[3] == values[1] { n = 3; }
-    if n == 3 && values[2] == values[0] { n = 2; }
-    if n == 2 && values[1] == values[0] { n = 1; }
-    values[..n].join(" ")
-}
 
 fn corner_values(x: &[String], y: &[String]) -> String {
     let x = quad(x);
