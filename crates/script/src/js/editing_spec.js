@@ -8695,11 +8695,14 @@ commands.insertparagraph = {
         // RabbitHole: the inline formatting elements around the caret, for
         // appendPlaceholderBreak.
         splitInlineChain = [];
+        var linkAtSplit = false;
         for (var inline = getActiveRange().startContainer; inline && inline != container; inline = inline.parentNode) {
             if (isHtmlElement(inline, "a")) {
-                // Not from inside a link.
+                // Leave the link and its inner formats, while retaining
+                // formatting elements that surround the entire link.
                 splitInlineChain = [];
-                break;
+                linkAtSplit = true;
+                continue;
             }
             if (isHtmlElement(inline, formattingElementNames)
             && isEditable(inline)
@@ -8797,6 +8800,19 @@ commands.insertparagraph = {
 
         // "Call appendChild(frag) on new container."
         newContainer.appendChild(frag);
+
+        if (linkAtSplit && endOfLine && containedInNewLineRange.length && newContainer.contains(containedInNewLineRange[0])) {
+            // A line-end placeholder stays outside the link that was split.
+            // Keep the break itself and any formatting outside the link.
+            var placeholder = containedInNewLineRange[0];
+            for (var ancestor = placeholder.parentNode; ancestor && ancestor != newContainer; ancestor = ancestor.parentNode) {
+                if (isHtmlElement(ancestor, "a")) {
+                    ancestor.parentNode.insertBefore(placeholder, ancestor);
+                    ancestor.remove();
+                    break;
+                }
+            }
+        }
 
         // "While container's lastChild is a prohibited paragraph child, set
         // container to its lastChild."
