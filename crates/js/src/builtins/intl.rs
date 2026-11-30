@@ -19,6 +19,7 @@ pub use number_format::{format_bigint_parts, format_number, format_number_parts,
 #[allow(unused_imports)]
 use number_format::number_arg;
 pub mod locale_id;
+mod locale_info_data;
 mod locale_obj;
 mod list_format;
 mod relative_time;
@@ -375,6 +376,15 @@ pub fn collator_compare(a: &str, b: &str, o: &CollatorOptions) -> std::cmp::Orde
     Ordering::Equal
 }
 
+fn sort_collations(language: &str) -> &'static [&'static str] {
+    match language {
+        "de" => &["emoji", "eor", "phonebk"],
+        "es" => &["emoji", "eor", "trad"],
+        "zh" => &["emoji", "eor", "pinyin", "stroke"],
+        _ => &["emoji", "eor"],
+    }
+}
+
 /// InitializeCollator: options in specification order, the `co`, `kf`
 /// and `kn` keys resolved against the locale's Unicode extension.
 fn read_collator_options(realm: &mut Realm, locales: Value, options: Value) -> JsResult<CollatorOptions> {
@@ -399,7 +409,7 @@ fn read_collator_options(realm: &mut Realm, locales: Value, options: Value) -> J
     // ResolveLocale for the relevant extension keys.
     let ext: Vec<(String, String)> = locale_id::parse(&locale_full_requested(&locale)).map(|id| id.u_keywords).unwrap_or_default();
     let ext_value = |k: &str| ext.iter().find(|(key, _)| key == k).map(|(_, v)| if v.is_empty() { "true".to_string() } else { v.clone() });
-    let supported_co = |c: &str| matches!((locale.lang.as_str(), c), ("de", "phonebk") | ("de", "eor") | ("es", "trad") | ("zh", "pinyin") | ("zh", "stroke") | (_, "emoji") | (_, "eor"));
+    let supported_co = |c: &str| sort_collations(&locale.lang).contains(&c);
     let mut used: Vec<(&str, String)> = Vec::new();
     let mut resolve = |key: &'static str, opt: &Option<String>, ok: &dyn Fn(&str) -> bool| -> Option<String> {
         let from_ext = ext_value(key).filter(|v| ok(v));
@@ -582,11 +592,19 @@ pub fn register(realm: &mut Realm) {
     realm.define_method(loc, "toString", 0, locale_obj::to_string);
     realm.define_method(loc, "maximize", 0, locale_obj::maximize);
     realm.define_method(loc, "minimize", 0, locale_obj::minimize);
+    realm.define_method(loc, "getCalendars", 0, locale_obj::get_calendars);
+    realm.define_method(loc, "getCollations", 0, locale_obj::get_collations);
+    realm.define_method(loc, "getHourCycles", 0, locale_obj::get_hour_cycles);
+    realm.define_method(loc, "getNumberingSystems", 0, locale_obj::get_numbering_systems);
+    realm.define_method(loc, "getTimeZones", 0, locale_obj::get_time_zones);
+    realm.define_method(loc, "getTextInfo", 0, locale_obj::get_text_info);
+    realm.define_method(loc, "getWeekInfo", 0, locale_obj::get_week_info);
     for (name, f) in [
         ("baseName", locale_obj::base_name as NativeFn),
         ("calendar", locale_obj::calendar),
         ("caseFirst", locale_obj::case_first),
         ("collation", locale_obj::collation),
+        ("firstDayOfWeek", locale_obj::first_day_of_week),
         ("hourCycle", locale_obj::hour_cycle),
         ("numeric", locale_obj::numeric),
         ("numberingSystem", locale_obj::numbering_system),

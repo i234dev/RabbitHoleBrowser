@@ -535,6 +535,8 @@ fn currency_digits(code: &str) -> usize {
     }
 }
 
+pub(super) const DEFAULT_NUMBERING_SYSTEM: &str = "latn";
+
 /// The resolved locale: (locale string, data tag, numbering system).
 fn resolve_nf_locale(realm: &mut Realm, requested: &[String], nu_option: Option<&str>, extra: &[&str]) -> (String, locale_id::LocaleId, String) {
     let mut found: Option<(locale_id::LocaleId, Option<String>)> = None;
@@ -551,7 +553,7 @@ fn resolve_nf_locale(realm: &mut Realm, requested: &[String], nu_option: Option<
     }
     let _ = realm;
     let (base, ext_nu) = found.unwrap_or_else(|| (locale_id::parse("en-US").unwrap(), None));
-    let mut value = "latn".to_string();
+    let mut value = DEFAULT_NUMBERING_SYSTEM.to_string();
     let mut keyword: Option<String> = None;
     if let Some(req) = ext_nu {
         if !req.is_empty() && numbering_zero(&req).is_some() {

@@ -68,7 +68,6 @@ pub fn limit_memory(bytes: u64) {
 pub const UNSUPPORTED_FEATURES: &[&str] = &[
     // Stage 3 proposals.
     "Intl.Era-monthcode",
-    "Intl.Locale-info",
     "ShadowRealm",
     "decorators",
     "source-phase-imports",
