@@ -148,6 +148,9 @@ pub(crate) fn contents_fingerprint(b: &LayoutBox, ox: f32, oy: f32) -> u64 {
         b.children.len().hash(h);
         for c in &b.children {
             rect(h, &c.rect, ox, oy);
+            if c.table_tracks_collapsed {
+                c.table_tracks_collapsed.hash(h);
+            }
             // A child's own contents: its memoized fingerprint (relative to
             // its unscrolled content origin), computed once per layout.
             let child_fp = |c: &LayoutBox| -> u64 {

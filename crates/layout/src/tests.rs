@@ -1821,6 +1821,47 @@ fn table_column_and_group_backgrounds_leave_separated_border_spacing_clear() {
 }
 
 #[test]
+fn collapsed_rows_remove_height_without_changing_auto_or_fixed_column_sizes() {
+    let markup = "<table><tbody><tr><td></td></tr></tbody>\
+                  <tbody class=group><tr><td class=wide></td></tr></tbody>\
+                  <tbody><tr><td></td></tr></tbody></table>";
+    for (layout, width) in [("auto", "auto"), ("fixed", "100px")] {
+        for (visibility, expected_heights) in [("hidden", [50.0; 3]), ("collapse", [50.0, 0.0, 50.0])] {
+            let fx = Fixture::new(markup, &format!(
+                "table {{ table-layout: {layout}; width: {width}; height: 150px; border-spacing: 0 }} \
+                 td {{ width: 50px; padding: 0 }} .wide {{ width: 100px }} \
+                 .group {{ visibility: {visibility} }} .group tr {{ visibility: visible }}",
+            ));
+            let tree = fx.layout();
+            let table = fx.find(&tree, "table")[0];
+            assert_eq!(table.rect.w, 100.0);
+            assert_eq!(table.rect.h, expected_heights.iter().sum::<f32>());
+            let heights: Vec<_> = fx.find(&tree, "tr").iter().map(|row| row.rect.h).collect();
+            assert_eq!(heights, expected_heights);
+        }
+    }
+}
+
+#[test]
+fn collapse_clips_rowspans_after_sizing_their_contents() {
+    let fx = Fixture::new(
+        "<table><tr><td rowspan=2 class=spans><div></div></td><td></td></tr>\
+         <tr class=collapsed><td></td></tr><tr><td class=after></td><td></td></tr></table>",
+        "body { margin: 0 } table { border-spacing: 0 } td { padding: 0; width: 20px; vertical-align: top } \
+         tr { height: 20px } .collapsed { visibility: collapse } \
+         .spans div { height: 40px; background: green } .after { background: blue }",
+    );
+    let tree = fx.layout();
+    assert_eq!(fx.find(&tree, "td")[0].rect.h, 20.0);
+    assert_eq!(fx.find(&tree, "div")[0].rect.h, 40.0);
+    let mut canvas = Canvas::new(60, 60);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    assert_eq!(canvas.data[10 * 60 + 10], 0x008000);
+    assert_eq!(canvas.data[25 * 60 + 10], 0x0000ff);
+    assert_eq!(canvas.data[45 * 60 + 10], 0xffffff);
+}
+
+#[test]
 fn collapsed_borders_extend_into_empty_rows_without_changing_their_size() {
     let fx = Fixture::new(
         "<table><tr><td></td><td></td></tr><tr class=gap></tr>\

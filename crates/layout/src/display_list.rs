@@ -756,6 +756,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         use rabbithole_style::{BoxArea, Overflow};
         let s = &b.style;
         let outer = box_radii(b);
+        if b.clips_collapsed_table_cell() && !b.clips {
+            return (b.rect, outer);
+        }
         let padding_radii = || background::inner_radii(outer, &s.border_width);
         // The margin applies to `overflow: clip` (and paint containment
         // without a scroll container); replaced elements never scroll, so
@@ -780,6 +783,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let grow = |r: f32| if r > 0.0 { (r + margin).max(0.0) } else { 0.0 };
         // (A negative margin shrinks the clip, down to nothing.)
         let rect = Rect::new(rect.x - margin, rect.y - margin, (rect.w + 2.0 * margin).max(0.0), (rect.h + 2.0 * margin).max(0.0));
+        let rect = if b.clips_collapsed_table_cell() { rect.intersect(&b.rect) } else { rect };
         (rect, radii.map(|(h, v)| (grow(h), grow(v))))
     }
 
@@ -1226,7 +1230,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // containing block lies outside a non-positioned root.
         let mut deferred: Vec<Deferred<'t>> = Vec::new();
         let mut order = 0usize;
-        let (flow_clips, abs_clips) = if root.clips && !std::ptr::eq(root, self.root) {
+        let (flow_clips, abs_clips) = if root.clips_painted_contents() && !std::ptr::eq(root, self.root) {
             let pr = self.overflow_clip_rect(root);
             let abs = if root.is_positioned() || root.transform_matrix().is_some() { vec![pr] } else { Vec::new() };
             (vec![pr], abs)
@@ -1465,16 +1469,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 });
                 if Self::is_pseudo_stacking(c) {
                     let mut inner = clips;
-                    if c.clips {
+                    if c.clips_painted_contents() {
                         inner.push(self.overflow_clip_rect(c));
                     }
                     let before = out.len();
                     self.collect_hoisted(c, c.padding_rect(), out, order, &inner, &inner);
-                    if c.clips {
+                    if c.clips_painted_contents() {
                         self.clip_deferred_by_pieces(c, &mut out[before..], inner.len() - 1);
                     }
                 }
-            } else if c.clips {
+            } else if c.clips_painted_contents() {
                 // A non-positioned clipping box clips in-flow (relative,
                 // sticky, stacking) descendants but not absolutely
                 // positioned ones (their containing block is outside it).
@@ -1542,12 +1546,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             } else if deferred {
                 if Self::is_pseudo_stacking(c) {
                     let mut inner = clips.to_vec();
-                    if c.clips {
+                    if c.clips_painted_contents() {
                         inner.push(self.overflow_clip_rect(c));
                     }
                     self.collect_hoisted(c, c.padding_rect(), out, order, &inner, &inner);
                 }
-            } else if c.clips {
+            } else if c.clips_painted_contents() {
                 let mut fc = flow_clips.to_vec();
                 fc.push(self.overflow_clip_rect(c));
                 self.collect_hoisted(c, cb_for_children, out, order, &fc, abs_clips);
@@ -1626,7 +1630,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 }
             }
         }
-        let clip = b.clips;
+        let clip = b.clips_painted_contents();
         let saved_scope = if clip { Some(self.push_clip(b)) } else { None };
         // `border-shape` also shapes the overflow clip.
         let shape_clip = clip && b.style.border_shape.is_some() && self.push_border_shape(b, box_radii(b), false);
