@@ -160,6 +160,93 @@ fn small_unread_fetch_bodies_release_http1_slots() {
 }
 
 #[test]
+fn small_unread_close_framed_fetch_bodies_release_http1_slots() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for socket in listener.incoming().take(8) {
+            let mut socket = BufReader::new(socket.unwrap());
+            let request = read_h1_request(&mut socket).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{}",
+                request.path,
+            );
+            socket.get_mut().write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let fetcher = fetcher();
+    let deadline = Duration::from_secs(2);
+    let mut bodies = Vec::new();
+    for index in 0..8 {
+        let path = format!("/body/{index}");
+        let url = Url::parse_absolute(&format!("{origin}{path}")).unwrap();
+        let response = fetcher.fetch_api_stream_async(Request::get(url))
+            .recv_timeout(deadline).unwrap().unwrap();
+        assert_eq!(response.head.response.status, 200);
+        bodies.push((path, response.body.unwrap()));
+    }
+    for (path, body) in bodies {
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = body.read().recv_timeout(deadline).unwrap().unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, path.as_bytes());
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn close_framed_fetch_reads_partial_data_and_cancels_the_transport() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse_absolute(&format!("http://{}/body", listener.local_addr().unwrap())).unwrap();
+    let deadline = Duration::from_secs(2);
+    let (release_tail, wait_for_reader) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nodelay(true).unwrap();
+        socket.set_read_timeout(Some(deadline)).unwrap();
+        let mut socket = BufReader::new(socket);
+        read_h1_request(&mut socket).unwrap();
+        let socket = socket.get_mut();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst").unwrap();
+        wait_for_reader.recv_timeout(deadline).unwrap();
+        socket.write_all(b"tail").unwrap();
+        match socket.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected client to close the connection, got {other:?}"),
+        }
+    });
+    let response = fetcher().fetch_api_stream_async(Request::get(url))
+        .recv_timeout(deadline).unwrap().unwrap();
+    let body = response.body.unwrap();
+    let mut prefix = Vec::new();
+    while prefix.len() < b"first".len() {
+        let chunk = body.read().recv_timeout(deadline).unwrap().unwrap();
+        assert!(!chunk.is_empty());
+        prefix.extend_from_slice(&chunk);
+    }
+    assert_eq!(prefix.as_slice(), b"first");
+    release_tail.send(()).unwrap();
+    let mut tail = Vec::new();
+    while tail.len() < b"tail".len() {
+        let chunk = body.read().recv_timeout(deadline).unwrap().unwrap();
+        assert!(!chunk.is_empty());
+        tail.extend_from_slice(&chunk);
+    }
+    assert_eq!(tail.as_slice(), b"tail");
+    let pending = body.read();
+    body.cancel();
+    let outcome = pending.recv_timeout(deadline).unwrap();
+    assert!(outcome.is_err() || outcome.unwrap().is_empty());
+    server.join().unwrap();
+}
+
+#[test]
 fn http1_keepalive_codings_and_headers() {
     let srv = serve(Arc::new(|req: &Req| {
         let text = format!("hello from {}", req.path).repeat(50);
