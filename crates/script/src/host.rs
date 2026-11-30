@@ -591,7 +591,6 @@ pub(crate) struct HeldNode {
     pub(crate) serial: u64,
 }
 
-/// Attach a node of the running realm to an object.
 impl HeldNode {
     pub(crate) fn new(node: NodeRef) -> Self {
         Self { node, serial: crate::agent::active().serial }
@@ -605,6 +604,7 @@ impl HeldNode {
     }
 }
 
+/// Attach a node of the running realm to an object.
 pub(crate) fn hold_node(realm: &mut Realm, obj: ObjectId, node: NodeRef) {
     realm.set_host_data(obj, Box::new(HeldNode::new(node)));
 }

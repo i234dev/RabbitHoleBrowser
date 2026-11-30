@@ -97,31 +97,12 @@ pub(crate) fn definition_for(n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
     if let Some(def) = sstate(|s| s.instances.get(&n).cloned()) {
         return Some(def);
     }
-    with_doc(n.doc, |doc| definition_at(doc, n.node))
+    with_doc(n.doc, |doc| definition_at(doc, n))
 }
 
-fn definition_at(doc: &Document, n: NodeId) -> Option<std::rc::Rc<CeDefinition>> {
-    let element = doc.element(n).filter(|el| el.ns == rabbithole_dom::Namespace::Html)?;
-    let tag = &element.tag;
-    let is = doc.custom_element_is(n);
-    sstate(|s| {
-        if let Some(d) = s.foreign_defs.get(&n) {
-            return Some(d.clone());
-        }
-        if let Some(d) = s.definitions.get(tag) {
-            if d.extends.is_none() {
-                return Some(d.clone());
-            }
-        }
-        if let Some(is) = is {
-            if let Some(d) = s.definitions.get(is) {
-                if d.extends.as_deref() == Some(tag.as_str()) {
-                    return Some(d.clone());
-                }
-            }
-        }
-        None
-    })
+fn definition_at(doc: &Document, n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
+    let element = doc.element(n.node).filter(|el| el.ns == rabbithole_dom::Namespace::Html)?;
+    sstate(|s| definition_in(s, n, &element.tag, doc.custom_element_is(n.node)))
 }
 
 pub(crate) fn any_definitions() -> bool {
@@ -141,7 +122,7 @@ pub(crate) fn definition_in(s: &ShadowState, n: NodeRef, tag: &str, is: Option<&
 }
 
 pub(crate) fn parser_constructs_element(doc: &Document, n: NodeId) -> bool {
-    doc.is_connected(n) && definition_at(doc, n).is_some()
+    doc.is_connected(n) && definition_at(doc, NodeRef::main(n)).is_some()
 }
 
 /// Connected to its document (the main one, a frame's, or one created by
@@ -493,7 +474,9 @@ fn ready_ce_reactions(realm: &Realm) -> Vec<CeReaction> {
     if st.ce_constructing.is_empty() || pending.is_empty() {
         return pending;
     }
-    let constructing: Vec<_> = st.ce_constructing.iter().filter_map(|entry| realm.host_data::<NodeRef>(entry.wrapper).copied()).collect();
+    let constructing: Vec<_> = st.ce_constructing.iter()
+        .filter_map(|entry| node_of(realm, &Value::Object(entry.wrapper)))
+        .collect();
     let mut ready = Vec::new();
     for mut reaction in pending {
         if constructing.contains(reaction.target_mut()) {
