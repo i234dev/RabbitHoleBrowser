@@ -152,6 +152,7 @@ pub(crate) fn notify_mutations(realm: &mut Realm, _: Value, _: &[Value]) -> JsRe
         st.mutation_job_queued = false;
         std::mem::take(&mut st.pending_observers)
     };
+    let slots = crate::shadow::take_slot_changes();
     // A callback may disconnect a later observer, then run the GC.
     let notify: Vec<_> = pending.into_iter().map(|id| realm.root_object(id)).collect();
     for root in notify {
@@ -172,6 +173,7 @@ pub(crate) fn notify_mutations(realm: &mut Realm, _: Value, _: &[Value]) -> JsRe
         let arr = records_to_js(realm, list);
         call_logged(realm, &cb, Value::Object(observer), &[arr, Value::Object(observer)], "MutationObserver callback");
     }
+    crate::shadow::dispatch_slot_changes(realm, slots);
     Ok(Value::Undefined)
 }
 

@@ -225,6 +225,28 @@ fn slotchange_event_fires() {
 }
 
 #[test]
+fn slot_changes_follow_mutation_observers_in_the_same_checkpoint() {
+    let out = result_of(
+        "<html><body><div id=host><span></span></div></body></html>",
+        r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode: 'open', slotAssignment: 'manual'});
+        const assigned = root.appendChild(document.createElement('slot'));
+        const fallback = root.appendChild(document.createElement('slot'));
+        const log = [];
+        new MutationObserver(() => log.push('observer')).observe(host, {childList: true});
+        assigned.addEventListener('slotchange', () => log.push('assigned'));
+        fallback.addEventListener('slotchange', () => log.push('fallback'));
+        assigned.assign(host.firstChild);
+        host.append('another sibling');
+        fallback.append('fallback content');
+        window.result = log;
+        "#,
+    );
+    assert_eq!(out, "'observer,assigned,fallback'");
+}
+
+#[test]
 fn events_retarget_across_shadow_boundaries() {
     let out = result_of(
         "<html><body><div id=host></div></body></html>",

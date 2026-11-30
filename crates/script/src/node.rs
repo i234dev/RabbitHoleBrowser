@@ -481,6 +481,10 @@ impl ObserverReg {
 impl HostState {
     fn notify_observer(&mut self, realm: &mut Realm, observer: ObjectId) {
         if !self.pending_observers.contains(&observer) { self.pending_observers.push(observer); }
+        self.schedule_mutation_job(realm);
+    }
+
+    pub(crate) fn schedule_mutation_job(&mut self, realm: &mut Realm) {
         if !self.mutation_job_queued {
             let job = self.mutation_job.get_or_insert_with(|| {
                 let f = realm.new_native_function("", 0, crate::observers::notify_mutations);
@@ -515,7 +519,9 @@ pub(crate) fn siblings_for_record(node: NodeRef) -> Option<(Option<NodeId>, Opti
 
 /// [`record_child_list`] with the record's previous / next siblings.
 pub(crate) fn record_child_list_at(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>) {
-    crate::shadow::on_child_list(parent, &added, &removed);
+    if crate::shadow::on_child_list(parent, &added, &removed) {
+        crate::shadow::schedule_microtask_work(realm);
+    }
     crate::media::note_child_list(parent, &added, &removed);
     let st = state();
     let mut st = st.borrow_mut();
