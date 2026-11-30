@@ -233,9 +233,14 @@ pub(crate) fn predefined_linear(space: &str, v: Rgb) -> Option<Rgb> {
     })
 }
 
-/// System colors (CSS Color 4 §6.2) as rendered by Blink in light mode;
-/// the deprecated ones (§6.3) are the same as their replacements.
+/// System colors (CSS Color 4 §6.2) without an element's style context.
 pub fn system_color(name: &str) -> Option<Color> {
+    system_color_for_scheme(name, false)
+}
+
+/// Palette for the element's used color scheme.
+/// Deprecated colors (§6.3) use the palette entries of their replacements.
+pub(crate) fn system_color_for_scheme(name: &str, dark: bool) -> Option<Color> {
     let name = match name {
         "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedshadow" | "threedlightshadow" | "threedhighlight" | "windowframe" => "buttonborder",
         "activecaption" | "appworkspace" | "background" | "inactivecaption" | "infobackground" | "menu" | "scrollbar" | "window" => "canvas",
@@ -244,6 +249,23 @@ pub fn system_color(name: &str) -> Option<Color> {
         "inactivecaptiontext" => "graytext",
         n => n,
     };
+    if dark {
+        let dark_color = match name {
+            "canvas" => Some(Color::rgb(18, 18, 18)),
+            "field" => Some(Color::rgb(59, 59, 59)),
+            "canvastext" | "fieldtext" | "buttontext" => Some(Color::rgb(255, 255, 255)),
+            "buttonface" | "buttonborder" => Some(Color::rgb(107, 107, 107)),
+            "linktext" => Some(Color::rgb(158, 158, 255)),
+            "visitedtext" => Some(Color::rgb(208, 173, 240)),
+            "graytext" => Some(Color::rgb(128, 128, 128)),
+            "selecteditem" => Some(Color::rgb(153, 200, 255)),
+            "selecteditemtext" => Some(Color::rgb(59, 59, 59)),
+            _ => None,
+        };
+        if dark_color.is_some() {
+            return dark_color;
+        }
+    }
     Some(match name {
         "canvas" | "field" => Color::rgb(255, 255, 255),
         "canvastext" | "fieldtext" | "buttontext" | "highlighttext" | "selecteditemtext" | "marktext" => Color::rgb(0, 0, 0),
@@ -327,7 +349,7 @@ pub fn parse_function(f: &str, c: &[Token]) -> Option<ColorValue> {
 pub fn parse_wide(c: &[Token]) -> Option<Wide> {
     let [Token::Function(f), ..] = c else { return None };
     let f = f.to_ascii_lowercase();
-    if matches!(f.as_str(), "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "light-dark" | "color-layers") {
+    if matches!(f.as_str(), "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "color-layers") {
         return None;
     }
     let (_, abs) = crate::color_model::resolve_tokens(c)?;

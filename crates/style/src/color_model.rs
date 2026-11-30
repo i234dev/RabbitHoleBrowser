@@ -1059,7 +1059,7 @@ impl Spec {
     pub fn resolve(&self, current: Option<&Abs>) -> Option<Abs> {
         match self {
             Spec::Fixed(_, c) => Some(Abs::from_gfx(*c)),
-            Spec::System(name) => cs::system_color(name).map(Abs::from_gfx),
+            Spec::System(name) => cs::system_color_for_scheme(name, crate::values::scheme_dark()).map(Abs::from_gfx),
             Spec::Current => current.copied(),
             Spec::Abs { func, space, comps, alpha, .. } => {
                 let chans = channels(*func, *space);
@@ -1146,7 +1146,10 @@ impl Spec {
                 }
                 mix(&colors, space, hue)
             }
-            Spec::LightDark(light, _) => light.resolve(current),
+            Spec::LightDark(light, dark) => {
+                let selected = if crate::values::scheme_dark() { dark } else { light };
+                selected.resolve(current)
+            }
             Spec::Contrast(c) => {
                 let c = c.resolve(current)?;
                 let lin = c.linear().map(|v| v.clamp(0.0, 1.0));
@@ -1535,8 +1538,9 @@ pub fn set_current(c: Option<Abs>) {
 pub fn resolve_tokens(c: &[Token]) -> Option<(Spec, Abs)> {
     let spec = Spec::parse(c)?;
     let current = if spec.uses_current() {
-        let gfx = crate::values::current_color()?;
-        Some(CURRENT.with(|v| v.get()).filter(|a| a.to_gfx() == gfx).unwrap_or_else(|| Abs::from_gfx(gfx)))
+        crate::values::current_color().map(|gfx| {
+            CURRENT.with(|v| v.get()).filter(|a| a.to_gfx() == gfx).unwrap_or_else(|| Abs::from_gfx(gfx))
+        })
     } else {
         None
     };

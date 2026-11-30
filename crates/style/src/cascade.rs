@@ -1381,7 +1381,8 @@ fn apply_declarations(
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
     let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
-    // Pass 1: font-size (em resolves against the parent's font-size).
+    // Pass 1: font-size (em resolves against the parent's font-size) and
+    // color-scheme (system colors and light-dark() use the final scheme).
     let (pch, pex, pic) = crate::values::font_units(parent);
     let parent_ctx = LengthContext {
         font_size: parent.computed_font_size(),
@@ -1409,6 +1410,15 @@ fn apply_declarations(
                         size_declared = true;
                         size_keyword = apply_font_size(&size, &mut style, parent, &parent_ctx);
                     }
+                }
+            }
+            "color-scheme" => {
+                let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+                apply_property("color-scheme", value, &mut style, parent, &ctx);
+            }
+            "all" => {
+                if let Some(keyword) = wide_keyword(value) {
+                    style.color_scheme_dark = keyword != Wide::Initial && parent.color_scheme_dark;
                 }
             }
             _ => {}
@@ -1475,17 +1485,18 @@ fn apply_declarations(
     // `color` first: `currentcolor` in every other property (borders,
     // backgrounds, shadows...) is the element's final color, whatever the
     // declaration order. (In `color` itself it is the parent's.)
+    let scheme_dark = style.color_scheme_dark;
+    let previous_scheme = crate::values::set_scheme_dark(scheme_dark);
     crate::values::set_current_color(Some(parent.color));
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
     for (matched, value) in &resolved {
         let name = matched.decl.name.as_str();
-        if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
+        if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
             let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut style, parent, &ctx);
         }
     }
-    crate::values::set_scheme_dark(style.color_scheme_dark);
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
     for (i, (matched, value)) in resolved.iter().enumerate() {
@@ -1513,6 +1524,7 @@ fn apply_declarations(
             track_current_color(&mut style, parent, "background-image", &image_current_color(value));
         }
         if name == "all" {
+            style.color_scheme_dark = scheme_dark;
             for (other, value) in &resolved[i + 1..] {
                 if other.decl.name == "color" {
                     let ctx = ApplyCtx { len, pseudo, base: other.base, document_base: opts.document_base, resolve: opts.resolve_url };
@@ -1534,6 +1546,7 @@ fn apply_declarations(
     }
     crate::values::set_current_color(None);
     crate::color_model::set_current(None);
+    crate::values::set_scheme_dark(previous_scheme);
     // `text-align: match-parent` on the root computes to `start`.
     if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(matched, v)| matched.decl.name == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {
         style.text_align = TextAlign::Start;

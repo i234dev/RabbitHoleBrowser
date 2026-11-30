@@ -1105,12 +1105,12 @@ pub fn current_color() -> Option<Color> {
 
 thread_local! {
     /// The used color scheme of the element whose declarations are being
-    /// applied is dark (for `light-dark()` images).
+    /// applied is dark (for system colors and `light-dark()`).
     static SCHEME_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn set_scheme_dark(dark: bool) {
-    SCHEME_DARK.with(|v| v.set(dark));
+pub fn set_scheme_dark(dark: bool) -> bool {
+    SCHEME_DARK.with(|v| v.replace(dark))
 }
 
 pub fn scheme_dark() -> bool {
@@ -1133,7 +1133,7 @@ pub fn parse_color_component(c: &[Token]) -> Option<ColorValue> {
             match l.as_str() {
                 "transparent" => Some(ColorValue::Color(Color::TRANSPARENT)),
                 "currentcolor" => Some(ColorValue::CurrentColor),
-                _ => named_color(&l).or_else(|| crate::color_spaces::system_color(&l)).map(ColorValue::Color),
+                _ => named_color(&l).or_else(|| crate::color_spaces::system_color_for_scheme(&l, scheme_dark())).map(ColorValue::Color),
             }
         }
         [Token::Hash(h)] => hex_color(h).map(ColorValue::Color),
