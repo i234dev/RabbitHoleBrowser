@@ -1873,14 +1873,13 @@ pub(crate) fn cancel_fetch(realm: &mut Realm, _: Value, args: &[Value]) -> JsRes
         let index = st.pending_fetches.iter().position(|p| p.promise.is_some() && p.promise == id);
         index.map(|i| st.pending_fetches.remove(i))
     };
-    if let Some(p) = pending {
-        if let Some(cancelled) = p.cancellation { cancelled.cancel(reason); }
-        if let FetchSink::Promise(resolve, reject, _) = p.sink {
-            crate::host::unroot_value(realm, &resolve);
-            crate::host::unroot_value(realm, &reject);
-        }
+    let Some(p) = pending else { return Ok(Value::Bool(false)); };
+    if let Some(cancelled) = p.cancellation { cancelled.cancel(reason); }
+    if let FetchSink::Promise(resolve, reject, _) = p.sink {
+        crate::host::unroot_value(realm, &resolve);
+        crate::host::unroot_value(realm, &reject);
     }
-    Ok(Value::Undefined)
+    Ok(Value::Bool(true))
 }
 
 fn byte_string_headers(fields: Vec<(String, String)>) -> Result<Vec<(String, RequestHeaderValue)>, String> {
@@ -2075,6 +2074,13 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         Ok(req) => req,
         Err(e) => { realm.call(Value::Object(reject), Value::Undefined, &[e])?; return Ok(Value::Object(p)); }
     };
+    if body_from_input {
+        // Navigation validation may have used a temporary native Request with
+        // the authority snapshot. Consume the original Request's body.
+        if let Some(owner) = request_id(realm, &input) {
+            realm.host_data_mut::<BodyData>(owner).unwrap().used = true;
+        }
+    }
     // Option/URL getters can synchronously abort while the wrapper is inside
     // this native call. Observe it again before queuing SW work or network I/O.
     let signal = arg(args, 2);
@@ -2084,13 +2090,6 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let reason = realm.get_str(signal, "reason")?;
             realm.call(Value::Object(reject), Value::Undefined, &[reason])?;
             return Ok(Value::Object(p));
-        }
-    }
-    if body_from_input {
-        // Navigation validation may have used a temporary native Request with
-        // the authority snapshot. Consume the original Request's body.
-        if let Some(owner) = request_id(realm, &input) {
-            realm.host_data_mut::<BodyData>(owner).unwrap().used = true;
         }
     }
     let keepalive = match reserve_keepalive(&request, keepalive) {

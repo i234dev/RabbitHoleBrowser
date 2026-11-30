@@ -472,7 +472,6 @@
       const fromInit = init ? init.signal : undefined;
       signal = fromInit !== undefined ? fromInit : (input instanceof g.Request ? input.signal : undefined);
       if (signal !== undefined && signal !== null && !(signal instanceof g.AbortSignal)) throw new TypeError('Invalid fetch signal.');
-      if (signal && signal.aborted) return Promise.reject(signal.reason);
       const inheritsBody = input instanceof g.Request && init?.body == null;
       if (inheritsBody && bodyUnusable(input)) throw new TypeError('Request body is already used or locked');
       const inputStream = inheritsBody && streamBodies.get(input);
@@ -482,24 +481,28 @@
       }
     } catch (e) { return Promise.reject(e); }
     if (!signal) return fetchNative.call(this, input, init);
+    let nativePromise;
+    try {
+      // Native validation precedes the abort check and any dispatch. Return
+      // its rejection directly when aborted to preserve the promise timing.
+      nativePromise = fetchNative.call(this, input, init, signal);
+      if (signal.aborted) return nativePromise;
+    } catch (e) { return Promise.reject(e); }
     return new Promise((resolve, reject) => {
-      let nativePromise, done = false, serializedReason;
+      let done = false;
       const abort = () => {
         if (done) return;
-        done = true;
-        signal.removeEventListener('abort', abort);
         const reason = signal.reason;
+        let serializedReason;
         try {
           serializedReason = JSON.stringify(reason instanceof g.DOMException ? { kind:'exception', name:reason.name, message:reason.message } : { kind:'clone', value:cloneCodec.serialize(reason) });
         } catch (_) { serializedReason = '{"kind":"exception","name":"AbortError","message":"Fetch aborted"}'; }
-        if (nativePromise) N.cancelFetch(nativePromise, serializedReason);
+        if (!N.cancelFetch(nativePromise, serializedReason)) return;
+        done = true;
+        signal.removeEventListener('abort', abort);
         reject(reason);
       };
       signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) { abort(); return; }
-      try { nativePromise = fetchNative.call(this, input, init, signal); }
-      catch (e) { done = true; signal.removeEventListener('abort', abort); reject(e); return; }
-      if (done) { N.cancelFetch(nativePromise, serializedReason); nativePromise.catch(() => {}); return; }
       nativePromise.then(response => {
         if (done) return;
         done = true;
