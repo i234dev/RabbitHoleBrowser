@@ -306,29 +306,35 @@ fn replacing_style_source_discards_pending_and_rendered_cssom_edits() {
     assert_eq!(e.eval_in_page(&mut page, "owner.sheet.cssRules[0].style.color = 'blue'; owner.innerHTML = source; getComputedStyle(target).color"), "'rgb(255, 0, 0)'");
 }
 
-/// Script scrolling (`scrollTo`, `scrollBy`, `scrollTop =`) fires one
-/// `scroll` event at the document on the next task turn, as the viewport
-/// does; infinite lists that load on `scroll` depend on it. Several moves
-/// in one turn are coalesced and a call that does not move fires nothing.
+/// Each turn of instant script scrolling sends one `scroll` and one
+/// `scrollend` at the document. Both events bubble to the window.
 #[test]
-fn script_scrolling_queues_one_scroll_event_per_turn() {
+fn script_scrolling_coalesces_scroll_and_scrollend_per_turn() {
     let mut e = engine(true);
     let mut page = load(
         &mut e,
-        "<div style='height:3000px'></div><script>var n = 0, w = 0;\
-         document.addEventListener('scroll', function () { n++; });\
-         window.addEventListener('scroll', function () { w++; });</script>",
+        r#"<div style="height:3000px"></div><script>
+         var log = [];
+         for (const type of ['scroll', 'scrollend']) {
+           document.addEventListener(type, ev => log.push('d:' + type + ':' +
+             (ev.target === document && ev.bubbles && !ev.cancelable && ev.isTrusted)));
+           window.addEventListener(type, () => log.push('w:' + type));
+         }
+         </script>"#,
     );
-    assert_eq!(e.eval_in_page(&mut page, "scrollTo(0, 800); scrollBy(0, 100); document.documentElement.scrollTop = 500; [n, w, scrollY].join()"), "'0,0,500'");
+    assert_eq!(e.eval_in_page(&mut page, "scrollTo(0, 800); scrollBy(0, 100); document.documentElement.scrollTop = 500; [log.length, scrollY].join()"), "'0,500'");
     assert!(page.next_script_due().is_some(), "a pending scroll event asks for a turn");
     let _ = e.tick(&mut page);
-    assert_eq!(e.eval_in_page(&mut page, "[n, w].join()"), "'1,1'");
+    assert_eq!(e.eval_in_page(&mut page, "log.join()"), "'d:scroll:true,w:scroll,d:scrollend:true,w:scrollend'");
     // No movement, no event.
     assert_eq!(e.eval_in_page(&mut page, "scrollTo(0, 500); 0"), "0");
     let _ = e.tick(&mut page);
-    assert_eq!(e.eval_in_page(&mut page, "[n, w].join()"), "'1,1'");
+    assert_eq!(e.eval_in_page(&mut page, "log.length"), "4");
     // Standards mode: the document scrolls through <html>, not <body>.
     assert_eq!(e.eval_in_page(&mut page, "[document.compatMode, document.documentElement.scrollTop, document.body.scrollTop].join()"), "'CSS1Compat,500,0'");
+    assert_eq!(e.eval_in_page(&mut page, "location.hash = 'missing'; 0"), "0");
+    let _ = e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "log.length"), "4");
 }
 
 /// Scrolling an inner scroll container re-runs IntersectionObservers
