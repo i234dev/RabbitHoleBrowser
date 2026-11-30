@@ -676,7 +676,9 @@ fn dataset_has(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
 fn dataset_delete(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let n = proxy_target_node(realm, args)?;
     let k = realm.to_rust_string(arg(args, 1))?;
-    set_attribute(realm, n, &camel_to_data(&k), None);
+    if dataset_lookup(n, &k).is_some() {
+        set_attribute(realm, n, &camel_to_data(&k), None);
+    }
     Ok(Value::Bool(true))
 }
 
@@ -919,6 +921,9 @@ fn e_inner_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     if n.doc == 0 {
         mark_dirty();
     }
+    if crate::shadow::has_pending_reactions() {
+        rabbithole_js::request_post_native();
+    }
     Ok(Value::Undefined)
 }
 
@@ -961,6 +966,9 @@ fn e_outer_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     }
     if let Some(previous) = previous {
         merge_with_next_text(realm, NodeRef { doc: n.doc, node: previous });
+    }
+    if crate::shadow::has_pending_reactions() {
+        rabbithole_js::request_post_native();
     }
     Ok(Value::Undefined)
 }
@@ -3054,8 +3062,8 @@ pub(crate) fn install(realm: &mut Realm) {
         reflect(realm, html, prop, attr, Reflect::Str);
     }
     reflect(realm, html, "popover", "popover", Reflect::Popover);
-    reflect(realm, html, "draggable", "draggable", Reflect::Bool);
-    reflect(realm, html, "spellcheck", "spellcheck", Reflect::Bool);
+    reflect(realm, html, "draggable", "draggable", Reflect::Draggable);
+    reflect(realm, html, "spellcheck", "spellcheck", Reflect::Spellcheck);
     reflect(realm, html, "inert", "inert", Reflect::Bool);
     reflect(realm, html, "translate", "translate", Reflect::Bool);
     realm.define_method(html, "focus", 0, e_focus);
