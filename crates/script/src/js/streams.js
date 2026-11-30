@@ -131,18 +131,33 @@
       let canceled = [false, false], reasons = [], resolveCancel;
       const cancelPromise = new Promise((r) => { resolveCancel = r; });
       const branches = [];
-      let reading = null;
+      let reading = false;
+      const fail = (error) => {
+        for (const branch of branches) errorStream(branch, error);
+        resolveCancel();
+      };
       const pull = () => {
-        if (reading) return reading;
-        reading = reader.read().then(({ value, done }) => {
-          if (done) { for (let i = 0; i < 2; i++) if (!canceled[i]) branches[i][S].controller.close(); resolveCancel(); return; }
-          const values = [value, !canceled[1] && value instanceof Uint8Array ? new Uint8Array(value) : value];
-          for (let i = 0; i < 2; i++) if (!canceled[i]) {
-            branches[i][S].controller.enqueue(values[i]);
+        if (reading) return;
+        reading = true;
+        reader.read().then(({ value, done }) => {
+          if (done) {
+            for (const branch of branches) {
+              if (branch[S].state === 'readable') closeController(branch[S].controller);
+            }
+            resolveCancel();
+            return;
           }
-        }, (e) => { for (let i = 0; i < 2; i++) branches[i][S].controller.error(e); resolveCancel(); })
-          .finally(() => { reading = null; });
-        return reading;
+          if (branches.every(branch => branch[S].state !== 'readable')) return;
+          const duplicate = bytes && !canceled[1] ? new Uint8Array(value) : value;
+          for (let i = 0; i < 2; i++) {
+            const branch = branches[i];
+            if (branch[S].state !== 'readable') continue;
+            branch[S].controller.enqueue(i === 0 ? value : duplicate);
+          }
+          reading = false;
+          // Replenish the emptiest branch once both have received the chunk.
+          if (branches.some(branch => shouldPull(branch[S].controller))) pull();
+        }).catch(fail);
       };
       for (let i = 0; i < 2; i++) {
         branches.push(new ReadableStream({
@@ -155,10 +170,7 @@
           },
         }));
       }
-      reader.closed.catch((e) => {
-        for (const b of branches) if (b[S].state === 'readable') b[S].controller.error(e);
-        resolveCancel();
-      });
+      reader.closed.catch(fail);
       return branches;
     }
     values(options = {}) { return makeAsyncIterator(this, !!(options && options.preventCancel)); }
@@ -204,7 +216,7 @@
     if (s.pulling) { s.pullAgain = true; return; }
     s.pulling = true;
     let p;
-    try { p = s.source.pull ? s.source.pull.call(s.source, c) : undefined; } catch (e) { errorStream(s.stream, e); return; }
+    try { p = s.source.pull ? s.source.pull.call(s.source, c) : undefined; } catch (e) { p = Promise.reject(e); }
     Promise.resolve(p).then(() => { s.pulling = false; if (s.pullAgain) { s.pullAgain = false; callPull(c); } }, (e) => errorStream(s.stream, e));
   }
   function enqueue(c, chunk) {
