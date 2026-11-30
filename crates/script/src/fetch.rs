@@ -866,15 +866,22 @@ pub(crate) fn body_bytes_from_value(realm: &mut Realm, v: &Value) -> JsResult<(V
             if let Some(b) = realm.host_data::<BodyData>(o) {
                 return Ok((b.bytes.clone(), None));
             }
-            match &realm.obj(o).kind {
-                rabbithole_js::ObjectKind::ArrayBuffer(_) | rabbithole_js::ObjectKind::TypedArray(_) | rabbithole_js::ObjectKind::DataView(_) => {
-                    Ok((buffer_source_bytes(realm, v, "BodyInit")?, None))
+            let buffer = match &realm.obj(o).kind {
+                rabbithole_js::ObjectKind::ArrayBuffer(_) => Some(o),
+                rabbithole_js::ObjectKind::TypedArray(view) | rabbithole_js::ObjectKind::DataView(view) =>
+                    Some(view.buffer),
+                _ => None,
+            };
+            if let Some(buffer) = buffer {
+                let shared = matches!(&realm.obj(buffer).kind,
+                    rabbithole_js::ObjectKind::ArrayBuffer(data) if data.block.is_some());
+                if shared || rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer) {
+                    return realm.type_error("BodyInit requires a non-shared, non-detached buffer");
                 }
-                _ => {
-                    let s = realm.to_rust_string(v.clone())?;
-                    Ok((s.into_bytes(), Some("text/plain;charset=UTF-8".into())))
-                }
+                return Ok((buffer_source_bytes(realm, v, "BodyInit")?, None));
             }
+            let s = realm.to_rust_string(v.clone())?;
+            Ok((s.into_bytes(), Some("text/plain;charset=UTF-8".into())))
         }
         other => {
             let s = realm.to_rust_string(other.to_value())?;
