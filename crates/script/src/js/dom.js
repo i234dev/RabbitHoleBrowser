@@ -1505,16 +1505,59 @@
     return out;
   }
   const REVERSE = new Set(['ancestor', 'ancestor-or-self', 'preceding', 'preceding-sibling']);
+  function compareXPathNodes(a, b) {
+    if (a === b) return 0;
+    const pa = a.nodeType === 2 ? a.ownerElement : a, pb = b.nodeType === 2 ? b.ownerElement : b;
+    if (pa === pb) return a.nodeType === 2 ? 1 : -1;
+    if (!pa || !pb) return 0;
+    const pos = pa.compareDocumentPosition(pb);
+    return pos & 4 ? -1 : pos & 2 ? 1 : 0;
+  }
+  function documentOrderByTraversal(nodes) {
+    const trees = new Map(), detachedAttributes = [];
+    for (const node of nodes) {
+      const isAttribute = node.nodeType === 2;
+      const anchor = isAttribute ? node.ownerElement : node;
+      if (!anchor) {
+        detachedAttributes.push(node);
+        continue;
+      }
+      const root = rootOf(anchor);
+      let wanted = trees.get(root);
+      if (!wanted) trees.set(root, wanted = new Map());
+      const entries = wanted.get(anchor);
+      if (!entries) wanted.set(anchor, [node]);
+      else if (isAttribute) entries.push(node);
+      else entries.unshift(node);
+    }
+    const ordered = [];
+    for (const root of Array.from(trees.keys()).sort(compareXPathNodes)) {
+      const wanted = trees.get(root);
+      if (wanted.size === 1) {
+        for (const node of wanted.values().next().value) ordered.push(node);
+        continue;
+      }
+      let remaining = wanted.size;
+      for (let node = root; node && remaining; node = following(node, root)) {
+        const entries = wanted.get(node);
+        if (!entries) continue;
+        for (const entry of entries) ordered.push(entry);
+        remaining--;
+      }
+    }
+    // Unowned attributes have no tree and can follow trees in input order.
+    for (const node of detachedAttributes) ordered.push(node);
+    return ordered;
+  }
   function docOrder(nodes) {
     const uniq = Array.from(new Set(nodes));
-    return uniq.sort((a, b) => {
-      if (a === b) return 0;
-      const pa = a.nodeType === 2 ? a.ownerElement : a, pb = b.nodeType === 2 ? b.ownerElement : b;
-      if (pa === pb) return a.nodeType === 2 ? 1 : -1;
-      if (!pa || !pb) return 0;
-      const pos = pa.compareDocumentPosition(pb);
-      return pos & 4 ? -1 : pos & 2 ? 1 : 0;
-    });
+    // Large node sets can visit a tree once instead of revisiting it from
+    // compareDocumentPosition on every sort comparison.
+    if (uniq.length >= 1024) {
+      const ordered = documentOrderByTraversal(uniq);
+      if (ordered.length === uniq.length) return ordered;
+    }
+    return uniq.sort(compareXPathNodes);
   }
   const strVal = (n) => (n.nodeType === 2 ? n.value : n.nodeType === 1 || n.nodeType === 9 || n.nodeType === 11 ? n.textContent || '' : n.nodeValue || '');
   const toStr = (v) => (Array.isArray(v) ? (v.length ? strVal(v[0]) : '') : typeof v === 'number' ? (Number.isInteger(v) ? String(v) : String(v)) : String(v));
