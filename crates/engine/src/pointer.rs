@@ -1144,7 +1144,7 @@ impl Engine {
                 return (ClickAction::Changed, out);
             }
         }
-        if page.doc.attr(a, "popovertarget").is_some() && page.doc.attr(a, "disabled").is_none()
+        if page.doc.popover_click_activates(a, target) && page.doc.attr(a, "disabled").is_none()
             && (kind == ControlKind::Button || matches!(kind, ControlKind::Reset | ControlKind::Submit) && page.form_of(a).is_none()) {
             out.merge(self.popover_action(page, a, false, true));
             return (ClickAction::Changed, out);
