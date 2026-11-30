@@ -1256,6 +1256,67 @@ fn aborted_network_response_consumers_reject_before_the_next_microtask() {
 }
 
 #[test]
+fn opaque_fetch_keeps_transport_open_until_abort_without_exposing_the_body() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (check_open, check) = mpsc::channel();
+    let (status, received_status) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+            if line.as_slice() == b"\r\n" { break; }
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nX-Hidden: yes\r\nConnection: close\r\n\r\nsecret").unwrap();
+        check.recv_timeout(Duration::from_secs(5)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut buffer = [0];
+        let open = matches!(socket.peek(&mut buffer), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock);
+        status.send(open).unwrap();
+        socket.set_nonblocking(false).unwrap();
+        assert_eq!(socket.read(&mut buffer).unwrap(), 0, "abort closes the pending response");
+    });
+    let mut env = crate::tests::MockEnv::new("<body></body>");
+    env.url = rabbithole_net::Url::parse_absolute(&format!("http://{}/", origin.local_addr().unwrap())).unwrap();
+    env.net = Some(rabbithole_net::Fetcher::isolated());
+    let mut host = crate::ScriptHost::new(&mut env);
+    run(&mut env, &mut host, &format!("var opaqueUrl = 'http://{address}/body';"));
+    let mut output = run(&mut env, &mut host, r#"
+        var opaqueController = new AbortController();
+        fetch(opaqueUrl, {mode: 'no-cors', signal: opaqueController.signal}).then(async response => {
+            const clone = response.clone();
+            console.log(response.type, response.status, response.statusText === '',
+                response.url === '', !response.redirected, !response.headers.has('x-hidden'),
+                response.body === null, await response.text() === '', !response.bodyUsed,
+                clone.body === null, (await clone.arrayBuffer()).byteLength);
+        }).catch(error => console.log(String(error)));
+    "#);
+    let start = Instant::now();
+    while output.is_empty() && start.elapsed() < Duration::from_secs(5) {
+        let before = env.logs.len();
+        host.run_timers(&mut env, 1000.0 + start.elapsed().as_secs_f64() * 1000.0);
+        host.run_jobs(&mut env);
+        output.extend(env.logs[before..].iter().filter(|(level, _)| level == "log").map(|(_, msg)| msg.clone()));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(output, ["opaque 0 true true true true true true true true 0"]);
+    check_open.send(()).unwrap();
+    assert!(received_status.recv_timeout(Duration::from_secs(3)).unwrap(), "socket stays open after opaque headers");
+    run(&mut env, &mut host, "opaqueController.abort();");
+    server.join().unwrap();
+}
+
+#[test]
 fn response_body_consumption_does_not_assimilate_internal_results() {
     let out = logs_of("<body></body>", r#"
         (async () => {
