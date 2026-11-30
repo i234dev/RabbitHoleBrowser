@@ -155,6 +155,21 @@ pub(crate) fn ancestor_page(id: u64) -> Option<&'static mut Page> {
     None
 }
 
+/// An owner already kept alive by an ancestor guard. A page resident
+/// below one of these owners must instead be taken out through `with_frame`
+/// before running code that can edit the owner's frame tree.
+pub(crate) fn active_frame_ancestor(id: u64) -> Option<&'static mut Page> {
+    for ptr in ancestors() {
+        // SAFETY: the ancestor guard outlives the callback. Borrow only
+        // the owner itself, whose running descendant was taken out.
+        let page = unsafe { &mut *ptr };
+        if page.frame_id == id {
+            return Some(page);
+        }
+    }
+    None
+}
+
 pub(crate) fn mail_pending() -> bool {
     MAIL.with(|m| m.get())
 }
@@ -486,6 +501,15 @@ impl FrameRegistry {
             frame = parent;
         }
         None
+    }
+
+    pub(crate) fn common_frame_ancestor(&self, mut source: u64, target: u64) -> Option<u64> {
+        loop {
+            if source == target || self.child_towards(source, target).is_some() {
+                return Some(source);
+            }
+            source = self.parent(source)?;
+        }
     }
 
     pub(crate) fn focused_context(&self, frame: u64) -> Option<u64> {
