@@ -113,6 +113,9 @@ fn tab_uses_tree_order_from_focus_outside_the_sequential_order() {
         <button id=middle>Middle</button>
         <span id=last tabindex=-1>Last</span>
       </template></div>
+      <div id=sorted><template shadowrootmode=open>
+        <button id=usual>Usual</button><button id=priority tabindex=1>Priority</button>
+      </template></div>
       <div id=excluded tabindex=-1><template shadowrootmode=open>
         <input id=one tabindex=2><input id=two tabindex=1>
       </template></div>
@@ -126,14 +129,18 @@ fn tab_uses_tree_order_from_focus_outside_the_sequential_order() {
     let after = page.doc.element_by_id("after").unwrap();
     let first = find_shadow(&page, "host", "first");
     let last = find_shadow(&page, "host", "last");
+    let usual = find_shadow(&page, "sorted", "usual");
+    let priority = find_shadow(&page, "sorted", "priority");
     let one = find_shadow(&page, "excluded", "one");
     let two = find_shadow(&page, "excluded", "two");
-    assert_eq!(order(&page), ["before", "middle", "after"]);
+    assert_eq!(order(&page), ["before", "middle", "priority", "usual", "after"]);
     engine.focus_element(&mut page, Some(last));
     engine.key_input(&mut page, "Tab", "Tab", true, Modifiers::default());
-    assert_eq!(page.state.focused, Some(after));
+    assert_eq!(page.state.focused, Some(priority));
+    assert_eq!(page.next_sequential_focus(Some(usual), true), Some(after));
     assert_eq!(page.next_sequential_focus(Some(first), false), Some(before));
     assert_eq!(page.next_sequential_focus(Some(one), true), Some(two));
+    assert_eq!(page.next_sequential_focus(Some(one), false), Some(usual));
     assert_eq!(page.next_sequential_focus(Some(two), false), Some(one));
     assert_eq!(page.next_sequential_focus(Some(two), true), Some(after));
 }

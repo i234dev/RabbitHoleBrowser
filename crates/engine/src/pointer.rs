@@ -220,9 +220,14 @@ impl Page {
             return candidates.into_iter().map(|(_, node)| node).collect();
         }
 
-        // A host and a slot own focus scopes. Their tabindex orders that
-        // entire scope in the containing scope, while positive indexes of
-        // the descendants compete only with their local neighbors.
+        self.sequential_focus_scope(Document::ROOT)
+    }
+
+    // A host and a slot own focus scopes. Their tabindex orders that entire
+    // scope in the containing scope, and descendant indexes are local.
+    fn sequential_focus_scope(&self, owner: NodeId) -> Vec<NodeId> {
+        let doc = &self.doc;
+        let rank = |index: i32| if index > 0 { (0, index) } else { (1, 0) };
         let scope = |owner: NodeId| {
             let mut walk = doc.flat_children(owner);
             walk.reverse();
@@ -246,7 +251,7 @@ impl Page {
             candidates.sort_by_key(|&(rank, ..)| rank);
             candidates
         };
-        let mut pending = scope(Document::ROOT);
+        let mut pending = scope(owner);
         pending.reverse();
         let mut candidates = Vec::new();
         while let Some((_, node, focusable, owns_scope)) = pending.pop() {
@@ -292,7 +297,7 @@ impl Page {
         let mut current_scopes = Vec::new();
         let mut ancestor = Some(current);
         while let Some(node) = ancestor {
-            if doc.explicit_tab_index(node).is_some_and(|index| index < 0) && owns_focus_scope(doc, node) {
+            if owns_focus_scope(doc, node) {
                 current_scopes.push(node);
             }
             ancestor = doc.flat_parent(node);
@@ -301,22 +306,34 @@ impl Page {
         let mut found = false;
         let mut previous = None;
         while let Some(node) = walk.pop() {
+            let focusable = || self.sequential_tab_index(node).is_some() && !shadow_delegates_focus(doc, node);
+            if owns_focus_scope(doc, node) && !current_scopes.contains(&node) {
+                if doc.explicit_tab_index(node).is_some_and(|index| index < 0) || forward && !found {
+                    continue;
+                }
+                // Enter a different scope through its ordinary sequential end.
+                let owner = focusable().then_some(node);
+                if forward {
+                    if let Some(first) = owner.or_else(|| self.sequential_focus_scope(node).first().copied()) {
+                        return Some(first);
+                    }
+                } else {
+                    previous = self.sequential_focus_scope(node).last().copied().or(owner).or(previous);
+                }
+                continue;
+            }
             if node == current {
                 if !forward {
                     return previous;
                 }
                 found = true;
-            } else if self.sequential_tab_index(node).is_some() && !shadow_delegates_focus(doc, node) {
+            } else if focusable() {
                 if found {
                     return Some(node);
                 }
                 previous = Some(node);
             }
-            let excluded_scope = doc.explicit_tab_index(node).is_some_and(|index| index < 0)
-                && owns_focus_scope(doc, node) && !current_scopes.contains(&node);
-            if !excluded_scope {
-                walk.extend(doc.flat_children(node).into_iter().rev());
-            }
+            walk.extend(doc.flat_children(node).into_iter().rev());
         }
         None
     }
