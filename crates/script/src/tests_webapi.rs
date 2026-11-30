@@ -547,6 +547,31 @@ fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
 }
 
 #[test]
+fn parser_constructor_tree_reads_stop_at_the_current_token() {
+    let (mut env, mut host) = setup("<script id=def></script><div id=container> <span></span> <x-tree></x-tree><b></b></div><i></i>");
+    host.set_current_script(env.doc.element_by_id("def"));
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        const container = document.getElementById('container');
+        const children = container.childNodes;
+        class XTree extends HTMLElement {
+            constructor() {
+                super();
+                trace.push(container.childNodes === children, children.length, container.childElementCount,
+                    container.lastElementChild.localName, container.nextSibling === null);
+            }
+            connectedCallback() {
+                trace.push(container.childNodes.length, this.nextElementSibling === null);
+            }
+        }
+        customElements.define('x-tree', XTree);
+        trace.push(container.childNodes === children, children.length, container.lastElementChild.localName, container.nextSibling.localName);
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(out, ["true|3|1|span|true|4|true|true|5|b|i"]);
+}
+
+#[test]
 fn customized_images_use_the_custom_element_construction_stack() {
     let (mut env, mut host) = setup("<div></div>");
     let out = run(&mut env, &mut host, r#"
