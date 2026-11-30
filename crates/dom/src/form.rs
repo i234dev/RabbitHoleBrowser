@@ -135,6 +135,21 @@ impl Document {
         self.form_association(control).map(|(_, exposed)| exposed)
     }
 
+    /// The suggestions source, reflected without exposing a shadow descendant.
+    pub fn reflected_input_list(&self, input: NodeId) -> Option<NodeId> {
+        let id = self.form_attribute(input, "list")?;
+        if self.form_attribute(input, "type").is_some_and(|ty| {
+            ["hidden", "password", "checkbox", "radio", "file", "submit", "image", "reset", "button"]
+                .iter().any(|state| ty.eq_ignore_ascii_case(state))
+        }) {
+            return None;
+        }
+        let exposed = self.first_id_match(self.tree_root(input), id)?;
+        let source = self.follow_shadow_reference(exposed)?;
+        self.element(source).is_some_and(|el| el.ns == Namespace::Html && el.tag == "datalist")
+            .then_some(exposed)
+    }
+
     fn form_association(&self, control: NodeId) -> Option<(NodeId, NodeId)> {
         if let Some(id) = self.form_attribute(control, "form").filter(|_| self.is_connected(control)) {
             let exposed = self.first_id_match(self.tree_root(control), id)?;

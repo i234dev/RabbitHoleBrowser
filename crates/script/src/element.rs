@@ -2211,6 +2211,16 @@ pub(crate) fn form_owner_native(realm: &mut Realm, _this: Value, args: &[Value])
     input_form(realm, arg(args, 0), &[])
 }
 
+fn input_list(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let input = this_node(realm, &this, "list")?;
+    let target = with_doc(input.doc, |doc| {
+        doc.element(input.node)
+            .filter(|el| el.ns == rabbithole_dom::Namespace::Html && el.tag == "input")
+            .map(|_| doc.reflected_input_list(input.node))
+    }).ok_or_else(|| realm.throw_type_error("Illegal invocation: list called on a non-input"))?;
+    Ok(wrap_opt(realm, input.doc, target))
+}
+
 pub(crate) fn form_control_disabled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let node = this_node(realm, &arg(args, 0), "disabled")?;
     Ok(Value::Bool(with_doc(node.doc, |doc| doc.form_control_disabled(node.node))))
@@ -3401,7 +3411,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(input, "selectionEnd", Some(input_selection_end), Some(input_selection_end_set), ACC);
     realm.define_accessor(input, "selectionDirection", Some(input_selection_direction), Some(input_selection_direction_set), ACC);
     realm.define_accessor(input, "valueAsNumber", Some(input_value_as_number), Some(input_value_set), ACC);
-    realm.define_accessor(input, "list", Some(node_null), None, ACC);
+    realm.define_accessor(input, "list", Some(input_list), None, ACC);
     realm.define_method(input, "select", 0, input_select);
     realm.define_method(input, "setSelectionRange", 2, input_set_selection_range);
     realm.define_method(input, "setRangeText", 1, input_set_range_text);
