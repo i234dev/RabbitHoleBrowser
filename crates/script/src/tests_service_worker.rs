@@ -295,7 +295,7 @@ fn service_worker_loads_dedicated_and_shared_worker_scripts_before_delivering_me
             const destination = event.request.destination;
             console.log('startup', path, destination, event.request.mode);
             const script = destination === 'worker'
-                ? "onmessage = e => postMessage('dedicated:' + e.data)"
+                ? "self.onmessage = e => postMessage('dedicated:' + e.data)"
                 : "onconnect = e => { const p = e.ports[0]; p.onmessage = m => p.postMessage('shared:' + m.data); }";
             event.respondWith(new Promise(resolve => setTimeout(() => resolve(
                 new Response(script, {headers: {'content-type': 'text/javascript'}})
@@ -307,6 +307,9 @@ fn service_worker_loads_dedicated_and_shared_worker_scripts_before_delivering_me
         const dedicated = new Worker('dedicated.js');
         dedicated.onmessage = e => replies.push(e.data);
         dedicated.postMessage('first');
+        const module = new Worker('module.js', {type: 'module'});
+        module.onmessage = e => replies.push(e.data);
+        module.postMessage('module');
         for (const message of ['one', 'two']) {
             const shared = new SharedWorker('shared.js');
             shared.port.onmessage = e => replies.push(e.data);
@@ -320,9 +323,10 @@ fn service_worker_loads_dedicated_and_shared_worker_scripts_before_delivering_me
     run(&mut env, &mut host, "stopped.terminate();");
     drive_fetch(&mut env, &mut host, 15);
     assert_eq!(run(&mut env, &mut host, "console.log(replies.sort().join('|'));"),
-               ["dedicated:first|shared:one|shared:two"]);
+               ["dedicated:first|dedicated:module|shared:one|shared:two"]);
     let output = logs(&env);
     assert!(output.iter().any(|entry| entry.ends_with("startup /dir/dedicated.js worker same-origin")));
+    assert!(output.iter().any(|entry| entry.ends_with("startup /dir/module.js worker same-origin")));
     assert_eq!(output.iter().filter(|entry| entry.ends_with("startup /dir/shared.js sharedworker same-origin")).count(), 1);
 }
 

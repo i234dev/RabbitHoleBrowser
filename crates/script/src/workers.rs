@@ -430,11 +430,10 @@ impl ScriptHost {
             self.enter(env, |_| crate::fetch::do_fetch(url, "GET", &[], &[]))
         } else {
             let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
-            let mode = if module { RequestMode::Cors } else { RequestMode::SameOrigin };
             let request = Request::get(start.url.clone())
                 .with_dest(destination)
                 .with_referer(env.document_url())
-                .with_mode(mode, CredentialsMode::SameOrigin);
+                .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
             match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
                 Ok(Some((reply, cancellation))) => {
                     let fetch = WorkerScriptFetch { reply, cancellation: Some(cancellation) };
