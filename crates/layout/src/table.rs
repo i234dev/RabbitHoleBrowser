@@ -314,6 +314,32 @@ fn spread(target: &mut [f32], weights: &[f32], amount: f32) {
     }
 }
 
+/// Grow the rows covered by a spanning cell. Later spanning origins take
+/// precedence, then nonempty auto rows. An empty span grows at its end.
+fn distribute_rowspan_height(heights: &mut [f32], fixed: &[bool], starts: &[bool], extra: f32) {
+    let other_spans = starts.iter().skip(1).filter(|&&start| start).count();
+    if other_spans > 0 {
+        let each = extra / other_spans as f32;
+        for (height, &starts_span) in heights.iter_mut().zip(starts).skip(1) {
+            if starts_span {
+                *height += each;
+            }
+        }
+        return;
+    }
+    let auto: f32 = heights.iter().zip(fixed).filter(|(_, fixed)| !**fixed).map(|(&height, _)| height).sum();
+    let total = if auto > 0.0 { auto } else { heights.iter().sum() };
+    if total > 0.0 {
+        for (height, &fixed) in heights.iter_mut().zip(fixed) {
+            if auto == 0.0 || !fixed {
+                *height += extra * *height / total;
+            }
+        }
+    } else if let Some(last) = heights.last_mut() {
+        *last += extra;
+    }
+}
+
 /// Column constraints of the automatic table layout algorithm.
 #[derive(Debug, Clone, Default)]
 struct Columns {
@@ -619,24 +645,36 @@ impl<'a> Layouter<'a> {
                 row_base[info.row] = row_base[info.row].max(measured[i].1);
             }
         }
+        let mut spanning = Vec::new();
         for (i, info) in g.cells.iter().enumerate() {
-            if info.rowspan != 1 {
-                continue;
-            }
             let (h, bl) = measured[i];
             let need = if baseline_aligned(&cell_ref(b, info).style) { row_base[info.row] - bl + h } else { h };
-            row_h[info.row] = row_h[info.row].max(need);
-        }
-        // Spanning cells: grow the last spanned row.
-        for (i, info) in g.cells.iter().enumerate() {
-            if info.rowspan <= 1 {
-                continue;
+            if info.rowspan == 1 {
+                row_h[info.row] = row_h[info.row].max(need);
+            } else {
+                spanning.push((info.row, info.row + info.rowspan, need));
             }
-            let end = info.row + info.rowspan;
-            let have: f32 = row_h[info.row..end].iter().sum::<f32>() + (info.rowspan - 1) as f32 * vs;
-            let (h, _) = measured[i];
-            if h > have {
-                row_h[end - 1] += h - have;
+        }
+        // Redistribute spanning cells from the inner intervals outward.
+        // With identical intervals, the tallest cell establishes the need.
+        if !spanning.is_empty() {
+            let mut starts_span = vec![false; nrows];
+            let mut fixed: Vec<_> = g.rows.iter().map(|&p| matches!(row_ref(b, p).style.height, Length::Px(_))).collect();
+            for info in &g.cells {
+                if info.rowspan > 1 {
+                    starts_span[info.row] = true;
+                } else if matches!(cell_ref(b, info).style.height, Length::Px(_)) {
+                    fixed[info.row] = true;
+                }
+            }
+            spanning.sort_by(|&(a_start, a_end, a_height), &(b_start, b_end, b_height)| {
+                a_end.cmp(&b_end).then_with(|| b_start.cmp(&a_start)).then_with(|| b_height.total_cmp(&a_height))
+            });
+            for (start, end, need) in spanning {
+                let have = row_h[start..end].iter().sum::<f32>() + (end - start - 1) as f32 * vs;
+                if need > have {
+                    distribute_rowspan_height(&mut row_h[start..end], &fixed[start..end], &starts_span[start..end], need - have);
+                }
             }
         }
         // A taller specified table height is shared by the rows.

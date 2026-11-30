@@ -1626,6 +1626,31 @@ fn table_rows_without_columns_fill_the_table_content_width() {
 }
 
 #[test]
+fn table_rowspan_grows_nonempty_auto_rows_proportionally() {
+    let fx = Fixture::new(
+        "<table><tr><td><div style='height:45px'></div></td>\
+         <td rowspan=3><div style='height:100px'></div></td></tr>\
+         <tr><td><div style='height:15px'></div></td></tr><tr></tr></table>",
+        "table { border-collapse: collapse } td { padding: 0; vertical-align: top }",
+    );
+    let tree = fx.layout();
+    let heights: Vec<_> = fx.find(&tree, "tr").iter().map(|row| row.rect.h).collect();
+    assert_eq!(heights, [75.0, 25.0, 0.0]);
+}
+
+#[test]
+fn table_rowspan_preserves_fixed_rows_when_auto_rows_can_grow() {
+    let fx = Fixture::new(
+        "<table><tr style='height:30px'><td></td><td rowspan=2><div style='height:100px'></div></td></tr>\
+         <tr><td><div style='height:10px'></div></td></tr></table>",
+        "table { border-collapse: collapse } td { padding: 0; vertical-align: top }",
+    );
+    let tree = fx.layout();
+    let heights: Vec<_> = fx.find(&tree, "tr").iter().map(|row| row.rect.h).collect();
+    assert_eq!(heights, [30.0, 70.0]);
+}
+
+#[test]
 fn collapsed_outer_border_is_painted_per_edge_cell() {
     let fx = Fixture::new(
         "<table><tr><td id=a>x</td><td>y</td></tr></table>",
