@@ -183,16 +183,15 @@ fn cacheable_key(key: &PropertyKey) -> Option<&JsStr> {
     }
 }
 
-/// A receiver whose reads and writes go through the inline caches at all:
-/// proxies and module namespaces share the empty shape but forward
-/// elsewhere, so no record may match them.
+/// A receiver whose reads and writes go through the inline caches at all.
+/// Deferred namespace reads can run a module even when the name is absent.
 #[inline(always)]
 fn cacheable_receiver(o: &Object) -> bool {
-    !matches!(o.kind, ObjectKind::Proxy { .. } | ObjectKind::ModuleBinding { .. })
+    !matches!(o.kind, ObjectKind::Proxy { .. } | ObjectKind::ModuleBinding { .. } | ObjectKind::ModuleNamespace(Some(_)))
 }
 
 fn plain_kind(kind: &ObjectKind) -> bool {
-    !matches!(kind, ObjectKind::Proxy { .. } | ObjectKind::TypedArray(_) | ObjectKind::ModuleBinding { .. })
+    !matches!(kind, ObjectKind::Proxy { .. } | ObjectKind::TypedArray(_) | ObjectKind::ModuleBinding { .. } | ObjectKind::ModuleNamespace(Some(_)))
 }
 
 impl Realm {
