@@ -26,6 +26,7 @@ pub(crate) struct MockEnv {
     pub(crate) opened: Vec<String>,
     /// Real network client for WebSocket / EventSource tests.
     pub(crate) net: Option<rabbithole_net::Fetcher>,
+    pub(crate) service_worker_registry: Option<ServiceWorkerRegistry>,
 }
 
 impl MockEnv {
@@ -47,6 +48,7 @@ impl MockEnv {
             now: 1000.0,
             opened: Vec::new(),
             net: None,
+            service_worker_registry: None,
         }
     }
 
@@ -57,6 +59,9 @@ impl MockEnv {
 }
 
 impl HostEnv for MockEnv {
+    fn service_worker_registry(&self) -> Option<ServiceWorkerRegistry> {
+        self.service_worker_registry.clone()
+    }
     fn doc(&mut self) -> &mut Document {
         &mut self.doc
     }

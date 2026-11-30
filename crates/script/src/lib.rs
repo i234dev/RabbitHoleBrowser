@@ -45,7 +45,9 @@ mod console;
 pub use console::{ConsoleEvaluation, ConsolePoll};
 pub use rabbithole_js::realm::WallDeadlineGuard as ConsoleDeadline;
 mod service_worker;
-pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorkerClient, ServiceWorkerNavigation, ServiceWorkerNavigationHandle, CacheStorageLimits, CacheStorageUsage};
+mod cache_storage;
+pub use cache_storage::{CacheStorage, CacheStorageLimits, CacheStorageUsage};
+pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorkerClient, ServiceWorkerNavigation, ServiceWorkerNavigationHandle};
 
 #[cfg(test)]
 mod tests;

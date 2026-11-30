@@ -955,15 +955,16 @@
   setNav('serviceWorker', swContainer);
   hidden(g, '__rhSW', { registration: swRegistration, worker: swWorker, send: swSend, incoming: swIncoming, portMessage: swPortMessage, clone: swClone });
 
-  // Cache Storage shares byte records by origin with this Engine's workers.
+  // Cache Storage shares byte records by origin across the profile's realms.
   const cacheOp = (op, id = 0, key = '', value = '') => N.cacheOperation(op, id, key, value);
   const cacheRequest = input => input instanceof g.Request ? input : new g.Request(input);
   const cacheURL = req => { const u = new URL(req.url); u.hash = ''; return u.href; };
-  // Entries stored for the request's URL (all entries without a request);
-  // their metadata is parsed here, their bytes read only when decoded.
-  const cacheEntries = (id, request, opts = {}) => {
+  // Snapshot the matching URL range. Reads that return responses include the
+  // bytes from the same revision as the metadata.
+  const cacheEntries = (id, request, opts = {}, bodies = false) => {
     const url = request ? cacheURL(request) : '';
-    return N.cacheQuery(id, url, !!opts.ignoreSearch).map(e => ({ key: e.key, record: JSON.parse(e.meta) }));
+    const snapshot = N.cacheQuery(id, url, !!opts.ignoreSearch, bodies);
+    return { revision: snapshot.revision, entries: snapshot.entries.map(e => ({ key: e.key, record: JSON.parse(e.meta), body: e.body })) };
   };
   const cacheMatches = (record, request, opts) => {
     if (!request) return true;
@@ -980,10 +981,10 @@
     }
     return true;
   };
-  const cacheDecode = (id, entry) => {
+  const cacheDecode = (entry) => {
     const data = entry.record.response;
     // Constructing from bytes gives each reader its own unconsumed body.
-    const response = new g.Response(N.cacheBody(id, entry.key), { headers: data.headers });
+    const response = new g.Response(entry.body, { headers: data.headers });
     for (const name of ['status', 'statusText', 'url', 'type', 'redirected']) Object.defineProperty(response, name, { value: data[name], configurable: true, enumerable: true });
     Object.defineProperty(response, 'ok', { value: data.status >= 200 && data.status < 300, configurable: true, enumerable: true });
     return response;
@@ -1002,14 +1003,24 @@
     return response.arrayBuffer().then(body => ({ request, record, body }));
   };
   const cacheStoreBatch = (id, entries) => {
-    const removals = [];
-    for (const entry of entries) {
-      for (const previous of cacheEntries(id, entry.request)) if (cacheMatches(previous.record, entry.request, {}) && !removals.includes(previous.key)) removals.push(previous.key);
-    }
     const keys = entries.map(entry => JSON.stringify(entry.record.request));
     const urls = entries.map(entry => entry.record.request.url);
     const metas = entries.map(entry => JSON.stringify(entry.record));
-    N.cacheBatchOperation(id, removals, keys, urls, metas, entries.map(entry => entry.body));
+    const bodies = entries.map(entry => entry.body);
+    // A renderer may update the cache between the match and commit. Retry
+    // using one revision for every match in this batch.
+    retry: for (;;) {
+      let revision = null;
+      const removals = new Set();
+      for (const entry of entries) {
+        const snapshot = cacheEntries(id, entry.request);
+        if (revision !== null && revision !== snapshot.revision) continue retry;
+        revision = snapshot.revision;
+        for (const previous of snapshot.entries) if (cacheMatches(previous.record, entry.request, {})) removals.add(previous.key);
+      }
+      if (revision === null) revision = cacheEntries(id, null).revision;
+      if (N.cacheBatchOperation(id, Array.from(removals), keys, urls, metas, bodies, revision)) return;
+    }
   };
   class Cache {
     constructor() { ILLEGAL(); }
@@ -1017,7 +1028,7 @@
     matchAll(req, opts = {}) {
       return Promise.resolve().then(() => {
         const request = req === undefined ? null : cacheRequest(req);
-        return cacheEntries(this[S], request, opts).filter(e => cacheMatches(e.record, request, opts)).map(e => cacheDecode(this[S], e));
+        return cacheEntries(this[S], request, opts, true).entries.filter(e => cacheMatches(e.record, request, opts)).map(cacheDecode);
       });
     }
     add(req) { return this.addAll([req]); }
@@ -1037,15 +1048,17 @@
     delete(req, opts = {}) {
       return Promise.resolve().then(() => {
         const request = cacheRequest(req);
-        const removals = cacheEntries(this[S], request, opts).filter(entry => cacheMatches(entry.record, request, opts)).map(entry => entry.key);
-        N.cacheBatchOperation(this[S], removals, [], [], [], []);
-        return removals.length !== 0;
+        for (;;) {
+          const snapshot = cacheEntries(this[S], request, opts);
+          const removals = snapshot.entries.filter(entry => cacheMatches(entry.record, request, opts)).map(entry => entry.key);
+          if (N.cacheBatchOperation(this[S], removals, [], [], [], [], snapshot.revision)) return removals.length !== 0;
+        }
       });
     }
     keys(req, opts = {}) {
       return Promise.resolve().then(() => {
         const request = req === undefined ? null : cacheRequest(req);
-        return cacheEntries(this[S], request, opts).filter(e => cacheMatches(e.record, request, opts)).map(e => new g.Request(e.record.request.url, { headers: e.record.request.headers }));
+        return cacheEntries(this[S], request, opts).entries.filter(e => cacheMatches(e.record, request, opts)).map(e => new g.Request(e.record.request.url, { headers: e.record.request.headers }));
       });
     }
   }
@@ -1055,7 +1068,11 @@
     match(req, opts = {}) {
       return Promise.resolve().then(() => {
         const names = opts.cacheName !== undefined ? [String(opts.cacheName)] : cacheOp('names');
-        return names.reduce((p, name) => p.then(hit => hit || (cacheOp('names').includes(name) ? make(Cache, cacheOp('open', 0, name)).match(req, opts) : undefined)), Promise.resolve(undefined));
+        return names.reduce((p, name) => p.then(hit => {
+          if (hit) return hit;
+          const id = cacheOp('find', 0, name);
+          return id === undefined ? undefined : make(Cache, id).match(req, opts);
+        }), Promise.resolve(undefined));
       });
     }
     has(name) { return Promise.resolve().then(() => cacheOp('names').includes(String(name))); }
