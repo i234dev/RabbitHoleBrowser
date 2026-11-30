@@ -400,6 +400,10 @@ impl<'a> SelectorParser<'a> {
         Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false, eof_closes: false }
     }
 
+    pub(crate) fn scoped(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
+        Self { implicit_parent: false, ..Self::nested(toks, parent) }
+    }
+
     fn subparser(&self, toks: &'a [Token]) -> Self {
         Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false, eof_closes: self.eof_closes }
     }

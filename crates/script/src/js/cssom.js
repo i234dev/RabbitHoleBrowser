@@ -374,6 +374,14 @@
     return null;
   }
 
+  function inScopedBlock(rule) {
+    while (rule) {
+      if (rule instanceof CSSScopeRule) return true;
+      rule = rule[S].parentRule;
+    }
+    return false;
+  }
+
   class CSSStyleRule extends CSSRule {
     get selectorText() {
       const selector = this[S].selector;
@@ -602,7 +610,7 @@
       if (inFunction && (block === null || !functionGroups.has(name))) return null;
       const group = (C, type, kw) => {
         const rr = newRule(C, type, { ...context, condition: rest });
-        rr[S].children = insideStyle || inFunction ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
+        rr[S].children = insideStyle || inFunction || inScopedBlock(rr) ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
         rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition ? ' ' + rr[S].condition : ''}`, rr);
         return rr;
       };
@@ -787,10 +795,11 @@
     const parent = owner instanceof CSSStyleSheet ? null : owner;
     const insideStyle = !!styleAncestor(parent);
     const inFunction = inFunctionBody(parent);
+    const allowsDeclarations = insideStyle || inFunction || inScopedBlock(parent);
     const input = String(text);
-    const chunks = splitRules(input, insideStyle || inFunction);
+    const chunks = splitRules(input, allowsDeclarations);
     let rule = null;
-    if ((insideStyle || inFunction) && chunks.length && chunks.every((chunk) => chunk.block === null && chunk.prelude[0] !== '@')) {
+    if (allowsDeclarations && chunks.length && chunks.every((chunk) => chunk.block === null && chunk.prelude[0] !== '@')) {
       rule = inFunction ? makeFunctionDeclarations(input, parent) : makeNestedDeclarations(input, parent, true);
     } else if (chunks.length === 1) {
       const name = /^@([-\w]+)/.exec(chunks[0].prelude)?.[1].toLowerCase();

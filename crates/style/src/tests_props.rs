@@ -1139,6 +1139,20 @@ fn revert_rule_rolls_back_only_the_current_nested_declaration_run() {
 }
 
 #[test]
+fn scoped_nesting_keeps_root_specificity_and_bounds() {
+    let html = "<div class=scope id=root><p class=target id=inside></p><div class=limit><p class=target id=limited></p></div></div><p class=target id=outside></p>";
+    let css = "\
+        .scope { div:where(&) { width: 7px; } @scope (&) { width: 9px; } }\
+        @scope (.scope) to (.limit) { .target { margin-left: 4px; } }";
+    let (doc, tree) = styled(html, css);
+    let get = |id| tree.get(doc.element_by_id(id).unwrap()).unwrap();
+    assert_eq!(get("root").width, Length::Px(7.0));
+    assert_eq!(get("inside").margin.left, Length::Px(4.0));
+    assert_eq!(get("limited").margin.left, Length::Px(0.0));
+    assert_eq!(get("outside").margin.left, Length::Px(0.0));
+}
+
+#[test]
 fn container_queries_and_units() {
     let css = ".c { container: card / inline-size; --theme: dark } \
                @container card (min-width: 300px) { p { width: 10cqw } } \

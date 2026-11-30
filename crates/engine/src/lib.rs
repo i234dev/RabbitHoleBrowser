@@ -2522,9 +2522,9 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
                 Rule::Style(sr) => {
                     let declarations: Vec<rabbithole_css::Declaration> = sr.declarations.iter().filter(|d| keep(&d.name) || (vars && d.name.starts_with("--"))).cloned().collect();
                     if !declarations.is_empty() {
-                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: sr.selectors.clone(), declarations, layer: sr.layer.clone(), container: sr.container.clone(), flags: sr.flags }));
+                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: sr.selectors.clone(), declarations, layer: sr.layer.clone(), container: sr.container.clone(), scopes: sr.scopes.clone(), flags: sr.flags }));
                     } else if sr.layer.is_some() {
-                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: sr.layer.clone(), container: None, flags: 0 }));
+                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: sr.layer.clone(), container: None, scopes: None, flags: 0 }));
                     }
                 }
                 Rule::Media { query, rules } => out.push(Rule::Media { query: query.clone(), rules: filter(rules, vars, keep) }),

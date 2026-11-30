@@ -58,6 +58,7 @@ pub(crate) struct IndexedRule {
     pub(crate) layer: u32,
     /// Enclosing `@container` queries.
     pub(crate) container: Option<std::sync::Arc<Vec<rabbithole_css::container::ContainerQuery>>>,
+    pub(crate) scopes: Option<std::sync::Arc<Vec<rabbithole_css::StyleScope>>>,
     /// Some declaration uses `attr()` (resolved per element: the rule's
     /// styles cannot be shared between elements).
     pub(crate) uses_attr: bool,
@@ -67,6 +68,62 @@ pub(crate) struct IndexedRule {
 }
 
 impl IndexedRule {
+    fn scoped_state(&self, doc: &Document, node: NodeId, state: &MatchState) -> Option<(Option<MatchState>, u32)> {
+        let Some(scopes) = &self.scopes else { return Some((None, u32::MAX)) };
+        let parent = |node| doc.parent(node).filter(|&p| doc.element(p).is_some() && !doc.is_shadow_root(p));
+        let mut state = state.clone();
+        let mut root = None;
+        let mut proximity = u32::MAX;
+        for bounds in scopes.iter() {
+            state.scope = root;
+            let mut candidate = Some(node);
+            let mut distance = 0;
+            let mut chosen = None;
+            while let Some(current) = candidate {
+                let start_matches = bounds.start.as_ref().map_or_else(
+                    || root.map_or_else(|| parent(current).is_none(), |root| root == current),
+                    |selectors| selectors.iter().any(|selector| rabbithole_css::matches_with(selector, doc, current, &state)),
+                );
+                if start_matches {
+                    state.scope = Some(current);
+                    let limited = bounds.end.as_ref().is_some_and(|limits| {
+                        let mut inner = Some(node);
+                        while let Some(element) = inner.filter(|&n| n != current) {
+                            if limits.iter().any(|selector| rabbithole_css::matches_with(selector, doc, element, &state)) {
+                                return true;
+                            }
+                            inner = parent(element);
+                        }
+                        false
+                    });
+                    if !limited {
+                        chosen = Some(current);
+                        proximity = distance;
+                        break;
+                    }
+                    state.scope = root;
+                }
+                if Some(current) == root {
+                    break;
+                }
+                candidate = parent(current);
+                distance += 1;
+            }
+            root = Some(chosen?);
+        }
+        state.scope = root;
+        Some((Some(state), proximity))
+    }
+
+    fn match_proximity<'a>(&'a self, doc: &Document, node: NodeId, cx: &MatchCtx<'a, '_, '_>) -> Option<u32> {
+        if self.scopes.is_none() {
+            return (cx.matcher.matches(&self.selector, node) && self.container_matches(doc, node, cx)).then_some(u32::MAX);
+        }
+        let (scoped, proximity) = self.scoped_state(doc, node, cx.opts.state)?;
+        (rabbithole_css::matches_with(&self.selector, doc, node, scoped.as_ref()?)
+            && self.container_matches(doc, node, cx)).then_some(proximity)
+    }
+
     /// The rule's container queries hold for `node`.
     #[inline]
     fn container_matches(&self, doc: &Document, node: NodeId, cx: &MatchCtx) -> bool {
@@ -169,6 +226,7 @@ impl RuleIndex {
                     ancestor_hashes: crate::restyle::ancestor_hashes(sel),
                     layer,
                     container: rule.container.clone(),
+                    scopes: rule.scopes.clone(),
                     uses_attr,
                     uses_rollback,
                     uses_custom_function,
@@ -250,11 +308,18 @@ impl RuleIndex {
 pub(crate) struct Matched<'a> {
     rank: Rank,
     specificity: Specificity,
+    proximity: u32,
     order: u32,
     decl: &'a Declaration,
     base: Option<&'a str>,
     pseudo: Option<PseudoElement>,
     tree: DeclarationTree,
+}
+
+impl Matched<'_> {
+    fn cascade_order(&self) -> (Rank, Specificity, std::cmp::Reverse<u32>, u32) {
+        (self.rank, self.specificity, std::cmp::Reverse(self.proximity), self.order)
+    }
 }
 
 pub(crate) use crate::vars::Vars;
@@ -618,6 +683,7 @@ pub(crate) fn compute_element<'a>(
     let mut need_attrs = false;
     let mut rollback = false;
     let mut need_functions = false;
+    let mut scoped_rules = false;
     matched.clear();
     let index = scopes.for_scope(doc.containing_shadow_root(node));
     let index_id = index as *const RuleIndex as usize;
@@ -629,10 +695,11 @@ pub(crate) fn compute_element<'a>(
                 continue;
             }
         }
-        if cx.matcher.matches(&r.selector, node) && r.container_matches(doc, node, cx) {
+        if let Some(proximity) = r.match_proximity(doc, node, cx) {
             need_attrs |= r.uses_attr;
             rollback |= r.uses_rollback;
             need_functions |= r.uses_custom_function;
+            scoped_rules |= r.scopes.is_some();
             rules.push((index_id, ci as u32));
             for d in r.decls.iter() {
                 let rank = match (r.is_ua, d.important) {
@@ -644,6 +711,7 @@ pub(crate) fn compute_element<'a>(
                 matched.push(Matched {
                     rank,
                     specificity: layered(r.specificity, r.layer, d.important),
+                    proximity,
                     order: ci as u32 + 1,
                     decl: d,
                     base: r.base.as_deref(),
@@ -658,14 +726,18 @@ pub(crate) fn compute_element<'a>(
         let ix = scopes.for_scope(Some(root));
         for &hi in &ix.host {
             let r = &ix.rules[hi];
-            if cx.matcher.matches_host_rule(&r.selector, node) && r.container_matches(doc, node, cx) {
+            let Some((scoped, proximity)) = r.scoped_state(doc, node, opts.state) else { continue };
+            let matches = scoped.as_ref().map_or_else(|| cx.matcher.matches_host_rule(&r.selector, node),
+                |state| rabbithole_css::selector::matches_host_rule(&r.selector, doc, node, state));
+            if matches && r.container_matches(doc, node, cx) {
                 need_attrs |= r.uses_attr;
                 rollback |= r.uses_rollback;
                 need_functions |= r.uses_custom_function;
+                scoped_rules |= scoped.is_some();
                 rules.push((ix as *const RuleIndex as usize | 1, hi as u32));
                 for d in r.decls.iter() {
                     let rank = if d.important { Rank::ShadowImportant } else { Rank::ShadowNormal };
-                    matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: hi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Host });
+                    matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: hi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Host });
                 }
             }
         }
@@ -679,10 +751,16 @@ pub(crate) fn compute_element<'a>(
                 let ix = scopes.for_scope(if own_tree { doc.containing_shadow_root(node) } else { doc.containing_shadow_root(host) });
                 for &pi in &ix.part {
                     let r = &ix.rules[pi];
-                    if matches_part(cx.matcher, &r.selector, doc, node, host, own_tree) && r.container_matches(doc, node, cx) {
+                    let Some((scoped, proximity)) = r.scoped_state(doc, host, opts.state) else { continue };
+                    let matches = scoped.as_ref().map_or_else(
+                        || matches_part(cx.matcher, &r.selector, doc, node, host, own_tree),
+                        |state| matches_part(&rabbithole_css::selector::SelectorMatcher::new(doc, state), &r.selector, doc, node, host, own_tree),
+                    );
+                    if matches && r.container_matches(doc, node, cx) {
                         need_attrs |= r.uses_attr;
                         rollback |= r.uses_rollback;
                         need_functions |= r.uses_custom_function;
+                        scoped_rules |= scoped.is_some();
                         rules.push((ix as *const RuleIndex as usize | 3, pi as u32));
                         // Anchor names are tree-scoped: those of the host's
                         // tree never match the shadow tree's (without
@@ -695,7 +773,7 @@ pub(crate) fn compute_element<'a>(
                                 (true, true) => Rank::AuthorImportant,
                             };
                             let tree = if own_tree { DeclarationTree::Element } else { DeclarationTree::Part };
-                            matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
+                            matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: pi as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree });
                         }
                     }
                 }
@@ -707,14 +785,16 @@ pub(crate) fn compute_element<'a>(
         let ix = scopes.for_scope(doc.containing_shadow_root(slot));
         for &si in &ix.slotted {
             let r = &ix.rules[si];
-            if matches_slotted(&r.selector, doc, node, slot, opts.state) && r.container_matches(doc, node, cx) {
+            let Some((scoped, proximity)) = r.scoped_state(doc, slot, opts.state) else { continue };
+            if matches_slotted(&r.selector, doc, node, slot, scoped.as_ref().unwrap_or(opts.state)) && r.container_matches(doc, node, cx) {
                 need_attrs |= r.uses_attr;
                 rollback |= r.uses_rollback;
                 need_functions |= r.uses_custom_function;
+                scoped_rules |= scoped.is_some();
                 rules.push((ix as *const RuleIndex as usize | 2, si as u32));
                 for d in r.decls.iter() {
                     let rank = if d.important { Rank::ShadowImportant } else { Rank::ShadowNormal };
-                        matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Slotted });
+                        matched.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: si as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: r.selector.pseudo_element, tree: DeclarationTree::Slotted });
                 }
             }
         }
@@ -739,7 +819,7 @@ pub(crate) fn compute_element<'a>(
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
-    let share = if need_attrs { None } else { share };
+    let share = if need_attrs || scoped_rules { None } else { share };
     let key = share.as_ref().map(|_| ShareKey {
         parent: Rc::as_ptr(parent) as usize,
         vars: Rc::as_ptr(parent_vars) as usize,
@@ -973,7 +1053,7 @@ fn cascade_matched(
     let mut local: Vec<Matched> = Vec::with_capacity(matched.len() + presentational.len() + style_attr.len());
     let mut pseudo_local: Vec<Matched> = Vec::new();
     for d in presentational.iter() {
-        local.push(Matched { rank: Rank::AuthorNormal, specificity: Specificity(0, 0, 0), order: 0, decl: d, base: None, pseudo: None, tree: DeclarationTree::Element });
+        local.push(Matched { rank: Rank::AuthorNormal, specificity: Specificity(0, 0, 0), proximity: u32::MAX, order: 0, decl: d, base: None, pseudo: None, tree: DeclarationTree::Element });
     }
     for m in matched.iter() {
         let entry = *m;
@@ -987,6 +1067,7 @@ fn cascade_matched(
         local.push(Matched {
             rank: if d.important { Rank::AuthorImportant } else { Rank::AuthorNormal },
             specificity: Specificity(u32::MAX, 0, 0),
+            proximity: u32::MAX,
             order: u32::MAX,
             decl: d,
             base: None,
@@ -994,7 +1075,7 @@ fn cascade_matched(
             tree: DeclarationTree::Element,
         });
     }
-    local.sort_by(|a, b| (a.rank, a.specificity, a.order).cmp(&(b.rank, b.specificity, b.order)));
+    local.sort_by_key(Matched::cascade_order);
     if rollback {
         roll_back(&mut local);
     }
@@ -1009,7 +1090,7 @@ fn cascade_matched(
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
-    pseudo_local.sort_by(|a, b| (a.rank, a.specificity, a.order).cmp(&(b.rank, b.specificity, b.order)));
+    pseudo_local.sort_by_key(Matched::cascade_order);
     if rollback {
         roll_back(&mut pseudo_local);
     }
@@ -5035,9 +5116,10 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
     let mut local: Vec<Matched> = Vec::new();
     for &ci in candidates.iter() {
         let r = &index.rules[ci];
-        if r.selector.pseudo_element != Some(which) || !cx.matcher.matches(&r.selector, node) || !r.container_matches(doc, node, cx) {
+        if r.selector.pseudo_element != Some(which) {
             continue;
         }
+        let Some(proximity) = r.match_proximity(doc, node, cx) else { continue };
         for d in r.decls.iter() {
             let rank = match (r.is_ua, d.important) {
                 (true, false) => Rank::UaNormal,
@@ -5045,13 +5127,13 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
                 (false, false) => Rank::AuthorNormal,
                 (false, true) => Rank::AuthorImportant,
             };
-            local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree: DeclarationTree::Element });
+            local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree: DeclarationTree::Element });
         }
     }
     if local.is_empty() {
         return None;
     }
-    local.sort_by(|a, b| (a.rank, a.specificity, a.order).cmp(&(b.rank, b.specificity, b.order)));
+    local.sort_by_key(Matched::cascade_order);
     // Custom properties set in the highlight pseudo apply to it.
     let vars = custom_properties(&local, vars, None, None, true);
     // The properties the highlight sets: the winning declaration of each,
