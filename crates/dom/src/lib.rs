@@ -307,6 +307,9 @@ pub struct Document {
     pub sheet_overrides: Tracked<HashMap<NodeId, (String, String)>>,
     /// Custom elements whose constructor ran (`:defined`).
     pub defined_custom: std::collections::HashSet<NodeId>,
+    /// Built-in custom element names fixed at creation, independent of the
+    /// mutable `is` content attribute.
+    custom_element_is: HashMap<NodeId, String>,
     /// `<template>` element → its content (a parentless `#fragment` node):
     /// a template's children live there, not in the tree.
     pub template_contents: HashMap<NodeId, NodeId>,
@@ -453,6 +456,7 @@ impl Document {
             css_font_faces: Vec::new(),
             sheet_overrides: Tracked::default(),
             defined_custom: std::collections::HashSet::new(),
+            custom_element_is: HashMap::new(),
             template_contents: HashMap::new(),
             shadow_info: HashMap::new(),
             manual_slot_nodes: HashMap::new(),
@@ -582,12 +586,7 @@ impl Document {
     }
 
     pub fn create_element(&mut self, tag: &str, attrs: Vec<(String, String)>) -> NodeId {
-        self.create(NodeData::Element(ElementData {
-            tag: tag.to_ascii_lowercase(),
-            attrs,
-            ns: Namespace::Html,
-            prefix: None,
-        }))
+        self.create_html_element(tag.to_ascii_lowercase(), None, attrs)
     }
 
     /// Create an element in namespace `ns` with local name `local` (kept
@@ -596,7 +595,24 @@ impl Document {
         // The local name as given, in every namespace (`createElementNS`,
         // XML parsing); the HTML parser lower-cases HTML names itself.
         let tag = local.to_string();
-        self.create(NodeData::Element(ElementData { tag, attrs, ns, prefix }))
+        if ns == Namespace::Html {
+            self.create_html_element(tag, prefix, attrs)
+        } else {
+            self.create(NodeData::Element(ElementData { tag, attrs, ns, prefix }))
+        }
+    }
+
+    fn create_html_element(&mut self, tag: String, prefix: Option<String>, attrs: Vec<(String, String)>) -> NodeId {
+        let is = attrs.iter().find(|(name, _)| name == "is").map(|(_, value)| value.clone());
+        let element = self.create(NodeData::Element(ElementData { tag, attrs, ns: Namespace::Html, prefix }));
+        if let Some(is) = is {
+            self.custom_element_is.insert(element, is);
+        }
+        element
+    }
+
+    pub fn custom_element_is(&self, node: NodeId) -> Option<&str> {
+        self.custom_element_is.get(&node).map(String::as_str)
     }
 
     /// The DOCTYPE child of the document, if any.
@@ -964,6 +980,9 @@ impl Document {
         let copy = self.create(data);
         self.copy_attr_namespaces_from(None, root, copy);
         self.copy_node_kind(None, root, copy);
+        if let Some(is) = self.custom_element_is.get(&root).cloned() {
+            self.custom_element_is.insert(copy, is);
+        }
         if let Some(state) = self.option_states.get(&root).copied() {
             self.option_states.insert(copy, state);
         }
@@ -1022,6 +1041,9 @@ impl Document {
         let copy = self.create(other.nodes[root].data.clone());
         self.copy_attr_namespaces_from(Some(other), root, copy);
         self.copy_node_kind(Some(other), root, copy);
+        if let Some(is) = other.custom_element_is.get(&root) {
+            self.custom_element_is.insert(copy, is.clone());
+        }
         if let Some(state) = other.option_states.get(&root).copied() {
             self.option_states.insert(copy, state);
         }
@@ -1071,6 +1093,9 @@ impl Document {
         let copy = self.create(NodeData::Comment(String::new()));
         self.copy_attr_namespaces_from(Some(other), root, copy);
         self.copy_node_kind(Some(other), root, copy);
+        if let Some(is) = other.custom_element_is.remove(&root) {
+            self.custom_element_is.insert(copy, is);
+        }
         self.nodes[copy].data = std::mem::replace(&mut other.nodes[root].data, NodeData::Comment(String::new()));
         if self.lookup.active() {
             self.lookup.mark_dirty(copy);

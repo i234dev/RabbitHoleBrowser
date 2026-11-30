@@ -99,7 +99,7 @@ pub(crate) fn definition_for(n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
 fn definition_at(doc: &Document, n: NodeId) -> Option<std::rc::Rc<CeDefinition>> {
     let element = doc.element(n).filter(|el| el.ns == rabbithole_dom::Namespace::Html)?;
     let tag = &element.tag;
-    let is = doc.attr(n, "is").map(str::to_ascii_lowercase);
+    let is = doc.custom_element_is(n);
     sstate(|s| {
         if let Some(d) = s.definitions.get(tag) {
             if d.extends.is_none() {
@@ -107,7 +107,7 @@ fn definition_at(doc: &Document, n: NodeId) -> Option<std::rc::Rc<CeDefinition>>
             }
         }
         if let Some(is) = is {
-            if let Some(d) = s.definitions.get(&is) {
+            if let Some(d) = s.definitions.get(is) {
                 if d.extends.as_deref() == Some(tag.as_str()) {
                     return Some(d.clone());
                 }
@@ -1036,7 +1036,7 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
             .into_iter()
             .filter(|&n| match &extends {
                 None => doc.tag(n) == Some(name.as_str()),
-                Some(ext) => doc.tag(n) == Some(ext.as_str()) && doc.attr(n, "is").map(|v| v.eq_ignore_ascii_case(&name)).unwrap_or(false),
+                Some(ext) => doc.tag(n) == Some(ext.as_str()) && doc.custom_element_is(n) == Some(name.as_str()),
             })
             .map(NodeRef::main)
             .collect()

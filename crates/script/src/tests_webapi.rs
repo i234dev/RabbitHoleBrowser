@@ -487,6 +487,29 @@ fn move_before_keeps_custom_elements_connected_and_ranges_inside_the_move() {
 }
 
 #[test]
+fn copying_customized_builtins_preserves_the_original_is_value() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        class XOther extends HTMLDivElement {}
+        customElements.define('x-other', XOther, {extends: 'div'});
+        const source = document.createElement('div', {is: 'x-original'});
+        source.setAttribute('is', 'x-other');
+        const clone = source.cloneNode(false);
+        const other = document.implementation.createHTMLDocument('');
+        const imported = other.importNode(clone);
+        class XOriginal extends HTMLDivElement {}
+        customElements.define('x-original', XOriginal, {extends: 'div'});
+        document.body.append(source, clone, imported);
+        const ns = 'http://www.w3.org/1999/xhtml';
+        const namespaced = document.createElementNS(ns, 'div', {is: 'x-original'});
+        window.result = [source, clone, imported, namespaced].map(el => el instanceof XOriginal).join('|');
+        "#,
+    );
+    assert_eq!(out, "'true|true|true|true'");
+}
+
+#[test]
 fn lit_like_component_renders_into_shadow_root() {
     let (mut env, mut host) = setup("<html><head></head><body><my-greeting name=World><em>slotted</em></my-greeting></body></html>");
     run(
