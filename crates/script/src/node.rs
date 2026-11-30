@@ -538,6 +538,14 @@ fn record_child_list_with_move(realm: &mut Realm, parent: NodeRef, added: Vec<No
     }
     crate::media::note_child_list(parent, &added, &removed);
     let st = state();
+    if parent.doc == 0 && !moving && !removed.is_empty() {
+        let focused = st.borrow().focused;
+        if focused.is_some_and(|node| with_doc(0, |doc| !doc.is_connected(node))) {
+            // A removed focus target does not regain focus when reinserted.
+            st.borrow_mut().focused = None;
+            with_env(|env| env.focus_node(None));
+        }
+    }
     let mut st = st.borrow_mut();
     if st.observers.is_empty() || st.suppress_child_list || (added.is_empty() && removed.is_empty()) {
         return;
