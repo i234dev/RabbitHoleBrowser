@@ -266,6 +266,19 @@ pub(crate) struct CollapsedEdge {
 }
 
 #[derive(Debug)]
+pub(crate) struct TableColumnBackground {
+    pub(crate) path: (usize, Option<usize>),
+    /// Cell clips relative to the column or group box's origin.
+    pub(crate) clips: Vec<Rect>,
+}
+
+#[derive(Debug)]
+pub(crate) enum TablePaint {
+    CollapsedEdges(Vec<CollapsedEdge>),
+    ColumnBackgrounds(Vec<TableColumnBackground>),
+}
+
+#[derive(Debug)]
 pub struct LayoutBox {
     pub kind: BoxKind,
     pub node: Option<NodeId>,
@@ -371,9 +384,8 @@ pub struct LayoutBox {
     /// items' and its nested row subgrids', for its parent to share its
     /// groups with them (Grid2 §9). Set by the subgrid's layout.
     pub(crate) subgrid_baselines: Option<Box<Vec<crate::grid::subgrid::SharedBaseline>>>,
-    /// A collapsed-border table whose outer border differs along a side:
-    /// the outer halves of its edge cells' borders, painted per cell.
-    pub(crate) collapsed_edges: Option<Box<Vec<CollapsedEdge>>>,
+    /// Per-cell clips or edge borders for the table's border model.
+    pub(crate) table_paint: Option<Box<TablePaint>>,
     /// CSSOM data from final layout, in this Grid box's own logical axes.
     pub(crate) used_grid_tracks: [Option<Rc<rabbithole_style::UsedGridTrackList>>; 2],
     /// `position: relative` offset currently applied to the box.
@@ -498,7 +510,7 @@ impl LayoutBox {
             grid_columns: None,
             grid_rows: None,
             subgrid_baselines: None,
-            collapsed_edges: None,
+            table_paint: None,
             used_grid_tracks: [None, None],
             rel_applied: (0.0, 0.0),
             reused_layout: false,

@@ -1754,6 +1754,24 @@ fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
 }
 
 #[test]
+fn table_column_and_group_backgrounds_leave_separated_border_spacing_clear() {
+    let fx = Fixture::new(
+        "<table><colgroup><col><col></colgroup><tbody>\
+         <tr><td></td><td></td></tr><tr><td></td><td></td></tr></tbody></table>",
+        "body { margin: 0 } table { border-spacing: 10px } \
+         colgroup { background: blue } col:first-child { background: red } \
+         td { width: 20px; height: 20px; padding: 0 }",
+    );
+    let mut canvas = Canvas::new(100, 100);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    let pixel = |x, y| canvas.data[y * 100 + x];
+    assert_eq!(pixel(15, 15), 0xff0000);
+    assert_eq!(pixel(45, 15), 0x0000ff);
+    assert_eq!(pixel(35, 15), 0xffffff);
+    assert_eq!(pixel(15, 35), 0xffffff);
+}
+
+#[test]
 fn collapsed_outer_border_is_painted_per_edge_cell() {
     let fx = Fixture::new(
         "<table><tr><td id=a>x</td><td>y</td></tr></table>",
