@@ -493,6 +493,28 @@ fn context_menu_reports_images() {
 }
 
 #[test]
+fn cancelled_context_menu_keeps_pointer_release_in_content() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, r#"<!doctype html><div id=target style="width:100px;height:100px">Click</div>
+        <script>
+        let events = [];
+        const target = document.getElementById('target');
+        target.addEventListener('contextmenu', event => { events.push(event.type); event.preventDefault(); });
+        target.addEventListener('mouseup', event => events.push(event.type));
+        </script>"#);
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    h.send(ToContent::PointerDown { x: 50.0, y: 50.0, button: 2, mods: Default::default(), click_count: 1 });
+    h.send(ToContent::PointerUp { x: 50.0, y: 50.0, button: 2, mods: Default::default(), inside: true });
+    h.send(ToContent::Eval("events.join(',')".into()));
+    let (_, result) = wait_for(&rx, 1, Duration::from_secs(10), |m| {
+        matches!(m, FromContent::EvalResult(_) | FromContent::ContextMenu { .. })
+    }).expect("script evaluation");
+    let FromContent::EvalResult(result) = result else { panic!("native menu opened despite cancellation") };
+    assert_eq!(result.trim_matches('\''), "contextmenu,mouseup");
+}
+
+#[test]
 fn inspector_tree_and_styles() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);

@@ -1404,7 +1404,7 @@ fn set_mouse_offset(realm: &mut Realm, key: TargetKey, eid: ObjectId, event_type
 fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
     match &init.detail {
         Some(EventDetail::Mouse { .. }) | Some(EventDetail::MouseClick { .. }) => {
-            if ty.starts_with("pointer") || matches!(ty, "gotpointercapture" | "lostpointercapture") {
+            if ty.starts_with("pointer") || matches!(ty, "contextmenu" | "gotpointercapture" | "lostpointercapture") {
                 "PointerEvent"
             } else if ty == "wheel" {
                 "WheelEvent"

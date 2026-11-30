@@ -38,6 +38,47 @@ fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
 }
 
 #[test]
+fn secondary_contextmenu_is_trusted_and_keeps_popovers_open() {
+    let mut engine = engine(true);
+    let mut page = load(&mut engine, r#"
+        <div id=target style="width:100px;height:80px">Right click</div>
+        <div id=popover popover>Popover</div>
+        <script>
+        const target = document.getElementById('target');
+        const popover = document.getElementById('popover');
+        const events = [];
+        let cancelDown = false, details;
+        for (const type of ['pointerdown', 'mousedown', 'contextmenu', 'pointerup', 'mouseup', 'click']) {
+            target.addEventListener(type, event => {
+                events.push(event.type);
+                if (type === 'pointerdown' && cancelDown) event.preventDefault();
+                if (type === 'contextmenu') {
+                    details = event.isTrusted && event instanceof PointerEvent && event.cancelable
+                        && event.bubbles && event.composed && event.button === 2 && event.pointerType === 'mouse'
+                        && event.clientX === 10 && event.clientY === 10;
+                    if (!popover.matches(':popover-open')) popover.showPopover();
+                    event.preventDefault();
+                }
+            });
+        }
+        </script>
+    "#);
+    let button = rabbithole_engine::pointer::BUTTON_SECONDARY;
+    let down = engine.pointer_down(&mut page, 10.0, 10.0, button, Modifiers::default());
+    assert!(!down.prevented && down.context_menu_prevented);
+    assert_eq!(engine.pointer_up(&mut page, 10.0, 10.0, button, Modifiers::default()).action, ClickAction::None);
+    assert_eq!(eval(&engine, &mut page, "[events.join(','), details, popover.matches(':popover-open')].join('|')"),
+        "pointerdown,mousedown,contextmenu,pointerup,mouseup|true|true");
+
+    eval(&engine, &mut page, "events.length = 0; cancelDown = true");
+    let down = engine.pointer_down(&mut page, 10.0, 10.0, button, Modifiers::default());
+    assert!(down.prevented && down.context_menu_prevented);
+    assert_eq!(engine.pointer_up(&mut page, 10.0, 10.0, button, Modifiers::default()).action, ClickAction::None);
+    assert_eq!(eval(&engine, &mut page, "[events.join(','), popover.matches(':popover-open')].join('|')"),
+        "pointerdown,contextmenu,pointerup|true");
+}
+
+#[test]
 fn z_index_wins_over_tree_order() {
     let mut e = engine(false);
     let page = load(
