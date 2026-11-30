@@ -385,7 +385,11 @@ fn failed_snapshot_construction_uses_a_fallback_after_the_defining_script() {
     let (mut env, mut host) = setup("<x-before></x-before><script id=def></script><x-after></x-after>");
     host.set_current_script(env.doc.element_by_id("def"));
     let out = run(&mut env, &mut host, r#"
-        window.onerror = () => true;
+        const errors = [];
+        window.onerror = (message, source, line, column, error) => {
+            errors.push(error instanceof TypeError);
+            return true;
+        };
         class XBefore extends HTMLElement { constructor() { super(); return {}; } }
         class XAfter extends HTMLElement { constructor() { super(); return {}; } }
         customElements.define('x-before', XBefore);
@@ -394,8 +398,61 @@ fn failed_snapshot_construction_uses_a_fallback_after_the_defining_script() {
         const after = document.querySelector('x-after');
         console.log(before instanceof XBefore, before instanceof HTMLUnknownElement,
             after instanceof XAfter, after instanceof HTMLUnknownElement);
+        console.log(errors.join(','));
     "#);
-    assert_eq!(out, ["true false false true"]);
+    assert_eq!(out, ["true false false true", "true,true"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn window_onerror_receives_error_event_fields_and_cancels_on_true() {
+    let (mut env, mut host) = setup("<div id=target></div>");
+    let out = run(&mut env, &mut host, r#"
+        const error = new Error('sentinel');
+        let result = true;
+        window.onerror = function (...args) {
+            const [message, filename, line, column, thrown] = args;
+            console.log('handler', this === window, args.length, message, filename, line, column, thrown === error);
+            return result;
+        };
+        window.addEventListener('error', event => {
+            if (event instanceof ErrorEvent) console.log('listener', event.error === error);
+        });
+        reportError(error);
+        const init = { message: 'detail', filename: 'script.js', lineno: 10, colno: 20, error, cancelable: true };
+        const event = new ErrorEvent('error', init);
+        Object.defineProperty(event, 'message', { get() { throw new Error('shadowed property'); } });
+        console.log('cancelled', !window.dispatchEvent(event));
+        result = false;
+        console.log('allowed', window.dispatchEvent(new ErrorEvent('error', init)));
+
+        window.onerror = function (event) {
+            console.log('plain', arguments.length, event.type);
+            return false;
+        };
+        console.log('plain cancelled', !window.dispatchEvent(new Event('error', { cancelable: true })));
+        const target = document.getElementById('target');
+        target.onerror = function (event) {
+            console.log('element', arguments.length, event.error === error);
+            return false;
+        };
+        console.log('element cancelled', !target.dispatchEvent(new ErrorEvent('error', init)));
+    "#);
+    assert_eq!(out, [
+        "handler true 5 sentinel  0 0 true",
+        "listener true",
+        "handler true 5 detail script.js 10 20 true",
+        "listener true",
+        "cancelled true",
+        "handler true 5 detail script.js 10 20 true",
+        "listener true",
+        "allowed true",
+        "plain 1 error",
+        "plain cancelled true",
+        "element 1 true",
+        "element cancelled true",
+    ]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
 #[test]
