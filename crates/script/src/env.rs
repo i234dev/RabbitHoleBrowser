@@ -234,6 +234,14 @@ pub trait HostEnv {
         None
     }
     fn focus_node(&mut self, node: Option<NodeId>);
+    fn focused_context(&self) -> Option<u64> { None }
+    fn focus_is_in_descendant(&self) -> bool { false }
+    fn document_has_focus(&self, _frame: Option<u64>) -> bool {
+        self.has_browsing_context()
+    }
+    fn update_focus(&mut self, node: Option<NodeId>, _update: crate::focus::FocusUpdate) {
+        self.focus_node(node);
+    }
     /// Submit a form (build the request and navigate); `submitter` is the
     /// button used, if any.
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>);

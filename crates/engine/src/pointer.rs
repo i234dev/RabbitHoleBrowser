@@ -700,8 +700,16 @@ impl rabbithole_script::focus::FocusContext for FocusInput<'_> {
         crate::scripting::EngineEnv { engine: self.engine, page }.focused_node(None).unwrap_or(local)
     }
 
-    fn set_focused(&mut self, node: Option<NodeId>) {
-        self.outcome.relayout |= self.engine.set_focus(self.page, node);
+    fn focused_context(&mut self) -> Option<u64> {
+        Some(self.engine.frames.borrow().focused_context(self.page.frame_id))
+    }
+
+    fn focus_is_in_descendant(&mut self) -> bool {
+        self.engine.frames.borrow().focus_is_in_descendant(self.page.frame_id)
+    }
+
+    fn set_focused(&mut self, node: Option<NodeId>, update: rabbithole_script::focus::FocusUpdate) {
+        self.outcome.relayout |= self.engine.set_focus_with_update(self.page, node, update);
         if let Some(host) = self.page.script.host.as_mut() {
             host.set_focused(node);
         }

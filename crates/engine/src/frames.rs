@@ -420,16 +420,11 @@ pub(crate) struct StorageNotice {
 struct FrameEntry {
     parent: Option<u64>,
     owner: Option<NodeId>,
+    local_focus: Option<NodeId>,
     children: Vec<u64>,
     url: String,
     /// `name` attribute of the hosting iframe (named frame access).
     name: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-struct FrameFocus {
-    frame: u64,
-    node: Option<NodeId>,
 }
 
 #[derive(Clone)]
@@ -453,8 +448,8 @@ impl From<PendingNavigation> for FrameNavigation {
 #[derive(Default)]
 pub struct FrameRegistry {
     entries: HashMap<u64, FrameEntry>,
-    /// The focused browsing context and its local node, keyed by top-level context.
-    focused: HashMap<u64, FrameFocus>,
+    /// The selected browsing context, keyed by top-level context.
+    focused: HashMap<u64, u64>,
     pub(crate) outbox: Vec<FrameMessage>,
     pub(crate) navigations: Vec<(u64, FrameNavigation)>,
     pub(crate) storage: Vec<StorageNotice>,
@@ -478,37 +473,57 @@ impl FrameRegistry {
         None
     }
 
-    /// A frame in the focus chain exposes its next child owner, or its
-    /// local focus at the end of the chain. An inactive child has no focus.
-    pub(crate) fn focused_node(&self, frame: u64) -> Option<Option<NodeId>> {
+    pub(crate) fn focused_context(&self, frame: u64) -> u64 {
         let root = self.focus_root(frame);
-        let Some(focus) = self.focused.get(&root) else {
-            return (frame != root).then_some(None);
-        };
-        Some(if focus.frame == frame {
-            focus.node
-        } else {
-            self.child_towards(frame, focus.frame).and_then(|child| self.entries.get(&child)?.owner)
-        })
+        self.focused.get(&root).copied().unwrap_or(root)
     }
 
-    pub(crate) fn record_focus(&mut self, frame: u64, node: Option<NodeId>) {
-        if !self.entries.contains_key(&frame) {
-            return;
-        }
+    pub(crate) fn focus_is_in_descendant(&self, frame: u64) -> bool {
+        self.child_towards(frame, self.focused_context(frame)).is_some()
+    }
+
+    pub(crate) fn document_has_focus(&self, frame: u64) -> bool {
+        let selected = self.focused_context(frame);
+        frame == selected || self.child_towards(frame, selected).is_some()
+    }
+
+    /// An ancestor exposes the iframe leading to the selected context.
+    /// Each document can also have its own focused element.
+    pub(crate) fn focused_node(&self, frame: u64) -> Option<Option<NodeId>> {
         let root = self.focus_root(frame);
-        let current = self.focused.get(&root).map_or(root, |focus| focus.frame);
-        // Clearing the focused element leaves its browsing context focused.
-        // A blur in a different branch cannot take focus from that context.
-        if node.is_some() || frame == current || self.child_towards(frame, current).is_some() {
-            self.focused.insert(root, FrameFocus { frame, node });
+        let Some(&selected) = self.focused.get(&root) else {
+            return (frame != root).then_some(None);
+        };
+        let local = self.entries.get(&frame)?.local_focus;
+        let owner = self.child_towards(frame, selected).and_then(|child| self.entries.get(&child)?.owner);
+        Some(owner.or(local))
+    }
+
+    pub(crate) fn update_focus(&mut self, frame: u64, node: Option<NodeId>, update: rabbithole_script::focus::FocusUpdate) {
+        use rabbithole_script::focus::FocusUpdate;
+
+        let root = self.focus_root(frame);
+        let selected = self.focused.get(&root).copied().unwrap_or(root);
+        let activate = match update {
+            FocusUpdate::ClearElement => frame == selected || self.child_towards(frame, selected).is_some(),
+            FocusUpdate::ActivateContext => true,
+            FocusUpdate::KeepContext => false,
+        };
+        let Some(entry) = self.entries.get_mut(&frame) else { return };
+        entry.local_focus = node;
+        if activate {
+            if selected != frame {
+                if let Some(previous) = self.entries.get_mut(&selected) {
+                    previous.local_focus = None;
+                }
+            }
+            self.focused.insert(root, frame);
         }
     }
 
     fn reset_document_focus(&mut self, frame: u64) {
-        let root = self.focus_root(frame);
-        if let Some(focus) = self.focused.get_mut(&root).filter(|focus| focus.frame == frame) {
-            focus.node = None;
+        if let Some(entry) = self.entries.get_mut(&frame) {
+            entry.local_focus = None;
         }
     }
 
@@ -541,10 +556,11 @@ impl FrameRegistry {
     fn remove_tree(&mut self, id: u64) {
         if !self.focused.is_empty() {
             let root = self.focus_root(id);
-            if let Some(focus) = self.focused.get(&root).copied() {
-                if focus.frame == id || self.child_towards(id, focus.frame).is_some() {
+            if let Some(selected) = self.focused.get(&root).copied() {
+                if selected == id || self.child_towards(id, selected).is_some() {
                     if let Some(parent) = self.parent(id) {
-                        self.focused.insert(root, FrameFocus { frame: parent, node: None });
+                        self.reset_document_focus(parent);
+                        self.focused.insert(root, parent);
                     } else {
                         self.focused.remove(&root);
                     }
@@ -624,12 +640,21 @@ impl Engine {
         self.frames.borrow().focused_node(page.frame_id).unwrap_or(page.state.focused)
     }
 
+    fn active_focus_node(&self, page: &Page) -> Option<NodeId> {
+        if self.frames.borrow().document_has_focus(page.frame_id) {
+            self.focused_node(page)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn sync_page_focus(&self, page: &mut Page) -> Option<NodeId> {
-        let focused = self.focused_node(page).filter(|&node| page.doc.is_connected(node));
+        let focused = self.active_focus_node(page).filter(|&node| page.doc.is_connected(node));
         if self.update_page_focus(page, focused) {
             page.script.dom_dirty |= page.has_dynamic_rules;
+            let local = self.focused_node(page);
             if let Some(host) = page.script.host.as_mut() {
-                host.set_focused(focused);
+                host.set_focused(local);
             }
         }
         focused
@@ -2008,7 +2033,7 @@ impl Engine {
     }
 
     pub fn frame_key_event_with_paste(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> Option<ScriptOutcome> {
-        let node = self.focused_node(page).filter(|&node| page.doc.is_connected(node))?;
+        let node = self.active_focus_node(page).filter(|&node| page.doc.is_connected(node))?;
         let i = Self::child_index(page, node)?;
         page.frames.children[i].page.as_ref()?;
         let mut o = self.with_child(page, i, |child| match self.frame_key_event_with_paste(child, key, code, pressed, m, paste) {

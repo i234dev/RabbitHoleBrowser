@@ -1691,6 +1691,46 @@ fn shared_frame_focus_reentry_resumes_the_original_listener_without_stale_focusi
 }
 
 #[test]
+fn shared_frame_can_finish_local_focus_after_blur_redirects_the_active_context() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, r#"
+        <button id=parentButton>Parent</button>
+        <iframe id=first srcdoc="<button id='a'>A</button><button id='b'>B</button>"></iframe>
+        <iframe id=second srcdoc="<button id='c'>C</button>"></iframe>
+    "#);
+    let trace = eval(&e, &mut page, r#"
+        const p = document.getElementById('parentButton');
+        const first = document.getElementById('first'), second = document.getElementById('second');
+        const d = first.contentDocument, sibling = second.contentDocument;
+        const a = d.getElementById('a'), b = d.getElementById('b'), c = sibling.getElementById('c');
+        const active = doc => doc.activeElement.id || doc.activeElement.localName;
+        const snapshot = () => [document, d, sibling].map(doc => active(doc) + ':' + doc.hasFocus()).join('|');
+        const events = [];
+        a.focus();
+        for (const n of [p, first, a, b]) {
+            for (const type of ['focus', 'focusin', 'blur', 'focusout']) {
+                n.addEventListener(type, ev => events.push(
+                    [n.id, type, ev.relatedTarget?.id || '-', active(document), active(d)].join(':')));
+            }
+        }
+        a.addEventListener('blur', () => p.focus(), {once: true});
+        b.focus();
+        events.join('|') + ';' + snapshot() + ':' + b.matches(':focus');
+    "#);
+    assert_eq!(trace, concat!(
+        "a:blur:b:first:body|parentButton:focus:-:parentButton:body|",
+        "parentButton:focusin:-:parentButton:body|a:focusout:b:parentButton:body|",
+        "b:focus:a:parentButton:b|b:focusin:a:parentButton:b;",
+        "parentButton:true|b:false|body:false:false"
+    ));
+    assert_eq!(eval(&e, &mut page, "const count = events.length; b.focus(); [events.length === count, snapshot()].join('|')"),
+        "true|parentButton:true|b:false|body:false");
+    assert_eq!(eval(&e, &mut page, "c.focus(); snapshot()"), "second:true|b:false|c:true");
+    assert_eq!(eval(&e, &mut page, "b.blur(); snapshot()"), "first:true|body:true|body:false");
+}
+
+#[test]
 fn programmatic_child_focus_updates_the_parent_chain_synchronously() {
     let first = r#"
         <button id="a">A</button><button id="b">B</button>

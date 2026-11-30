@@ -569,7 +569,18 @@ fn d_adopt_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
     Ok(arg(args, 0))
 }
 
-fn d_has_focus(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn d_has_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let doc = this_doc(realm, &this)?;
+    if doc == 0 {
+        return Ok(Value::Bool(with_env(|env| env.document_has_focus(None))));
+    }
+    let focused = crate::host::frame_id_of(doc).is_some_and(|frame| {
+        with_env(|env| env.document_has_focus(Some(frame)))
+    });
+    Ok(Value::Bool(focused))
+}
+
+fn implementation_has_feature(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Bool(true))
 }
 
@@ -786,7 +797,7 @@ fn d_implementation(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
     let o = realm.new_object();
     realm.define_method(o, "createHTMLDocument", 1, impl_create_html_document);
     realm.define_method(o, "createDocument", 3, impl_create_html_document);
-    realm.define_method(o, "hasFeature", 2, d_has_focus);
+    realm.define_method(o, "hasFeature", 2, implementation_has_feature);
     realm.define_method(o, "createDocumentType", 3, impl_null);
     Ok(Value::Object(o))
 }

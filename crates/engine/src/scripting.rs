@@ -1306,7 +1306,12 @@ impl HostEnv for EngineEnv<'_> {
             &self.page.state
         };
         // History is private. Script selector APIs always see links as unvisited.
-        let focused = self.engine.frames.borrow().focused_node(frame_id).unwrap_or(state.focused);
+        let registry = self.engine.frames.borrow();
+        let focused = if registry.document_has_focus(frame_id) {
+            registry.focused_node(frame_id).unwrap_or(state.focused)
+        } else {
+            None
+        };
         rabbithole_css::MatchState {
             focused, focus_visible: state.focus_visible && state.focused == focused, active: state.active,
             hovered: state.hovered, target_id: state.target_id.clone(), ..Default::default()
@@ -1323,8 +1328,30 @@ impl HostEnv for EngineEnv<'_> {
         })
     }
 
+    fn focused_context(&self) -> Option<u64> {
+        Some(self.engine.frames.borrow().focused_context(self.page.frame_id))
+    }
+
+    fn focus_is_in_descendant(&self) -> bool {
+        self.engine.frames.borrow().focus_is_in_descendant(self.page.frame_id)
+    }
+
+    fn document_has_focus(&self, frame: Option<u64>) -> bool {
+        self.engine.frames.borrow().document_has_focus(frame.unwrap_or(self.page.frame_id))
+    }
+
     fn focus_node(&mut self, node: Option<NodeId>) {
-        self.engine.frames.borrow_mut().record_focus(self.page.frame_id, node);
+        use rabbithole_script::focus::FocusUpdate;
+        let update = if node.is_some() { FocusUpdate::ActivateContext } else { FocusUpdate::ClearElement };
+        self.update_focus(node, update);
+    }
+
+    fn update_focus(&mut self, node: Option<NodeId>, update: rabbithole_script::focus::FocusUpdate) {
+        let node = {
+            let mut registry = self.engine.frames.borrow_mut();
+            registry.update_focus(self.page.frame_id, node, update);
+            if registry.document_has_focus(self.page.frame_id) { node } else { None }
+        };
         if self.page.state.focused != node {
             self.page.doc.break_edit_group();
             self.page.pointer.sequential_focus_start = None;
