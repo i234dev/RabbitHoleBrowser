@@ -267,6 +267,7 @@
       cancel() { endLiveBody(response, state); },
     });
   }
+  const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
   async function drain(stream, signal) {
     const reader = stream.getReader();
     const abort = () => reader.cancel(signal.reason).catch(() => {});
@@ -281,17 +282,17 @@
         const { done, value } = await reader.read();
         if (signal?.aborted) throw signal.reason;
         if (done) break;
-        let u8;
-        if (typeof value === 'string') u8 = new TextEncoder().encode(value);
-        else if (value instanceof ArrayBuffer) u8 = new Uint8Array(value);
-        else if (ArrayBuffer.isView(value)) u8 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        else throw new TypeError('Failed to read the body: the stream yielded a chunk that is not a BufferSource');
-        parts.push(u8);
-        n += u8.length;
+        if (typedArrayName.call(value) !== 'Uint8Array') {
+          throw new TypeError('Failed to read the body: the stream yielded a chunk that is not a Uint8Array');
+        }
+        const bytes = new Uint8Array(value);
+        parts.push(bytes);
+        n += bytes.length;
       }
     } finally {
       if (signal) signal.removeEventListener('abort', abort);
     }
+    if (parts.length === 1) return parts[0];
     const out = new Uint8Array(n);
     let o = 0;
     for (const p of parts) { out.set(p, o); o += p.length; }

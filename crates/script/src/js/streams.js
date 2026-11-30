@@ -86,6 +86,7 @@
       const { preventClose, preventAbort, preventCancel, signal } = options || {};
       const reader = this.getReader();
       const writer = dest.getWriter();
+      this[S].disturbed = true;
       return new Promise((resolve, reject) => {
         let done = false;
         const finish = (err, isErr) => {
