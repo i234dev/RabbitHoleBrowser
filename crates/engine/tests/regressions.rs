@@ -49,6 +49,23 @@ fn center(page: &Page, id: &str) -> (f32, f32) {
 const BLUE: Color = Color { r: 0, g: 0, b: 255, a: 255 };
 const GREEN: Color = Color { r: 0, g: 128, b: 0, a: 255 };
 
+#[test]
+fn grid_items_paint_atomically_when_inline_content_overflows_into_a_later_area() {
+    let mut engine = engine(false);
+    let page = load(&mut engine, r#"
+        <style>
+            .grid { display: grid; grid-template: 20px / 20px 20px }
+            .grid > div { min-width: 0 }
+            .box { display: inline-block; vertical-align: top; width: 40px; height: 20px; background: blue }
+            .last { background: yellow }
+        </style>
+        <div class=grid><div><span class=box></span></div><div class=last></div></div>
+    "#);
+    let frame = engine.snapshot(&page);
+    assert_eq!(frame.crop(10, 5, 1, 1).rgba, [0, 0, 255, 255]);
+    assert_eq!(frame.crop(25, 5, 1, 1).rgba, [255, 255, 0, 255]);
+}
+
 /// Clicking a text field must not paint every ancestor with the `:focus`
 /// style: `:focus` and `:focus-visible` match the focused element only,
 /// `:focus-within` its ancestors.
