@@ -144,8 +144,9 @@ impl RuleIndex {
     fn add_functions(&mut self, functions: Vec<&std::sync::Arc<FunctionRule>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize) {
         for function in functions {
             let rank = function.layer.as_ref().and_then(|l| layers.get(&layer_key(l, sheet)).copied()).unwrap_or(u32::MAX);
-            if self.functions.get(&function.name).is_none_or(|(current, _)| rank >= *current) {
-                self.functions.insert(function.name.clone(), (rank, function.clone()));
+            let name = &function.signature.name;
+            if self.functions.get(name).is_none_or(|(current, _)| rank >= *current) {
+                self.functions.insert(name.clone(), (rank, function.clone()));
             }
         }
     }
@@ -2012,14 +2013,14 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                     .position(|t| *t == Token::Comma)
                     .map(|p| rest[p + 1..].to_vec());
                 let variable = match evaluation {
-                    Some(evaluate) => evaluate.variable(&name, vars).map(|(v, scope)| (v, Some(scope))),
-                    None => vars.get(&name).map(|v| (v, None)),
+                    Some(evaluate) => evaluate.variable(&name, vars, depth),
+                    None => match vars.get(&name) {
+                        Some(value) => Some(substitute_value(value, vars, depth + 1, None)?),
+                        None => None,
+                    },
                 };
                 match variable {
-                    Some((v, scope)) => {
-                        let sub = substitute_value(v, vars, depth + 1, scope)?;
-                        out.extend(sub);
-                    }
+                    Some(value) => out.extend(value),
                     None => match fallback {
                         Some(fb) => {
                             let sub = substitute_value(&fb, vars, depth + 1, evaluation)?;
@@ -2030,13 +2031,9 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 }
             }
             Token::Function(name) if evaluation.is_some() && name.starts_with("--") => {
-                let args = &value[i + 1..];
-                let end = args.iter().position(|t| *t != Token::Whitespace)?;
-                if args[end] != Token::CloseParen {
-                    return None;
-                }
-                out.extend(evaluation?.call(name, vars, depth)?);
-                i += 2 + end;
+                let (args, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
+                out.extend(evaluation?.call(name, args, vars, depth)?);
+                i = value.len() - rest.len();
             }
             t => {
                 out.push(t.clone());

@@ -2,6 +2,7 @@
 //! with `@media` evaluation and `@import` discovery.
 
 pub mod container;
+pub mod function;
 pub mod position_try;
 pub mod selector;
 pub mod supports;
@@ -128,11 +129,10 @@ pub enum Rule {
     },
 }
 
-/// A tree-scoped CSS custom function. Parameterless functions with no
-/// explicit return type can currently be evaluated.
+/// A tree-scoped CSS custom function with its parsed declaration signature.
 #[derive(Debug, Clone)]
 pub struct FunctionRule {
-    pub name: String,
+    pub signature: function::Signature,
     pub layer: Option<std::sync::Arc<str>>,
     pub body: Vec<FunctionStatement>,
 }
@@ -683,12 +683,9 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 "function" if parent.is_none() => {
-                                    let mut tokens = prelude.iter().filter(|t| **t != Token::Whitespace);
-                                    if let (Some(Token::Function(name)), Some(Token::CloseParen), None) = (tokens.next(), tokens.next(), tokens.next()) {
-                                        if name.len() > 2 && name.starts_with("--") {
-                                            let body = self.subparser(inner).parse_function_body(0);
-                                            rules.push(Rule::Function(std::sync::Arc::new(FunctionRule { name: name.clone(), layer: None, body })));
-                                        }
+                                    if let Some(signature) = function::Signature::parse(prelude) {
+                                        let body = self.subparser(inner).parse_function_body(0);
+                                        rules.push(Rule::Function(std::sync::Arc::new(FunctionRule { signature, layer: None, body })));
                                     }
                                 }
                                 "color-profile" if parent.is_none() => {
