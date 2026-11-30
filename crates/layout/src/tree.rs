@@ -679,6 +679,15 @@ impl LayoutBox {
         }
     }
 
+    /// Borders with their own shape, image, or fragment geometry cannot
+    /// be painted as straight grid edges.
+    pub(crate) fn has_straight_table_border(&self) -> bool {
+        self.style.border_image.is_none()
+            && self.style.border_shape.is_none()
+            && self.style.corner_shape.iter().all(|corner| *corner == rabbithole_style::CornerShape::Round)
+            && self.col_pieces.is_none()
+    }
+
     pub(crate) fn clips_collapsed_table_cell(&self) -> bool {
         self.table_tracks_collapsed && self.kind == BoxKind::TableCell
     }
