@@ -462,7 +462,6 @@ impl ScriptHost {
             ran_scripts: HashSet::default(),
             inline_handlers: HashMap::default(),
             observers: Vec::new(),
-            suppress_child_list: false,
             selection_changes: Vec::new(),
             frames_pending_setup: Vec::new(),
             file_input_values: HashMap::default(),

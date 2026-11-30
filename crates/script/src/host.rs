@@ -158,7 +158,6 @@ pub struct HostState {
     pub observers: Vec<ObserverReg>,
     /// childList records are not queued (DOM "suppress observers flag":
     /// the caller queues one record for a compound mutation).
-    pub suppress_child_list: bool,
     /// Text controls whose selection changed: `selectionchange` is queued
     /// for them (once per control until it fires).
     pub selection_changes: Vec<NodeRef>,

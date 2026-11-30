@@ -575,7 +575,7 @@ fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeR
         }
     }
     let mut st = st.borrow_mut();
-    if st.observers.is_empty() || st.suppress_child_list || (added.is_empty() && removed.is_empty()) {
+    if st.observers.is_empty() || (added.is_empty() && removed.is_empty()) {
         return;
     }
     let mut hits: Vec<ObjectId> = Vec::new();
@@ -681,28 +681,50 @@ pub(crate) fn record_character_data(realm: &mut Realm, target: NodeRef, old: Opt
 
 /// Insert `child` (or a fragment's children) into `parent` before `before`.
 pub(crate) fn insert_node(realm: &mut Realm, parent: NodeRef, child: NodeRef, before: Option<NodeId>) -> JsResult<()> {
-    insert_node_checked(realm, parent, child, before, true)
+    insert_node_checked(realm, parent, child, before, Insertion::PreInsert)
 }
 
-/// `insert_node`; `validate` runs the pre-insertion checks (callers that
-/// already ran the "replace" checks pass false).
-pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: NodeRef, before: Option<NodeId>, validate: bool) -> JsResult<()> {
-    if validate {
+enum Insertion {
+    PreInsert,
+    Replace,
+    ReplaceAll(Vec<NodeRef>),
+}
+
+fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: NodeRef, before: Option<NodeId>, insertion: Insertion) -> JsResult<()> {
+    if matches!(insertion, Insertion::PreInsert) {
         ensure_insert_validity(realm, parent, child, before, false)?;
     }
-    let child = adopt(realm, child, parent.doc);
     let inserted: Vec<NodeRef> = if is_fragment(child) {
-        let kids = children_of(child);
+        // Replace explicitly adopts its replacement before insertion.
+        let child = if matches!(insertion, Insertion::Replace) {
+            adopt(realm, child, parent.doc)
+        } else {
+            child
+        };
+        let mut kids = children_of(child);
+        with_doc(child.doc, |doc| {
+            for k in &kids {
+                doc.detach(k.node);
+            }
+        });
+        if !kids.is_empty() && !state().borrow().observers.is_empty() {
+            // The source mutation precedes adoption so its node identities
+            // follow the children into the destination document.
+            record_child_list(realm, child, Vec::new(), kids.clone());
+        }
+        if child.doc != parent.doc {
+            for k in &mut kids {
+                *k = adopt(realm, *k, parent.doc);
+            }
+        }
         with_doc(parent.doc, |doc| {
             for k in &kids {
                 doc.insert_before(parent.node, k.node, before);
             }
         });
-        if !kids.is_empty() && !state().borrow().observers.is_empty() {
-            record_child_list(realm, child, Vec::new(), kids.clone());
-        }
         kids
     } else {
+        let child = adopt(realm, child, parent.doc);
         let old_parent = with_doc(parent.doc, |doc| doc.parent(child.node));
         let old_siblings = old_parent.and_then(|_| siblings_for_record(child));
         with_doc(parent.doc, |doc| doc.insert_before(parent.node, child.node, before));
@@ -711,7 +733,11 @@ pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: Nod
         }
         vec![child]
     };
-    record_child_list(realm, parent, inserted.clone(), Vec::new());
+    if let Insertion::ReplaceAll(removed) = insertion {
+        record_child_list_at(realm, parent, inserted.clone(), removed, Some((None, None)));
+    } else {
+        record_child_list(realm, parent, inserted.clone(), Vec::new());
+    }
     if with_doc(parent.doc, |doc| doc.has_pending_details_toggles()) {
         crate::element::queue_pending_details_toggles(realm, parent.doc);
     }
@@ -1578,7 +1604,7 @@ pub(crate) fn replace_child(realm: &mut Realm, parent: NodeRef, new: NodeRef, ol
         nx => nx,
     });
     remove_node(realm, old);
-    insert_node_checked(realm, parent, new, next, false)
+    insert_node_checked(realm, parent, new, next, Insertion::Replace)
 }
 
 fn n_remove(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1693,7 +1719,7 @@ fn n_replace_with(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
         }
         remove_node(realm, n);
         if let Some(node) = node {
-            insert_node_checked(realm, parent, node, next, false)?;
+            insert_node_checked(realm, parent, node, next, Insertion::Replace)?;
         }
     } else if let Some(node) = node {
         insert_node(realm, parent, node, next)?;
@@ -1721,20 +1747,16 @@ fn n_replace_children(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     // removed separately).
     let old = children_of(n);
     with_doc(n.doc, |doc| doc.clear_children(n.node));
-    let mut added = Vec::new();
     if let Some(node) = node {
         if with_doc(node.doc, |doc| doc.parent(node.node)).is_some() && !is_fragment(node) {
             remove_node(realm, node);
         }
-        added = if is_fragment(node) { children_of(node) } else { vec![node] };
-        state().borrow_mut().suppress_child_list = true;
-        let r = insert_node_checked(realm, n, node, None, false);
-        state().borrow_mut().suppress_child_list = false;
-        r?;
-    }
-    record_child_list_at(realm, n, added, old, Some((None, None)));
-    if n.doc == 0 {
-        mark_dirty();
+        insert_node_checked(realm, n, node, None, Insertion::ReplaceAll(old))?;
+    } else {
+        record_child_list_at(realm, n, Vec::new(), old, Some((None, None)));
+        if n.doc == 0 {
+            mark_dirty();
+        }
     }
     Ok(Value::Undefined)
 }
