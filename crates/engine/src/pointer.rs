@@ -239,18 +239,70 @@ struct FocusCandidate {
     enter_scope: bool,
 }
 
+#[derive(Default)]
+struct PopoverFocusScopes {
+    parents: std::collections::HashMap<NodeId, NodeId>,
+    children: std::collections::HashMap<NodeId, Vec<NodeId>>,
+}
+
+impl PopoverFocusScopes {
+    fn new(doc: &Document) -> Self {
+        let mut scopes = Self::default();
+        for &popover in &doc.top_layer {
+            let Some(source) = doc.popover_invoker(popover) else { continue };
+            if !doc.is_connected(source) || doc.is_inert(source) { continue; }
+            // An unassigned source cannot participate in focus navigation.
+            // Reject a link if it would make a popover its own ancestor.
+            let chain = std::iter::successors(Some(source), |&node| scopes.parent(doc, node));
+            if !chain.take_while(|&node| node != popover).any(|node| node == Document::ROOT) {
+                continue;
+            }
+            scopes.parents.insert(popover, source);
+            scopes.children.entry(source).or_default().push(popover);
+        }
+        if scopes.children.values().any(|children| children.len() > 1) {
+            let order: std::collections::HashMap<_, _> = doc.shadow_including_descendants(Document::ROOT)
+                .into_iter().enumerate().map(|(index, node)| (node, index)).collect();
+            for children in scopes.children.values_mut() {
+                children.sort_by_key(|node| order.get(node).copied().unwrap_or(usize::MAX));
+            }
+        }
+        scopes
+    }
+
+    fn parent(&self, doc: &Document, node: NodeId) -> Option<NodeId> {
+        self.parents.get(&node).copied().or_else(|| doc.flat_parent(node))
+    }
+
+    fn flat_children(&self, doc: &Document, node: NodeId) -> Vec<NodeId> {
+        let mut children = doc.flat_children(node);
+        if !self.parents.is_empty() {
+            children.retain(|node| !self.parents.contains_key(node));
+        }
+        children
+    }
+
+    fn popovers(&self, source: NodeId) -> &[NodeId] {
+        self.children.get(&source).map_or(&[], Vec::as_slice)
+    }
+}
+
 impl Page {
     /// Local sequential-focus candidates, with positive tabindex values first.
     /// Hidden and inert subtrees do not enter the keyboard navigation order.
     pub fn sequential_focus_order(&self) -> Vec<NodeId> {
-        if self.doc.shadow_roots.is_empty() && !self.styles.any_reading_flow {
+        self.sequential_focus_order_with(&PopoverFocusScopes::new(&self.doc))
+    }
+
+    fn sequential_focus_order_with(&self, popovers: &PopoverFocusScopes) -> Vec<NodeId> {
+        if popovers.parents.is_empty() && self.doc.shadow_roots.is_empty() && !self.styles.any_reading_flow {
             let mut candidates: Vec<_> = self.doc.descendants(Document::ROOT)
                 .filter_map(|node| self.sequential_tab_index(node).map(|index| (focus_rank(index), node))).collect();
             candidates.sort_by_key(|&(rank, _)| rank);
             return candidates.into_iter().map(|(_, node)| node).collect();
         }
 
-        self.sequential_focus_scope(Document::ROOT)
+        self.sequential_focus_scope(Document::ROOT, popovers)
     }
 
     fn reading_flow(&self, node: NodeId) -> Option<ReadingFlow> {
@@ -264,44 +316,48 @@ impl Page {
 
     // Ordinary tabindex ranking is local to each focus scope. A reading
     // flow container orders whole item scopes, each with its own local rank.
-    fn local_focus_scope(&self, owner: NodeId) -> Vec<FocusCandidate> {
+    fn local_focus_scope(&self, owner: NodeId, popovers: &PopoverFocusScopes) -> Vec<FocusCandidate> {
         if let Some(flow) = self.reading_flow(owner) {
-            return self.reading_flow_scope(owner, flow);
+            return self.reading_flow_scope(owner, flow, popovers);
         }
+        self.local_focus_candidates(popovers.flat_children(&self.doc, owner), popovers)
+    }
+
+    fn local_focus_candidates(&self, mut walk: Vec<NodeId>, popovers: &PopoverFocusScopes) -> Vec<FocusCandidate> {
         let doc = &self.doc;
-        let mut walk = doc.flat_children(owner);
         walk.reverse();
         let mut candidates = Vec::new();
         while let Some(node) = walk.pop() {
             let scope = self.focus_scope_owner(node);
             let focusable = self.sequential_tab_index(node).is_some();
             let index = doc.explicit_tab_index(node).unwrap_or(0);
-            if scope {
+            if scope || !popovers.popovers(node).is_empty() {
                 if index >= 0 {
                     candidates.push(FocusCandidate {
                         rank: focus_rank(index),
                         node,
                         include: focusable && !shadow_delegates_focus(doc, node),
-                        enter_scope: true,
+                        enter_scope: scope,
                     });
                 }
-            } else {
-                if focusable {
-                    candidates.push(FocusCandidate { rank: focus_rank(index), node, include: true, enter_scope: false });
-                }
-                walk.extend(doc.flat_children(node).into_iter().rev());
+            } else if focusable {
+                candidates.push(FocusCandidate { rank: focus_rank(index), node, include: true, enter_scope: false });
+            }
+            if !scope {
+                walk.extend(popovers.flat_children(doc, node).into_iter().rev());
             }
         }
         candidates.sort_by_key(|candidate| candidate.rank);
         candidates
     }
 
-    fn reading_flow_scope(&self, owner: NodeId, flow: ReadingFlow) -> Vec<FocusCandidate> {
+    fn reading_flow_scope(&self, owner: NodeId, flow: ReadingFlow, popovers: &PopoverFocusScopes) -> Vec<FocusCandidate> {
         let doc = &self.doc;
         let mut walk = doc.flat_child_elements(owner);
         walk.reverse();
         let mut items = Vec::new();
         while let Some(node) = walk.pop() {
+            if popovers.parents.contains_key(&node) { continue; }
             let Some(style) = self.styles.get(node) else { continue };
             if style.display == Display::None {
                 continue;
@@ -331,16 +387,16 @@ impl Page {
                 if !seen_wrappers.insert(wrapper) {
                     break;
                 }
-                if doc.explicit_tab_index(wrapper).is_some_and(|index| index >= 0)
+                let include = doc.explicit_tab_index(wrapper).is_some_and(|index| index >= 0)
                     && self.styles.get(wrapper).is_some_and(|style| style.visibility == Visibility::Visible)
-                    && !doc.is_inert(wrapper) && !shadow_delegates_focus(doc, wrapper)
-                {
-                    contents.push(wrapper);
+                    && !doc.is_inert(wrapper) && !shadow_delegates_focus(doc, wrapper);
+                if include || !popovers.popovers(wrapper).is_empty() {
+                    contents.push((wrapper, include));
                 }
                 ancestor = doc.flat_parent(wrapper).filter(|&node| node != owner);
             }
-            for wrapper in contents.into_iter().rev() {
-                candidates.push(FocusCandidate { rank: focus_rank(0), node: wrapper, include: true, enter_scope: false });
+            for (wrapper, include) in contents.into_iter().rev() {
+                candidates.push(FocusCandidate { rank: focus_rank(0), node: wrapper, include, enter_scope: false });
             }
             candidates.push(FocusCandidate {
                 rank: focus_rank(0),
@@ -352,16 +408,20 @@ impl Page {
         candidates
     }
 
-    fn sequential_focus_scope(&self, owner: NodeId) -> Vec<NodeId> {
-        let mut pending = self.local_focus_scope(owner);
+    fn sequential_focus_scope(&self, owner: NodeId, popovers: &PopoverFocusScopes) -> Vec<NodeId> {
+        let mut pending = self.local_focus_scope(owner, popovers);
         pending.reverse();
+        pending.extend(self.local_focus_candidates(popovers.popovers(owner).to_vec(), popovers).into_iter().rev());
         let mut candidates = Vec::new();
         while let Some(FocusCandidate { node, include, enter_scope, .. }) = pending.pop() {
             if include {
                 candidates.push(node);
             }
             if enter_scope {
-                pending.extend(self.local_focus_scope(node).into_iter().rev());
+                pending.extend(self.local_focus_scope(node, popovers).into_iter().rev());
+            }
+            if !popovers.popovers(node).is_empty() && self.doc.explicit_tab_index(node).unwrap_or(0) >= 0 {
+                pending.extend(self.local_focus_candidates(popovers.popovers(node).to_vec(), popovers).into_iter().rev());
             }
         }
         candidates
@@ -372,10 +432,11 @@ impl Page {
         let current = current.or_else(|| self.pointer.sequential_focus_start.filter(|&node| {
             node < self.doc.node_count() && self.doc.is_connected(node)
         }));
-        let candidates = self.sequential_focus_order();
+        let popovers = PopoverFocusScopes::new(&self.doc);
+        let candidates = self.sequential_focus_order_with(&popovers);
         let position = current.and_then(|node| candidates.iter().position(|&n| n == node));
         if position.is_none() {
-            if let Some(next) = current.and_then(|node| self.focus_after_dom_position(node, forward)) {
+            if let Some(next) = current.and_then(|node| self.focus_after_dom_position(node, forward, &popovers)) {
                 return Some(next);
             }
         }
@@ -394,36 +455,29 @@ impl Page {
     /// A script can focus an area omitted from the sequential order. Use
     /// tree order from that area, finishing its current focus scopes before
     /// leaving them. An unrelated scope with negative tabindex stays closed.
-    fn focus_after_dom_position(&self, current: NodeId, forward: bool) -> Option<NodeId> {
+    fn focus_after_dom_position(&self, current: NodeId, forward: bool, popovers: &PopoverFocusScopes) -> Option<NodeId> {
         let doc = &self.doc;
         if current >= doc.node_count() {
             return None;
         }
-        let mut current_scopes = Vec::new();
-        let mut ancestor = Some(current);
-        while let Some(node) = ancestor {
-            if self.focus_scope_owner(node) {
-                current_scopes.push(node);
-            }
-            ancestor = doc.flat_parent(node);
-        }
+        let current_ancestors: Vec<_> = std::iter::successors(Some(current), |&node| popovers.parent(doc, node)).collect();
         let mut walk = vec![Document::ROOT];
         let mut found = false;
         let mut previous = None;
         while let Some(node) = walk.pop() {
             let focusable = || self.sequential_tab_index(node).is_some() && !shadow_delegates_focus(doc, node);
-            if self.focus_scope_owner(node) && !current_scopes.contains(&node) {
+            if self.focus_scope_owner(node) && !current_ancestors.contains(&node) {
                 if doc.explicit_tab_index(node).is_some_and(|index| index < 0) || forward && !found {
                     continue;
                 }
                 // Enter a different scope through its ordinary sequential end.
                 let owner = focusable().then_some(node);
                 if forward {
-                    if let Some(first) = owner.or_else(|| self.sequential_focus_scope(node).first().copied()) {
+                    if let Some(first) = owner.or_else(|| self.sequential_focus_scope(node, popovers).first().copied()) {
                         return Some(first);
                     }
                 } else {
-                    previous = self.sequential_focus_scope(node).last().copied().or(owner).or(previous);
+                    previous = self.sequential_focus_scope(node, popovers).last().copied().or(owner).or(previous);
                 }
                 continue;
             }
@@ -438,7 +492,10 @@ impl Page {
                 }
                 previous = Some(node);
             }
-            walk.extend(doc.flat_children(node).into_iter().rev());
+            walk.extend(popovers.flat_children(doc, node).into_iter().rev());
+            if doc.explicit_tab_index(node).unwrap_or(0) >= 0 || current_ancestors.contains(&node) {
+                walk.extend(popovers.popovers(node).iter().rev().copied());
+            }
         }
         None
     }
