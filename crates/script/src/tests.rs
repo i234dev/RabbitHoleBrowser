@@ -122,6 +122,9 @@ impl HostEnv for MockEnv {
             None => Err(format!("no mock for {key}")),
         }
     }
+    fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        Some(self.net.as_ref()?.fetch_api_stream_async(req))
+    }
     fn navigate(&mut self, url: Url, replace: bool) {
         self.navigations.push((url.to_string(), replace));
     }
