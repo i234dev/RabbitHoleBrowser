@@ -50,6 +50,33 @@ fn escape_attr(s: &str) -> String {
 }
 
 #[test]
+fn secondary_contextmenu_uses_the_child_target_and_cancellation() {
+    let child = escape_attr(r#"
+        <!doctype html><body style="margin:0">
+        <div id=target style="width:100px;height:80px">Right click</div>
+        <script>
+        document.getElementById('target').addEventListener('contextmenu', event => {
+            event.preventDefault();
+            event.currentTarget.setAttribute('data-event',
+                [event.isTrusted && event instanceof PointerEvent, event.clientX, event.clientY, event.button].join(','));
+        });
+        </script>
+    "#);
+    let html = format!(r#"<!doctype html><iframe id=child style="position:absolute;left:30px;top:20px;border:0" srcdoc="{child}"></iframe>
+        <script>let outerMenus = 0; document.addEventListener('contextmenu', () => ++outerMenus);</script>"#);
+    let mut engine = engine();
+    let mut page = load(&mut engine, &html);
+    let button = rabbithole_engine::pointer::BUTTON_SECONDARY;
+    let down = engine.pointer_down(&mut page, 45.0, 40.0, button, Modifiers::default());
+    assert!(down.context_menu_prevented);
+    engine.pointer_up(&mut page, 45.0, 40.0, button, Modifiers::default());
+    assert_eq!(eval(&engine, &mut page, r#"
+        const inner = document.getElementById('child').contentDocument;
+        outerMenus + ':' + inner.getElementById('target').getAttribute('data-event')
+    "#), "0:true,15,20,2");
+}
+
+#[test]
 fn bridged_client_geometry_uses_the_iframe_viewport_and_scroll() {
     let mut engine = engine();
     engine.shared_frame_agents = false;

@@ -146,6 +146,8 @@ pub struct PointerDown {
     /// `mousedown` (or `pointerdown`) was cancelled: no focus change, no
     /// text selection.
     pub prevented: bool,
+    /// The embedder should suppress the default menu for a secondary press.
+    pub context_menu_prevented: bool,
     pub outcome: ScriptOutcome,
 }
 
@@ -932,17 +934,29 @@ impl Engine {
         }
         if !document.is_for(&page.doc) || !page.doc.is_connected(target) {
             page.pointer.down = None;
-            return PointerDown { target: None, prevented: true, outcome: out };
+            return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
         }
         if !page.pointer.suppress_mouse && !disabled && self.dispatch_into(page, &mut out, target, "mousedown", counted_mouse(x, y, button, m, count)) {
             prevented = true;
         }
         if !document.is_for(&page.doc) || !page.doc.is_connected(target) {
             page.pointer.down = None;
-            return PointerDown { target: None, prevented: true, outcome: out };
+            return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
         }
         page.pointer.down = Some((target, button));
         page.pointer.details_summary_press = summary;
+        if button == BUTTON_SECONDARY {
+            // Cancelled pointerdown suppresses compatibility mouse events,
+            // but contextmenu is a PointerEvent with a separate default.
+            let context_menu_prevented = out.navigation.is_some()
+                || self.dispatch_into(page, &mut out, target, "contextmenu", mouse(x, y, button, m, true, true));
+            let navigating = out.navigation.is_some();
+            let target = (!navigating && document.is_for(&page.doc) && page.doc.is_connected(target)).then_some(target);
+            if target.is_none() {
+                page.pointer.down = None;
+            }
+            return PointerDown { target, prevented, context_menu_prevented: context_menu_prevented || navigating, outcome: out };
+        }
         if button == BUTTON_PRIMARY {
             page.pointer.primary_press_at = Some((x, y));
             page.state.active = Some(target);
@@ -963,7 +977,7 @@ impl Engine {
                 }
             }
         }
-        PointerDown { target: Some(target), prevented, outcome: out }
+        PointerDown { target: Some(target), prevented, outcome: out, ..PointerDown::default() }
     }
 
     /// A button was released at viewport point `(x, y)`: `pointerup`,

@@ -11,7 +11,7 @@ use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayoutBox};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
-use rabbithole_engine::scripting::{input_event_init, input_init, key_init, mouse_init, plain_init};
+use rabbithole_engine::scripting::{input_event_init, input_init, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
 use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
@@ -1636,11 +1636,6 @@ impl Worker {
         self.dispatch_to(Document::ROOT, "selectionchange", plain_init(false));
     }
 
-    fn page_mouse_event(&mut self, node: NodeId, event_type: &str, css: (f32, f32), button: u8, m: Modifiers) -> (bool, bool) {
-        let init = mouse_init(css.0, css.1, button, m.ctrl, m.shift, m.alt, m.meta);
-        self.dispatch_to(node, event_type, init)
-    }
-
     fn pointer_down(&mut self, x: f32, y: f32, button: u8, mods: Modifiers, click_count: u8) {
         let Some(page) = self.page.as_ref() else { return };
         let doc = (x + self.scroll.0, y + self.scroll.1);
@@ -1662,12 +1657,13 @@ impl Worker {
         let link = node.and_then(|n| self.page.as_ref().and_then(|p| p.link_of(n)));
 
         if button == 2 {
-            let prevented = node.map(|n| self.page_mouse_event(n, "contextmenu", (x, y), 2, mods).0).unwrap_or(false);
-            // The release must not produce a click.
-            if let Some(page) = self.page.as_mut() {
-                page.pointer.down = None;
-            }
-            if !prevented {
+            if down.context_menu_prevented {
+                // With no native menu taking over, deliver the release too.
+                self.press = Some(Press { button, start: (x, y), control: None, dragged: false, click_count });
+            } else {
+                if let Some(page) = self.page.as_mut() {
+                    page.pointer.down = None;
+                }
                 let image = node.and_then(|n| self.page.as_ref().and_then(|p| image_of(p, n)));
                 let has_selection = self.has_selection();
                 self.send(FromContent::ContextMenu { link, image, has_selection });

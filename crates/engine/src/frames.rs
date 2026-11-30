@@ -1808,7 +1808,13 @@ impl Engine {
         if self.paint_frames(page) {
             out.relayout = true;
         }
-        Some(crate::pointer::PointerDown { target: Some(node), prevented: true, outcome: out })
+        let navigating = button == crate::pointer::BUTTON_SECONDARY && out.navigation.is_some();
+        Some(crate::pointer::PointerDown {
+            target: (!navigating).then_some(node),
+            prevented: true,
+            context_menu_prevented: navigating || d.context_menu_prevented,
+            outcome: out,
+        })
     }
 
     /// Release after a press that started in a frame: released in the
