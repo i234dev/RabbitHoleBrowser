@@ -3485,7 +3485,9 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool) -> JsResult<Value> {
         if modal == was_modal { return Ok(Value::Undefined); }
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is already open in a different mode."));
     }
-    if modal && (!connected || popover) {
+    let active_document = || n.doc == 0 || n.doc & FRAME_DOC != 0
+        && with_env(|env| env.frame_document((n.doc & !FRAME_DOC) as u64).is_some());
+    if modal && (!connected || popover || !active_document()) {
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog cannot be opened as modal."));
     }
     let host = state();

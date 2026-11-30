@@ -84,6 +84,24 @@ fn related_dialog(page: &Page, target: NodeId, x: f32, y: f32) -> Option<NodeId>
     None
 }
 
+fn button_target(page: &Page, x: f32, y: f32) -> Option<NodeId> {
+    page.node_at_viewport(x, y).or_else(|| {
+        if !(0.0..page.viewport.width).contains(&x) || !(0.0..page.viewport.height).contains(&y) {
+            return None;
+        }
+        // A blank part of the viewport can have no painted hit region.
+        // It is still an outside press or release for a showing top layer.
+        if let Some((dialog, _)) = page.doc.last_open_dialog() {
+            if page.doc.is_modal(dialog) { return Some(dialog); }
+            if page.doc.dialog_closed_by(dialog) == "any" { return page.doc.html_element(); }
+        }
+        if page.doc.light_dismiss_popovers().next().is_some() {
+            return page.doc.html_element();
+        }
+        None
+    })
+}
+
 /// What the embedder should do after a click.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClickAction {
@@ -615,7 +633,7 @@ impl Engine {
             return d;
         }
         let mut out = ScriptOutcome::default();
-        let Some(target) = page.node_at_viewport(x, y) else {
+        let Some(target) = button_target(page, x, y) else {
             page.pointer.down = None;
             return PointerDown::default();
         };
@@ -679,7 +697,7 @@ impl Engine {
         }
         let mut out = ScriptOutcome::default();
         let document = page.doc.weak_identity();
-        let target = page.node_at_viewport(x, y);
+        let target = button_target(page, x, y);
         let down = page.pointer.down.take().filter(|_| !dragged);
         if page.state.active.take().is_some() && page.has_dynamic_rules {
             self.restyle(page);
