@@ -1674,6 +1674,25 @@ fn table_cell_vertical_alignment_uses_content_inside_a_declared_block_size() {
 }
 
 #[test]
+fn fixed_table_auto_columns_reserve_their_collapsed_border_halves() {
+    let fx = Fixture::new(
+        "<table><tr><td class=first></td><td class=middle></td><td class=last></td></tr></table>",
+        "body { margin: 0 } table { table-layout: fixed; border-collapse: collapse; width: 100px } \
+         td { padding: 50px 0; background: red } \
+         .first { border-right: 24px solid red } .last { border-left: 25px solid red } \
+         .middle { width: 50%; border-left: 25px solid green; border-right: 25px solid green; background: green }",
+    );
+    let tree = fx.layout();
+    let cells = fx.find(&tree, "td");
+    assert_eq!(cells.iter().map(|cell| cell.rect.w).collect::<Vec<_>>(), [12.0, 75.0, 13.0]);
+    assert_eq!(fx.find(&tree, "table")[0].rect.w, 100.0);
+    let mut canvas = Canvas::new(120, 110);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    assert!(canvas.data[50 * 120..50 * 120 + 100].iter().all(|&pixel| pixel == 0x008000));
+    assert_eq!(canvas.data[50 * 120 + 100], 0xffffff);
+}
+
+#[test]
 fn collapsed_table_outer_borders_contribute_to_container_and_caption_widths() {
     let css = "body { margin: 0 } #outer { position: absolute; border: 4px solid green } \
                table { border-collapse: collapse } td { width: 100px; height: 30px; border: 4px solid orange; padding: 1px }";
