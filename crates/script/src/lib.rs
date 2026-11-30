@@ -634,7 +634,7 @@ impl ScriptHost {
         });
     }
 
-    pub fn close_request(&mut self, env: &mut dyn HostEnv, dialog: Option<NodeId>) -> bool {
+    pub fn close_request(&mut self, env: &mut dyn HostEnv, dialog: Option<NodeId>, after: u64) -> bool {
         self.enter(env, |realm| {
             if let Some(dialog) = dialog {
                 let _ = element::request_dialog_close(realm, NodeRef::main(dialog), None);
@@ -643,7 +643,7 @@ impl ScriptHost {
             }
             let callback = state().borrow().factories.get("closeWatcherRequest").cloned();
             let Some(callback) = callback else { return false };
-            let result = host::call_logged(realm, &callback, Value::Undefined, &[], "close request");
+            let result = host::call_logged(realm, &callback, Value::Undefined, &[Value::Number(after as f64)], "close request");
             shadow::flush(realm);
             realm.to_boolean(&result)
         })

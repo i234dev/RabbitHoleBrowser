@@ -1522,12 +1522,12 @@ impl Engine {
         self.settle(page, false)
     }
 
-    pub(crate) fn close_request(&self, page: &mut Page, dialog: Option<NodeId>) -> Option<ScriptOutcome> {
+    pub(crate) fn close_request(&self, page: &mut Page, dialog: Option<NodeId>, after: u64) -> Option<ScriptOutcome> {
         let mut host = page.script.host.take()?;
         let handled = {
             let mut env = EngineEnv { engine: self, page };
             host.realm().begin_task();
-            let handled = host.close_request(&mut env, dialog);
+            let handled = host.close_request(&mut env, dialog, after);
             host.run_jobs(&mut env);
             host.realm().set_deadline(None);
             handled

@@ -20,6 +20,11 @@ pub struct RenderState {
     pub last_viewport: (f32, f32),
 }
 
+fn next_close_sequence(_: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    let order = with_env(|env| env.doc().next_close_sequence());
+    Ok(Value::Number(order as f64))
+}
+
 /// Run the rendering hook if observers are active and something changed
 /// (DOM, scroll, viewport) at most once per frame (`frame`: a frame is
 /// about to be painted, the hook runs whatever the time since the last
@@ -729,6 +734,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "formOwner", 1, crate::element::form_owner_native);
     realm.define_method(o, "formControlDisabled", 1, crate::element::form_control_disabled);
     realm.define_method(o, "formElementsStamp", 1, crate::element::form_elements_stamp);
+    realm.define_method(o, "nextCloseSequence", 0, next_close_sequence);
     realm.define_method(o, "historyTraverse", 3, crate::window::history_traverse_native);
     realm.define_method(o, "listenersThrew", 0, crate::events::listeners_threw);
     realm.define_method(o, "markHTMLDDA", 1, mark_htmldda);
