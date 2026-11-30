@@ -696,10 +696,13 @@ fn fetch_and_xhr() {
     assert!(out.contains(&"rel nope".to_string()));
     assert!(out.contains(&"err true".to_string()));
     assert!(out.contains(&"sync 200 4 3 yes".to_string()));
-    let sent_pos = out.iter().position(|l| l == "sent").unwrap();
-    let async_pos = out.iter().position(|l| l == "async 200 true").unwrap();
-    assert!(async_pos > sent_pos);
-    assert!(out.contains(&"rs4".to_string()));
+    assert!(out.iter().any(|line| line == "sent"));
+    assert!(!out.iter().any(|line| line == "rs4" || line.starts_with("async ")), "{out:?}");
+    let before_task = env.logs.len();
+    let now = env.now;
+    assert!(host.run_timers(&mut env, now));
+    let xhr_events: Vec<_> = env.logs[before_task..].iter().map(|(_, line)| line.as_str()).collect();
+    assert_eq!(xhr_events, ["rs4", "async 200 true"]);
     assert!(out.contains(&"https://a.b/c/x/y?z=1#h /c/x/y ?z=1 #h a.b https://a.b".to_string()));
     assert!(out.contains(&"https://a.b/c/x/y?z=1&q=a+b 1|3 x=y+z".to_string()));
     assert!(out.contains(&"aGk= hi ñ".to_string()));
