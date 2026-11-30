@@ -320,7 +320,8 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
     }
     for &(from, to) in moves {
         if let Some(obj) = st.wrappers.remove(&from) {
-            if let Some(h) = realm.host_data_mut::<NodeRef>(obj) {
+            let target = host_obj(realm, &Value::Object(obj)).unwrap_or(obj);
+            if let Some(h) = realm.host_data_mut::<NodeRef>(target) {
                 *h = to;
             }
             crate::element::repoint_token_lists(realm, obj, from, to);

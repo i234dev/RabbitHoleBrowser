@@ -2564,7 +2564,7 @@ pub(crate) fn checked_submitter(realm: &mut Realm, form: NodeRef, value: Value) 
     Ok(Some(submitter.node))
 }
 
-fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+pub(crate) fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "reset")?;
     let r = crate::events::dispatch(realm, TargetKey::Node(n), "reset", crate::EventInit::simple(true, true), false);
     if r.default_prevented {

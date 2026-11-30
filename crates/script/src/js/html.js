@@ -573,9 +573,10 @@
   }
   const FormP = g.HTMLFormElement && g.HTMLFormElement.prototype;
   if (FormP) {
-    const controls = (form) => Array.from(form.elements).filter((e) => LISTED.includes(e.localName));
-    method(g.HTMLFormElement, 'checkValidity', function () { let ok = true; for (const c of controls(this)) if (c.willValidate && !c.validity.valid) { ok = false; c.dispatchEvent(new Event('invalid', { cancelable: true })); } return ok; }, true);
-    method(g.HTMLFormElement, 'reportValidity', function () { const ok = this.checkValidity(); if (!ok) { const first = controls(this).find((c) => c.willValidate && !c.validity.valid); if (first) try { first.focus(); } catch (e) {} } return ok; }, true);
+    const controls = (form) => Array.from(readFormElements(form)()).filter((e) => LISTED.includes(e.localName));
+    function checkFormValidity(form) { let ok = true; for (const c of controls(form)) if (c.willValidate && !c.validity.valid) { ok = false; c.dispatchEvent(new Event('invalid', { cancelable: true })); } return ok; }
+    method(g.HTMLFormElement, 'checkValidity', function () { return checkFormValidity(this); }, true);
+    method(g.HTMLFormElement, 'reportValidity', function () { const ok = checkFormValidity(this); if (!ok) { const first = controls(this).find((c) => c.willValidate && !c.validity.valid); if (first) try { first.focus(); } catch (e) {} } return ok; }, true);
     acc(g.HTMLFormElement, 'encoding', function () { return this.enctype; }, function (v) { this.enctype = v; });
     acc(g.HTMLFormElement, 'rel', function () { return this.getAttribute('rel') || ''; }, function (v) { this.setAttribute('rel', v); });
     acc(g.HTMLFormElement, 'relList', function () { return makeTokenList(this, 'rel'); });
@@ -651,24 +652,32 @@
     });
   }
   const elementsDesc = FormP && Object.getOwnPropertyDescriptor(FormP, 'elements');
+  const formElementsStamp = N.formElementsStamp;
+  const formElementReaders = new WeakMap();
+  function readFormElements(form) {
+    const cached = formElementReaders.get(form);
+    if (cached) return cached;
+    let stamp, snapshot;
+    const read = () => {
+      const current = formElementsStamp(form);
+      if (current !== stamp) {
+        snapshot = elementsDesc.get.call(form);
+        stamp = current;
+      }
+      return snapshot;
+    };
+    formElementReaders.set(form, read);
+    return read;
+  }
   if (elementsDesc && elementsDesc.get) {
     const formCollections = new WeakMap();
-    const formElementsStamp = N.formElementsStamp;
     Object.defineProperty(FormP, 'elements', {
       get() {
         const form = this;
         const cached = formCollections.get(form);
         if (cached) return cached;
-        let stamp = formElementsStamp(form);
-        let snapshot = elementsDesc.get.call(form);
-        const read = () => {
-          const current = formElementsStamp(form);
-          if (current !== stamp) {
-            snapshot = elementsDesc.get.call(form);
-            stamp = current;
-          }
-          return snapshot;
-        };
+        const read = readFormElements(form);
+        read();
         const value = (key) => {
           if (typeof key !== 'string') return undefined;
           if (key === 'length') return read().length;
@@ -702,6 +711,85 @@
         formCollections.set(form, list);
         return list;
       }, configurable: true, enumerable: true,
+    });
+    N.setFactory('formWrapper', (form) => {
+      const read = readFormElements(form);
+      const past = new Map(), radioLists = new Map();
+      let snapshot, keys;
+      function updateNames() {
+        const list = read();
+        if (list === snapshot) return;
+        snapshot = list;
+        const controls = Array.from(list);
+        const members = new Set(controls);
+        const previousNames = new Map();
+        for (const [name, element] of past) {
+          if (!members.has(element)) past.delete(name);
+          else {
+            if (!previousNames.has(element)) previousNames.set(element, []);
+            previousNames.get(element).push(name);
+          }
+        }
+        keys = new Set();
+        for (const element of controls) {
+          for (const attribute of ['id', 'name']) {
+            const name = element.getAttributeNS(null, attribute);
+            if (name && formCollectionIndex(name) < 0) keys.add(name);
+          }
+          for (const name of previousNames.get(element) || []) keys.add(name);
+        }
+        for (const name of radioLists.keys()) if (!keys.has(name)) radioLists.delete(name);
+      }
+      function exposed(key) {
+        if (typeof key !== 'string' || Reflect.getOwnPropertyDescriptor(form, key)) return undefined;
+        const index = formCollectionIndex(key);
+        if (index >= 0) return read()[index];
+        updateNames();
+        if (!keys.has(key) && !past.has(key)) return undefined;
+        const item = namedItemOf(read, key);
+        if (item === null) return past.get(key);
+        if (item instanceof RadioNodeList) {
+          const cached = radioLists.get(key);
+          if (cached) return cached;
+          radioLists.set(key, item);
+          return item;
+        }
+        past.set(key, item);
+        return item;
+      }
+      function supported(key) {
+        if (typeof key !== 'string' || Reflect.getOwnPropertyDescriptor(form, key)) return false;
+        const index = formCollectionIndex(key);
+        if (index >= 0) return index < read().length;
+        updateNames();
+        return keys.has(key) || past.has(key);
+      }
+      const wrapper = new Proxy(form, {
+        get(target, key, receiver) { return exposed(key) ?? Reflect.get(target, key, receiver); },
+        has(target, key) { return supported(key) || Reflect.has(target, key); },
+        getOwnPropertyDescriptor(target, key) {
+          const own = Reflect.getOwnPropertyDescriptor(target, key);
+          if (own) return own;
+          const entry = exposed(key);
+          return entry === undefined ? undefined : { value: entry, enumerable: formCollectionIndex(key) >= 0, configurable: true, writable: false };
+        },
+        ownKeys(target) {
+          updateNames();
+          const own = Reflect.ownKeys(target);
+          const indices = Array.from({length: snapshot.length}, (_, index) => String(index));
+          return indices.concat(Array.from(keys)).filter(key => !own.includes(key)).concat(own);
+        },
+        set(target, key, value, receiver) {
+          return formCollectionIndex(key) < 0 && !supported(key) && Reflect.set(target, key, value, receiver);
+        },
+        defineProperty(target, key, descriptor) {
+          return formCollectionIndex(key) < 0 && !supported(key) && Reflect.defineProperty(target, key, descriptor);
+        },
+        deleteProperty(target, key) { return !supported(key) && Reflect.deleteProperty(target, key); },
+        preventExtensions() { return false; },
+      });
+      formElementReaders.set(wrapper, read);
+      return wrapper;
     });
   }
   const optionsDesc = g.HTMLSelectElement && Object.getOwnPropertyDescriptor(g.HTMLSelectElement.prototype, 'options');

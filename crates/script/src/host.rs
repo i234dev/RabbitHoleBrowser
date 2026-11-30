@@ -514,9 +514,18 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     let id = realm.new_object_with_proto(Some(p));
     realm.set_host_data(id, Box::new(n));
     realm.set_class_name(id, class_name);
-    realm.extra_roots.push(Value::Object(id));
-    state().borrow_mut().wrappers.insert(n, id);
-    Value::Object(id)
+    let wrapper = if proto_name == "HTMLFormElement" {
+        let factory = state().borrow().factories.get("formWrapper").cloned();
+        factory.and_then(|factory| {
+            let _keep = realm.root_object(id);
+            call_logged(realm, &factory, Value::Undefined, &[Value::Object(id)], "HTMLFormElement wrapper").as_object()
+        }).unwrap_or(id)
+    } else {
+        id
+    };
+    realm.extra_roots.push(Value::Object(wrapper));
+    state().borrow_mut().wrappers.insert(n, wrapper);
+    Value::Object(wrapper)
 }
 
 pub(crate) fn wrap_main(realm: &mut Realm, node: NodeId) -> Value {
@@ -693,7 +702,7 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
         st.shadow.instances.insert(n, def);
     }
     with_doc(n.doc, |doc| doc.defined_custom.insert(n.node));
-    realm.obj_mut(el.as_object().unwrap()).set_proto(Some(prototype));
+    realm.obj_mut(host_obj(realm, &el).expect("custom element wrapper")).set_proto(Some(prototype));
     Ok(el)
 }
 
