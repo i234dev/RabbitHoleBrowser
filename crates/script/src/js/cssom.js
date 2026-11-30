@@ -1029,7 +1029,7 @@
   });
   function syncAdopted(target) {
     const list = adopted.get(target) || [];
-    N.setAdoptedStyles(target, list.filter((s) => !s[S].disabled).map(sheetText));
+    N.setAdoptedStyles(target, list.filter((s) => !s[S].disabled).map(sheetText), list.length !== 0);
   }
   function adoptedArray(target) {
     let rec = adopted.get(target);

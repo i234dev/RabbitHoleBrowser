@@ -126,12 +126,15 @@ fn cached_text(js: &rabbithole_js::JsStr) -> String {
     })
 }
 
-/// `setAdoptedStyles(documentOrShadowRoot, [cssText...])`
+/// `setAdoptedStyles(documentOrShadowRoot, [cssText...], hasAdoptedSheets)`
 fn set_adopted_styles(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let n = target_node(realm, &arg(args, 0))?;
     let texts = string_list(realm, &arg(args, 1))?;
+    let has_adopted_sheets = realm.to_boolean(&arg(args, 2));
     let changed = with_doc(n.doc, |doc| {
-        if texts.is_empty() {
+        // An empty entry still tracks a shadow root whose disabled sheets
+        // must be cleared if the root changes owner document.
+        if texts.is_empty() && !(has_adopted_sheets && doc.is_shadow_root(n.node)) {
             doc.adopted_styles.remove(&n.node).is_some()
         } else if doc.adopted_styles.get(&n.node) == Some(&texts) {
             // Same sheets again (frameworks re-adopt on every render):
@@ -794,7 +797,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "setFactory", 2, set_factory);
-    realm.define_method(o, "setAdoptedStyles", 2, set_adopted_styles);
+    realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
     realm.define_method(o, "cssomTryName", 1, crate::cssom::cssom_try_name);
     realm.define_method(o, "cssomTryDescriptors", 0, crate::cssom::cssom_try_descriptors);
     realm.define_method(o, "cssomSerializeSelector", 3, crate::cssom::cssom_serialize_selector);

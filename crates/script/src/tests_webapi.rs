@@ -804,6 +804,8 @@ fn shadow_adoption_clears_live_adopted_sheet_lists_on_document_change() {
         console.log(firstHost.shadowRoot === first, secondHost.shadowRoot === second,
             firstList.length, secondList.length, first.adoptedStyleSheets.length, second.adoptedStyleSheets.length);
         sheet.replaceSync('div { color: blue }');
+        disabled.disabled = false;
+        disabled.replaceSync('div { color: lime }');
         console.log(document.adoptedStyleSheets[0] === sheet, firstList.length, secondList.length);
     "#);
     assert_eq!(out, ["true true", "true true 0 0 0 0", "true 0 0"]);

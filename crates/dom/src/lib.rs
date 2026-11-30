@@ -318,8 +318,9 @@ pub struct Document {
     pub shadow_roots: HashMap<NodeId, NodeId>,
     /// Shadow root → its host.
     pub shadow_hosts: HashMap<NodeId, NodeId>,
-    /// Texts of constructed stylesheets adopted by the document (key
-    /// `Document::ROOT`) or by a shadow root (`adoptedStyleSheets`).
+    /// Active texts of constructed stylesheets adopted by the document (key
+    /// `Document::ROOT`) or by a shadow root (`adoptedStyleSheets`). An empty
+    /// entry tracks a shadow root with only disabled adopted sheets.
     pub adopted_styles: Tracked<HashMap<NodeId, Vec<String>>>,
     /// CSS-connected font faces (the document's `@font-face` rules) that
     /// `document.fonts` lists (CSS Font Loading §2.1).
