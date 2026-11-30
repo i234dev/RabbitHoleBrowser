@@ -331,6 +331,34 @@ pub struct EngineEnv<'a> {
 }
 
 impl EngineEnv<'_> {
+    fn scriptable_frame_page(&mut self, id: u64) -> Option<&mut Page> {
+        let shared = self.engine.shared_frame_agents;
+        let origin = crate::frames::frame_access_origin(self.page, shared)?;
+        if let Some(anc) = crate::frames::ancestor_page(id) {
+            // The parent / top document (or a sibling frame's), reached
+            // while this frame runs detached from it.
+            if crate::frames::frame_access_origin(anc, shared).as_ref() != Some(&origin) {
+                return None;
+            }
+            anc.script.dom_dirty = true;
+            return Some(anc);
+        }
+        let own = self.page.frame_id;
+        let child = if crate::frames::find_frame_page_mut(self.page, id).is_some() {
+            crate::frames::find_frame_page_mut(self.page, id)?
+        } else {
+            // A frame below this document running detached right now (its
+            // realm shares the agent of the script calling here).
+            crate::frames::detached_page(id).filter(|p| p.frame_id != own)?
+        };
+        if crate::frames::frame_access_origin(child, shared).as_ref() != Some(&origin) {
+            return None;
+        }
+        // The caller may change it: restyle the frame on the next sync.
+        child.script.dom_dirty = true;
+        Some(child)
+    }
+
     fn navigate_form_request(&mut self, form: NodeId, submitter: Option<NodeId>, request: Option<Request>) {
         let Some(request) = request else { return };
         let doc = &self.page.doc;
@@ -974,31 +1002,15 @@ impl HostEnv for EngineEnv<'_> {
         engine.create_blank_frame(owner_page, node)
     }
     fn frame_document(&mut self, id: u64) -> Option<&mut Document> {
-        let shared = self.engine.shared_frame_agents;
-        let origin = crate::frames::frame_access_origin(self.page, shared)?;
-        if let Some(anc) = crate::frames::ancestor_page(id) {
-            // The parent / top document (or a sibling frame's), reached
-            // while this frame runs detached from it.
-            if crate::frames::frame_access_origin(anc, shared).as_ref() != Some(&origin) {
-                return None;
-            }
-            anc.script.dom_dirty = true;
-            return Some(&mut anc.doc);
+        self.scriptable_frame_page(id).map(|page| &mut page.doc)
+    }
+    fn frame_document_handle(&mut self, id: u64) -> Option<rabbithole_script::FrameDocument> {
+        if self.engine.shared_frame_agents { return None; }
+        let page = self.scriptable_frame_page(id)?;
+        if page.frame_document_handle.is_none() {
+            page.frame_document_handle = rabbithole_script::FrameDocument::new(id, &mut page.doc);
         }
-        let own = self.page.frame_id;
-        let child = if crate::frames::find_frame_page_mut(self.page, id).is_some() {
-            crate::frames::find_frame_page_mut(self.page, id)?
-        } else {
-            // A frame below this document running detached right now (its
-            // realm shares the agent of the script calling here).
-            crate::frames::detached_page(id).filter(|p| p.frame_id != own)?
-        };
-        if crate::frames::frame_access_origin(child, shared).as_ref() != Some(&origin) {
-            return None;
-        }
-        // The caller may change it: restyle the frame on the next sync.
-        child.script.dom_dirty = true;
-        Some(&mut child.doc)
+        page.frame_document_handle.clone()
     }
     fn frame_computed_style(&mut self, id: u64, node: NodeId) -> Option<Rc<ComputedStyle>> {
         // The frame's media queries depend on its size, which depends on

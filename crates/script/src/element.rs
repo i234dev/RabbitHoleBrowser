@@ -1100,8 +1100,7 @@ fn e_closest(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
 // geometry ---------------------------------------------------------------------
 
 pub(crate) fn node_rect(n: NodeRef) -> rabbithole_gfx::Rect {
-    if n.doc & crate::host::FRAME_DOC != 0 {
-        let frame = (n.doc & !crate::host::FRAME_DOC) as u64;
+    if let Some(frame) = frame_id_of(n.doc) {
         return with_env(|env| env.frame_node_rect(frame, n.node)).unwrap_or_default();
     }
     if n.doc != 0 {
@@ -1161,8 +1160,7 @@ fn e_get_bounding_client_rect(realm: &mut Realm, this: Value, _: &[Value]) -> Js
             env.ensure_layout();
             env.node_client_rect(n.node)
         })
-    } else if n.doc & crate::host::FRAME_DOC != 0 {
-        let frame = (n.doc & !crate::host::FRAME_DOC) as u64;
+    } else if let Some(frame) = frame_id_of(n.doc) {
         with_env(|env| env.frame_node_rect(frame, n.node))
     } else {
         None
@@ -1768,10 +1766,7 @@ fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// `click()` / `focus()` / `blur()` on a node of a same-origin child
 /// frame run in the frame's realm (its listeners and default actions).
 fn forward_to_frame(n: NodeRef, method: &str) -> bool {
-    if n.doc & crate::host::FRAME_DOC == 0 {
-        return false;
-    }
-    let frame = (n.doc & !crate::host::FRAME_DOC) as u64;
+    let Some(frame) = frame_id_of(n.doc) else { return false };
     match crate::frames::call_frame(frame, crate::FrameCall::Method { node: n.node, name: method.to_string() }) {
         Some(crate::FrameReply::Error(m)) => {
             crate::host::log("error", &format!("Uncaught {m}"));
@@ -2996,7 +2991,7 @@ fn iframe_content_window(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
         return Ok(Value::Null);
     }
     let id = with_env(|env| if n.doc == 0 { env.ensure_frame(n.node) }
-        else if n.doc & FRAME_DOC != 0 { env.ensure_frame_in((n.doc & !FRAME_DOC) as u64, n.node) }
+        else if let Some(frame) = frame_id_of(n.doc) { env.ensure_frame_in(frame, n.node) }
         else { None });
     crate::frames::window_for(realm, id)
 }
@@ -3008,7 +3003,7 @@ fn iframe_content_document(realm: &mut Realm, this: Value, _: &[Value]) -> JsRes
         return Ok(Value::Null);
     }
     let Some(id) = with_env(|env| if n.doc == 0 { env.ensure_frame(n.node) }
-        else if n.doc & FRAME_DOC != 0 { env.ensure_frame_in((n.doc & !FRAME_DOC) as u64, n.node) }
+        else if let Some(frame) = frame_id_of(n.doc) { env.ensure_frame_in(frame, n.node) }
         else { None }) else { return Ok(Value::Null) };
     Ok(crate::frames::frame_document_value(realm, id))
 }
@@ -3646,8 +3641,8 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool, source: Option<NodeR
         if modal == was_modal { return Ok(Value::Undefined); }
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is already open in a different mode."));
     }
-    let active_document = || n.doc == 0 || n.doc & FRAME_DOC != 0
-        && with_env(|env| env.frame_document((n.doc & !FRAME_DOC) as u64).is_some());
+    let active_document = || n.doc == 0
+        || frame_id_of(n.doc).is_some_and(|frame| with_env(|env| env.frame_fully_active(frame)));
     if modal && (!connected || popover || !active_document()) {
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog cannot be opened as modal."));
     }

@@ -288,6 +288,10 @@ pub trait HostEnv {
     fn frame_document(&mut self, _id: u64) -> Option<&mut Document> {
         None
     }
+    /// One incarnation of a same-origin frame's document for bridged nodes.
+    fn frame_document_handle(&mut self, _id: u64) -> Option<crate::FrameDocument> {
+        None
+    }
     /// `window.frameElement`: (parent frame id, the hosting `<iframe>` in
     /// the parent's document) when this document is a same-origin frame.
     fn frame_element(&mut self) -> Option<(u64, NodeId)> {

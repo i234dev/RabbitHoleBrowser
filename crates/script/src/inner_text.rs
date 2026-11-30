@@ -495,8 +495,8 @@ fn assemble(items: Vec<Item>) -> String {
 fn style_of(doc: u32, id: NodeId) -> Option<Rc<ComputedStyle>> {
     if doc == 0 {
         with_env(|env| env.computed_style(id))
-    } else if doc & FRAME_DOC != 0 {
-        with_env(|env| env.frame_computed_style((doc & !FRAME_DOC) as u64, id))
+    } else if let Some(frame) = frame_id_of(doc) {
+        with_env(|env| env.frame_computed_style(frame, id))
     } else {
         None
     }
@@ -505,7 +505,7 @@ fn style_of(doc: u32, id: NodeId) -> Option<Rc<ComputedStyle>> {
 /// Is `n` being rendered (connected, in the rendered document, no
 /// display:none ancestor and not inside replaced content)?
 fn being_rendered(n: NodeRef) -> bool {
-    if n.doc != 0 && n.doc & FRAME_DOC == 0 {
+    if n.doc != 0 && frame_id_of(n.doc).is_none() {
         return false;
     }
     let mut chain = Vec::new();

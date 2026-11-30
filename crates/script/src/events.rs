@@ -996,7 +996,7 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
         list.push(Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false });
         *st.listener_counts.entry((key, ty.to_string())).or_insert(0) += 1;
     }
-    root_value(realm, &cb);
+    root_listener(realm, key, &cb);
     if let Some(sig) = signal {
         // Register for removal on abort.
         let entry = realm.new_array_value(vec![]);
@@ -1032,7 +1032,7 @@ pub(crate) fn erase_listeners_and_handlers(realm: &mut Realm, d: u32) {
                 for l in list {
                     l.removed.set(true);
                     if !l.callback.is_null() {
-                        unrooted.push(l.callback);
+                        unrooted.push((*key, l.callback));
                     }
                 }
             }
@@ -1049,8 +1049,8 @@ pub(crate) fn erase_listeners_and_handlers(realm: &mut Realm, d: u32) {
         }
         st.listener_counts.retain(|(k, _), _| !keys.contains(k));
     }
-    for cb in unrooted {
-        unroot_value(realm, &cb);
+    for (key, cb) in unrooted {
+        unroot_listener(realm, key, &cb);
     }
     // IDL handlers (hidden `__on_<type>` properties) become null.
     for o in handler_objects {
@@ -1089,7 +1089,7 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
         }
     };
     if let Some(cb) = removed_cb {
-        unroot_value(realm, &cb);
+        unroot_listener(realm, key, &cb);
     }
 }
 
@@ -1128,10 +1128,10 @@ fn et_dispatch_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
         d.is_trusted = false;
     }
     if let TargetKey::Node(n) = key {
-        if n.doc & crate::host::FRAME_DOC != 0 {
+        if let Some(frame) = frame_id_of(n.doc).filter(|&frame| with_env(|env| env.frame_fully_active(frame))) {
             // A node of a same-origin frame: its listeners live in the
             // frame's realm, where the event is re-created and dispatched.
-            return dispatch_into_frame(realm, n, eid, &ev);
+            return dispatch_into_frame(realm, frame, n, eid, &ev);
         }
     }
     let r = dispatch_object(realm, key, eid, Some(this));
@@ -1139,10 +1139,12 @@ fn et_dispatch_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 }
 
 /// `dispatchEvent` at a node of a same-origin child frame's document.
-fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value) -> JsResult<Value> {
-    let frame = (n.doc & !crate::host::FRAME_DOC) as u64;
+fn dispatch_into_frame(realm: &mut Realm, frame: u64, n: NodeRef, eid: ObjectId, ev: &Value) -> JsResult<Value> {
     let Some(document) = frame_document_identity(n.doc) else { return Ok(Value::Bool(true)); };
-    let document_still_current = || frame_document_identity(n.doc).as_ref() == Some(&document);
+    let document_still_current = || frame_id_of(n.doc) == Some(frame)
+        && frame_document_identity(n.doc).as_ref() == Some(&document);
+    let can_dispatch_local = || document_still_current() || FrameDocument::lookup(n.doc).is_some();
+    let dispatch_local = |realm: &mut Realm| dispatch_object(realm, TargetKey::Node(n), eid, None);
     let api = state().borrow().protos.get("__frames_api").copied();
     let (iface, init) = match api {
         Some(api) => {
@@ -1163,11 +1165,9 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
         let st = state();
         let st = st.borrow();
         st.listener_counts.iter().any(|((k, t), c)| *c > 0 && *t == ty && matches!(k, TargetKey::Node(m) if m.doc == n.doc))
-    // (Not for a document that is no longer fully active: its frame was
-    // removed or navigated.)
-    } && with_env(|env| env.frame_fully_active(frame));
-    if !document_still_current() {
-        return Ok(Value::Bool(true));
+    };
+    if !document_still_current() || !with_env(|env| env.frame_fully_active(frame)) {
+        return Ok(Value::Bool(!can_dispatch_local() || !dispatch_local(realm).default_prevented));
     }
     match crate::frames::call_frame(frame, crate::FrameCall::Dispatch { node: n.node, iface, ty, init }) {
         Some(crate::FrameReply::Bool(not_cancelled)) => {
@@ -1176,7 +1176,7 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
                     d.default_prevented = true;
                 }
             }
-            if local_listeners && document_still_current() {
+            if local_listeners && can_dispatch_local() {
                 let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
                 return Ok(Value::Bool(!r.default_prevented));
             }
@@ -1184,14 +1184,14 @@ fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value)
         }
         Some(crate::FrameReply::Error(m)) => {
             crate::host::log("error", &format!("Uncaught {m}"));
-            if local_listeners && document_still_current() {
+            if local_listeners && can_dispatch_local() {
                 let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
                 return Ok(Value::Bool(!r.default_prevented));
             }
             Ok(Value::Bool(true))
         }
         // A non-scriptable frame can still have local listeners.
-        _ if document_still_current() => {
+        _ if can_dispatch_local() => {
             let r = dispatch_object(realm, TargetKey::Node(n), eid, None);
             Ok(Value::Bool(!r.default_prevented))
         }
@@ -1858,7 +1858,7 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     let src = format!("(function(event) {{\n{body}\n}})");
     match realm.eval(&src, "inline-handler") {
         Ok(f) => {
-            root_value(realm, &f);
+            root_listener(realm, key, &f);
             state().borrow_mut().inline_handlers.insert((n, ty.to_string()), f.clone());
             Some(f)
         }
@@ -2210,7 +2210,7 @@ pub(crate) fn popover_action(realm: &mut Realm, n: NodeRef, dismiss: bool, resto
 /// Activate a command button after its click has been allowed. A resolved
 /// command target takes precedence over the same button's popover target.
 pub(crate) fn activate_button_command(realm: &mut Realm, source: NodeRef) -> bool {
-    if source.doc != 0 && source.doc & FRAME_DOC == 0 { return false; }
+    if source.doc != 0 && frame_id_of(source.doc).is_none() { return false; }
     let command = with_doc(source.doc, |doc| {
         if !doc.button_can_invoke_command(source.node) { return None; }
         let target = doc.button_command_target(source.node)?;

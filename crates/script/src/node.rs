@@ -232,8 +232,8 @@ fn indexed_query(doc: &mut Document, root: NodeId, list: &[Selector], first_only
 pub(crate) fn with_selector_scope<R>(root: NodeRef, f: impl FnOnce(&mut Document, &rabbithole_css::MatchState) -> R) -> R {
     let mut state = if root.doc == 0 {
         with_env(|env| env.selector_state(None))
-    } else if root.doc & FRAME_DOC != 0 {
-        with_env(|env| env.selector_state(Some((root.doc & !FRAME_DOC) as u64)))
+    } else if let Some(frame) = frame_id_of(root.doc) {
+        with_env(|env| env.selector_state(Some(frame)))
     } else {
         Default::default()
     };
@@ -254,7 +254,7 @@ pub(crate) fn element_matches(realm: &mut Realm, n: NodeRef, selectors: JsStr) -
 // ---------------------------------------------------------------- mutation
 
 fn is_connected(n: NodeRef) -> bool {
-    (n.doc == 0 || n.doc & crate::host::FRAME_DOC != 0) && with_doc(n.doc, |doc| doc.is_connected(n.node))
+    (n.doc == 0 || frame_id_of(n.doc).is_some()) && with_doc(n.doc, |doc| doc.is_connected(n.node))
 }
 
 /// Adopt `child` into `target_doc` (DOM "adopt"): it is removed from its
@@ -689,13 +689,12 @@ pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: Nod
         if is_connected(parent) {
             after_insert_connected(realm, &inserted)?;
         }
-    } else if parent.doc & FRAME_DOC != 0 && is_connected(parent) {
+    } else if let Some(frame) = frame_id_of(parent.doc).filter(|_| is_connected(parent)) {
         // Scripts inserted into a same-origin frame's document run there.
         let scripts: Vec<NodeId> = with_doc(parent.doc, |doc| {
             inserted.iter().flat_map(|n| doc.shadow_including_descendants(n.node)).filter(|&d| doc.is_element(d, "script")).collect()
         });
         if !scripts.is_empty() {
-            let frame = (parent.doc & !FRAME_DOC) as u64;
             if let Some(crate::FrameReply::Error(m)) = crate::frames::call_frame(frame, crate::FrameCall::RunScripts { nodes: scripts }) {
                 crate::host::log("error", &format!("Uncaught {m}"));
             }
@@ -1146,7 +1145,7 @@ fn parse_xml_fragment(ctx: NodeRef, markup: &str) -> Result<(Document, rabbithol
 /// documents (DOMParser, `createHTMLDocument`) have scripting disabled, so
 /// `<noscript>` parses as markup there and as raw text here.
 fn scripting_doc(doc: u32) -> bool {
-    doc == 0 || doc & crate::host::FRAME_DOC != 0
+    doc == 0 || frame_id_of(doc).is_some()
 }
 
 /// Nodes produced by parsing `html` in the context of `ctx`, imported into
@@ -1276,7 +1275,7 @@ fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     let epoch = with_doc(n.doc, |doc| doc.epoch());
     let position = parser_snapshot_position(n.doc);
     let cursor = position.map(|(cursor, _)| cursor);
-    let cached = state().borrow().child_lists.get(&n).copied();
+    let cached = cached_child_list(realm, n);
     if let Some((arr, cached_epoch, cached_cursor)) = cached {
         if cached_epoch == epoch && cached_cursor == cursor {
             return Ok(Value::Object(arr));
@@ -1297,7 +1296,7 @@ fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         }
         None => {
             let Some(arr) = node_list_from_values(realm, values).as_object() else { unreachable!() };
-            realm.extra_roots.push(Value::Object(arr));
+            root_frame_wrapper(realm, n.doc, arr);
             arr
         }
     };
@@ -1411,8 +1410,8 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
     if n.doc == 0 {
         return base_url();
     }
-    let doc_url = if n.doc & crate::host::FRAME_DOC != 0 {
-        with_env(|env| env.frame_url((n.doc & !crate::host::FRAME_DOC) as u64))
+    let doc_url = if let Some(frame) = frame_id_of(n.doc) {
+        with_env(|env| env.frame_url(frame))
     } else {
         with_doc(n.doc, |doc| doc.url.clone())
     };
@@ -1733,8 +1732,8 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
         if copy.url.is_none() {
             if n.doc == 0 {
                 copy.url = Some(with_env(|env| env.document_url().to_string()));
-            } else if n.doc & crate::host::FRAME_DOC != 0 {
-                copy.url = with_env(|env| env.frame_url((n.doc & !crate::host::FRAME_DOC) as u64));
+            } else if let Some(frame) = frame_id_of(n.doc) {
+                copy.url = with_env(|env| env.frame_url(frame));
             }
         }
         // (Its base URL is the source's, <base> included, until a <base> of

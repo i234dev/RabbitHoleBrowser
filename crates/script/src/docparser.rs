@@ -30,7 +30,7 @@ use rabbithole_html::{ParseStatus, Parser};
 use rabbithole_js::{JsResult, Realm, Value};
 
 use crate::env::with_env;
-use crate::host::{mark_dirty, state, with_doc, NodeRef, FRAME_DOC};
+use crate::host::{frame_id_of, mark_dirty, state, with_doc, NodeRef};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParserKind {
@@ -75,7 +75,7 @@ fn check_dynamic_markup(realm: &mut Realm, d: u32, method: &str) -> JsResult<()>
 /// None when that realm cannot run it (the caller parses here instead,
 /// without running scripts).
 fn in_frame(realm: &mut Realm, d: u32, op: crate::DocumentOp) -> Option<JsResult<()>> {
-    let id = (d & !FRAME_DOC) as u64;
+    let id = frame_id_of(d)?;
     match crate::frames::call_frame(id, crate::FrameCall::Document { op })? {
         crate::FrameReply::Error(msg) => {
             let (name, message) = msg.split_once(": ").unwrap_or(("InvalidStateError", msg.as_str()));
@@ -107,7 +107,7 @@ pub(crate) fn foreign_op(realm: &mut Realm, op: crate::DocumentOp) -> crate::Fra
 
 /// `document.open()` (HTML §8.4.1 "document open steps").
 pub(crate) fn open(realm: &mut Realm, d: u32) -> JsResult<()> {
-    if d & FRAME_DOC != 0 {
+    if frame_id_of(d).is_some() {
         // Listeners this realm added to the frame's nodes go too (the
         // frame's realm erases its own).
         if check_dynamic_markup(realm, d, "open").is_ok() {
@@ -183,7 +183,7 @@ fn open_snapshot() {
 
 /// `document.write(text)` (HTML §8.4.3 "document write steps").
 pub(crate) fn write(realm: &mut Realm, d: u32, text: &str) -> JsResult<()> {
-    if d & FRAME_DOC != 0 {
+    if frame_id_of(d).is_some() {
         if let Some(r) = in_frame(realm, d, crate::DocumentOp::Write(text.to_string())) {
             return r;
         }
@@ -216,7 +216,7 @@ pub(crate) fn write(realm: &mut Realm, d: u32, text: &str) -> JsResult<()> {
 
 /// `document.close()` (HTML §8.4.2).
 pub(crate) fn close(realm: &mut Realm, d: u32) -> JsResult<()> {
-    if d & FRAME_DOC != 0 {
+    if frame_id_of(d).is_some() {
         if let Some(r) = in_frame(realm, d, crate::DocumentOp::Close) {
             return r;
         }
@@ -477,7 +477,7 @@ pub(crate) fn set_fragment_html(realm: &mut Realm, _: Value, args: &[Value]) -> 
             doc.attach_shadow(staging);
         }
         let first = doc.node_count();
-        let mut parser = Parser::new_fragment(staging, &tag, ns, staging, None, form, d == 0 || d & FRAME_DOC != 0, true);
+        let mut parser = Parser::new_fragment(staging, &tag, ns, staging, None, form, d == 0 || frame_id_of(d).is_some(), true);
         parser.append(&html);
         parser.close();
         while parser.run(doc) != ParseStatus::Finished {}
@@ -659,7 +659,7 @@ pub(crate) fn stream_open(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
     if !removed.is_empty() {
         crate::node::record_child_list(realm, NodeRef { doc: d, node: container }, Vec::new(), removed);
     }
-    let scripting = d == 0 || d & FRAME_DOC != 0;
+    let scripting = d == 0 || frame_id_of(d).is_some();
     let mut parser = Parser::new_fragment(context, &ctx_tag, ctx_ns, container, before, form, scripting, dsd);
     parser.set_pause_on_scripts(run_scripts);
     let o = realm.new_object();
