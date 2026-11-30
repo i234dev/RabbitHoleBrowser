@@ -1611,6 +1611,21 @@ fn imageless_background_layers_keep_native_select_corners() {
 }
 
 #[test]
+fn table_rows_without_columns_fill_the_table_content_width() {
+    let fx = Fixture::new(
+        "<table><tr></tr><tr></tr></table>",
+        "table { box-sizing: border-box; width: 60px; height: 60px; \
+         border: 5px solid black; border-spacing: 10px }",
+    );
+    let tree = fx.layout();
+    let rows = fx.find(&tree, "tr");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!((row.rect.w, row.rect.h), (50.0, 10.0));
+    }
+}
+
+#[test]
 fn collapsed_outer_border_is_painted_per_edge_cell() {
     let fx = Fixture::new(
         "<table><tr><td id=a>x</td><td>y</td></tr></table>",

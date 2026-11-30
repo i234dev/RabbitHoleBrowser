@@ -677,7 +677,11 @@ impl<'a> Layouter<'a> {
         }
         let content_h = if nrows > 0 { y - content_y } else { 0.0 };
         let grid_x = if n > 0 { span_x(0, n) } else { content_x };
-        let grid_w: f32 = widths.iter().sum::<f32>() + (n.saturating_sub(1)) as f32 * hs;
+        let grid_w = if n > 0 {
+            widths.iter().sum::<f32>() + (n - 1) as f32 * hs
+        } else {
+            b.content_rect.w
+        };
         for (i, info) in g.cells.iter().enumerate() {
             let end = info.row + info.rowspan;
             let total_h: f32 = row_h[info.row..end].iter().sum::<f32>() + (info.rowspan - 1) as f32 * vs;
