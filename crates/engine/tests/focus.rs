@@ -250,3 +250,31 @@ fn reading_flow_applies_cascaded_reading_order_and_preserves_ordinary_css_order(
     engine.restyle(&mut page);
     assert_eq!(order(&page), ["a", "b", "e", "d", "c", "g", "f"]);
 }
+
+#[test]
+fn detached_shadow_hosts_clear_focus_but_state_preserving_moves_keep_it() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, "<!doctype html><main></main>");
+    let result = engine.eval_in_page(&mut page, r#"
+        const destination = document.querySelector('main');
+        const results = [];
+        for (const mode of ['open', 'closed']) {
+            const host = document.createElement('div');
+            const root = host.attachShadow({mode});
+            const field = document.createElement('input');
+            root.append(field);
+            document.body.append(host);
+            field.focus();
+            results.push(root.activeElement === field && document.activeElement === host);
+            destination.moveBefore(host, null);
+            results.push(root.activeElement === field && document.activeElement === host);
+            host.remove();
+            results.push(root.activeElement === null && document.activeElement === document.body);
+            document.body.append(host);
+            results.push(root.activeElement === null && document.activeElement === document.body);
+        }
+        results.every(Boolean)
+    "#);
+    assert_eq!(result, "true");
+    assert!(page.state.focused.is_none());
+}

@@ -950,10 +950,15 @@ fn sr_active_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
     if r.doc != 0 {
         return Ok(Value::Null);
     }
-    // Retarget the focused element against this shadow root.
-    let t = with_doc(0, |doc| retarget(doc, f, r.node));
-    let in_tree = with_doc(0, |doc| doc.tree_root(t) == r.node && t != r.node);
-    Ok(if in_tree { wrap_main(realm, t) } else { Value::Null })
+    // Retarget the document's connected focus against this shadow root.
+    let target = with_doc(0, |doc| {
+        if !doc.is_connected(f) {
+            return None;
+        }
+        let target = retarget(doc, f, r.node);
+        (target != r.node && doc.tree_root(target) == r.node).then_some(target)
+    });
+    Ok(wrap_opt(realm, r.doc, target))
 }
 
 /// HTML's "retarget A against B".
