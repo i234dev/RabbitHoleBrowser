@@ -574,6 +574,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         wm_bg: None,
         piece_geom: None,
         column_background_table: None,
+        collapsed_cell_borders: Vec::new(),
         wm_m: None,
         in_clamped: false,
         parents3d: Vec::new(),
@@ -663,6 +664,9 @@ struct Painter<'l, 't, 'a> {
     piece_geom: Option<(Rect, Rect, Rect)>,
     /// The table owning the in-flow column backgrounds in this phase.
     column_background_table: Option<&'t LayoutBox>,
+    /// Borders collected after cell backgrounds, for the current table and
+    /// any containing table whose background phase is still in progress.
+    collapsed_cell_borders: Vec<DisplayItem>,
     /// Inside vertical subtrees: their wrappers' mappings composed (the
     /// current logical space onto the outermost horizontal one).
     wm_m: Option<Matrix>,
@@ -1654,6 +1658,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn paint_phase(&mut self, b: &'t LayoutBox, phase: Phase) {
         let table_scope = (phase == Phase::Backgrounds && b.formatting == Formatting::Table)
             .then(|| self.column_background_table.replace(b));
+        let collapsed_border_start = (table_scope.is_some() && Self::table_border_layer(b))
+            .then_some(self.collapsed_cell_borders.len());
         if phase == Phase::Content {
             if let Some(m) = &b.marker {
                 if let Some(img) = m.image.as_ref().filter(|_| b.style.visibility != Visibility::Hidden) {
@@ -1748,6 +1754,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         if let Some(saved) = saved_scope {
             self.pop_clip(saved);
+        }
+        if let Some(start) = collapsed_border_start {
+            self.paint_table_border_layer(b, start);
         }
         if let Some(previous) = table_scope {
             self.column_background_table = previous;
@@ -2087,20 +2096,20 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if !border_first {
                 self.paint_shaped_border(b, sb);
             }
-        } else if style.has_visible_border() && !border_image {
-            let bw = style.border_width;
-            let bs = style.border_style;
-            let bc = style.border_color;
-            self.list.push(DisplayItem::Border {
-                rect,
-                widths: [bw.top, bw.right, bw.bottom, bw.left],
-                colors: [bc.top, bc.right, bc.bottom, bc.left],
-                styles: [bs.top, bs.right, bs.bottom, bs.left],
-                radii: geom.radii,
-            });
+        } else if style.has_visible_border() && !border_image && !Self::table_border_layer(b) {
+            let item = Self::regular_border_item(style, rect, geom.radii);
+            if b.kind == BoxKind::TableCell && Self::ordinary_table_border(b)
+                && self.column_background_table.is_some_and(Self::table_border_layer)
+            {
+                self.collapsed_cell_borders.push(item);
+            } else {
+                self.list.push(item);
+            }
         }
-        if let Some(TablePaint::CollapsedEdges(edges)) = b.table_paint.as_deref() {
-            self.paint_collapsed_edges(b, edges);
+        if !Self::table_border_layer(b) {
+            if let Some(TablePaint::CollapsedEdges(edges)) = b.table_paint.as_deref() {
+                self.paint_collapsed_edges(b, edges);
+            }
         }
         if let Some(crate::widgets::Widget::Overlay(items)) = widget {
             for it in items {
@@ -2113,6 +2122,44 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if let Some(rules) = &b.col_rules {
             self.paint_column_rules(style, rules);
         }
+    }
+
+    /// Conventional collapsed borders form a layer after the grid's
+    /// backgrounds. Boxes with their own shaped or fragmented border
+    /// geometry retain their specialized paint path.
+    fn ordinary_table_border(b: &LayoutBox) -> bool {
+        b.style.border_image.is_none()
+            && b.style.border_shape.is_none()
+            && b.col_pieces.is_none()
+    }
+
+    fn table_border_layer(b: &LayoutBox) -> bool {
+        b.formatting == Formatting::Table && b.style.border_collapse && Self::ordinary_table_border(b)
+    }
+
+    fn regular_border_item(style: &rabbithole_style::ComputedStyle, rect: Rect, radii: Radii) -> DisplayItem {
+        let bw = style.border_width;
+        let bs = style.border_style;
+        let bc = style.border_color;
+        DisplayItem::Border {
+            rect,
+            widths: [bw.top, bw.right, bw.bottom, bw.left],
+            colors: [bc.top, bc.right, bc.bottom, bc.left],
+            styles: [bs.top, bs.right, bs.bottom, bs.left],
+            radii,
+        }
+    }
+
+    fn paint_table_border_layer(&mut self, table: &LayoutBox, start: usize) {
+        if table.style.visibility != Visibility::Hidden && self.visible(&table.rect) {
+            if table.style.has_visible_border() {
+                self.list.push(Self::regular_border_item(&table.style, table.rect, box_radii(table)));
+            }
+            if let Some(TablePaint::CollapsedEdges(edges)) = table.table_paint.as_deref() {
+                self.paint_collapsed_edges(table, edges);
+            }
+        }
+        self.list.items.extend(self.collapsed_cell_borders.drain(start..));
     }
 
     /// Cell halves drawn along non-uniform outer sides or into empty rows.

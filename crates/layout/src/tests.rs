@@ -2004,6 +2004,25 @@ fn captions_follow_the_projected_table_width() {
 }
 
 #[test]
+fn collapsed_table_borders_paint_after_block_backgrounds_before_inline_content() {
+    let markup = "<table><tr><td><div class=overflow><div class=overlay></div></div></td></tr></table>";
+    for (display, color) in [("block", 0x008000), ("inline-block", 0xff0000)] {
+        let fx = Fixture::new(markup, &format!(
+            "body {{ margin: 0 }} table {{ border-collapse: collapse }} \
+             td {{ height: 100px; padding: 0; border-right: 100px solid green; vertical-align: top }} \
+             .overflow {{ width: 0; line-height: 0 }} \
+             .overlay {{ display: {display}; background: red; width: 100px; height: 100px }}"
+        ));
+        let mut canvas = Canvas::new(120, 120);
+        paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+        let pixel = |x: usize| canvas.data[20 * 120 + x];
+        assert_eq!(pixel(25), color, "{display}");
+        assert_eq!(pixel(75), color, "{display}");
+        assert_eq!(pixel(105), 0xffffff, "{display}");
+    }
+}
+
+#[test]
 fn collapsed_borders_extend_into_empty_rows_without_changing_their_size() {
     let fx = Fixture::new(
         "<table><tr><td></td><td></td></tr><tr class=gap></tr>\
