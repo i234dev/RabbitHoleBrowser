@@ -45,7 +45,11 @@ impl Document {
         if id.is_empty() {
             return None;
         }
-        self.descendants(root).find(|&node| self.attr(node, "id") == Some(id))
+        self.descendants(root).find(|&node| self.form_attribute(node, "id") == Some(id))
+    }
+
+    fn form_attribute(&self, node: NodeId, name: &str) -> Option<&str> {
+        self.attr(node, name).filter(|_| self.attr_namespace(node, name).is_none())
     }
 
     fn follow_shadow_reference(&self, mut element: NodeId) -> Option<NodeId> {
@@ -73,7 +77,7 @@ impl Document {
     }
 
     fn form_association(&self, control: NodeId) -> Option<(NodeId, NodeId)> {
-        if let Some(id) = self.attr(control, "form").filter(|_| self.is_connected(control)) {
+        if let Some(id) = self.form_attribute(control, "form").filter(|_| self.is_connected(control)) {
             let exposed = self.first_id_match(self.tree_root(control), id)?;
             let owner = self.follow_shadow_reference(exposed)?;
             return self.is_form(owner).then_some((owner, exposed));
@@ -87,12 +91,12 @@ impl Document {
         let root = self.tree_root(form);
         let connected = self.is_connected(form);
         let referenced = connected && self.shadow_host(root).is_some_and(|host| self.follow_shadow_reference(host) == Some(form));
-        let explicit = self.attr(form, "id")
+        let explicit = self.form_attribute(form, "id")
             .filter(|id| connected && self.first_id_match(root, id) == Some(form));
         let start = if explicit.is_some() { root } else { form };
         let in_tree = (!referenced).then(|| self.descendants(start)).into_iter().flatten().filter(move |&node| {
             self.is_listed_form_control(node)
-                && match self.attr(node, "form").filter(|_| connected) {
+                && match self.form_attribute(node, "form").filter(|_| connected) {
                     Some(id) => explicit == Some(id),
                     None => self.nearest_form_ancestor(node) == Some(form),
                 }
