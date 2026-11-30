@@ -1620,6 +1620,7 @@ struct Animation {
     node: NodeId,
     name: String,
     frames: Vec<Keyframe>,
+    animates_transform: bool,
     clock: Clock,
     /// Position in the element's `animation-name` list.
     index: usize,
@@ -1637,6 +1638,21 @@ struct Animation {
 }
 
 impl Animation {
+    fn active_duration(&self) -> f64 {
+        self.iterations.map_or(f64::INFINITY, |n| self.duration * n)
+    }
+
+    fn keeps_transform_context(&self, now: f64) -> bool {
+        self.animates_transform && self.clock.local(now).is_some_and(|local| {
+            let finished = if self.clock.rate < 0.0 {
+                local <= 0.0
+            } else {
+                self.clock.rate > 0.0 && local >= (self.delay + self.active_duration()).max(0.0)
+            };
+            !finished || matches!(self.fill.as_str(), "forwards" | "both")
+        })
+    }
+
     /// Follow `animation-play-state` (unless a script took control).
     fn set_paused(&mut self, paused: bool, now: f64) {
         let c = &mut self.clock;
@@ -1963,9 +1979,11 @@ impl Engine {
             let viewport = (page.viewport.width, page.viewport.height);
             let root_fs = page.styles.root_font_size;
             let mut frames: Vec<Keyframe> = Vec::new();
+            let mut animates_transform = false;
             for (offsets, decls) in &raw {
                 let styled = rabbithole_style::cascade::apply_over(after, &parent, decls, root_fs, viewport);
                 let declared: Vec<Prop> = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).collect();
+                animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get(&styled, p))).collect();
                 for &o in offsets {
                     let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
@@ -1985,6 +2003,7 @@ impl Engine {
                 node,
                 name: spec.name.clone(),
                 frames,
+                animates_transform,
                 clock,
                 index,
                 timing: spec.timing.clone(),
@@ -2039,6 +2058,9 @@ impl Engine {
         let mut anims: Vec<&Animation> = page.anim.animations.iter().filter(|a| a.node == node).collect();
         anims.sort_by_key(|a| a.index);
         for a in anims {
+            // CSS Animations §2 applies the will-change stacking hint even
+            // during the delay, when the transform has no sampled value.
+            style.creates_stacking_context |= a.keeps_transform_context(now);
             for (p, v) in animation_values(a, &style, now) {
                 // `!important` declarations override animations.
                 if base.important.as_ref().is_some_and(|names| names.iter().any(|n| p.covered_by(n))) {
@@ -2319,7 +2341,7 @@ impl Engine {
             }
             a.clock = clock;
             // Seeking back before the end runs it again.
-            let active = a.iterations.map(|n| a.duration * n).unwrap_or(f64::INFINITY);
+            let active = a.active_duration();
             if let Some(local) = a.clock.local(now) {
                 if local - a.delay < active && (a.clock.rate >= 0.0 || local > 0.0) {
                     a.finished = false;
@@ -2392,10 +2414,7 @@ impl Engine {
             if local < 0.0 {
                 continue;
             }
-            let active = match a.iterations {
-                Some(n) => a.duration * n,
-                None => f64::INFINITY,
-            };
+            let active = a.active_duration();
             if local >= active || (a.clock.rate < 0.0 && local + a.delay <= 0.0 && a.started) {
                 a.finished = true;
                 page.anim.events.push(QueuedEvent { node: a.node, ty: "animationend", name: a.name.clone(), elapsed: (active / 1000.0) as f32, transition: false });
@@ -2596,10 +2615,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
 fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop, Val)> {
     let Some(local) = a.clock.local(now) else { return Vec::new() };
     let local = local - a.delay;
-    let active = match a.iterations {
-        Some(n) => a.duration * n,
-        None => f64::INFINITY,
-    };
+    let active = a.active_duration();
     let fill_back = a.fill == "backwards" || a.fill == "both";
     let fill_fwd = a.fill == "forwards" || a.fill == "both";
     let (iter, progress) = if local < 0.0 {

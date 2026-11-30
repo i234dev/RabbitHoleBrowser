@@ -35,6 +35,32 @@ fn animations_present_at_load_apply() {
 }
 
 #[test]
+fn transform_animation_stacking_context_follows_delay_fill_and_cancel() {
+    let mut e = engine();
+    let blue = (0, 0, 255);
+    let green = (0, 128, 0);
+    for (fill, action, expected) in [
+        ("none", "", blue),
+        ("none", "a.finish();", green),
+        ("forwards", "a.finish();", blue),
+        ("forwards", "a.cancel();", green),
+    ] {
+        let p = load(&mut e, &format!(
+            "<!doctype html><style>
+                body {{ margin: 0 }}
+                #back {{ position: fixed; top: 50px; width: 100px; height: 100px; background: green }}
+                #t {{ width: 100px; height: 100px; background: blue; animation: k 100s 100s {fill} }}
+                @keyframes k {{ from, to {{ scale: none }} }}
+            </style><div id=back></div><div id=t></div><script>
+                const [a] = document.getElementById('t').getAnimations();
+                {action}
+            </script>"
+        ));
+        assert_eq!(rgb(&e, &p, 50, 75), expected, "{fill} {action}");
+    }
+}
+
+#[test]
 fn important_declarations_override_animations() {
     let mut e = engine();
     let p = load(&mut e, &format!("<!doctype html><style>{STYLE} #t {{ opacity: 1 !important }}</style><div id=t></div>"));
