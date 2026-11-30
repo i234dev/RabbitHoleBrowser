@@ -66,6 +66,8 @@ pub(crate) enum Reflect {
     ProgressValue,
     /// One of the six points on a meter's gauge.
     MeterValue,
+    /// The IDL value for an autofill token list on a control.
+    Autocomplete,
     /// A URL resolved against the document base.
     Url,
     /// Like `Url`, but the document URL when absent or empty (`formAction`).
@@ -197,6 +199,45 @@ fn meter_value(n: NodeRef, attr: &str, candidate: Option<f64>) -> f64 {
     }
 }
 
+fn autocomplete_value(raw: &str, hidden: bool) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let tokens: Vec<_> = lower.split_ascii_whitespace().collect();
+    match tokens.as_slice() {
+        ["off" | "on"] if !hidden => return tokens[0].to_owned(),
+        ["webauthn"] => return "webauthn".into(),
+        _ => {}
+    }
+
+    let field_tokens = tokens.strip_suffix(&["webauthn"]).unwrap_or(&tokens);
+    let Some((&field, mut prefix)) = field_tokens.split_last() else { return String::new() };
+    let contact = match field {
+        "tel" | "tel-country-code" | "tel-national" | "tel-area-code" | "tel-local"
+        | "tel-local-prefix" | "tel-local-suffix" | "tel-extension" | "email" | "impp" => true,
+        "name" | "honorific-prefix" | "given-name" | "additional-name" | "family-name"
+        | "honorific-suffix" | "nickname" | "username" | "new-password" | "current-password"
+        | "one-time-code" | "organization-title" | "organization" | "street-address"
+        | "address-line1" | "address-line2" | "address-line3" | "address-level4"
+        | "address-level3" | "address-level2" | "address-level1" | "country" | "country-name"
+        | "postal-code" | "cc-name" | "cc-given-name" | "cc-additional-name"
+        | "cc-family-name" | "cc-number" | "cc-exp" | "cc-exp-month" | "cc-exp-year"
+        | "cc-csc" | "cc-type" | "transaction-currency" | "transaction-amount"
+        | "language" | "bday" | "bday-day" | "bday-month" | "bday-year"
+        | "sex" | "url" | "photo" => false,
+        _ => return String::new(),
+    };
+    if contact && matches!(prefix.last(), Some(&("home" | "work" | "mobile" | "fax" | "pager"))) {
+        prefix = &prefix[..prefix.len() - 1];
+    }
+    if matches!(prefix.last(), Some(&("shipping" | "billing"))) {
+        prefix = &prefix[..prefix.len() - 1];
+    }
+    match prefix {
+        [] => tokens.join(" "),
+        [section] if section.starts_with("section-") => tokens.join(" "),
+        _ => String::new(),
+    }
+}
+
 fn url_value(raw: Option<String>) -> Value {
     match raw {
         Some(r) => {
@@ -244,6 +285,11 @@ fn reflect_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
             Value::Number(value.clamp(0.0, max))
         }
         Reflect::MeterValue => Value::Number(meter_value(n, &spec.attr, raw.as_deref().and_then(parse_float))),
+        Reflect::Autocomplete => {
+            let hidden = with_doc(n.doc, |doc| doc.is_element(n.node, "input"))
+                && crate::element::get_attribute(n, "type").is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"));
+            Value::str(&autocomplete_value(raw.as_deref().unwrap_or_default(), hidden))
+        }
         Reflect::Url => url_value(raw),
         Reflect::UrlOrDocument => match raw {
             Some(r) if !r.is_empty() => url_value(Some(r)),
@@ -473,6 +519,9 @@ pub(crate) fn install(realm: &mut Realm) {
     def("HTMLElement", "inputMode", "inputmode", enumerated(&["none", "text", "tel", "url", "email", "numeric", "decimal", "search"], None, None));
     // Forms.
     def("HTMLFormElement", "autocomplete", "autocomplete", enumerated(&["on", "off"], Some("on"), Some("on")));
+    for iface in ["HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement"] {
+        def(iface, "autocomplete", "autocomplete", Reflect::Autocomplete);
+    }
     def("HTMLFormElement", "enctype", "enctype", enumerated(FORM_ENCTYPES, Some(FORM_ENCTYPES[0]), Some(FORM_ENCTYPES[0])));
     def("HTMLFormElement", "encoding", "enctype", enumerated(FORM_ENCTYPES, Some(FORM_ENCTYPES[0]), Some(FORM_ENCTYPES[0])));
     def("HTMLFormElement", "method", "method", enumerated(&["get", "post", "dialog"], Some("get"), Some("get")));
