@@ -935,7 +935,7 @@ impl TreeBuilder {
         if self.doc.has_custom_element_registry_associations() {
             let registry = self.doc.custom_element_registry(place.0);
             if self.doc.custom_element_registry(el) == rabbithole_dom::CustomElementRegistry::Global {
-                self.doc.set_custom_element_registry(el, registry);
+                self.doc.set_custom_element_registry(el, registry.for_parsed_child());
             }
         }
         self.insert_at(place, el);
@@ -1512,7 +1512,7 @@ impl TreeBuilder {
             keep_registry_null: flag("shadowrootcustomelementregistry"),
         });
         if flag("shadowrootcustomelementregistry") {
-            self.doc.set_custom_element_registry(root, rabbithole_dom::CustomElementRegistry::Null);
+            self.doc.set_custom_element_registry(root, rabbithole_dom::CustomElementRegistry::Null { keep: true });
         }
         let reference = t.attrs.iter().find(|(name, _)| name == "shadowrootreferencetarget").map(|(_, value)| value.clone());
         self.doc.set_shadow_reference_target(root, reference);

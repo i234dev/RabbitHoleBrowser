@@ -27,8 +27,22 @@ pub type NodeId = usize;
 pub enum CustomElementRegistry {
     #[default]
     Global,
-    Null,
+    Null { keep: bool },
     Scoped(u64),
+}
+
+impl CustomElementRegistry {
+    pub fn is_null(self) -> bool {
+        matches!(self, Self::Null { .. })
+    }
+
+    pub fn for_parsed_child(self) -> Self {
+        if self.is_null() { Self::Null { keep: false } } else { self }
+    }
+
+    fn effective_global(self) -> Self {
+        if self == Self::Global { self } else { Self::Null { keep: false } }
+    }
 }
 
 /// Text-control offsets use UTF-16 code units, as the HTML selection API does.
@@ -697,7 +711,7 @@ impl Document {
         let null_registry = attrs.iter().any(|(name, _)| name == "customelementregistry");
         let element = self.create(NodeData::Element(ElementData { tag, attrs, ns: Namespace::Html, prefix }));
         if null_registry {
-            self.set_custom_element_registry(element, CustomElementRegistry::Null);
+            self.set_custom_element_registry(element, CustomElementRegistry::Null { keep: true });
         }
         if open_details {
             self.note_details_toggle(element, true);
@@ -715,7 +729,7 @@ impl Document {
     pub fn custom_element_registry(&self, node: NodeId) -> CustomElementRegistry {
         self.custom_element_registries.get(&node).copied().unwrap_or_else(|| {
             if self.shadow_info.get(&node).is_some_and(|info| info.keep_registry_null) {
-                CustomElementRegistry::Null
+                CustomElementRegistry::Null { keep: true }
             } else {
                 CustomElementRegistry::Global
             }
@@ -747,7 +761,32 @@ impl Document {
                 self.parent(node).map_or(registry, |parent| self.custom_element_registry(parent))
             };
             if registry != CustomElementRegistry::Global {
-                self.set_custom_element_registry(node, registry);
+                self.set_custom_element_registry(node, registry.for_parsed_child());
+            }
+        }
+    }
+
+    /// Retarget global and inherited-null associations after adopting a
+    /// subtree. The input is in shadow-including tree order.
+    pub fn retarget_custom_element_registries(&mut self, nodes: &[NodeId], source_has_global: bool, destination: CustomElementRegistry) {
+        let destination = destination.effective_global();
+        for &node in nodes {
+            let shadow = self.is_shadow_root(node);
+            if !shadow && !self.tag(node).is_some_and(|tag| !tag.starts_with('#')) {
+                continue;
+            }
+            let current = self.custom_element_registry(node);
+            let next = match current {
+                CustomElementRegistry::Scoped(_) | CustomElementRegistry::Null { keep: true } => continue,
+                CustomElementRegistry::Global if source_has_global => destination,
+                _ if shadow => destination,
+                _ => match self.parent(node) {
+                    Some(parent) if self.tag(parent) != Some("#fragment") => self.custom_element_registry(parent).effective_global(),
+                    _ => destination,
+                },
+            };
+            if next != current {
+                self.set_custom_element_registry(node, next);
             }
         }
     }
@@ -1764,7 +1803,7 @@ impl Document {
                     };
                     self.shadow_info.insert(r, info);
                     if info.keep_registry_null {
-                        self.set_custom_element_registry(r, CustomElementRegistry::Null);
+                        self.set_custom_element_registry(r, CustomElementRegistry::Null { keep: true });
                     }
                     let reference = self.attr(t, "shadowrootreferencetarget").map(str::to_owned);
                     self.set_shadow_reference_target(r, reference);
