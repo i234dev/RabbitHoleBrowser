@@ -961,11 +961,17 @@ impl Document {
 
     fn detach_inner(&mut self, child: NodeId, moving: bool) {
         let Some(parent) = self.nodes[child].parent else { return };
-        if !moving && !self.open_popovers.is_empty() {
+        if !moving && !self.top_layer.is_empty() {
             let removed: Vec<_> = self.top_layer.iter().rev().copied().filter(|&node| {
-                self.popover_open(node) && self.is_shadow_including_inclusive_ancestor(child, node)
+                self.is_shadow_including_inclusive_ancestor(child, node)
             }).collect();
-            for node in removed { self.hide_popover_without_events(node); }
+            for node in removed {
+                if self.popover_open(node) {
+                    self.hide_popover_without_events(node);
+                } else if self.is_element(node, "dialog") {
+                    self.top_layer.retain(|&top| top != node);
+                }
+            }
         }
         if self.has_live_positions() {
             self.live_before_remove(parent, child, moving);
