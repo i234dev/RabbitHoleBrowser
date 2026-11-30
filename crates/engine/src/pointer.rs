@@ -7,7 +7,7 @@
 
 use rabbithole_dom::{BoundaryPoint, Document, NodeId};
 use rabbithole_net::Url;
-use rabbithole_script::{EventDetail, EventInit};
+use rabbithole_script::{EventDetail, EventInit, HostEnv};
 
 use crate::forms::{control_kind, set_attr, ControlKind};
 use crate::select::SelectStart;
@@ -889,6 +889,9 @@ impl Engine {
         });
         let act = activation_element(&page.doc, target);
         let kind = act.map(|a| control_kind(&page.doc, a)).unwrap_or(ControlKind::Other);
+        let image_coordinates = act.filter(|&node| page.doc.is_image_submit_button(node) && page.images.contains_key(&node))
+            .and_then(|node| EngineEnv { engine: self, page: &mut *page }.mouse_offset(node, x, y))
+            .map(|(x, y)| (x as i32, y as i32));
         let is_input_or_button = act.map(|a| matches!(page.doc.tag(a), Some("input" | "button"))).unwrap_or(false);
         // Legacy pre-activation: checkboxes and radios change before the
         // click is dispatched and revert if it is cancelled.
@@ -1002,6 +1005,9 @@ impl Engine {
                 }
                 ControlKind::Submit => match page.form_of(a) {
                     Some(form) if page.doc.is_submit_button(a) && !page.doc.form_control_disabled(a) => {
+                        if let Some(coordinates) = image_coordinates.filter(|_| page.doc.is_image_submit_button(a)) {
+                            page.doc.set_image_submit_coordinates(a, coordinates);
+                        }
                         out.merge(self.submit_form_from_user(page, form, Some(a)));
                         ClickAction::Changed
                     }

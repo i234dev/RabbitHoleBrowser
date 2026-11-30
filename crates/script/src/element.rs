@@ -3589,7 +3589,7 @@ pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Opti
     Ok(())
 }
 
-fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>) -> JsResult<()> {
+pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>) -> JsResult<()> {
     if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
         return Ok(());
     }

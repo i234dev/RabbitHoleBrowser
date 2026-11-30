@@ -140,12 +140,13 @@ pub fn form_data_set(
         let name = doc.attr(n, "name").unwrap_or("").to_string();
         match kind {
             ControlKind::Submit | ControlKind::Button | ControlKind::Reset => {
-                if Some(n) == submitter && !name.is_empty() {
-                    let is_image = doc.attr(n, "type").map(|t| t.eq_ignore_ascii_case("image")).unwrap_or(false);
-                    if is_image {
-                        fields.push((format!("{name}.x"), "0".into()));
-                        fields.push((format!("{name}.y"), "0".into()));
-                    } else {
+                if Some(n) == submitter {
+                    if doc.is_image_submit_button(n) {
+                        let prefix = if name.is_empty() { String::new() } else { format!("{name}.") };
+                        let (x, y) = doc.image_submit_coordinates(n);
+                        fields.push((format!("{prefix}x"), x.to_string()));
+                        fields.push((format!("{prefix}y"), y.to_string()));
+                    } else if !name.is_empty() {
                         fields.push((name, doc.attr(n, "value").unwrap_or("").to_string()));
                     }
                 }
@@ -215,7 +216,7 @@ pub(crate) fn submit_request_with_entries(
 ) -> Option<Request> {
     use rabbithole_script::FormSubmissionValue;
     let doc = &page.doc;
-    if !doc.is_connected(form) {
+    if !doc.is_connected(form) || doc.submission_uses_dialog(form, submitter) {
         return None;
     }
     let attr = |name: &str| -> Option<String> {
@@ -226,7 +227,7 @@ pub(crate) fn submit_request_with_entries(
     };
     let action = attr("action").unwrap_or_default();
     let mut url = if action.trim().is_empty() { page.url.clone() } else { page.resolve(&action)? };
-    let method = attr("method").map(|m| m.trim().to_ascii_lowercase()).unwrap_or_else(|| "get".into());
+    let method = attr("method").map(|m| m.to_ascii_lowercase()).unwrap_or_else(|| "get".into());
     let enctype = attr("enctype").map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();
     let (fields, file_parts) = if let Some(entries) = entries {
         let fields = entries.iter().map(|(name, value)| {
@@ -262,7 +263,6 @@ pub(crate) fn submit_request_with_entries(
             };
             Request::post(url, body)
         }
-        "dialog" => return None,
         _ => {
             // GET: replace the query with the urlencoded data set, in the
             // form's encoding (accept-charset, else the document's).

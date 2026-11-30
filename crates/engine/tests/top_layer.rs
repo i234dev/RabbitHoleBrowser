@@ -222,6 +222,31 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn dialog_form_submission_preserves_form_events_and_closes_without_navigation() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=panel><form id=delivery method=post action='https://invalid.test/' \
+         target=another rel=noopener><button id=action formmethod=dialog>Submit</button></form></dialog>",
+        Url::parse("https://example.test/initial").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel'), form = document.getElementById('delivery');
+        const button = document.getElementById('action'), log = [];
+        form.addEventListener('submit', event => log.push('submit:' + (event.submitter === button)));
+        form.addEventListener('formdata', () => log.push('formdata'));
+        panel.returnValue = 'prior';
+        panel.showModal();
+        form.requestSubmit(button);
+        const first = [panel.open, panel.returnValue].join(',');
+        panel.showModal();
+        button.value = '';
+        button.click();
+        [first, panel.open, panel.returnValue, log.join(','), location.pathname].join('|');
+    "#), "false,prior|false||submit:true,formdata,submit:true,formdata|/initial");
+}
+
+#[test]
 fn changing_a_popover_attribute_closes_it_and_keeps_reentrant_writes() {
     let mut engine = engine();
     let mut page = engine.load_html(
