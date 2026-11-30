@@ -1651,33 +1651,6 @@ fn delegating_root(doc: &rabbithole_dom::Document, n: NodeId) -> Option<NodeId> 
     doc.shadow_info.get(&root).filter(|i| i.delegates_focus).map(|_| root)
 }
 
-/// HTML "focus delegate" of a shadow host: its shadow tree's autofocus
-/// delegate, else the first focusable area in tree order (looking into
-/// nested hosts that delegate focus).
-fn focus_delegate(doc: &rabbithole_dom::Document, host: NodeId) -> Option<NodeId> {
-    let root = delegating_root(doc, host)?;
-    let kids: Vec<NodeId> = doc.descendants(root).skip(1).collect();
-    for &d in &kids {
-        if doc.attr(d, "autofocus").is_some() {
-            if focusable_element(doc, d) {
-                return Some(d);
-            }
-            if let Some(f) = focus_delegate(doc, d) {
-                return Some(f);
-            }
-        }
-    }
-    for d in kids {
-        if focusable_element(doc, d) {
-            return Some(d);
-        }
-        if let Some(f) = focus_delegate(doc, d) {
-            return Some(f);
-        }
-    }
-    None
-}
-
 /// Is `n` a shadow-including ancestor of `of`?
 fn shadow_including_ancestor(doc: &rabbithole_dom::Document, n: NodeId, of: NodeId) -> bool {
     let mut cur = Some(of);
@@ -1707,7 +1680,7 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
             if focused.is_some_and(|f| f != n.node && shadow_including_ancestor(doc, n.node, f)) {
                 return None;
             }
-            return focus_delegate(doc, n.node);
+            return doc.shadow_focus_delegate(n.node, &|node| focusable_element(doc, node));
         }
         focusable_element(doc, n.node).then_some(n.node)
     }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node));
