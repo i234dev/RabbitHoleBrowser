@@ -2102,10 +2102,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.paint_shaped_border(b, sb);
             }
         } else if style.has_visible_border() && !border_image
-            && !(Self::ordinary_table_border(b) && (Self::table_border_layer(b) || b.projected_table_border))
+            && !(b.has_straight_table_border() && (Self::table_border_layer(b) || b.projected_table_border))
         {
             let item = Self::regular_border_item(style, rect, geom.radii);
-            if b.kind == BoxKind::TableCell && Self::ordinary_table_border(b)
+            if b.kind == BoxKind::TableCell && b.has_straight_table_border()
                 && self.column_background_table.is_some_and(Self::table_border_layer)
             {
                 self.collapsed_cell_borders.push(item);
@@ -2131,19 +2131,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
-    /// Conventional collapsed borders form a layer after the grid's
-    /// backgrounds. Boxes with their own shaped or fragmented border
-    /// geometry retain their specialized paint path.
-    fn ordinary_table_border(b: &LayoutBox) -> bool {
-        b.style.border_image.is_none()
-            && b.style.border_shape.is_none()
-            && b.style.corner_shape.iter().all(|corner| *corner == rabbithole_style::CornerShape::Round)
-            && b.col_pieces.is_none()
-    }
-
     fn table_border_layer(b: &LayoutBox) -> bool {
         b.formatting == Formatting::Table && b.style.border_collapse
-            && (Self::ordinary_table_border(b) || matches!(b.table_paint.as_deref(), Some(TablePaint::CollapsedBorders { projected: Some(_), .. })))
+            && (b.has_straight_table_border() || matches!(b.table_paint.as_deref(), Some(TablePaint::CollapsedBorders { projected: Some(_), .. })))
     }
 
     fn regular_border_item(style: &rabbithole_style::ComputedStyle, rect: Rect, radii: Radii) -> DisplayItem {

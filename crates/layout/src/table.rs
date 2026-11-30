@@ -1315,12 +1315,16 @@ impl<'a> Layouter<'a> {
         let vertical = table.style.layout_transposed.then_some(table.style.writing_mode);
         let orig = |b: &LayoutBox| self.cascaded_table_border_style(b, vertical);
         let table_style = orig(table);
-        let cells: Vec<_> = grid.cells.iter().map(|cell| orig(cell_ref(table, cell))).collect();
+        let cells: Vec<_> = grid.cells.iter().map(|cell| {
+            let cell = cell_ref(table, cell);
+            (orig(cell), cell.has_straight_table_border())
+        }).collect();
         let row_styles: Vec<_> = grid.rows.iter().map(|&row| orig(row_ref(table, row))).collect();
         let (col_styles, col_groups) = grid_column_border_styles(table, grid, &orig);
         let row_groups: Vec<_> = table.children.iter().map(|child| is_row_group(child).then(|| orig(child))).collect();
         let borders = VisibleTableBorders {
             grid, rows: &rows, columns: &columns, rtl, table: &table_style, cells: &cells,
+            paint_outer: table.has_straight_table_border() && table_style.visibility != rabbithole_style::Visibility::Hidden,
             row_styles: &row_styles, row_groups: &row_groups, col_styles: &col_styles, col_groups: &col_groups,
         };
         borders.segments()
@@ -1508,7 +1512,8 @@ struct VisibleTableBorders<'a> {
     columns: &'a [TrackBand],
     rtl: bool,
     table: &'a ComputedStyle,
-    cells: &'a [Rc<ComputedStyle>],
+    cells: &'a [(Rc<ComputedStyle>, bool)],
+    paint_outer: bool,
     row_styles: &'a [Rc<ComputedStyle>],
     row_groups: &'a [Option<Rc<ComputedStyle>>],
     col_styles: &'a [Option<Rc<ComputedStyle>>],
@@ -1563,8 +1568,8 @@ impl VisibleSeam {
 impl VisibleTableBorders<'_> {
     fn cell_candidates(&self, before: Option<usize>, after: Option<usize>, sides: [usize; 2], earlier: usize) -> VisibleSeam {
         let parts = [before, after];
-        let candidate = |i: usize| parts[i].map_or(NO_BORDER, |c| side(&self.cells[c], sides[i], CELL));
-        let paint = parts.map(|c| c.is_none_or(|c| self.cells[c].visibility != rabbithole_style::Visibility::Hidden));
+        let candidate = |i: usize| parts[i].map_or(NO_BORDER, |c| side(&self.cells[c].0, sides[i], CELL));
+        let paint = parts.map(|c| c.is_none_or(|c| self.cells[c].1 && self.cells[c].0.visibility != rabbithole_style::Visibility::Hidden));
         VisibleSeam { border: better(candidate(earlier), candidate(1 - earlier)), paint }
     }
 
@@ -1596,7 +1601,7 @@ impl VisibleTableBorders<'_> {
                     seam.border = better(seam.border, side(group, edge_side, COLGROUP));
                 }
                 seam.border = better(seam.border, side(self.table, edge_side, TABLE));
-                seam.paint[i] = self.table.visibility != rabbithole_style::Visibility::Hidden;
+                seam.paint[i] = self.paint_outer;
             }
         }
         seam
@@ -1632,7 +1637,7 @@ impl VisibleTableBorders<'_> {
                     seam.border = better(seam.border, side(group, edge_side, GROUP));
                 }
                 seam.border = better(seam.border, side(self.table, edge_side, TABLE));
-                seam.paint[i] = self.table.visibility != rabbithole_style::Visibility::Hidden;
+                seam.paint[i] = self.paint_outer;
             }
         }
         seam
