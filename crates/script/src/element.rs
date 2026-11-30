@@ -1929,7 +1929,7 @@ fn input_value_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
     Ok(Value::str(&match tag.as_str() {
         "textarea" => control_value(n).unwrap_or_else(|| with_doc(n.doc, |doc| doc.text_content(n.node))),
         "select" => select_value(n),
-        "option" => option_value(n),
+        "option" => with_doc(n.doc, |doc| doc.option_value(n.node)),
         "button" => get_attribute(n, "value").unwrap_or_default(),
         "input" if input_value_mode_is_value(n) => control_value(n).unwrap_or_default(),
         _ => {
@@ -2320,18 +2320,19 @@ fn options_of(n: NodeRef) -> Vec<NodeId> {
     with_doc(n.doc, |doc| doc.select_options(n.node))
 }
 
-fn option_value(n: NodeRef) -> String {
-    get_attribute(n, "value").unwrap_or_else(|| with_doc(n.doc, |doc| doc.text_content(n.node).trim().to_string()))
-}
-
 fn select_value(n: NodeRef) -> String {
-    let option = with_doc(n.doc, |doc| doc.select_options(n.node).into_iter().find(|&o| doc.is_option_selected(o)));
-    option.map(|o| option_value(NodeRef { doc: n.doc, node: o })).unwrap_or_default()
+    with_doc(n.doc, |doc| {
+        doc.select_options(n.node).into_iter().find(|&o| doc.is_option_selected(o))
+            .map(|o| doc.option_value(o))
+            .unwrap_or_default()
+    })
 }
 
 fn set_select_value(n: NodeRef, v: &str) {
-    let index = options_of(n).iter().position(|&o| option_value(NodeRef { doc: n.doc, node: o }) == v);
-    with_doc(n.doc, |doc| doc.set_select_index(n.node, index));
+    with_doc(n.doc, |doc| {
+        let index = doc.select_options(n.node).into_iter().position(|o| doc.option_value(o) == v);
+        doc.set_select_index(n.node, index);
+    });
     if n.doc == 0 { mark_dirty(); }
 }
 
@@ -2403,7 +2404,7 @@ fn select_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 
 fn option_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "text")?;
-    Ok(Value::str(with_doc(n.doc, |doc| doc.text_content(n.node)).split_ascii_whitespace().collect::<Vec<_>>().join(" ").as_str()))
+    Ok(Value::str(&with_doc(n.doc, |doc| doc.option_text(n.node))))
 }
 
 fn option_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -2433,7 +2434,7 @@ fn option_label_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 fn option_value_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "value")?;
-    Ok(Value::str(&option_value(n)))
+    Ok(Value::str(&with_doc(n.doc, |doc| doc.option_value(n.node))))
 }
 
 fn option_selected_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

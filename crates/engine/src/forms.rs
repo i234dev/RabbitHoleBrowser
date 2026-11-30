@@ -100,7 +100,7 @@ fn is_disabled(doc: &Document, node: NodeId) -> bool {
 fn select_values(doc: &Document, select: NodeId) -> Vec<String> {
     doc.select_options(select).into_iter()
         .filter(|&o| doc.is_option_selected(o) && !doc.option_disabled(o))
-        .map(|o| doc.attr(o, "value").map(str::to_string).unwrap_or_else(|| doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ")))
+        .map(|o| doc.option_value(o))
         .collect()
 }
 
@@ -271,7 +271,7 @@ impl Page {
     pub fn control_text(&self, node: NodeId) -> String {
         match control_kind(&self.doc, node) {
             ControlKind::Select => self.doc.select_options(node).into_iter().find(|&o| self.doc.is_option_selected(o))
-                .map(|o| self.doc.attr(o, "value").map(str::to_string).unwrap_or_else(|| self.doc.text_content(o).trim().to_string())).unwrap_or_default(),
+                .map(|o| self.doc.option_value(o)).unwrap_or_default(),
             ControlKind::TextArea => self.doc.control_value(node).map(|v| v.to_string()).unwrap_or_else(|| self.doc.text_content(node)),
             _ => self.doc.control_value(node).unwrap_or("").to_string(),
         }
@@ -315,8 +315,8 @@ impl Page {
             .select_options(select)
             .into_iter()
             .map(|n| {
-                let label = self.doc.attr(n, "label").map(|l| l.to_string()).unwrap_or_else(|| self.doc.text_content(n).trim().to_string());
-                let value = self.doc.attr(n, "value").map(|v| v.to_string()).unwrap_or_else(|| self.doc.text_content(n).trim().to_string());
+                let label = self.doc.attr(n, "label").map(str::to_owned).unwrap_or_else(|| self.doc.option_text(n));
+                let value = self.doc.option_value(n);
                 (label, value, self.doc.is_option_selected(n), self.doc.option_disabled(n))
             })
             .collect()
