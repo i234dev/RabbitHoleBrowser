@@ -1722,6 +1722,21 @@ fn empty_table_row_groups_keep_their_height_and_position() {
 }
 
 #[test]
+fn fixed_table_intrinsic_floor_uses_column_declarations() {
+    let html = "<div><table><tr><td style='width:50px'></td>\
+                <td><div style='width:100px'></div></td></tr></table></div>";
+    for (width, expected) in [("10px", 50.0), ("auto", 150.0), ("max-content", 150.0)] {
+        let css = format!(
+            "body > div {{ width: 0 }} table {{ table-layout: fixed; width: {width}; border-spacing: 0 }} \
+             td {{ padding: 0 }}"
+        );
+        let fx = Fixture::new(html, &css);
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "table")[0].rect.w, expected);
+    }
+}
+
+#[test]
 fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
     let fx = Fixture::new(
         "<table><tbody><tr><td></td><td></td></tr><tr><td></td><td></td></tr></tbody></table>",
