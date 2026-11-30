@@ -1066,6 +1066,24 @@ fn rich_editing_deletes_one_adjacent_noneditable_child_at_a_time() {
 }
 
 #[test]
+fn rich_editing_removes_a_standalone_break_without_joining_its_blocks() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable><p>abc</p><br><ul><li>def</li></ul></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection();
+        editor.focus();
+        selection.collapse(editor.querySelector('p').firstChild, 3);
+        document.execCommand('forwardDelete');
+        const forward = editor.innerHTML;
+        document.execCommand('undo');
+        selection.collapse(editor.querySelector('li').firstChild, 0);
+        document.execCommand('delete');
+        return [forward, editor.innerHTML].join('|');
+    })()"#);
+    assert_eq!(result, "<p>abc</p><ul><li>def</li></ul>|<p>abc</p><ul><li>def</li></ul>");
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);

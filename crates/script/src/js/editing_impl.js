@@ -1174,7 +1174,13 @@
     }
     return null;
   }
-  function deleteAdjacentNonEditable(t, forward) {
+  function isBlockSeparator(node) {
+    if (node.localName !== 'br') return false;
+    const before = node.previousSibling, after = node.nextSibling;
+    const beforeBlock = isBlock(before), afterBlock = isBlock(after);
+    return (beforeBlock || afterBlock) && (!before || beforeBlock) && (!after || afterBlock);
+  }
+  function deleteAdjacentElement(t, forward) {
     const { host, range } = t;
     if (!range.collapsed) return false;
     const point = range.startContainer, offset = range.startOffset;
@@ -1183,7 +1189,7 @@
     while (node) {
       if (node.nodeType === 1) {
         const parent = node.parentElement;
-        if (node.contentEditable === 'false' && editingHost(parent) === host) {
+        if ((node.contentEditable === 'false' || isBlockSeparator(node)) && editingHost(parent) === host) {
           node.remove();
           if (!parent.hasChildNodes() && (parent === host || isBlock(parent))) {
             parent.appendChild(caretBreak(host.ownerDocument));
@@ -1729,8 +1735,8 @@
       value = N.editingPlaintext(value);
       cmd = 'inserttext';
     }
-    // A noneditable child is editable as an object from its surrounding host.
-    if (!t.control && (cmd === 'delete' || cmd === 'forwarddelete') && deleteAdjacentNonEditable(t, cmd === 'forwarddelete')) {
+    // A noneditable child or standalone break is an editing unit of its own.
+    if (!t.control && (cmd === 'delete' || cmd === 'forwarddelete') && deleteAdjacentElement(t, cmd === 'forwarddelete')) {
       state.typing = null;
       input(t.host, inputTypeFor(cmd));
       return true;
