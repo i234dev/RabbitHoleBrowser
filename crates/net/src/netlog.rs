@@ -50,7 +50,7 @@ impl NetLogEntry {
             return "fetch";
         }
         match self.dest {
-            Destination::Document => "document",
+            Destination::Document | Destination::Frame | Destination::IFrame => "document",
             Destination::Script => "script",
             Destination::Style => "stylesheet",
             Destination::Image => "image",
@@ -108,7 +108,7 @@ impl NetLog {
             e.size = size;
             e.duration = Some(e.started.elapsed());
             let textual = e.api
-                || e.dest == Destination::Document
+                || e.dest.is_navigation()
                 || content_type.contains("json")
                 || content_type.starts_with("text/")
                 || content_type.contains("xml");
