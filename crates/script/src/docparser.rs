@@ -186,7 +186,12 @@ pub(crate) fn write(realm: &mut Realm, d: u32, text: &str) -> JsResult<()> {
         }
     }
     check_dynamic_markup(realm, d, "write")?;
-    if d == 0 && state().borrow().running_module_script && !has_insertion_point(d) {
+    let ignore_destructive_write = d == 0 && {
+        let host = state();
+        let host = host.borrow();
+        host.running_module_script || host.running_async_script
+    };
+    if ignore_destructive_write && !has_insertion_point(d) {
         return Ok(());
     }
     let mut ap = parser_of(d);

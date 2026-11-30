@@ -103,7 +103,7 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
     };
     deliver(LoadResult::Loaded(outcome));
     if let Some((page_url, mut scripts)) = deferred {
-        job.loader.fetch_script_sources(&page_url, &mut scripts);
+        job.loader.fetch_non_async_script_sources(&page_url, &mut scripts);
         deliver(LoadResult::Scripts(scripts));
     }
     if let Some(stream) = download {
