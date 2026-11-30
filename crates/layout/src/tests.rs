@@ -1642,6 +1642,38 @@ fn zero_column_rows_have_no_collapsed_border() {
 }
 
 #[test]
+fn table_cell_vertical_alignment_uses_content_inside_a_declared_block_size() {
+    let markup = "<table><tr><td class=top><div></div></td><td class=middle><div></div></td>\
+                  <td class=bottom><div></div></td></tr></table>";
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl"] {
+        let fx = Fixture::new(markup, &format!(
+            "body {{ margin: 0 }} table {{ writing-mode: {mode}; border-spacing: 0 }} \
+             td {{ block-size: 40px; inline-size: 60px; padding: 2px; border: 2px solid }} \
+             div {{ block-size: 10px; inline-size: 8px }} \
+             .top {{ vertical-align: top }} .middle {{ vertical-align: middle }} .bottom {{ vertical-align: bottom }}"
+        ));
+        let tree = fx.layout();
+        let physical_rect = |layout_box: &LayoutBox| {
+            tree.box_in_document(&fx.doc, layout_box.node.unwrap()).unwrap().1
+        };
+        let row = physical_rect(fx.find(&tree, "tr")[0]);
+        assert_eq!(if mode == "horizontal-tb" { row.h } else { row.w }, 48.0);
+        let cells = fx.find(&tree, "td");
+        let contents = fx.find(&tree, "div");
+        let gaps: Vec<_> = cells.iter().zip(contents).map(|(cell, content)| {
+            let cell = physical_rect(cell);
+            let content = physical_rect(content);
+            match mode {
+                "horizontal-tb" => content.y - cell.y,
+                "vertical-lr" => content.x - cell.x,
+                _ => cell.right() - content.right(),
+            }
+        }).collect();
+        assert_eq!(gaps, [4.0, 19.0, 34.0], "{mode}");
+    }
+}
+
+#[test]
 fn collapsed_table_outer_borders_contribute_to_container_and_caption_widths() {
     let css = "body { margin: 0 } #outer { position: absolute; border: 4px solid green } \
                table { border-collapse: collapse } td { width: 100px; height: 30px; border: 4px solid orange; padding: 1px }";

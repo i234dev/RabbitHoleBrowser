@@ -49,6 +49,14 @@ struct CellInfo {
     colspan: usize,
 }
 
+struct MeasuredCell {
+    height: f32,
+    baseline: f32,
+    /// Content with the cell's padding and borders, before any extra
+    /// space from a specified minimum height.
+    occupied_height: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ColBox {
     /// `children[a]` or `children[a].children[b]` of the table.
@@ -877,7 +885,7 @@ impl<'a> Layouter<'a> {
 
         // Pass 1: lay out cells (at y = 0) and measure them.
         let nrows = g.rows.len();
-        let mut measured: Vec<(f32, f32)> = Vec::with_capacity(g.cells.len()); // (height, baseline)
+        let mut measured = Vec::with_capacity(g.cells.len());
         for info in &g.cells {
             let cw = span_w(info.col, info.colspan);
             let cell = cell_mut(b, info);
@@ -887,7 +895,9 @@ impl<'a> Layouter<'a> {
             let ex = cell_extras(&cell.style);
             let ccb = Cb { x: span_x(info.col, info.colspan), width: cw, height: None };
             let mut bfc = Bfc::new();
-            self.layout_block(cell, &ccb, 0.0, &mut bfc, WidthMode::Fixed((cw - ex).max(0.0)));
+            let content_height = self.layout_block_measuring_content(
+                cell, &ccb, 0.0, &mut bfc, WidthMode::Fixed((cw - ex).max(0.0)),
+            );
             // Cells have no margins.
             let m = cell.margin;
             if m.left != 0.0 || m.top != 0.0 {
@@ -899,7 +909,11 @@ impl<'a> Layouter<'a> {
                 .first_baseline()
                 .map(|bl| bl - cell.rect.y)
                 .unwrap_or_else(|| cell.content_rect.bottom() - cell.rect.y);
-            measured.push((cell.rect.h, baseline));
+            measured.push(MeasuredCell {
+                height: cell.rect.h,
+                baseline,
+                occupied_height: content_height + (cell.rect.h - cell.content_rect.h),
+            });
         }
 
         // Row heights.
@@ -922,13 +936,17 @@ impl<'a> Layouter<'a> {
         let baseline_aligned = |s: &ComputedStyle| !matches!(s.vertical_align, VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom);
         for (i, info) in g.cells.iter().enumerate() {
             if baseline_aligned(&cell_ref(b, info).style) {
-                row_base[info.row] = row_base[info.row].max(measured[i].1);
+                row_base[info.row] = row_base[info.row].max(measured[i].baseline);
             }
         }
         let mut spanning = Vec::new();
         for (i, info) in g.cells.iter().enumerate() {
-            let (h, bl) = measured[i];
-            let need = if baseline_aligned(&cell_ref(b, info).style) { row_base[info.row] - bl + h } else { h };
+            let measurement = &measured[i];
+            let need = if baseline_aligned(&cell_ref(b, info).style) {
+                row_base[info.row] - measurement.baseline + measurement.height
+            } else {
+                measurement.height
+            };
             if info.rowspan == 1 {
                 row_h[info.row] = row_h[info.row].max(need);
             } else {
@@ -1039,7 +1057,7 @@ impl<'a> Layouter<'a> {
         for (i, info) in g.cells.iter().enumerate() {
             let end = info.row + info.rowspan;
             let total_h: f32 = row_h[info.row..end].iter().sum::<f32>() + (info.rowspan - 1) as f32 * vs;
-            let (h, bl) = measured[i];
+            let measurement = &measured[i];
             let base = row_base[info.row];
             let cell = cell_mut(b, info);
             let dy = row_y[info.row] - cell.rect.y;
@@ -1060,11 +1078,12 @@ impl<'a> Layouter<'a> {
                 cell.translate(0.0, dy);
                 false
             };
+            let slack = (total_h - measurement.occupied_height).max(0.0);
             let shift = match cell.style.vertical_align {
                 VerticalAlign::Top => 0.0,
-                VerticalAlign::Middle => (total_h - h) / 2.0,
-                VerticalAlign::Bottom => total_h - h,
-                _ => base - bl,
+                VerticalAlign::Middle => slack / 2.0,
+                VerticalAlign::Bottom => slack,
+                _ => base - measurement.baseline,
             };
             if shift.abs() > 0.001 {
                 translate_contents(cell, 0.0, shift);

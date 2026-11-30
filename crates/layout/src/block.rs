@@ -760,20 +760,28 @@ impl<'a> Layouter<'a> {
     }
 
     /// Lay out `b` as a block-level box whose border-box top is at `top`.
+    #[inline]
     pub fn layout_block(&mut self, b: &mut LayoutBox, cb: &Cb, top: f32, bfc: &mut Bfc, mode: WidthMode) {
+        self.layout_block_measuring_content(b, cb, top, bfc, mode);
+    }
+
+    /// Return the laid-out content's block extent before enforcing this
+    /// box's used height. Table cells use it to place their contents
+    /// inside the row without changing the row's height.
+    pub(crate) fn layout_block_measuring_content(&mut self, b: &mut LayoutBox, cb: &Cb, top: f32, bfc: &mut Bfc, mode: WidthMode) -> f32 {
         if b.wm_wrapper {
-            let _ = bfc;
             self.forced_height_indefinite = false;
             let forced = self.forced_content_height.take();
-            return self.layout_wm_wrapper(b, cb, top, mode, forced);
+            self.layout_wm_wrapper(b, cb, top, mode, forced);
+            return b.content_rect.h;
         }
         // An independent formatting context does not take part in an
         // ancestor's line clamping.
         if b.bfc_root && self.clamp.is_some() {
             let saved = self.clamp.take();
-            self.layout_block(b, cb, top, bfc, mode);
+            let content_h = self.layout_block_measuring_content(b, cb, top, bfc, mode);
             self.clamp = saved;
-            return;
+            return content_h;
         }
         let forced_h = self.forced_content_height.take(); // grid/flex hook
         let forced_indefinite = std::mem::take(&mut self.forced_height_indefinite) && forced_h.is_some();
@@ -1116,6 +1124,7 @@ impl<'a> Layouter<'a> {
         if recheck_floats && b.rect.h > 1.0 {
             self.refit_beside_floats(b, cb, bfc, mode);
         }
+        content_h.max(float_extent.unwrap_or(0.0))
     }
 
     /// An auto-height formatting context laid out beside floats must not
