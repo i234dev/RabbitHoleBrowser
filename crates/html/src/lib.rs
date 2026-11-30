@@ -101,9 +101,8 @@ pub fn quirks_mode_for(d: &DoctypeData, force_quirks: bool) -> QuirksMode {
     QuirksMode::NoQuirks
 }
 
-/// Parse a document with the scripting flag off (DOMParser,
-/// `createHTMLDocument`, pages loaded without JavaScript): `<noscript>`
-/// content is parsed as markup.
+/// Parse a page with the scripting flag off: `<noscript>` content is
+/// parsed as markup.
 pub fn parse(input: &str) -> Document {
     parse_with_scripting(input, false)
 }
@@ -113,8 +112,14 @@ pub fn parse(input: &str) -> Document {
 /// algorithm requires: its markup creates no elements, so its images,
 /// iframes, styles and overlays never exist in the DOM.
 pub fn parse_with_scripting(input: &str, scripting: bool) -> Document {
+    parse_with_options(input, scripting, true)
+}
+
+/// Parse a document with explicit permission to attach declarative shadow roots.
+pub fn parse_with_options(input: &str, scripting: bool, allow_declarative_shadow_roots: bool) -> Document {
     let mut b = TreeBuilder::new(scripting);
-    b.allow_dsd = true;
+    b.allow_dsd = allow_declarative_shadow_roots;
+    b.doc.allow_declarative_shadow_roots = allow_declarative_shadow_roots;
     b.run(input);
     b.doc
 }
@@ -210,8 +215,13 @@ impl Parser {
     /// A parser for a whole document; the document passed to
     /// [`Parser::run`] must start empty.
     pub fn new(scripting: bool) -> Parser {
+        Self::new_with_options(scripting, true)
+    }
+
+    /// A whole-document parser with explicit declarative shadow permission.
+    pub fn new_with_options(scripting: bool, allow_declarative_shadow_roots: bool) -> Parser {
         let mut tb = TreeBuilder::new(scripting);
-        tb.allow_dsd = true;
+        tb.allow_dsd = allow_declarative_shadow_roots;
         tb.pause_on_scripts = scripting;
         Parser { tb, tk: Tokenizer::streaming(), finished: false, merge_following_text: false }
     }
@@ -1478,7 +1488,7 @@ impl TreeBuilder {
         let root = self.doc.attach_shadow(host);
         let flag = |n: &str| t.attrs.iter().any(|(a, _)| a == n);
         self.doc.shadow_info.insert(root, rabbithole_dom::ShadowInfo {
-            open: mode.as_deref() == Some("open"), declarative: true,
+            open: mode.as_deref() == Some("open"), declarative: true, available_to_internals: true,
             manual: t.attrs.iter().any(|(a, v)| a == "shadowrootslotassignment" && v.eq_ignore_ascii_case("manual")),
             clonable: flag("shadowrootclonable"),
             serializable: flag("shadowrootserializable"),

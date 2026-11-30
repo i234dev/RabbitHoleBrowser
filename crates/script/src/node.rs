@@ -1613,6 +1613,7 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
             t.content_type = src.content_type.clone();
             t.character_set = src.character_set.clone();
             t.quirks_mode = src.quirks_mode;
+            t.allow_declarative_shadow_roots = src.allow_declarative_shadow_roots;
             t.url = src.url.clone();
             if deep {
                 for c in src.children(Document::ROOT).collect::<Vec<_>>() {

@@ -471,6 +471,7 @@ fn e_attach_shadow(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     }
     let info = ShadowInfo {
         open, declarative: false,
+        available_to_internals: state().borrow().ce_upgraded.contains(&n),
         delegates_focus: dict_bool(realm, &init, "delegatesFocus")?.unwrap_or(false),
         manual: dict_str(realm, &init, "slotAssignment")?.as_deref() == Some("manual"),
         clonable: dict_bool(realm, &init, "clonable")?.unwrap_or(false),
@@ -501,6 +502,19 @@ fn e_shadow_root(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         }
         None => Ok(Value::Null),
     }
+}
+
+pub(crate) fn internals_shadow_root(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "shadowRoot")?;
+    let root = with_doc(n.doc, |doc| doc.shadow_root(n.node).filter(|root| {
+        doc.shadow_info.get(root).is_some_and(|info| info.available_to_internals)
+    }));
+    Ok(wrap_opt(realm, n.doc, root))
+}
+
+pub(crate) fn is_upgraded_element(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "attachInternals")?;
+    Ok(Value::Bool(state().borrow().ce_upgraded.contains(&n)))
 }
 
 /// `Element.assignedSlot` / `Text.assignedSlot` (null for closed trees).

@@ -2341,7 +2341,7 @@ fn xhr_document(realm: &mut Realm, this: &Value, html_allowed: bool) -> JsResult
         doc.content_type = essence;
         doc
     } else if html_allowed && essence == "text/html" {
-        let mut doc = rabbithole_html::parse(&rabbithole_net::decode_text(&body, None));
+        let mut doc = rabbithole_html::parse_with_options(&rabbithole_net::decode_text(&body, None), false, false);
         doc.content_type = essence;
         doc
     } else {

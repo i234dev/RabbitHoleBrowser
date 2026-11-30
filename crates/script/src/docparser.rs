@@ -135,7 +135,8 @@ pub(crate) fn open(realm: &mut Realm, d: u32) -> JsResult<()> {
     let removed = crate::node::children_of(root);
     with_doc(d, |doc| doc.clear_children(Document::ROOT));
     crate::node::record_child_list(realm, root, Vec::new(), removed);
-    let mut parser = Parser::new(scripting(d));
+    let allow_dsd = with_doc(d, |doc| doc.allow_declarative_shadow_roots);
+    let mut parser = Parser::new_with_options(scripting(d), allow_dsd);
     parser.set_insertion_point_at_end();
     let ap = Rc::new(RefCell::new(ActiveParser { parser, kind: ParserKind::ScriptCreated, nesting: 0, pending_blocking: None, deferred: Vec::new() }));
     state().borrow_mut().doc_parsers.insert(d, ap);
@@ -166,7 +167,8 @@ fn open_snapshot() {
         Some((place.0, place.1, e.tag.clone(), e.ns.clone(), form))
     });
     let Some((parent, before, tag, ns, form)) = context else { return };
-    let mut parser = Parser::new_fragment(parent, &tag, ns, parent, before, form, true, false);
+    let allow_dsd = with_doc(0, |doc| doc.allow_declarative_shadow_roots);
+    let mut parser = Parser::new_fragment(parent, &tag, ns, parent, before, form, true, allow_dsd);
     parser.set_pause_on_scripts(true);
     parser.set_merge_following_text(true);
     parser.set_insertion_point_at_end();
@@ -461,7 +463,7 @@ pub(crate) fn set_fragment_html(realm: &mut Realm, _: Value, args: &[Value]) -> 
             target.node
         };
         let form = doc.ancestor_or_self(ctx, |node| doc.is_element(node, "form"));
-        let staging = doc.clone_subtree(ctx, false);
+        let staging = doc.copy_single_node(ctx);
         let existing_shadow = doc.shadow_root(ctx).is_some();
         if existing_shadow {
             doc.attach_shadow(staging);
