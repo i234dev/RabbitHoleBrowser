@@ -1223,56 +1223,58 @@ impl HostEnv for EngineEnv<'_> {
         engine.with_frame(self.page, id, &mut get).flatten()
     }
     fn with_frame_env(&mut self, frame: u64, serial: u64, f: &mut dyn FnMut(&mut dyn HostEnv)) -> bool {
-        let holds = |p: &Page| p.script.host.as_ref().is_some_and(|h| h.realm_serial() == serial);
         if frame == self.page.frame_id {
             return false;
         }
+        let owner = self.engine.frames.borrow().common_frame_ancestor(self.page.frame_id, frame);
+        let Some(owner) = owner else { return false };
+        let branch = if owner == self.page.frame_id {
+            &mut *self.page
+        } else {
+            let Some(branch) = crate::frames::active_frame_ancestor(owner) else { return false };
+            branch
+        };
+        let detached = owner != frame;
+        let engine = self.engine;
         // A navigation the frame's realm starts from another frame's script
         // (`frame.contentWindow.location.href = ...`) is a navigation of
         // that frame, as through `navigate_frame`.
-        fn own_navigation(page: &mut Page, before: bool) -> Option<PendingNavigation> {
-            if before {
+        let mut run = |page: &mut Page| {
+            if !page.script.host.as_ref().is_some_and(|host| host.realm_serial() == serial) {
                 return None;
             }
-            page.script.pending_navigation.take()
-        }
-        let nav;
-        if let Some(anc) = crate::frames::ancestor_page(frame) {
-            if !holds(anc) {
-                return false;
-            }
-            let before = anc.script.pending_navigation.is_some();
+            let before = page.script.pending_navigation.is_some();
             {
-                let mut env = EngineEnv { engine: self.engine, page: anc };
+                let mut env = EngineEnv { engine, page };
                 f(&mut env);
             }
-            nav = own_navigation(anc, before);
-        } else {
-            let mut ran = false;
-            let mut started = None;
-            let engine = self.engine;
-            engine.with_frame(self.page, frame, &mut |child| {
-                if holds(child) {
-                    let before = child.script.pending_navigation.is_some();
-                    {
-                        let mut env = EngineEnv { engine, page: child };
-                        f(&mut env);
-                    }
-                    child.script.dom_dirty = true;
-                    started = own_navigation(child, before);
-                    ran = true;
-                }
-            });
-            if !ran {
-                return false;
+            if detached {
+                page.script.dom_dirty = true;
             }
-            // Restyle the frame (and start the loads its script requested)
-            // on this document's next sync.
-            let _ = crate::frames::find_frame_page_mut(self.page, frame);
-            nav = started;
-        }
-        if let Some(nav) = nav {
-            self.queue_frame_navigation(frame, nav.into());
+            let navigation = if before {
+                None
+            } else {
+                page.script.pending_navigation.take().map(|nav| (nav, page.doc.live_point_identity()))
+            };
+            Some(navigation)
+        };
+        let navigation = if detached {
+            // `with_frame` keeps the resident Page alive outside its slot
+            // while a callback can remove or replace that slot.
+            let result = engine.with_frame(branch, frame, &mut run).flatten();
+            if result.is_some() {
+                // Mark the current page dirty if this context still has a slot.
+                let _ = crate::frames::find_frame_page_mut(branch, frame);
+            }
+            result
+        } else {
+            run(branch)
+        };
+        let Some(navigation) = navigation else { return false };
+        if let Some((nav, document)) = navigation {
+            if document.is_active_frame_document() {
+                self.queue_frame_navigation(frame, nav.into());
+            }
         }
         true
     }
