@@ -302,11 +302,12 @@ impl Document {
             if let Change::Child {
                 parent,
                 child,
+                prev,
                 next,
                 inserted,
             } = change
             {
-                if !view.child(self, *parent, *child, *next, !*inserted) {
+                if !view.child(self, *parent, *child, *prev, *next, !*inserted) {
                     self.history = History::default();
                     return;
                 }
