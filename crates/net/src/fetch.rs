@@ -3,7 +3,7 @@
 //! cache (`cache`) and the connection layer (`client`: HTTP/2 + HTTP/1.1).
 
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
-use crate::client::{Client, ClientError, Priority, WireRequest};
+use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::cookies::{CookieContext, CookieJar};
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 use crate::url::{percent_decode, percent_encode_component, site_of, Url};
@@ -452,6 +452,7 @@ type BodyChunk = Result<Vec<u8>, FetchError>;
 /// closes the command channel, so an idle worker releases its reader.
 pub struct ApiBodyStream {
     requests: std::sync::mpsc::Sender<std::sync::mpsc::Sender<BodyChunk>>,
+    abort: Option<BodyAbort>,
 }
 
 impl ApiBodyStream {
@@ -459,6 +460,13 @@ impl ApiBodyStream {
         let (reply, result) = std::sync::mpsc::channel();
         let _ = self.requests.send(reply);
         result
+    }
+
+    pub fn cancel(self) {
+        drop(self.requests);
+        if let Some(abort) = self.abort {
+            std::thread::spawn(move || abort.cancel());
+        }
     }
 }
 
@@ -824,6 +832,7 @@ struct Hop {
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
+    body_abort: Option<BodyAbort>,
 }
 
 /// Outcome of the redirect loop.
@@ -835,6 +844,7 @@ struct Outcome {
     content_length: Option<u64>,
     kind: ResponseType,
     url_list: Vec<Url>,
+    body_abort: Option<BodyAbort>,
 }
 
 fn has_header(h: &[(String, String)], name: &str) -> bool {
@@ -869,9 +879,13 @@ fn debug_net() -> bool {
 impl Fetcher {
     /// Run a request, reporting it to the observer.
     fn run_observed(&self, req: &Request) -> Result<Outcome, FetchError> {
-        let Some(obs) = &self.observer else { return self.run(req) };
+        self.run_observed_with_cancel(req, false)
+    }
+
+    fn run_observed_with_cancel(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        let Some(obs) = &self.observer else { return self.run(req, cancellable) };
         let start = std::time::Instant::now();
-        let out = self.run(req);
+        let out = self.run(req, cancellable);
         let ev = match &out {
             Ok(o) => NetEvent {
                 method: req.method.to_ascii_uppercase(),
@@ -1117,7 +1131,7 @@ impl Fetcher {
 
     /// One exchange with the HTTP cache in front of the network.
     #[allow(clippy::too_many_arguments)]
-    fn hop(&self, method: &str, url: &Url, headers: &[(String, String)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool) -> Result<Hop, FetchError> {
+    fn hop(&self, method: &str, url: &Url, headers: &[(String, String)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
         let user_conditional = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range", "range"].iter().any(|n| has_header(headers, n));
         let cache = self.net.cache.clone().filter(|_| method == "GET" && !user_conditional && mode != CacheMode::NoStore);
@@ -1156,7 +1170,11 @@ impl Fetcher {
         let t_req = cache::now_secs();
         let wire = WireRequest { method, url, headers: &send_headers, body: body.map(|b| b.data.as_slice()), priority, incremental };
         let t0 = std::time::Instant::now();
-        let resp = self.net.client.send(&wire, self.timeout)?;
+        let resp = if cancellable {
+            self.net.client.send_cancellable(&wire, self.timeout)?
+        } else {
+            self.net.client.send(&wire, self.timeout)?
+        };
         let t_resp = cache::now_secs();
         if debug_net() {
             eprintln!("[net] {} {} {} -> {} in {:?}", resp.protocol, method, url, resp.status, t0.elapsed());
@@ -1202,7 +1220,7 @@ impl Fetcher {
             }),
             _ => decoded,
         };
-        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length })
+        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, body_abort: resp.body_abort })
     }
 
     fn revalidate_in_background(&self, url: &Url, headers: &[(String, String)], priority: Priority) {
@@ -1214,7 +1232,7 @@ impl Fetcher {
         let url = url.clone();
         let headers = headers.to_vec();
         std::thread::spawn(move || {
-            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false) {
+            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false) {
                 let _ = std::io::copy(&mut h.body, &mut std::io::sink());
             }
             me.net.revalidating.lock().unwrap().remove(&key);
@@ -1256,7 +1274,7 @@ impl Fetcher {
         }
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
         h.push(("Accept-Language".into(), self.accept_language.clone()));
-        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false)?;
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false)?;
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
         let r = cors::check_preflight(hop.status, &hop.headers, origin, include_creds, method, unsafe_headers).map_err(FetchError::Cors)?;
         self.net.preflight.put(origin, url, include_creds, r);
@@ -1265,7 +1283,7 @@ impl Fetcher {
 
     /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
     /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
-    fn run(&self, req: &Request) -> Result<Outcome, FetchError> {
+    fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
         if self.block_trackers && req.dest != Destination::Document && is_tracker_host(&req.url.host) {
             return Err(FetchError::Blocked(req.url.host.clone()));
         }
@@ -1353,7 +1371,7 @@ impl Fetcher {
                 None
             };
             let headers = self.build_headers(req, &method, &url, site, origin_header, referer, body.as_ref(), cookie);
-            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true)?;
+            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable)?;
             if include_creds {
                 if let Some(jar) = &self.cookies {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
@@ -1374,7 +1392,7 @@ impl Fetcher {
                     RedirectMode::Manual => {
                         let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
-                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, kind, url_list });
+                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, kind, url_list, body_abort: hop.body_abort });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -1411,7 +1429,7 @@ impl Fetcher {
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
-            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, kind, url_list });
+            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, kind, url_list, body_abort: hop.body_abort });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -1512,7 +1530,7 @@ impl Fetcher {
                 req = req.with_mode(RequestMode::Cors, CredentialsMode::SameOrigin);
             }
             let log_id = fetcher.log.as_ref().map(|log| log.begin(&req));
-            let outcome = match fetcher.run_observed(&req) {
+            let outcome = match fetcher.run_observed_with_cancel(&req, true) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
@@ -1522,7 +1540,7 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, kind, url_list } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, kind, url_list, body_abort } = outcome;
             let (content_type, charset) = parse_content_type(headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or(""));
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
@@ -1535,7 +1553,7 @@ impl Fetcher {
                 url_list,
             };
             let (commands, reads) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<BodyChunk>>();
-            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { requests: commands }) })).is_err() || !has_body {
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { requests: commands, abort: body_abort }) })).is_err() || !has_body {
                 return;
             }
             let mut remaining = fetcher.max_body;
@@ -1586,7 +1604,7 @@ impl Fetcher {
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len) }
+    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), body_abort: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).
@@ -1894,7 +1912,9 @@ mod tests {
         assert!(matches!(chunk.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         allow_chunk.send(()).unwrap();
         assert_eq!(chunk.recv_timeout(deadline).unwrap().unwrap(), b"abcd");
-        drop(body);
+        let pending = body.read();
+        body.cancel();
+        assert!(pending.recv_timeout(deadline).unwrap().is_err());
         server.join().unwrap();
     }
 
