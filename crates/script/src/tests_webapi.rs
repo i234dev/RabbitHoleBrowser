@@ -353,6 +353,61 @@ fn custom_element_reaction_order() {
 }
 
 #[test]
+fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
+    let out = result_of(
+        "<html><body><x-target b=old a=first></x-target></body></html>",
+        r#"
+        const log = [];
+        let reads = 0;
+        class XOther extends HTMLElement {}
+        customElements.define('x-other', XOther);
+        class XTarget extends HTMLElement {
+            static get observedAttributes() { ++reads; return ['a', 'b']; }
+            constructor(nested) {
+                const other = new XOther();
+                super();
+                if (!nested) {
+                    log.push(other.localName + ':' + this.localName);
+                    this.setAttribute('b', 'new');
+                    try { new XTarget(true); } catch (e) { log.push(e.name); }
+                    log.push('constructor-end');
+                }
+            }
+            attributeChangedCallback(name, old, value, namespace) {
+                log.push(`${name}:${old}:${value}:${namespace}`);
+            }
+            connectedCallback() { log.push('connected'); }
+        }
+        customElements.define('x-target', XTarget);
+        log.push(reads);
+        window.result = log.join('|');
+        "#,
+    );
+    assert_eq!(out, "'x-other:x-target|TypeError|constructor-end|b:null:old:null|a:null:first:null|connected|b:old:new:null|1'");
+}
+
+#[test]
+fn reparented_custom_element_reactions_follow_the_adopted_wrapper() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const log = [];
+        const other = document.implementation.createHTMLDocument('');
+        class TestElement extends HTMLElement {
+            connectedCallback() { log.push(`connected:${this.ownerDocument === other}`); }
+            disconnectedCallback() { log.push(`disconnected:${this.ownerDocument === other}`); }
+            adoptedCallback(from, to) { log.push(`adopted:${from === document}:${to === other}`); }
+        }
+        customElements.define('test-element', TestElement);
+        const element = document.body.appendChild(document.createElement('test-element'));
+        other.body.appendChild(element);
+        window.result = log.join('|');
+        "#,
+    );
+    assert_eq!(out, "'connected:false|disconnected:true|adopted:true:true|connected:true'");
+}
+
+#[test]
 fn lit_like_component_renders_into_shadow_root() {
     let (mut env, mut host) = setup("<html><head></head><body><my-greeting name=World><em>slotted</em></my-greeting></body></html>");
     run(
