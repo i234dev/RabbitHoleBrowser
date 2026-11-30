@@ -222,6 +222,46 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn dialog_light_dismiss_distinguishes_overflow_from_empty_viewport() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><style>
+            dialog { inset: 0 auto auto 0; width: 100px; height: 100px; overflow: visible }
+            #box { width: 200px; height: 200px; margin: 20px; background: blue }
+        </style><dialog id=panel closedby=any><div id=box></div></dialog>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    for method in ["show", "showModal"] {
+        eval(&engine, &mut page, &format!("panel.{method}()"));
+        render(&engine, &mut page);
+        engine.click_at(&mut page, 150.0, 150.0, Default::default());
+        assert_eq!(eval(&engine, &mut page, "panel.open"), "true");
+        engine.click_at(&mut page, 250.0, 250.0, Default::default());
+        assert_eq!(eval(&engine, &mut page, "panel.open"), "false");
+    }
+}
+
+#[test]
+fn modal_dialog_requires_an_active_document() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><body></body>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const doc = document.implementation.createHTMLDocument();
+        const panel = doc.body.appendChild(doc.createElement('dialog'));
+        let error;
+        try { panel.showModal() } catch (e) { error = e.name }
+        const failed = [panel.open, error].join(',');
+        panel.show();
+        [failed, panel.open, panel.matches(':modal')].join('|');
+    "#), "false,InvalidStateError|true|false");
+}
+
+#[test]
 fn dialog_form_submission_preserves_form_events_and_closes_without_navigation() {
     let mut engine = engine();
     let mut page = engine.load_html(
