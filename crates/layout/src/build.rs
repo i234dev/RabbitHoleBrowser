@@ -1185,6 +1185,12 @@ impl<'a> Builder<'a> {
     /// stay; runs of anything else get an anonymous row (with anonymous
     /// cells). Captions are returned for the wrapper box.
     fn finish_table(&self, b: &mut LayoutBox, children: Vec<LayoutBox>) -> Vec<LayoutBox> {
+        // Intrinsic sizing sees the grid before collapsed borders are
+        // resolved. Its used padding is zero in the collapsing model.
+        let no_padding = rabbithole_style::Edges::all(rabbithole_style::Length::ZERO);
+        if b.style.border_collapse && b.style.padding != no_padding {
+            Rc::make_mut(&mut b.style).padding = no_padding;
+        }
         let mut out = Vec::new();
         let mut captions = Vec::new();
         let mut stray: Vec<LayoutBox> = Vec::new();
