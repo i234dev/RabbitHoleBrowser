@@ -2129,11 +2129,19 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 out.extend(evaluation?.conditional(body, vars, depth)?);
                 i = value.len() - rest.len();
             }
+            Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("inherit") => {
+                let (body, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
+                out.extend(evaluation?.inherit(body, vars, depth)?);
+                i = value.len() - rest.len();
+            }
             t => {
                 out.push(t.clone());
                 i += 1;
             }
         }
+    }
+    if evaluation.is_some() {
+        out.dedup_by(|a, b| *a == Token::Whitespace && *b == Token::Whitespace);
     }
     Some(out)
 }
