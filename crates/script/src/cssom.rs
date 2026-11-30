@@ -429,7 +429,10 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
 pub(crate) fn cssom_serialize_selector(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let selector = arg_str(realm, args, 0)?;
     let namespaces = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 1)?);
-    Ok(Value::str(&rabbithole_css::selector::serialize_type_selectors(&selector, &namespaces)))
+    let selector = rabbithole_css::selector::serialize_type_selectors(&selector, &namespaces);
+    let nested = realm.to_boolean(&arg(args, 2));
+    let selector = if nested { rabbithole_css::selector::serialize_nested_selectors(&selector) } else { selector };
+    Ok(Value::str(&selector))
 }
 
 pub(crate) fn cssom_keyframe_selector(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
