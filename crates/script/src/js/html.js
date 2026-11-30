@@ -621,6 +621,11 @@
   }
   const optionsDesc = g.HTMLSelectElement && Object.getOwnPropertyDescriptor(g.HTMLSelectElement.prototype, 'options');
   if (optionsDesc && optionsDesc.get) {
+    const arrayValues = Array.prototype.values;
+    Object.defineProperty(g.HTMLSelectElement.prototype, Symbol.iterator, {
+      value: function values() { return arrayValues.call(optionsDesc.get.call(this)); },
+      configurable: true, writable: true,
+    });
     Object.defineProperty(g.HTMLSelectElement.prototype, 'options', {
       get() {
         const sel = this;
