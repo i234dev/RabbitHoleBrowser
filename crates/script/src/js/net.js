@@ -6,7 +6,7 @@
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
-  const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
+  const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
   const cloneCodec = g.__rhClone;
@@ -134,20 +134,17 @@
         if (gen !== st.gen) return;
         const loaded = buf.byteLength;
         const progress = { lengthComputable: true, loaded, total: loaded };
-        // `progress`, then `load` and `loadend`, each in a task of its own
-        // (File API "read operation"): the result appears with `load`.
-        const finish = () => {
-          if (gen !== st.gen) return;
-          st.state = 2; st.result = packageRead(buf, blob, kind, encoding);
-          fire(fr, 'load', progress);
-          // (After the microtasks of the `load` listeners, as between two
-          // event dispatches of a task.)
-          queueMicrotask(() => { if (gen === st.gen && st.state !== 1) fire(fr, 'loadend', progress); });
-        };
         setTimeout(() => {
           if (gen !== st.gen) return;
           if (loaded) fire(fr, 'progress', progress);
-          if (gen === st.gen) setTimeout(finish, 0);
+          if (gen !== st.gen) return;
+          setTimeout(N.fileReadCompletion, 0, () => {
+            if (gen !== st.gen) return;
+            st.state = 2; st.result = packageRead(buf, blob, kind, encoding);
+            fire(fr, 'load', progress);
+          }, () => {
+            if (gen === st.gen && st.state !== 1) fire(fr, 'loadend', progress);
+          });
         }, 0);
       }, (e) => {
         if (gen !== st.gen) return;
