@@ -129,6 +129,9 @@ impl HostEnv for WorkerEnv<'_> {
     fn storage_keys(&mut self, _local: bool) -> Vec<String> {
         Vec::new()
     }
+    fn local_storage_estimate(&mut self, origin: &str) -> (usize, usize) {
+        self.outer.local_storage_estimate(origin)
+    }
     fn log(&mut self, level: &str, msg: &str) {
         if level == "error" && msg.starts_with("Uncaught") {
             self.errors.borrow_mut().push(msg.to_string());

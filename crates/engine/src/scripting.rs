@@ -185,6 +185,12 @@ impl LocalStorage {
         self.data.get(origin).map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }
 
+    fn usage_bytes(&self, origin: &str) -> usize {
+        self.data.get(origin).map_or(0, |area| {
+            area.iter().map(|(key, value)| (storage_units(key) + storage_units(value)) * 2).sum()
+        })
+    }
+
     /// Whether setting `key` to `value` would take the origin's area past
     /// [`STORAGE_QUOTA`].
     pub fn exceeds_quota(&self, origin: &str, key: &str, value: &str) -> bool {
@@ -620,6 +626,11 @@ impl HostEnv for EngineEnv<'_> {
         } else {
             self.session_area().get(key).cloned()
         }
+    }
+
+    fn local_storage_estimate(&mut self, origin: &str) -> (usize, usize) {
+        let usage = self.engine.local_storage.lock().unwrap().usage_bytes(origin);
+        (usage, STORAGE_QUOTA * 2)
     }
     fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>) {
         let old = self.storage_get(local, key);

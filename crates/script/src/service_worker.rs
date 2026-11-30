@@ -398,6 +398,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "swFetchDone", 1, fetch_done);
     realm.define_method(n, "cacheOperation", 4, cache_operation);
     realm.define_method(n, "storagePersisted", 0, storage_persisted);
+    realm.define_method(n, "storageEstimate", 0, storage_estimate);
     realm.define_method(n, "cacheBatchOperation", 7, cache_batch_operation);
     realm.define_method(n, "cacheQuery", 4, cache_query);
     realm.define_method(n, "swRegister", 4, register);
@@ -724,6 +725,31 @@ fn storage_persisted(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value
     if !trustworthy(&url) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
     registry(realm)?;
     Ok(Value::Bool(false))
+}
+
+fn storage_estimate(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    let url = with_env(|env| env.document_url());
+    if !trustworthy(&url) { return Err(realm.throw_type_error("Storage is unavailable for this origin")); }
+    let origin = url.origin();
+    let (local_usage, local_quota, indexed_db, workers) = with_env(|env| {
+        let (usage, quota) = env.local_storage_estimate(&origin);
+        (usage, quota, env.indexed_db_registry(), env.service_worker_registry())
+    });
+    let (indexed_db_usage, indexed_db_quota) = indexed_db.map_or((0, 0), |registry| {
+        (registry.usage(&origin), registry.quota())
+    });
+    let (cache_usage, cache_quota) = workers.map_or((0, 0), |registry| {
+        let cache = registry.cache_storage();
+        (cache.usage(&url).origin_bytes, cache.quota(&url))
+    });
+    let details = object(realm, &[
+        ("localStorage", Value::Number(local_usage as f64)),
+        ("indexedDB", Value::Number(indexed_db_usage as f64)),
+        ("caches", Value::Number(cache_usage as f64)),
+    ]);
+    let usage = local_usage.saturating_add(indexed_db_usage).saturating_add(cache_usage);
+    let quota = local_quota.saturating_add(indexed_db_quota).saturating_add(cache_quota);
+    Ok(object(realm, &[("usage", Value::Number(usage as f64)), ("quota", Value::Number(quota as f64)), ("usageDetails", details)]))
 }
 
 fn cache_operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {

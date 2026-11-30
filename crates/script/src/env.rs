@@ -160,6 +160,14 @@ pub trait HostEnv {
     /// `None` removes the key.
     fn storage_set(&mut self, local: bool, key: &str, value: Option<&str>);
     fn storage_keys(&mut self, local: bool) -> Vec<String>;
+    /// Bytes used and local-storage quota for a serialized origin.
+    fn local_storage_estimate(&mut self, _origin: &str) -> (usize, usize) {
+        let usage = self.storage_keys(true).into_iter().map(|key| {
+            let value = self.storage_get(true, &key).unwrap_or_default();
+            (key.encode_utf16().count() + value.encode_utf16().count()) * 2
+        }).sum();
+        (usage, 10 * 1024 * 1024)
+    }
     /// Whether storing `value` under `key` would exceed the area's quota.
     fn storage_exceeds_quota(&mut self, _local: bool, _key: &str, _value: &str) -> bool {
         false
