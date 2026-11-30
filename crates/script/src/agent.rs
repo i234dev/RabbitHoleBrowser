@@ -24,7 +24,7 @@ use crate::env::HostEnv;
 use crate::host::HostState;
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
-use rabbithole_js::{Realm, Value};
+use rabbithole_js::{JsStr, Realm, SymbolId, Value};
 use rabbithole_net::{Request, Response, Url};
 use rabbithole_style::ComputedStyle;
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -104,6 +104,8 @@ pub(crate) struct RealmEntry {
 #[derive(Default)]
 pub(crate) struct AgentTable {
     pub(crate) entries: Vec<Option<RealmEntry>>,
+    // The heap's symbol table lasts as long as the agent.
+    custom_element_definition_key: Option<SymbolId>,
 }
 
 pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {
@@ -112,6 +114,15 @@ pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {
 
 pub(crate) fn table_mut(realm: &mut Realm) -> Option<&mut AgentTable> {
     realm.host_data.as_mut()?.downcast_mut::<AgentTable>()
+}
+
+pub(crate) fn custom_element_definition_key(realm: &mut Realm) -> SymbolId {
+    if let Some(key) = table(realm).and_then(|table| table.custom_element_definition_key) {
+        return key;
+    }
+    let key = realm.new_private_symbol(JsStr::new("CustomElement.definition"));
+    table_mut(realm).expect("script agent").custom_element_definition_key = Some(key);
+    key
 }
 
 /// Is more than one realm living in this agent?

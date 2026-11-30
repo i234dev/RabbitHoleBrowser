@@ -9,7 +9,7 @@ use crate::env::with_env;
 use crate::host::*;
 use crate::node::{self, ChildListChange};
 use rabbithole_dom::{valid_custom_element_name, Document, NodeId, ShadowInfo};
-use rabbithole_js::{JsResult, JsStr, ObjectId, PropertyKey, Realm, Value, CONFIGURABLE, ENUMERABLE};
+use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, CONFIGURABLE, ENUMERABLE};
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -88,7 +88,8 @@ impl CeDefinition {
     }
 
     pub(crate) fn clear_from_instance(&self, realm: &mut Realm, instance: ObjectId) {
-        if realm.get_own_property(instance, &self.instance_key).is_some() {
+        let edge = realm.get_own_property(instance, &self.instance_key);
+        if edge.is_some_and(|edge| edge.value.as_object() == Some(self.keepalive)) {
             realm.define_property(instance, self.instance_key.clone(), Value::Null, 0);
         }
     }
@@ -1165,7 +1166,7 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
     let keepalive = realm.new_array(values);
     root_value(realm, &Value::Object(keepalive));
     drop(pending_callbacks);
-    let instance_key = PropertyKey::Symbol(realm.new_private_symbol(JsStr::new("CustomElement.definition")));
+    let instance_key = PropertyKey::Symbol(crate::agent::custom_element_definition_key(realm));
     let def = CeDefinition {
         name: name.clone(),
         ctor: ctor.clone(),
