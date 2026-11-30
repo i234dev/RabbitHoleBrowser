@@ -340,8 +340,8 @@
   }
   tag(Sanitizer, 'Sanitizer');
   define('Sanitizer', Sanitizer);
-  g.Document.parseHTMLUnsafe = function (html) { return new g.DOMParser().parseFromString(String(html), 'text/html'); };
-  g.Document.parseHTML = function (html, opts) { return new g.DOMParser().parseFromString(sanitize(String(html), opts && opts.sanitizer instanceof Sanitizer ? opts.sanitizer : null), 'text/html'); };
+  g.Document.parseHTMLUnsafe = function (html) { return N.parseHTMLDocument(String(html)); };
+  g.Document.parseHTML = function (html, opts) { return N.parseHTMLDocument(sanitize(String(html), opts && opts.sanitizer instanceof Sanitizer ? opts.sanitizer : null)); };
 
   // -------------------------------------------------------- HTMLElement
 
@@ -394,7 +394,7 @@
   };
   class ElementInternals {
     constructor() { ILLEGAL(); }
-    get shadowRoot() { return this[S].el.shadowRoot; }
+    get shadowRoot() { return N.internalsShadowRoot(this[S].el); }
     setFormValue(value, state) { faceOnly(this, 'setFormValue'); this[S].value = value; this[S].state = state === undefined ? value : state; }
     get form() { return formOwnerOf(faceOnly(this, 'form')); }
     setValidity(flags = {}, message, anchor) {
@@ -445,7 +445,7 @@
   method(HE, 'attachInternals', function () {
     const options = arguments[0];
     if (internalsOf.has(this)) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", 'NotSupportedError');
-    if (!this.localName.includes('-')) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
+    if (!this.localName.includes('-') || !N.isUpgradedElement(this)) throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
     const states = Object.create(CustomStateSet.prototype);
     hidden(states, S, new Set());
     const i = Object.create(ElementInternals.prototype);

@@ -703,6 +703,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
     realm.define_method(o, "fetchText", 1, fetch_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
+    realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
+    realm.define_method(o, "isUpgradedElement", 1, crate::shadow::is_upgraded_element);
     realm.define_method(o, "nodeKey", 1, node_key);
     realm.define_method(o, "setFileInputValue", 2, crate::element::set_file_input_value);
     realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
@@ -719,6 +721,7 @@ pub(crate) fn install(realm: &mut Realm) {
     crate::live::install(realm, o);
     realm.define_method(o, "createDoctype", 4, crate::document::create_doctype);
     realm.define_method(o, "createXMLDocument", 0, crate::document::create_xml_document);
+    realm.define_method(o, "parseHTMLDocument", 1, crate::document::parse_html_document);
     realm.define_method(o, "popoverState", 1, crate::element::popover_state);
     realm.define_method(o, "openPopovers", 1, crate::element::open_popovers);
     realm.define_method(o, "attrNamespace", 2, crate::element::attr_namespace_native);

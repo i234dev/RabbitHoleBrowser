@@ -220,6 +220,7 @@ pub struct ShadowInfo {
     pub clonable: bool,
     pub serializable: bool,
     pub declarative: bool,
+    pub available_to_internals: bool,
 }
 
 /// DOM "valid element local name".
@@ -310,6 +311,8 @@ pub struct Document {
     pub pending_srcdoc: std::collections::HashSet<NodeId>,
     /// Quirks mode decided by the parser from the DOCTYPE.
     pub quirks_mode: QuirksMode,
+    /// Whether a document parser may attach declarative shadow roots.
+    pub allow_declarative_shadow_roots: bool,
     /// An HTML document (`false` for XML documents made by
     /// `createDocument`): decides `tagName` upper-casing.
     pub is_html: bool,
@@ -432,6 +435,7 @@ impl Document {
             parsed_svg_script_text: HashMap::new(),
             pending_srcdoc: Default::default(),
             quirks_mode: QuirksMode::NoQuirks,
+            allow_declarative_shadow_roots: false,
             is_html: true,
             design_mode: false,
             live_points: Vec::new(),
@@ -899,8 +903,8 @@ impl Document {
         }
     }
 
-    /// Deep-copy a subtree; the copy is detached.
-    pub fn clone_subtree(&mut self, root: NodeId, deep: bool) -> NodeId {
+    /// Copy one node for internal use, without its descendants or shadow root.
+    pub fn copy_single_node(&mut self, root: NodeId) -> NodeId {
         let data = self.nodes[root].data.clone();
         let copy = self.create(data);
         self.copy_attr_namespaces_from(None, root, copy);
@@ -914,6 +918,13 @@ impl Document {
         if let Some(&c) = self.checkedness.get(&root) {
             self.checkedness.insert(copy, c);
         }
+        copy
+    }
+
+    /// Clone a node and, when requested, its descendants. A clonable shadow
+    /// root includes its own descendants even when the host clone is shallow.
+    pub fn clone_subtree(&mut self, root: NodeId, deep: bool) -> NodeId {
+        let copy = self.copy_single_node(root);
         if deep {
             let children: Vec<NodeId> = self.children(root).collect();
             for c in children {
@@ -930,12 +941,26 @@ impl Document {
                 }
             }
         }
+        if let Some((root, info)) = self.clonable_shadow_root(root) {
+            let target = self.attach_shadow(copy);
+            self.shadow_info.insert(target, info);
+            let children: Vec<NodeId> = self.children(root).collect();
+            for child in children {
+                let cloned = self.clone_subtree(child, true);
+                self.append_child(target, cloned);
+            }
+        }
         copy
     }
 
     /// Deep-copy a subtree from another document into this one; the copy
     /// is detached.
     pub fn import_subtree(&mut self, other: &Document, root: NodeId) -> NodeId {
+        self.import_node(other, root, true)
+    }
+
+    /// Clone a node from another document, with optional light descendants.
+    pub fn import_node(&mut self, other: &Document, root: NodeId, deep: bool) -> NodeId {
         let copy = self.create(other.nodes[root].data.clone());
         self.copy_attr_namespaces_from(Some(other), root, copy);
         self.copy_node_kind(Some(other), root, copy);
@@ -948,18 +973,35 @@ impl Document {
         if let Some(&c) = other.checkedness.get(&root) {
             self.checkedness.insert(copy, c);
         }
-        for c in other.children(root) {
-            let cc = self.import_subtree(other, c);
-            self.append_child(copy, cc);
-        }
-        if let Some(&content) = other.template_contents.get(&root) {
-            let target = self.template_content(copy);
-            for c in other.children(content) {
+        if deep {
+            for c in other.children(root) {
                 let cc = self.import_subtree(other, c);
-                self.append_child(target, cc);
+                self.append_child(copy, cc);
+            }
+            if let Some(&content) = other.template_contents.get(&root) {
+                let target = self.template_content(copy);
+                for c in other.children(content) {
+                    let cc = self.import_subtree(other, c);
+                    self.append_child(target, cc);
+                }
+            }
+        }
+        if let Some((root, info)) = other.clonable_shadow_root(root) {
+            let target = self.attach_shadow(copy);
+            self.shadow_info.insert(target, info);
+            for child in other.children(root) {
+                let cloned = self.import_subtree(other, child);
+                self.append_child(target, cloned);
             }
         }
         copy
+    }
+
+    fn clonable_shadow_root(&self, host: NodeId) -> Option<(NodeId, ShadowInfo)> {
+        let root = self.shadow_root(host)?;
+        let mut info = *self.shadow_info.get(&root)?;
+        info.available_to_internals = false;
+        info.clonable.then_some((root, info))
     }
 
     /// [`Document::import_subtree`] from a document that is dropped
@@ -1147,7 +1189,7 @@ impl Document {
                 (Some(m @ ("open" | "closed")), Some(h)) => {
                     let r = self.attach_shadow(h);
                     let info = ShadowInfo {
-                        open: m == "open", declarative: true,
+                        open: m == "open", declarative: true, available_to_internals: true,
                         manual: self.attr(t, "shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
                         clonable: self.attr(t, "shadowrootclonable").is_some(),
                         serializable: self.attr(t, "shadowrootserializable").is_some(),

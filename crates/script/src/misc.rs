@@ -90,7 +90,7 @@ fn dom_parser_parse(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let url = Some(crate::window::current_href());
     match ty.as_str() {
         "text/html" => {
-            let mut doc = rabbithole_html::parse(&src);
+            let mut doc = rabbithole_html::parse_with_options(&src, false, false);
             doc.url = url;
             Ok(crate::document::new_aux_document_from(realm, doc))
         }

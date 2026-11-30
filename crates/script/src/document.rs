@@ -512,28 +512,14 @@ fn d_import_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
         with_doc(d, |doc| doc.clone_subtree(n.node, deep))
     } else {
         // Cross-document copy.
-        let tmp = if n.doc == 0 {
-            with_env(|env| {
-                let src = env.doc();
-                let mut t = Document::new();
-                let c = t.import_subtree(src, n.node);
-                t.append_child(Document::ROOT, c);
-                t
-            })
-        } else {
-            with_doc(n.doc, |src| {
-                let mut t = Document::new();
-                let c = t.import_subtree(src, n.node);
-                t.append_child(Document::ROOT, c);
-                t
-            })
-        };
+        let tmp = with_doc(n.doc, |src| {
+            let mut t = Document::new();
+            let c = t.import_node(src, n.node, deep);
+            t.append_child(Document::ROOT, c);
+            t
+        });
         let root = tmp.first_child(Document::ROOT).unwrap();
-        let copy = with_doc(d, |doc| doc.import_subtree(&tmp, root));
-        if !deep {
-            with_doc(d, |doc| doc.clear_children(copy));
-        }
-        copy
+        with_doc(d, |doc| doc.import_subtree(&tmp, root))
     };
     let copy = NodeRef { doc: d, node: copy };
     node::copy_scripts_started(n, copy);
@@ -762,11 +748,6 @@ fn impl_null(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Null)
 }
 
-/// Create an auxiliary document (DOMParser / createHTMLDocument).
-pub(crate) fn new_aux_document(realm: &mut Realm, html: &str) -> Value {
-    new_aux_document_from(realm, rabbithole_html::parse(html))
-}
-
 /// Register a parsed document (no browsing context) and wrap it.
 pub(crate) fn new_aux_document_from(realm: &mut Realm, doc: Document) -> Value {
     let key = {
@@ -781,7 +762,15 @@ pub(crate) fn new_aux_document_from(realm: &mut Realm, doc: Document) -> Value {
 fn impl_create_html_document(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let title = arg_str_opt(realm, args, 0)?.unwrap_or_default();
     let html = format!("<!doctype html><html><head><title>{}</title></head><body></body></html>", title.replace('<', "&lt;"));
-    Ok(new_aux_document(realm, &html))
+    Ok(new_aux_document_from(realm, rabbithole_html::parse_with_options(&html, false, false)))
+}
+
+/// Parse an auxiliary HTML document with declarative shadow roots enabled.
+pub(crate) fn parse_html_document(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let source = arg_str(realm, args, 0)?;
+    let mut doc = rabbithole_html::parse_with_options(&source, false, true);
+    doc.url = Some(crate::window::current_href());
+    Ok(new_aux_document_from(realm, doc))
 }
 
 fn d_null(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
