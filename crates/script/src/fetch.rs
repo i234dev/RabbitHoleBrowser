@@ -1849,7 +1849,8 @@ pub(crate) struct PendingFetch {
 }
 fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<KeepaliveReservation>) -> Value {
     let r = reply.response;
-    let url = if matches!(reply.response_type.as_str(), "opaque" | "opaqueredirect") { String::new() } else { r.url.to_string() };
+    // An opaque redirect retains the URL of the redirect response.
+    let url = if reply.response_type == "opaque" { String::new() } else { r.url.to_string() };
     let (body, network) = match reply.body {
         FetchReplyBody::Buffered => {
             drop(keepalive);
