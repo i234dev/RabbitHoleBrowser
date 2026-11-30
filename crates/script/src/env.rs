@@ -11,6 +11,7 @@ use std::rc::Rc;
 /// Services the embedding engine offers to the bindings. One instance is
 /// passed into every `ScriptHost` entry point.
 pub trait HostEnv {
+    fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> { None }
     /// Reserved client supplied when committing a service-worker navigation.
     fn service_worker_client(&self) -> Option<crate::ServiceWorkerClient> { None }
     /// In-memory registrations shared by this browser engine across pages.

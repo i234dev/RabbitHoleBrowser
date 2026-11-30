@@ -55,6 +55,7 @@ fn threaded_run(url: Url, duration: Duration) -> Result<(), String> {
         loader: rabbithole_engine::Loader::new(),
         settings: ContentSettings::new(true, true, true),
         local_storage: Arc::new(Mutex::new(LocalStorage::default())),
+        indexed_db: Default::default(),
         next_download_id: Arc::new(AtomicU64::new(1)),
         view,
         system_fonts: true,

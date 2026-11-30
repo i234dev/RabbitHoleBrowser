@@ -1,11 +1,11 @@
-// IndexedDB 3.0, functional in memory for the page's lifetime: factory
+// IndexedDB 3.0, coordinated by origin across document and worker realms: factory
 // (open / deleteDatabase / databases / cmp), versioned upgrades,
 // transactions with auto-commit and abort/rollback, object stores (in-line
 // and out-of-line keys, key generators), indexes (unique, multiEntry),
 // cursors, key ranges, requests and events.
 (function (bindings, exports) {
   'use strict';
-  const { g, N, EventTarget, Symbol, Map, setTimeout, queueMicrotask, defineProperty } = bindings;
+  const { g, N, EventTarget, Symbol, Map, setTimeout, queueMicrotask, defineProperty, cloneCodec, stringify, parse } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -130,8 +130,16 @@
   // index: { name, keyPath, unique, multiEntry, records: [{key, primaryKey}] }
   const dbs = new Map();
   const connections = new Map();
-  const transactions = new Map();
-  const connectionRequests = new Map();
+  function decodeDatabase(name, version, records) {
+    return { name, version, stores: new Map(records.map(([key, data]) => [parse(key), cloneCodec.deserialize(data)])) };
+  }
+  function encodeStores(data) {
+    return Array.from(data.stores, ([name, store]) => [stringify(name), cloneCodec.serialize(store)]);
+  }
+  N.listenIdb((connection, oldVersion, newVersion) => {
+    const db = connections.get(connection);
+    if (db && !db[S].closed) db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', { oldVersion, newVersion }));
+  });
   const deepCopy = (v) => g.structuredClone(v);
   function lowerBoundIdx(list, key, field = 'key') {
     let lo = 0, hi = list.length;
@@ -243,43 +251,35 @@
       started: false, finished: false, committing: false, runningRequest: false, queue: [],
       storeObjs: new Map(), error: null, data: null, commitRequested: false });
     db[S].txs.add(tx);
-    const name = db[S].name;
-    if (!transactions.has(name)) transactions.set(name, []);
-    transactions.get(name).push(tx);
+    const st = tx[S];
+    st.ticket = N.idb('queueTx', stringify(db[S].name), db[S].connection,
+      scope.map(name => stringify(name)), mode === 'readwrite');
+    if (st.ticket === null) {
+      db[S].txs.delete(tx);
+      throw err('InvalidStateError', 'The database connection is closed.');
+    }
     // Deactivate at the end of the current task; auto-commit when idle.
-    task(() => { tx[S].active = false; checkCommit(tx); });
-    processTransactions(name);
+    task(() => { st.active = false; checkCommit(tx); });
+    startTransaction(tx);
     return tx;
   }
-  function copyStores(data, scope) {
-    const stores = new Map();
-    for (const name of scope) {
-      const store = data.stores.get(name);
-      const indexes = new Map();
-      for (const [key, index] of store.indexes) indexes.set(key, { ...index, records: index.records.slice() });
-      stores.set(name, { ...store, records: store.records.slice(), indexes });
+  function startTransaction(tx) {
+    const st = tx[S];
+    if (st.finished) return;
+    const db = st.db[S];
+    const records = N.idb('startTx', stringify(db.name), st.ticket);
+    if (records === null) {
+      setTimeout(() => startTransaction(tx), 4);
+      return;
     }
-    return stores;
-  }
-  function conflicts(earlier, later) {
-    if (earlier.mode === 'readonly' && later.mode === 'readonly') return false;
-    return earlier.scope.some(name => later.scope.includes(name));
-  }
-  function processTransactions(name) {
-    const queue = transactions.get(name);
-    if (!queue) return;
-    const previous = [];
-    const committed = dbs.get(name);
-    for (const tx of queue) {
-      const st = tx[S];
-      if (!st.started && !st.finished && !previous.some(earlier => conflicts(earlier, st))) {
-        st.data = st.mode === 'readonly' ? committed : { version: committed.version, stores: copyStores(committed, st.scope) };
-        st.started = true;
-        runNextRequest(tx);
-        checkCommit(tx);
-      }
-      previous.push(st);
+    try { st.data = decodeDatabase(db.name, db.version, records); }
+    catch (error) {
+      abortTx(tx, err('UnknownError', 'The IndexedDB snapshot could not be decoded.'));
+      return;
     }
+    st.started = true;
+    runNextRequest(tx);
+    checkCommit(tx);
   }
   function schedule(tx, req, op) {
     tx[S].queue.push({ req, op });
@@ -311,10 +311,23 @@
     task(() => {
       if (st.finished) return;
       const name = st.db[S].name;
-      if (st.mode === 'versionchange') dbs.set(name, st.data);
-      else if (st.mode === 'readwrite') {
-        const stores = dbs.get(name).stores;
-        for (const [key, value] of st.data.stores) stores.set(key, value);
+      try {
+        if (st.mode === 'versionchange') {
+          if (!N.idb('upgrade', stringify(name), st.openTicket, st.data.version, encodeStores(st.data))) {
+            throw err('UnknownError', 'The IndexedDB upgrade could not be committed.');
+          }
+          dbs.set(name, st.data);
+        } else if (st.mode === 'readwrite') {
+          if (!N.idb('commitTx', stringify(name), st.ticket, encodeStores(st.data))) {
+            throw err('UnknownError', 'The IndexedDB transaction could not be committed.');
+          }
+          const stores = dbs.get(name).stores;
+          for (const [key, value] of st.data.stores) stores.set(key, value);
+        }
+      } catch (error) {
+        st.committing = false;
+        abortTx(tx, error instanceof g.DOMException ? error : err('UnknownError', String(error)));
+        return;
       }
       st.finished = true;
       N.dispatchIdbEvent(tx, new Event('complete'), st.db);
@@ -342,16 +355,10 @@
     });
   }
   function releaseTransaction(tx) {
-    const db = tx[S].db, name = db[S].name;
-    db[S].txs.delete(tx);
-    const queue = transactions.get(name);
-    if (queue) {
-      const index = queue.indexOf(tx);
-      if (index !== -1) queue.splice(index, 1);
-      if (!queue.length) transactions.delete(name);
-    }
-    closeConnectionIfIdle(db);
-    processTransactions(name);
+    const st = tx[S], db = st.db[S];
+    db.txs.delete(tx);
+    if (st.ticket !== undefined) N.idb('finishTx', stringify(db.name), st.ticket);
+    closeConnectionIfIdle(st.db);
   }
 
   // ------------------------------------------------------------- database
@@ -408,13 +415,8 @@
   }
   function closeConnectionIfIdle(db) {
     const st = db[S];
-    if (!st.closed || st.txs.size) return;
-    const set = connections.get(st.name);
-    if (!set || !set.delete(db)) return;
-    if (!set.size) {
-      connections.delete(st.name);
-      scheduleConnectionRequest(st.name);
-    }
+    if (!st.closed || st.txs.size || !connections.delete(st.connection)) return;
+    N.idb('close', stringify(st.name), st.connection);
   }
 
   // ------------------------------------------------------------ factory
@@ -438,7 +440,9 @@
       enqueueConnectionRequest(req, name, null, true);
       return req;
     }
-    databases() { return Promise.resolve(Array.from(dbs.values()).map((d) => ({ name: d.name, version: d.version }))); }
+    databases() {
+      return Promise.resolve(N.idb('catalog', '').map(([name, version]) => ({ name: parse(name), version })));
+    }
     cmp(a, b) {
       if (arguments.length < 2) throw new TypeError('IDBFactory.cmp requires two keys.');
       return cmp(toKey(a), toKey(b));
@@ -446,70 +450,58 @@
   }
   tag(IDBFactory, 'IDBFactory');
   function enqueueConnectionRequest(req, name, version, deleting) {
-    if (!connectionRequests.has(name)) connectionRequests.set(name, []);
-    connectionRequests.get(name).push({ req, version, deleting, scheduled: false, notified: false, blocked: false, upgrading: false });
-    scheduleConnectionRequest(name);
+    const ticket = N.idb('queueOpen', stringify(name), version, deleting);
+    task(() => pollConnectionRequest(req, name, version, ticket));
   }
-  function scheduleConnectionRequest(name) {
-    const op = connectionRequests.get(name)?.[0];
-    if (!op || op.scheduled || op.upgrading) return;
-    op.scheduled = true;
-    task(() => {
-      op.scheduled = false;
-      if (connectionRequests.get(name)?.[0] === op) runConnectionRequest(name, op);
-    });
-  }
-  function finishConnectionRequest(name) {
-    const queue = connectionRequests.get(name);
-    queue.shift();
-    if (!queue.length) connectionRequests.delete(name);
-    else scheduleConnectionRequest(name);
-  }
-  function runConnectionRequest(name, op) {
-    const { req, deleting } = op;
-    const data = dbs.get(name);
-    const oldVersion = data?.version ?? 0;
-    const newVersion = deleting ? null : op.version ?? (oldVersion || 1);
-    if (!deleting && newVersion < oldVersion) {
-      fail(req, err('VersionError', 'The requested version (' + newVersion + ') is less than the existing version (' + oldVersion + ').'));
-      finishConnectionRequest(name);
+  function pollConnectionRequest(req, name, version, ticket) {
+    const key = stringify(name);
+    const reply = N.idb('pollOpen', key, ticket);
+    if (reply === null) {
+      setTimeout(() => pollConnectionRequest(req, name, version, ticket), 4);
       return;
     }
-    if ((deleting || newVersion > oldVersion) && connections.get(name)?.size) {
-      const eventInit = { oldVersion, newVersion };
-      if (!op.notified) {
-        op.notified = true;
-        for (const db of Array.from(connections.get(name))) {
-          if (!db[S].closed) db.dispatchEvent(new g.IDBVersionChangeEvent('versionchange', eventInit));
-        }
-        scheduleConnectionRequest(name);
-      } else if (!op.blocked) {
-        op.blocked = true;
-        req.dispatchEvent(new g.IDBVersionChangeEvent('blocked', eventInit));
+    switch (reply[0]) {
+      case 'blocked': {
+        const [, oldVersion, newVersion] = reply;
+        req.dispatchEvent(new g.IDBVersionChangeEvent('blocked', { oldVersion, newVersion }));
+        setTimeout(() => pollConnectionRequest(req, name, version, ticket), 4);
+        return;
       }
+      case 'version':
+        fail(req, err('VersionError', 'The requested version (' + version + ') is less than the existing version (' + reply[1] + ').'));
+        return;
+      case 'deleted':
+        dbs.delete(name);
+        req[S].readyState = 'done';
+        req[S].result = undefined;
+        req.dispatchEvent(new g.IDBVersionChangeEvent('success', { oldVersion: reply[1], newVersion: null }));
+        return;
+    }
+    const [status, connection, oldVersion, records, requestedVersion] = reply;
+    const newVersion = status === 'upgrade' ? requestedVersion : oldVersion;
+    const db = make(IDBDatabase, { name, connection, version: newVersion, closed: false, txs: new Set(), upgradeTx: null });
+    connections.set(connection, db);
+    let committed, upgradeData;
+    try {
+      committed = decodeDatabase(name, oldVersion, records);
+      if (status === 'upgrade') upgradeData = decodeDatabase(name, newVersion, records);
+    } catch (error) {
+      db.close();
+      if (status === 'upgrade') N.idb('finishOpen', key, ticket);
+      fail(req, err('UnknownError', 'The IndexedDB snapshot could not be decoded.'));
       return;
     }
-    if (deleting) {
-      dbs.delete(name);
-      req[S].readyState = 'done';
-      req[S].result = undefined;
-      req.dispatchEvent(new g.IDBVersionChangeEvent('success', { oldVersion, newVersion }));
-      finishConnectionRequest(name);
-      return;
-    }
-    const db = make(IDBDatabase, { name, version: newVersion, closed: false, txs: new Set(), upgradeTx: null });
-    if (!connections.has(name)) connections.set(name, new Set());
-    connections.get(name).add(db);
-    if (newVersion === oldVersion) {
+    if (oldVersion) dbs.set(name, committed);
+    if (status === 'opened') {
       succeed(req, db);
-      finishConnectionRequest(name);
       return;
     }
-    op.upgrading = true;
-    const scope = data ? Array.from(data.stores.keys()) : [];
+    const scope = Array.from(committed.stores.keys());
+    // This connection has exclusive access until the upgrade transaction
+    // completes. The serialized committed copy stays intact on abort.
     const tx = make(IDBTransaction, { db, scope, mode: 'versionchange', durability: 'default', active: true,
       started: true, finished: false, committing: false, runningRequest: false, queue: [], storeObjs: new Map(),
-      error: null, data: { name, version: newVersion, stores: copyStores(data, scope) }, commitRequested: false });
+      error: null, data: upgradeData, openTicket: ticket, commitRequested: false });
     db[S].upgradeTx = tx;
     db[S].txs.add(tx);
     req[S].transaction = tx;
@@ -523,7 +515,7 @@
         db.close();
         fail(req, err('AbortError', 'The database connection closed or its upgrade transaction was aborted.'));
       }
-      finishConnectionRequest(name);
+      N.idb('finishOpen', key, ticket);
     };
     listenerThrew();
     let threw = false;

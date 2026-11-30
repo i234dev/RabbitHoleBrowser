@@ -13,6 +13,8 @@ mod events;
 mod fetch;
 mod frames;
 mod host;
+mod indexed_db;
+pub use indexed_db::IndexedDbRegistry;
 mod misc;
 mod modules;
 mod live;
@@ -340,6 +342,7 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
         let state = Rc::new(RefCell::new(HostState {
+            indexed_db: None,
             wrappers: HashMap::default(),
             child_lists: HashMap::default(),
             protos: HashMap::default(),
@@ -849,6 +852,7 @@ impl ScriptHost {
             realm.begin_task();
             let mut ran = node::run_ready_script_fetches(realm);
             ran |= fetch::run_ready_fetches(realm);
+            ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id.
             loop {
                 if ran && std::time::Instant::now() >= slice_end {
@@ -989,6 +993,9 @@ impl ScriptHost {
         }
         if !st.workers.ops.is_empty() {
             due = Some(st.last_tick);
+        }
+        if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_notice) {
+            due = Some(due.map(|time| time.min(st.last_tick)).unwrap_or(st.last_tick));
         }
         if !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() {
             // Poll background script downloads every ~10 ms.
@@ -1131,6 +1138,7 @@ impl Default for DispatchResult {
 impl Drop for ScriptHost {
     fn drop(&mut self) {
         for pending in &self.state.borrow().pending_fetches { if let Some(token) = &pending.cancellation { token.set(true); } }
+        drop(self.state.borrow_mut().indexed_db.take());
         service_worker::drop_context(&self.state.borrow().service_worker);
     }
 }

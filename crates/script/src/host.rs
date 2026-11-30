@@ -94,6 +94,7 @@ pub struct ObserverReg {
 
 #[allow(dead_code)]
 pub struct HostState {
+    pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
     /// `childNodes` lists by parent, with the document epoch they were
     /// filled at (one NodeList per node, refreshed in place when the

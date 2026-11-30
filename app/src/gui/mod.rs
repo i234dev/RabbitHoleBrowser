@@ -615,6 +615,7 @@ impl App {
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
+            indexed_db: self.engine.indexed_db.clone(),
             next_download_id: self.next_download_id.clone(),
             view,
             system_fonts: true,
