@@ -111,6 +111,19 @@ fn check_head_line(line: &[u8]) -> io::Result<()> {
 /// Read a response head, skipping interim 1xx responses (except 101).
 /// Returns `Ok(None)` when the connection was closed before any byte.
 pub fn read_head(io: &mut BufReader<Stream>) -> io::Result<Option<Head>> {
+    Ok(read_head_byte_strings(io)?.map(|mut head| {
+        head.headers = crate::headers::native_response_headers(head.headers);
+        head
+    }))
+}
+
+pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<Option<Head>> {
+    fn trim_ows(mut value: &[u8]) -> &[u8] {
+        while value.first().is_some_and(|byte| matches!(*byte, b' ' | b'\t')) { value = &value[1..]; }
+        while value.last().is_some_and(|byte| matches!(*byte, b' ' | b'\t')) { value = &value[..value.len() - 1]; }
+        value
+    }
+
     loop {
         let mut total = 0usize;
         let mut line = Vec::new();
@@ -149,21 +162,23 @@ pub fn read_head(io: &mut BufReader<Stream>) -> io::Result<Option<Head>> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "response head too large"));
             }
             check_head_line(&line)?;
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim_end_matches(['\r', '\n']);
-            if text.is_empty() {
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
                 break;
             }
-            if text.starts_with([' ', '\t']) {
-                // Obsolete line folding.
+            if matches!(line[0], b' ' | b'\t') {
+                // Obsolete line folding still preserves each value octet.
                 if let Some(last) = headers.last_mut() {
                     last.1.push(' ');
-                    last.1.push_str(text.trim());
+                    last.1.push_str(&crate::headers::byte_string(trim_ows(line)));
                 }
                 continue;
             }
-            if let Some((k, v)) = text.split_once(':') {
-                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            if let Some(colon) = line.iter().position(|&byte| byte == b':') {
+                let name = String::from_utf8_lossy(trim_ows(&line[..colon])).to_ascii_lowercase();
+                let value = crate::headers::byte_string(trim_ows(&line[colon + 1..]));
+                headers.push((name, value));
             }
         }
         if (100..200).contains(&status) && status != 101 {

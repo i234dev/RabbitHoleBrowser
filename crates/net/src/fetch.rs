@@ -7,6 +7,7 @@ use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
 use crate::cookies::{CookieContext, CookieJar};
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 use crate::RequestHeaderValue;
+use crate::headers::{native_response_headers, native_response_value};
 use crate::url::{percent_decode, percent_encode_component, site_of, Url};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -1001,7 +1002,7 @@ impl Fetcher {
     fn request_inner(&self, req: &Request) -> Result<Response, FetchError> {
         let out = self.run_observed(req)?;
         let api = req.mode.is_some();
-        let (content_type, charset) = parse_content_type(out.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or(""));
+        let (content_type, charset) = wire_content_type(&out.headers);
         let body = if out.kind == ResponseType::Opaque || out.kind == ResponseType::OpaqueRedirect {
             Vec::new()
         } else {
@@ -1010,7 +1011,14 @@ impl Fetcher {
         if !api && out.status >= 400 && body.is_empty() {
             return Err(FetchError::Http(out.status));
         }
-        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers })
+        // XHR and synchronous Fetch use this path; native navigation and
+        // downloads retain their historical text interpretation.
+        let headers = if api && req.mode != Some(RequestMode::Navigate) {
+            out.headers
+        } else {
+            native_response_headers(out.headers)
+        };
+        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers })
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -1043,7 +1051,7 @@ impl Fetcher {
 
     fn fetch_api_inner(&self, req: &Request) -> Result<ApiResponse, FetchError> {
         let out = self.run_observed(req)?;
-        let (content_type, charset) = parse_content_type(out.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or(""));
+        let (content_type, charset) = wire_content_type(&out.headers);
         let opaque = matches!(out.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect);
         let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
         let redirected = out.url_list.len() > 1;
@@ -1083,11 +1091,11 @@ impl Fetcher {
                 return Err(e);
             }
         };
-        let (content_type, charset) = parse_content_type(out.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or(""));
+        let (content_type, charset) = wire_content_type(&out.headers);
         if let (Some(l), Some(id)) = (&self.log, id) {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }
-        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: out.headers, content_length: out.content_length, reader: out.body })
+        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body })
     }
 
     /// Stream a URL to a file, reporting progress as (bytes so far, total
@@ -1207,11 +1215,11 @@ impl Fetcher {
                     return Ok(hop_from_entry(&e));
                 }
                 Lookup::StaleWhileRevalidate(e) => {
-                    send_headers.extend(e.validators().into_iter().map(|(name, value)| (name, value.into())));
+                    send_headers.extend(wire_validators(e.validators()));
                     stale = Some(e);
                 }
                 Lookup::Revalidate(e, validators) => {
-                    send_headers.extend(validators.into_iter().map(|(name, value)| (name, value.into())));
+                    send_headers.extend(wire_validators(validators));
                     stale = Some(e);
                 }
                 Lookup::Miss => {
@@ -1253,7 +1261,7 @@ impl Fetcher {
             self.net.client.stats.cache_revalidated.fetch_add(1, Ordering::Relaxed);
             let mut b = resp.body;
             let _ = std::io::copy(&mut b, &mut std::io::sink());
-            let fresh = c.freshen(entry, &resp.headers, t_req, t_resp);
+            let fresh = c.freshen_request(entry, &resp.headers, t_req, t_resp);
             // The stored response never keeps Set-Cookie, but the 304
             // itself may set cookies: they apply like any response's.
             let mut hop = hop_from_entry(&fresh);
@@ -1266,7 +1274,7 @@ impl Fetcher {
             if let Some(c) = &self.net.cache {
                 c.invalidate(&key);
                 for h in ["location", "content-location"] {
-                    if let Some(u) = resp.headers.iter().find(|(k, _)| k == h).and_then(|(_, v)| url.join(v.trim())) {
+                    if let Some(u) = resp.headers.iter().find(|(k, _)| k == h).and_then(|(_, v)| url.join(native_response_value(v).trim())) {
                         if u.origin() == url.origin() {
                             c.invalidate(&u.without_fragment().to_string());
                         }
@@ -1448,7 +1456,7 @@ impl Fetcher {
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
             if include_creds {
                 if let Some(jar) = &self.cookies {
-                    let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
+                    let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();
                     if !set.is_empty() {
                         jar.lock().unwrap().store_from_response(&url, &set, &cookie_ctx);
                     }
@@ -1458,7 +1466,7 @@ impl Fetcher {
                 cors::cors_check(&hop.headers, &origin_value, req.credentials == CredentialsMode::Include).map_err(FetchError::Cors)?;
             }
             let is_redirect = matches!(hop.status, 301 | 302 | 303 | 307 | 308);
-            let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.trim().to_string());
+            let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| native_response_value(v).trim().to_string());
             if let (true, Some(loc)) = (is_redirect, location) {
                 let redirect_mode = if !req.follow_redirects { RedirectMode::Manual } else { req.redirect };
                 match redirect_mode {
@@ -1629,7 +1637,7 @@ impl Fetcher {
                 }
             };
             let Outcome { url, status, headers, mut body, content_length, kind, url_list, body_abort } = outcome;
-            let (content_type, charset) = parse_content_type(headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or(""));
+            let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
             }
@@ -1688,6 +1696,18 @@ impl Fetcher {
             .map(|r| r.unwrap_or_else(|| Err(FetchError::Other("not fetched".into()))))
             .collect()
     }
+}
+
+fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
+    let value = headers.iter().find(|(name, _)| name == "content-type")
+        .map_or("", |(_, value)| value.as_str());
+    parse_content_type(&native_response_value(value))
+}
+
+fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (String, RequestHeaderValue)> {
+    headers.into_iter().filter_map(|(name, value)| {
+        RequestHeaderValue::from_byte_string(&value).map(|value| (name, value))
+    })
 }
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
@@ -1943,6 +1963,42 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_header_octets_survive_http1_and_cached_api_views() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse_absolute(&format!("http://{}/response-headers", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            loop {
+                let mut line = Vec::new();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                if line.as_slice() == b"\r\n" {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: max-age=600\r\nConnection: close\r\nX-Raw: x\x80x\r\nX-Utf8: x\xc3\xa9x\r\n\r\n").unwrap();
+        });
+        let fetcher = Fetcher::isolated();
+        let request = Request::get(url);
+        let native = fetcher.request(&request).unwrap();
+        server.join().unwrap();
+        assert_eq!(native.header("x-raw"), Some("x\u{fffd}x"));
+        assert_eq!(native.header("x-utf8"), Some("xéx"));
+
+        let xhr = fetcher.request(&request.clone().with_mode(RequestMode::Cors, CredentialsMode::SameOrigin)).unwrap();
+        let fetch = fetcher.fetch_api(&request).unwrap();
+        let streamed = fetcher.fetch_api_stream_async(request).recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        for response in [&xhr, &fetch.response, &streamed.head.response] {
+            assert_eq!(response.header("x-raw"), Some("x\u{80}x"));
+            assert_eq!(response.header("x-utf8"), Some("x\u{c3}\u{a9}x"));
+        }
+    }
 
     #[test]
     fn request_header_octets_survive_http1_serialization() {

@@ -106,7 +106,8 @@ pub struct CacheEntry {
     pub url: String,
     pub status: u16,
     /// Stored response headers (lower-case names; no hop-by-hop,
-    /// Set-Cookie or content coding headers: the body is decoded).
+    /// Set-Cookie or content coding headers: the body is decoded). Each
+    /// value is a reversible ByteString.
     pub headers: Vec<(String, String)>,
     pub body: Arc<Vec<u8>>,
     /// Unix seconds when the request was sent / response received.
@@ -259,6 +260,10 @@ pub(crate) fn storable_request<T: AsRef<[u8]>>(method: &str, status: u16, req_he
     explicit || (heuristically_cacheable(status) && (validators || cc.no_cache))
 }
 
+fn response_byte_strings(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers.iter().map(|(name, value)| (name.clone(), crate::headers::byte_string(value.as_bytes()))).collect()
+}
+
 /// Headers never stored.
 fn strip_for_storage(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
@@ -306,7 +311,7 @@ fn fnv64(s: &str) -> u64 {
     h
 }
 
-const DISK_MAGIC: &str = "RHCACHE1";
+const DISK_MAGIC: &str = "RHCACHE2";
 
 struct DiskCache {
     dir: PathBuf,
@@ -419,7 +424,9 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
         pos += nl + 1;
         Some(&rest[..nl])
     };
-    if line()? != DISK_MAGIC.as_bytes() {
+    let version = line()?;
+    let legacy = version == b"RHCACHE1";
+    if !legacy && version != DISK_MAGIC.as_bytes() {
         return None;
     }
     let url = String::from_utf8_lossy(line()?).into_owned();
@@ -436,9 +443,17 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
     let nh: usize = std::str::from_utf8(line()?).ok()?.parse().ok()?;
     let mut headers = Vec::new();
     for _ in 0..nh.min(10_000) {
-        let entry = String::from_utf8_lossy(line()?);
+        let entry = std::str::from_utf8(line()?).ok()?;
         let (name, value) = entry.split_once('\t')?;
-        headers.push((name.to_owned(), value.to_owned()));
+        let value = if legacy {
+            // RHCACHE1 collapsed malformed UTF-8 to U+FFFD. Refetch those
+            // entries rather than presenting irrecoverable bytes to Fetch.
+            if value.contains('\u{fffd}') { return None; }
+            crate::headers::byte_string(value.as_bytes())
+        } else {
+            value.to_owned()
+        };
+        headers.push((name.to_owned(), value));
     }
     let len = std::str::from_utf8(line()?).ok()?.parse().ok()?;
     let body = data.get(pos..pos.checked_add(len)?)?.to_vec();
@@ -615,7 +630,8 @@ impl HttpCache {
     /// Store a complete response (body already content-decoded).
     #[allow(clippy::too_many_arguments)]
     pub fn store(&self, key: &str, method: &str, status: u16, req_headers: &[(String, String)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64) -> bool {
-        self.store_request(key, method, status, req_headers, resp_headers, body, request_time, response_time)
+        let response = response_byte_strings(resp_headers);
+        self.store_request(key, method, status, req_headers, &response, body, request_time, response_time)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -645,6 +661,11 @@ impl HttpCache {
 
     /// A 304 arrived for `entry`: merge the new headers and refresh times.
     pub fn freshen(&self, entry: &CacheEntry, not_modified_headers: &[(String, String)], request_time: u64, response_time: u64) -> Arc<CacheEntry> {
+        let response = response_byte_strings(not_modified_headers);
+        self.freshen_request(entry, &response, request_time, response_time)
+    }
+
+    pub(crate) fn freshen_request(&self, entry: &CacheEntry, not_modified_headers: &[(String, String)], request_time: u64, response_time: u64) -> Arc<CacheEntry> {
         let mut headers = entry.headers.clone();
         for (k, v) in strip_for_storage(not_modified_headers) {
             if matches!(k.as_str(), "content-type" | "content-range") {

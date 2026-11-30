@@ -499,7 +499,7 @@ impl Client {
         let was_reused = conn.reused;
         conn.io.get_ref().set_timeouts(Some(timeout), Some(timeout));
         let proxy_auth = if conn.via_proxy { transport::proxy_for(&req.url.scheme, &req.url.host).and_then(|p| p.auth) } else { None };
-        let head = h1::write_request(&mut conn, req.method, req.url, req.headers, req.body, proxy_auth.as_deref()).and_then(|_| h1::read_head(&mut conn.io));
+        let head = h1::write_request(&mut conn, req.method, req.url, req.headers, req.body, proxy_auth.as_deref()).and_then(|_| h1::read_head_byte_strings(&mut conn.io));
         let head = match head {
             Ok(Some(h)) => h,
             Ok(None) | Err(_) if was_reused => {
