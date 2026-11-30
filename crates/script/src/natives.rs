@@ -709,6 +709,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "imagePixels", 1, image_pixels);
     realm.define_method(o, "installHandlers", 2, install_handlers);
     realm.define_method(o, "reflect", 5, crate::reflect::reflect_native);
+    realm.define_method(o, "tokenList", 2, crate::element::reflected_token_list);
     realm.define_method(o, "historyTraverse", 3, crate::window::history_traverse_native);
     realm.define_method(o, "listenersThrew", 0, crate::events::listeners_threw);
     realm.define_method(o, "markHTMLDDA", 1, mark_htmldda);

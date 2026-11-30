@@ -4,8 +4,10 @@ use crate::env::with_env;
 use rabbithole_js::V;
 use crate::host::*;
 use crate::node::{self, children_of, insert_node, remove_node, set_inner_html, set_text_content};
-use rabbithole_dom::{ControlDirection, Document, NodeData, NodeId};
-use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, ALL, CONFIGURABLE, ENUMERABLE};
+use rabbithole_dom::{ControlDirection, Document, DocumentWeak, NodeData, NodeId};
+use rabbithole_js::{JsResult, JsStr, ObjectId, PropertyKey, Realm, Value, ALL, CONFIGURABLE, ENUMERABLE};
+use std::cell::RefCell;
+use std::collections::HashSet;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -266,15 +268,51 @@ fn e_class_name_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 // DOMTokenList --------------------------------------------------------------
 
-pub(crate) struct TokenListRef {
-    pub node: NodeRef,
-    pub attr: &'static str,
+#[derive(Clone, Copy)]
+struct TokenListRef {
+    node: NodeRef,
+    attr: &'static str,
+}
+
+struct TokenList {
+    attribute: TokenListRef,
+    cache: RefCell<Option<TokenListCache>>,
+}
+
+struct TokenListCache {
+    document: DocumentWeak,
+    epoch: u64,
+    tokens: Vec<JsStr>,
+}
+
+impl TokenList {
+    fn with_tokens<R>(&self, read: impl FnOnce(&[JsStr]) -> R) -> R {
+        let TokenListRef { node, attr } = self.attribute;
+        with_doc(node.doc, |doc| {
+            let mut slot = self.cache.borrow_mut();
+            let epoch = doc.epoch();
+            if let Some(cache) = slot.as_ref().filter(|c| c.epoch == epoch && c.document.is_for(doc)) {
+                return read(&cache.tokens);
+            }
+            // Array iterators read length and indexed properties at each
+            // step. Parse once per DOM epoch so long lists stay linear.
+            let value = doc.attr(node.node, attr).unwrap_or_default();
+            let mut seen = HashSet::new();
+            let tokens = token_words(value).filter(|token| seen.insert(*token)).map(JsStr::new).collect();
+            let cache = slot.insert(TokenListCache { document: doc.weak_identity(), epoch, tokens });
+            read(&cache.tokens)
+        })
+    }
+}
+
+fn token_words(value: &str) -> impl Iterator<Item = &str> {
+    value.split(['\t', '\n', '\u{c}', '\r', ' ']).filter(|token| !token.is_empty())
 }
 
 /// The ordered set parser over ASCII whitespace.
 fn tokens_of(n: NodeRef, attr: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for t in get_attribute(n, attr).unwrap_or_default().split(|c: char| matches!(c, '\t' | '\n' | '\u{c}' | '\r' | ' ')).filter(|t| !t.is_empty()) {
+    for t in token_words(&get_attribute(n, attr).unwrap_or_default()) {
         if !out.iter().any(|x| x == t) {
             out.push(t.to_string());
         }
@@ -284,8 +322,8 @@ fn tokens_of(n: NodeRef, attr: &str) -> Vec<String> {
 
 fn token_list_ref(realm: &mut Realm, this: &Value) -> JsResult<TokenListRef> {
     match this.v() {
-        V::Object(o) => match realm.host_data::<TokenListRef>(o) {
-            Some(r) => Ok(TokenListRef { node: r.node, attr: r.attr }),
+        V::Object(o) => match realm.host_data::<TokenList>(o) {
+            Some(list) => Ok(list.attribute),
             None => Err(realm.throw_type_error("Illegal invocation")),
         },
         _ => Err(realm.throw_type_error("Illegal invocation")),
@@ -398,8 +436,10 @@ fn tl_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn tl_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let r = token_list_ref(realm, &this)?;
-    Ok(Value::Number(tokens_of(r.node, r.attr).len() as f64))
+    let Some(list) = this.as_object().and_then(|id| realm.host_data::<TokenList>(id)) else {
+        return Err(realm.throw_type_error("Illegal invocation"));
+    };
+    Ok(Value::Number(list.with_tokens(|tokens| tokens.len()) as f64))
 }
 
 fn tl_value_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -416,23 +456,6 @@ fn tl_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
 
 fn tl_to_string(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     tl_value_get(realm, this, &[])
-}
-
-fn tl_for_each(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let r = token_list_ref(realm, &this)?;
-    let f = arg(args, 0);
-    let this_arg = arg(args, 1);
-    for (i, t) in tokens_of(r.node, r.attr).iter().enumerate() {
-        realm.call(f.clone(), this_arg.clone(), &[Value::str(t), Value::Number(i as f64), this.clone()])?;
-    }
-    Ok(Value::Undefined)
-}
-
-fn tl_iterator(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let r = token_list_ref(realm, &this)?;
-    let vals: Vec<Value> = tokens_of(r.node, r.attr).iter().map(|t| Value::str(t)).collect();
-    let arr = realm.new_array_value(vals);
-    realm.invoke(arr, "values", &[])
 }
 
 fn tl_supports(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -454,19 +477,33 @@ pub(crate) fn token_list(realm: &mut Realm, wrapper: ObjectId, n: NodeRef, attr:
     let o = realm.new_object_with_proto(Some(p));
     // DOMTokenList supports indexed properties: `list[i]` is the i-th
     // token of the current attribute value (read-only, live).
-    realm.set_indexed_host_data(o, Box::new(TokenListRef { node: n, attr }));
+    realm.set_indexed_host_data(o, Box::new(TokenList { attribute: TokenListRef { node: n, attr }, cache: RefCell::new(None) }));
     realm.set_class_name(o, "DOMTokenList");
     set_hidden(realm, wrapper, &key, Value::Object(o));
     Value::Object(o)
 }
 
 fn tl_index(data: &dyn std::any::Any, i: u32) -> Option<Value> {
-    let r = data.downcast_ref::<TokenListRef>()?;
-    tokens_of(r.node, r.attr).get(i as usize).map(|t| Value::str(t))
+    let list = data.downcast_ref::<TokenList>()?;
+    list.with_tokens(|tokens| tokens.get(i as usize).cloned().map(Value::String))
 }
 
 fn tl_count(data: &dyn std::any::Any) -> u32 {
-    data.downcast_ref::<TokenListRef>().map(|r| tokens_of(r.node, r.attr).len() as u32).unwrap_or(0)
+    data.downcast_ref::<TokenList>().map_or(0, |list| list.with_tokens(|tokens| tokens.len() as u32))
+}
+
+pub(crate) fn reflected_token_list(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let wrapper = arg(args, 0);
+    let node = this_node(realm, &wrapper, "DOMTokenList")?;
+    let attr = match arg_str(realm, args, 1)?.as_str() {
+        "blocking" => "blocking",
+        "for" => "for",
+        "rel" => "rel",
+        "sandbox" => "sandbox",
+        "sizes" => "sizes",
+        _ => return Err(realm.throw_type_error("Unknown reflected token list attribute")),
+    };
+    Ok(token_list(realm, wrapper.as_object().unwrap(), node, attr))
 }
 
 fn e_class_list(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -3362,12 +3399,14 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(tl, "replace", 2, tl_replace);
     realm.define_method(tl, "item", 1, tl_item);
     realm.define_method(tl, "supports", 1, tl_supports);
-    realm.define_method(tl, "forEach", 1, tl_for_each);
     realm.define_method(tl, "toString", 0, tl_to_string);
-    realm.define_method(tl, "entries", 0, tl_iterator);
-    realm.define_method(tl, "values", 0, tl_iterator);
-    realm.define_method(tl, "keys", 0, tl_iterator);
-    realm.define_symbol_method(tl, rabbithole_js::realm::SYM_ITERATOR, "[Symbol.iterator]", 0, tl_iterator);
+    let array_proto = realm.intrinsics.array_proto;
+    for key in ["entries", "keys", "values", "forEach"].map(PropertyKey::str)
+        .into_iter().chain([PropertyKey::Symbol(rabbithole_js::realm::SYM_ITERATOR)])
+    {
+        let method = realm.get_own_property(array_proto, &key).expect("Array prototype iterator method").value;
+        realm.define_property(tl, key, method, rabbithole_js::HIDDEN);
+    }
     realm.define_accessor(tl, "length", Some(tl_length), None, ACC);
     realm.define_accessor(tl, "value", Some(tl_value_get), Some(tl_value_set), ACC);
     let nnm = realm.new_object_with_proto(Some(realm.intrinsics.array_proto));

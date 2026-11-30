@@ -40,7 +40,7 @@
     PopoverInvokerElement: ['HTMLButtonElement', 'HTMLInputElement'],
     SVGURIReference: [],
   };
-  const tokenLists = new WeakMap();
+  const makeTokenList = N.tokenList;
   function reflector(attr, kind, dflt) {
     switch (kind) {
       case 'b': return [function () { return this.hasAttribute(attr); }, function (v) { this.toggleAttribute(attr, !!v); }];
@@ -63,11 +63,7 @@
         return n;
       }, function (v) { v = Number(v) >>> 0; this.setAttribute(attr, String(v > 2147483647 ? (dflt !== undefined ? +dflt : 0) : v)); }];
       case 'd': return [function () { const n = parseFloat(this.getAttribute(attr)); return Number.isFinite(n) ? n : (dflt !== undefined ? +dflt : 0); }, function (v) { this.setAttribute(attr, String(+v)); }];
-      case 't': return [function () {
-        let m = tokenLists.get(this);
-        if (!m) { m = {}; tokenLists.set(this, m); }
-        return m[attr] || (m[attr] = makeTokenList(this, attr));
-      }, function (v) { this.setAttribute(attr, v); }];
+      case 't': return [function () { return makeTokenList(this, attr); }, function (v) { this.setAttribute(attr, v); }];
       default: return [function () { const v = this.getAttribute(attr); return v === null ? (dflt !== undefined ? String(dflt).replace(/^"|"$/g, '') : '') : v; }, function (v) { this.setAttribute(attr, v); }];
     }
   }
@@ -84,36 +80,6 @@
         acc(C, prop, get, set);
       }
     }
-  }
-
-  // A DOMTokenList over any attribute (classList-like).
-  function makeTokenList(el, attr) {
-    const tl = Object.create(g.DOMTokenList.prototype);
-    const read = () => (el.getAttribute(attr) || '').split(/[ \t\n\f\r]+/).filter(Boolean);
-    const write = (list) => el.setAttribute(attr, Array.from(new Set(list)).join(' '));
-    const check = (t) => {
-      t = String(t);
-      if (t === '') throw domError('The token provided must not be empty.', 'SyntaxError');
-      if (/[ \t\n\f\r]/.test(t)) throw domError(`The token provided ('${t}') contains HTML space characters, which are not valid in tokens.`, 'InvalidCharacterError');
-      return t;
-    };
-    const m = {
-      add(...t) { const l = read(); for (const x of t) { check(x); if (!l.includes(x)) l.push(x); } write(l); },
-      remove(...t) { t.forEach(check); write(read().filter((x) => !t.includes(x))); },
-      toggle(t, force) { check(t); const l = read(); const has = l.includes(t); if (has && force !== true) { write(l.filter((x) => x !== t)); return false; } if (!has && force !== false) { l.push(t); write(l); return true; } return has; },
-      contains(t) { return read().includes(String(t)); },
-      replace(a, b) { check(a); check(b); const l = read(); const i = l.indexOf(a); if (i < 0) return false; l[i] = b; write(l); return true; },
-      item(i) { return read()[i] ?? null; },
-      supports() { return true; },
-      forEach(cb, thisArg) { read().forEach((v, i) => cb.call(thisArg, v, i, tl)); },
-      entries() { return read().entries(); }, keys() { return read().keys(); }, values() { return read().values(); },
-      toString() { return el.getAttribute(attr) || ''; },
-      [Symbol.iterator]() { return read()[Symbol.iterator](); },
-    };
-    for (const k of Reflect.ownKeys(m)) hidden(tl, k, m[k]);
-    Object.defineProperty(tl, 'length', { get: () => read().length, configurable: true });
-    Object.defineProperty(tl, 'value', { get: () => el.getAttribute(attr) || '', set: (v) => el.setAttribute(attr, v), configurable: true });
-    return new Proxy(tl, { get(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? read()[+k] : Reflect.get(t, k, t); } });
   }
 
   // --------------------------------------------- event handler attributes
@@ -614,7 +580,7 @@
     method(g.HTMLFormElement, 'reportValidity', function () { const ok = this.checkValidity(); if (!ok) { const first = controls(this).find((c) => c.willValidate && !c.validity.valid); if (first) try { first.focus(); } catch (e) {} } return ok; }, true);
     acc(g.HTMLFormElement, 'encoding', function () { return this.enctype; }, function (v) { this.enctype = v; });
     acc(g.HTMLFormElement, 'rel', function () { return this.getAttribute('rel') || ''; }, function (v) { this.setAttribute('rel', v); });
-    acc(g.HTMLFormElement, 'relList', function () { let m = tokenLists.get(this); if (!m) { m = {}; tokenLists.set(this, m); } return m.rel || (m.rel = makeTokenList(this, 'rel')); });
+    acc(g.HTMLFormElement, 'relList', function () { return makeTokenList(this, 'rel'); });
   }
 
   // HTMLFormControlsCollection / RadioNodeList / HTMLOptionsCollection.
@@ -702,7 +668,7 @@
     acc(O, 'value', function () { return this.textContent; }, function (v) { this.textContent = v; });
     acc(O, 'form', function () { return this.closest('form'); });
     acc(O, 'labels', function () { return labelsFor(this); });
-    acc(O, 'htmlFor', function () { let m = tokenLists.get(this); if (!m) { m = {}; tokenLists.set(this, m); } return m.for || (m.for = makeTokenList(this, 'for')); });
+    acc(O, 'htmlFor', function () { return makeTokenList(this, 'for'); });
   }
   acc(g.HTMLMeterElement, 'labels', function () { return labelsFor(this); });
   if (g.HTMLProgressElement) {
@@ -994,7 +960,7 @@
     acc(g.HTMLScriptElement, 'event', function () { return this.getAttribute('event') || ''; }, function (v) { this.setAttribute('event', v); });
   }
   for (const C of [g.HTMLScriptElement, g.HTMLLinkElement, g.HTMLStyleElement].filter(Boolean)) {
-    acc(C, 'blocking', function () { let m = tokenLists.get(this); if (!m) { m = {}; tokenLists.set(this, m); } return m.blocking || (m.blocking = makeTokenList(this, 'blocking')); }, function (v) { this.setAttribute('blocking', v); });
+    acc(C, 'blocking', function () { return makeTokenList(this, 'blocking'); }, function (v) { this.setAttribute('blocking', v); });
   }
   if (g.HTMLCanvasElement) method(g.HTMLCanvasElement, 'transferControlToOffscreen', function () { return new g.OffscreenCanvas(this.width, this.height); });
   if (g.HTMLImageElement) {
@@ -1039,7 +1005,7 @@
     }
   }
   if (g.HTMLAreaElement) {
-    acc(g.HTMLAreaElement, 'relList', function () { let m = tokenLists.get(this); if (!m) { m = {}; tokenLists.set(this, m); } return m.rel || (m.rel = makeTokenList(this, 'rel')); });
+    acc(g.HTMLAreaElement, 'relList', function () { return makeTokenList(this, 'rel'); });
     method(g.HTMLAreaElement, 'toString', N.branded(g.HTMLAreaElement, function () { return this.href; }, 'method', 'toString'));
   }
   if (g.HTMLMapElement) acc(g.HTMLMapElement, 'areas', function () { return Object.setPrototypeOf(Array.from(this.querySelectorAll('area')), g.HTMLCollection.prototype); });
