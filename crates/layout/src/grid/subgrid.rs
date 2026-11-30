@@ -468,7 +468,7 @@ pub(super) fn positions(list:&TrackList,gap:f32,avail:Option<f32>,align:ContentD
 
 /// Match the shared grid lines, applying the subgrid's own edge layer only
 /// to items touching it. A non-normal child gap adjusts internal item edges.
-fn item_layer(tracks:&SharedTracks,start:usize,end:usize,gap:f32)->(f32,f32) {
+pub(super) fn item_layer(tracks:&SharedTracks,start:usize,end:usize,gap:f32)->(f32,f32) {
     let before=if start==0 {tracks.inset_start} else {tracks.edge_before[start]+(gap-tracks.gap)*0.5};
     let after=if end==tracks.sizes.len() {tracks.inset_end} else {tracks.edge_after[end-1]+(gap-tracks.gap)*0.5};
     (before,after)
@@ -567,31 +567,28 @@ pub(super) fn automatic_contributions(budget:&mut WorkBudget,items:Vec<Contribut
     compact_contributions(&mut out);out
 }
 
-/// Grid2 §9 edge placeholders: real items spanning an edge track already
-/// carry the subgrid's margin/border/padding layer at that edge. When that
-/// edge track is empty, a hypothetical empty item occupies it alone and
-/// contributes only that layer, so empty interior tracks stay collapsed.
-/// An entirely empty subgrid is a hypothetical empty item spanning all of
-/// its tracks, so its accumulated layers still size them.
+/// Grid2 §9 edge placeholders account for the outer layer of a subgrid.
+/// An occupied track may still need an empty placeholder when a negative
+/// gap adjustment reduces the real item's contribution below that layer.
+/// An entirely empty subgrid contributes its combined layers over its span.
 pub(super) fn empty_edge_contributions(b:&LayoutBox,rows:bool,_gap:f32,items:&mut Vec<Contribution>) {
-    compact_contributions(items);
-    let Some(axis)=shared(b,rows) else {return;};
-    let count=axis.sizes.len();
-    if count==0 {return;}
-    let Some(first)=items.iter().map(|c|c.start).min() else {
-        let size=(axis.inset_start+axis.inset_end).max(0.);
-        if size>0. {
-            items.push(Contribution{start:0,end:count,min:size,max:size,auto_min:false,minimum:size,baseline:None});
-        }
+    let Some(axis) = shared(b, rows).filter(|axis| !axis.sizes.is_empty()) else {
+        compact_contributions(items);
         return;
     };
-    let last=items.iter().map(|c|c.end).max().unwrap();
-    let mut placeholder=|start:usize,size:f32| {
-        let size=size.max(0.);
-        if size>0. {items.push(Contribution{start,end:start+1,min:size,max:size,auto_min:false,minimum:size,baseline:None});}
+    let count = axis.sizes.len();
+    let empty = items.is_empty();
+    let mut placeholder = |start, end, size: f32| {
+        if size > 0.0 {
+            items.push(Contribution { start, end, min: size, max: size, auto_min: false, minimum: size, baseline: None });
+        }
     };
-    if first>0 {placeholder(0,axis.inset_start);}
-    if last<count {placeholder(count-1,axis.inset_end);}
+    if empty || count == 1 {
+        placeholder(0, count, axis.inset_start + axis.inset_end);
+    } else {
+        placeholder(0, 1, axis.inset_start);
+        placeholder(count - 1, count, axis.inset_end);
+    }
     compact_contributions(items);
 }
 

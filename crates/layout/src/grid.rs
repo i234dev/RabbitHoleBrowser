@@ -1471,6 +1471,12 @@ impl<'a> Layouter<'a> {
         for it in items.iter_mut() {
             let (ax, aw) = span_size(&cols.tracks, &col_pos, it.area.col.0 as usize, it.area.col.1 as usize);
             let (ay, ah) = span_size(&rows.tracks, &row_pos, it.area.row.0 as usize, it.area.row.1 as usize);
+            // Resolve block percentages against the local subgrid area. The
+            // inherited lines and synthetic margins still govern alignment.
+            let block_basis = rows.inherited.as_ref().map_or(ah, |axis| {
+                let (before, after) = subgrid::item_layer(axis, it.area.row.0 as usize, it.area.row.1 as usize, row_gap);
+                (ah - before - after).max(0.0)
+            });
             if ordinary_axis_consumer||subgrid::requests(&b.children[it.idx])!=(false,false)||percent_edges(&b.children[it.idx].style) {*it=subgrid::rebase_item(it,&b.children[it.idx].style,cbw,aw);}
             let child=&mut b.children[it.idx];
             let (column_request,row_request)=subgrid::requests(child);
@@ -1478,7 +1484,7 @@ impl<'a> Layouter<'a> {
                 if ordinary_axis_consumer {
                     self.layout_ordinary_grid_item(child,it,ax+content_x,ay+content_y,aw,ah);
                 } else {
-                    self.layout_grid_item(child,it,ax+content_x,ay+content_y,aw,ah,cbw);
+                    self.layout_grid_item(child,it,ax+content_x,ay+content_y,aw,ah,cbw,block_basis);
                 }
             } else {
                 self.grid_work.charge(1);
@@ -1490,7 +1496,8 @@ impl<'a> Layouter<'a> {
                 self.with_subgrid(child,columns,rows,aw,|this,child| {
                     let (justify,align,auto)=(it.justify,it.align,it.edges.auto);
                     subgrid::stretch_item(child,it);
-                    this.layout_grid_item(child,it,x+content_x,ay+content_y,aw,ah,cbw);
+                    let basis = if row_request { ah } else { block_basis };
+                    this.layout_grid_item(child,it,x+content_x,ay+content_y,aw,ah,cbw,basis);
                     it.justify=justify;it.align=align;it.edges.auto=auto;
                 });
             }
@@ -2280,14 +2287,14 @@ impl<'a> Layouter<'a> {
 
     /// Final layout of one item inside its grid area (§10.3 / §10.5).
     #[allow(clippy::too_many_arguments)]
-    fn layout_grid_item(&mut self, child: &mut LayoutBox, it: &mut GridItem, ax: f32, ay: f32, aw: f32, ah: f32, cbw: f32) {
+    fn layout_grid_item(&mut self, child: &mut LayoutBox, it: &mut GridItem, ax: f32, ay: f32, aw: f32, ah: f32, cbw: f32, block_basis: f32) {
         // A non-stretched item with an aspect ratio and a height that
         // resolves against its area takes its width from them.
         let ratio_w = match child.style.aspect_ratio {
             Some(r) if r > 0.0 && child.kind != BoxKind::Image && child.style.width.is_auto()
                 && !matches!(it.justify, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) => {
                 let bb = child.style.box_sizing == BoxSizing::BorderBox;
-                resolve_size(child.style.height, Some(ah), bb, it.edges.pb_v).map(|h| {
+                resolve_size(child.style.height, Some(block_basis), bb, it.edges.pb_v).map(|h| {
                     let w = if bb { ((h + it.edges.pb_v) * r - it.edges.pb_h).max(0.0) } else { h * r };
                     self.clamp_width(&child.style.clone(), w, aw, it.edges.pb_h)
                 })
@@ -2295,11 +2302,11 @@ impl<'a> Layouter<'a> {
             _ => None,
         };
         let inner_w = match ratio_w { Some(w) => w, None => self.grid_item_width(child, it, aw, cbw) };
-        self.layout_grid_item_with_inline(child,it,ax,ay,aw,ah,inner_w);
+        self.layout_grid_item_with_inline(child,it,ax,ay,aw,ah,inner_w,block_basis);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layout_grid_item_with_inline(&mut self,child:&mut LayoutBox,it:&mut GridItem,ax:f32,ay:f32,aw:f32,ah:f32,inner_w:f32) {
+    fn layout_grid_item_with_inline(&mut self,child:&mut LayoutBox,it:&mut GridItem,ax:f32,ay:f32,aw:f32,ah:f32,inner_w:f32,block_basis:f32) {
         // Intrinsic block sizes also lack a numeric resolution, but only an
         // automatic preferred size is eligible for stretch (§6.2).
         // `normal` behaves as `start` for an item whose aspect ratio
@@ -2315,7 +2322,7 @@ impl<'a> Layouter<'a> {
         let cb = Cb {
             x: 0.0,
             width: aw,
-            height: Some(ah),
+            height: Some(block_basis),
         };
         let mut bfc = Bfc::new();
         let stretch_replaced = |align: ItemAlign, auto_size: bool, start: bool, end: bool| align == ItemAlign::Stretch && auto_size && !start && !end;
@@ -2324,7 +2331,7 @@ impl<'a> Layouter<'a> {
         if replaced_w || replaced_h {
             // A stretched replaced item: an unstretched axis follows the
             // aspect ratio.
-            let h = replaced_h.then(|| self.clamp_height(&child.style.clone(), (ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0), Some(ah), it.edges.pb_v));
+            let h = replaced_h.then(|| self.clamp_height(&child.style.clone(), (ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0), Some(block_basis), it.edges.pb_v));
             self.layout_replaced_sized(child, &cb, replaced_w.then_some(inner_w), h, it.edges.pb_h, it.edges.pb_v);
         } else {
             self.forced_content_height = forced;
