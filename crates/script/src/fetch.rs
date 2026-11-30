@@ -1662,10 +1662,16 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let integrity = request_init_member(realm, &init, &input, "integrity")?;
     let integrity = if integrity.is_undefined() { String::new() } else { realm.to_rust_string(integrity)? };
     realm.define_property(id, "integrity", Value::str(&integrity), ACC);
-    let referrer = request_init_member(realm, &init, &input, "referrer")?;
-    if !referrer.is_undefined() && (navigation.is_none() || overridden) {
-        let referrer = request_referrer_value(realm, referrer)?;
-        realm.define_property(id, "referrer", Value::str(&referrer), ACC);
+    if navigation.is_none() || overridden {
+        let referrer = if overridden {
+            dict_value(realm, &init, "referrer")?
+        } else {
+            request_init_member(realm, &init, &input, "referrer")?
+        };
+        if !referrer.is_undefined() {
+            let referrer = request_referrer_value(realm, referrer)?;
+            realm.define_property(id, "referrer", Value::str(&referrer), ACC);
+        }
     }
     if navigation.is_none() || overridden {
         let headers = realm.get_str(request.clone(), "headers")?;
@@ -1954,8 +1960,8 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         if let Some(priority) = validate_request_priority(realm, &init)? {
             req.priority = Some(priority);
         }
-        let mut policy = if init.is_object() { realm.get_str(init.clone(), "referrerPolicy")? } else { Value::Undefined };
-        if policy.is_undefined() && input.as_object().is_some_and(|o| realm.obj(o).class_name() == Some("Request")) { policy = realm.get_str(input.clone(), "referrerPolicy")?; }
+        let referrer_input = if overridden { Value::Undefined } else { input.clone() };
+        let policy = request_init_member(realm, &init, &referrer_input, "referrerPolicy")?;
         if !policy.is_undefined() {
             let text = realm.to_rust_string(policy)?;
             if !text.is_empty() { req.referrer_policy = rabbithole_net::cors::ReferrerPolicy::parse(&text).filter(|policy| policy.as_str() == text).ok_or_else(|| realm.throw_type_error("Invalid fetch referrer policy"))?; }
@@ -1977,7 +1983,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         }
         if navigation.is_none() || overridden {
             req.headers = request_headers(std::mem::take(&mut req.headers), no_cors);
-            let referrer = request_init_member(realm, &init, &input, "referrer")?;
+            let referrer = request_init_member(realm, &init, &referrer_input, "referrer")?;
             if !referrer.is_undefined() {
                 let referrer = request_referrer_value(realm, referrer)?;
                 if referrer != "about:client" {
