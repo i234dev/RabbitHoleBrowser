@@ -1693,10 +1693,9 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
         focusable_element(doc, n.node).then_some(n.node)
     }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node));
     let Some(target) = target else {
-        // Focusing the body (or the root element) focuses the viewport: the
-        // focused element, if any, loses focus.
-        let is_body = with_doc(n.doc, |doc| doc.parent(n.node) == Some(Document::ROOT) || doc.body() == Some(n.node));
-        if is_body {
+        // Focusing the document element moves focus to the viewport.
+        let is_root = with_doc(n.doc, |doc| doc.child_elements(Document::ROOT).next() == Some(n.node));
+        if is_root {
             set_script_focus(realm, None);
         }
         return Ok(Value::Undefined);
