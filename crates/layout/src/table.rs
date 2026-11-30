@@ -681,13 +681,11 @@ impl<'a> Layouter<'a> {
     }
 
     /// (min-content, max-content) width of a table's content box
-    /// (columns plus border spacing).
+    /// (columns plus border spacing). The caller has resolved collapsed
+    /// border metrics before taking the table's outer dimensions.
     pub(crate) fn table_intrinsic(&mut self, table: &mut LayoutBox, available: Option<f32>) -> (f32, f32) {
         let _probe = self.grid_publication.probe();
         let g = build_grid(table, self.ctx.doc);
-        if table.style.border_collapse {
-            self.resolve_collapsed_borders(table);
-        }
         let (hs, _) = self.spacing(table);
         let spacing = if g.ncols > 0 { (g.ncols + 1) as f32 * hs } else { 0.0 };
         if uses_fixed_layout(&table.style) {
@@ -1248,8 +1246,8 @@ impl<'a> Layouter<'a> {
         let width = match mode {
             WidthMode::Fixed(w) => w,
             _ => {
-                let pb = horizontal_extras(&t.style, avail);
                 let (min, max) = self.intrinsic_for_width(t, avail, None);
+                let pb = horizontal_extras(&t.style, avail);
                 let content = match t.style.width.resolve(avail) {
                     Some(w) => {
                         let w = if t.style.box_sizing == BoxSizing::BorderBox { w - pb } else { w };

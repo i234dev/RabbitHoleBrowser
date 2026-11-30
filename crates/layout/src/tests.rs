@@ -1642,6 +1642,22 @@ fn zero_column_rows_have_no_collapsed_border() {
 }
 
 #[test]
+fn collapsed_table_outer_borders_contribute_to_container_and_caption_widths() {
+    let css = "body { margin: 0 } #outer { position: absolute; border: 4px solid green } \
+               table { border-collapse: collapse } td { width: 100px; height: 30px; border: 4px solid orange; padding: 1px }";
+    let fx = Fixture::new("<div id=outer><table><tr><td>cell</td></tr></table></div>", css);
+    let tree = fx.layout();
+    let table = fx.find(&tree, "table")[0].rect;
+    assert_eq!(table.w, 110.0);
+    assert_eq!(fx.find(&tree, "div")[0].rect.w, 118.0);
+
+    let fx = Fixture::new("<table><caption>caption</caption><tr><td>cell</td></tr></table>", css);
+    let tree = fx.layout();
+    assert_eq!(fx.find(&tree, "table")[0].rect.w, 110.0);
+    assert_eq!(fx.find(&tree, "caption")[0].rect.w, 110.0);
+}
+
+#[test]
 fn collapsed_table_padding_does_not_contribute_to_float_width() {
     for box_sizing in ["content-box", "border-box"] {
         let fx = Fixture::new(

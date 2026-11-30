@@ -78,11 +78,7 @@ impl<'a> Layouter<'a> {
         let flex_limit_pct = b.formatting == Formatting::Flex
             && crate::flex::wraps_columns(&b.style)
             && (pct(b.style.min_height) || pct(b.style.max_height));
-        let table_available = cb_w.filter(|_| b.formatting == Formatting::Table && b.style.width.is_auto()).map(|width| {
-            let style = &b.style;
-            (width - horizontal_extras(style, width)
-                - style.margin.left.resolve_or_zero(width) - style.margin.right.resolve_or_zero(width)).max(0.0)
-        });
+        let table_available = cb_w.filter(|_| b.formatting == Formatting::Table && b.style.width.is_auto());
         if forced_h.is_none() && !repeat_pct && !flex_limit_pct && table_available.is_none() {
             if let Some(c) = b.intrinsic_cache {
                 return c;
@@ -93,7 +89,14 @@ impl<'a> Layouter<'a> {
             b.intrinsic_cache = Some(r);
             return r;
         }
+        if b.formatting == Formatting::Table && b.style.border_collapse {
+            self.resolve_collapsed_borders(b);
+        }
         let style = b.style.clone();
+        let table_available = table_available.map(|width| {
+            (width - horizontal_extras(&style, width)
+                - style.margin.left.resolve_or_zero(width) - style.margin.right.resolve_or_zero(width)).max(0.0)
+        });
         let pb = horizontal_extras(&style, 0.0);
         let adj = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb).max(0.0) } else { v };
         // The box's own definite content height, against which its
@@ -240,7 +243,6 @@ impl<'a> Layouter<'a> {
                         if !(c.is_in_flow() || is_float) {
                             continue;
                         }
-                        let ex = extras_px(&c.style);
                         // A block-level orthogonal flow is laid out in the
                         // definite height of its containing block when
                         // there is one (CSS Writing Modes 4 §7.3.1); such a
@@ -252,6 +254,9 @@ impl<'a> Layouter<'a> {
                             }
                             None => self.intrinsic(c),
                         };
+                        // Intrinsic table measurement resolves the outer
+                        // halves of its collapsed cell borders.
+                        let ex = extras_px(&c.style);
                         if c.style.display == rabbithole_style::Display::TableCaption {
                             // Captions wrap to the table's width: only their
                             // min-content contributes to the container.
@@ -274,12 +279,17 @@ impl<'a> Layouter<'a> {
                 }
                 Formatting::Flex => self.flex_intrinsic(b, outer_h),
                 Formatting::Grid => self.grid_intrinsic(b),
-                Formatting::Table => self.table_intrinsic(b, None),
+                Formatting::Table => {
+                    if b.style.border_collapse {
+                        self.resolve_collapsed_borders(b);
+                    }
+                    self.table_intrinsic(b, None)
+                }
                 Formatting::TableWrapper => {
                     let caption_min = self.table_caption_min_width(b);
                     if let Some(table) = b.children.iter_mut().find(|c| c.formatting == Formatting::Table) {
-                        let extras = horizontal_extras(&table.style, 0.0);
                         let (min, max) = self.intrinsic(table);
+                        let extras = horizontal_extras(&table.style, 0.0);
                         (caption_min.max(min + extras), caption_min.max(max + extras))
                     } else {
                         (caption_min, caption_min)
@@ -453,8 +463,9 @@ impl<'a> Layouter<'a> {
                     run += e;
                 }
                 Piece::Atomic(c, before) => {
-                    let ex = extras_px(&b.children[*c].style);
-                    let (cmin, cmax) = self.intrinsic(&mut b.children[*c]);
+                    let child = &mut b.children[*c];
+                    let (cmin, cmax) = self.intrinsic(child);
+                    let ex = extras_px(&child.style);
                     if container_wraps && *before && !lead {
                         min = min.max(run - trail - space_trail);
                         run = soft_indent;
@@ -474,8 +485,8 @@ impl<'a> Layouter<'a> {
                     // the text run. Clearance ends the run of floats on the
                     // cleared side, so those widths no longer add together.
                     let child = &mut b.children[*c];
-                    let ex = extras_px(&child.style);
                     let (cmin, cmax) = self.intrinsic(child);
+                    let ex = extras_px(&child.style);
                     min = min.max(cmin + ex);
                     floats.add(child.flow, child.style.clear, (cmax + ex).max(0.0));
                 }
