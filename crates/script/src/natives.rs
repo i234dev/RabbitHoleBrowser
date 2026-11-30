@@ -672,6 +672,15 @@ fn buffer_source_detached(realm: &mut Realm, _: Value, args: &[Value]) -> JsResu
     Ok(Value::Bool(rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer)))
 }
 
+fn file_read_completion(realm: &mut Realm, _: Value, callbacks: &[Value]) -> JsResult<Value> {
+    realm.call(arg(callbacks, 0), Value::Undefined, &[])?;
+    // `load` and conditional `loadend` belong to the same task. Drain the
+    // listener's jobs before checking whether it started another read.
+    realm.run_jobs();
+    realm.call(arg(callbacks, 1), Value::Undefined, &[])?;
+    Ok(Value::Undefined)
+}
+
 pub(crate) fn install(realm: &mut Realm) {
     let o = realm.new_object();
     realm.define_method(o, "lazyInitializer", 1, lazy_initializer);
@@ -739,6 +748,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);
     realm.define_method(o, "setFileInputValue", 2, crate::element::set_file_input_value);
+    realm.define_method(o, "fileReadCompletion", 2, file_read_completion);
+    realm.mark_gc_safe(o, "fileReadCompletion");
     realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
     realm.define_method(o, "documentNode", 0, document_root);
     let dedicated_or_shared = {

@@ -2201,6 +2201,27 @@ fn restarting_a_file_read_from_abort_suppresses_stale_events() {
 }
 
 #[test]
+fn restarting_a_file_read_from_load_microtasks_suppresses_stale_loadend() {
+    let out = logs_of("<body></body>", r#"
+        const reader = new FileReader();
+        reader.onload = () => {
+            console.log('load', reader.result);
+            if (reader.result === 'first') {
+                Promise.resolve().then(() => {}).then(() => {
+                    console.log('restart');
+                    reader.readAsText(new Blob(['second']));
+                });
+            } else {
+                setTimeout(() => console.log('timer'), 0);
+            }
+        };
+        reader.onloadend = () => console.log('loadend', reader.result);
+        reader.readAsText(new Blob(['first']));
+    "#);
+    assert_eq!(out, ["load first", "restart", "load second", "loadend second", "timer"]);
+}
+
+#[test]
 fn xhr_validates_methods_and_headers_before_sending() {
     let (mut env, mut host) = setup("<body></body>");
     let out = run(&mut env, &mut host, r#"
