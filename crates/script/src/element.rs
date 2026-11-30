@@ -483,6 +483,18 @@ pub(crate) fn token_list(realm: &mut Realm, wrapper: ObjectId, n: NodeRef, attr:
     Value::Object(o)
 }
 
+pub(crate) fn repoint_token_lists(realm: &mut Realm, wrapper: ObjectId, from: NodeRef, to: NodeRef) {
+    // These are the lists created by the native and table-driven reflectors.
+    for key in ["__tokens_class", "__tokens_part", "__tokens_rel", "__tokens_blocking", "__tokens_for", "__tokens_sandbox", "__tokens_sizes"] {
+        let Some(object) = get_hidden(realm, wrapper, key).as_object() else { continue };
+        let Some(list) = realm.host_data_mut::<TokenList>(object) else { continue };
+        if list.attribute.node == from {
+            list.attribute.node = to;
+            *list.cache.get_mut() = None;
+        }
+    }
+}
+
 fn tl_index(data: &dyn std::any::Any, i: u32) -> Option<Value> {
     let list = data.downcast_ref::<TokenList>()?;
     list.with_tokens(|tokens| tokens.get(i as usize).cloned().map(Value::String))
