@@ -175,7 +175,6 @@ pub struct HostState {
     pub mutation_job: Option<rabbithole_js::Root>,
     pub mutation_job_queued: bool,
     pub observer_links: Option<rabbithole_js::SymbolId>,
-    pub custom_elements: HashMap<String, Value>,
     /// Active entries in the custom element definitions' construction stacks.
     pub ce_constructing: Vec<CustomElementConstruction>,
     /// Custom elements whose constructor already ran.
@@ -1081,7 +1080,7 @@ pub(crate) fn root_value(realm: &mut Realm, v: &Value) {
     add_root(realm, arr, v);
 }
 
-fn add_root(realm: &mut Realm, arr: ObjectId, v: &Value) {
+pub(crate) fn add_root(realm: &mut Realm, arr: ObjectId, v: &Value) {
     if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
         elements.push(v.clone());
         *length = elements.len() as u32;
@@ -1093,7 +1092,7 @@ pub(crate) fn unroot_value(realm: &mut Realm, v: &Value) {
     remove_root(realm, arr, v);
 }
 
-fn remove_root(realm: &mut Realm, arr: ObjectId, v: &Value) {
+pub(crate) fn remove_root(realm: &mut Realm, arr: ObjectId, v: &Value) {
     let V::Object(target) = v.v() else { return };
     if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
         if let Some(pos) = elements.iter().rposition(|e| matches!(e.v(), V::Object(o) if o == target)) {
@@ -1162,6 +1161,8 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
     let def = state()
         .borrow()
         .shadow
+        .global_registry
+        .borrow()
         .definitions
         .values()
         .find(|d| matches!(d.ctor.v(), V::Object(id) if id == nt_id))

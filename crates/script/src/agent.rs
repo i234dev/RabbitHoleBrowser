@@ -545,7 +545,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
                 st.shadow.instances.insert(dest_ref, d.clone());
                 // (The destination realm's registry may define the same
                 // name differently: the element keeps its own definition.)
-                if !st.shadow.definitions.get(&d.name).is_some_and(|own| std::rc::Rc::ptr_eq(own, &d)) {
+                if !st.shadow.global_registry.borrow().definitions.get(&d.name).is_some_and(|own| std::rc::Rc::ptr_eq(own, &d)) {
                     st.shadow.foreign_defs.insert(dest_ref, d);
                 }
             }
