@@ -1338,7 +1338,9 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
         _ => event_class_for(event_type, &init),
     };
     let eid = create_event(realm, class, event_type, &init, trusted);
-    if trusted && class == "FocusEvent" && matches!(key, TargetKey::Node(_)) {
+    if trusted && class == "FocusEvent"
+        && (matches!(key, TargetKey::Node(_)) || matches!(&init.detail, Some(EventDetail::Focus { .. })))
+    {
         let _event_root = realm.root_object(eid);
         // Keep the creating Window reachable with the event. The getter
         // exposes its WindowProxy when a listener belongs to another realm.

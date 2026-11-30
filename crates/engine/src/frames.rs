@@ -443,13 +443,28 @@ impl From<PendingNavigation> for FrameNavigation {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FocusSelection {
+    Legacy(u64),
+    Shared(Option<u64>),
+}
+
+impl FocusSelection {
+    fn context(self) -> Option<u64> {
+        match self {
+            Self::Legacy(frame) => Some(frame),
+            Self::Shared(frame) => frame,
+        }
+    }
+}
+
 /// The frame tree of every page of an engine (what scripts can see of
 /// other frames), plus queued cross-frame messages and navigations.
 #[derive(Default)]
 pub struct FrameRegistry {
     entries: HashMap<u64, FrameEntry>,
     /// The selected browsing context, keyed by top-level context.
-    focused: HashMap<u64, u64>,
+    focused: HashMap<u64, FocusSelection>,
     pub(crate) outbox: Vec<FrameMessage>,
     pub(crate) navigations: Vec<(u64, FrameNavigation)>,
     pub(crate) storage: Vec<StorageNotice>,
@@ -473,18 +488,17 @@ impl FrameRegistry {
         None
     }
 
-    pub(crate) fn focused_context(&self, frame: u64) -> u64 {
+    pub(crate) fn focused_context(&self, frame: u64) -> Option<u64> {
         let root = self.focus_root(frame);
-        self.focused.get(&root).copied().unwrap_or(root)
+        self.focused.get(&root).copied().unwrap_or(FocusSelection::Legacy(root)).context()
     }
 
     pub(crate) fn focus_is_in_descendant(&self, frame: u64) -> bool {
-        self.child_towards(frame, self.focused_context(frame)).is_some()
+        self.focused_context(frame).and_then(|selected| self.child_towards(frame, selected)).is_some()
     }
 
     pub(crate) fn document_has_focus(&self, frame: u64) -> bool {
-        let selected = self.focused_context(frame);
-        frame == selected || self.child_towards(frame, selected).is_some()
+        self.focused_context(frame).is_some_and(|selected| frame == selected || self.child_towards(frame, selected).is_some())
     }
 
     /// An ancestor exposes the iframe leading to the selected context.
@@ -495,29 +509,71 @@ impl FrameRegistry {
             return (frame != root).then_some(None);
         };
         let local = self.entries.get(&frame)?.local_focus;
-        let owner = self.child_towards(frame, selected).and_then(|child| self.entries.get(&child)?.owner);
-        Some(owner.or(local))
+        let owner = selected.context().and_then(|context| self.child_towards(frame, context))
+            .and_then(|child| self.frame_owner(child));
+        Some(match selected {
+            FocusSelection::Legacy(_) => owner.or(local),
+            FocusSelection::Shared(_) => local.or(owner),
+        })
+    }
+
+    pub(crate) fn local_focused_node(&self, frame: u64) -> Option<NodeId> {
+        self.entries.get(&frame)?.local_focus
+    }
+
+    pub(crate) fn select_shared_focus(&mut self, frame: u64, selected: bool) {
+        if self.entries.contains_key(&frame) {
+            self.focused.insert(self.focus_root(frame), FocusSelection::Shared(selected.then_some(frame)));
+        }
+    }
+
+    /// The child on the selected shared-realm focus chain, independently
+    /// of the element each ancestor exposes through activeElement.
+    fn shared_focused_child(&self, frame: u64) -> Option<u64> {
+        let FocusSelection::Shared(Some(selected)) = self.focused.get(&self.focus_root(frame)).copied()? else {
+            return None;
+        };
+        self.child_towards(frame, selected)
+    }
+
+    pub(crate) fn forget_disconnected_focus(&mut self, frame: u64, document: &Document) {
+        if let Some(owner) = self.shared_focused_child(frame).and_then(|child| self.frame_owner(child)) {
+            if !document.is_connected(owner) {
+                self.select_shared_focus(frame, false);
+            }
+        }
+    }
+
+    pub(crate) fn frame_owner(&self, frame: u64) -> Option<NodeId> {
+        self.entries.get(&frame)?.owner
     }
 
     pub(crate) fn update_focus(&mut self, frame: u64, node: Option<NodeId>, update: rabbithole_script::focus::FocusUpdate) {
         use rabbithole_script::focus::FocusUpdate;
 
         let root = self.focus_root(frame);
-        let selected = self.focused.get(&root).copied().unwrap_or(root);
+        let selection = self.focused.get(&root).copied().unwrap_or(FocusSelection::Legacy(root));
+        let selected = selection.context();
         let activate = match update {
-            FocusUpdate::ClearElement => frame == selected || self.child_towards(frame, selected).is_some(),
+            FocusUpdate::ClearElement => selected.is_some_and(|selected| {
+                frame == selected || self.child_towards(frame, selected).is_some()
+            }),
             FocusUpdate::ActivateContext => true,
             FocusUpdate::KeepContext => false,
         };
         let Some(entry) = self.entries.get_mut(&frame) else { return };
         entry.local_focus = node;
         if activate {
-            if selected != frame {
-                if let Some(previous) = self.entries.get_mut(&selected) {
+            if selected != Some(frame) {
+                if let Some(previous) = selected.and_then(|selected| self.entries.get_mut(&selected)) {
                     previous.local_focus = None;
                 }
             }
-            self.focused.insert(root, frame);
+            let selection = match selection {
+                FocusSelection::Shared(Some(selected)) if selected == frame => selection,
+                _ => FocusSelection::Legacy(frame),
+            };
+            self.focused.insert(root, selection);
         }
     }
 
@@ -556,13 +612,17 @@ impl FrameRegistry {
     fn remove_tree(&mut self, id: u64) {
         if !self.focused.is_empty() {
             let root = self.focus_root(id);
-            if let Some(selected) = self.focused.get(&root).copied() {
-                if selected == id || self.child_towards(id, selected).is_some() {
-                    if let Some(parent) = self.parent(id) {
-                        self.reset_document_focus(parent);
-                        self.focused.insert(root, parent);
-                    } else {
-                        self.focused.remove(&root);
+            if id == root {
+                self.focused.remove(&root);
+            } else if let Some(selection) = self.focused.get(&root).copied() {
+                if selection.context().is_some_and(|selected| selected == id || self.child_towards(id, selected).is_some()) {
+                    match selection {
+                        FocusSelection::Legacy(_) => {
+                            let parent = self.parent(id).expect("non-root frame has a parent");
+                            self.reset_document_focus(parent);
+                            self.focused.insert(root, FocusSelection::Legacy(parent));
+                        }
+                        FocusSelection::Shared(_) => self.select_shared_focus(id, false),
                     }
                 }
             }
@@ -2033,7 +2093,11 @@ impl Engine {
     }
 
     pub fn frame_key_event_with_paste(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> Option<ScriptOutcome> {
-        let node = self.active_focus_node(page).filter(|&node| page.doc.is_connected(node))?;
+        let shared_owner = {
+            let registry = self.frames.borrow();
+            registry.shared_focused_child(page.frame_id).and_then(|frame| registry.frame_owner(frame))
+        };
+        let node = shared_owner.or_else(|| self.active_focus_node(page)).filter(|&node| page.doc.is_connected(node))?;
         let i = Self::child_index(page, node)?;
         page.frames.children[i].page.as_ref()?;
         let mut o = self.with_child(page, i, |child| match self.frame_key_event_with_paste(child, key, code, pressed, m, paste) {

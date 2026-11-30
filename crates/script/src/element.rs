@@ -1,6 +1,7 @@
 //! `Element`, `HTMLElement` and the tag-specific subclasses.
 
 use crate::env::with_env;
+use crate::focus::{FocusContext, FocusUpdate};
 use rabbithole_js::V;
 use crate::host::*;
 use crate::node::{self, children_of, insert_node, remove_node, set_inner_html, set_text_content};
@@ -1931,7 +1932,196 @@ impl crate::focus::FocusContext for Realm {
 }
 
 fn set_script_focus(realm: &mut Realm, target: Option<NodeId>) -> bool {
+    if crate::agent::multi_realm(realm) && with_env(|env| env.shared_frame_agents()) {
+        if let Some(focused) = shared_script_focus(realm, target) {
+            return focused;
+        }
+    }
     crate::focus::transition(realm, target)
+}
+
+/// One document incarnation. A frame's id and WindowProxy survive
+/// navigation, so neither alone can identify the receiver of an event.
+struct FocusDocument {
+    frame: u64,
+    serial: u64,
+    document: DocumentWeak,
+}
+
+impl FocusDocument {
+    fn for_frame(realm: &mut Realm, frame: u64) -> Option<Self> {
+        if crate::agent::active().frame == frame {
+            return Self::current(realm);
+        }
+        let index = crate::frames::shared_realm(realm, frame)?;
+        realm.in_realm(index, Self::current)
+    }
+
+    fn current(realm: &mut Realm) -> Option<Self> {
+        let active = crate::agent::active();
+        crate::agent::with_active_frame(realm, &mut |_| with_env(|env| {
+            let document = env.doc().weak_identity();
+            env.is_active_focus_document(active.serial, &document).then_some(Self {
+                frame: active.frame,
+                serial: active.serial,
+                document,
+            })
+        })).flatten()
+    }
+
+    fn is_current(&self) -> bool {
+        with_env(|env| env.is_active_focus_document(self.serial, &self.document))
+    }
+
+    fn run<R>(&self, realm: &mut Realm, run: impl FnOnce(&mut Realm) -> R) -> Option<R> {
+        let index = crate::agent::entry_index(realm, self.serial)?;
+        if !crate::agent::realm_attached(realm, self.serial) {
+            return None;
+        }
+        let mut run = Some(run);
+        realm.in_realm(index, |realm| crate::agent::with_active_frame(realm, &mut |realm| {
+            if self.is_current() {
+                run.take().map(|run| run(realm))
+            } else {
+                None
+            }
+        })).flatten()
+    }
+}
+
+/// A Window focus/blur callback may update a document's element focus while
+/// the surrounding transition retains control of the selected frame.
+struct WindowFocusPhase(u64);
+
+thread_local! {
+    static WINDOW_FOCUS_PHASES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+impl WindowFocusPhase {
+    fn enter(root: u64) -> Self {
+        WINDOW_FOCUS_PHASES.with(|phases| phases.borrow_mut().push(root));
+        Self(root)
+    }
+
+    fn active(root: u64) -> bool {
+        WINDOW_FOCUS_PHASES.with(|phases| phases.borrow().contains(&root))
+    }
+}
+
+impl Drop for WindowFocusPhase {
+    fn drop(&mut self) {
+        let root = WINDOW_FOCUS_PHASES.with(|phases| phases.borrow_mut().pop());
+        debug_assert_eq!(root, Some(self.0));
+    }
+}
+
+struct DocumentFocus<'a> {
+    realm: &'a mut Realm,
+    document: &'a FocusDocument,
+}
+
+impl FocusContext for DocumentFocus<'_> {
+    fn focused(&mut self) -> Option<NodeId> {
+        with_env(|env| env.local_focused_node())
+    }
+
+    fn focused_context(&mut self) -> Option<u64> {
+        self.realm.focused_context()
+    }
+
+    fn focus_is_in_descendant(&mut self) -> bool {
+        false
+    }
+
+    fn set_focused(&mut self, node: Option<NodeId>, _: FocusUpdate) {
+        self.realm.set_focused(node, FocusUpdate::KeepContext);
+    }
+
+    fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
+        if self.document.is_current() {
+            self.realm.dispatch_focus_event(node, related, event_type);
+        }
+    }
+
+    fn can_focus(&mut self, node: NodeId) -> bool {
+        self.document.is_current() && self.realm.can_focus(node)
+    }
+}
+
+fn dispatch_window_focus(realm: &mut Realm, event_type: &str) {
+    crate::events::dispatch(realm, TargetKey::Window, event_type, crate::EventInit::focus(event_type, None), true);
+}
+
+fn shared_script_focus(realm: &mut Realm, target: Option<NodeId>) -> Option<bool> {
+    let frame = crate::agent::active().frame;
+    let (root, selected) = with_env(|env| {
+        let mut root = frame;
+        while let Some(parent) = env.frame_parent(root) {
+            root = parent;
+        }
+        (root, env.focused_context())
+    });
+    if WindowFocusPhase::active(root) {
+        let Some(document) = FocusDocument::current(realm) else { return Some(false) };
+        return Some(crate::focus::transition(&mut DocumentFocus { realm, document: &document }, target));
+    }
+    let target = target?;
+    if selected == Some(frame) {
+        return None;
+    }
+    let Some(incoming) = FocusDocument::current(realm) else { return Some(false) };
+    if with_env(|env| env.local_focused_node()) == Some(target) {
+        return Some(false);
+    }
+    if let Some(old) = selected {
+        // A transfer across separate agents still uses the embedder's
+        // existing focus path.
+        let outgoing = FocusDocument::for_frame(realm, old)?;
+        let previous = outgoing.run(realm, |realm| {
+            with_env(|env| env.select_focus_context(true));
+            let previous = with_env(|env| env.local_focused_node());
+            if let Some(node) = previous {
+                realm.set_focused(None, FocusUpdate::KeepContext);
+                realm.dispatch_focus_event(node, None, "blur");
+            }
+            previous
+        }).flatten();
+        if let Some(previous) = previous {
+            outgoing.run(realm, |realm| realm.dispatch_focus_event(previous, None, "focusout"));
+        }
+    }
+
+    // Element listeners may have selected a different browsing context.
+    // Use the resulting selection for the Window events.
+    let selected = with_env(|env| env.focused_context());
+    if selected != Some(frame) {
+        let leaving = selected.and_then(|selected| FocusDocument::for_frame(realm, selected));
+        let entered = incoming.run(realm, |_| with_env(|env| env.select_focus_context(true))).is_some();
+        let _phase = WindowFocusPhase::enter(root);
+        if let Some(leaving) = leaving {
+            leaving.run(realm, |realm| {
+                if !entered {
+                    with_env(|env| env.select_focus_context(false));
+                }
+                dispatch_window_focus(realm, "blur");
+            });
+        }
+        if !entered {
+            return Some(false);
+        }
+        incoming.run(realm, |realm| {
+            if with_env(|env| env.focused_context()) == Some(frame) {
+                dispatch_window_focus(realm, "focus");
+            }
+        });
+    }
+
+    Some(incoming.run(realm, |realm| {
+        if with_env(|env| env.focused_context()) != Some(frame) {
+            return false;
+        }
+        crate::focus::transition(&mut DocumentFocus { realm, document: &incoming }, Some(target))
+    }).unwrap_or(false))
 }
 
 fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

@@ -197,26 +197,29 @@ fn on_realm_switch(realm: &mut Realm) {
 /// frame's DOM) find it on the stack instead of asking the engine each
 /// time.
 fn around_foreign_native(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> rabbithole_js::JsResult<Value>) -> rabbithole_js::JsResult<Value> {
+    match with_active_frame(realm, call) {
+        Some(result) => result,
+        // The frame's document is gone (or not reachable). Natives can
+        // fall back to their detached environments.
+        None => call(realm),
+    }
+}
+
+/// Enter the live document of the current realm without falling back to
+/// a retired document when its frame cannot be reached.
+pub(crate) fn with_active_frame<R>(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> R) -> Option<R> {
     let now = active();
     if now.agent != realm as *const Realm || crate::env::env_on_stack(now.serial) {
-        return call(realm);
+        return Some(call(realm));
     }
-    let ptr = realm as *mut Realm;
     let mut out = None;
     crate::env::with_top_env(|outer| {
         outer.with_frame_env(now.frame, now.serial, &mut |env| {
             let _g = crate::env::EnvGuard::enter(env, now.serial);
-            // SAFETY: the interpreter that called this hook, suspended
-            // until `call` returns (no other borrow of it is used meanwhile).
-            out = Some(call(unsafe { &mut *ptr }));
+            out = Some(call(realm));
         })
     });
-    match out {
-        Some(r) => r,
-        // The frame's document is gone (or not reachable): natives fall
-        // back to `with_env`'s own lookup.
-        None => call(realm),
-    }
+    out
 }
 
 /// The realm an object was created in, as far as it can be told: a
