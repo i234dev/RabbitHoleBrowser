@@ -136,6 +136,8 @@ pub struct HostState {
     pub loading: bool,
     /// Arena length before the first script ran on the pre-parsed page.
     pub parser_snapshot_nodes: usize,
+    /// Original parser position exposed while a pre-parsed token reacts.
+    pub parser_snapshot_cursor: Option<NodeId>,
     pub current_script: Option<NodeRef>,
     pub running_module_script: bool,
     pub running_async_script: bool,

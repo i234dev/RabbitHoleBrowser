@@ -512,6 +512,30 @@ fn initial_html_custom_element_stages_attributes_connection_and_children() {
 }
 
 #[test]
+fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
+    let (mut env, mut host) = setup(r#"<div id=target></div><script id=def></script><a is=x-named-anchor name=first></a><a is=x-named-anchor name=""></a>"#);
+    host.set_current_script(env.doc.element_by_id("def"));
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        const target = document.getElementById('target');
+        const added = document.createElement('a');
+        added.name = 'script';
+        target.append(added);
+        class XNamedAnchor extends HTMLAnchorElement {
+            static observedAttributes = ['name'];
+            constructor() { super(); target.append(this); document.anchors.length; }
+            attributeChangedCallback() {
+                trace.push(Array.from(document.anchors, a => a.name || 'empty').join(','));
+            }
+        }
+        customElements.define('x-named-anchor', XNamedAnchor, {extends: 'a'});
+        trace.push(Array.from(document.anchors, a => a.name || 'empty').join(','));
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(out, ["script,first|script,empty,first|script,first,empty"]);
+}
+
+#[test]
 fn customized_images_use_the_custom_element_construction_stack() {
     let (mut env, mut host) = setup("<div></div>");
     let out = run(&mut env, &mut host, r#"

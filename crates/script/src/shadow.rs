@@ -410,6 +410,7 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition)
         })
     };
     let Some((parent, before, children)) = snapshot else { return false };
+    let previous_cursor = host.borrow_mut().parser_snapshot_cursor.replace(n.node);
 
     let el = construct_parser_token(realm, n, def);
     let live_node = node_of(realm, &el).unwrap_or(n);
@@ -440,6 +441,7 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition)
             node::record_child_list(realm, live_node, vec![child], Vec::new());
         }
     }
+    host.borrow_mut().parser_snapshot_cursor = previous_cursor;
     true
 }
 
