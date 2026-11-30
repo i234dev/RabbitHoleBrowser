@@ -470,6 +470,9 @@
       case 'version':
         fail(req, err('VersionError', 'The requested version (' + version + ') is less than the existing version (' + reply[1] + ').'));
         return;
+      case 'storageError':
+        fail(req, err('UnknownError', reply[1]));
+        return;
       case 'deleted':
         dbs.delete(name);
         req[S].readyState = 'done';
