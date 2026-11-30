@@ -849,13 +849,13 @@ fn border_shape_and_corner_shape() {
 
 #[test]
 fn per_side_border_inherit_and_negative_sizes() {
-    let (doc, t) = styled("<div><p>x</p></div>", "div { border-left: 7px solid rgb(0, 0, 255) } p { border-left: inherit; border-top-width: inherit }");
+    let (doc, t) = styled("<div><p>x</p></div>", "div { border-left: 7px solid rgb(0, 0, 255); border-top: 2em hidden } p { border-left: inherit; border-top-width: inherit; border-top-style: solid; font-size: 8px }");
     let p = style_of(&doc, &t, "p");
     assert_eq!(p.border_width.left, 7.0);
     assert_eq!(p.border_style.left, BorderStyle::Solid);
     assert_eq!(p.border_color.left, rabbithole_gfx::Color::rgb(0, 0, 255));
-    // The parent's top border has no style: its computed width is 0.
-    assert_eq!(p.border_width.top, 0.0);
+    assert_eq!(style_of(&doc, &t, "div").border_width.top, 0.0);
+    assert_eq!(p.border_width.top, 32.0);
 
     let s = one("max-height: 10px; max-height: -1px; height: 5px; height: -5%; min-width: -2px");
     assert_eq!(s.max_height, Length::Px(10.0));
