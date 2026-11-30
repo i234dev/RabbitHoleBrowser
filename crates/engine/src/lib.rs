@@ -2159,7 +2159,7 @@ fn rasterize_inline_svgs(doc: &Document, styles: &StyledTree, images: &mut HashM
                 "opacity" if s.opacity < 1.0 => Some(format!("{}", s.opacity)),
                 "display" if s.display.is_none() => Some("none".into()),
                 "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
-                "transform" => svg_transform_text(s),
+                "transform" => svg_transform_text(s, doc.attr(node, "transform")),
                 "transform-origin" => s.transform3d.as_ref().filter(|t| t.origin_specified).map(|_| format!("{} {}", svg_length_text(&s.transform_origin.0), svg_length_text(&s.transform_origin.1))),
                 "transform-box" => s.transform3d.as_ref().map(|t| t.transform_box).filter(|b| *b != rabbithole_style::TransformBox::ViewBox).map(|b| {
                     match b {
@@ -2215,12 +2215,14 @@ fn svg_length_text(l: &rabbithole_style::Length) -> String {
 
 /// The element's CSS transform (`translate`, `rotate`, `scale` and
 /// `transform`) for the SVG renderer, which resolves percentages against
-/// the element's transform box; 3D functions are flattened.
-fn svg_transform_text(s: &rabbithole_style::ComputedStyle) -> Option<String> {
+/// the element's transform box. The SVG attribute supplies `transform`
+/// when CSS leaves that property unspecified.
+fn svg_transform_text(s: &rabbithole_style::ComputedStyle, attribute: Option<&str>) -> Option<String> {
     use rabbithole_style::TransformOp as T;
-    if !s.has_transform() {
+    if !s.has_transform() && !s.transform_specified {
         return None;
     }
+    let matrix = |[a, b, c, d, x, y]| format!("matrix({a}, {b}, {c}, {d}, {x}, {y})");
     let mut out = String::new();
     for op in s.transform_ops().iter() {
         let f = match op {
@@ -2231,14 +2233,16 @@ fn svg_transform_text(s: &rabbithole_style::ComputedStyle) -> Option<String> {
             T::Skew(x, y) => format!("skew({x}rad, {y}rad)"),
             T::SkewX(x) => format!("skewX({x}rad)"),
             T::SkewY(y) => format!("skewY({y}rad)"),
-            T::Matrix(m) => format!("matrix({}, {}, {}, {}, {}, {})", m[0], m[1], m[2], m[3], m[4], m[5]),
-            other => {
-                let m = rabbithole_gfx::mat4::flatten_2d(&rabbithole_style::op_matrix_3d(other, 0.0, 0.0));
-                format!("matrix({}, {}, {}, {}, {}, {})", m[0], m[1], m[2], m[3], m[4], m[5])
-            }
+            T::Matrix(m) => matrix(*m),
+            other => matrix(rabbithole_gfx::mat4::flatten_2d(&rabbithole_style::op_matrix_3d(other, 0.0, 0.0))),
         };
         out.push_str(&f);
         out.push(' ');
+    }
+    if !s.transform_specified && s.transform.is_empty() {
+        if let Some(value) = attribute {
+            out.push_str(&matrix(rabbithole_svg::parse_transform_attribute(value)));
+        }
     }
     Some(out)
 }

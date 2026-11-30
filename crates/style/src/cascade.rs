@@ -2845,7 +2845,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.border_image = Some(Box::new(bi));
         }
         "text-shadow" => to.text_shadow = from.text_shadow.clone(),
-        "transform" => to.transform = from.transform.clone(),
+        "transform" => {
+            to.transform = from.transform.clone();
+            to.transform_specified = true;
+        }
         "transform-origin" => {
             to.transform_origin = from.transform_origin;
             let (z, specified) = from.transform3d.as_ref().map_or((0.0, false), |t| (t.origin_z, t.origin_specified));
@@ -3736,6 +3739,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             // keep font-size from pass 1 semantics simple: take from `from`
             fresh.font_size = from.font_size;
             fresh.display_before_blockification = fresh.display;
+            fresh.transform_specified = true;
             *style = fresh;
         } else {
             copy_property(name, from, style);
