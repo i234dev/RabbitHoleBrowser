@@ -13,7 +13,7 @@
 
 use crate::block::{horizontal_extras, Cb, Layouter, WidthMode};
 use crate::float::Bfc;
-use crate::tree::{BoxKind, Flow, Formatting, LayoutBox};
+use crate::tree::{BoxKind, Flow, Formatting, LayoutBox, TableColumnBackground, TablePaint};
 use rabbithole_gfx::{Color, Rect};
 use rabbithole_style::{BorderStyle, BoxSizing, ComputedStyle, Display, Edges, Length, Position, VerticalAlign};
 use std::rc::Rc;
@@ -249,6 +249,43 @@ fn cell_ref<'t>(table: &'t LayoutBox, c: &CellInfo) -> &'t LayoutBox {
 
 fn cell_mut<'t>(table: &'t mut LayoutBox, c: &CellInfo) -> &'t mut LayoutBox {
     &mut row_mut(table, c.row_path).children[c.idx]
+}
+
+fn column_backgrounds(table: &LayoutBox, grid: &Grid) -> Option<TablePaint> {
+    let columns = grid.col_boxes.iter().filter(|col| {
+        let part = &table.children[col.path.0];
+        let part = col.path.1.map_or(part, |child| &part.children[child]);
+        let style = &part.style;
+        !style.background_color.is_transparent() || style.background_image.is_some() || !style.background_layers.is_empty()
+    }).collect::<Vec<_>>();
+    if columns.is_empty() {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(columns.len());
+    let mut parts = vec![[None; 2]; grid.ncols];
+    for (index, col) in columns.into_iter().enumerate() {
+        let part = &table.children[col.path.0];
+        let part = col.path.1.map_or(part, |child| &part.children[child]);
+        let rank = usize::from(part.style.display == Display::TableColumn);
+        let end = (col.first + col.span).min(grid.ncols);
+        for column in &mut parts[col.first.min(end)..end] {
+            column[rank] = Some((index, part.rect));
+        }
+        layers.push(TableColumnBackground { path: col.path, clips: Vec::new() });
+    }
+    for info in &grid.cells {
+        let cell = cell_ref(table, info);
+        if cell.style.empty_cells_hide && cell_is_empty(cell) {
+            continue;
+        }
+        for &(index, rect) in parts[info.col].iter().flatten() {
+            let clip = rect.intersect(&cell.rect);
+            if !clip.is_empty() {
+                layers[index].clips.push(clip.translate(-rect.x, -rect.y));
+            }
+        }
+    }
+    Some(TablePaint::ColumnBackgrounds(layers))
 }
 
 /// Tables with `border-shape` cells: row, row group and column backgrounds
@@ -951,6 +988,9 @@ impl<'a> Layouter<'a> {
         if g.cells.iter().any(|c| cell_ref(b, c).style.border_shape.is_some()) {
             fold_part_backgrounds(b, &g);
         }
+        if !b.style.border_collapse {
+            b.table_paint = if hs != 0.0 || vs != 0.0 { column_backgrounds(b, &g).map(Box::new) } else { None };
+        }
         // Anything else (stray out-of-flow boxes) sits at the table origin.
         for c in b.children.iter_mut() {
             if c.flow == Flow::Absolute {
@@ -1021,7 +1061,7 @@ impl<'a> Layouter<'a> {
     /// each winning border (style and color of the winner), the table gets
     /// the outer halves and no padding.
     pub(crate) fn resolve_collapsed_borders(&mut self, table: &mut LayoutBox) {
-        table.collapsed_edges = None;
+        table.table_paint = None;
         let g = build_grid(table, self.ctx.doc);
         // A vertical table is laid out transposed: so are the cascaded
         // borders read here.
@@ -1333,7 +1373,11 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
-        table.collapsed_edges = if edges.is_empty() && !segmented.iter().any(|s| *s) { None } else { Some(Box::new(edges)) };
+        table.table_paint = if edges.is_empty() && !segmented.iter().any(|s| *s) {
+            None
+        } else {
+            Some(Box::new(TablePaint::CollapsedEdges(edges)))
+        };
         let mut ts = (*tstyle).clone();
         ts.padding = Edges::all(Length::ZERO);
         ts.border_width = Edges { top: tw[0], right: tw[1], bottom: tw[2], left: tw[3] };

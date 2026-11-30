@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 use crate::background::{self, box_radii, BoxGeometry};
-use crate::tree::{BoxKind, DecorationInfo, Flow, Formatting, Fragment, FragmentKind, LayoutBox, LayoutTree};
+use crate::tree::{BoxKind, DecorationInfo, Flow, Formatting, Fragment, FragmentKind, LayoutBox, LayoutTree, TablePaint};
 use crate::LayoutContext;
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{Color, FillRule, FontId, Image, Matrix, Paint, PathSeg, Point, Radii, Rect};
@@ -573,6 +573,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         flipped: false,
         wm_bg: None,
         piece_geom: None,
+        column_background_table: None,
         wm_m: None,
         in_clamped: false,
         parents3d: Vec::new(),
@@ -660,6 +661,8 @@ struct Painter<'l, 't, 'a> {
     /// While painting one column fragment of a box broken across columns:
     /// its unfragmented border, padding and content boxes.
     piece_geom: Option<(Rect, Rect, Rect)>,
+    /// The table owning the in-flow column backgrounds in this phase.
+    column_background_table: Option<&'t LayoutBox>,
     /// Inside vertical subtrees: their wrappers' mappings composed (the
     /// current logical space onto the outermost horizontal one).
     wm_m: Option<Matrix>,
@@ -1584,6 +1587,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// One painting phase over `b`'s in-flow, non-deferred subtree (`b`'s
     /// own background is painted by the caller).
     fn paint_phase(&mut self, b: &'t LayoutBox, phase: Phase) {
+        let table_scope = (phase == Phase::Backgrounds && b.formatting == Formatting::Table)
+            .then(|| self.column_background_table.replace(b));
         if phase == Phase::Content {
             if let Some(m) = &b.marker {
                 if let Some(img) = m.image.as_ref().filter(|_| b.style.visibility != Visibility::Hidden) {
@@ -1676,6 +1681,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if let Some(saved) = saved_scope {
             self.pop_clip(saved);
         }
+        if let Some(previous) = table_scope {
+            self.column_background_table = previous;
+        }
     }
 
     /// Floats and atomic inline-level boxes paint atomically (as if they
@@ -1749,9 +1757,31 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     // -------------------------------------------------------- backgrounds
 
-    /// Bounds of the visible cells a row or row group paints through when
+    fn append_table_clip(path: &mut Vec<PathSeg>, area: Rect) {
+        path.push(PathSeg::MoveTo(Point::new(area.x, area.y)));
+        path.push(PathSeg::LineTo(Point::new(area.right(), area.y)));
+        path.push(PathSeg::LineTo(Point::new(area.right(), area.bottom())));
+        path.push(PathSeg::LineTo(Point::new(area.x, area.bottom())));
+        path.push(PathSeg::Close);
+    }
+
+    /// Bounds of the visible cells a table part paints through when
     /// borders are separate. Background positioning stays on the part box.
-    fn table_row_background_clip(b: &LayoutBox, rect: Rect) -> Option<Vec<PathSeg>> {
+    fn table_part_background_clip(&self, b: &LayoutBox, rect: Rect) -> Option<Vec<PathSeg>> {
+        if crate::table::is_column(b) {
+            let table = self.column_background_table?;
+            let TablePaint::ColumnBackgrounds(layers) = table.table_paint.as_deref()? else { return None };
+            let layer = layers.iter().find(|layer| {
+                let part = &table.children[layer.path.0];
+                let part = layer.path.1.map_or(part, |child| &part.children[child]);
+                std::ptr::eq(part, b)
+            })?;
+            let mut path = Vec::new();
+            for clip in &layer.clips {
+                Self::append_table_clip(&mut path, clip.translate(rect.x, rect.y));
+            }
+            return Some(path);
+        }
         let rows = if b.kind == BoxKind::TableRow {
             std::slice::from_ref(b)
         } else if crate::table::is_row_group(b) {
@@ -1767,11 +1797,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 }
                 let area = rect.intersect(&cell.rect);
                 if !area.is_empty() {
-                    path.push(PathSeg::MoveTo(Point::new(area.x, area.y)));
-                    path.push(PathSeg::LineTo(Point::new(area.right(), area.y)));
-                    path.push(PathSeg::LineTo(Point::new(area.right(), area.bottom())));
-                    path.push(PathSeg::LineTo(Point::new(area.x, area.bottom())));
-                    path.push(PathSeg::Close);
+                    Self::append_table_clip(&mut path, area);
                 }
             }
         }
@@ -1911,16 +1937,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             return;
         }
-        let row_clip = if !skip_bg && !pieced && !style.border_collapse && style.border_spacing != (0.0, 0.0)
+        let table_clip = if !skip_bg && !pieced && !style.border_collapse && style.border_spacing != (0.0, 0.0)
             && (!style.background_color.is_transparent() || style.background_image.is_some() || !style.background_layers.is_empty())
         {
-            Self::table_row_background_clip(b, rect)
+            self.table_part_background_clip(b, rect)
         } else {
             None
         };
-        let skip_bg = skip_bg || row_clip.as_ref().is_some_and(Vec::is_empty);
-        let clipped_row = row_clip.is_some() && !skip_bg;
-        if let Some(path) = row_clip.filter(|_| clipped_row) {
+        let skip_bg = skip_bg || table_clip.as_ref().is_some_and(Vec::is_empty);
+        let clipped_table_part = table_clip.is_some() && !skip_bg;
+        if let Some(path) = table_clip.filter(|_| clipped_table_part) {
             self.list.push(DisplayItem::PushClipPath { bounds: rect, path: Arc::new(path), evenodd: false, anchor: Point::new(rect.x, rect.y), rounded: None });
         }
         if !skip_bg && style.background_layers.iter().any(|l| l.clip_text || l.clip_border_area) {
@@ -1963,7 +1989,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 }
             }
         }
-        if clipped_row {
+        if clipped_table_part {
             self.list.push(DisplayItem::PopClip);
         }
         if border_first {
@@ -1990,7 +2016,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 radii: geom.radii,
             });
         }
-        if let Some(edges) = b.collapsed_edges.as_deref() {
+        if let Some(TablePaint::CollapsedEdges(edges)) = b.table_paint.as_deref() {
             self.paint_collapsed_edges(b, edges);
         }
         if let Some(crate::widgets::Widget::Overlay(items)) = widget {
