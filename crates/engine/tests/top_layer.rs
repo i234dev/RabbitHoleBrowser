@@ -597,7 +597,7 @@ fn a_dialog_shown_as_popover_accepts_script_focus_without_tabindex() {
 fn computed_overlay_follows_the_top_layer_and_ignores_author_values() {
     let mut engine = engine();
     let mut page = engine.load_html(
-        "<!doctype html><dialog id=panel style='overlay:auto!important'>Dialog</dialog>",
+        "<!doctype html><style>dialog::backdrop { display: contents }</style><dialog id=panel style='overlay:auto!important'>Dialog</dialog>",
         Url::parse("https://example.test/").unwrap(),
         Viewport { width: 800.0, height: 600.0 },
     );
@@ -610,10 +610,11 @@ fn computed_overlay_follows_the_top_layer_and_ignores_author_values() {
         panel.showModal();
         panel.style.setProperty('overlay', 'none', 'important');
         const modal = overlays();
+        const backdropBox = [backdrop.display, backdrop.position].join(',');
         panel.close();
-        [CSS.supports('overlay', 'auto'), CSS.supports('overlay', 'fixed'), closed, modal, overlays()].join('|');
+        [CSS.supports('overlay', 'auto'), CSS.supports('overlay', 'fixed'), closed, modal, backdropBox, overlays()].join('|');
     "#);
-    assert_eq!(result, "true|false|none,none|auto,none|none,none");
+    assert_eq!(result, "true|false|none,none|auto,none|block,fixed|none,none");
 }
 
 #[test]
