@@ -1987,7 +1987,7 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     };
     let tag = tag_of(n).unwrap_or_default();
     if tag == "select" {
-        set_select_value(n, &v);
+        set_select_value(realm, n, &v);
     } else if tag == "textarea" || (tag == "input" && input_value_mode_is_value(n)) {
         // "value" mode: set the dirty value; the attribute is the default.
         with_doc(n.doc, |doc| {
@@ -2362,12 +2362,34 @@ fn select_value(n: NodeRef) -> String {
     })
 }
 
-fn set_select_value(n: NodeRef, v: &str) {
+fn set_select_value(realm: &mut Realm, n: NodeRef, v: &str) {
     with_doc(n.doc, |doc| {
         let index = doc.select_options(n.node).into_iter().position(|o| doc.option_value(o) == v);
         doc.set_select_index(n.node, index);
     });
+    update_selectedcontent(realm, n);
     if n.doc == 0 { mark_dirty(); }
+}
+
+fn update_selectedcontent(realm: &mut Realm, select: NodeRef) {
+    let changes = with_doc(select.doc, |doc| {
+        if doc.attr(select.node, "multiple").is_some() { return Vec::new(); }
+        let targets: Vec<_> = doc.descendants(select.node).filter(|&node| {
+            doc.element(node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html && el.tag == "selectedcontent")
+                && doc.selectedcontent_select(node) == Some(select.node)
+        }).collect();
+        if targets.is_empty() { return Vec::new(); }
+        let option = doc.select_options(select.node).into_iter().find(|&node| doc.is_option_selected(node));
+        targets.into_iter().map(|target| (target, doc.replace_selectedcontent(target, option))).collect()
+    });
+    let nodes = |ids: Vec<NodeId>| ids.into_iter().map(|node| NodeRef { doc: select.doc, node }).collect();
+    for (node, (added, removed)) in changes {
+        let target = NodeRef { doc: select.doc, node };
+        node::record_child_list_at(realm, target, nodes(added), nodes(removed), Some((None, None)));
+    }
+    if crate::shadow::has_pending_reactions() {
+        rabbithole_js::request_post_native();
+    }
 }
 
 fn select_options(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -2394,6 +2416,7 @@ fn select_selected_index_set(realm: &mut Realm, this: Value, args: &[Value]) -> 
     // Web IDL long conversion, including NaN/infinity -> 0 and modulo 2^32.
     let i = if value.is_finite() { value.trunc().rem_euclid(4294967296.0) as u32 as i32 } else { 0 };
     with_doc(n.doc, |doc| doc.set_select_index(n.node, usize::try_from(i).ok()));
+    update_selectedcontent(realm, n);
     if n.doc == 0 { mark_dirty(); }
     Ok(Value::Undefined)
 }
@@ -2551,7 +2574,11 @@ fn option_selected_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<
 fn option_selected_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "selected")?;
     let selected = realm.to_boolean(&arg(args, 0));
-    with_doc(n.doc, |doc| doc.set_option_selected(n.node, selected));
+    let select = with_doc(n.doc, |doc| {
+        doc.set_option_selected(n.node, selected);
+        doc.option_select(n.node)
+    });
+    if let Some(node) = select { update_selectedcontent(realm, NodeRef { doc: n.doc, node }); }
     if n.doc == 0 { mark_dirty(); }
     Ok(Value::Undefined)
 }

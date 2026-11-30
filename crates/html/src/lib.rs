@@ -611,22 +611,14 @@ impl TreeBuilder {
         ParseStatus::Finished
     }
 
-    /// A `<selectedcontent>` inside a `<select>` holds a copy of the
-    /// selected option's contents (the last option with `selected`, else
-    /// the first option).
+    /// Give parsed `<selectedcontent>` its initial copy of the selection.
     fn mirror_selectedcontent(&mut self) {
         let targets: Vec<NodeId> = self.doc.descendants(Document::ROOT).filter(|&n| self.is_html(n, "selectedcontent")).collect();
         for sc in targets {
-            let Some(sel) = self.doc.ancestor_or_self(sc, |a| self.is_html(a, "select")) else { continue };
-            let options: Vec<NodeId> = self.doc.descendants(sel).filter(|&n| self.is_html(n, "option")).collect();
-            let chosen = options.iter().rev().find(|&&o| self.doc.attr(o, "selected").is_some()).or(options.first()).copied();
-            let Some(option) = chosen else { continue };
-            self.doc.clear_children(sc);
-            let kids: Vec<NodeId> = self.doc.children(option).collect();
-            for k in kids {
-                let copy = self.doc.clone_subtree(k, true);
-                self.doc.append_child(sc, copy);
-            }
+            let Some(sel) = self.doc.selectedcontent_select(sc) else { continue };
+            if self.doc.attr(sel, "multiple").is_some() { continue; }
+            let chosen = self.doc.select_options(sel).into_iter().find(|&node| self.doc.is_option_selected(node));
+            self.doc.replace_selectedcontent(sc, chosen);
         }
     }
 
