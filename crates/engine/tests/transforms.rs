@@ -167,6 +167,18 @@ fn offset_parent_skips_foreign_shadow_scopes_without_changing_layout_offsets() {
     assert_eq!(result, "true,true,true,true;true,true,true,true;true;true");
 }
 
+#[test]
+fn offset_parent_treats_nested_html_as_an_ordinary_element() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<!doctype html><style>html { position: relative }</style><body></body>");
+    let result = eval(&e, &mut page, r#"
+        const root = document.documentElement;
+        const nested = root.appendChild(document.createElement('html'));
+        root.offsetParent === null && nested.offsetParent === root
+    "#);
+    assert_eq!(result, "true");
+}
+
 /// A `wheel` listener sees the wheel (with its deltas, position and
 /// modifiers) and can cancel it: zoomable widgets take over the wheel
 /// instead of the page scrolling.

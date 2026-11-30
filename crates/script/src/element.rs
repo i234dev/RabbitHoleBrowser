@@ -1249,7 +1249,7 @@ fn layout_offset_parent(node: NodeId) -> Option<NodeId> {
     let me = style(node)?;
     let fixed = me.position == Position::Fixed;
     let (no_parent, mut cur) = with_doc(0, |doc| {
-        let no_parent = doc.is_element(node, "html") || doc.is_element(node, "body")
+        let no_parent = doc.child_elements(Document::ROOT).next() == Some(node) || doc.is_element(node, "body")
             || (fixed && doc.top_layer.contains(&node));
         (no_parent, doc.flat_parent(node))
     });
