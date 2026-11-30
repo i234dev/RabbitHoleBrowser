@@ -1137,6 +1137,42 @@ fn rich_editing_keeps_outer_formatting_when_enter_leaves_a_link() {
 }
 
 #[test]
+fn rich_editing_deletes_a_widget_instead_of_its_fallback_text() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable>a<meter>value</meter><progress>progress</progress>b</main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection();
+        editor.focus();
+        selection.collapse(editor.firstChild, 1);
+        document.execCommand('forwardDelete');
+        const forward = editor.innerHTML;
+        document.execCommand('undo');
+        selection.collapse(editor.lastChild, 0);
+        document.execCommand('delete');
+        return [forward, editor.innerHTML].join('|');
+    })()"#);
+    assert_eq!(result, "a<progress>progress</progress>b|a<meter>value</meter>b");
+}
+
+#[test]
+fn rich_editing_deletes_a_collapsed_run_as_one_visual_space() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable><p style='white-space:nowrap'>foo \nbar</p></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection();
+        editor.focus();
+        selection.collapse(editor.firstChild.firstChild, 5);
+        document.execCommand('delete');
+        const backward = editor.textContent;
+        document.execCommand('undo');
+        selection.collapse(editor.firstChild.firstChild, 3);
+        document.execCommand('forwardDelete');
+        return [backward, editor.textContent].join('|');
+    })()"#);
+    assert_eq!(result, "foobar|foobar");
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);

@@ -1179,6 +1179,7 @@
     const before = node.previousSibling, after = node.nextSibling;
     return isBlock(before) && (!after || isBlock(after));
   }
+  const atomicEditingElements = new Set(['object', 'iframe', 'embed', 'meter', 'progress', 'audio', 'video', 'canvas']);
   function deleteAdjacentElement(t, forward) {
     const { host, range } = t;
     if (!range.collapsed) return false;
@@ -1188,7 +1189,8 @@
     while (node) {
       if (node.nodeType === 1) {
         const parent = node.parentElement;
-        if ((node.contentEditable === 'false' || isBlockSeparator(node)) && editingHost(parent) === host) {
+        if ((node.contentEditable === 'false' || atomicEditingElements.has(node.localName) || isBlockSeparator(node)) &&
+            editingHost(parent) === host) {
           node.remove();
           if (!parent.hasChildNodes() && (parent === host || isBlock(parent))) {
             parent.appendChild(caretBreak(host.ownerDocument));
@@ -1203,6 +1205,20 @@
       }
     }
     return false;
+  }
+  function deleteCollapsedTextSpace({ range }, forward) {
+    const node = range.startContainer, offset = range.startOffset;
+    if (!range.collapsed || node.nodeType !== 3) return false;
+    const data = node.data, whitespace = /[ \t\r\n\f]/;
+    if (!whitespace.test(data.charAt(forward ? offset : offset - 1))) return false;
+    let start = offset, end = offset;
+    while (start > 0 && whitespace.test(data.charAt(start - 1))) start--;
+    while (end < data.length && whitespace.test(data.charAt(end))) end++;
+    if (start === 0 || end === data.length || !/[\t\r\n\f]/.test(data.slice(start, end))) return false;
+    if (!['normal', 'nowrap'].includes(getComputedStyle(node.parentElement).whiteSpace)) return false;
+    // Inside a rendered line these code units make one visual space.
+    node.deleteData(start, end - start);
+    return true;
   }
   function boundaryLeaf(range, host, forward, whitespace) {
     const point = forward ? range.endContainer : range.startContainer;
@@ -1734,8 +1750,10 @@
       value = N.editingPlaintext(value);
       cmd = 'inserttext';
     }
-    // A noneditable child or standalone break is an editing unit of its own.
-    if (!t.control && (cmd === 'delete' || cmd === 'forwarddelete') && deleteAdjacentElement(t, cmd === 'forwarddelete')) {
+    // Atomic objects and collapsed spaces each occupy one editing position.
+    const forwardDelete = cmd === 'forwarddelete';
+    if (!t.control && (cmd === 'delete' || forwardDelete) &&
+        (deleteAdjacentElement(t, forwardDelete) || deleteCollapsedTextSpace(t, forwardDelete))) {
       state.typing = null;
       input(t.host, inputTypeFor(cmd));
       return true;
