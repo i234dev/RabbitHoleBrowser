@@ -1678,6 +1678,18 @@ fn table_row_group_percentage_cannot_exceed_table_allocation_by_itself() {
 }
 
 #[test]
+fn percentage_rows_grow_before_auto_rows_for_a_definite_table_height() {
+    let fx = Fixture::new(
+        "<table><tr style='height:200%'><td></td></tr>\
+         <tr><td><div style='height:20px'></div></td></tr></table>",
+        "table { border-collapse: collapse; height: 100px } td { padding: 0 }",
+    );
+    let tree = fx.layout();
+    let heights: Vec<_> = fx.find(&tree, "tr").iter().map(|row| row.rect.h).collect();
+    assert_eq!(heights, [80.0, 20.0]);
+}
+
+#[test]
 fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
     let fx = Fixture::new(
         "<table><tbody><tr><td></td><td></td></tr><tr><td></td><td></td></tr></tbody></table>",
