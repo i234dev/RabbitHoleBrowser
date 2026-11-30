@@ -105,15 +105,16 @@
 
   // ------------------------------------------------------- window.postMessage
   hidden(g, 'postMessage', function postMessage(message, targetOrigin, transfer) {
-    let options = {};
-    if (targetOrigin && typeof targetOrigin === 'object') { options = targetOrigin; targetOrigin = options.targetOrigin; }
+    const options = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin : undefined;
+    if (options) targetOrigin = options.targetOrigin;
     targetOrigin = targetOrigin === undefined ? '/' : String(targetOrigin);
+    const list = C.windowMessageTransfer(options, transfer);
     if (targetOrigin !== '*' && targetOrigin !== '/') {
       let u;
       try { u = new URL(targetOrigin); } catch (e) { throw domError(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${targetOrigin}' in a call to 'postMessage'.`, 'SyntaxError'); }
       if (u.origin !== origin()) return;
     }
-    const { data, ports } = cloneWithPorts(message, transfer || options.transfer);
+    const { data, ports } = cloneWithPorts(message, list);
     task(() => g.dispatchEvent(new g.MessageEvent('message', { data, origin: origin(), source: g, ports })));
   });
 

@@ -271,6 +271,31 @@ fn target_origin_mismatch_drops_the_message() {
 }
 
 #[test]
+fn window_post_message_rejects_null_transfer_in_both_overloads() {
+    let mut e = engine();
+    let mut page = load(&mut e, "<iframe></iframe>");
+    let result = eval(&e, &mut page, r#"
+        (() => {
+            const errors = [];
+            function record(send) {
+                try { send(); errors.push('none'); }
+                catch (error) { errors.push(error.name); }
+            }
+            const frame = document.querySelector('iframe').contentWindow;
+            for (const target of [window, frame]) {
+                record(() => target.postMessage('', {transfer: null}));
+                record(() => target.postMessage('', '*', null));
+                record(() => target.postMessage('', {transfer: undefined}));
+            }
+            const buffer = new ArrayBuffer(4);
+            frame.postMessage('', {transfer: [buffer]});
+            return [...errors, buffer.byteLength].join(',');
+        })()
+    "#);
+    assert_eq!(result, "TypeError,TypeError,none,TypeError,TypeError,none,0");
+}
+
+#[test]
 fn clicks_and_keys_are_routed_into_the_frame() {
     let mut e = engine();
     let inner = r#"<style>body{margin:0}</style><button id="b" style="width:100px;height:40px" onclick="document.body.dataset.clicked = 'yes'">go</button><input id="i" style="display:block;width:100px;height:20px">"#;

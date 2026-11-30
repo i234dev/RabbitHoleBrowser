@@ -166,6 +166,12 @@
     return arg === undefined ? '/' : String(arg);
   }
 
+  function windowMessageTransfer(options, transfer) {
+    const list = transfer === undefined ? options?.transfer : transfer;
+    if (list === null) throw new TypeError('Expected a transfer sequence');
+    return list;
+  }
+
   function windowFor(id) {
     if (id === undefined || id === null || id < 0) return null;
     if (id === SELF) return globalThis;
@@ -192,8 +198,9 @@
     }
     const target = {
       postMessage(message, targetOrigin, transfer) {
-        const list = transfer || (targetOrigin && typeof targetOrigin === 'object' ? targetOrigin.transfer : null);
         const origin = targetOriginOf(targetOrigin);
+        const options = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin : undefined;
+        const list = windowMessageTransfer(options, transfer);
         const packet = pack(message, list);
         post(id, JSON.stringify({ t: 'msg', d: packet.d, ports: packet.ports.map(port => bridgePort(port, id)) }), origin);
       },
@@ -416,7 +423,7 @@
     }
     return { d, ports: ports.length ? ports.map(codec.movePort) : ports };
   }
-  const codec = { serialize, deserialize, pack, offscreen: new WeakSet(), isPort: () => false };
+  const codec = { serialize, deserialize, pack, windowMessageTransfer, offscreen: new WeakSet(), isPort: () => false };
   Object.defineProperty(g, '__rhClone', { value: codec, configurable: true });
 
   // structuredClone with the same algorithm as postMessage.
