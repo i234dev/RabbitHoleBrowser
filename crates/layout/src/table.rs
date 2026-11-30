@@ -1083,6 +1083,12 @@ impl<'a> Layouter<'a> {
         if nrows == 0 || ncols == 0 {
             let mut s = (*tstyle).clone();
             s.padding = Edges::all(Length::ZERO);
+            if nrows != 0 {
+                // A zero-column row grid has no cell edges with which to
+                // share or paint the table border.
+                s.border_width = Edges::all(0.0);
+                s.border_style = Edges::all(BorderStyle::None);
+            }
             table.style = Rc::new(s);
             return;
         }
