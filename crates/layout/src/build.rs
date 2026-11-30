@@ -488,6 +488,9 @@ impl<'a> Builder<'a> {
             BoxKind::Block
         } else {
             match style.display {
+                // Progress and meter are sized widgets even as inline boxes.
+                Display::Inline if matches!(tag, "progress" | "meter")
+                    && doc.element(node).is_some_and(|element| element.ns == rabbithole_dom::Namespace::Html) => BoxKind::InlineBlock,
                 // A sticky inline box moves as a whole: laid out as an
                 // atomic inline so the sticky offset can shift it (it no
                 // longer breaks across lines).
