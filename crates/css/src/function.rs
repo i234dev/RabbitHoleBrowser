@@ -102,6 +102,43 @@ pub fn unbrace(tokens: &[Token]) -> &[Token] {
     tokens
 }
 
+/// A custom function call is syntactically valid without resolving its
+/// name or testing its arguments against any particular signature.
+pub fn valid_calls(value: &[Token]) -> bool {
+    value.iter().enumerate().all(|(index, token)| {
+        let Token::Function(name) = token else { return true };
+        if !name.starts_with("--") { return true; }
+        if name.len() == 2 { return false; }
+        let Some((inner, _)) = function_contents(&value[index + 1..]) else { return false };
+        arguments(inner).into_iter().all(valid_argument)
+    })
+}
+
+fn valid_argument(argument: &[Token]) -> bool {
+    let tokens = unbrace(argument);
+    let wrapped = tokens.len() != argument.len();
+    if tokens.is_empty() || !crate::supports::well_formed(tokens) {
+        return false;
+    }
+    if !wrapped {
+        // The unwrapped dashed-ident + colon spelling is reserved.
+        if let [Token::Ident(name), tail @ ..] = tokens {
+            if name.len() > 2 && name.starts_with("--") && matches!(trim(tail).first(), Some(Token::Colon)) {
+                return false;
+            }
+        }
+    }
+    let mut nesting = Nesting::default();
+    for token in tokens {
+        if nesting.is_empty() && (matches!(token, Token::Delim('!') | Token::Semicolon)
+            || (!wrapped && *token == Token::OpenBrace)) {
+            return false;
+        }
+        nesting.feed(token);
+    }
+    true
+}
+
 impl Signature {
     pub fn parse(tokens: &[Token]) -> Option<Self> {
         let [Token::Function(name), tail @ ..] = trim(tokens) else { return None };
@@ -273,5 +310,17 @@ mod tests {
         assert_eq!(rule.returns.single_type(), Some("length"));
         assert!(Signature::parse(&crate::Tokenizer::tokenize("--bad(--x <length>: 1deg)")).is_none());
         assert!(Signature::parse(&crate::Tokenizer::tokenize("--bad(--x) returns <transform-list>+")).is_none());
+    }
+
+    #[test]
+    fn calls_reject_empty_arguments_and_unwrapped_names_or_braces() {
+        let valid = |source| valid_calls(&crate::Tokenizer::tokenize(source));
+        assert!(valid("--value()"));
+        assert!(valid("--value({--name:}, var(--x, 5px))"));
+        assert!(!valid("--value(--name:)"));
+        assert!(!valid("--value(5px {})"));
+        assert!(!valid("--value({x !important})"));
+        assert!(!valid("--value(5px, {})"));
+        assert!(!valid("--value(--nested(,))"));
     }
 }

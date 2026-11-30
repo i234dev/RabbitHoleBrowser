@@ -102,6 +102,7 @@
     ['place-content',['align-content','justify-content']]
   ]);
   const cssWide = new Set(['initial','inherit','unset','revert','revert-layer','revert-rule']);
+  const typedValue = (value) => /anchor(?:-size)?\(|--[\w-]+\(/i.test(value);
   function appendDeclaration(list, name, value, important) {
     const pair = pairedLonghands.has(name) && N.cssomExpandPlace(name,value);
     if (pair) list.push([pair[0],pair[1],important],[pair[2],pair[3],important]);
@@ -181,7 +182,7 @@
       if (!name.startsWith('--')) name = name.toLowerCase();
       if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
       if (validate && !CSS.supports(name, value)) return;
-      if (checkedProperties.has(name) || /anchor(?:-size)?\(/i.test(value)) {
+      if (checkedProperties.has(name) || typedValue(value)) {
         value = N.cssomSpecifiedValue(name, value);
         if (value === null) return;
       }
@@ -220,7 +221,7 @@
     const set = (p, v, imp) => {
       v = v === null ? '' : `${v}`.trim();
       if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && v && !CSS.supports(p,v)))) return;
-      if (v && (checkedProperties.has(p) || /anchor(?:-size)?\(/i.test(v))) {
+      if (v && (checkedProperties.has(p) || typedValue(v))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }

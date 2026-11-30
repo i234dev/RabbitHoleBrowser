@@ -337,6 +337,9 @@ fn checked_property(name: &str) -> bool {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if rabbithole_css::value_uses_custom_function(tokens) {
+        return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
+    }
     if let Some(result) = rabbithole_style::props::anchor_length::specified(name,tokens,&tokens_to_css) {
         return result;
     }
@@ -528,7 +531,7 @@ pub(crate) fn cssom_namespace(realm: &mut Realm, _: Value, args: &[Value]) -> Js
 pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let value = arg_str(realm, args, 1)?;
-    if !checked_property(&name) && !might_use_anchor(&value) { return Ok(Value::str(&value)); }
+    if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) { return Ok(Value::str(&value)); }
     let tokens = rabbithole_css::Tokenizer::tokenize(&value);
     Ok(specified_value(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
 }
@@ -608,10 +611,17 @@ fn might_use_anchor(value: &str) -> bool {
     value.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"anchor"))
 }
 
+fn might_use_custom_function(value: &str) -> bool {
+    value.split("--").skip(1).any(|suffix| {
+        let end = suffix.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'));
+        end.is_some_and(|end| suffix.as_bytes()[end] == b'(')
+    })
+}
+
 fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool) {
     let value = value.trim();
     let serialized;
-    let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value)) {
+    let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value)) {
         let Some(v) = specified_value(prop, &rabbithole_css::Tokenizer::tokenize(value)) else { return };
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
         serialized.as_str()
