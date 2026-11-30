@@ -222,7 +222,6 @@
   N.registerProto('FormDataEvent', FormDataEvent.prototype);
   define('FormDataEvent', FormDataEvent);
   const NEW_EVENTS = [
-    ['CommandEvent', g.Event, { source: null, command: '' }],
     ['PageRevealEvent', g.Event, { viewTransition: null }],
     ['PageSwapEvent', g.Event, { activation: null, viewTransition: null }],
     ['TrackEvent', g.Event, { track: null }],

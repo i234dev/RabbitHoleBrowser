@@ -835,8 +835,6 @@
   for (const C of [g.HTMLButtonElement, g.HTMLInputElement]) {
     acc(C, 'popoverTargetAction', function () { const v = (this.getAttribute('popovertargetaction') || '').toLowerCase(); return ['show', 'hide'].includes(v) ? v : 'toggle'; }, function (v) { this.setAttribute('popovertargetaction', v); });
   }
-  acc(g.HTMLButtonElement, 'commandForElement', function () { const id = this.getAttribute('commandfor'); return id ? document.getElementById(id) : null; }, function (el) { if (el && el.id) this.setAttribute('commandfor', el.id); else this.removeAttribute('commandfor'); });
-  acc(g.HTMLButtonElement, 'command', function () { return this.getAttribute('command') || ''; }, function (v) { this.setAttribute('command', v); });
 
   // HTMLOutputElement / HTMLMeterElement / HTMLFieldSetElement / object.
   if (g.HTMLOutputElement) {
@@ -1294,6 +1292,11 @@
     }
   }
   N.setFactory('popoverAttributeChanged', (element) => { changePopover(element, false, null, true, true); });
+  N.setFactory('popoverCommand', (target, source, command) => {
+    if (target.popover === null) return;
+    const open = command === 'show-popover' || command === 'toggle-popover' && !N.popoverState(target);
+    if (!target.matches(':modal') && target.ownerDocument.fullscreenElement !== target) changePopover(target, open, source);
+  });
   N.setFactory('popoverAction', (element, dismiss, restoreFocus) => {
     if (dismiss) { changePopover(element, false, null, restoreFocus); return true; }
     const target = element.popoverTargetElement;

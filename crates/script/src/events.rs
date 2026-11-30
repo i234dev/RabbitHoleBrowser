@@ -46,7 +46,7 @@ pub struct EventData {
     pub in_passive: bool,
     has_input_ranges: bool,
     error_arguments: Option<SymbolId>,
-    toggle: Option<Box<ToggleData>>,
+    sourced: Option<Box<SourcedEventData>>,
 }
 
 fn event_data<'a>(realm: &'a mut Realm, this: &Value) -> JsResult<&'a mut EventData> {
@@ -82,7 +82,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             in_passive: false,
             has_input_ranges: false,
             error_arguments: None,
-            toggle: None,
+            sourced: None,
         }),
     );
     realm.set_class_name(id, class);
@@ -530,20 +530,24 @@ fn progress_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
     Ok(Value::Object(id))
 }
 
-struct ToggleData {
-    old_state: String,
-    new_state: String,
+enum SourcedEventKind {
+    Toggle { old_state: String, new_state: String },
+    Command(String),
+}
+
+struct SourcedEventData {
+    kind: SourcedEventKind,
     source: Option<NodeRef>,
 }
 
-pub(crate) fn fire_dialog_toggle(realm: &mut Realm, dialog: NodeRef, ty: &str, old: &str, new: &str, cancelable: bool) -> bool {
+pub(crate) fn fire_dialog_toggle(realm: &mut Realm, dialog: NodeRef, ty: &str, old: &str, new: &str, cancelable: bool, source: Option<NodeRef>) -> bool {
     let target = TargetKey::Node(dialog);
     if !any_listener_on_path(realm, target, ty) {
         return true;
     }
     let event = create_event(realm, "ToggleEvent", ty, &EventInit::simple(false, cancelable), true);
-    realm.host_data_mut::<EventData>(event).unwrap().toggle = Some(Box::new(ToggleData {
-        old_state: old.into(), new_state: new.into(), source: None,
+    realm.host_data_mut::<EventData>(event).unwrap().sourced = Some(Box::new(SourcedEventData {
+        kind: SourcedEventKind::Toggle { old_state: old.into(), new_state: new.into() }, source,
     }));
     !dispatch_object(realm, target, event, None).default_prevented
 }
@@ -558,34 +562,87 @@ fn toggle_event_ctor(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Va
     let _root = realm.root_object(id);
     let new_state = dict_str(realm, &dict, "newState")?.unwrap_or_default();
     let old_state = dict_str(realm, &dict, "oldState")?.unwrap_or_default();
-    let value = dict_value(realm, &dict, "source")?;
-    let source = if value.is_nullish() { None } else {
-        let node = node_of(realm, &value).filter(|n| with_doc(n.doc, |doc| doc.element(n.node).is_some()))
-            .ok_or_else(|| realm.throw_type_error("ToggleEvent source must be an Element"))?;
-        Some(node)
-    };
-    realm.host_data_mut::<EventData>(id).unwrap().toggle = Some(Box::new(ToggleData { old_state, new_state, source }));
+    let source = event_source_argument(realm, &dict)?;
+    realm.host_data_mut::<EventData>(id).unwrap().sourced = Some(Box::new(SourcedEventData {
+        kind: SourcedEventKind::Toggle { old_state, new_state }, source,
+    }));
     Ok(Value::Object(id))
 }
 
-fn toggle_data<'a>(realm: &'a mut Realm, this: &Value) -> JsResult<&'a ToggleData> {
-    let Some(id) = this.as_object().filter(|&id| realm.host_data::<EventData>(id).is_some_and(|d| d.toggle.is_some())) else {
-        return Err(realm.throw_type_error("Expected a ToggleEvent"));
+fn event_source_argument(realm: &mut Realm, dictionary: &Value) -> JsResult<Option<NodeRef>> {
+    let value = dict_value(realm, dictionary, "source")?;
+    if value.is_nullish() { return Ok(None); }
+    let Some(source) = node_of(realm, &value).filter(|node| with_doc(node.doc, |doc| {
+        doc.tag(node.node).is_some_and(|tag| !tag.starts_with('#'))
+    })) else { return realm.type_error("Event source must be an Element") };
+    Ok(Some(source))
+}
+
+fn sourced_event_data<'a>(realm: &'a mut Realm, this: &Value) -> JsResult<&'a SourcedEventData> {
+    let Some(id) = this.as_object().filter(|&id| realm.host_data::<EventData>(id).is_some_and(|d| d.sourced.is_some())) else {
+        return realm.type_error("Expected an event with a source");
     };
-    Ok(realm.host_data::<EventData>(id).unwrap().toggle.as_deref().unwrap())
+    Ok(realm.host_data::<EventData>(id).unwrap().sourced.as_deref().unwrap())
 }
 fn toggle_old_state(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::str(&toggle_data(realm, &this)?.old_state))
+    let SourcedEventKind::Toggle { old_state, .. } = &sourced_event_data(realm, &this)?.kind else {
+        return realm.type_error("Expected a ToggleEvent");
+    };
+    Ok(Value::str(old_state))
 }
 fn toggle_new_state(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::str(&toggle_data(realm, &this)?.new_state))
+    let SourcedEventKind::Toggle { new_state, .. } = &sourced_event_data(realm, &this)?.kind else {
+        return realm.type_error("Expected a ToggleEvent");
+    };
+    Ok(Value::str(new_state))
 }
 fn toggle_source(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let Some(source) = toggle_data(realm, &this)?.source else { return Ok(Value::Null) };
-    let current = event_data(realm, &this)?.current_target.clone();
+    let data = sourced_event_data(realm, &this)?;
+    if !matches!(data.kind, SourcedEventKind::Toggle { .. }) { return realm.type_error("Expected a ToggleEvent"); }
+    let source = data.source;
+    retarget_event_source(realm, &this, source)
+}
+
+fn retarget_event_source(realm: &mut Realm, this: &Value, source: Option<NodeRef>) -> JsResult<Value> {
+    let Some(source) = source else { return Ok(Value::Null) };
+    let current = event_data(realm, this)?.current_target.clone();
     let against = node_of(realm, &current).filter(|n| n.doc == source.doc).map_or(Document::ROOT, |n| n.node);
-    let node = with_doc(source.doc, |doc| crate::shadow::retarget(doc, source.node, against));
-    Ok(wrap(realm, NodeRef { node, ..source }))
+    let node = with_doc(source.doc, |doc| {
+        (source.node < doc.node_count()).then(|| crate::shadow::retarget(doc, source.node, against))
+    });
+    Ok(wrap_opt(realm, source.doc, node))
+}
+
+fn command_event_ctor(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    if realm.new_target().is_undefined() || args.is_empty() {
+        return realm.type_error("CommandEvent requires construction with an event type");
+    }
+    let dictionary = arg(args, 1);
+    if !dictionary.is_nullish() && !dictionary.is_object() {
+        return realm.type_error("Expected a CommandEventInit dictionary");
+    }
+    let event = event_ctor_generic(realm, "CommandEvent", args)?;
+    let _root = realm.root_object(event);
+    let command = dict_str(realm, &dictionary, "command")?.unwrap_or_default();
+    let source = event_source_argument(realm, &dictionary)?;
+    realm.host_data_mut::<EventData>(event).unwrap().sourced = Some(Box::new(SourcedEventData {
+        kind: SourcedEventKind::Command(command), source,
+    }));
+    Ok(Value::Object(event))
+}
+
+fn command_event_command(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let SourcedEventKind::Command(command) = &sourced_event_data(realm, &this)?.kind else {
+        return realm.type_error("Expected a CommandEvent");
+    };
+    Ok(Value::str(command))
+}
+
+fn command_event_source(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let data = sourced_event_data(realm, &this)?;
+    if !matches!(data.kind, SourcedEventKind::Command(_)) { return realm.type_error("Expected a CommandEvent"); }
+    let source = data.source;
+    retarget_event_source(realm, &this, source)
 }
 
 fn generic_sub_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1131,7 +1188,7 @@ pub(crate) fn event_parent(doc: &Document, node: NodeId, composed: bool, target_
 
 /// The propagation path for a target: [(key, invocation target,
 /// shadow-adjusted target)] from the target to the document and window.
-fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &str, related: Option<NodeRef>) -> Vec<(TargetKey, Value, Value)> {
+fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &str, related: Option<NodeRef>, source: Option<NodeRef>) -> Vec<(TargetKey, Value, Value)> {
     let mut path = Vec::new();
     match key {
         TargetKey::Window => {
@@ -1143,7 +1200,9 @@ fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &st
             let mut chain: Vec<(NodeId, NodeId)> = Vec::new();
             let mut reaches_document = false;
             let related = related.filter(|r| r.doc == n.doc);
+            let source = source.filter(|source| source.doc == n.doc);
             with_doc(n.doc, |doc| {
+                let source = source.filter(|source| source.node < doc.node_count());
                 let target_root = doc.tree_root(n.node);
                 let mut cur = Some(n.node);
                 while let Some(c) = cur {
@@ -1156,6 +1215,12 @@ fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &st
                         if (r != n || adjusted != n.node) && crate::shadow::retarget(doc, r.node, c) == adjusted {
                             break;
                         }
+                    }
+                    // A sourced event stops where a boundary retargets
+                    // the target and the source to the same host. An
+                    // invocation targeting its own host still starts there.
+                    if adjusted != n.node && source.is_some_and(|source| crate::shadow::retarget(doc, source.node, c) == adjusted) {
+                        break;
                     }
                     chain.push((c, adjusted));
                     if c == Document::ROOT {
@@ -1427,12 +1492,12 @@ pub(crate) fn dispatch_object(realm: &mut Realm, key: TargetKey, eid: ObjectId, 
 }
 
 fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, target_override: Option<Value>, parents: &[ObjectId], checkpoint: bool) -> DispatchResult {
-    let (composed, ty) = {
+    let (composed, ty, source) = {
         let d = realm.host_data::<EventData>(eid).expect("event data");
-        (d.composed, d.ty.clone())
+        (d.composed, d.ty.clone(), d.sourced.as_deref().and_then(|data| data.source))
     };
     let related = related_target_of(realm, eid);
-    let mut path = build_path(realm, key, composed, &ty, related);
+    let mut path = build_path(realm, key, composed, &ty, related, source);
     if let TargetKey::Object(target) = key {
         path.extend(parents.iter().map(|&parent| (TargetKey::Object(parent), Value::Object(parent), Value::Object(target))));
     }
@@ -1937,6 +2002,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(toggle, "oldState", Some(toggle_old_state), None, ACC);
     realm.define_accessor(toggle, "newState", Some(toggle_new_state), None, ACC);
     realm.define_accessor(toggle, "source", Some(toggle_source), None, ACC);
+    let command = define_class(realm, "CommandEvent", Some("Event"), command_event_ctor);
+    realm.define_accessor(command, "command", Some(command_event_command), None, ACC);
+    realm.define_accessor(command, "source", Some(command_event_source), None, ACC);
     let _ = ALL;
 }
 
@@ -2095,6 +2163,53 @@ pub(crate) fn popover_action(realm: &mut Realm, n: NodeRef, dismiss: bool, resto
     realm.to_boolean(&result)
 }
 
+/// Activate a command button after its click has been allowed. A resolved
+/// command target takes precedence over the same button's popover target.
+pub(crate) fn activate_button_command(realm: &mut Realm, source: NodeRef) -> bool {
+    if source.doc != 0 && source.doc & FRAME_DOC == 0 { return false; }
+    let command = with_doc(source.doc, |doc| {
+        if !doc.button_can_invoke_command(source.node) { return None; }
+        let target = doc.button_command_target(source.node)?;
+        let command = doc.button_command(source.node);
+        let valid = match command {
+            "toggle-popover" | "show-popover" | "hide-popover" => {
+                doc.element(target).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html)
+            }
+            "show-modal" | "close" | "request-close" => doc.is_element(target, "dialog"),
+            _ => command.starts_with("--"),
+        };
+        Some((target, valid.then(|| command.to_owned()), doc.weak_identity()))
+    });
+    let Some((target, command, document)) = command else { return false };
+    let Some(command) = command else { return true };
+    let target = NodeRef { doc: source.doc, node: target };
+    let target_key = TargetKey::Node(target);
+    if any_listener_on_path(realm, target_key, "command") {
+        let event = create_event(realm, "CommandEvent", "command", &EventInit::simple(false, true), true);
+        let data = realm.host_data_mut::<EventData>(event).unwrap();
+        data.composed = true;
+        data.sourced = Some(Box::new(SourcedEventData {
+            kind: SourcedEventKind::Command(command.clone()), source: Some(source),
+        }));
+        if dispatch_object(realm, target_key, event, None).default_prevented { return true; }
+    }
+    if !with_doc(target.doc, |doc| document.is_for(doc) && doc.is_connected(target.node)) { return true; }
+    match command.as_str() {
+        "show-modal" | "close" | "request-close" => crate::element::activate_dialog_command(realm, target, source, &command),
+        "show-popover" | "hide-popover" | "toggle-popover" => {
+            let callback = state().borrow().factories.get("popoverCommand").cloned();
+            if let Some(callback) = callback {
+                let target = wrap(realm, target);
+                let _root = realm.root(target.clone());
+                let source = wrap(realm, source);
+                call_logged(realm, &callback, Value::Undefined, &[target, source, Value::str(&command)], "popover command");
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 /// After the dispatch: the activation behavior, or (canceled) the
 /// legacy-canceled-activation behavior.
 fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target: Option<NodeRef>) {
@@ -2114,8 +2229,12 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
     }
     let connected = with_doc(n.doc, |doc| doc.is_connected(n.node));
     // A control disabled by a listener does nothing.
-    let disabled = with_doc(n.doc, |doc| doc.element(n.node).map(|e| matches!(e.tag.as_str(), "input" | "button") && e.attr("disabled").is_some()).unwrap_or(false));
+    let disabled = with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|el| matches!(el.tag.as_str(), "input" | "button") && doc.form_control_disabled(n.node)));
     if disabled && matches!(pre.kind, Activation::Submit | Activation::Reset | Activation::Button) {
+        return;
+    }
+    if connected && matches!(pre.kind, Activation::Submit | Activation::Reset | Activation::Button)
+        && with_doc(n.doc, |doc| doc.attr(n.node, "commandfor").is_some()) && activate_button_command(realm, n) {
         return;
     }
     match pre.kind {
@@ -2138,7 +2257,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             let fw = wrap(realm, NodeRef { doc: n.doc, node: f });
             if pre.kind == Activation::Reset {
                 let _ = crate::element::form_reset(realm, fw, &[]);
-            } else {
+            } else if with_doc(n.doc, |doc| doc.is_submit_button(n.node)) {
                 submit_from_activation(realm, NodeRef { doc: n.doc, node: f }, Some(n.node));
             }
         }
@@ -2290,7 +2409,7 @@ pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitt
                     None
                 }
             }));
-            let _ = crate::element::close_dialog(realm, NodeRef { doc: form.doc, node: dialog }, result);
+            let _ = crate::element::close_dialog(realm, NodeRef { doc: form.doc, node: dialog }, result, None);
         }
     } else if let Some(entries) = entries {
         with_env(|env| env.submit_form_entries(form.node, submitter, &entries));

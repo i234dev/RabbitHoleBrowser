@@ -399,6 +399,7 @@ pub struct Document {
     open_popovers: HashMap<NodeId, OpenPopover>,
     popover_hint_parent: Option<NodeId>,
     pub explicit_popover_targets: HashMap<NodeId, NodeId>,
+    explicit_command_targets: HashMap<NodeId, NodeId>,
     /// Elements by attribute value and class, for queries.
     lookup: index::LookupIndex,
 }
@@ -504,6 +505,7 @@ impl Document {
             open_popovers: HashMap::new(),
             popover_hint_parent: None,
             explicit_popover_targets: HashMap::new(),
+            explicit_command_targets: HashMap::new(),
             lookup: index::LookupIndex::default(),
         }
     }
@@ -784,6 +786,12 @@ impl Document {
                     .any(|keyword| value.eq_ignore_ascii_case(keyword)));
             if !button || self.form_control_disabled(node) || self.is_submit_button(node) && self.form_owner(node).is_some() {
                 return None;
+            }
+            if self.is_element(node, "button") {
+                if let Some(target) = self.button_command_target(node) {
+                    return (self.button_can_invoke_command(node)
+                        && matches!(self.button_command(node), "show-popover" | "hide-popover" | "toggle-popover")).then_some(target);
+                }
             }
             self.popover_target(node)
         }).find(|&node| open(node));
@@ -1323,6 +1331,7 @@ impl Document {
             self.pending_iframe_src.insert(id);
         }
         if name == "popovertarget" { self.explicit_popover_targets.remove(&id); }
+        if name == "commandfor" { self.explicit_command_targets.remove(&id); }
         let old = match value {
             Some(v) => match el.attrs.iter_mut().find(|(k, _)| *k == name) {
                 Some(slot) => {

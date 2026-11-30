@@ -222,6 +222,64 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn invoker_commands_share_activation_and_can_be_canceled() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><style>
+            body {margin:0} #button {width:160px;height:40px}
+            #panel {inset:auto;top:200px;left:200px}
+        </style>
+        <button id=button commandfor=panel command=TOGGLE-POPOVER>Menu</button>
+        <div id=panel popover>Popover</div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const button = document.getElementById('button'), panel = document.getElementById('panel'), states = [];
+        panel.addEventListener('command', e => {
+            states.push([e instanceof CommandEvent, e.command, e.source === button, e.isTrusted, e.cancelable].join(':'));
+            e.preventDefault();
+        }, {once: true});
+        panel.addEventListener('beforetoggle', e => states.push(e.newState + ':' + (e.source === button)));
+        button.click();
+        [button.type, button.commandForElement === panel, panel.matches(':popover-open'), states.join(',')].join('|');
+    "#), "button|true|false|true:toggle-popover:true:true:true");
+    render(&engine, &mut page);
+    engine.click_at(&mut page, 25.0, 20.0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "panel.matches(':popover-open')"), "true");
+    render(&engine, &mut page);
+    engine.click_at(&mut page, 25.0, 20.0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "[panel.matches(':popover-open'), states.slice(1).join(',')].join('|')"), "false|open:true,closed:true");
+}
+
+#[test]
+fn dialog_command_sources_retarget_across_shadow_roots() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><div id=host></div><dialog id=panel><button id=dismiss commandfor=panel command=request-close value=accepted>Close</button></dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel'), host = document.getElementById('host'), events = [];
+        const root = host.attachShadow({mode:'open'}), button = root.appendChild(document.createElement('button'));
+        const dismiss = document.getElementById('dismiss');
+        button.commandForElement = panel;
+        button.command = 'show-modal';
+        panel.addEventListener('command', e => events.push(e.command + ':' + e.source.id));
+        panel.addEventListener('beforetoggle', e => events.push(e.newState + ':' + e.source.id));
+        button.click();
+        const wasModal = panel.matches(':modal');
+        panel.addEventListener('cancel', e => e.preventDefault(), {once:true});
+        dismiss.click();
+        const canceled = panel.open;
+        dismiss.click();
+        [button.getAttribute('commandfor'), button.commandForElement === panel, wasModal, canceled,
+            panel.open, panel.returnValue, events.join(',')].join('|');
+    "#), "|true|true|true|false|accepted|show-modal:host,open:host,request-close:dismiss,request-close:dismiss,closed:dismiss");
+}
+
+#[test]
 fn top_layer_focus_respects_shadow_delegation_and_dialog_tab_order() {
     let mut engine = engine();
     let mut page = engine.load_html(

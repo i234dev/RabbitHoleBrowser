@@ -583,6 +583,20 @@ impl Engine {
         ScriptOutcome::default()
     }
 
+    fn activate_button_command(&self, page: &mut Page, button: NodeId) -> Option<ScriptOutcome> {
+        let mut host = page.script.host.take()?;
+        let handled = {
+            let mut env = EngineEnv { engine: self, page };
+            host.realm().begin_task();
+            let handled = host.activate_button_command(&mut env, button);
+            host.run_jobs(&mut env);
+            host.realm().set_deadline(None);
+            handled
+        };
+        page.script.host = Some(host);
+        handled.then(|| self.settle(page, false))
+    }
+
     /// Escape requests closure of the top layer or a script close watcher.
     pub fn cancel_modal(&self, page: &mut Page) -> Option<ScriptOutcome> {
         let target = page.doc.last_close_request_target();
@@ -955,6 +969,12 @@ impl Engine {
             return (ClickAction::None, out);
         }
         let tag = page.doc.tag(a).unwrap_or("").to_string();
+        if tag == "button" && page.doc.attr(a, "commandfor").is_some() {
+            if let Some(command) = self.activate_button_command(page, a) {
+                out.merge(command);
+                return (ClickAction::Changed, out);
+            }
+        }
         if page.doc.attr(a, "popovertarget").is_some() && page.doc.attr(a, "disabled").is_none()
             && (kind == ControlKind::Button || matches!(kind, ControlKind::Reset | ControlKind::Submit) && page.form_of(a).is_none()) {
             out.merge(self.popover_action(page, a, false, true));
