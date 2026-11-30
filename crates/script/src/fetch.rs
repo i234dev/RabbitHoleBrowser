@@ -1270,7 +1270,7 @@ fn parse_multipart_form<'a>(bytes: &'a [u8], boundary: &[u8]) -> Option<Vec<Mult
         let headers: String = remaining[..header_end].iter().map(|byte| char::from(*byte)).collect();
         let mut name = None;
         let mut filename = None;
-        let mut mime = String::new();
+        let mut mime = None;
         for line in headers.split("\r\n") {
             let (field, value) = line.split_once(':')?;
             if !rabbithole_net::mime::is_http_token(field) {
@@ -1290,14 +1290,12 @@ fn parse_multipart_form<'a>(bytes: &'a [u8], boundary: &[u8]) -> Option<Vec<Mult
                     }
                 }
             } else if field.eq_ignore_ascii_case("content-type") {
-                mime = rabbithole_net::mime::from_content_type_headers(std::iter::once(value));
+                mime = Some(value.trim_matches([' ', '\t']));
             }
         }
         let body = &remaining[header_end + 4..];
         let (end, last, rest) = find_multipart_delimiter(body, &marker)?;
-        if mime.is_empty() && filename.is_some() {
-            mime = "text/plain".into();
-        }
+        let mime = mime.unwrap_or("text/plain").to_owned();
         fields.push(MultipartPart { name: name?, filename, mime, bytes: &body[..end] });
         closing = last;
         remaining = rest;
