@@ -1059,7 +1059,7 @@ pub(crate) fn event_parent(doc: &Document, node: NodeId, composed: bool, target_
 
 /// The propagation path for a target: [(key, invocation target,
 /// shadow-adjusted target)] from the target to the document and window.
-fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &str) -> Vec<(TargetKey, Value, Value)> {
+fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &str, related: Option<NodeRef>) -> Vec<(TargetKey, Value, Value)> {
     let mut path = Vec::new();
     match key {
         TargetKey::Window => {
@@ -1070,11 +1070,21 @@ fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &st
         TargetKey::Node(n) => {
             let mut chain: Vec<(NodeId, NodeId)> = Vec::new();
             let mut reaches_document = false;
+            let related = related.filter(|r| r.doc == n.doc);
             with_doc(n.doc, |doc| {
                 let target_root = doc.tree_root(n.node);
                 let mut cur = Some(n.node);
                 while let Some(c) = cur {
                     let adjusted = if doc.shadow_hosts.is_empty() { n.node } else { crate::shadow::retarget(doc, n.node, c) };
+                    // Across a shadow boundary the adjusted target and
+                    // related target can become the same host. The path
+                    // ends before that host, rather than only suppressing
+                    // its listeners during dispatch.
+                    if let Some(r) = related {
+                        if (r != n || adjusted != n.node) && crate::shadow::retarget(doc, r.node, c) == adjusted {
+                            break;
+                        }
+                    }
                     chain.push((c, adjusted));
                     if c == Document::ROOT {
                         reaches_document = true;
@@ -1351,7 +1361,8 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         let d = realm.host_data::<EventData>(eid).expect("event data");
         (d.composed, d.ty.clone())
     };
-    let mut path = build_path(realm, key, composed, &ty);
+    let related = related_target_of(realm, eid);
+    let mut path = build_path(realm, key, composed, &ty, related);
     if let TargetKey::Object(target) = key {
         path.extend(parents.iter().map(|&parent| (TargetKey::Object(parent), Value::Object(parent), Value::Object(target))));
     }
@@ -1392,7 +1403,6 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     // relatedTarget (MouseEvent, FocusEvent, ...): retargeted against each
     // current target; a dispatch whose target is its own retargeted
     // relatedTarget (and not the relatedTarget itself) runs no listeners.
-    let related = related_target_of(realm, eid);
     let target_node = match key {
         TargetKey::Node(n) => Some(n),
         _ => None,

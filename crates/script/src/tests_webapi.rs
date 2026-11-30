@@ -278,6 +278,34 @@ fn events_retarget_across_shadow_boundaries() {
 }
 
 #[test]
+fn shadow_event_path_ends_before_a_host_that_matches_related_target() {
+    let out = result_of(
+        "<html><body><div id=host></div></body></html>",
+        r#"
+        const host = document.getElementById('host');
+        const root = host.attachShadow({mode: 'open'});
+        root.innerHTML = '<button id=target></button><button id=related></button>';
+        const target = root.getElementById('target');
+        const related = root.getElementById('related');
+        const log = [];
+        host.addEventListener('focusin', () => log.push('unexpected host'), true);
+        root.addEventListener('focusin', e => {
+            const path = e.composedPath();
+            log.push(e.target === target && (e.relatedTarget === related || e.relatedTarget === target));
+            log.push(path.length === 2 && path[0] === target && path[1] === root);
+        });
+        for (const other of [related, target]) {
+            const event = new FocusEvent('focusin', {bubbles: true, composed: true, relatedTarget: other});
+            target.dispatchEvent(event);
+            log.push(event.target === null && event.relatedTarget === null);
+        }
+        window.result = log.join('|');
+        "#,
+    );
+    assert_eq!(out, "'true|true|true|true|true|true'");
+}
+
+#[test]
 fn custom_element_lifecycle_reactions() {
     let out = result_of(
         "<html><body><x-pre a=1></x-pre></body></html>",
