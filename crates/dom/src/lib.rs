@@ -276,6 +276,12 @@ impl std::hash::Hash for DocumentWeak {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OpenPopover {
+    source: Option<NodeId>,
+    mode: &'static str,
+}
+
 #[derive(Clone)]
 pub struct Document {
     identity: DocumentIdentity,
@@ -389,7 +395,8 @@ pub struct Document {
     pub top_layer: Vec<NodeId>,
     close_order: HashMap<NodeId, u64>,
     next_close_sequence: u64,
-    open_popovers: HashMap<NodeId, Option<NodeId>>,
+    open_popovers: HashMap<NodeId, OpenPopover>,
+    popover_hint_parent: Option<NodeId>,
     pub explicit_popover_targets: HashMap<NodeId, NodeId>,
     /// Elements by attribute value and class, for queries.
     lookup: index::LookupIndex,
@@ -493,6 +500,7 @@ impl Document {
             close_order: HashMap::new(),
             next_close_sequence: 0,
             open_popovers: HashMap::new(),
+            popover_hint_parent: None,
             explicit_popover_targets: HashMap::new(),
             lookup: index::LookupIndex::default(),
         }
@@ -715,24 +723,59 @@ impl Document {
 
     /// The element that invoked an open popover is its implicit anchor.
     pub fn popover_invoker(&self, node: NodeId) -> Option<NodeId> {
-        self.open_popovers.get(&node).copied().flatten()
+        self.open_popovers.get(&node)?.source
+    }
+
+    pub fn popover_open_mode(&self, node: NodeId) -> Option<&'static str> {
+        self.open_popovers.get(&node).map(|state| state.mode)
+    }
+
+    pub fn popover_hint_parent(&self) -> Option<NodeId> {
+        self.popover_hint_parent
+    }
+
+    pub fn popover_stack<'a>(&'a self, mode: &'a str) -> impl DoubleEndedIterator<Item = NodeId> + 'a {
+        self.top_layer.iter().copied().filter(move |&node| self.popover_open_mode(node) == Some(mode))
     }
 
     pub fn light_dismiss_popovers(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
-        self.top_layer.iter().copied().filter(|&n| self.popover_open(n) &&
-            self.attr(n, "popover").is_some_and(|v| Self::popover_mode(v) != "manual"))
+        self.popover_stack("auto").chain(self.popover_stack("hint"))
+    }
+
+    pub fn topmost_popover_ancestor(&self, node: NodeId, source: Option<NodeId>) -> Option<NodeId> {
+        let is_within = |candidate, start| {
+            std::iter::successors(start, |&node| self.flat_parent(node)).any(|node| node == candidate)
+        };
+        self.light_dismiss_popovers().rev().find(|&candidate| {
+            is_within(candidate, self.flat_parent(node)) || is_within(candidate, source)
+        })
+    }
+
+    pub fn popovers_to_dismiss(&self, endpoint: Option<NodeId>) -> impl Iterator<Item = NodeId> + '_ {
+        let auto_endpoint = if endpoint.and_then(|node| self.popover_open_mode(node)) == Some("hint") {
+            self.popover_hint_parent()
+        } else {
+            endpoint
+        };
+        self.popover_stack("hint").rev().take_while(move |&node| Some(node) != endpoint)
+            .chain(self.popover_stack("auto").rev().take_while(move |&node| Some(node) != auto_endpoint))
     }
 
     pub fn related_open_popover(&self, target: NodeId) -> Option<NodeId> {
-        self.light_dismiss_popovers().rev().find(|&popover| {
-            let source = self.open_popovers[&popover];
-            let mut current = Some(target);
-            while let Some(node) = current {
-                if node == popover || source == Some(node) { return true; }
-                current = self.flat_parent(node);
+        if self.open_popovers.is_empty() { return None; }
+        let open = |node| matches!(self.popover_open_mode(node), Some("auto" | "hint"));
+        let ancestors = || std::iter::successors(Some(target), |&node| self.flat_parent(node));
+        let clicked = ancestors().find(|&node| open(node));
+        let invoked = ancestors().filter_map(|node| {
+            let button = self.is_element(node, "button") || self.is_element(node, "input")
+                && self.attr(node, "type").is_some_and(|value| ["button", "reset", "submit", "image"].iter()
+                    .any(|keyword| value.eq_ignore_ascii_case(keyword)));
+            if !button || self.form_control_disabled(node) || self.is_submit_button(node) && self.form_owner(node).is_some() {
+                return None;
             }
-            false
-        })
+            self.popover_target(node)
+        }).find(|&node| open(node));
+        self.light_dismiss_popovers().rev().find(|&node| Some(node) == clicked || Some(node) == invoked)
     }
 
     pub fn is_modal(&self, node: NodeId) -> bool {
@@ -801,15 +844,27 @@ impl Document {
     }
 
     pub fn set_popover_open_from(&mut self, node: NodeId, open: bool, source: Option<NodeId>) {
+        let ancestor = if open { self.topmost_popover_ancestor(node, source) } else { None };
+        self.set_popover_open_with_ancestor(node, open, source, ancestor);
+    }
+
+    pub fn set_popover_open_with_ancestor(&mut self, node: NodeId, open: bool, source: Option<NodeId>, ancestor: Option<NodeId>) {
         if open {
             if self.popover_open(node) { return; }
-            self.open_popovers.insert(node, source);
+            let mut mode = self.attr(node, "popover").map(Self::popover_mode).unwrap_or("manual");
+            let ancestor_mode = ancestor.and_then(|node| self.popover_open_mode(node));
+            if mode == "auto" && ancestor_mode == Some("hint") { mode = "hint"; }
+            if mode == "hint" && ancestor_mode == Some("auto") { self.popover_hint_parent = ancestor; }
+            self.open_popovers.insert(node, OpenPopover { source, mode });
             self.top_layer.push(node);
             self.record_close_order(node);
         } else {
-            if self.open_popovers.remove(&node).is_none() { return; }
+            let Some(state) = self.open_popovers.remove(&node) else { return };
             self.top_layer.retain(|&id| id != node);
             self.close_order.remove(&node);
+            if self.popover_hint_parent == Some(node) || state.mode == "hint" && self.popover_stack("hint").next().is_none() {
+                self.popover_hint_parent = None;
+            }
         }
         self.record(Mutation::Node { node });
     }

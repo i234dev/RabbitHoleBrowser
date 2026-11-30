@@ -649,9 +649,9 @@ impl ScriptHost {
         })
     }
 
-    pub fn popover_action(&mut self, env: &mut dyn HostEnv, target: NodeId, dismiss: bool) -> bool {
+    pub fn popover_action(&mut self, env: &mut dyn HostEnv, target: NodeId, dismiss: bool, restore_focus: bool) -> bool {
         self.enter(env, |realm| {
-            let changed = events::popover_action(realm, NodeRef::main(target), dismiss);
+            let changed = events::popover_action(realm, NodeRef::main(target), dismiss, restore_focus);
             shadow::flush(realm);
             changed
         })

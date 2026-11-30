@@ -803,7 +803,10 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "createXMLDocument", 0, crate::document::create_xml_document);
     realm.define_method(o, "parseHTMLDocument", 1, crate::document::parse_html_document);
     realm.define_method(o, "popoverState", 1, crate::element::popover_state);
-    realm.define_method(o, "openPopovers", 1, crate::element::open_popovers);
+    realm.define_method(o, "openPopovers", 2, crate::element::open_popovers);
+    realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);
+    realm.define_method(o, "popoverAncestor", 2, crate::element::popover_ancestor);
+    realm.define_method(o, "popoverHintParent", 1, crate::element::popover_hint_parent);
     realm.define_method(o, "attrNamespace", 2, crate::element::attr_namespace_native);
     realm.define_method(o, "validateQName", 1, crate::document::validate_qname);
     realm.define_method(o, "setFragmentHTML", 4, crate::docparser::set_fragment_html);

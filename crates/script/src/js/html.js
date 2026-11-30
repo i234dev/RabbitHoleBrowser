@@ -1104,7 +1104,13 @@
       throw domError('The element cannot change its popover state.', 'InvalidStateError');
     return true;
   }
-  function changePopover(element, open, source) {
+  function dismissPopoverStack(element, mode, keep, restoreFocus) {
+    const stack = N.openPopovers(element, mode);
+    for (let i = stack.length - 1; i >= 0 && stack[i] !== keep; i--) {
+      if (N.popoverState(stack[i])) changePopover(stack[i], false, null, restoreFocus);
+    }
+  }
+  function changePopover(element, open, source, restoreFocus = true) {
     if (!checkPopover(element, open) || changingPopovers.has(element)) return;
     const oldState = open ? 'closed' : 'open', newState = open ? 'open' : 'closed';
     const doc = element.ownerDocument;
@@ -1114,39 +1120,41 @@
     if (markClosing) closingPopoverStacks.add(doc);
     changingPopovers.add(element);
     try {
-      if (!element.dispatchEvent(new ToggleEventCtor('beforetoggle', {oldState,newState,source,cancelable:open}))) return;
-      if (!checkPopover(element, open)) return;
-      const mode = element.popover;
-      if (mode !== 'manual') {
-        const stack = N.openPopovers(element).filter(p => p.popover !== 'manual');
-        let keep = -1;
-        if (open) {
-          for (let i = 0; i < stack.length; i++) {
-            const p = stack[i];
-            if (mode === 'hint' && p.popover === 'auto' ||
-                (mode === 'hint' || p.popover === 'auto') && (popoverContains(p, element) || popoverContains(p, source))) keep = i;
-          }
-        } else {
-          keep = stack.indexOf(element);
-        }
-        for (let i = stack.length - 1; i > keep; i--) {
-          const p = stack[i];
-          if (N.popoverState(p)) changePopover(p, false, null);
-        }
-        if (element.popover !== mode) throw domError('The popover mode changed while updating the top layer.', 'InvalidStateError');
-        if (!checkPopover(element, open)) return;
-      }
-      const focused = element.ownerDocument.activeElement;
-      N.popoverState(element, open, source);
+      let ancestor = null;
+      const fireBeforeToggle = () => element.dispatchEvent(new ToggleEventCtor('beforetoggle', {oldState,newState,source,cancelable:open}));
       if (open) {
-        if (mode !== 'manual' && !N.openPopovers(element).some(p => p !== element && p.popover !== 'manual'))
-          previousPopoverFocus.set(element, focused);
+        if (!fireBeforeToggle() || !checkPopover(element, true)) return;
+        const mode = element.popover;
+        if (mode !== 'manual') {
+          ancestor = N.popoverAncestor(element, source);
+          const ancestorMode = ancestor === null ? null : N.popoverOpenMode(ancestor);
+          dismissPopoverStack(element, 'hint', ancestor, false);
+          if (mode === 'auto' && ancestorMode !== 'hint') dismissPopoverStack(element, 'auto', ancestor, false);
+          if (element.popover !== mode) throw domError('The popover mode changed while updating the top layer.', 'InvalidStateError');
+        }
+      } else {
+        const mode = N.popoverOpenMode(element);
+        if (mode === 'hint') dismissPopoverStack(element, 'hint', element, restoreFocus);
+        if (mode === 'auto') {
+          if (N.popoverHintParent(element) === element) dismissPopoverStack(element, 'hint', null, restoreFocus);
+          dismissPopoverStack(element, 'auto', element, restoreFocus);
+        }
+        if (!checkPopover(element, false)) return;
+        fireBeforeToggle();
+      }
+      if (!checkPopover(element, open)) return;
+      const focused = doc.activeElement;
+      const firstInStack = open && element.popover !== 'manual' &&
+        !N.openPopovers(element, 'hint').length && !N.openPopovers(element, 'auto').length;
+      N.popoverState(element, open, source, ancestor);
+      if (open) {
+        if (firstInStack) previousPopoverFocus.set(element, focused);
         const autofocus = element.hasAttribute('autofocus') ? element : element.querySelector('[autofocus]');
         if (autofocus) autofocus.focus();
       } else {
         const previous = previousPopoverFocus.get(element);
         previousPopoverFocus.delete(element);
-        if (previous && popoverContains(element, focused)) previous.focus();
+        if (restoreFocus && previous && popoverContains(element, focused)) previous.focus();
       }
       queuePopoverToggle(element, oldState, newState, source);
     } finally {
@@ -1154,8 +1162,8 @@
       if (markClosing) closingPopoverStacks.delete(doc);
     }
   }
-  N.setFactory('popoverAction', (element, dismiss) => {
-    if (dismiss) { changePopover(element, false, null); return true; }
+  N.setFactory('popoverAction', (element, dismiss, restoreFocus) => {
+    if (dismiss) { changePopover(element, false, null, restoreFocus); return true; }
     const target = element.popoverTargetElement;
     if (!target || target.popover == null || element.matches(':disabled')) return false;
     const action = element.popoverTargetAction;
