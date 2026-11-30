@@ -991,22 +991,6 @@
     acc(TPL, 'shadowRootSerializable', function () { return this.hasAttribute('shadowrootserializable'); }, function (v) { this.toggleAttribute('shadowrootserializable', !!v); });
     acc(TPL, 'shadowRootSlotAssignment', function () { return (this.getAttribute('shadowrootslotassignment') || '').toLowerCase() === 'manual' ? 'manual' : 'named'; }, function (v) { this.setAttribute('shadowrootslotassignment', v); });
     acc(TPL, 'shadowRootCustomElementRegistry', function () { return this.getAttribute('shadowrootcustomelementregistry'); }, function (v) { if (v === null) this.removeAttribute('shadowrootcustomelementregistry'); else this.setAttribute('shadowrootcustomelementregistry', v); });
-    // Declarative shadow DOM: <template shadowrootmode> in the parsed
-    // document becomes the parent's shadow root.
-    const attachDeclarative = (root) => {
-      for (const t of Array.from(root.querySelectorAll('template[shadowrootmode]'))) {
-        const host = t.parentNode;
-        const mode = t.shadowRootMode;
-        if (!host || !mode || host.nodeType !== 1 || host.shadowRoot) continue;
-        let sr;
-        try { sr = host.attachShadow({ mode, delegatesFocus: t.shadowRootDelegatesFocus, clonable: t.shadowRootClonable, serializable: t.shadowRootSerializable, slotAssignment: t.shadowRootSlotAssignment }); } catch (e) { continue; }
-        sr.appendChild(t.content);
-        t.remove();
-        attachDeclarative(sr);
-      }
-    };
-    if (document.querySelector('template[shadowrootmode]')) attachDeclarative(document);
-    document.addEventListener('DOMContentLoaded', () => attachDeclarative(document), { once: true });
   }
   if (g.HTMLScriptElement) {
     g.HTMLScriptElement.supports = function (type) { return ['classic', 'module', 'importmap', 'speculationrules'].includes(String(type)); };
