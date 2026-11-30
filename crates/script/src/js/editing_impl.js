@@ -1097,8 +1097,7 @@
     return range.collapsed && node.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
       voidTags.has(node.localName) && node.isContentEditable && node.parentElement ? node : null;
   }
-  function target(doc) {
-    const control = doc.activeElement;
+  function target(doc, control = doc.activeElement) {
     if (control && (control.localName === 'textarea' ||
         (control.localName === 'input' && ['text','search','url','tel','password'].includes(control.type)))) {
       if (control.matches(':disabled') || control.readOnly || !checkVisibility.call(control, { visibilityProperty: true })) return null;
@@ -1707,7 +1706,7 @@
       state.transaction = null;
     }
   }
-  function execute(doc, state, cmd, value) {
+  function execute(doc, state, cmd, value, userTarget) {
     if (cmd === 'undo' || cmd === 'redo') {
       const host = historyTarget(doc, cmd === 'redo');
       if (!host || !N.editingHistory(host, 'replay', cmd === 'redo')) return false;
@@ -1715,7 +1714,7 @@
       input(host, cmd === 'undo' ? 'historyUndo' : 'historyRedo');
       return true;
     }
-    const t = target(doc), host = t?.control || t?.host;
+    const t = userTarget ?? target(doc), host = t?.control || t?.host;
     if (!host || cmd === 'copy' || cmd === 'cut') return perform(doc, state, cmd, value, t);
     if (preferences.has(cmd) || cmd === 'selectall') {
       N.editingHistory(host, 'break');
@@ -2294,12 +2293,14 @@
   }
 
   function userEdit(host, cmd, value) {
-    const doc = host.ownerDocument, state = context(doc), t = target(doc);
+    // The embedder validates the edit host after beforeinput. Document.activeElement
+    // retargets a focused text control to its shadow host.
+    const doc = host.ownerDocument, state = context(doc), t = target(doc, host);
     if (state.executing || !t || (t.control || t.host) !== host) return false;
     state.userEdit = state.executing = true;
     state.changed = false;
     try {
-      execute(doc, state, cmd, value);
+      execute(doc, state, cmd, value, t);
       return state.changed;
     } finally { state.userEdit = state.executing = false; }
   }
