@@ -616,6 +616,7 @@ impl App {
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
             indexed_db: self.engine.indexed_db.clone(),
+            cache_storage: self.engine.service_workers.cache_storage(),
             next_download_id: self.next_download_id.clone(),
             view,
             system_fonts: true,

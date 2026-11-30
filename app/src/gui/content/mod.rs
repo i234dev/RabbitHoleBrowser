@@ -278,6 +278,7 @@ pub struct ContentConfig {
     pub settings: ContentSettings,
     pub local_storage: Arc<Mutex<LocalStorage>>,
     pub indexed_db: rabbithole_engine::script::IndexedDbRegistry,
+    pub cache_storage: rabbithole_engine::script::CacheStorage,
     pub next_download_id: Arc<AtomicU64>,
     pub view: ViewSize,
     /// Load the system fonts (false: bundled fonts only, for tests).

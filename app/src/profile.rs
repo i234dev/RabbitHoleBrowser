@@ -66,6 +66,12 @@ impl Profile {
         if let Err(error) = engine.set_indexed_db_storage_path(self.dir.join("indexed-db")) {
             eprintln!("RabbitHole IndexedDB profile storage: {error}");
         }
+        let cache = rabbithole_engine::script::CacheStorage::open(self.dir.join("cache-storage.bin"));
+        if let Err(error) = cache.and_then(|cache| {
+            engine.service_workers.configure_cache_storage(cache).map_err(std::io::Error::other)
+        }) {
+            eprintln!("RabbitHole Cache Storage profile: {error}");
+        }
     }
 
     /// Load the persisted cookie jar (empty when missing).

@@ -99,8 +99,7 @@
   // -------------------------------------------------------- StorageManager
   class StorageManager {
     constructor() { ILLEGAL(); }
-    estimate() { let usage = 0; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); usage += (k.length + (localStorage.getItem(k) || '').length) * 2; } } catch (e) {} return Promise.resolve({ quota: 1073741824, usage, usageDetails: {} }); }
-    // No origin-wide persistent bucket is backed by this volatile Engine store.
+    estimate() { return Promise.resolve().then(() => N.storageEstimate()); }
     persist() { return Promise.resolve().then(() => N.storagePersisted()); }
     persisted() { return Promise.resolve().then(() => N.storagePersisted()); }
     getDirectory() { return Promise.reject(domError('The Origin Private File System is not available.', 'SecurityError')); }
