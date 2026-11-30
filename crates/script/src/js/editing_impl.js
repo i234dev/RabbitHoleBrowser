@@ -13,8 +13,9 @@
     if (doc.contentType !== 'text/html' && doc.contentType !== 'application/xhtml+xml')
       throw new DOMException('Editing commands require an HTML document', 'InvalidStateError');
     let state = contexts.get(doc);
-    if (!state) {
-      state = { css: false, separator: 'div', executing: false };
+    const identity = N.editingDocumentIdentity(doc, state?.identity);
+    if (!state || state.identity !== identity) {
+      state = { identity, css: false, separator: 'div', executing: false };
       contexts.set(doc, state);
     }
     return state;

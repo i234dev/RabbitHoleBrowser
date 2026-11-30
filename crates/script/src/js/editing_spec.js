@@ -1180,6 +1180,7 @@ function getActiveRange() {
 // otherwise callers might mistakenly use outdated overrides (if the selection
 // has changed).
 var moveCaretKeepingOverrides;
+var bindOverrideDocument;
 var getStateOverride, setStateOverride, unsetStateOverride,
     getValueOverride, setValueOverride, unsetValueOverride,
     getOverrideOrder, getOverrideSource, setOverrideSource;
@@ -1193,6 +1194,15 @@ var getStateOverride, setStateOverride, unsetStateOverride,
     var sources = {};
     var sequence = 0;
     var storedRange = null;
+    var storedDocument;
+
+    bindOverrideDocument = function(identity) {
+        if (identity !== storedDocument) {
+            storedDocument = identity;
+            storedRange = null;
+            globalRange = null;
+        }
+    };
 
     function resetOverrides() {
         if (!storedRange
@@ -9575,6 +9585,7 @@ isExtraneousLineBreak = memoize("isExtraneousLineBreak", isExtraneousLineBreak);
 
 function run(doc, state, callback, command) {
     var saved = [document, cssStylingFlag, defaultSingleLineContainerName, memoActive];
+    bindOverrideDocument(state.identity);
     memoActive = true;
     memoEpoch = -1;
     rewriteEditedWhitespace = !command || ["delete", "forwarddelete", "inserttext"].indexOf(command) != -1;
