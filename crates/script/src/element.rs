@@ -3641,6 +3641,16 @@ fn dialog_show_modal(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
     show_dialog(realm, this, true, None)
 }
 
+fn dialog_document_is_active(doc: u32) -> bool {
+    with_env(|env| {
+        if doc == 0 {
+            env.has_browsing_context()
+        } else {
+            frame_id_of(doc).is_some_and(|frame| env.frame_fully_active(frame))
+        }
+    })
+}
+
 fn show_dialog(realm: &mut Realm, this: Value, modal: bool, source: Option<NodeRef>) -> JsResult<Value> {
     let n = this_node(realm, &this, if modal { "showModal" } else { "show" })?;
     let (open, was_modal, connected, popover) = with_doc(n.doc, |doc| {
@@ -3650,9 +3660,7 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool, source: Option<NodeR
         if modal == was_modal { return Ok(Value::Undefined); }
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog is already open in a different mode."));
     }
-    let active_document = || n.doc == 0
-        || frame_id_of(n.doc).is_some_and(|frame| with_env(|env| env.frame_fully_active(frame)));
-    if modal && (!connected || popover || !active_document()) {
+    if modal && (!connected || popover || !dialog_document_is_active(n.doc)) {
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The dialog cannot be opened as modal."));
     }
     let host = state();
@@ -3792,7 +3800,9 @@ fn dialog_request_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
 }
 
 pub(crate) fn request_dialog_close(realm: &mut Realm, node: NodeRef, value: Option<String>, source: Option<NodeRef>) -> JsResult<()> {
-    if with_doc(node.doc, |doc| !doc.is_connected(node.node) || doc.attr(node.node, "open").is_none()) {
+    if !dialog_document_is_active(node.doc)
+        || with_doc(node.doc, |doc| !doc.is_connected(node.node) || doc.attr(node.node, "open").is_none())
+    {
         return Ok(());
     }
     let host = state();
