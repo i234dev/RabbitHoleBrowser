@@ -1073,6 +1073,43 @@ fn same_origin_content_document_is_scriptable() {
 }
 
 #[test]
+fn old_frame_wrappers_cannot_access_another_document_in_the_same_context() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(&mut e, r#"<iframe id="frame" srcdoc="<p id='probe'>old</p>"></iframe>"#);
+    assert_eq!(eval(&e, &mut page, r#"
+        const frame = document.getElementById('frame');
+        let oldDoc = frame.contentDocument;
+        let old = oldDoc.getElementById('probe');
+        let style = getComputedStyle(old);
+        old.textContent;
+    "#), "old");
+    eval(&e, &mut page, r#"frame.srcdoc = "<p id='probe'>new</p>";"#);
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, r#"
+        const fresh = frame.contentDocument.getElementById('probe');
+        let hits = 0;
+        fresh.addEventListener('probe', () => hits++);
+        function rejected(action) {
+            try { action(); } catch (error) { return error instanceof TypeError; }
+            return false;
+        }
+        const result = [
+            old !== fresh, oldDoc !== frame.contentDocument,
+            rejected(() => oldDoc.getElementById('probe')),
+            rejected(() => old.textContent),
+            rejected(() => old.dispatchEvent(new Event('probe'))),
+            rejected(() => style.color),
+            hits, fresh.textContent,
+        ].join();
+        frame.remove();
+        result;
+    "#), "true,true,true,true,true,true,0,new");
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "String(rejected(() => old.textContent))"), "true");
+}
+
+#[test]
 fn window_proxies_expose_builtins_and_named_frames() {
     let mut e = engine();
     let inner = r#"<script>window.fromChild = parent.frames['other'] ? 'found' : 'missing';</script>"#;

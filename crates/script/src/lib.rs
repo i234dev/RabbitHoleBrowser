@@ -300,8 +300,8 @@ pub enum DocumentOp {
 pub enum FrameReply {
     /// `Dispatch`: whether the event was not cancelled.
     Bool(bool),
-    /// A node of the frame's document.
-    Node(NodeId),
+    /// A node of a particular document of the frame.
+    Node(NodeId, rabbithole_dom::DocumentWeak),
     /// A node belonging to a detached document returned by a same-origin realm.
     AuxiliaryNode(AuxiliaryDocument, NodeId),
     /// Shared live endpoints of a same-origin DOM Range.
