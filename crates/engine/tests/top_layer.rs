@@ -222,6 +222,34 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn changing_a_popover_attribute_closes_it_and_keeps_reentrant_writes() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><div id=panel popover></div>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const panel = document.getElementById('panel'), log = [];
+        panel.showPopover();
+        panel.addEventListener('beforetoggle', e => {
+            log.push([e.oldState, e.newState, e.cancelable, panel.popover].join(':'));
+            panel.popover = 'manual';
+        }, {once: true});
+        panel.setAttributeNS(null, 'popover', 'AuTo');
+        const stayedOpen = panel.matches(':popover-open');
+        panel.popover = 'hint';
+        [stayedOpen, panel.matches(':popover-open'), panel.popover, log.join(',')].join('|');
+    "#), "true|false|manual|open:closed:false:hint");
+    assert_eq!(eval(&engine, &mut page, r#"
+        panel.showPopover();
+        panel.addEventListener('beforetoggle', () => panel.removeAttribute('popover'), {once: true});
+        panel.hidePopover();
+        [panel.popover === null, panel.matches(':popover-open')].join('|');
+    "#), "true|false");
+}
+
+#[test]
 fn popover_hint_branch_preserves_only_the_related_auto_stack() {
     let mut engine = engine();
     let mut page = engine.load_html(

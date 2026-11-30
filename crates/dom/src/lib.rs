@@ -1300,6 +1300,16 @@ impl Document {
     }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: Option<&str>) {
+        self.set_attr_inner(id, name, value, false);
+    }
+
+    /// Script delivers the popover's closing events after committing the
+    /// attribute mutation, with the old top-layer state still available.
+    pub fn set_popover_attribute(&mut self, id: NodeId, value: Option<&str>) {
+        self.set_attr_inner(id, "popover", value, true);
+    }
+
+    fn set_attr_inner(&mut self, id: NodeId, name: &str, value: Option<&str>, keep_popover_open: bool) {
         // Names are lower-cased for HTML elements in HTML documents only
         // (SVG keeps `viewBox`).
         let is_html = self.is_html;
@@ -1342,7 +1352,8 @@ impl Document {
                 None => return,
             },
         };
-        if name == "popover" && self.popover_open(id) && old.as_deref().map(Self::popover_mode) != value.map(Self::popover_mode) {
+        if !keep_popover_open && name == "popover" && self.popover_open(id)
+            && old.as_deref().map(Self::popover_mode) != value.map(Self::popover_mode) {
             self.set_popover_open(id, false);
         }
         if let Some(entry) = &mut self.history.pending {
