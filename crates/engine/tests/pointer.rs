@@ -472,23 +472,47 @@ fn pointer_capture_target_removed_during_got_reports_loss_before_new_hit() {
 
 #[test]
 fn pointer_capture_inside_a_frame_keeps_delivery_outside_its_bounds() {
-    let mut e = engine(true);
-    let mut page = load(&mut e, r#"
-        <iframe id=frame style="position:absolute;inset:0 auto auto 0;border:0;width:120px;height:120px"
-          srcdoc="<button id=inner>Capture</button><script>
-            const button = document.getElementById('inner');
-            button.addEventListener('pointerdown', event => button.setPointerCapture(event.pointerId));
-            for (const type of ['gotpointercapture','pointermove','pointerup','lostpointercapture']) {
-                button.addEventListener(type, () => { document.title += type + ','; });
+    for shared_realms in [false, true] {
+        let mut e = engine(true);
+        e.shared_frame_agents = shared_realms;
+        let mut page = load(&mut e, r#"
+            <iframe id=frame style="position:absolute;inset:0 auto auto 0;border:0;width:120px;height:120px"
+              srcdoc="<!doctype html><button id=inner>Capture</button><script>
+                const button = document.getElementById('inner');
+                button.addEventListener('pointerdown', event => button.setPointerCapture(event.pointerId));
+                for (const type of ['gotpointercapture','pointermove','pointerup','lostpointercapture']) {
+                    button.addEventListener(type, () => { document.title += type + ','; });
+                }
+                document.title = 'ready,';
+              </script>"></iframe>
+            <div style="position:absolute;inset:0 auto auto 200px;width:100px;height:100px"></div>
+        "#);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while page.frames_loading() && std::time::Instant::now() < deadline {
+            e.tick(&mut page);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!page.frames_loading(), "srcdoc load timed out, shared realms {shared_realms}");
+        let child_title = "document.getElementById('frame').contentDocument.title";
+        assert_eq!(eval(&e, &mut page, child_title), "ready,");
+        let frame = page.doc.element_by_id("frame").unwrap();
+        let frame_rect = page.frame_content_rect(frame).unwrap();
+        let mut button_rect = None;
+        page.for_each_frame_page(&mut |child| {
+            if let Some(button) = child.doc.element_by_id("inner") {
+                button_rect = child.client_rect_of(button);
             }
-          </script>"></iframe>
-        <div style="position:absolute;inset:0 auto auto 200px;width:100px;height:100px"></div>
-    "#);
-    e.pointer_down(&mut page, 14.0, 14.0, 0, Modifiers::default());
-    e.pointer_move(&mut page, 230.0, 20.0, Modifiers::default());
-    e.pointer_up(&mut page, 230.0, 20.0, 0, Modifiers::default());
-    assert_eq!(eval(&e, &mut page, "document.getElementById('frame').contentDocument.title"),
-        "gotpointercapture,pointermove,pointerup,lostpointercapture,");
+        });
+        let button_rect = button_rect.expect("button in the committed frame");
+        let x = frame_rect.x + button_rect.x + button_rect.w / 2.0;
+        let y = frame_rect.y + button_rect.y + button_rect.h / 2.0;
+        let mods = Modifiers::default();
+        assert_eq!(e.pointer_down(&mut page, x, y, 0, mods).target, Some(frame));
+        e.pointer_move(&mut page, 230.0, 20.0, mods);
+        assert_eq!(e.pointer_up(&mut page, 230.0, 20.0, 0, mods).target, Some(frame));
+        assert_eq!(eval(&e, &mut page, child_title),
+            "ready,gotpointercapture,pointermove,pointerup,lostpointercapture,", "shared realms {shared_realms}");
+    }
 }
 
 #[test]
