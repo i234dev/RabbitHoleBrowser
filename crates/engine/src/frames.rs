@@ -1528,13 +1528,7 @@ impl Engine {
         if ordinary_key_press {
             page.pointer.pointer_modality = false;
         }
-        let mut out = key_into_page(self, page, key, code, pressed, m, None);
-        if ordinary_key_press && key == "Tab" && !out.default_prevented && out.navigation.is_none() {
-            if let Some(next) = page.next_sequential_focus(page.state.focused, !m.shift) {
-                out.merge(self.focus_element(page, Some(next)));
-            }
-        }
-        out
+        key_into_page(self, page, key, code, pressed, m, None)
     }
 }
 
@@ -1553,6 +1547,12 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
             out.merge(close);
             return out;
         }
+    }
+    if key == "Tab" && !m.ctrl && !m.alt && !m.meta {
+        if let Some(next) = page.next_sequential_focus(page.state.focused, !m.shift) {
+            out.merge(engine.focus_element(page, Some(next)));
+        }
+        return out;
     }
     if let Some(edit) = engine.clipboard_key_default(page, key, m, paste)
         .or_else(|| engine.editable_key_default(page, key, m))

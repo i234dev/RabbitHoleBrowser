@@ -169,7 +169,7 @@ pub(crate) fn is_disabled_control(doc: &Document, n: NodeId) -> bool {
 /// Can the element receive focus from a click?
 pub fn is_focusable(doc: &Document, n: NodeId) -> bool {
     let Some(el) = doc.element(n) else { return false };
-    if is_disabled_control(doc, n) {
+    if is_disabled_control(doc, n) || doc.is_inert(n) {
         return false;
     }
     match el.tag.as_str() {
@@ -261,9 +261,7 @@ impl Page {
         }
         let mut ancestor = Some(n);
         while let Some(a) = ancestor {
-            if doc.attr(a, "inert").is_some()
-                || self.styles.get(a).is_some_and(|s| s.display == Display::None || (a != n && s.content_visibility_hidden))
-            {
+            if self.styles.get(a).is_some_and(|s| s.display == Display::None || (a != n && s.content_visibility_hidden)) {
                 return None;
             }
             if a != n && doc.is_element(a, "details") && doc.attr(a, "open").is_none() {
@@ -345,6 +343,9 @@ impl Engine {
     /// and `focus`/`focusin`. No-op when it already has focus.
     pub fn focus_element(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
         let mut out = ScriptOutcome::default();
+        if node.is_some_and(|node| page.doc.is_inert(node)) {
+            return out;
+        }
         let old = page.state.focused;
         if old == node {
             return out;
