@@ -156,8 +156,6 @@ pub struct HostState {
     pub ran_scripts: HashSet<NodeId>,
     pub inline_handlers: HashMap<(NodeRef, String), Value>,
     pub observers: Vec<ObserverReg>,
-    /// childList records are not queued (DOM "suppress observers flag":
-    /// the caller queues one record for a compound mutation).
     /// Text controls whose selection changed: `selectionchange` is queued
     /// for them (once per control until it fires).
     pub selection_changes: Vec<NodeRef>,
