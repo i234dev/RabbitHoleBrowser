@@ -140,3 +140,25 @@ fn autocomplete_reflects_raw_writes_and_normalizes_the_idl_value() {
         "'off|section-order billing home tel webauthn|  SECTION-Order  Billing  HOME  TEL  WebAuthn |||shipping country'",
     );
 }
+
+#[test]
+fn form_controls_follow_shadow_reference_targets_with_host_retargeting() {
+    let (engine, mut page) = setup(
+        "<!doctype html><button id=reset type=reset form=host>Reset</button>+         <input id=image type=image form=host>+         <div id=host><template shadowrootmode=open shadowrootreferencetarget=actual>+         <form id=actual><input value=default></form></template></div>+         <div id=other></div>",
+    );
+    assert_eq!(
+        engine.eval_in_page(&mut page, r#"
+            const host = document.getElementById('host'), reset = document.getElementById('reset');
+            const image = document.getElementById('image'), other = document.getElementById('other');
+            const form = host.shadowRoot.querySelector('form'), input = form.elements[1];
+            input.value = 'changed';
+            const before = [reset.form === host, image.form === host, form.elements.length, form.elements[0] === reset];
+            reset.click();
+            const imperative = other.attachShadow({mode: 'open', referenceTarget: 'target'});
+            imperative.innerHTML = '<form id=target></form>';
+            reset.setAttribute('form', 'other');
+            [...before, input.value, reset.form === other, form.elements.length].join('|')
+        "#),
+        "'true|true|2|true|default|true|1'",
+    );
+}

@@ -41,12 +41,19 @@ impl Document {
         false
     }
 
-    fn first_form_id_match(&self, root: NodeId, id: &str) -> Option<NodeId> {
+    fn first_id_match(&self, root: NodeId, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
         }
         self.descendants(root).find(|&node| self.attr(node, "id") == Some(id))
-            .filter(|&node| self.is_form(node))
+    }
+
+    fn follow_shadow_reference(&self, mut element: NodeId) -> Option<NodeId> {
+        while let Some(root) = self.shadow_root(element) {
+            let Some(id) = self.shadow_reference_target(root) else { break };
+            element = self.first_id_match(root, id)?;
+        }
+        Some(element)
     }
 
     fn nearest_form_ancestor(&self, control: NodeId) -> Option<NodeId> {
@@ -56,10 +63,22 @@ impl Document {
     /// A connected control with a form attribute uses the first matching ID
     /// in its own tree. Otherwise it uses its closest form ancestor.
     pub fn form_owner(&self, control: NodeId) -> Option<NodeId> {
+        self.form_association(control).map(|(owner, _)| owner)
+    }
+
+    /// The form as seen from the control's tree, without exposing a target
+    /// hidden by a shadow root.
+    pub fn reflected_form_owner(&self, control: NodeId) -> Option<NodeId> {
+        self.form_association(control).map(|(_, exposed)| exposed)
+    }
+
+    fn form_association(&self, control: NodeId) -> Option<(NodeId, NodeId)> {
         if let Some(id) = self.attr(control, "form").filter(|_| self.is_connected(control)) {
-            return self.first_form_id_match(self.tree_root(control), id);
+            let exposed = self.first_id_match(self.tree_root(control), id)?;
+            let owner = self.follow_shadow_reference(exposed)?;
+            return self.is_form(owner).then_some((owner, exposed));
         }
-        self.nearest_form_ancestor(control)
+        self.nearest_form_ancestor(control).map(|form| (form, form))
     }
 
     /// Built-in listed controls of the form in tree order, including controls
@@ -67,15 +86,19 @@ impl Document {
     pub fn form_controls(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let root = self.tree_root(form);
         let connected = self.is_connected(form);
+        let referenced = connected && self.shadow_host(root).is_some_and(|host| self.follow_shadow_reference(host) == Some(form));
         let explicit = self.attr(form, "id")
-            .filter(|id| connected && self.first_form_id_match(root, id) == Some(form));
+            .filter(|id| connected && self.first_id_match(root, id) == Some(form));
         let start = if explicit.is_some() { root } else { form };
-        self.descendants(start).filter(move |&node| {
+        let in_tree = (!referenced).then(|| self.descendants(start)).into_iter().flatten().filter(move |&node| {
             self.is_listed_form_control(node)
                 && match self.attr(node, "form").filter(|_| connected) {
                     Some(id) => explicit == Some(id),
                     None => self.nearest_form_ancestor(node) == Some(form),
                 }
-        })
+        });
+        let cross_tree = referenced.then(|| self.shadow_including_descendants(Self::ROOT)).into_iter().flatten()
+            .filter(move |&node| self.is_listed_form_control(node) && self.form_owner(node) == Some(form));
+        in_tree.chain(cross_tree)
     }
 }

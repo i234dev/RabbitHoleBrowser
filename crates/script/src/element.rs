@@ -2098,9 +2098,9 @@ fn input_form(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "form")?;
     let f = with_doc(n.doc, |doc| {
         if doc.is_element(n.node, "option") {
-            doc.option_select(n.node).and_then(|select| doc.form_owner(select))
+            doc.option_select(n.node).and_then(|select| doc.reflected_form_owner(select))
         } else {
-            doc.form_owner(n.node)
+            doc.reflected_form_owner(n.node)
         }
     });
     Ok(wrap_opt(realm, n.doc, f))

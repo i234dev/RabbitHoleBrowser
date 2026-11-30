@@ -374,6 +374,8 @@ pub struct Document {
     /// Namespaces of namespaced attributes, keyed by (element, qualified
     /// name as stored in `ElementData::attrs`); absent means no namespace.
     pub attr_namespaces: HashMap<(NodeId, String), String>,
+    /// Optional reference-target ID of each shadow root.
+    shadow_reference_targets: HashMap<NodeId, String>,
     /// The document's URL when it differs from its browsing context's
     /// (documents made by `DOMParser` take their creator's URL).
     pub url: Option<String>,
@@ -478,6 +480,7 @@ impl Document {
             character_set: "UTF-8".to_string(),
             content_type: "text/html".to_string(),
             attr_namespaces: HashMap::new(),
+            shadow_reference_targets: HashMap::new(),
             url: None,
             fallback_base: None,
             top_layer: Vec::new(),
@@ -976,6 +979,9 @@ impl Document {
         if let Some((root, info)) = self.clonable_shadow_root(root) {
             let target = self.attach_shadow(copy);
             self.shadow_info.insert(target, info);
+            if let Some(id) = self.shadow_reference_targets.get(&root).cloned() {
+                self.shadow_reference_targets.insert(target, id);
+            }
             let children: Vec<NodeId> = self.children(root).collect();
             for child in children {
                 let cloned = self.clone_subtree(child, true);
@@ -1021,6 +1027,9 @@ impl Document {
         if let Some((root, info)) = other.clonable_shadow_root(root) {
             let target = self.attach_shadow(copy);
             self.shadow_info.insert(target, info);
+            if let Some(id) = other.shadow_reference_targets.get(&root).cloned() {
+                self.shadow_reference_targets.insert(target, id);
+            }
             for child in other.children(root) {
                 let cloned = self.import_subtree(other, child);
                 self.append_child(target, cloned);
@@ -1233,6 +1242,8 @@ impl Document {
                         delegates_focus: self.attr(t, "shadowrootdelegatesfocus").is_some(),
                     };
                     self.shadow_info.insert(r, info);
+                    let reference = self.attr(t, "shadowrootreferencetarget").map(str::to_owned);
+                    self.set_shadow_reference_target(r, reference);
                     r
                 }
                 _ => self.template_content(t),
@@ -1273,6 +1284,22 @@ impl Document {
 
     pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
         self.shadow_hosts.get(&root).copied()
+    }
+
+    pub fn shadow_reference_target(&self, root: NodeId) -> Option<&str> {
+        self.shadow_reference_targets.get(&root).map(String::as_str)
+    }
+
+    pub fn set_shadow_reference_target(&mut self, root: NodeId, id: Option<String>) {
+        if self.shadow_reference_target(root) == id.as_deref() {
+            return;
+        }
+        if let Some(id) = id {
+            self.shadow_reference_targets.insert(root, id);
+        } else {
+            self.shadow_reference_targets.remove(&root);
+        }
+        self.epoch += 1;
     }
 
     pub fn is_shadow_root(&self, id: NodeId) -> bool {

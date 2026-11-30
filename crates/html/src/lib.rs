@@ -1494,6 +1494,8 @@ impl TreeBuilder {
             serializable: flag("shadowrootserializable"),
             delegates_focus: flag("shadowrootdelegatesfocus"),
         });
+        let reference = t.attrs.iter().find(|(name, _)| name == "shadowrootreferencetarget").map(|(_, value)| value.clone());
+        self.doc.set_shadow_reference_target(root, reference);
         self.dsd_contents.insert(template, root);
     }
 
