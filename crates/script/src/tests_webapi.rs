@@ -561,6 +561,34 @@ fn initial_html_custom_element_stages_attributes_connection_and_children() {
 }
 
 #[test]
+fn initial_selectedcontent_custom_element_upgrades_with_complete_children() {
+    let (mut env, mut host) = setup(r#"
+        <script id=define></script>
+        <select>
+          <button><selectedcontent></selectedcontent></button>
+          <option><x-choice>zero</x-choice></option>
+          <option selected><x-choice>one</x-choice></option>
+        </select>
+    "#);
+    host.set_current_script(env.doc.element_by_id("define"));
+    let out = run(&mut env, &mut host, r#"
+        const cloneEvents = [];
+        const optionEvents = [];
+        class XChoice extends HTMLElement {
+            connectedCallback() {
+                const events = this.closest('selectedcontent') ? cloneEvents : optionEvents;
+                events.push(this.textContent);
+            }
+        }
+        customElements.define('x-choice', XChoice);
+        const clone = document.querySelector('selectedcontent x-choice');
+        console.log(JSON.stringify(cloneEvents), JSON.stringify(optionEvents));
+        console.log(clone instanceof XChoice, clone.textContent);
+    "#);
+    assert_eq!(out, [r#"["one"] ["",""]"#, "true one"]);
+}
+
+#[test]
 fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
     let (mut env, mut host) = setup(r#"<div id=target></div><script id=def></script><a is=x-named-anchor name=first></a><a is=x-named-anchor name=""></a>"#);
     host.set_current_script(env.doc.element_by_id("def"));

@@ -607,6 +607,7 @@ impl TreeBuilder {
                 return ParseStatus::Script(s);
             }
         }
+        self.doc.html_parser_token_end = Some(self.doc.node_count());
         self.mirror_selectedcontent();
         ParseStatus::Finished
     }

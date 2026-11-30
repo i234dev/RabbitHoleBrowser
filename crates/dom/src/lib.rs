@@ -359,6 +359,8 @@ pub struct Document {
     pub quirks_mode: QuirksMode,
     /// Whether a document parser may attach declarative shadow roots.
     pub allow_declarative_shadow_roots: bool,
+    /// Arena length after HTML token processing, before generated copies.
+    pub html_parser_token_end: Option<NodeId>,
     /// An HTML document (`false` for XML documents made by
     /// `createDocument`): decides `tagName` upper-casing.
     pub is_html: bool,
@@ -495,6 +497,7 @@ impl Document {
             autofocus: DocumentAutofocus::default(),
             quirks_mode: QuirksMode::NoQuirks,
             allow_declarative_shadow_roots: false,
+            html_parser_token_end: None,
             is_html: true,
             design_mode: false,
             live_points: Vec::new(),
