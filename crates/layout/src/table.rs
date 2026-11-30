@@ -712,7 +712,12 @@ impl<'a> Layouter<'a> {
                 while first < nrows {
                     let group = g.row_group[first];
                     let end = first + g.row_group[first..].iter().take_while(|&&next| next == group).count();
-                    if let Some(height) = group.and_then(|i| b.children[i].style.height.resolve_definite(cb.height)) {
+                    let group_height = group.map(|i| b.children[i].style.height).unwrap_or(Length::Auto);
+                    if let Some(height) = group_height.resolve_definite(cb.height) {
+                        // A percentage can use the table's allocated height,
+                        // but cannot enlarge that allocation on its own.
+                        let height = cb.height.filter(|_| group_height.has_percent())
+                            .map_or(height, |table_height| height.min(table_height));
                         let target = (height - (end - first - 1) as f32 * vs).max(0.0);
                         for (row, &path) in row_h[first..end].iter_mut().zip(&g.rows[first..end]) {
                             if let Some(size) = row_ref(b, path).style.height.resolve_definite(Some(target)) {
