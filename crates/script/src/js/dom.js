@@ -476,7 +476,7 @@
       rangeArguments(arguments, 2, 'compareBoundaryPoints');
       how = rangeUnsignedLong(how) & 0xFFFF;
       const s = this[S], o = src == null ? null : src[S];
-      if (!(o instanceof RangeState)) throw new TypeError("parameter 2 is not of type 'Range'.");
+      if (!(o instanceof RangeState) && !(o instanceof AttributeRangeState)) throw new TypeError("parameter 2 is not of type 'Range'.");
       if (how > 3) throw domError('The comparison method provided must be one of START_TO_START, START_TO_END, END_TO_END, or END_TO_START.', 'NotSupportedError');
       if (rootOf(s.sc) !== rootOf(o.sc)) throw domError("The two Ranges are not in the same tree.", 'WrongDocumentError');
       switch (how) {
