@@ -1204,6 +1204,28 @@ fn fixed_span(tracks: &[Track], start: i32, end: i32, gap: f32) -> Option<f32> {
     Some(sum)
 }
 
+fn wrapped_column_source(
+    source: subgrid::AxisInheritance,
+    child: &LayoutBox,
+    style: &ComputedStyle,
+    rows: Option<&TrackList>,
+    item: &GridItem,
+    row_gap: f32,
+) -> subgrid::AxisInheritance {
+    // Implicit auto rows and the stacking axis of Grid Lanes have no
+    // independent track input for this sizing phase. Keep their existing
+    // intrinsic sizing even when placement later supplies a numeric area.
+    if child.wm_wrapper && child.wm_kind != crate::tree::WmKind::Flip && rows.is_some_and(|rows| {
+        !style.grid_template_areas.is_empty()
+            || style.grid_template_rows.iter().any(|entry| matches!(entry, TrackListItem::Track { .. } | TrackListItem::Repeat { .. }))
+            || (rows.sized() && fixed_span(&rows.tracks, item.area.row.0, item.area.row.1, row_gap).is_some())
+    }) {
+        source.with_orthogonal_inline_fit()
+    } else {
+        source
+    }
+}
+
 /// The sum of the fixed maximum sizing functions of [start, end) and their
 /// gaps, when all of them have one (Grid2 §6.6: the automatic minimum size
 /// of an item in such tracks is clamped to fit its area).
@@ -1485,7 +1507,10 @@ impl<'a> Layouter<'a> {
                 }
             } else {
                 self.grid_work.charge(1);
-                let columns=column_request.then(||subgrid::physical_columns(subgrid::section(&cols,&col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror));
+                let columns = column_request.then(|| {
+                    let source = subgrid::physical_columns(subgrid::section(&cols,&col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror);
+                    wrapped_column_source(source, child, &style, Some(&rows), it, row_gap)
+                });
                 let rows=row_request.then(||subgrid::section(&rows,&row_pos,it.area.row.0 as usize,it.area.row.1 as usize,row_gap,true));
                 // A column subgrid is already laid out at the physical start
                 // of its inherited section. Its own direction may differ.
@@ -2067,6 +2092,7 @@ impl<'a> Layouter<'a> {
                     }
                 };
                 let columns=subgrid::physical_columns(column_geometry.unwrap(),mirror);
+                let columns = wrapped_column_source(columns, child, &style, rows, it, row_gap);
                 let columns=subgrid::item_layer_source(columns,it,&child.style,false,reference);
                 let rows=if row_request {row_source} else {None};
                 let geometry = GridGeometry { inline: None, block };
@@ -2197,7 +2223,10 @@ impl<'a> Layouter<'a> {
             let h = match resolve_size(child.style.height, cbh, bb, it.edges.pb_v) {
                 Some(h) if !baseline => h + extras_v,
                 _ => {
-                    let columns=subgrid::requests(child).0.then(||subgrid::physical_columns(subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror));
+                    let columns = subgrid::requests(child).0.then(|| {
+                        let source = subgrid::physical_columns(subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror);
+                        wrapped_column_source(source, child, &container, Some(rows), it, row_gap)
+                    });
                     self.with_subgrid(child,columns,None,aw,|this,child| {
                         let inner_w = this.grid_item_width(child, it, aw, cbw);
                         let cb = Cb { x:0., width:aw, height:cbh };
@@ -2419,7 +2448,7 @@ impl<'a> Layouter<'a> {
         if b.formatting != crate::tree::Formatting::Grid || b.style.grid_lanes
             || !b.style.width.is_auto() || b.style.aspect_ratio.is_some()
             || subgrid::shared(b, false).is_some()
-            || !subgrid::shared(b, true).is_some_and(|axis| axis.crossed_axes)
+            || !subgrid::shared(b, true).is_some_and(|axis| axis.crossed_axes && axis.orthogonal_inline_fit)
         {
             return None;
         }
