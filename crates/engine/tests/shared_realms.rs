@@ -520,3 +520,73 @@ fn realms_of_removed_frames_are_collected() {
     assert_eq!(eval(&e, &mut page, "String(kept[1].map(x => x * 2).join() + kept[0].Math.max(1, 5))"), "2,4,65");
     assert_eq!(eval(&e, &mut page, "document.getElementById('outer').textContent"), "outer");
 }
+
+#[test]
+fn realm_of_removed_frame_with_custom_element_definition_is_collected() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame(r#"<body><script>
+        class XFrameProbe extends HTMLElement {
+            connectedCallback() { this.textContent = 'connected'; }
+        }
+        customElements.define('x-frame-probe', XFrameProbe);
+        document.body.appendChild(document.createElement('x-frame-probe'));
+    </script>"#));
+    let text = eval(&e, &mut page, "document.getElementById('f').contentDocument.querySelector('x-frame-probe').textContent");
+    assert_eq!(text, "connected");
+
+    let live_realms = |page: &mut Page| {
+        let realm = page.script.host.as_mut().expect("script host").realm();
+        realm.gc();
+        realm.gc();
+        realm.live_realm_count()
+    };
+    assert_eq!(live_realms(&mut page), 2);
+
+    eval(&e, &mut page, "document.getElementById('f').remove()");
+    settle(&e, &mut page);
+    assert_eq!(live_realms(&mut page), 1);
+}
+
+#[test]
+fn adopted_custom_element_keeps_its_registered_callback_after_frame_removal() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame(r#"<body><script>
+        (() => {
+            class XAdoptedProbe extends HTMLElement {
+                static get observedAttributes() { return ['data-value']; }
+                attributeChangedCallback(name, oldValue, newValue) {
+                    this.observed = name + ':' + oldValue + ':' + newValue;
+                }
+            }
+            customElements.define('x-adopted-probe', XAdoptedProbe);
+            delete XAdoptedProbe.prototype.attributeChangedCallback;
+            document.body.appendChild(document.createElement('x-adopted-probe'));
+        })();
+    </script>"#));
+
+    let adopted = eval(&e, &mut page, r#"
+        (() => {
+            const frame = document.getElementById('f');
+            const source = frame.contentDocument.querySelector('x-adopted-probe');
+            const element = document.adoptNode(source);
+            Object.setPrototypeOf(element, null);
+            document.body.appendChild(element);
+            frame.remove();
+            return element === source && document.querySelector('x-adopted-probe') === element;
+        })()
+    "#);
+    assert_eq!(adopted, "true");
+    settle(&e, &mut page);
+    let realm = page.script.host.as_mut().expect("script host").realm();
+    realm.gc();
+    realm.gc();
+
+    let result = eval(&e, &mut page, r#"
+        (() => {
+            const element = document.querySelector('x-adopted-probe');
+            Element.prototype.setAttribute.call(element, 'data-value', 'changed');
+            return [Object.getPrototypeOf(element) === null, element.observed].join(',');
+        })()
+    "#);
+    assert_eq!(result, "true,data-value:null:changed");
+}
