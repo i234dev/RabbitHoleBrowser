@@ -1092,8 +1092,10 @@ impl Engine {
         });
         let act = activation_element(&page.doc, target);
         let kind = act.map(|a| control_kind(&page.doc, a)).unwrap_or(ControlKind::Other);
-        let image_coordinates = act.filter(|&node| page.doc.is_image_submit_button(node) && page.images.contains_key(&node))
-            .and_then(|node| EngineEnv { engine: self, page: &mut *page }.mouse_offset(node, x, y))
+        let image_coordinates = act.filter(|&node| {
+            page.doc.is_image_submit_button(node) && page.images.get(&node).is_some_and(|image| !image.broken)
+        }).zip(at)
+            .and_then(|(node, (x, y))| EngineEnv { engine: self, page: &mut *page }.mouse_offset(node, x, y))
             .map(|(x, y)| (x as i32, y as i32));
         let is_input_or_button = act.map(|a| matches!(page.doc.tag(a), Some("input" | "button"))).unwrap_or(false);
         // Legacy pre-activation: checkboxes and radios change before the

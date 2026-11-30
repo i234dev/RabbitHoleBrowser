@@ -532,8 +532,8 @@ pub(crate) fn is_image_element(doc: &Document, n: NodeId) -> bool {
     }
 }
 
-fn is_lazy(doc: &Document, n: NodeId) -> bool {
-    doc.attr(n, "loading").map(|l| l.trim().eq_ignore_ascii_case("lazy")).unwrap_or(false)
+pub(crate) fn is_lazy(doc: &Document, n: NodeId) -> bool {
+    doc.is_element(n, "img") && doc.attr(n, "loading").is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"))
 }
 
 // ============================================================ state
@@ -732,7 +732,10 @@ impl Engine {
             page.image_state.image_nodes = Some((epoch, v));
         }
         let mut nodes: Vec<NodeId> = match &page.image_state.image_nodes {
-            Some((_, v)) => v.iter().copied().filter(|&n| page.styles.get(n).is_some()).collect(),
+            Some((_, v)) => v.iter().copied().filter(|&n| {
+                // Image submit buttons fetch their source even in a closed dialog.
+                page.styles.get(n).is_some() || page.doc.is_image_submit_button(n)
+            }).collect(),
             None => Vec::new(),
         };
         let attached: HashSet<NodeId> = nodes.iter().copied().collect();

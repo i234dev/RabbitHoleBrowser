@@ -52,6 +52,26 @@ fn script_set_src_loads_and_fires_load() {
 }
 
 #[test]
+fn closed_dialog_image_button_loads_before_its_first_activation() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let html = r#"<dialog id=panel><form method=dialog><input id=button type=image src="red_20x10.png">
+        </form></dialog><script>
+        const panel = document.getElementById('panel');
+        const button = document.getElementById('button');
+        button.onload = () => document.title = String(panel.open);
+        </script>"#;
+    let mut page = engine.load_html(html, base(), VP);
+    settle(&engine, &mut page);
+    let button = by_id(&page, "button");
+    assert_eq!(page.title, "false");
+    assert!(page.images.get(&button).is_some_and(|image| !image.broken));
+    engine.eval_in_page(&mut page, "panel.showModal()");
+    let rect = page.rect_of(button).expect("image button in open dialog");
+    engine.click_at(&mut page, rect.x + 7.0, rect.y + 3.0, Default::default());
+    assert_eq!(engine.eval_in_page(&mut page, "JSON.stringify([panel.open, panel.returnValue])"), "'[false,\"7,3\"]'");
+}
+
+#[test]
 fn lazy_images_load_when_scrolled_near() {
     let mut engine = Engine::new_bundled_fonts_only();
     let html = r#"<body style="margin:0"><div style="height:5000px"></div>
