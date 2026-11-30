@@ -107,6 +107,8 @@ pub struct HostState {
     pub url_links: (rabbithole_js::SymbolId, rabbithole_js::SymbolId),
     /// Private GC edges for files in form entries and the source of each iterator.
     pub form_data_files: rabbithole_js::SymbolId,
+    /// Forms currently constructing their entry list in this realm.
+    pub constructing_form_data: std::collections::HashSet<NodeRef>,
     pub pair_iterator_owner: rabbithole_js::SymbolId,
     /// Traced DataTransfer slot on each InputEvent.
     pub input_event_transfer: rabbithole_js::SymbolId,

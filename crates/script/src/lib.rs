@@ -347,6 +347,7 @@ impl ScriptHost {
             url_links,
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),
+            constructing_form_data: Default::default(),
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
             listeners: HashMap::default(),
             listener_counts: HashMap::default(),

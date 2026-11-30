@@ -83,10 +83,7 @@ pub fn control_kind(doc: &Document, node: NodeId) -> ControlKind {
 }
 
 fn is_disabled(doc: &Document, node: NodeId) -> bool {
-    doc.ancestor_or_self(node, |n| {
-        doc.attr(n, "disabled").is_some() && (n == node || doc.is_element(n, "fieldset"))
-    })
-    .is_some()
+    doc.form_control_disabled(node)
 }
 
 /// Value of a `<select>`: selected options (respecting `multiple`).

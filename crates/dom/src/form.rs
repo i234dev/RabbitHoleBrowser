@@ -2,13 +2,43 @@
 use super::{Document, Namespace, NodeId};
 
 impl Document {
-    fn is_form(&self, node: NodeId) -> bool {
+    pub fn is_form(&self, node: NodeId) -> bool {
         self.element(node).is_some_and(|e| e.ns == Namespace::Html && e.tag == "form")
     }
 
     pub fn is_listed_form_control(&self, node: NodeId) -> bool {
         self.element(node).is_some_and(|e| e.ns == Namespace::Html
             && matches!(e.tag.as_str(), "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"))
+    }
+
+    pub fn is_submit_button(&self, node: NodeId) -> bool {
+        let Some(element) = self.element(node).filter(|e| e.ns == Namespace::Html) else { return false };
+        let ty = element.attr("type");
+        let is_type = |keyword| ty.is_some_and(|ty| ty.eq_ignore_ascii_case(keyword));
+        match element.tag.as_str() {
+            "input" => is_type("submit") || is_type("image"),
+            "button" => is_type("submit") || (!is_type("button") && !is_type("reset")
+                && element.attr("command").is_none() && element.attr("commandfor").is_none()
+                && self.parent(node).is_none_or(|parent| !self.is_element(parent, "select"))),
+            _ => false,
+        }
+    }
+
+    pub fn form_control_disabled(&self, node: NodeId) -> bool {
+        if self.attr(node, "disabled").is_some() {
+            return true;
+        }
+        let mut child = node;
+        let mut parent = self.parent(child);
+        while let Some(ancestor) = parent {
+            if self.is_element(ancestor, "fieldset") && self.attr(ancestor, "disabled").is_some()
+                && self.child_elements(ancestor).find(|&n| self.is_element(n, "legend")) != Some(child) {
+                return true;
+            }
+            child = ancestor;
+            parent = self.parent(child);
+        }
+        false
     }
 
     fn first_form_id_match(&self, root: NodeId, id: &str) -> Option<NodeId> {

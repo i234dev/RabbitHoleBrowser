@@ -2022,16 +2022,8 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             let fw = wrap(realm, NodeRef { doc: n.doc, node: f });
             if pre.kind == Activation::Reset {
                 let _ = realm.invoke(fw, "reset", &[]);
-            } else if n.doc == 0 {
-                let form = NodeRef::main(f);
-                if !begin_submission_events(form) {
-                    return;
-                }
-                let go = prepare_submission(realm, form, Some(n.node)) && !dispatch(realm, TargetKey::Node(form), "submit", EventInit::simple(true, true), true).default_prevented;
-                end_submission_events(form);
-                if go {
-                    with_env(|env| env.submit_form(f, Some(n.node)));
-                }
+            } else {
+                submit_from_activation(realm, NodeRef { doc: n.doc, node: f }, Some(n.node));
             }
         }
         Activation::Link => {
@@ -2102,7 +2094,7 @@ thread_local! {
 }
 
 /// Set the form's firing-submission-events flag; false when it is set.
-pub(crate) fn begin_submission_events(form: NodeRef) -> bool {
+fn begin_submission_events(form: NodeRef) -> bool {
     FIRING_SUBMISSION.with(|f| {
         let mut f = f.borrow_mut();
         if f.contains(&(form.doc, form.node)) {
@@ -2113,8 +2105,32 @@ pub(crate) fn begin_submission_events(form: NodeRef) -> bool {
     })
 }
 
-pub(crate) fn end_submission_events(form: NodeRef) {
+fn end_submission_events(form: NodeRef) {
     FIRING_SUBMISSION.with(|f| f.borrow_mut().retain(|&e| e != (form.doc, form.node)));
+}
+
+/// Run the activation/requestSubmit path once for all interactive submissions.
+pub(crate) fn submit_from_activation(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) {
+    if form.doc != 0 || state().borrow().constructing_form_data.contains(&form)
+        || !with_doc(form.doc, |doc| doc.is_connected(form.node)) || !begin_submission_events(form) {
+        return;
+    }
+    let may_submit = prepare_submission(realm, form, submitter) && {
+        let target = TargetKey::Node(form);
+        if !any_listener_on_path(realm, target, "submit") {
+            true
+        } else {
+            let event = create_event(realm, "SubmitEvent", "submit", &EventInit::simple(true, true), true);
+            let _event_root = realm.root_object(event);
+            let source = wrap_opt(realm, form.doc, submitter);
+            realm.define_property(event, "submitter", source, ACC);
+            !dispatch_object(realm, target, event, None).default_prevented
+        }
+    };
+    end_submission_events(form);
+    if may_submit && with_doc(form.doc, |doc| doc.is_connected(form.node)) {
+        with_env(|env| env.submit_form(form.node, submitter));
+    }
 }
 
 /// The start of form submission from a submit button or `requestSubmit()`
@@ -2122,7 +2138,7 @@ pub(crate) fn end_submission_events(form: NodeRef) {
 /// validity set, then, unless the form or submitter opts out, interactive
 /// validation fires `invalid` at the invalid controls and stops the
 /// submission when there are any. Returns whether to continue.
-pub(crate) fn prepare_submission(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) -> bool {
+fn prepare_submission(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) -> bool {
     let (controls, novalidate) = with_doc(form.doc, |doc| {
         let controls: Vec<NodeId> = doc
             .form_controls(form.node)
@@ -2146,7 +2162,18 @@ pub(crate) fn prepare_submission(realm: &mut Realm, form: NodeRef, submitter: Op
     if novalidate {
         return true;
     }
-    let invalid: Vec<NodeId> = with_doc(form.doc, |doc| controls.iter().copied().filter(|&c| rabbithole_css::selector::control_is_invalid(doc, c)).collect());
+    let validate = state().borrow().factories.get("invalidFormControl").cloned();
+    let invalid: Vec<NodeId> = controls.into_iter().filter(|&node| {
+        let Some(validate) = validate.as_ref() else {
+            return with_doc(form.doc, |doc| rabbithole_css::selector::control_is_invalid(doc, node));
+        };
+        let control = wrap(realm, NodeRef { doc: form.doc, node });
+        let result = call_logged(realm, validate, Value::Undefined, &[control], "form validation");
+        if result.is_undefined() {
+            return with_doc(form.doc, |doc| rabbithole_css::selector::control_is_invalid(doc, node));
+        }
+        realm.to_boolean(&result)
+    }).collect();
     for &c in &invalid {
         dispatch(realm, TargetKey::Node(NodeRef { doc: form.doc, node: c }), "invalid", EventInit::simple(false, true), true);
     }
