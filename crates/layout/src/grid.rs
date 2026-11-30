@@ -2077,6 +2077,9 @@ impl<'a> Layouter<'a> {
         }
         // (Only when every item contributed exactly once.)
         self.column_baseline_shims(b,items,&mut out,cbw,Some(cols),rows.map(|r|(r,row_gap)));
+        if cols.inherited.as_ref().is_some_and(|axis| axis.crossed_axes) {
+            baseline::reshare(&mut out);
+        }
         out
     }
 

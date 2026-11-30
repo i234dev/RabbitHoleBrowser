@@ -603,6 +603,7 @@ impl<'a> Layouter<'a> {
         w.baseline = None;
         w.fixed = phys.position == Position::Fixed;
         w.lines.clear();
+        crate::grid::subgrid::project_wrapper_baselines(w);
     }
 
     /// [`Self::layout_wm_wrapper`] for a block-axis reversal: the inner box
@@ -631,6 +632,7 @@ impl<'a> Layouter<'a> {
         w.baseline = None;
         w.fixed = st.position == Position::Fixed;
         w.lines.clear();
+        crate::grid::subgrid::project_wrapper_baselines(w);
     }
 
     /// Intrinsic widths of a vertical subtree's wrapper: its block size

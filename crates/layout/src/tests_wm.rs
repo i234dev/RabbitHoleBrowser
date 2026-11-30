@@ -456,6 +456,29 @@ fn opposite_vertical_grid_subgrid_shares_and_reverses_parent_rows() {
 }
 
 #[test]
+fn orthogonal_subgrid_columns_share_the_parents_row_baseline() {
+    let html = "<div id=grid><div id=big class=big>A</div><div id=subgrid>\
+                <div id=item class=small>A</div></div></div>\
+                <div id=control><div id=control-big class=big>A</div>\
+                <div id=control-item class=small>A</div></div>";
+    let css = "body { margin: 0 } #grid, #control { display: grid; \
+               grid-template: auto auto / 50px 50px; align-items: baseline } \
+               .big { grid-area: 2 / 1; font: 48px/1 sans-serif } \
+               .small { font: 32px/1 sans-serif } #control-item { grid-area: 2 / 2 } \
+               #subgrid { display: grid; grid-area: 1 / 2 / 3; \
+               grid-template-columns: subgrid; justify-items: baseline; padding-bottom: 20px } \
+               #item { grid-column: 2; writing-mode: horizontal-tb }";
+    for mode in ["vertical-lr", "vertical-rl"] {
+        let css = format!("{css} #subgrid {{ writing-mode: {mode} }}");
+        let fx = Fx::new(html, &css);
+        let tree = fx.layout();
+        let projected = fx.rect(&tree, "item").y - fx.rect(&tree, "big").y;
+        let regular = fx.rect(&tree, "control-item").y - fx.rect(&tree, "control-big").y;
+        assert!(close(projected, regular), "{mode}: {projected} != {regular}\n{}", tree.dump());
+    }
+}
+
+#[test]
 fn orthogonal_rtl_subgrid_inherits_rows_as_reversed_columns() {
     let fx = Fx::new(
         "<div id=grid><div id=sub><div id=item>x</div></div></div>",
