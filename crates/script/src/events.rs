@@ -46,6 +46,7 @@ pub struct EventData {
     pub in_passive: bool,
     has_input_ranges: bool,
     error_arguments: Option<SymbolId>,
+    focus_view_slot: Option<SymbolId>,
     sourced: Option<Box<SourcedEventData>>,
 }
 
@@ -84,6 +85,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             in_passive: false,
             has_input_ranges: false,
             error_arguments: None,
+            focus_view_slot: None,
             sourced: None,
         }),
     );
@@ -728,6 +730,15 @@ fn ev_current_target(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
     expose_event_target(realm, value)
 }
 
+fn ev_focus_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let slot = event_data(realm, &this)?.focus_view_slot;
+    let value = slot.and_then(|slot| {
+        let id = this.as_object()?;
+        realm.obj(id).props.get(&PropertyKey::Symbol(slot)).map(|view| view.value.clone())
+    }).unwrap_or(Value::Null);
+    expose_event_target(realm, value)
+}
+
 fn ev_return_value(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = event_data(realm, &this)?;
     Ok(Value::Bool(!d.default_prevented))
@@ -1352,6 +1363,15 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
         _ => event_class_for(event_type, &init),
     };
     let eid = create_event(realm, class, event_type, &init, trusted);
+    if trusted && class == "FocusEvent" && matches!(key, TargetKey::Node(_)) {
+        let _event_root = realm.root_object(eid);
+        // Keep the creating Window reachable with the event. The getter
+        // exposes its WindowProxy when a listener belongs to another realm.
+        let slot = state().borrow().focus_event_view;
+        let view = window_value(realm);
+        realm.define_property(eid, PropertyKey::Symbol(slot), view, 0);
+        realm.host_data_mut::<EventData>(eid).expect("focus event data").focus_view_slot = Some(slot);
+    }
     set_mouse_offset(realm, key, eid, event_type, &init);
     if trusted && is_composed_ui_event(event_type) {
         if let Some(d) = realm.host_data_mut::<EventData>(eid) {
@@ -2069,7 +2089,8 @@ pub(crate) fn install(realm: &mut Realm) {
     define_class(realm, "KeyboardEvent", Some("UIEvent"), keyboard_event_ctor);
     let input = define_class(realm, "InputEvent", Some("UIEvent"), input_event_ctor);
     realm.define_accessor(input, "dataTransfer", Some(input_event_transfer), None, ACC);
-    define_class(realm, "FocusEvent", Some("UIEvent"), focus_event_ctor);
+    let focus_event = define_class(realm, "FocusEvent", Some("UIEvent"), focus_event_ctor);
+    realm.define_accessor(focus_event, "view", Some(ev_focus_view), None, ACC);
     define_class(realm, "CompositionEvent", Some("UIEvent"), composition_event_ctor);
     define_class(realm, "TouchEvent", Some("UIEvent"), generic_sub_event_ctor);
     let error = define_class(realm, "ErrorEvent", Some("Event"), error_event_ctor);

@@ -1655,6 +1655,55 @@ fn programmatic_focus_retargets_events_within_a_same_origin_frames_shadow_root()
 }
 
 #[test]
+fn element_focus_events_expose_the_owning_window_as_view() {
+    let source = escape_attr(r#"
+        <button id=inner>Inner</button>
+        <script>
+            window.innerViews = [];
+            for (const type of ['focus', 'focusin', 'blur', 'focusout']) {
+                inner.addEventListener(type, ev => innerViews.push(ev.type + ':' + (ev.view === window)));
+            }
+            window.reportViews = () => innerViews.join('|');
+        </script>
+    "#);
+    let expected = "focus:true|focusin:true|blur:true|focusout:true";
+    for shared in [false, true] {
+        let mut e = engine();
+        e.shared_frame_agents = shared;
+        let mut page = load(&mut e, &format!(r#"
+            <button id=outer>Outer</button><iframe id=child srcdoc="{source}"></iframe>
+        "#));
+        eval(&e, &mut page, r#"
+            const outerViews = [];
+            for (const type of ['focus', 'focusin', 'blur', 'focusout']) {
+                outer.addEventListener(type, ev => outerViews.push(ev.type + ':' + (ev.view === window)));
+            }
+        "#);
+        let outer = page.doc.element_by_id("outer").unwrap();
+        e.focus_element(&mut page, Some(outer));
+        e.focus_element(&mut page, None);
+        assert_eq!(eval(&e, &mut page, "outerViews.join('|')"), expected);
+        eval(&e, &mut page, r#"
+            const w = child.contentWindow, d = child.contentDocument;
+            const button = d.getElementById('inner');
+            const parentViews = [];
+        "#);
+        if shared {
+            eval(&e, &mut page, r#"
+                for (const type of ['focus', 'focusin', 'blur', 'focusout']) {
+                    button.addEventListener(type, ev => parentViews.push(ev.type + ':' + (ev.view === w)));
+                }
+            "#);
+        }
+        eval(&e, &mut page, "button.focus(); button.blur()");
+        assert_eq!(eval(&e, &mut page, "w.reportViews()"), expected, "shared realms {shared}");
+        if shared {
+            assert_eq!(eval(&e, &mut page, "parentViews.join('|')"), expected);
+        }
+    }
+}
+
+#[test]
 fn shared_frame_focus_reentry_resumes_the_original_listener_without_stale_focusin() {
     let mut e = engine();
     e.shared_frame_agents = true;
