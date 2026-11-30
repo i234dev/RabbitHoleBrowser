@@ -372,7 +372,7 @@ impl FrameDocument {
     }
 }
 
-fn is_bridged_doc(doc: u32) -> bool {
+pub(crate) fn is_bridged_doc(doc: u32) -> bool {
     doc & BRIDGED_DOC == BRIDGED_DOC
 }
 
@@ -709,8 +709,22 @@ pub(crate) fn release_retired_frame_roots(realm: &mut Realm) {
 }
 
 fn clear_frame_caches(st: &mut HostState, dead: impl Fn(u32) -> bool) {
+    if !st.aria_references.is_empty() {
+        let owners: Vec<_> = st.wrappers.iter().filter_map(|(node, &owner)| dead(node.doc).then_some(owner)).collect();
+        for owner in owners {
+            st.aria_references.remove(&owner);
+        }
+    }
     st.wrappers.retain(|node, _| !dead(node.doc));
     st.child_lists.retain(|node, _| !dead(node.doc));
+    st.ce_upgraded.retain(|node| !dead(node.doc));
+    st.ce_failed.retain(|node| !dead(node.doc));
+    st.shadow.instances.retain(|node, _| !dead(node.doc));
+    st.shadow.slot_cache.retain(|node, _| !dead(node.doc));
+    st.shadow.manual.retain(|slot, nodes| {
+        nodes.retain(|node| !dead(node.doc));
+        !dead(slot.doc) && !nodes.is_empty()
+    });
     st.listeners.retain(|target, _| !matches!(target, TargetKey::Node(node) if dead(node.doc)));
     st.listener_counts.retain(|(target, _), _| !matches!(target, TargetKey::Node(node) if dead(node.doc)));
     st.inline_handlers.retain(|(node, _), _| !dead(node.doc));
@@ -728,6 +742,32 @@ pub(crate) fn root_frame_wrapper(realm: &mut Realm, doc: u32, wrapper: ObjectId)
     let object = host_obj(realm, &Value::Object(wrapper)).unwrap_or(wrapper);
     realm.define_property(object, rabbithole_js::PropertyKey::Symbol(key), Value::Object(array), 0);
     add_root(realm, array, &Value::Object(wrapper));
+}
+
+/// An adopted node's wrapper and handlers follow it to the target
+/// document's root group, independent of the lifetime of the old frame.
+pub(crate) fn move_frame_roots(realm: &mut Realm, from: NodeRef, to: NodeRef, wrapper: Option<ObjectId>, handlers: &[Value]) {
+    if !is_bridged_doc(from.doc) && !is_bridged_doc(to.doc) {
+        return;
+    }
+    let old_roots = frame_roots(realm, from.doc);
+    if let Some(wrapper) = wrapper {
+        root_frame_wrapper(realm, to.doc, wrapper);
+        if let Some(array) = old_roots {
+            remove_root(realm, array, &Value::Object(wrapper));
+            if !is_bridged_doc(to.doc) {
+                let key = state().borrow().frame_roots_key;
+                let target = host_obj(realm, &Value::Object(wrapper)).unwrap_or(wrapper);
+                realm.define_property(target, rabbithole_js::PropertyKey::Symbol(key), Value::Null, 0);
+            }
+        } else if let Some(index) = realm.extra_roots.iter().rposition(|value| value.as_object() == Some(wrapper)) {
+            realm.extra_roots.swap_remove(index);
+        }
+    }
+    for handler in handlers {
+        root_listener(realm, TargetKey::Node(to), handler);
+        unroot_listener(realm, TargetKey::Node(from), handler);
+    }
 }
 
 pub(crate) fn root_listener(realm: &mut Realm, target: TargetKey, cb: &Value) {

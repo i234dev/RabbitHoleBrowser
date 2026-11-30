@@ -1092,6 +1092,7 @@ fn old_frame_wrappers_keep_their_document_in_the_bridged_mode() {
     "#), "old,true");
     eval(&e, &mut page, r#"frame.srcdoc = "<p id='probe' style='color:blue'>new</p><iframe id='nested'></iframe>";"#);
     settle(&e, &mut page);
+    page.script.host.as_mut().unwrap().gc();
     assert_eq!(eval(&e, &mut page, r#"
         const freshDoc = frame.contentDocument;
         const fresh = freshDoc.getElementById('probe');
@@ -1111,6 +1112,38 @@ fn old_frame_wrappers_keep_their_document_in_the_bridged_mode() {
     eval(&e, &mut page, "frame.remove()");
     settle(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "[old.textContent, fresh.textContent, frame.contentDocument === null].join()"), "old,new,true");
+    assert_eq!(eval(&e, &mut page, r#"
+        document.body.append(old);
+        old.dispatchEvent(new Event('probe'));
+        [old.ownerDocument === document, document.getElementById('probe') === old, oldHits].join();
+    "#), "true,true,2");
+}
+
+#[test]
+fn unreferenced_bridged_frame_wrappers_and_listener_cycles_are_collected() {
+    use rabbithole_script::js::Value;
+
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(&mut e, r#"<iframe srcdoc="<p>probe</p>"></iframe>"#);
+    eval(&e, &mut page, r#"
+        (() => {
+            const frame = document.querySelector('iframe');
+            const probe = frame.contentDocument.querySelector('p');
+            probe.addEventListener('probe', () => probe.textContent);
+            globalThis.frameProbe = probe;
+            frame.remove();
+        })();
+    "#);
+    settle(&e, &mut page);
+    let probe = {
+        let realm = page.script.host.as_mut().unwrap().realm();
+        realm.get_str(Value::Object(realm.global()), "frameProbe").unwrap().as_object().unwrap()
+    };
+    eval(&e, &mut page, "delete globalThis.frameProbe; void 0");
+    let host = page.script.host.as_mut().unwrap();
+    host.gc();
+    assert!(host.realm().heap.try_get(probe).is_none());
 }
 
 #[test]
