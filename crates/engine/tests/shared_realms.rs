@@ -112,6 +112,31 @@ fn response_body_buffers_use_the_receivers_realm() {
 }
 
 #[test]
+fn custom_element_prototype_fallback_uses_new_target_realm() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<p>inner</p>"));
+    let result = check(&e, &mut page, "f", r#"
+        const w = f.contentWindow;
+        function test(name, interfaceName, extendsTag) {
+            let defining = true;
+            function Test() { return Reflect.construct(w[interfaceName], [], new.target); }
+            const NewTarget = new w.Proxy(Test, {
+                get(target, key) {
+                    if (key === 'prototype') return defining ? {} : null;
+                    return Reflect.get(target, key);
+                }
+            });
+            w.customElements.define(name, NewTarget, extendsTag ? {extends: extendsTag} : {});
+            defining = false;
+            const el = new NewTarget();
+            return Object.getPrototypeOf(el) === window[interfaceName].prototype && el.ownerDocument === w.document;
+        }
+        [test('x-autonomous-test', 'HTMLElement', ''), test('x-built-in-test', 'HTMLParagraphElement', 'p')].join(',');
+    "#);
+    assert_eq!(result, "true,true");
+}
+
+#[test]
 fn a_frame_calls_into_its_parent_while_the_parent_runs() {
     let mut e = engine();
     let inner = "<script>function relay(n) { return parent.back(n) + 1; } function leaf(n) { return n * 2; }</script>";
