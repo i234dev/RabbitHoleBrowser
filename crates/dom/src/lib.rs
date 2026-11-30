@@ -1468,6 +1468,24 @@ impl Document {
         self.shadow_roots.get(&host).copied()
     }
 
+    /// The autofocus delegate, or the first suitable area in tree order,
+    /// stopping at nested shadow boundaries that do not delegate focus.
+    pub fn shadow_focus_delegate(&self, host: NodeId, focusable: &impl Fn(NodeId) -> bool) -> Option<NodeId> {
+        let root = self.shadow_root(host)?;
+        if !self.shadow_info.get(&root).is_some_and(|info| info.delegates_focus) {
+            return None;
+        }
+        let resolve = |node| {
+            if focusable(node) {
+                Some(node)
+            } else {
+                self.shadow_focus_delegate(node, focusable)
+            }
+        };
+        self.descendants(root).skip(1).filter(|&node| self.attr(node, "autofocus").is_some()).find_map(resolve)
+            .or_else(|| self.descendants(root).skip(1).find_map(resolve))
+    }
+
     pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
         self.shadow_hosts.get(&root).copied()
     }

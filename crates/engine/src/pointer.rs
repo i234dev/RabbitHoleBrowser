@@ -322,27 +322,59 @@ impl Page {
     }
 
     fn sequential_tab_index(&self, n: NodeId) -> Option<i32> {
+        let index = self.doc.explicit_tab_index(n).unwrap_or(0);
+        (index >= 0 && self.rendered_focusable(n)).then_some(index)
+    }
+
+    fn rendered_focusable(&self, n: NodeId) -> bool {
         use rabbithole_style::{Display, Visibility};
         let doc = &self.doc;
-        let style = self.styles.get(n)?;
-        let index = doc.explicit_tab_index(n).unwrap_or(0);
-        if index < 0 || !is_focusable(doc, n) || style.visibility != Visibility::Visible || style.display == Display::Contents {
-            return None;
+        let Some(style) = self.styles.get(n) else { return false };
+        if !is_focusable(doc, n) || style.visibility != Visibility::Visible || style.display == Display::Contents {
+            return false;
         }
         let mut ancestor = Some(n);
         while let Some(a) = ancestor {
             if self.styles.get(a).is_some_and(|s| s.display == Display::None || (a != n && s.content_visibility_hidden)) {
-                return None;
+                return false;
             }
             if a != n && doc.is_element(a, "details") && doc.attr(a, "open").is_none() {
                 let summary = doc.child_elements(a).find(|&c| doc.is_element(c, "summary"));
                 if !summary.is_some_and(|summary| doc.ancestor_or_self(n, |c| c == summary).is_some()) {
-                    return None;
+                    return false;
                 }
             }
             ancestor = doc.flat_parent(a);
         }
-        Some(index)
+        true
+    }
+
+    fn click_focus_target(&self, target: NodeId) -> Option<NodeId> {
+        let doc = &self.doc;
+        if doc.shadow_roots.is_empty() {
+            return chain(doc, target).into_iter().find(|&node| is_focusable(doc, node));
+        }
+        let mut ancestor = Some(target);
+        while let Some(node) = ancestor {
+            if shadow_delegates_focus(doc, node) {
+                if let Some(focused) = self.state.focused.filter(|&focused| doc.is_shadow_including_inclusive_ancestor(node, focused)) {
+                    return Some(focused);
+                }
+                if let Some(delegate) = doc.shadow_focus_delegate(node, &|child| self.rendered_focusable(child)) {
+                    return Some(delegate);
+                }
+            } else if self.rendered_focusable(node) {
+                return Some(node);
+            }
+            ancestor = doc.flat_parent(node);
+            // Slotted editable text belongs to its light-tree editing host.
+            if ancestor.is_some_and(|parent| doc.parent(node) != Some(parent) && doc.is_element(parent, "slot")) {
+                if let Some(editor) = doc.editing_host(target).filter(|&editor| self.rendered_focusable(editor)) {
+                    return Some(editor);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -602,7 +634,7 @@ impl Engine {
                 out.relayout = true;
             }
             if !prevented {
-                let focus = chain(&page.doc, target).into_iter().find(|&n| is_focusable(&page.doc, n));
+                let focus = page.click_focus_target(target);
                 out.merge(self.focus_element(page, focus));
                 if out.navigation.is_none() && document.is_for(&page.doc) && page.doc.is_connected(target) {
                     self.begin_pointer_selection(page, (x, y), target, m.shift, count, &mut out);

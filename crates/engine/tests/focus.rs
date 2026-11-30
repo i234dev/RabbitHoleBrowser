@@ -137,3 +137,46 @@ fn tab_uses_tree_order_from_focus_outside_the_sequential_order() {
     assert_eq!(page.next_sequential_focus(Some(two), false), Some(one));
     assert_eq!(page.next_sequential_focus(Some(two), true), Some(after));
 }
+
+#[test]
+fn pointer_focus_follows_shadow_delegates_and_slotted_ancestors() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+      <div id=host><template shadowrootmode=open shadowrootdelegatesfocus>
+        <div id=spacer style=height:80px>Spacer</div>
+        <button style=display:none>Hidden</button>
+        <div><template shadowrootmode=open shadowrootdelegatesfocus><button id=delegate>Delegate</button></template></div>
+        <button id=alternate>Alternate</button>
+      </template></div>
+      <div id=editor><template shadowrootmode=open>
+        <div id=receiver tabindex=0><slot></slot></div>
+      </template><div id=slotted>Slotted text</div></div>
+    "#);
+    let shadow_node = |page: &Page, id| {
+        page.doc.shadow_including_descendants(rabbithole_engine::dom::Document::ROOT).into_iter()
+            .find(|&node| page.doc.attr(node, "id") == Some(id)).unwrap()
+    };
+    let click = |engine: &Engine, page: &mut Page, node| {
+        let rect = page.client_rect_of(node).unwrap();
+        let x = rect.x + rect.w / 2.;
+        let y = rect.y + rect.h / 2.;
+        engine.pointer_down(page, x, y, 0, Modifiers::default());
+        engine.pointer_up(page, x, y, 0, Modifiers::default());
+    };
+    let spacer = shadow_node(&page, "spacer");
+    let delegate = shadow_node(&page, "delegate");
+    let alternate = shadow_node(&page, "alternate");
+    let receiver = shadow_node(&page, "receiver");
+    let slotted = page.doc.element_by_id("slotted").unwrap();
+    let editor = page.doc.element_by_id("editor").unwrap();
+    click(&engine, &mut page, spacer);
+    assert_eq!(page.state.focused, Some(delegate));
+    engine.focus_element(&mut page, Some(alternate));
+    click(&engine, &mut page, spacer);
+    assert_eq!(page.state.focused, Some(alternate));
+    click(&engine, &mut page, slotted);
+    assert_eq!(page.state.focused, Some(receiver));
+    engine.eval_in_page(&mut page, "document.getElementById('editor').contentEditable = 'true'");
+    click(&engine, &mut page, slotted);
+    assert_eq!(page.state.focused, Some(editor));
+}
