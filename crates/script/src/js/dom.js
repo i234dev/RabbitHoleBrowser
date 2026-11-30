@@ -508,7 +508,9 @@
       for (const n of partiallyContained(this)) if (n.nodeType !== 3 && n.nodeType !== 4) throw domError("Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.", 'InvalidStateError');
       if ([9, 10, 11].includes(newParent.nodeType)) throw domError("Failed to execute 'surroundContents' on 'Range': The node provided is of invalid type.", 'InvalidNodeTypeError');
       const frag = this.extractContents();
-      while (newParent.firstChild) newParent.firstChild.remove();
+      if (!(newParent instanceof AttrC)) {
+        while (newParent.firstChild) newParent.firstChild.remove();
+      }
       this.insertNode(newParent);
       newParent.appendChild(frag);
       this.selectNode(newParent);
@@ -802,9 +804,10 @@
   function selRange(SEL) { syncSel(SEL); return SEL.range; }
   // Make `range` (or nothing) the selection's range.
   function setSel(SEL, range, backward) {
-    if (range) { const st = range[S]; SEL.gen = N.selectionSet(SEL.doc, st.a, st.b, !!backward); }
+    const st = range && range[S];
+    SEL.hasAttributeRange = st instanceof AttributeRangeState;
+    if (st && !SEL.hasAttributeRange) SEL.gen = N.selectionSet(SEL.doc, st.a, st.b, !!backward);
     else SEL.gen = N.selectionSet(SEL.doc, null);
-    SEL.hasAttributeRange = false;
     SEL.range = range || null; SEL.backward = !!backward;
     changed(SEL);
   }
