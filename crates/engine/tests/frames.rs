@@ -49,6 +49,40 @@ fn escape_attr(s: &str) -> String {
     s.replace('&', "&amp;").replace('"', "&quot;")
 }
 
+#[test]
+fn bridged_client_geometry_uses_the_iframe_viewport_and_scroll() {
+    let mut engine = engine();
+    engine.shared_frame_agents = false;
+    let srcdoc = escape_attr(r#"<!doctype html>
+        <style>
+            body {margin:0;height:2000px;font:10px/12px monospace}
+            #target {position:absolute;top:180px;transform:translateY(15px)}
+            #fixed {position:fixed;top:25px;left:0;width:50px}
+        </style>
+        <div id=target>scrolled</div>
+        <div id=fixed><span id=inline>fixed text on several lines</span></div>
+        <script>scrollTo(0,100);</script>
+    "#);
+    let mut page = load(&mut engine, &format!(r#"<!doctype html>
+        <iframe id=child srcdoc="{srcdoc}"></iframe><div style="height:2000px"></div>
+    "#));
+    let result = eval(&engine, &mut page, r#"
+        const inner = document.getElementById('child').contentDocument;
+        const target = inner.getElementById('target');
+        const fixed = inner.getElementById('fixed');
+        const inline = inner.getElementById('inline');
+        const measure = () => [target.getBoundingClientRect().top,
+            target.getClientRects()[0]?.top, fixed.getBoundingClientRect().top,
+            inline.getClientRects().length];
+        const before = measure();
+        window.scrollTo(0, 250);
+        const after = measure();
+        [window.scrollY === 250, before[0] === 95, before[1] === 95,
+         before[2] === 25, before[3] > 1, before.join() === after.join()].join(',');
+    "#);
+    assert_eq!(result, "true,true,true,true,true,true");
+}
+
 struct FrameRequestRecorder {
     origin: String,
     requests: Receiver<(String, Option<String>)>,

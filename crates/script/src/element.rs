@@ -1160,10 +1160,12 @@ fn e_get_bounding_client_rect(realm: &mut Realm, this: Value, _: &[Value]) -> Js
     let r = if n.doc == 0 {
         with_env(|env| {
             env.ensure_layout();
-            env.node_client_rect(n.node)
+            let rect = env.node_client_rect(n.node)?;
+            let (sx, sy) = env.scroll();
+            Some(rect.translate(-sx, -sy))
         })
     } else if let Some(frame) = frame_id_of(n.doc) {
-        with_env(|env| env.frame_node_rect(frame, n.node))
+        with_env(|env| env.frame_node_client_rect(frame, n.node))
     } else {
         None
     };
@@ -1171,8 +1173,7 @@ fn e_get_bounding_client_rect(realm: &mut Realm, this: Value, _: &[Value]) -> Js
     // Applying the viewport offset to a default document rect would instead
     // expose (-scrollX, -scrollY) for display:none and detached elements.
     let Some(r) = r else { return Ok(dom_rect(realm, 0.0, 0.0, 0.0, 0.0)); };
-    let (sx, sy) = with_env(|env| env.scroll());
-    Ok(dom_rect(realm, r.x - sx, r.y - sy, r.w, r.h))
+    Ok(dom_rect(realm, r.x, r.y, r.w, r.h))
 }
 
 fn e_get_client_rects(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1182,13 +1183,17 @@ fn e_get_client_rects(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     let boxes = if n.doc == 0 {
         with_env(|env| {
             env.ensure_layout();
-            env.node_client_rects(n.node)
+            let mut rects = env.node_client_rects(n.node);
+            let (sx, sy) = env.scroll();
+            for rect in &mut rects { *rect = rect.translate(-sx, -sy); }
+            rects
         })
+    } else if let Some(frame) = frame_id_of(n.doc) {
+        with_env(|env| env.frame_node_client_rects(frame, n.node))
     } else {
         Vec::new()
     };
-    let (sx, sy) = with_env(|env| env.scroll());
-    let rects = boxes.into_iter().map(|r| dom_rect(realm, r.x - sx, r.y - sy, r.w, r.h)).collect();
+    let rects = boxes.into_iter().map(|r| dom_rect(realm, r.x, r.y, r.w, r.h)).collect();
     rect_list(realm, rects)
 }
 
