@@ -920,6 +920,31 @@ fn indexeddb_in_memory() {
 }
 
 #[test]
+fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const empty = new ArrayBuffer(0);
+        const bytes = new Uint8Array([9, 2, 3, 8]);
+        const view = new DataView(bytes.buffer, 1, 2);
+        const slice = new Uint8Array([2, 3]);
+        console.log('live', indexedDB.cmp(empty, new Uint8Array(0)),
+          indexedDB.cmp(view, slice), indexedDB.cmp(bytes.subarray(1, 3), slice));
+
+        const {port1, port2} = new MessageChannel();
+        port1.postMessage('', [bytes.buffer]);
+        port1.close();
+        port2.close();
+        for (const key of [bytes, view, bytes.buffer]) {
+          try { IDBKeyRange.only(key); }
+          catch (error) { console.log(error instanceof DOMException, error.name); }
+        }
+        "#,
+    );
+    assert_eq!(out, ["live 0 0 0", "true DataError", "true DataError", "true DataError"]);
+}
+
+#[test]
 fn web_crypto_digest_hmac_aes_pbkdf2() {
     let out = logs_of(
         "<html><body></body></html>",

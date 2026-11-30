@@ -660,11 +660,24 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     realm.eval_builtin(src, file)
 }
 
+fn buffer_source_detached(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::Object(object)) = args.first().map(Value::v) else {
+        return Ok(Value::Bool(false));
+    };
+    use rabbithole_js::ObjectKind;
+    let buffer = match &realm.obj(object).kind {
+        ObjectKind::TypedArray(view) | ObjectKind::DataView(view) => view.buffer,
+        _ => object,
+    };
+    Ok(Value::Bool(rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer)))
+}
+
 pub(crate) fn install(realm: &mut Realm) {
     let o = realm.new_object();
     realm.define_method(o, "lazyInitializer", 1, lazy_initializer);
     realm.mark_gc_safe(o, "lazyInitializer");
     realm.define_method(o, "webidlEnumerable", 1, webidl_enumerable);
+    realm.define_method(o, "bufferSourceDetached", 1, buffer_source_detached);
     realm.define_method(o, "inflate", 2, native_inflate);
     realm.define_method(o, "deflate", 2, native_deflate);
     crate::webcrypto::install(realm, o);
