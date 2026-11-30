@@ -441,6 +441,36 @@ fn pointer_capture_survives_state_preserving_moves_but_not_reattachment() {
 }
 
 #[test]
+fn pointer_capture_target_removed_during_got_reports_loss_before_new_hit() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <div id=press style="position:absolute;inset:0 auto auto 0;width:90px;height:90px"></div>
+        <div id=held style="position:absolute;inset:0 auto auto 100px;width:90px;height:90px"></div>
+        <div id=outside style="position:absolute;inset:0 auto auto 200px;width:90px;height:90px"></div>
+        <script>
+        const press = document.getElementById('press'), held = document.getElementById('held');
+        const outside = document.getElementById('outside'), events = [];
+        press.addEventListener('pointerdown', event => held.setPointerCapture(event.pointerId));
+        held.addEventListener('gotpointercapture', () => {
+            events.push('got');
+            held.remove();
+            events.push('removed');
+        });
+        document.addEventListener('lostpointercapture', event => {
+            events.push(event.target === document ? 'lost:document' : 'lost:wrong-target');
+        });
+        outside.addEventListener('pointerover', () => events.push('over'));
+        outside.addEventListener('pointermove', () => events.push('move'));
+        </script>
+    "#);
+    let mods = Modifiers::default();
+    e.pointer_down(&mut page, 25.0, 25.0, 0, mods);
+    e.pointer_move(&mut page, 225.0, 25.0, mods);
+    e.pointer_up(&mut page, 225.0, 25.0, 0, mods);
+    assert_eq!(eval(&e, &mut page, "events.join(',')"), "got,removed,lost:document,over,move");
+}
+
+#[test]
 fn pointer_capture_inside_a_frame_keeps_delivery_outside_its_bounds() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"
