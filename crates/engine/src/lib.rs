@@ -2797,12 +2797,18 @@ impl Page {
     /// positioned and fixed boxes), transforms, overflow clips,
     /// `visibility` and `pointer-events` match what is painted.
     pub fn node_at_viewport(&self, vx: f32, vy: f32) -> Option<NodeId> {
-        self.display_list.hits.hit_test(vx, vy, self.page_scroll)
+        let node = self.display_list.hits.hit_test(vx, vy, self.page_scroll)?;
+        if self.doc.is_inert(node) {
+            return self.nodes_at_viewport(vx, vy).into_iter().next();
+        }
+        Some(node)
     }
 
     /// All elements under a viewport point, topmost first.
     pub fn nodes_at_viewport(&self, vx: f32, vy: f32) -> Vec<NodeId> {
-        self.display_list.hits.hit_test_all(vx, vy, self.page_scroll)
+        let mut nodes = self.display_list.hits.hit_test_all(vx, vy, self.page_scroll);
+        nodes.retain(|&node| !self.doc.is_inert(node));
+        nodes
     }
 
     /// Resolved href of the link under the document point, if any.

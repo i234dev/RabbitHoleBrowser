@@ -103,6 +103,30 @@ fn dialog_cancel_is_non_reentrant_and_close_is_queued() {
 }
 
 #[test]
+fn modal_focus_stays_inside_and_returns_after_closing() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><button id=invoker>Open</button><button id=background>Other</button>+         <div inert><dialog id=modal><input autofocus disabled><button id=first autofocus>First</button>+         <button id=second>Second</button></dialog></div>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        var invoker = document.getElementById('invoker'), modal = document.getElementById('modal');
+        var background = document.getElementById('background');
+        invoker.focus();
+        modal.showModal();
+        background.focus();
+        document.activeElement.id
+    "#), "first");
+    engine.key_input(&mut page, "Tab", "Tab", true, Default::default());
+    assert_eq!(eval(&engine, &mut page, "document.activeElement.id"), "second");
+    engine.key_input(&mut page, "Tab", "Tab", true, Default::default());
+    assert_eq!(eval(&engine, &mut page, "document.activeElement.id"), "first");
+    assert_eq!(eval(&engine, &mut page, "modal.close(); document.activeElement.id"), "invoker");
+    assert_eq!(eval(&engine, &mut page, "invoker.inert = true; document.activeElement.localName"), "body");
+}
+
+#[test]
 fn popover_activation_shares_state_with_selectors_paint_and_hit_testing() {
     let mut e = engine();
     let mut page = e.load_html(

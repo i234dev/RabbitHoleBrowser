@@ -358,6 +358,7 @@ impl ScriptHost {
             dialog_transitions: Default::default(),
             dialog_close_requests: Default::default(),
             dialog_toggle_tasks: Default::default(),
+            dialog_previous_focus: Default::default(),
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
             listeners: HashMap::default(),
             listener_counts: HashMap::default(),

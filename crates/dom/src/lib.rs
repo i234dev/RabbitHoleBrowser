@@ -741,6 +741,25 @@ impl Document {
             .unwrap_or_else(|| if self.is_modal(node) { "closerequest" } else { "none" })
     }
 
+    /// Inertness follows the flat tree. The top modal makes the rest of the
+    /// document inert and escapes inertness inherited above the dialog.
+    pub fn is_inert(&self, node: NodeId) -> bool {
+        let modal = self.top_layer.iter().rev().copied().find(|&node| {
+            !self.popover_open(node) && self.is_connected(node)
+        });
+        let mut current = Some(node);
+        while let Some(node) = current {
+            if self.element(node).is_some_and(|e| e.ns == Namespace::Html && e.attr("inert").is_some()) {
+                return true;
+            }
+            if Some(node) == modal {
+                return false;
+            }
+            current = self.flat_parent(node);
+        }
+        modal.is_some()
+    }
+
     pub fn set_popover_open(&mut self, node: NodeId, open: bool) {
         self.set_popover_open_from(node, open, None);
     }

@@ -113,6 +113,7 @@ pub struct HostState {
     pub dialog_transitions: std::collections::HashSet<NodeRef>,
     pub dialog_close_requests: std::collections::HashSet<NodeRef>,
     pub dialog_toggle_tasks: HashMap<ObjectId, (u32, &'static str)>,
+    pub dialog_previous_focus: HashMap<NodeRef, NodeId>,
     pub pair_iterator_owner: rabbithole_js::SymbolId,
     /// Traced DataTransfer slot on each InputEvent.
     pub input_event_transfer: rabbithole_js::SymbolId,

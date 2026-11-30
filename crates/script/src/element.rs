@@ -48,6 +48,12 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
     node::record_attribute(realm, n, &name, old);
     if n.doc == 0 {
         mark_dirty();
+        if name == "inert" && value.is_some() {
+            let focused = state().borrow().focused;
+            if focused.is_some_and(|node| with_doc(n.doc, |doc| doc.is_inert(node))) {
+                set_script_focus(realm, None);
+            }
+        }
     }
 }
 
@@ -1589,7 +1595,9 @@ fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 fn focusable_element(doc: &rabbithole_dom::Document, n: NodeId) -> bool {
     use rabbithole_dom::Namespace;
     let Some(el) = doc.element(n) else { return false };
-    if el.ns == Namespace::Html && matches!(el.tag.as_str(), "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset") && el.attr("disabled").is_some() {
+    if doc.is_inert(n) || el.ns == Namespace::Html
+        && matches!(el.tag.as_str(), "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset")
+        && doc.form_control_disabled(n) {
         return false;
     }
     // (Editable content keeps focus() working for editing: in design mode
@@ -1668,7 +1676,7 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     if forward_to_frame(n, "focus") {
         return Ok(Value::Undefined);
     }
-    if n.doc != 0 {
+    if n.doc != 0 || with_doc(n.doc, |doc| !doc.is_connected(n.node) || doc.is_inert(n.node)) {
         return Ok(Value::Undefined);
     }
     // HTML focusing steps: a host that delegates focus passes it to its
@@ -1689,30 +1697,30 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
         // focused element, if any, loses focus.
         let is_body = with_doc(n.doc, |doc| doc.parent(n.node) == Some(Document::ROOT) || doc.body() == Some(n.node));
         if is_body {
-            if let Some(f) = focused {
-                let f = NodeRef::main(f);
-                state().borrow_mut().focused = None;
-                with_env(|env| env.focus_node(None));
-                crate::events::dispatch(realm, TargetKey::Node(f), "blur", crate::EventInit::simple(false, false), true);
-                crate::events::dispatch(realm, TargetKey::Node(f), "focusout", crate::EventInit::simple(true, false), true);
-            }
+            set_script_focus(realm, None);
         }
         return Ok(Value::Undefined);
     };
-    let n = NodeRef { doc: n.doc, node: target };
+    set_script_focus(realm, Some(target));
+    Ok(Value::Undefined)
+}
+
+fn set_script_focus(realm: &mut Realm, target: Option<NodeId>) {
     let prev = state().borrow().focused;
-    if prev == Some(n.node) {
-        return Ok(Value::Undefined);
+    if prev == target {
+        return;
     }
-    state().borrow_mut().focused = Some(n.node);
-    with_env(|env| env.focus_node(Some(n.node)));
+    state().borrow_mut().focused = target;
+    with_env(|env| env.focus_node(target));
     if let Some(p) = prev {
         crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(p)), "blur", crate::EventInit::simple(false, false), true);
         crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(p)), "focusout", crate::EventInit::simple(true, false), true);
     }
-    crate::events::dispatch(realm, TargetKey::Node(n), "focus", crate::EventInit::simple(false, false), true);
-    crate::events::dispatch(realm, TargetKey::Node(n), "focusin", crate::EventInit::simple(true, false), true);
-    Ok(Value::Undefined)
+    if let Some(target) = target {
+        let target = TargetKey::Node(NodeRef::main(target));
+        crate::events::dispatch(realm, target, "focus", crate::EventInit::simple(false, false), true);
+        crate::events::dispatch(realm, target, "focusin", crate::EventInit::simple(true, false), true);
+    }
 }
 
 fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -3507,8 +3515,59 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool) -> JsResult<Value> {
         with_doc(n.doc, |doc| doc.top_layer.push(n.node));
     }
     set_attribute(realm, n, "open", Some(""));
+    if n.doc == 0 {
+        let mut state = host.borrow_mut();
+        if let Some(focused) = state.focused {
+            state.dialog_previous_focus.insert(n, focused);
+        } else {
+            state.dialog_previous_focus.remove(&n);
+        }
+    }
     dismiss_popovers_for_dialog(realm, n);
+    if n.doc == 0 {
+        focus_open_dialog(realm, n);
+    }
     Ok(Value::Undefined)
+}
+
+fn focus_open_dialog(realm: &mut Realm, dialog: NodeRef) {
+    let candidates = with_doc(dialog.doc, |doc| {
+        if !doc.is_connected(dialog.node) || doc.attr(dialog.node, "open").is_none() {
+            return None;
+        }
+        let autofocus = doc.attr(dialog.node, "autofocus").is_some();
+        let candidates: Vec<_> = doc.shadow_including_descendants(dialog.node).into_iter().skip(1)
+            .filter(|&node| {
+                if !focusable_element(doc, node) { return false; }
+                let mut ancestor = Some(node);
+                while let Some(node) = ancestor {
+                    if node == dialog.node { return true; }
+                    if doc.is_element(node, "dialog") || doc.attr(node, "hidden").is_some() {
+                        return false;
+                    }
+                    ancestor = doc.flat_parent(node);
+                }
+                false
+            })
+            .map(|node| (node, doc.attr(node, "autofocus").is_some()))
+            .collect();
+        Some((autofocus, candidates))
+    });
+    let Some((autofocus, candidates)) = candidates else { return };
+    with_env(|env| env.ensure_layout());
+    let visible = |node| with_env(|env| env.computed_style(node).is_none_or(|style| {
+        style.display != rabbithole_style::Display::None && style.visibility == rabbithole_style::Visibility::Visible
+    }));
+    let target = if autofocus {
+        dialog.node
+    } else {
+        candidates.iter().find(|&&(node, autofocus)| autofocus && visible(node))
+            .or_else(|| candidates.iter().find(|&&(node, _)| visible(node)))
+            .map(|&(node, _)| node).unwrap_or(dialog.node)
+    };
+    if visible(target) && with_doc(dialog.doc, |doc| !doc.is_inert(target)) {
+        set_script_focus(realm, Some(target));
+    }
 }
 
 fn dialog_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -3554,6 +3613,7 @@ fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>) -> JsResul
     if with_doc(n.doc, |doc| doc.attr(n.node, "open").is_none()) {
         return Ok(());
     }
+    let was_modal = with_doc(n.doc, |doc| doc.is_modal(n.node));
     queue_dialog_toggle(realm, n, "open", "closed");
     with_doc(n.doc, |doc| doc.top_layer.retain(|&t| t != n.node));
     set_attribute(realm, n, "open", None);
@@ -3564,6 +3624,12 @@ fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>) -> JsResul
         if let Some(callback) = callback {
             call_logged(realm, &callback, Value::Undefined, &[dialog.clone(), Value::str(&value)], "dialog return value");
         }
+    }
+    let previous = host.borrow_mut().dialog_previous_focus.remove(&n);
+    let focused = host.borrow().focused;
+    if n.doc == 0 && (was_modal || focused.is_some_and(|focus| with_doc(n.doc, |doc| shadow_including_ancestor(doc, n.node, focus)))) {
+        let previous = previous.filter(|&node| with_doc(n.doc, |doc| doc.is_connected(node) && !doc.is_inert(node)));
+        set_script_focus(realm, previous);
     }
     let close = realm.new_native_function("closeDialogEvent", 1, fire_dialog_close);
     crate::window::add_timer(realm, Value::Object(close), 0.0, vec![dialog], false);
