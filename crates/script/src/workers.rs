@@ -111,6 +111,9 @@ impl HostEnv for WorkerEnv<'_> {
     fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         self.outer.fetch_background(req)
     }
+    fn fetch_background_xhr(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+        self.outer.fetch_background_xhr(req)
+    }
     fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         self.outer.fetch_background_stream(req)
     }

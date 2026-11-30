@@ -568,6 +568,18 @@ impl HostEnv for EngineEnv<'_> {
         });
         Some(rx)
     }
+    fn fetch_background_xhr(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+        if !req.url.is_http() {
+            return None;
+        }
+        let fetcher = self.engine.loader.fetcher.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = fetcher.request(&req).map_err(|error| error.to_string());
+            let _ = tx.send((std::time::Instant::now(), result));
+        });
+        Some(rx)
+    }
     fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         req.url.is_http().then(|| self.engine.loader.fetcher.fetch_api_stream_async(req))
     }

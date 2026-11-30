@@ -115,6 +115,11 @@ pub trait HostEnv {
     fn fetch_background(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         None
     }
+    /// XHR timestamps completion on the network worker, so a busy script
+    /// does not turn an already completed response into a timeout.
+    fn fetch_background_xhr(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+        None
+    }
     /// Fetch API request yielding response metadata before its body.
     fn fetch_background_stream(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         None

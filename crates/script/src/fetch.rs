@@ -1740,13 +1740,15 @@ pub(crate) enum FetchReceiver {
     Network(std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>),
     Stream(std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>),
     Worker(std::sync::mpsc::Receiver<Result<FetchReply, String>>),
+    Xhr(std::sync::mpsc::Receiver<(std::time::Instant, Result<rabbithole_net::Response, String>)>),
 }
 impl FetchReceiver {
-    fn try_recv(&self) -> Result<Result<FetchReply, String>, std::sync::mpsc::TryRecvError> {
+    fn try_recv(&self) -> Result<(Option<std::time::Instant>, Result<FetchReply, String>), std::sync::mpsc::TryRecvError> {
         match self {
-            Self::Network(rx) => rx.try_recv().map(|r| r.map(FetchReply::from)),
-            Self::Stream(rx) => rx.try_recv().map(|r| r.map(FetchReply::from).map_err(|error| error.to_string())),
-            Self::Worker(rx) => rx.try_recv(),
+            Self::Network(rx) => rx.try_recv().map(|r| (None, r.map(FetchReply::from))),
+            Self::Stream(rx) => rx.try_recv().map(|r| (None, r.map(FetchReply::from).map_err(|error| error.to_string()))),
+            Self::Worker(rx) => rx.try_recv().map(|r| (None, r)),
+            Self::Xhr(rx) => rx.try_recv().map(|(time, r)| (Some(time), r.map(FetchReply::from))),
         }
     }
 }
@@ -1814,32 +1816,26 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     let ready: Vec<(FetchSink, Result<FetchReply, String>, bool)> = {
         let st = state();
         let mut st = st.borrow_mut();
-        let now = st.last_tick;
         let mut out = Vec::new();
         let mut i = 0;
         while i < st.pending_fetches.len() {
-            let timed_out = match &st.pending_fetches[i].sink {
-                FetchSink::Xhr(o, generation) => realm.host_data::<XhrData>(*o).is_some_and(|xhr| {
-                    xhr.generation == *generation && xhr.timeout != 0 && now >= xhr.sent_at + xhr.timeout as f64
-                }),
-                _ => false,
+            let deadline = match &st.pending_fetches[i].sink {
+                FetchSink::Xhr(o, generation) => realm.host_data::<XhrData>(*o)
+                    .filter(|xhr| xhr.generation == *generation && xhr.timeout != 0)
+                    .map(|xhr| xhr.sent_at + std::time::Duration::from_millis(u64::from(xhr.timeout))),
+                _ => None,
             };
-            if timed_out {
-                let p = st.pending_fetches.remove(i);
-                out.push((p.sink, Err("request timed out".into()), true));
-                continue;
-            }
-            match st.pending_fetches[i].rx.try_recv() {
-                Ok(r) => {
-                    let p = st.pending_fetches.remove(i);
-                    out.push((p.sink, r, false));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let p = st.pending_fetches.remove(i);
-                    out.push((p.sink, Err("network error".into()), false));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
-            }
+            let (result, timed_out) = match st.pending_fetches[i].rx.try_recv() {
+                Ok((time, _)) if time.zip(deadline).is_some_and(|(time, deadline)| time >= deadline) =>
+                    (Err("request timed out".into()), true),
+                Ok((_, result)) => (result, false),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => (Err("network error".into()), false),
+                Err(std::sync::mpsc::TryRecvError::Empty) if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) =>
+                    (Err("request timed out".into()), true),
+                Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; continue; }
+            };
+            let request = st.pending_fetches.remove(i);
+            out.push((request.sink, result, timed_out));
         }
         out
     };
@@ -2835,7 +2831,7 @@ pub(crate) struct XhrData {
     pub ready_state: u8,
     pub sent: bool,
     generation: u64,
-    sent_at: f64,
+    sent_at: std::time::Instant,
     timeout: u32,
     with_credentials: bool,
     response_type: String,
@@ -2869,7 +2865,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             ready_state: 0,
             sent: false,
             generation: 0,
-            sent_at: 0.0,
+            sent_at: std::time::Instant::now(),
             timeout: 0,
             with_credentials: false,
             response_type: String::new(),
@@ -3074,6 +3070,9 @@ fn xhr_request(realm: &Realm, o: ObjectId, body: Option<&[u8]>) -> Result<Reques
 
 fn xhr_perform(request: Request) -> Result<rabbithole_net::Response, String> {
     if request.url.scheme == "blob" {
+        if request.method != "GET" {
+            return Err("Only GET can read a blob URL".into());
+        }
         return blob_url_response(&request.url.to_string()).ok_or_else(|| "Unknown blob URL".into());
     }
     with_env(|env| env.fetch(request))
@@ -3103,7 +3102,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         let (bytes, ct) = body_bytes_from_value(realm, &value)?;
         (Some(bytes), ct)
     };
-    let started = with_env(|env| env.now_ms());
+    let started = std::time::Instant::now();
     let (is_async, generation) = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
         if d.ready_state != 1 || d.sent {
@@ -3129,9 +3128,13 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             return Ok(Value::Undefined);
         }
         if let Ok(request) = &request {
-            if let Some(rx) = with_env(|env| env.fetch_background(request.clone())) {
+            let background = with_env(|env| {
+                env.fetch_background_xhr(request.clone()).map(FetchReceiver::Xhr)
+                    .or_else(|| env.fetch_background(request.clone()).map(FetchReceiver::Network))
+            });
+            if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx: FetchReceiver::Network(rx), sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None });
                 return Ok(Value::Undefined);
             }
         }
