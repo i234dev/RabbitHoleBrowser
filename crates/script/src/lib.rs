@@ -411,7 +411,7 @@ impl ScriptHost {
         let state = Rc::new(RefCell::new(HostState {
             indexed_db: None,
             wrappers: HashMap::default(),
-            aria_references: HashMap::default(),
+            aria_references: Default::default(),
             child_lists: HashMap::default(),
             protos: HashMap::default(),
             frame_proxies: None,
