@@ -9,7 +9,7 @@ use crate::env::with_env;
 use crate::host::*;
 use crate::node::{self, ChildListChange};
 use rabbithole_dom::{valid_custom_element_name, Document, NodeId, ShadowInfo};
-use rabbithole_js::{JsResult, Realm, Root, Value, CONFIGURABLE, ENUMERABLE};
+use rabbithole_js::{JsResult, JsStr, ObjectId, PropertyKey, Realm, Value, CONFIGURABLE, ENUMERABLE};
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -64,7 +64,12 @@ pub struct CeDefinition {
     pub ctor: Value,
     pub extends: Option<String>,
     pub observed: Vec<String>,
-    callbacks: [Option<Root>; LifecycleCallback::ALL.len()],
+    callbacks: [Option<Value>; LifecycleCallback::ALL.len()],
+    /// Ordinary JS edges keep the callbacks and constructor with their
+    /// registry or any reachable instance. A retired realm can then die
+    /// once neither is reachable from another realm.
+    keepalive: ObjectId,
+    instance_key: PropertyKey,
     /// `static disabledFeatures` contains "shadow": no attachShadow().
     pub disable_shadow: bool,
 }
@@ -72,9 +77,19 @@ pub struct CeDefinition {
 impl CeDefinition {
     pub(crate) fn call_callback(&self, realm: &mut Realm, element: &Value, callback: LifecycleCallback, args: &[Value]) {
         if let Some(function) = &self.callbacks[callback as usize] {
-            if let Err(error) = realm.call(function.value(), element.clone(), args) {
-                report_callback_exception(realm, function.object().expect("registered callback"), error, callback.name());
+            if let Err(error) = realm.call(function.clone(), element.clone(), args) {
+                report_callback_exception(realm, function.as_object().expect("registered callback"), error, callback.name());
             }
+        }
+    }
+
+    pub(crate) fn retain_on_instance(&self, realm: &mut Realm, instance: ObjectId) {
+        realm.define_property(instance, self.instance_key.clone(), Value::Object(self.keepalive), 0);
+    }
+
+    pub(crate) fn clear_from_instance(&self, realm: &mut Realm, instance: ObjectId) {
+        if realm.get_own_property(instance, &self.instance_key).is_some() {
+            realm.define_property(instance, self.instance_key.clone(), Value::Null, 0);
         }
     }
 }
@@ -1142,9 +1157,25 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
         Ok((observed, disable_shadow, callbacks))
     })();
     sstate(|s| s.defining = false);
-    let (observed, disable_shadow, callbacks) = read?;
-    root_value(realm, &ctor);
-    let def = CeDefinition { name: name.clone(), ctor: ctor.clone(), extends: extends.clone(), observed, callbacks, disable_shadow };
+    let (observed, disable_shadow, pending_callbacks) = read?;
+    let callbacks = pending_callbacks.each_ref().map(|callback| callback.as_ref().map(|root| root.value()));
+    // The RAII roots protect reads through user-defined getters. Transfer
+    // them to the registry's traced JS roots before dropping them.
+    let values = std::iter::once(ctor.clone()).chain(callbacks.iter().flatten().cloned()).collect();
+    let keepalive = realm.new_array(values);
+    root_value(realm, &Value::Object(keepalive));
+    drop(pending_callbacks);
+    let instance_key = PropertyKey::Symbol(realm.new_private_symbol(JsStr::new("CustomElement.definition")));
+    let def = CeDefinition {
+        name: name.clone(),
+        ctor: ctor.clone(),
+        extends: extends.clone(),
+        observed,
+        callbacks,
+        keepalive,
+        instance_key,
+        disable_shadow,
+    };
     sstate(|s| {
         s.definitions.insert(name.clone(), std::rc::Rc::new(def));
     });
