@@ -777,8 +777,8 @@ fn ev_init_mouse_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
 pub(crate) fn target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
     match this.v() {
         V::Object(o) => {
-            if let Some(n) = realm.host_data::<NodeRef>(o) {
-                return Some(TargetKey::Node(*n));
+            if let Some(n) = crate::host::node_data(realm, o) {
+                return Some(TargetKey::Node(n));
             }
             if matches!(realm.obj(o).kind, rabbithole_js::ObjectKind::Proxy { .. }) {
                 if let Some(n) = node_of(realm, this) { return Some(TargetKey::Node(n)); }
@@ -855,6 +855,9 @@ fn default_passive(key: TargetKey, ty: &str) -> bool {
 }
 
 fn et_add_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, et_add_event_listener) {
+        return r;
+    }
     let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
@@ -987,6 +990,9 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
 }
 
 fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, et_remove_event_listener) {
+        return r;
+    }
     let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
@@ -998,6 +1004,9 @@ fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> J
 }
 
 fn et_dispatch_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(r) = crate::agent::in_node_realm(realm, &this, args, et_dispatch_event) {
+        return r;
+    }
     let Some(key) = event_target_key(realm, &this) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
@@ -1584,6 +1593,9 @@ fn set_phase_target(realm: &mut Realm, eid: ObjectId, phase: u8, current: Value,
 fn run_inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, eid: ObjectId, ty: &str) -> bool {
     let ev = Value::Object(eid);
     let Some(h) = inline_handler(realm, key, current, ty) else { return false };
+    if crate::agent::multi_realm(realm) && crate::agent::callback_inactive(realm, &h) {
+        return false;
+    }
     // Each listener of a top-level dispatch is a watchdog task of its own.
     realm.begin_task();
     // Window and worker globals use the five-argument onerror callback
@@ -1624,6 +1636,12 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             None => Vec::new(),
         }
     };
+    // Several realms (same-origin frames): listeners of a document that is
+    // no longer fully active, and callbacks of such a realm, do not run.
+    let shared = (!snapshot.is_empty() || !capture) && crate::agent::multi_realm(realm);
+    if shared && !crate::agent::realm_fully_active(realm, realm.current_realm) {
+        return false;
+    }
     // Content-attribute handlers (`onclick="..."`) come first when no IDL
     // handler marker has been registered yet.
     if !capture && !snapshot.iter().any(|l| l.is_handler) {
@@ -1641,6 +1659,9 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             let invoked = run_inline_handler(realm, key, current, eid, ty);
             ran |= invoked;
             if checkpoint && invoked { run_listener_checkpoint(realm); }
+            continue;
+        }
+        if shared && crate::agent::callback_inactive(realm, &l.callback) {
             continue;
         }
         if l.once {

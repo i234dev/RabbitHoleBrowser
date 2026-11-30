@@ -224,6 +224,9 @@ impl GcPacing {
     }
 }
 
+/// See [`Realm::foreign_native`].
+pub type ForeignNativeHook = fn(&mut Realm, &mut dyn FnMut(&mut Realm) -> crate::interop::JsResult<Value>) -> crate::interop::JsResult<Value>;
+
 pub struct Realm {
     pub heap: Heap,
     pub intrinsics: Intrinsics,
@@ -237,7 +240,8 @@ pub struct Realm {
     pub frames: Vec<Frame>,
     roots: Rc<RefCell<RootTable>>,
     pub console_sink: Option<ConsoleSink>,
-    pub template_cache: HashMap<(usize, u32), ObjectId>,
+    /// Template objects by (code, site), with the realm of the code.
+    pub template_cache: HashMap<(usize, u32), (ObjectId, u16)>,
     /// Depth of native calls currently on the Rust stack.
     pub native_depth: usize,
     /// Natives on the Rust stack that are not `gc_safe`: no collection
@@ -337,6 +341,21 @@ pub struct Realm {
     pub post_native: Option<fn(&mut Realm)>,
     /// Host cleanup that runs after a complete microtask checkpoint.
     pub after_job_checkpoint: Option<fn(&mut Realm)>,
+    /// Run after the running realm changed (see [`Realm::switch_realm`]):
+    /// hosts that keep per-realm state (several browsing contexts sharing
+    /// one agent) switch it here. Never called with a single realm.
+    pub on_realm_switch: Option<fn(&mut Realm)>,
+    /// Wraps the call of a native function of another realm than its
+    /// caller's (run with the native's realm running): hosts that keep
+    /// per-realm environments set up the native's around the call.
+    pub foreign_native: Option<ForeignNativeHook>,
+    /// Called when a weak realm (see [`Realm::set_realm_weak`]) was
+    /// collected: its index may be reused by the next realm.
+    pub on_realm_collected: Option<fn(&mut Realm, u16)>,
+    /// Weak realms, by index, with the host roots that live with them.
+    pub(crate) weak_realms: Vec<Option<Vec<ObjectId>>>,
+    /// Indices of collected realms, reused by [`Realm::create_realm`].
+    pub(crate) free_realms: Vec<u16>,
     /// The running realm (ECMAScript Realm Record) among those sharing
     /// this agent and heap: its intrinsics, global object and global
     /// lexical bindings are the fields above; the others wait in
@@ -577,6 +596,11 @@ impl Realm {
             regexp_last: None,
             post_native: None,
             after_job_checkpoint: None,
+            on_realm_switch: None,
+            foreign_native: None,
+            on_realm_collected: None,
+            weak_realms: Vec::new(),
+            free_realms: Vec::new(),
             current_realm: 0,
             entry_realm: 0,
             realms: Vec::new(),
@@ -1034,7 +1058,9 @@ impl Realm {
         }
         tmp.extend(self.new_target_stack.iter().cloned());
         tmp.extend(self.unhandled_rejections.iter().cloned());
-        roots.extend(self.template_cache.values().copied());
+        // (A weak realm's templates live with it, see `prepare_weak_realms`.)
+        let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
+        roots.extend(self.template_cache.values().filter(|(_, r)| !weak(*r)).map(|(o, _)| *o));
         self.modules.trace(&mut tmp);
         if let Some(c) = self.current_callee {
             roots.push(c);
@@ -1048,7 +1074,9 @@ impl Realm {
     pub fn gc(&mut self) -> usize {
         let t0 = std::time::Instant::now();
         self.heap.finish_cycle();
+        self.reap_realms();
         let roots = self.gc_roots();
+        self.prepare_weak_realms();
         if crate::gcstats::enabled() {
             crate::gcstats::record_phase(0, t0.elapsed());
         }
@@ -1056,6 +1084,7 @@ impl Realm {
         if crate::gcstats::enabled() {
             crate::gcstats::record_pause(t0.elapsed(), false);
         }
+        self.reap_realms();
         self.gc_cycle_done(t0);
         freed
     }
@@ -1105,7 +1134,9 @@ impl Realm {
         let mut budget = budget;
         let stats = crate::gcstats::enabled();
         if self.heap.phase() == crate::heap::GcPhase::Idle {
+            self.reap_realms();
             let roots = self.gc_roots();
+            self.prepare_weak_realms();
             self.heap.start_cycle(&roots);
             self.gcx.cycle_start = t0;
             self.gcx.cycle_alloc = self.heap.allocated_total;
@@ -1121,6 +1152,7 @@ impl Realm {
         if self.heap.phase() == crate::heap::GcPhase::Marking {
             let tm = std::time::Instant::now();
             self.heap.mark_step(&mut budget);
+            self.reap_realms();
             if stats {
                 crate::gcstats::record_phase(1, tm.elapsed());
             }
@@ -1204,6 +1236,7 @@ impl Realm {
         if pressure >= 16 {
             let t0 = std::time::Instant::now();
             self.heap.finish_cycle();
+            self.reap_realms();
             if crate::gcstats::enabled() {
                 crate::gcstats::record_pause(t0.elapsed(), false);
             }

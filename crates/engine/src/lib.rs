@@ -1308,6 +1308,8 @@ pub struct Engine {
     pub loader: Loader,
     /// Run page scripts (JavaScript) when building pages.
     pub scripting: bool,
+    /// Share JavaScript agents for accessible frames in the same page.
+    pub shared_frame_agents: bool,
     /// Echo `console.*` output and script errors to stderr.
     pub console_to_stderr: bool,
     /// Origin-scoped `localStorage` shared by all pages (and by engines on
@@ -1406,10 +1408,22 @@ pub struct Page {
     pub frame_origin: Option<String>,
     /// The hosting sandbox disables scripting for this page.
     pub(crate) frame_scripts_disabled: bool,
+    /// The hosting sandbox prevents sharing the creator's origin.
+    pub(crate) frame_origin_sandboxed: bool,
     /// Documents of this page's `<iframe>` elements.
     pub frames: frames::Frames,
     /// Running CSS transitions and animations.
     pub anim: animations::AnimationState,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        // Same-origin frames share an agent: other realms may still hold
+        // this document's nodes. Its realm keeps the document for them.
+        if let Some(host) = self.script.host.as_mut().filter(|h| h.shares_agent()) {
+            host.retire_document(std::mem::replace(&mut self.doc, Document::new()));
+        }
+    }
 }
 
 impl Default for Engine {
@@ -1429,6 +1443,7 @@ impl Engine {
             fonts,
             loader: Loader::new(),
             scripting: true,
+            shared_frame_agents: std::env::var("RABBITHOLE_SHARED_REALMS").as_deref() == Ok("1"),
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
@@ -1452,6 +1467,7 @@ impl Engine {
             fonts,
             loader: Loader::new(),
             scripting: true,
+            shared_frame_agents: std::env::var("RABBITHOLE_SHARED_REALMS").as_deref() == Ok("1"),
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
@@ -1769,6 +1785,7 @@ impl Engine {
             frame_depth: frame.as_ref().map(|f| f.depth).unwrap_or(0),
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
+            frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
             frame_origin: frame.and_then(|f| f.origin),
             frames: frames::Frames::default(),
             anim: animations::AnimationState::default(),

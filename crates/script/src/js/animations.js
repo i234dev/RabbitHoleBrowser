@@ -512,7 +512,7 @@
   }
   function checkTarget(t) {
     if (t === undefined || t === null) return null;
-    if (!(t instanceof g.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    if (N.nodeKind(t) !== 1 && !(t instanceof g.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
     return t;
   }
   function checkComposite(v, type) {

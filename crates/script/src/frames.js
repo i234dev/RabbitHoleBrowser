@@ -7,8 +7,12 @@
   'use strict';
   if (typeof bridgeNamespace !== 'string' || !bridgeNamespace) throw new TypeError('Missing frame bridge namespace');
   const SELF = info(-1, 'self', 0);
+  const shareWindows = info(SELF, 'sharedEnabled', 0);
   const ids = new WeakMap();
   const proxies = new Map();
+  const removeProxy = shareWindows ? new FinalizationRegistry(id => {
+    if (proxies.get(id)?.deref() === undefined) proxies.delete(id);
+  }) : null;
   // Structured cloning creates own data properties; its internal buffers
   // and destination objects must not invoke inherited setters.
   const defineData = Object.defineProperty;
@@ -23,6 +27,7 @@
     'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
     'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent', 'escape', 'unescape', 'NaN', 'Infinity', 'undefined',
     'Iterator']);
+  const objectToString = Object.prototype.toString;
   const sameOrigin = (id) => info(id, 'document', 0) !== null;
 
   function cloneError(what) {
@@ -172,11 +177,32 @@
     return list;
   }
 
+  // postMessage to frame `id` from this realm (through the engine: the
+  // message is cloned into the target realm, ports are bridged).
+  function postToFrame(id, message, targetOrigin, transfer) {
+    const origin = targetOriginOf(targetOrigin);
+    const options = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin : undefined;
+    const list = windowMessageTransfer(options, transfer);
+    const packet = pack(message, list);
+    post(id, JSON.stringify({ t: 'msg', d: packet.d, ports: packet.ports.map(port => bridgePort(port, id)) }), origin);
+  }
+
   function windowFor(id) {
     if (id === undefined || id === null || id < 0) return null;
     if (id === SELF) return globalThis;
-    let p = proxies.get(id);
+    const ref = proxies.get(id);
+    let p = shareWindows ? ref?.deref() : ref;
     if (p) return p;
+    // Keep the proxy stable as the active document changes. The currently
+    // shared window is available only while its origin is accessible.
+    let lastShared = shareWindows ? info(id, 'shared', 0) || undefined : undefined;
+    function sharedWindow() {
+      if (!shareWindows) return undefined;
+      const current = info(id, 'shared', 0);
+      if (current) lastShared = current;
+      else if (!info(id, 'closed', 0)) lastShared = undefined;
+      return lastShared;
+    }
     const location = {
       get href() {
         if (!sameOrigin(id)) throw new DOMException('Cannot read a cross-origin Location', 'SecurityError');
@@ -227,20 +253,13 @@
       Object.defineProperty(location, key, descriptor);
     }
     const target = {
-      postMessage(message, targetOrigin, transfer) {
-        const origin = targetOriginOf(targetOrigin);
-        const options = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin : undefined;
-        const list = windowMessageTransfer(options, transfer);
-        const packet = pack(message, list);
-        post(id, JSON.stringify({ t: 'msg', d: packet.d, ports: packet.ports.map(port => bridgePort(port, id)) }), origin);
-      },
+      postMessage(message, targetOrigin, transfer) { postToFrame(id, message, targetOrigin, transfer); },
       focus() {}, blur() {}, close() {},
-      get screenX() { return sameOrigin(id) ? foreignValue(id, 'screenX') : 0; },
-      get screenY() { return sameOrigin(id) ? foreignValue(id, 'screenY') : 0; },
-      // The frame's window lives in another realm: listeners registered
-      // from here are accepted (scripts must not throw) but not delivered.
-      addEventListener() {}, removeEventListener() {},
-      dispatchEvent() { return true; },
+      get screenX() { const live = sharedWindow(); return live ? live.screenX : sameOrigin(id) ? foreignValue(id, 'screenX') : 0; },
+      get screenY() { const live = sharedWindow(); return live ? live.screenY : sameOrigin(id) ? foreignValue(id, 'screenY') : 0; },
+      addEventListener(...args) { return sharedWindow()?.addEventListener(...args); },
+      removeEventListener(...args) { return sharedWindow()?.removeEventListener(...args); },
+      dispatchEvent(event) { return sharedWindow()?.dispatchEvent(event) ?? true; },
       get window() { return p; },
       get self() { return p; },
       get frames() { return p; },
@@ -252,7 +271,7 @@
       get location() { return location; },
       get document() { return info(id, 'document', 0); },
       // Same-origin frames: style queries of the frame's document.
-      getComputedStyle(el, pseudo) { return g.getComputedStyle(el, pseudo); },
+      getComputedStyle(el, pseudo) { return (sharedWindow() || g).getComputedStyle(el, pseudo); },
       // Same-origin frames: the frame document's selection.
       getSelection() { const d = info(id, 'document', 0); return d ? d.getSelection() : null; },
       set location(v) { info(id, 'navigate', String(v)); },
@@ -265,6 +284,12 @@
         if (typeof key === 'string' && key !== '' && String(Number(key) >>> 0) === key) {
           const child = info(id, 'child', Number(key));
           return child < 0 ? undefined : windowFor(child);
+        }
+        if (Object.prototype.hasOwnProperty.call(t, key)) return t[key];
+        const shared = sharedWindow();
+        if (shared) {
+          if (key === 'globalThis') return p;
+          return Reflect.get(shared, key, shared);
         }
         // A same-origin frame's window is a Window: this realm's interface
         // stands in for the frame's (see below), so code that checks
@@ -307,14 +332,20 @@
         return undefined;
       },
       getPrototypeOf(t) {
+        const shared = sharedWindow();
+        if (shared) return Object.getPrototypeOf(shared);
         return typeof g.Window === 'function' && sameOrigin(id) ? g.Window.prototype : Object.getPrototypeOf(t);
       },
       has(t, key) {
         if (key in t) return true;
+        const shared = sharedWindow();
+        if (shared) return key in shared;
         return typeof key === 'string' && sameOrigin(id) && !!info(id, 'has', key);
       },
       set(t, key, v) {
         if (key === 'location') { info(id, 'navigate', String(v)); return true; }
+        const shared = sharedWindow();
+        if (shared && !info(id, 'closed', 0)) return Reflect.set(shared, key, v, shared);
         if (!sameOrigin(id)) throw new DOMException('Cannot write a cross-origin Window property', 'SecurityError');
         if (typeof key !== 'string') return false;
         // Primitives cross into the frame's realm, where its setters run.
@@ -329,7 +360,10 @@
       },
     });
     ids.set(p, id);
-    proxies.set(id, p);
+    if (removeProxy) {
+      proxies.set(id, new WeakRef(p));
+      removeProxy.register(p, id);
+    } else proxies.set(id, p);
     return p;
   }
 
@@ -467,6 +501,11 @@
   // structuredClone with the same algorithm as postMessage.
   Object.defineProperty(g, 'structuredClone', {
     value: function structuredClone(value, options = {}) {
+      // Called on another window of this agent (a same-origin frame's):
+      // the clone belongs to that window's realm.
+      if (this !== undefined && this !== null && this !== g && objectToString.call(this) === '[object Window]' && typeof this.structuredClone === 'function') {
+        return Reflect.apply(this.structuredClone, this, arguments);
+      }
       const packet = pack(value, options == null ? undefined : options.transfer);
       return deserialize(packet.d, packet.ports);
     },
@@ -519,6 +558,6 @@
     g.dispatchEvent(ev);
   }
 
-  return { serialize, deserialize, windowFor, deliver, foreignGet, foreignSet, foreignHas, foreignCall, foreignHistory, foreignDispatch, eventInit,
+  return { serialize, deserialize, windowFor, deliver, postToFrame, foreignGet, foreignSet, foreignHas, foreignCall, foreignHistory, foreignDispatch, eventInit,
     registerWindow(proxy) { ids.set(proxy, -1); } };
 })

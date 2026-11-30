@@ -69,6 +69,10 @@ pub struct ShadowState {
     pub signal_slots: Vec<NodeRef>,
     /// DOM "element definition is running".
     pub defining: bool,
+    /// Custom elements defined in another realm's registry and adopted into
+    /// one of this realm's documents (same-origin frames): an element keeps
+    /// its definition.
+    pub foreign_defs: HashMap<NodeRef, std::rc::Rc<CeDefinition>>,
 }
 
 fn sstate<R>(f: impl FnOnce(&mut ShadowState) -> R) -> R {
@@ -101,6 +105,9 @@ fn definition_at(doc: &Document, n: NodeId) -> Option<std::rc::Rc<CeDefinition>>
     let tag = &element.tag;
     let is = doc.custom_element_is(n);
     sstate(|s| {
+        if let Some(d) = s.foreign_defs.get(&n) {
+            return Some(d.clone());
+        }
         if let Some(d) = s.definitions.get(tag) {
             if d.extends.is_none() {
                 return Some(d.clone());
@@ -118,7 +125,19 @@ fn definition_at(doc: &Document, n: NodeId) -> Option<std::rc::Rc<CeDefinition>>
 }
 
 pub(crate) fn any_definitions() -> bool {
-    sstate(|s| !s.definitions.is_empty())
+    sstate(|s| !s.definitions.is_empty() || !s.foreign_defs.is_empty())
+}
+
+/// The definition of custom element `n` in a realm's shadow state: its
+/// own (adopted from another realm), else its registry's by name.
+pub(crate) fn definition_in(s: &ShadowState, n: NodeRef, tag: &str, is: Option<&str>) -> Option<std::rc::Rc<CeDefinition>> {
+    if let Some(d) = s.foreign_defs.get(&n) {
+        return Some(d.clone());
+    }
+    match s.definitions.get(tag) {
+        Some(d) if d.extends.is_none() => Some(d.clone()),
+        _ => is.and_then(|is| s.definitions.get(is)).filter(|d| d.extends.as_deref() == Some(tag)).cloned(),
+    }
 }
 
 pub(crate) fn parser_constructs_element(doc: &Document, n: NodeId) -> bool {
