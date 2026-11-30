@@ -622,57 +622,78 @@ fn d_design_mode_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 }
 
 fn d_element_from_point(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let d = this_doc(realm, &this)?;
-    if d != 0 {
-        return Ok(Value::Null);
-    }
-    if args.len() < 2 {
-        return Err(realm.throw_type_error(&format!("Failed to execute 'elementFromPoint' on 'Document': 2 arguments required, but only {} present.", args.len())));
-    }
-    let x = realm.to_number(arg(args, 0))?;
-    let y = realm.to_number(arg(args, 1))?;
-    // Points outside the viewport hit nothing.
-    let (vw, vh) = with_env(|env| env.viewport());
-    if x < 0.0 || y < 0.0 || x > vw as f64 || y > vh as f64 {
-        return Ok(Value::Null);
-    }
-    let (x, y) = (x as f32, y as f32);
-    // Shadow content is retargeted to its host for the document.
-    let best = hit_test(x, y).map(|n| with_doc(0, |doc| crate::shadow::retarget(doc, n, Document::ROOT)));
-    Ok(wrap_opt(realm, 0, best.or_else(|| with_doc(0, |doc| doc.body()))))
-}
-
-/// The topmost rendered element at the viewport point (x, y), shadow
-/// trees included: the engine's paint-order hit test, or the deepest
-/// element whose border box contains the point.
-pub(crate) fn hit_test(x: f32, y: f32) -> Option<NodeId> {
-    if let Some(hits) = with_env(|env| {
-        env.ensure_layout();
-        env.elements_from_point(x, y)
-    }) {
-        return hits.first().copied();
-    }
-    let (sx, sy) = with_env(|env| env.scroll());
-    let (px, py) = (x + sx, y + sy);
-    // Deepest element whose rect contains the point (tree order, last wins).
-    let candidates: Vec<NodeId> = with_doc(0, |doc| doc.shadow_including_descendants(Document::ROOT).into_iter().filter(|&n| doc.element(n).map(|e| !e.tag.starts_with('#')).unwrap_or(false)).collect());
-    let mut best: Option<NodeId> = None;
-    with_env(|env| {
-        env.ensure_layout();
-        for n in candidates {
-            if let Some(r) = env.node_rect(n) {
-                if r.contains(px, py) {
-                    best = Some(n);
-                }
-            }
-        }
-    });
-    best
+    let doc = this_doc(realm, &this)?;
+    elements_at_point(realm, NodeRef { doc, node: Document::ROOT }, args, false)
 }
 
 fn d_elements_from_point(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let v = d_element_from_point(realm, this, args)?;
-    Ok(realm.new_array_value(if v.is_null() { vec![] } else { vec![v] }))
+    let doc = this_doc(realm, &this)?;
+    elements_at_point(realm, NodeRef { doc, node: Document::ROOT }, args, true)
+}
+
+/// Both DocumentOrShadowRoot queries use the same paint-order hit list,
+/// retargeted against the receiving document or shadow root.
+pub(crate) fn elements_at_point(realm: &mut Realm, context: NodeRef, args: &[Value], multiple: bool) -> JsResult<Value> {
+    let method = if multiple { "elementsFromPoint" } else { "elementFromPoint" };
+    let interface = if context.node == Document::ROOT { "Document" } else { "ShadowRoot" };
+    let count = args.len();
+    if count < 2 {
+        return Err(realm.throw_type_error(&format!("Failed to execute '{method}' on '{interface}': 2 arguments required, but only {count} present.")));
+    }
+    let coordinate = |realm: &mut Realm, value| {
+        let value = realm.to_number(value)?;
+        if !value.is_finite() {
+            return Err(realm.throw_type_error(&format!("Failed to execute '{method}' on '{interface}': The provided double value is non-finite.")));
+        }
+        Ok(value)
+    };
+    let x = coordinate(realm, arg(args, 0))?;
+    let y = coordinate(realm, arg(args, 1))?;
+    let (vw, vh) = with_env(|env| env.viewport());
+    let mut targets = Vec::new();
+    if context.doc == 0 && x >= 0.0 && y >= 0.0 && x <= vw as f64 && y <= vh as f64 {
+        let hits = hit_test_all(x as f32, y as f32);
+        targets = with_doc(0, |doc| {
+            let mut targets = Vec::new();
+            for node in hits {
+                let target = crate::shadow::retarget(doc, node, context.node);
+                if doc.element(target).is_some_and(|element| !element.tag.starts_with('#')) && !targets.contains(&target) {
+                    targets.push(target);
+                    if !multiple {
+                        return targets;
+                    }
+                }
+            }
+            if let Some(root) = doc.child_elements(Document::ROOT).next() {
+                if !targets.contains(&root) {
+                    targets.push(root);
+                }
+            }
+            targets
+        });
+    }
+    if multiple {
+        let values = targets.into_iter().map(|node| wrap_main(realm, node)).collect();
+        Ok(realm.new_array_value(values))
+    } else {
+        Ok(wrap_opt(realm, context.doc, targets.first().copied()))
+    }
+}
+
+fn hit_test_all(x: f32, y: f32) -> Vec<NodeId> {
+    if let Some(hits) = with_env(|env| env.elements_from_point(x, y)) {
+        return hits;
+    }
+    // Embedders without a paint-order hit test use reverse tree order
+    // and still include every element whose box contains the point.
+    let candidates: Vec<NodeId> = with_doc(0, |doc| doc.shadow_including_descendants(Document::ROOT).into_iter()
+        .filter(|&node| doc.element(node).is_some_and(|element| !element.tag.starts_with('#')) && !doc.is_inert(node)).collect());
+    with_env(|env| {
+        env.ensure_layout();
+        let (sx, sy) = env.scroll();
+        candidates.into_iter().rev()
+            .filter(|&node| env.node_rect(node).is_some_and(|rect| rect.contains(x + sx, y + sy))).collect()
+    })
 }
 
 /// `document.write(...)` (HTML §8.4.3): markup goes to the document's

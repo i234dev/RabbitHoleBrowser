@@ -2765,7 +2765,22 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                             return;
                         }
                         if !f.inert {
-                            self.record_hit(f.rect, f.node);
+                            let mut node = f.node;
+                            let doc = self.ctx.doc;
+                            if *src != crate::tree::NO_SRC && !doc.shadow_roots.is_empty() {
+                                if let Some(parent) = doc.parent(*src as NodeId) {
+                                    // Flattening a slot omits its box, but
+                                    // a hit on fallback text targets its
+                                    // parent slot. Direct shadow-root text
+                                    // targets the host.
+                                    node = match doc.tag(parent) {
+                                        Some("slot") => Some(parent),
+                                        Some("#shadow-root") => doc.shadow_host(parent).or(node),
+                                        _ => node,
+                                    };
+                                }
+                            }
+                            self.record_hit(f.rect, node);
                         }
                         if !self.visible(&f.rect) {
                             return;

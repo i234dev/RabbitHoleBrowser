@@ -1010,26 +1010,13 @@ fn sr_style_sheets(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
 }
 
 fn sr_element_from_point(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let r = this_root(realm, &this)?;
-    if r.doc != 0 {
-        return Ok(Value::Null);
-    }
-    let x = realm.to_number(arg(args, 0))? as f32;
-    let y = realm.to_number(arg(args, 1))? as f32;
-    match crate::document::hit_test(x, y) {
-        Some(h) => {
-            let t = with_doc(0, |doc| retarget(doc, h, r.node));
-            let inside = with_doc(0, |doc| doc.tree_root(t) == r.node);
-            Ok(if inside { wrap_main(realm, t) } else { Value::Null })
-        }
-        None => Ok(Value::Null),
-    }
+    let root = this_root(realm, &this)?;
+    crate::document::elements_at_point(realm, root, args, false)
 }
 
 fn sr_elements_from_point(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let v = sr_element_from_point(realm, this, args)?;
-    let list = if v.is_null() { vec![] } else { vec![v] };
-    Ok(realm.new_array_value(list))
+    let root = this_root(realm, &this)?;
+    crate::document::elements_at_point(realm, root, args, true)
 }
 
 fn sr_null(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
