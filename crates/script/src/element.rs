@@ -1258,7 +1258,9 @@ fn layout_offset_parent(node: NodeId) -> Option<NodeId> {
     }
     let positioned = me.position != Position::Static;
     while let Some(p) = cur {
-        let (tag, next) = with_doc(0, |doc| (doc.tag(p).map(|t| t.to_ascii_lowercase()), doc.flat_parent(p)));
+        let (tag, next, top_layer_boundary) = with_doc(0, |doc| {
+            (doc.tag(p).map(|t| t.to_ascii_lowercase()), doc.flat_parent(p), fixed && doc.top_layer.contains(&p))
+        });
         let Some(tag) = tag else {
             cur = next;
             continue;
@@ -1266,6 +1268,9 @@ fn layout_offset_parent(node: NodeId) -> Option<NodeId> {
         if fixed {
             if style(p).is_some_and(|s| s.establishes_fixed_containing_block()) {
                 return Some(p);
+            }
+            if top_layer_boundary {
+                return None;
             }
         } else if tag == "body" || style(p).is_some_and(|s| s.position != Position::Static || s.has_transform())
             || (!positioned && matches!(tag.as_str(), "td" | "th" | "table"))
