@@ -230,6 +230,8 @@ impl ChildFrame {
 #[derive(Default)]
 pub struct Frames {
     pub children: Vec<ChildFrame>,
+    parser_frontier: Option<Box<ParserFrameFrontier>>,
+    lazy_history_base: Option<Box<Url>>,
     /// The frame elements of the document and their sources, as last
     /// found by [`Engine::sync_frames`] (see [`FrameScan`]).
     scan: Option<FrameScan>,
@@ -243,15 +245,52 @@ struct FrameScan {
     doc: rabbithole_dom::DocumentWeak,
     epoch: u64,
     base: Url,
+    uses_fallback_base: bool,
     fallback_base: Url,
     scripting: bool,
     nodes: Vec<NodeId>,
     sources: Vec<FrameSource>,
 }
 
+/// Before the parser's next blocking script, initial lazy navigations
+/// beyond that script have no insertion-time request yet.
+struct ParserFrameFrontier {
+    doc: rabbithole_dom::DocumentWeak,
+    original_nodes: usize,
+    next_script: NodeId,
+    first_waiting: Option<NodeId>,
+}
+
 impl Frames {
     pub fn get(&self, node: NodeId) -> Option<&ChildFrame> {
         self.children.iter().find(|f| f.node == node)
+    }
+
+    pub(crate) fn begin_parser_lazy_frames(&mut self, doc: &Document, next_script: NodeId) {
+        self.parser_frontier = Some(Box::new(ParserFrameFrontier {
+            doc: doc.weak_identity(),
+            original_nodes: doc.node_count(),
+            next_script,
+            first_waiting: None,
+        }));
+    }
+
+    pub(crate) fn advance_parser_lazy_frames(&mut self, next_script: Option<NodeId>) -> bool {
+        let Some(frontier) = self.parser_frontier.as_mut() else { return false };
+        let cutoff = next_script.unwrap_or(frontier.original_nodes);
+        let crossed_frame = frontier.first_waiting.is_some_and(|node| node < cutoff);
+        frontier.next_script = cutoff;
+        if next_script.is_none() {
+            self.parser_frontier = None;
+        }
+        crossed_frame
+    }
+
+    pub(crate) fn set_lazy_history_base(&mut self, base: Url) {
+        if self.lazy_history_base.as_deref() != Some(&base) {
+            self.lazy_history_base = Some(Box::new(base));
+            self.scan = None;
+        }
     }
 }
 
@@ -643,7 +682,7 @@ impl Page {
 
 impl Engine {
     pub(crate) fn resume_visible_lazy_frames(&self, page: &mut Page) {
-        if page.frames.children.iter().any(|c| c.lazy_load && c.needs_load() && page.lazy_frame_near_viewport(c.node)) {
+        if page.frames.children.iter().any(|c| c.lazy_navigation.is_some() && c.needs_load() && page.lazy_frame_near_viewport(c.node)) {
             self.sync_frames(page);
         }
     }
@@ -675,6 +714,9 @@ impl Engine {
     }
 
     pub(crate) fn sync_frames(&self, page: &mut Page) {
+        if page.frames.parser_frontier.as_ref().is_some_and(|frontier| !frontier.doc.is_for(&page.doc)) {
+            page.frames.parser_frontier = None;
+        }
         let epoch = page.doc.epoch();
         let fallback = frame_fallback_base(page);
         let fresh = page.frames.scan.as_ref().is_some_and(|s| s.epoch == epoch && s.scripting == self.scripting && s.doc.is_for(&page.doc) && &s.fallback_base == fallback);
@@ -695,17 +737,29 @@ impl Engine {
                     .take(MAX_FRAMES_PER_PAGE)
                     .collect()
             };
-            let base = if nodes.is_empty() { fallback.clone() } else { frame_document_base(page) };
-            let sources = nodes.iter().map(|&n| frame_source(&page.doc, n, &base)).collect();
-            page.frames.scan = Some(FrameScan { doc: page.doc.weak_identity(), epoch, base, fallback_base: fallback.clone(), scripting: self.scripting, nodes, sources });
+            let explicit_base = if nodes.is_empty() { None } else { frame_explicit_base(page) };
+            let uses_fallback_base = explicit_base.is_none();
+            let base = explicit_base.unwrap_or_else(|| fallback.clone());
+            let lazy_base = if uses_fallback_base {
+                page.frames.lazy_history_base.as_deref().unwrap_or(&base)
+            } else {
+                &base
+            };
+            let sources = nodes.iter().map(|&node| {
+                let source_base = if frame_has_lazy_loading(&page.doc, node) { lazy_base } else { &base };
+                frame_source(&page.doc, node, source_base)
+            }).collect();
+            page.frames.scan = Some(FrameScan { doc: page.doc.weak_identity(), epoch, base, uses_fallback_base, fallback_base: fallback.clone(), scripting: self.scripting, nodes, sources });
         }
         let repeated_srcdoc = std::mem::take(&mut page.doc.pending_srcdoc);
         let changed_src = std::mem::take(&mut page.doc.pending_iframe_src);
         let scan = page.frames.scan.as_ref().expect("frame scan");
         if scan.nodes.is_empty() && page.frames.children.is_empty() {
+            page.frames.parser_frontier = None;
             return;
         }
         let base = scan.base.clone();
+        let lazy_base = if scan.uses_fallback_base { page.frames.lazy_history_base.as_deref().cloned() } else { None };
         let iframes = scan.nodes.clone();
         let sources = scan.sources.clone();
         let mut reg = self.frames.borrow_mut();
@@ -782,13 +836,18 @@ impl Engine {
         for node in blank {
             self.create_blank_frame(page, node);
         }
+        let mut first_waiting: Option<NodeId> = None;
         for i in 0..page.frames.children.len() {
             let node = page.frames.children[i].node;
             let size = page.frame_content_rect(node).map(|r| (r.w.max(0.0), r.h.max(0.0)));
             let lazy = page.frames.children[i].needs_load() && self.scripting && !page.frame_scripts_disabled
-                && page.doc.is_element(node, "iframe")
-                && page.doc.attr(node, "loading").is_some_and(|v| v.eq_ignore_ascii_case("lazy"));
-            let defer = lazy && !page.lazy_frame_near_viewport(node);
+                && frame_has_lazy_loading(&page.doc, node);
+            let waits_for_parser = lazy && page.frames.children[i].lazy_navigation.is_none()
+                && page.frames.parser_frontier.as_ref().is_some_and(|frontier| {
+                    node > frontier.next_script && node < frontier.original_nodes
+                        && !changed_src.contains(&node) && !repeated_srcdoc.contains(&node)
+                });
+            let defer = lazy && (waits_for_parser || !page.lazy_frame_near_viewport(node));
             let c = &mut page.frames.children[i];
             // Scripts of this document changed the frame's document.
             if let Some(p) = c.page.as_mut() {
@@ -814,10 +873,12 @@ impl Engine {
             if c.needs_load() {
                 c.lazy_load |= lazy;
                 let referrer_policy = page.doc.attr(node, "referrerpolicy").and_then(ReferrerPolicy::parse).unwrap_or(page.referrer_policy);
-                if lazy && c.lazy_navigation.is_none() {
+                if waits_for_parser {
+                    first_waiting = Some(first_waiting.map_or(node, |first| first.min(node)));
+                } else if lazy && c.lazy_navigation.is_none() {
                     c.lazy_navigation = Some(LazyFrameNavigation {
                         src: page.doc.attr(node, "src").map(str::to_owned),
-                        base: base.clone(),
+                        base: lazy_base.as_ref().unwrap_or(&base).clone(),
                         referrer_policy,
                     });
                 }
@@ -881,6 +942,11 @@ impl Engine {
                 c.pending = Some(rx);
                 c.pending_since = Some(std::time::Instant::now());
             }
+        }
+        if first_waiting.is_none() {
+            page.frames.parser_frontier = None;
+        } else if let Some(frontier) = page.frames.parser_frontier.as_mut() {
+            frontier.first_waiting = first_waiting;
         }
         self.paint_frames(page);
     }
@@ -1332,17 +1398,28 @@ impl Engine {
     /// request it supersedes, or before a later `src` change overtakes it.
     pub(crate) fn replace_pending_frame_navigation(&self, page: &mut Page, id: u64, url: &Url) -> bool {
         if url.scheme == "javascript" { return false; }
-        let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) else { return false };
+        let Some(i) = page.frames.children.iter().position(|c| c.id == id) else { return false };
+        let c = &page.frames.children[i];
+        let node = c.node;
         if c.pending.is_none() && !(c.lazy_load && c.stale) {
-            let blank_lazy_frame = c.source == FrameSource::Blank
-                && page.doc.is_element(c.node, "iframe")
-                && page.doc.attr(c.node, "loading").is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
+            let blank_lazy_frame = c.source == FrameSource::Blank && frame_has_lazy_loading(&page.doc, node);
             if !blank_lazy_frame {
                 return false;
             }
         }
-        c.replaced_load = true;
-        let node = c.node;
+        if c.lazy_load && c.stale && c.lazy_navigation.is_none() {
+            // An explicit navigation can reach a placeholder while the
+            // parser is still before its source. Preserve that source's
+            // identity so a later base change cannot reinstate it.
+            let base = frame_explicit_base(page).unwrap_or_else(|| {
+                page.frames.lazy_history_base.as_deref().unwrap_or_else(|| frame_fallback_base(page)).clone()
+            });
+            let referrer_policy = page.doc.attr(node, "referrerpolicy").and_then(ReferrerPolicy::parse).unwrap_or(page.referrer_policy);
+            page.frames.children[i].lazy_navigation = Some(LazyFrameNavigation {
+                src: page.doc.attr(node, "src").map(str::to_owned), base, referrer_policy,
+            });
+        }
+        page.frames.children[i].replaced_load = true;
         self.navigate_frame_node(page, node, url.clone());
         true
     }
@@ -1720,6 +1797,10 @@ fn frame_fallback_base(page: &Page) -> &Url {
 }
 
 fn frame_document_base(page: &Page) -> Url {
+    frame_explicit_base(page).unwrap_or_else(|| frame_fallback_base(page).clone())
+}
+
+fn frame_explicit_base(page: &Page) -> Option<Url> {
     let fallback = frame_fallback_base(page);
     let base = page.doc.head().and_then(|head| {
         page.doc.children(head).find(|&node| page.doc.is_element(node, "base") && page.doc.attr(node, "href").is_some())
@@ -1727,7 +1808,10 @@ fn frame_document_base(page: &Page) -> Url {
     base.and_then(|node| page.doc.attr(node, "href"))
         .and_then(|href| fallback.join(href.trim()))
         .filter(|url| !matches!(url.scheme.as_str(), "data" | "javascript"))
-        .unwrap_or_else(|| fallback.clone())
+}
+
+fn frame_has_lazy_loading(doc: &Document, node: NodeId) -> bool {
+    doc.is_element(node, "iframe") && doc.attr(node, "loading").is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
 }
 
 fn frame_source(doc: &Document, node: NodeId, base: &Url) -> FrameSource {

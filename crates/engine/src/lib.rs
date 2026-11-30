@@ -156,6 +156,13 @@ pub struct ScriptSource {
 }
 
 impl ScriptSource {
+    fn runs_during_parse(&self) -> bool {
+        !self.is_module && match &self.url {
+            Some(_) => !self.defer && !self.is_async,
+            None => !self.source.trim().is_empty(),
+        }
+    }
+
     fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
         self.fetched = true;
         match result {
@@ -1830,6 +1837,11 @@ impl Engine {
         }
         page.script.dialog_policy = self.dialog_policy.clone();
         page.sheet_signature = stylesheet_signature(&page.doc);
+        if self.scripting && !page.frame_scripts_disabled {
+            if let Some(script) = page.scripts.iter().find(|script| script.runs_during_parse()) {
+                page.frames.begin_parser_lazy_frames(&page.doc, script.node);
+            }
+        }
         self.restyle(&mut page);
         page
     }
