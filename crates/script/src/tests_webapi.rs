@@ -579,6 +579,31 @@ fn aria_element_references_reflect_scope_identity_and_attribute_reactions() {
 }
 
 #[test]
+fn parsed_fragment_upgrades_observe_all_siblings_before_reacting() {
+    let out = result_of("<main id=host></main>", r#"
+        const trace = [];
+        class XFragment extends HTMLElement {
+            constructor() {
+                super();
+                trace.push(`construct:${this.isConnected}:${this.nextSibling.localName}:${this.childNodes.length}`);
+            }
+            connectedCallback() { trace.push('connect'); }
+            disconnectedCallback() { trace.push('disconnect'); }
+        }
+        customElements.define('x-fragment-test', XFragment);
+        const host = document.getElementById('host');
+        host.insertAdjacentHTML('beforeend', '<x-fragment-test><em></em></x-fragment-test><b></b>');
+        host.firstElementChild.outerHTML = '<x-fragment-test><em></em></x-fragment-test><u></u>';
+        host.firstElementChild.outerHTML = '';
+        const range = document.createRange();
+        range.selectNodeContents(host);
+        const fragment = range.createContextualFragment('<x-fragment-test></x-fragment-test><b></b>');
+        console.log(fragment.firstChild instanceof XFragment, trace.join(','));
+    "#);
+    assert_eq!(out, ["true construct:true:b:1,connect,disconnect,construct:true:u:1,connect,disconnect,construct:false:b:0"]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",

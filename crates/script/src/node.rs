@@ -1137,13 +1137,7 @@ fn scripting_doc(doc: u32) -> bool {
 }
 
 /// Nodes produced by parsing `html` in the context of `ctx`, imported into
-/// the document of `ctx` (detached, in order).
-pub(crate) fn parse_html_into(ctx: NodeRef, html: &str) -> Vec<NodeRef> {
-    try_parse_html_into(ctx, html).unwrap_or_default()
-}
-
-/// [`parse_html_into`]; `Err` for markup that is not well-formed XML in an
-/// XML document.
+/// the document of `ctx` (detached, in order). Invalid XML produces an error.
 pub(crate) fn try_parse_html_into(ctx: NodeRef, html: &str) -> Result<Vec<NodeRef>, String> {
     let context = tag_of(ctx).filter(|t| t != "#fragment").unwrap_or_else(|| "div".into());
     let (frag, frag_body) = parse_fragment_for(ctx, &context, html)?;
