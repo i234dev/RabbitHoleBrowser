@@ -163,6 +163,7 @@ pub struct ChildFrame {
 #[derive(Default)]
 pub struct Frames {
     pub children: Vec<ChildFrame>,
+    retired_documents: HashMap<u64, (String, Document)>,
     /// The frame elements of the document and their sources, as last
     /// found by [`Engine::sync_frames`] (see [`FrameScan`]).
     scan: Option<FrameScan>,
@@ -184,6 +185,23 @@ struct FrameScan {
 impl Frames {
     pub fn get(&self, node: NodeId) -> Option<&ChildFrame> {
         self.children.iter().find(|f| f.node == node)
+    }
+
+    fn retire_document(&mut self, page: Page) {
+        let origin = page_origin(&page);
+        self.retired_documents.insert(page.frame_id, (origin, page.doc));
+        self.retired_documents.extend(page.frames.retired_documents);
+        for child in page.frames.children.into_iter().filter_map(|frame| frame.page) {
+            self.retire_document(*child);
+        }
+    }
+
+    pub(crate) fn retired_document(&mut self, id: u64, origin: &str) -> Option<&mut Document> {
+        if let Some((owner, doc)) = self.retired_documents.get_mut(&id) {
+            return (owner == origin).then_some(doc);
+        }
+        self.children.iter_mut().filter_map(|c| c.page.as_mut())
+            .find_map(|p| p.frames.retired_document(id, origin))
     }
 }
 
@@ -318,6 +336,7 @@ impl Engine {
             return;
         }
         let mut registry = self.frames.borrow_mut();
+        let mut retired = Vec::new();
         for frame in &mut page.frames.children {
             if !registry.exists(frame.id) || page.doc.is_connected(frame.node) {
                 continue;
@@ -326,6 +345,7 @@ impl Engine {
             if let Some(owner) = registry.entries.get_mut(&page.frame_id) {
                 owner.children.retain(|&id| id != frame.id);
             }
+            retired.extend(frame.page.take());
             // An executing script can disconnect its own frame. Keep the
             // slot until regular frame sync, but never let reattachment
             // reuse the previous browsing context or its pending resource.
@@ -345,6 +365,10 @@ impl Engine {
                 image: None,
                 canvas: None,
             };
+        }
+        drop(registry);
+        for child in retired {
+            page.frames.retire_document(*child);
         }
     }
 
@@ -367,6 +391,8 @@ impl Engine {
             if c.page.is_none() {
                 c.page = Some(child);
             }
+        } else {
+            page.frames.retire_document(*child);
         }
         // The child's scripts may have changed this document.
         if page.script.dom_dirty && page.script.host.is_some() {
@@ -617,6 +643,10 @@ impl Engine {
     }
 
     pub(crate) fn sync_frames(&self, page: &mut Page) {
+        // Saved node wrappers can still refer to the detached tree while
+        // the removing script runs. The inactive document's arena needs no
+        // script host, timers, frame bindings, or resources.
+        page.frames.retired_documents.clear();
         let epoch = page.doc.epoch();
         let fresh = page.frames.scan.as_ref().is_some_and(|s| s.epoch == epoch && s.scripting == self.scripting && s.doc.is_for(&page.doc) && s.base == page.base_url);
         if !fresh {
