@@ -287,6 +287,9 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
         for (from, to) in &moves {
             if st.ce_upgraded.remove(from) {
                 st.ce_upgraded.insert(*to);
+                if let Some(definition) = st.shadow.instances.remove(from) {
+                    st.shadow.instances.insert(*to, definition);
+                }
             }
             if st.ce_failed.remove(from) {
                 st.ce_failed.insert(*to);

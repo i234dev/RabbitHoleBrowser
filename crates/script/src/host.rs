@@ -652,11 +652,11 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
         .definitions
         .values()
         .find(|d| matches!(d.ctor.v(), V::Object(id) if id == nt_id))
-        .map(|d| (d.name.clone(), d.extends.clone()));
-    let Some((name, extends)) = def else {
+        .cloned();
+    let Some(def) = def else {
         return Err(realm.throw_type_error("Illegal constructor"));
     };
-    let interface = extends.as_deref().map_or("HTMLElement", |tag| element_class(tag, false).0);
+    let interface = def.extends.as_deref().map_or("HTMLElement", |tag| element_class(tag, false).0);
     let called_interface = realm.current_native().and_then(|id| realm.native_data::<ClassCtor>(id)).map(|data| data.name);
     if called_interface != Some(interface) {
         return Err(realm.throw_type_error("Illegal constructor"));
@@ -673,15 +673,20 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
         None => {
             // `new MyElement()`: a customized built-in is the extended
             // element with an `is` attribute.
-            let node = with_doc(0, |doc| match &extends {
-                Some(ext) => doc.create_element(ext, vec![("is".to_string(), name.clone())]),
-                None => doc.create_element(&name, vec![]),
+            let node = with_doc(0, |doc| match &def.extends {
+                Some(ext) => doc.create_element(ext, vec![("is".to_string(), def.name.clone())]),
+                None => doc.create_element(&def.name, vec![]),
             });
             let n = NodeRef::main(node);
             (n, wrap(realm, n))
         }
     };
-    state().borrow_mut().ce_upgraded.insert(n);
+    {
+        let host = state();
+        let mut st = host.borrow_mut();
+        st.ce_upgraded.insert(n);
+        st.shadow.instances.insert(n, def);
+    }
     with_doc(n.doc, |doc| doc.defined_custom.insert(n.node));
     realm.obj_mut(el.as_object().unwrap()).set_proto(Some(prototype));
     Ok(el)
@@ -745,6 +750,7 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
                 let st = state();
                 let mut st = st.borrow_mut();
                 st.ce_upgraded.remove(&n);
+                st.shadow.instances.remove(&n);
                 st.ce_failed.insert(n);
             }
             with_doc(n.doc, |doc| doc.defined_custom.remove(&n.node));

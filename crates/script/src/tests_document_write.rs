@@ -101,6 +101,41 @@ fn script_created_parser_keeps_nested_writes_and_chunk_continuation() {
 }
 
 #[test]
+fn script_created_parser_constructs_custom_elements_before_following_tokens() {
+    let (mut env, mut host) = setup("<p>old page</p>");
+    host.mark_loaded();
+    let logs = run(&mut env, &mut host, r#"
+        const trace = [];
+        class XWritten extends HTMLElement {
+            static observedAttributes = ['data-value'];
+            constructor() {
+                super();
+                trace.push(`construct:${this.isConnected}:${this.attributes.length}:${document.getElementById('host').children.length}:${!!document.getElementById('following')}`);
+                this.observer = new MutationObserver(() => {});
+                this.observer.observe(this, {attributes: true, attributeOldValue: true});
+            }
+            attributeChangedCallback(name, old, value) {
+                trace.push(`attribute:${this.isConnected}:${name}:${old}:${value}`);
+                try { document.write('unexpected text'); } catch (e) { trace.push(e.name); }
+            }
+            connectedCallback() {
+                trace.push(`connected:${this.children.length}:${!!document.getElementById('following')}`);
+            }
+        }
+        customElements.define('x-written', XWritten);
+        document.open();
+        document.write('<div id=host><span></span><x-written data-value=yes><i></i></x-written><span id=following></span></div>');
+        const written = document.querySelector('x-written');
+        trace.push(written.observer.takeRecords().map(r => r.attributeName).join(','));
+        trace.push(written.children.length);
+        document.close();
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(logs, ["construct:false:0:1:false|attribute:false:data-value:null:yes|InvalidStateError|connected:0:false|data-value|1"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
 fn loading_writer_survives_microtasks_and_close_without_duplicate_load_events() {
     let (mut env,mut host)=setup("<div id=a></div><script id=s></script><div id=b></div>");
     host.set_current_script(Some(find(&env,"script")));
