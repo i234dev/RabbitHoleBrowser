@@ -3929,15 +3929,15 @@ impl Compiler {
             ExprKind::ImportMeta => {
                 self.emit(Op::ImportMeta);
             }
-            ExprKind::DynamicImport(a, options) => {
+            ExprKind::DynamicImport(a, options, phase) => {
                 self.compile_expr(a)?;
                 match options {
                     Some(o) => {
                         self.compile_expr(o)?;
-                        self.emit(Op::DynamicImportWith);
+                        self.emit(Op::DynamicImportWith(*phase));
                     }
                     None => {
-                        self.emit(Op::DynamicImport);
+                        self.emit(Op::DynamicImport(*phase));
                     }
                 }
             }

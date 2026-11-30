@@ -256,8 +256,8 @@ pub enum Op {
     Callee,
     ImportMeta,
     /// specifier options -> promise (`import(s, options)`)
-    DynamicImportWith,
-    DynamicImport,
+    DynamicImportWith(crate::ast::ImportPhase),
+    DynamicImport(crate::ast::ImportPhase),
 
     // --- iteration
     /// iterable -> iterator nextMethod
@@ -962,8 +962,8 @@ impl Op {
             SetClassFields => (3, 2),
             InitFields => (0, 0),
             This | ThisChecked | NewTarget | Arguments | ArgsLength | Callee | ImportMeta => (0, 1),
-            ArgsGet | DynamicImport => (1, 1),
-            DynamicImportWith => (2, 1),
+            ArgsGet | DynamicImport(_) => (1, 1),
+            DynamicImportWith(_) => (2, 1),
             GetIterator | GetAsyncIterator => (1, 2),
             IteratorNextResult => (2, 1),
             IteratorNext => (2, 2),

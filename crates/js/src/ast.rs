@@ -380,7 +380,7 @@ pub enum ExprKind {
     ImportMeta,
     /// `import(expr)`
     /// `import(specifier, options?)`
-    DynamicImport(Box<Expr>, Option<Box<Expr>>),
+    DynamicImport(Box<Expr>, Option<Box<Expr>>, ImportPhase),
     /// `#priv in obj`
     PrivateIn {
         name: Name,
@@ -612,6 +612,7 @@ pub enum ClassMember {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
+    pub phase: ImportPhase,
     pub source: String,
     /// `import x from "m"`
     pub default: Option<String>,
@@ -619,6 +620,12 @@ pub struct ImportDecl {
     pub namespace: Option<String>,
     /// `import { a as b } from "m"` → (imported, local)
     pub named: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportPhase {
+    Evaluation,
+    Defer,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -730,7 +737,7 @@ pub fn strict_class_key(e: &Expr) -> bool {
             }
             ExprKind::OptionalChain(x) | ExprKind::Spread(x) => walk(x)?,
             ExprKind::Sequence(list) => all(&mut list.iter())?,
-            ExprKind::DynamicImport(x, o) => walk(x)? | o.as_deref().map(walk).unwrap_or(Some(false))?,
+            ExprKind::DynamicImport(x, o, _) => walk(x)? | o.as_deref().map(walk).unwrap_or(Some(false))?,
             ExprKind::PrivateIn { object, .. } => walk(object)?,
         })
     }

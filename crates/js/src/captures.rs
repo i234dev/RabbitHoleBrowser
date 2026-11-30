@@ -532,8 +532,8 @@ impl Analyzer {
                     MemberProp::Computed(k) => self.expr(k),
                 }
             }
-            ExprKind::OptionalChain(x) | ExprKind::Spread(x) | ExprKind::Await(x) | ExprKind::DynamicImport(x, None) => self.expr(x),
-            ExprKind::DynamicImport(x, Some(o)) => {
+            ExprKind::OptionalChain(x) | ExprKind::Spread(x) | ExprKind::Await(x) | ExprKind::DynamicImport(x, None, _) => self.expr(x),
+            ExprKind::DynamicImport(x, Some(o), _) => {
                 self.expr(x);
                 self.expr(o);
             }

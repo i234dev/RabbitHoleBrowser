@@ -1293,6 +1293,7 @@ impl<'a> Parser<'a> {
         let pos = self.tok.pos;
         self.advance()?; // import
         let mut decl = ImportDecl {
+            phase: ImportPhase::Evaluation,
             source: String::new(),
             default: None,
             namespace: None,
@@ -1304,6 +1305,14 @@ impl<'a> Parser<'a> {
             self.skip_import_attributes()?;
             self.consume_semicolon()?;
             return Ok(Stmt { pos, kind: StmtKind::Import(decl) });
+        }
+        if self.is_ident("defer") && self.peek_is_punct_any(&["*"])? {
+            self.advance()?;
+            self.expect_punct("*")?;
+            self.expect_ident("as")?;
+            decl.phase = ImportPhase::Defer;
+            decl.namespace = Some(self.expect_binding_identifier()?.to_string());
+            return self.finish_import(pos, decl);
         }
         if let Some(name) = self.ident_name_if_binding() {
             self.advance()?;
@@ -2336,16 +2345,12 @@ impl<'a> Parser<'a> {
             }
         } else if self.is_ident("import") {
             self.advance()?;
-            if self.eat_punct(".")? {
-                self.expect_ident("meta")?;
-                if !self.ctx.is_module {
-                    return Err(self.error_at(pos, "Cannot use 'import.meta' outside a module"));
-                }
-                Expr {
-                    pos,
-                    kind: ExprKind::ImportMeta,
-                }
+            let phase = if self.eat_punct(".")? {
+                if self.eat_ident("defer")? { Some(ImportPhase::Defer) } else { None }
             } else {
+                Some(ImportPhase::Evaluation)
+            };
+            if let Some(phase) = phase {
                 self.expect_punct("(")?;
                 let arg = self.with_no_in(false, |p| p.parse_assignment())?;
                 // Optional second argument (import attributes).
@@ -2355,9 +2360,15 @@ impl<'a> Parser<'a> {
                     self.eat_punct(",")?;
                 }
                 self.expect_punct(")")?;
+                Expr { pos, kind: ExprKind::DynamicImport(Box::new(arg), options, phase) }
+            } else {
+                self.expect_ident("meta")?;
+                if !self.ctx.is_module {
+                    return Err(self.error_at(pos, "Cannot use 'import.meta' outside a module"));
+                }
                 Expr {
                     pos,
-                    kind: ExprKind::DynamicImport(Box::new(arg), options),
+                    kind: ExprKind::ImportMeta,
                 }
             }
         } else {

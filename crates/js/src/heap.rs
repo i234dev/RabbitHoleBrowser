@@ -874,7 +874,8 @@ pub enum ObjectKind {
     /// A module namespace object: its exports are stored as accessors
     /// over the live bindings but behave as writable, non-configurable
     /// data properties (see `Realm::namespace_get_own`).
-    ModuleNamespace,
+    /// The deferred namespace also carries the module to evaluate on access.
+    ModuleNamespace(Option<crate::modules::ModuleId>),
     /// Internal slots of natively implemented built-ins (iterator helpers,
     /// disposable stacks, ...); `SlotData::tag` says which.
     Slots(Box<SlotData>),
@@ -931,7 +932,7 @@ impl ObjectKind {
             ObjectKind::ForInIterator(_) => "ForIn Iterator",
             ObjectKind::Host(_) => "Object",
             ObjectKind::ModuleBinding { .. } => "ModuleBinding",
-            ObjectKind::ModuleNamespace => "Module",
+            ObjectKind::ModuleNamespace(_) => "Module",
             ObjectKind::Slots(_) => "Object",
         }
     }

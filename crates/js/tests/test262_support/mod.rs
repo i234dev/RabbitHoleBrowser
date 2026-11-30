@@ -72,7 +72,6 @@ pub const UNSUPPORTED_FEATURES: &[&str] = &[
     "decorators",
     "source-phase-imports",
     "source-phase-imports-module-source",
-    "import-defer",
     "export-defer",
     "import-text",
     "import-bytes",

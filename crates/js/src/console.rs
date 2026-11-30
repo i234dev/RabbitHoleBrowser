@@ -86,7 +86,7 @@ fn expr_await(e: &Expr) -> bool {
         ExprKind::OptionalChain(e) | ExprKind::Spread(e) | ExprKind::PrivateIn { object: e, .. } => expr_await(e),
         ExprKind::Sequence(v) => v.iter().any(expr_await),
         ExprKind::Yield { argument, .. } => argument.as_deref().is_some_and(expr_await),
-        ExprKind::DynamicImport(e, options) => expr_await(e) || options.as_deref().is_some_and(expr_await),
+        ExprKind::DynamicImport(e, options, _) => expr_await(e) || options.as_deref().is_some_and(expr_await),
         _ => false,
     }
 }
