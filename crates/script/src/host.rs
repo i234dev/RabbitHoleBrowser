@@ -1340,9 +1340,11 @@ pub(crate) fn is_later_parser_snapshot_node(n: NodeRef) -> bool {
     };
     // The loading pipeline executes a script on a DOM snapshot. Nodes
     // from the original markup after a blocking script are parser
-    // creations, even though their arena slots already exist.
+    // creations, even though their arena slots already exist. Generated
+    // copies such as selectedcontent descendants upgrade with their children.
     script.is_some_and(|script| with_doc(n.doc, |doc| {
-        doc.is_element(script.node, "script")
+        doc.html_parser_token_end.is_none_or(|end| n.node < end)
+            && doc.is_element(script.node, "script")
             && (doc.attr(script.node, "src").is_none()
                 || doc.attr(script.node, "async").is_none() && doc.attr(script.node, "defer").is_none())
     }))
