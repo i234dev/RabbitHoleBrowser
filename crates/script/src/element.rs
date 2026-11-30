@@ -2485,21 +2485,39 @@ pub(crate) fn select_option_at_set(realm: &mut Realm, _: Value, args: &[Value]) 
 }
 
 fn select_add(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "add")?;
-    let Some(opt) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
-    let before = match (args.get(1)).map(Value::v) {
-        Some(V::Number(i)) => options_of(n).get(i as usize).copied(),
-        Some(v) => node_of(realm, &v.to_value()).map(|r| r.node),
-        None => None,
+    let select = this_node(realm, &this, "add")?;
+    let Some(option_or_group) = node_of(realm, &arg(args, 0)).filter(|n| with_doc(n.doc, |doc| {
+        doc.element(n.node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html && matches!(el.tag.as_str(), "option" | "optgroup"))
+    })) else {
+        return realm.type_error("An option or optgroup is required");
     };
-    insert_node(realm, n, opt, before)?;
+    if option_or_group.doc == select.doc && with_doc(select.doc, |doc| doc.is_ancestor(option_or_group.node, select.node)) {
+        return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "Cannot insert an ancestor of the select."));
+    }
+    let before = arg(args, 1);
+    let reference = if before.is_nullish() {
+        None
+    } else if let Some(node) = node_of(realm, &before).filter(|n| with_doc(n.doc, |doc| {
+        doc.element(n.node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html && !el.tag.starts_with('#'))
+    })) {
+        if node.doc != select.doc || !with_doc(select.doc, |doc| doc.is_ancestor(select.node, node.node)) {
+            return Err(crate::misc::dom_exception(realm, "NotFoundError", "The reference is outside this select element."));
+        }
+        Some(node.node)
+    } else {
+        let index = unsigned_long(realm, before)? as i32;
+        usize::try_from(index).ok().and_then(|index| options_of(select).get(index).copied())
+    };
+    if option_or_group.doc == select.doc && reference == Some(option_or_group.node) { return Ok(Value::Undefined); }
+    let parent = reference.and_then(|node| with_doc(select.doc, |doc| doc.parent(node))).unwrap_or(select.node);
+    insert_node(realm, NodeRef { doc: select.doc, node: parent }, option_or_group, reference)?;
     Ok(Value::Undefined)
 }
 
 fn select_remove(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "remove")?;
     match args.first() {
-        Some(v) if !v.is_undefined() => {
+        Some(v) => {
             let i = unsigned_long(realm, v.clone())?;
             if let Some(o) = options_of(n).get(i).copied() {
                 remove_node(realm, NodeRef { doc: n.doc, node: o });
