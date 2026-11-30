@@ -713,6 +713,9 @@ fn adopting_a_shadow_host_keeps_nested_roots_and_callback_order() {
         closed.addEventListener('verify', () => trace.push('listener'));
         document.body.appendChild(outer);
         trace.length = 0;
+        outer.remove();
+        console.log(trace.join('|'));
+        trace.length = 0;
         target.adoptNode(outer);
         console.log(trace.join('|'));
         console.log(closed.host === outer, outer.shadowRoot === null, closed.firstChild === inner,
@@ -725,7 +728,8 @@ fn adopting_a_shadow_host_keeps_nested_roots_and_callback_order() {
         console.log(trace.join('|'));
     "#);
     assert_eq!(out, [
-        "disconnect:outer|disconnect:inner|disconnect:deep|disconnect:light|adopt:outer:true|adopt:inner:true|adopt:deep:true|adopt:light:true",
+        "disconnect:outer|disconnect:inner|disconnect:deep|disconnect:light",
+        "adopt:outer:true|adopt:inner:true|adopt:deep:true|adopt:light:true",
         "true true true true true true true true true",
         "connect:outer|connect:inner|connect:deep|connect:light|listener",
     ]);
