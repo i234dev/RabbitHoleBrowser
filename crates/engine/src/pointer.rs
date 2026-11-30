@@ -530,23 +530,32 @@ impl Page {
         let Some(style) = self.styles.get(n) else { return false };
         let focusable = is_focusable(doc, n)
             || doc.has_default_details_summary(n) && !style.content_visibility_hidden && !doc.is_inert(n);
-        if !focusable || style.visibility != Visibility::Visible || style.display == Display::Contents {
+        focusable && self.focus_target_is_rendered(n)
+    }
+
+    pub(crate) fn focus_target_is_rendered(&self, n: NodeId) -> bool {
+        let doc = &self.doc;
+        let Some(style) = self.styles.get(n) else { return false };
+        if style.visibility != Visibility::Visible || matches!(style.display, Display::None | Display::Contents) {
             return false;
         }
-        let mut ancestor = Some(n);
-        while let Some(a) = ancestor {
-            if self.styles.get(a).is_some_and(|s| s.display == Display::None || (a != n && s.content_visibility_hidden)) {
+        let mut child = n;
+        while let Some(parent) = doc.flat_parent(child) {
+            if parent == Document::ROOT {
+                return true;
+            }
+            if self.styles.get(parent).is_some_and(|s| s.display == Display::None || s.content_visibility_hidden) {
                 return false;
             }
-            if a != n && doc.is_element(a, "details") && doc.attr(a, "open").is_none() {
-                let summary = doc.child_elements(a).find(|&c| doc.is_element(c, "summary"));
-                if !summary.is_some_and(|summary| doc.ancestor_or_self(n, |c| c == summary).is_some()) {
+            if doc.is_element(parent, "details") && doc.attr(parent, "open").is_none() {
+                let summary = doc.child_elements(parent).find(|&c| doc.is_element(c, "summary"));
+                if summary != Some(child) {
                     return false;
                 }
             }
-            ancestor = doc.flat_parent(a);
+            child = parent;
         }
-        true
+        false
     }
 
     pub(crate) fn document_autofocus_target(&self, node: NodeId) -> Option<NodeId> {
@@ -565,8 +574,7 @@ impl Page {
             }
             ancestor = doc.parent(node).or_else(|| doc.shadow_host(node));
         }
-        let rendered = |child| self.rendered_focusable(child)
-            && std::iter::successors(Some(child), |&n| doc.flat_parent(n)).any(|ancestor| ancestor == Document::ROOT);
+        let rendered = |child| self.rendered_focusable(child);
         if shadow_delegates_focus(doc, node) {
             doc.shadow_focus_delegate(node, &rendered)
         } else {
