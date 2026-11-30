@@ -171,34 +171,35 @@ fn script_label_focus_respects_the_label_and_control_focusability() {
         const outside = document.querySelector('#outside'), inside = document.querySelector('#inside');
         const first = document.querySelector('#first'), control = document.querySelector('#control');
         const results = [];
+        const recordFocus = () => results.push(document.activeElement.id);
         modal.showModal();
         inside.focus();
-        results.push(document.activeElement === inside);
+        recordFocus();
         inside.style.display = 'none';
         inside.focus();
-        results.push(document.activeElement === control);
+        recordFocus();
         first.focus();
         outside.focus();
-        results.push(document.activeElement === control);
+        recordFocus();
         first.focus();
         control.disabled = true;
         outside.focus();
-        results.push(document.activeElement === first);
+        recordFocus();
         control.disabled = false;
         control.inert = true;
         outside.focus();
-        results.push(document.activeElement === first);
+        recordFocus();
         control.inert = false;
         control.style.visibility = 'hidden';
         outside.focus();
-        results.push(document.activeElement === first);
+        recordFocus();
         control.style.visibility = 'visible';
         outside.remove();
         outside.focus();
-        results.push(document.activeElement === first);
-        results.every(Boolean)
+        recordFocus();
+        return results.join('|');
     })()"#);
-    assert_eq!(result, "true");
+    assert_eq!(result.trim_matches(|c| c == '\'' || c == '"'), "inside|control|control|first|first|first|first");
 }
 
 #[test]
