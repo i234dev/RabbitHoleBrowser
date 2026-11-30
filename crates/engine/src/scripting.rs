@@ -647,6 +647,12 @@ impl HostEnv for EngineEnv<'_> {
             replace,
         });
     }
+    fn reload_document(&mut self, url: Url) {
+        if url.scheme == "about" && url.path == "blank" && crate::frames::initial_lazy_navigation_pending(self.page.frame_id) {
+            return;
+        }
+        self.navigate(url, true);
+    }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
         let request = self.page.submit_request(form, submitter, &|_| Vec::new());
         self.navigate_form_request(form, submitter, request);

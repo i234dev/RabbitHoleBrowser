@@ -147,6 +147,7 @@ pub trait HostEnv {
         None
     }
     fn navigate(&mut self, url: Url, replace: bool);
+    fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     /// Decoded pixels of a loaded image element: (width, height, RGBA).
     fn image_pixels(&mut self, _node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
         None

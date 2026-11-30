@@ -104,6 +104,17 @@ pub(crate) fn ancestors() -> Vec<*mut Page> {
     ANCESTORS.with(|a| a.borrow().iter().rev().copied().collect())
 }
 
+/// A pending lazy navigation has not replaced the child's initial document.
+pub(crate) fn initial_lazy_navigation_pending(frame: u64) -> bool {
+    ancestors().into_iter().any(|parent| {
+        // SAFETY: ancestors are live for the duration of the child's call.
+        let parent = unsafe { &*parent };
+        parent.frames.children.iter().any(|child| {
+            child.id == frame && child.lazy_load && (child.stale || child.pending.is_some())
+        })
+    })
+}
+
 /// An ancestor page (or a frame below one, e.g. a sibling) with frame id
 /// `id`.
 ///
@@ -897,8 +908,6 @@ impl Engine {
         self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, origin_sandboxed }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
-        // An about:blank document's fallback base URL is its creator's.
-        child.base_url = page.base_url.clone();
         // Keep the initial document available synchronously and queue its
         // load. The no-src insertion steps can deliver it synchronously;
         // document.open() replaces it with the new parser's load instead.
@@ -1258,9 +1267,8 @@ impl Engine {
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
-        if child.url.scheme == "about" && child.url.path == "blank" && !child.doc.descendants(rabbithole_dom::Document::ROOT).any(|n| child.doc.is_element(n, "base")) {
-            // An about:blank document's fallback base URL is its creator's.
-            child.base_url = page.base_url.clone();
+        if child.url.scheme == "about" && child.url.path == "blank" && child.base_url == child.url {
+            child.base_url = frame_document_base(page);
         }
         if let Some(e) = self.frames.borrow_mut().entries.get_mut(&id) {
             e.url = child.url.to_string();
