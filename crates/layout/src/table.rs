@@ -342,6 +342,9 @@ fn distribute_rowspan_height(heights: &mut [f32], fixed: &[bool], starts: &[bool
 
 /// A definite group or table height grows auto rows first.
 fn distribute_row_height(heights: &mut [f32], constrained: &[bool], extra: f32) {
+    if extra <= 0.0 {
+        return;
+    }
     let auto_nonempty = heights.iter().zip(constrained).any(|(&height, &fixed)| !fixed && height > 0.0);
     let auto_empty = constrained.contains(&false);
     let weights: Vec<f32> = heights.iter().zip(constrained).map(|(&height, &fixed)| {
@@ -354,6 +357,28 @@ fn distribute_row_height(heights: &mut [f32], constrained: &[bool], extra: f32) 
         }
     }).collect();
     spread(heights, &weights, extra);
+}
+
+/// Percentage rows get as much of their preferred height as the definite
+/// allocation can accommodate, without inflating the table's minimum size.
+fn distribute_percentage_rows(table: &LayoutBox, rows: &[RowPath], heights: &mut [f32], target: f32, extra: f32) -> f32 {
+    let needed = |path, height: f32| {
+        let length = row_ref(table, path).style.height;
+        if length.has_percent() {
+            (length.resolve_or_zero(target) - height).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let total: f32 = rows.iter().zip(heights.iter()).map(|(&path, &height)| needed(path, height)).sum();
+    if total == 0.0 {
+        return extra;
+    }
+    let allocated = extra.min(total);
+    for (&path, height) in rows.iter().zip(heights) {
+        *height += needed(path, *height) * (allocated / total);
+    }
+    extra - allocated
 }
 
 /// Column constraints of the automatic table layout algorithm.
@@ -719,14 +744,11 @@ impl<'a> Layouter<'a> {
                         let height = cb.height.filter(|_| group_height.has_percent())
                             .map_or(height, |table_height| height.min(table_height));
                         let target = (height - (end - first - 1) as f32 * vs).max(0.0);
-                        for (row, &path) in row_h[first..end].iter_mut().zip(&g.rows[first..end]) {
-                            if let Some(size) = row_ref(b, path).style.height.resolve_definite(Some(target)) {
-                                *row = (*row).max(size);
-                            }
-                        }
                         let extra = target - row_h[first..end].iter().sum::<f32>();
                         if extra > 0.01 {
-                            distribute_row_height(&mut row_h[first..end], &constrained[first..end], extra);
+                            let heights = &mut row_h[first..end];
+                            let extra = distribute_percentage_rows(b, &g.rows[first..end], heights, target, extra);
+                            distribute_row_height(heights, &constrained[first..end], extra);
                         }
                     }
                     first = end;
@@ -736,6 +758,7 @@ impl<'a> Layouter<'a> {
                 let used = if has_group_height { row_h.iter().sum::<f32>() + outer_spacing } else { rows_total };
                 let extra = target - used;
                 if extra > 0.01 {
+                    let extra = distribute_percentage_rows(b, &g.rows, &mut row_h, target - outer_spacing, extra);
                     distribute_row_height(&mut row_h, &constrained, extra);
                 }
             }
