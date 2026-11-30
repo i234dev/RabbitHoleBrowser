@@ -1582,6 +1582,8 @@ impl AnimationComposition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Animation {
     pub name: String,
+    /// Tree scope of the declaration that supplied the name.
+    pub name_scope: Option<rabbithole_dom::NodeId>,
     pub duration: f32,
     pub delay: f32,
     pub timing: String,

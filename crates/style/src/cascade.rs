@@ -858,12 +858,16 @@ pub(crate) fn compute_element<'a>(
     }
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     crate::values::set_container_unit_basis(cq_w, cq_h);
-    let out = cascade_matched(matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
+    let out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
             cache.map.clear();
         }
-        cache.map.insert(k, (out.clone(), parent.clone(), parent_vars.clone(), presentational, style_attr));
+        // Distinct shadow roots can share a rule index but their keyframe
+        // names still refer to different definitions.
+        if !out.style.animations.iter().any(|a| a.name_scope.is_some()) {
+            cache.map.insert(k, (out.clone(), parent.clone(), parent_vars.clone(), presentational, style_attr));
+        }
     }
     out
 }
@@ -1072,6 +1076,8 @@ fn substitute_attrs_only(value: &[Token], vars: &Vars) -> Option<Vec<Token>> {
 /// known.
 #[allow(clippy::too_many_arguments)]
 fn cascade_matched(
+    doc: &Document,
+    node: NodeId,
     matched: &[Matched],
     presentational: &[Declaration],
     style_attr: &[Declaration],
@@ -1120,7 +1126,7 @@ fn cascade_matched(
     // Custom properties.
     let vars = custom_properties(&local, parent_vars, memo, functions, false);
 
-    let style = Rc::new(apply_declarations(&local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
+    let style = Rc::new(apply_declarations(doc, node, &local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
     let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
@@ -1150,7 +1156,7 @@ fn cascade_matched(
         if !Rc::ptr_eq(&vars, &out.vars) {
             out.pseudo_vars.push((which, vars.clone()));
         }
-        let ps = apply_declarations(&decls, &vars, &out.style, root_fs, env, opts, false, true, functions.as_ref());
+        let ps = apply_declarations(doc, node, &decls, &vars, &out.style, root_fs, env, opts, false, true, functions.as_ref());
         match which {
             PseudoElement::Before | PseudoElement::After => {
                 if matches!(ps.content, Content::Items(_)) && !ps.display.is_none() {
@@ -1331,6 +1337,8 @@ fn roll_back(local: &mut Vec<Matched>) {
 /// Apply sorted declarations on top of a style inherited from `parent`.
 #[allow(clippy::too_many_arguments)]
 fn apply_declarations(
+    doc: &Document,
+    node: NodeId,
     local: &[Matched],
     vars: &Vars,
     parent: &ComputedStyle,
@@ -1348,7 +1356,7 @@ fn apply_declarations(
 
     // Substitute var() references up front (shared by both passes).
     let attrs = attrs_active();
-    let mut resolved: Vec<(&str, std::borrow::Cow<[Token]>, Option<&str>)> = Vec::with_capacity(local.len());
+    let mut resolved: Vec<(&Matched, std::borrow::Cow<[Token]>)> = Vec::with_capacity(local.len());
     for m in local {
         if m.decl.name.starts_with("--") {
             continue;
@@ -1357,20 +1365,20 @@ fn apply_declarations(
             let evaluation = site.evaluation(m.tree, local, pseudo);
             let value = substitute_value(&m.decl.value, vars, 0, Some(evaluation))
                 .unwrap_or_else(|| vec![Token::Ident("unset".into())]);
-            resolved.push((m.decl.name.as_str(), std::borrow::Cow::Owned(value), m.base));
+            resolved.push((m, std::borrow::Cow::Owned(value)));
         } else if needs_substitution(&m.decl.value, attrs) && (m.decl.name != "content" || uses_attr(m.decl) || m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))) {
             match substitute_vars(&m.decl.value, vars, 0) {
-                Some(v) => resolved.push((m.decl.name.as_str(), std::borrow::Cow::Owned(v), m.base)),
+                Some(v) => resolved.push((m, std::borrow::Cow::Owned(v))),
                 None => continue,
             }
         } else {
-            resolved.push((m.decl.name.as_str(), std::borrow::Cow::Borrowed(&m.decl.value), m.base));
+            resolved.push((m, std::borrow::Cow::Borrowed(&m.decl.value)));
         }
     }
 
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
-    let uses_lh = resolved.iter().any(|(_, value, _)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
+    let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     // Pass 1: font-size (em resolves against the parent's font-size).
     let (pch, pex, pic) = crate::values::font_units(parent);
     let parent_ctx = LengthContext {
@@ -1387,8 +1395,8 @@ fn apply_declarations(
     // keyword: both depend on the final family, see below.)
     let mut size_declared = false;
     let mut size_keyword = None;
-    for (name, value, _) in &resolved {
-        match *name {
+    for (matched, value) in &resolved {
+        match matched.decl.name.as_str() {
             "font-size" => {
                 size_declared = true;
                 size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
@@ -1407,9 +1415,10 @@ fn apply_declarations(
     // The element's font (for `ch` / `ex`): family, weight and style
     // applied ahead of the other declarations (applied again in order).
     let mut font_probe = style.clone();
-    for (name, value, base) in &resolved {
-        if matches!(*name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width") {
-            let ctx = ApplyCtx { len: parent_ctx, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
+    for (matched, value) in &resolved {
+        let name = matched.decl.name.as_str();
+        if matches!(name, "font" | "font-family" | "font-weight" | "font-style" | "font-stretch" | "font-width") {
+            let ctx = ApplyCtx { len: parent_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut font_probe, parent, &ctx);
         }
     }
@@ -1437,10 +1446,10 @@ fn apply_declarations(
         0.0
     } else {
         let probe_ctx = LengthContext { font_size: style.font_size, ch, ex, ic, ..parent_ctx };
-        for (name, value, base) in &resolved {
-            if *name == "line-height" {
-                let ctx = ApplyCtx { len: probe_ctx, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
-                apply_property(name, value, &mut font_probe, parent, &ctx);
+        for (matched, value) in &resolved {
+            if matched.decl.name == "line-height" {
+                let ctx = ApplyCtx { len: probe_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+                apply_property("line-height", value, &mut font_probe, parent, &ctx);
             }
         }
         match font_probe.line_height_number {
@@ -1467,34 +1476,45 @@ fn apply_declarations(
     crate::values::set_current_color(Some(parent.color));
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
-    for (name, value, base) in &resolved {
-        if matches!(*name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
-            let ctx = ApplyCtx { len, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
+    for (matched, value) in &resolved {
+        let name = matched.decl.name.as_str();
+        if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut style, parent, &ctx);
         }
     }
     crate::values::set_scheme_dark(style.color_scheme_dark);
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
-    for (i, (name, value, base)) in resolved.iter().enumerate() {
-        if matches!(*name, "font-size" | "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
+    for (i, (matched, value)) in resolved.iter().enumerate() {
+        let name = match matched.decl.name.as_str() {
+            "-webkit-animation" => "animation",
+            "-webkit-animation-name" => "animation-name",
+            name => name,
+        };
+        if matches!(name, "font-size" | "color" | "writing-mode" | "-webkit-writing-mode" | "direction" | "color-scheme") {
             continue;
         }
-        let ctx = ApplyCtx { len, pseudo, base: *base, document_base: opts.document_base, resolve: opts.resolve_url };
-        apply_property(name, value, &mut style, parent, &ctx);
+        if matches!(name, "animation" | "animation-name") && wide_keyword(value).is_none() {
+            let scope = custom_functions::declaration_scope(doc, node, matched.tree);
+            crate::props::misc::apply_animation_names(name, &values::components(value), &mut style, scope);
+        } else {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property(name, value, &mut style, parent, &ctx);
+        }
         if let Some(prop) = current_color_longhand(name) {
             track_current_color(&mut style, parent, prop, value);
-        } else if *name == "background" {
+        } else if name == "background" {
             track_current_color(&mut style, parent, "background-color", &background_shorthand_color(value));
             track_current_color(&mut style, parent, "background", &image_current_color(value));
-        } else if *name == "background-image" {
+        } else if name == "background-image" {
             track_current_color(&mut style, parent, "background-image", &image_current_color(value));
         }
-        if *name == "all" {
-            for (n2, v2, b2) in &resolved[i + 1..] {
-                if *n2 == "color" {
-                    let ctx = ApplyCtx { len, pseudo, base: *b2, document_base: opts.document_base, resolve: opts.resolve_url };
-                    apply_property(n2, v2, &mut style, parent, &ctx);
+        if name == "all" {
+            for (other, value) in &resolved[i + 1..] {
+                if other.decl.name == "color" {
+                    let ctx = ApplyCtx { len, pseudo, base: other.base, document_base: opts.document_base, resolve: opts.resolve_url };
+                    apply_property("color", value, &mut style, parent, &ctx);
                 }
             }
         }
@@ -1513,7 +1533,7 @@ fn apply_declarations(
     crate::values::set_current_color(None);
     crate::color_model::set_current(None);
     // `text-align: match-parent` on the root computes to `start`.
-    if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(n, v, _)| *n == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {
+    if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(matched, v)| matched.decl.name == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {
         style.text_align = TextAlign::Start;
     }
     resolve_borders(&mut style);
@@ -1637,6 +1657,30 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
             inset: style.text_decoration_inset,
         });
     }
+}
+
+pub(crate) fn resolve_keyframe_functions(
+    doc: &Document,
+    node: NodeId,
+    scope: Option<NodeId>,
+    declarations: &[Declaration],
+    vars: &Vars,
+    scopes: &ScopeIndex,
+    env: &MediaEnv,
+    state: &rabbithole_css::MatchState,
+    source: &StyledSoFar<'_>,
+) -> Vec<Declaration> {
+    let budget = std::cell::Cell::new(65_536);
+    let functions = FunctionSite::for_element(doc, node, scopes, env, state, Some(source), &budget);
+    let evaluation = functions.evaluation_in_scope(scope, &[], false);
+    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    declarations.iter().filter_map(|decl| {
+        let mut decl = decl.clone();
+        if has_call(&decl.value) {
+            decl.value = substitute_value(&decl.value, vars, 0, Some(evaluation))?;
+        }
+        Some(decl)
+    }).collect()
 }
 
 /// The style `base` with `decls` (e.g. one `@keyframes` frame) applied
@@ -5225,7 +5269,7 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         .filter(|(n, d)| !(n == "color" && is_ident(d, &["currentcolor", "inherit"])))
         .map(|(n, d)| if (n == "background-color" || n == "background") && is_ident(d, &["currentcolor"]) { "background-color:currentcolor".to_string() } else { n })
         .collect();
-    Some((apply_declarations(&local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, None), names))
+    Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, None), names))
 }
 
 /// Whether any rule of the index styles the pseudo-element `which`.

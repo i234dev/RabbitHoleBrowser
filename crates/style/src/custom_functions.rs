@@ -27,6 +27,16 @@ pub(super) fn body_queries_size(body: &[FunctionStatement]) -> bool {
     })
 }
 
+pub(super) fn declaration_scope(doc: &Document, node: NodeId, tree: DeclarationTree) -> Option<NodeId> {
+    match tree {
+        DeclarationTree::Element => doc.containing_shadow_root(node),
+        DeclarationTree::Host => doc.shadow_root(node),
+        DeclarationTree::Part => doc.containing_shadow_root(node).and_then(|root| doc.shadow_host(root))
+            .and_then(|host| doc.containing_shadow_root(host)),
+        DeclarationTree::Slotted => doc.assigned_slot(node).and_then(|slot| doc.containing_shadow_root(slot)),
+    }
+}
+
 pub(super) struct FunctionSite<'a> {
     doc: &'a Document,
     node: NodeId,
@@ -35,7 +45,6 @@ pub(super) struct FunctionSite<'a> {
     state: &'a MatchState,
     styles: Option<&'a dyn StyleSource>,
     origin: Option<OriginStyle<'a>>,
-    element_scope: Option<NodeId>,
     budget: &'a Cell<usize>,
 }
 
@@ -70,15 +79,26 @@ impl StyleSource for OriginStyle<'_> {
 
 impl<'a> FunctionSite<'a> {
     pub(super) fn new(doc: &'a Document, node: NodeId, cx: &'a MatchCtx<'_, '_, '_>, budget: &'a Cell<usize>) -> Self {
+        Self::for_element(doc, node, cx.scopes, cx.env, cx.opts.state, cx.style_source, budget)
+    }
+
+    pub(super) fn for_element(
+        doc: &'a Document,
+        node: NodeId,
+        scopes: &'a ScopeIndex,
+        env: &'a MediaEnv,
+        state: &'a MatchState,
+        styles: Option<&'a dyn StyleSource>,
+        budget: &'a Cell<usize>,
+    ) -> Self {
         Self {
             doc,
             node,
-            scopes: cx.scopes,
-            env: cx.env,
-            state: cx.opts.state,
-            styles: cx.style_source,
+            scopes,
+            env,
+            state,
+            styles,
             origin: None,
-            element_scope: doc.containing_shadow_root(node),
             budget,
         }
     }
@@ -97,14 +117,7 @@ impl<'a> FunctionSite<'a> {
     }
 
     fn scope(&self, tree: DeclarationTree) -> Option<NodeId> {
-        match tree {
-            DeclarationTree::Element => self.element_scope,
-            DeclarationTree::Host => self.doc.shadow_root(self.node),
-            DeclarationTree::Part => self.element_scope.and_then(|root| self.parent_scope(root)),
-            DeclarationTree::Slotted => self.doc
-                .assigned_slot(self.node)
-                .and_then(|slot| self.doc.containing_shadow_root(slot)),
-        }
+        declaration_scope(self.doc, self.node, tree)
     }
 
     fn find(&self, mut scope: Option<NodeId>, name: &str) -> Option<(Option<NodeId>, &FunctionRule)> {
@@ -122,9 +135,18 @@ impl<'a> FunctionSite<'a> {
         declarations: &'b [Matched<'b>],
         pseudo: bool,
     ) -> FunctionEvaluation<'b> {
+        self.evaluation_in_scope(self.scope(tree), declarations, pseudo)
+    }
+
+    pub(super) fn evaluation_in_scope<'b>(
+        &'b self,
+        scope: Option<NodeId>,
+        declarations: &'b [Matched<'b>],
+        pseudo: bool,
+    ) -> FunctionEvaluation<'b> {
         FunctionEvaluation {
             site: self,
-            scope: self.scope(tree),
+            scope,
             declarations,
             locals: None,
             defaults: None,

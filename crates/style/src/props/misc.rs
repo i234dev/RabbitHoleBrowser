@@ -75,6 +75,7 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
     for item in values::split_commas(comps) {
         let mut a = Animation {
             name: String::new(),
+            name_scope: None,
             duration: 0.0,
             delay: 0.0,
             timing: "ease".into(),
@@ -144,7 +145,7 @@ fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(
     if style.animations.len() < vals.len() {
         style.animations.resize(
             vals.len(),
-            Animation { name: String::new(), duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: "auto".into() },
+            Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: "auto".into() },
         );
     }
     let n = style.animations.len();
@@ -155,6 +156,27 @@ fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(
 
 fn single_list<'a, T>(comps: &[&'a [Token]], f: impl Fn(&'a [Token]) -> Option<T>) -> Option<Vec<T>> {
     values::split_commas(comps).iter().map(|l| if l.len() == 1 { f(l[0]) } else { None }).collect()
+}
+
+pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, scope: Option<rabbithole_dom::NodeId>) {
+    if matches!(name, "animation" | "-webkit-animation") {
+        style.animations = parse_animations(comps);
+        for animation in &mut style.animations {
+            animation.name_scope = scope;
+        }
+    } else if let Some(names) = single_list(comps, |tokens| match tokens {
+        [Token::Ident(name) | Token::String(name)] => Some(name.clone()),
+        _ => None,
+    }) {
+        if names.len() == 1 && names[0] == "none" {
+            style.animations.clear();
+        } else {
+            each_animation(style, names, |animation, name| {
+                animation.name = name;
+                animation.name_scope = scope;
+            });
+        }
+    }
 }
 
 thread_local! {
@@ -412,21 +434,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 each_transition(style, v, |t, allow| t.allow_discrete = allow);
             }
         }
-        "animation" => style.animations = parse_animations(comps),
-        "animation-name" => {
-            let v = single_list(comps, |c| match c {
-                [Token::Ident(i)] => Some(i.clone()),
-                [Token::String(s)] => Some(s.clone()),
-                _ => None,
-            });
-            if let Some(v) = v {
-                if v.len() == 1 && v[0] == "none" {
-                    style.animations.clear();
-                } else {
-                    each_animation(style, v, |a, n| a.name = n);
-                }
-            }
-        }
+        "animation" | "animation-name" => apply_animation_names(name, comps, style, None),
         "animation-duration" => {
             if let Some(v) = single_list(comps, super::seconds) {
                 each_animation(style, v, |a, d| a.duration = d);
