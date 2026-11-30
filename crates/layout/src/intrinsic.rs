@@ -2,8 +2,40 @@
 
 use crate::block::{horizontal_extras, Layouter};
 use crate::inline::{item_style, Piece};
-use crate::tree::{BoxKind, Formatting, LayoutBox};
-use rabbithole_style::{BoxSizing, Length};
+use crate::tree::{BoxKind, Flow, Formatting, LayoutBox};
+use rabbithole_style::{BoxSizing, Clear, Length};
+
+#[derive(Default)]
+struct FloatWidths {
+    left: f32,
+    right: f32,
+    widest: f32,
+}
+
+impl FloatWidths {
+    fn add(&mut self, flow: Flow, clear: Clear, width: f32) {
+        let clears_left = matches!(clear, Clear::Left | Clear::Both) && self.left > 0.0;
+        let clears_right = matches!(clear, Clear::Right | Clear::Both) && self.right > 0.0;
+        if clears_left || clears_right {
+            self.widest = self.max_width();
+            if clears_left {
+                self.left = 0.0;
+            }
+            if clears_right {
+                self.right = 0.0;
+            }
+        }
+        if flow == Flow::FloatRight {
+            self.right += width;
+        } else {
+            self.left += width;
+        }
+    }
+
+    fn max_width(&self) -> f32 {
+        self.widest.max(self.left + self.right)
+    }
+}
 
 /// A length for intrinsic contributions: percentages resolve against zero
 /// (`calc(10% + 100px)` counts 100px).
@@ -193,10 +225,7 @@ impl<'a> Layouter<'a> {
                     let mut min: f32 = 0.0;
                     let mut max: f32 = 0.0;
                     let is_row = b.formatting == Formatting::TableRow;
-                    // Consecutive floats sit side by side at max-content:
-                    // their widths add up (left and right separately, as in
-                    // browsers) until a clear or an in-flow block.
-                    let (mut float_left, mut float_right): (f32, f32) = (0.0, 0.0);
+                    let mut floats = FloatWidths::default();
                     for c in &mut b.children {
                         let is_float = c.flow.is_float();
                         if !(c.is_in_flow() || is_float) {
@@ -226,29 +255,13 @@ impl<'a> Layouter<'a> {
                         }
                         min = min.max(cmin + ex);
                         if is_float {
-                            use rabbithole_style::Clear;
-                            let clear = c.style.clear;
-                            if matches!(clear, Clear::Left | Clear::Both) && float_left > 0.0 {
-                                max = max.max(float_left + float_right);
-                                float_left = 0.0;
-                            }
-                            if matches!(clear, Clear::Right | Clear::Both) && float_right > 0.0 {
-                                max = max.max(float_left + float_right);
-                                float_right = 0.0;
-                            }
-                            if c.style.float == rabbithole_style::Float::Right {
-                                float_right += cmax + ex;
-                            } else {
-                                float_left += cmax + ex;
-                            }
+                            floats.add(c.flow, c.style.clear, cmax + ex);
                         } else {
-                            max = max.max(float_left + float_right).max(cmax + ex);
-                            float_left = 0.0;
-                            float_right = 0.0;
+                            max = max.max(floats.max_width()).max(cmax + ex);
+                            floats = FloatWidths::default();
                         }
                     }
-                    max = max.max(float_left + float_right);
-                    (min, max)
+                    (min, max.max(floats.max_width()))
                 }
                 Formatting::Flex => self.flex_intrinsic(b),
                 Formatting::Grid => self.grid_intrinsic(b),
@@ -303,6 +316,7 @@ impl<'a> Layouter<'a> {
         let mut line: f32 = 0.0;
         let mut run: f32 = 0.0;
         let mut pending_space: f32 = 0.0;
+        let mut floats = FloatWidths::default();
         // text-indent widens the first line (percentages resolve against
         // a zero base here, as in browsers).
         let indent = cstyle.text_indent.resolve_or_zero(0.0);
@@ -439,11 +453,10 @@ impl<'a> Layouter<'a> {
                     line += e;
                     run += e;
                 }
-                Piece::Atomic(c, _) | Piece::Float(c) => {
-                    let before = !matches!(p, Piece::Atomic(_, false));
+                Piece::Atomic(c, before) => {
                     let ex = extras_px(&b.children[*c].style);
                     let (cmin, cmax) = self.intrinsic(&mut b.children[*c]);
-                    if container_wraps && before && !lead {
+                    if container_wraps && *before && !lead {
                         min = min.max(run - trail - space_trail);
                         run = soft_indent;
                     }
@@ -457,6 +470,16 @@ impl<'a> Layouter<'a> {
                     trail = 0.0;
                     space_trail = 0.0;
                 }
+                Piece::Float(c) => {
+                    // A float narrows the line from the side without joining
+                    // the text run. Clearance ends the run of floats on the
+                    // cleared side, so those widths no longer add together.
+                    let child = &mut b.children[*c];
+                    let ex = extras_px(&child.style);
+                    let (cmin, cmax) = self.intrinsic(child);
+                    min = min.max(cmin + ex);
+                    floats.add(child.flow, child.style.clear, (cmax + ex).max(0.0));
+                }
                 Piece::Abs(_) => {}
                 Piece::Gap(w) => {
                     run += w;
@@ -468,7 +491,8 @@ impl<'a> Layouter<'a> {
                     lead = false;
                     min = min.max(run - trail - space_trail);
                     run = forced_indent;
-                    max = max.max(line - trail);
+                    max = max.max(line - trail + floats.max_width());
+                    floats = FloatWidths::default();
                     line = forced_indent;
                     pending_space = 0.0;
                     trail = 0.0;
@@ -476,7 +500,7 @@ impl<'a> Layouter<'a> {
             }
         }
         min = min.max(run - trail - space_trail);
-        max = max.max(line - trail);
+        max = max.max(line - trail + floats.max_width());
         b.pieces = Some(pieces);
         (min, max)
     }
