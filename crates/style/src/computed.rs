@@ -2626,6 +2626,8 @@ impl ComputedStyle {
             && self.user_select == o.user_select
             && self.border_collapse == o.border_collapse
             && self.border_spacing == o.border_spacing
+            && self.caption_side_bottom == o.caption_side_bottom
+            && self.empty_cells_hide == o.empty_cells_hide
             && self.orphans == o.orphans
             && self.widows == o.widows
     }
