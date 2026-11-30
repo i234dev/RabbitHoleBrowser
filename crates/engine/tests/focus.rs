@@ -83,3 +83,22 @@ fn tab_traverses_shadow_focus_scopes_in_both_directions() {
     engine.key_input(&mut page, "Tab", "Tab", true, Modifiers { shift: true, ..Modifiers::default() });
     assert_eq!(page.state.focused, Some(before));
 }
+
+#[test]
+fn focusing_body_without_tabindex_preserves_current_keyboard_position() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, "<!doctype html><input id=a><input id=b>");
+    let first = page.doc.element_by_id("a").unwrap();
+    let second = page.doc.element_by_id("b").unwrap();
+    let body = page.doc.body().unwrap();
+    engine.focus_element(&mut page, Some(first));
+    engine.eval_in_page(&mut page, "document.body.focus()");
+    assert_eq!(page.state.focused, Some(first));
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers::default());
+    assert_eq!(page.state.focused, Some(second));
+
+    engine.eval_in_page(&mut page, "document.body.tabIndex = -1; document.body.focus()");
+    assert_eq!(page.state.focused, Some(body));
+    engine.eval_in_page(&mut page, "document.documentElement.focus()");
+    assert_eq!(page.state.focused, None);
+}
