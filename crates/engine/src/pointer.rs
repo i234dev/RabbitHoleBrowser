@@ -465,6 +465,31 @@ impl Page {
         true
     }
 
+    pub(crate) fn document_autofocus_target(&self, node: NodeId) -> Option<NodeId> {
+        let doc = &self.doc;
+        if !doc.is_connected(node) || !doc.has_autofocus_attribute(node) {
+            return None;
+        }
+        // Dialog and popover autofocus is scoped to the element's own
+        // focusing steps, including when a candidate is inside its shadow.
+        let mut ancestor = Some(node);
+        while let Some(node) = ancestor {
+            if doc.element(node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html
+                && (el.tag == "dialog" || el.attr("popover").is_some()))
+            {
+                return None;
+            }
+            ancestor = doc.parent(node).or_else(|| doc.shadow_host(node));
+        }
+        let rendered = |child| self.rendered_focusable(child)
+            && std::iter::successors(Some(child), |&n| doc.flat_parent(n)).any(|ancestor| ancestor == Document::ROOT);
+        if shadow_delegates_focus(doc, node) {
+            doc.shadow_focus_delegate(node, &rendered)
+        } else {
+            rendered(node).then_some(node)
+        }
+    }
+
     fn click_focus_target(&self, target: NodeId) -> Option<NodeId> {
         let doc = &self.doc;
         if doc.shadow_roots.is_empty() {

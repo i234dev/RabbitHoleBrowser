@@ -2913,15 +2913,8 @@ impl Page {
         let id = fragment.trim_start_matches('#');
         let id = rabbithole_net::percent_decode(id);
         let max = (self.content_height() - self.viewport.height).max(0.0);
-        if !id.is_empty() {
-            let node = self.doc.element_by_id(&id).or_else(|| {
-                self.doc
-                    .descendants(Document::ROOT)
-                    .find(|&n| self.doc.is_element(n, "a") && self.doc.attr(n, "name") == Some(id.as_str()))
-            });
-            if let Some(r) = node.and_then(|n| self.rect_of(n)) {
-                return Some(r.y.clamp(0.0, max));
-            }
+        if let Some(r) = self.anchor_node(&id).and_then(|n| self.rect_of(n)) {
+            return Some(r.y.clamp(0.0, max));
         }
         (id.is_empty() || id.eq_ignore_ascii_case("top")).then_some(0.0)
     }
@@ -2932,12 +2925,17 @@ impl Page {
         if id.is_empty() {
             return Some(Rect::new(0.0, 0.0, 0.0, 0.0));
         }
-        let node = self.doc.element_by_id(id).or_else(|| {
-            self.doc
-                .descendants(Document::ROOT)
+        self.anchor_node(id).and_then(|node| self.rect_of(node))
+    }
+
+    pub(crate) fn anchor_node(&self, id: &str) -> Option<NodeId> {
+        if id.is_empty() {
+            return None;
+        }
+        self.doc.element_by_id(id).or_else(|| {
+            self.doc.descendants(Document::ROOT)
                 .find(|&n| self.doc.is_element(n, "a") && self.doc.attr(n, "name") == Some(id))
-        })?;
-        self.rect_of(node)
+        })
     }
 
     /// Border-box rect of an element (document coordinates); climbs to a

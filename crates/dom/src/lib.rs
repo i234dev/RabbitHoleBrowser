@@ -282,6 +282,14 @@ struct OpenPopover {
     mode: &'static str,
 }
 
+#[derive(Clone, Default)]
+enum DocumentAutofocus {
+    #[default]
+    Absent,
+    Candidates(Vec<NodeId>),
+    Processed,
+}
+
 #[derive(Clone)]
 pub struct Document {
     identity: DocumentIdentity,
@@ -341,6 +349,7 @@ pub struct Document {
     pub pending_srcdoc: std::collections::HashSet<NodeId>,
     /// Assigning src can replace deferred navigation even when the text is unchanged.
     pub pending_iframe_src: std::collections::HashSet<NodeId>,
+    autofocus: DocumentAutofocus,
     /// Quirks mode decided by the parser from the DOCTYPE.
     pub quirks_mode: QuirksMode,
     /// Whether a document parser may attach declarative shadow roots.
@@ -478,6 +487,7 @@ impl Document {
             parsed_svg_script_text: HashMap::new(),
             pending_srcdoc: Default::default(),
             pending_iframe_src: Default::default(),
+            autofocus: DocumentAutofocus::default(),
             quirks_mode: QuirksMode::NoQuirks,
             allow_declarative_shadow_roots: false,
             is_html: true,
@@ -609,6 +619,9 @@ impl Document {
             }
         }
         self.record_initial_dialog_close_order(id);
+        if matches!(self.autofocus, DocumentAutofocus::Absent) && self.has_autofocus_attribute(id) {
+            self.autofocus = DocumentAutofocus::Candidates(Vec::new());
+        }
         id
     }
 
@@ -709,6 +722,9 @@ impl Document {
         if self.history.pending.is_some() { self.history_child(parent, child, last, None, true); }
         self.record(Mutation::Children { parent, child });
         self.select_tree_changed(parent, child, true);
+        if matches!(self.autofocus, DocumentAutofocus::Candidates(_)) {
+            self.queue_autofocus_insertions(child);
+        }
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -974,6 +990,9 @@ impl Document {
                 if self.history.pending.is_some() { self.history_child(parent, child, prev, Some(r), true); }
                 self.record(Mutation::Children { parent, child });
                 self.select_tree_changed(parent, child, true);
+                if matches!(self.autofocus, DocumentAutofocus::Candidates(_)) {
+                    self.queue_autofocus_insertions(child);
+                }
             }
         }
     }
@@ -1377,11 +1396,63 @@ impl Document {
                 self.close_order.remove(&id);
             }
         }
+        if name == "autofocus" && value.is_some() && matches!(self.autofocus, DocumentAutofocus::Absent) {
+            self.autofocus = DocumentAutofocus::Candidates(Vec::new());
+        }
         self.select_attribute_changed(id, &name, old.is_some(), value.is_some());
         if self.lookup.active() {
             self.lookup.attr_changed(id, &name, old.as_deref(), value);
         }
         self.record(Mutation::Attr { node: id, name, old });
+    }
+
+    pub fn has_autofocus_attribute(&self, node: NodeId) -> bool {
+        self.element(node).is_some_and(|element| {
+            matches!(element.ns, Namespace::Html | Namespace::Svg) && element.attr("autofocus").is_some()
+                && self.attr_namespace(node, "autofocus").is_none()
+        })
+    }
+
+    fn queue_autofocus_insertions(&mut self, node: NodeId) {
+        if self.nodes[node].first_child.is_none() && self.shadow_root(node).is_none() {
+            if self.has_autofocus_attribute(node) && self.is_connected(node) {
+                if let DocumentAutofocus::Candidates(candidates) = &mut self.autofocus {
+                    candidates.push(node);
+                }
+            }
+            return;
+        }
+        if !self.is_connected(node) {
+            return;
+        }
+        // Inserting a host also connects its shadow descendants.
+        let inserted = self.shadow_including_descendants(node).into_iter()
+            .filter(|&node| self.has_autofocus_attribute(node)).collect::<Vec<_>>();
+        if let DocumentAutofocus::Candidates(candidates) = &mut self.autofocus {
+            candidates.extend(inserted);
+        }
+    }
+
+    pub fn has_autofocus_candidates(&self) -> bool {
+        matches!(&self.autofocus, DocumentAutofocus::Candidates(candidates) if !candidates.is_empty())
+    }
+
+    pub fn take_autofocus_candidates(&mut self) -> Vec<NodeId> {
+        let DocumentAutofocus::Candidates(candidates) = &mut self.autofocus else { return Vec::new() };
+        let mut candidates = std::mem::take(candidates);
+        if candidates.len() > 1 {
+            // Reinsertion supersedes the earlier position. Deduplicate in
+            // reverse order so a long candidate list is processed linearly.
+            candidates.reverse();
+            let mut seen = std::collections::HashSet::with_capacity(candidates.len());
+            candidates.retain(|&node| seen.insert(node));
+            candidates.reverse();
+        }
+        candidates
+    }
+
+    pub fn stop_document_autofocus(&mut self) {
+        self.autofocus = DocumentAutofocus::Processed;
     }
 
     /// Is the node attached to the document (reachable from the root,
