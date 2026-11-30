@@ -98,8 +98,8 @@ pub struct StyledTree {
     pub font_faces: Vec<FontFace>,
     /// `@color-profile` rules: (name, absolute URL of the profile).
     pub color_profiles: Vec<(String, String)>,
-    /// `@keyframes` by name: (offsets, declarations) per frame, raw.
-    pub keyframes: HashMap<String, Vec<(Vec<f32>, Vec<Declaration>)>>,
+    /// Raw `@keyframes` by tree root and name: (offsets, declarations) per frame.
+    pub(crate) keyframes: HashMap<NodeId, HashMap<String, Rc<[(Vec<f32>, Vec<Declaration>)]>>>,
     /// Computed font size of the root element (px).
     pub root_font_size: f32,
 }
@@ -107,6 +107,24 @@ pub struct StyledTree {
 impl StyledTree {
     pub fn get(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
         self.styles.get(id).and_then(|s| s.as_ref())
+    }
+
+    /// Resolve an animation name in its reference scope, walking out through
+    /// shadow hosts. Return the definition's scope with its frames.
+    pub fn keyframes_for(
+        &self,
+        doc: &Document,
+        mut scope: Option<NodeId>,
+        name: &str,
+    ) -> Option<(Option<NodeId>, &[(Vec<f32>, Vec<Declaration>)])> {
+        loop {
+            let root = scope.unwrap_or(Document::ROOT);
+            if let Some(frames) = self.keyframes.get(&root).and_then(|rules| rules.get(name)) {
+                return Some((scope, frames.as_ref()));
+            }
+            let host = doc.shadow_host(scope?)?;
+            scope = doc.containing_shadow_root(host);
+        }
     }
 
     /// Style of a generated pseudo-element of `id`, if it generates a box.

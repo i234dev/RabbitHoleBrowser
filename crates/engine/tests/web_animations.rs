@@ -33,6 +33,57 @@ fn rgb(e: &Engine, page: &Page, x: u32, y: u32) -> (u8, u8, u8) {
 const BOX: &str = "<!doctype html><style>body { margin: 0 } #t { width: 100px; height: 100px; background: green }</style><div id=t></div>";
 
 #[test]
+fn css_animation_samples_and_exposes_keyframes_from_its_tree() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"
+        <!doctype html>
+        <style>
+            @keyframes scoped { from { width: 100px } to { width: 200px } }
+            #outside { animation: scoped 1s linear -0.5s paused; }
+        </style>
+        <div id=outside></div>
+        <div id=first>
+            <template shadowrootmode=open>
+                <style>
+                    @keyframes scoped { from { width: 0px } to { width: 100px } }
+                    #inside { animation: scoped 1s linear -0.5s paused; }
+                </style>
+                <div id=inside></div>
+                <div id=nested>
+                    <template shadowrootmode=open>
+                        <style>#leaf { animation: scoped 1s linear -0.5s paused; }</style>
+                        <div id=leaf></div>
+                    </template>
+                </div>
+            </template>
+        </div>
+        <div id=second>
+            <template shadowrootmode=open>
+                <style>
+                    @keyframes scoped { from { width: 200px } to { width: 300px } }
+                    #inside { animation: scoped 1s linear -0.5s paused; }
+                </style>
+                <div id=inside></div>
+            </template>
+        </div>
+    "#);
+    let actual = e.eval_in_page(&mut p, r#"
+        const first = document.getElementById('first').shadowRoot;
+        const second = document.getElementById('second').shadowRoot;
+        const nested = first.querySelector('#nested').shadowRoot;
+        const nodes = [document.getElementById('outside'), first.querySelector('#inside'),
+                       nested.querySelector('#leaf'), second.querySelector('#inside')];
+        nodes.map(node => {
+            const width = getComputedStyle(node).width;
+            const offsets = node.getAnimations()[0].effect.getKeyframes().map(frame => frame.width);
+            return width + ':' + offsets.join(',');
+        }).join('|');
+    "#);
+    assert_eq!(actual.trim_matches(|c| c == '\'' || c == '"'),
+        "150px:100px,200px|50px:0px,100px|50px:0px,100px|250px:200px,300px");
+}
+
+#[test]
 fn seeked_script_animation_reaches_computed_style_and_layout() {
     let mut e = engine();
     let mut p = load(
