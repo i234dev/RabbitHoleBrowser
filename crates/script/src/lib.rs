@@ -429,7 +429,7 @@ impl ScriptHost {
             constructing_form_data: Default::default(),
             dialog_transitions: Default::default(),
             dialog_close_requests: Default::default(),
-            dialog_toggle_tasks: Default::default(),
+            element_toggle_tasks: Default::default(),
             dialog_previous_focus: Default::default(),
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
             error_event_arguments: realm.new_private_symbol(rabbithole_js::JsStr::new("ErrorEvent.arguments")),
@@ -592,6 +592,7 @@ impl ScriptHost {
     /// the interpreter stacks are restored, the error is logged, and the
     /// entry point returns its "nothing happened" value.
     fn enter<R: PanicFallback>(&mut self, env: &mut dyn HostEnv, f: impl FnOnce(&mut Realm) -> R) -> R {
+        let details_toggles_pending = env.doc().has_pending_details_toggles();
         let _h = HostGuard::enter(env, self);
         let realm = self.agent.realm_mut();
         // Another realm of this agent may be running (a nested entry): it
@@ -603,6 +604,9 @@ impl ScriptHost {
         let mark = realm.stack_mark();
         let r = match rabbithole_js::panics::catch(|| {
             host::release_retired_frame_roots(realm);
+            if details_toggles_pending {
+                element::queue_pending_details_toggles(realm, 0);
+            }
             f(realm)
         }) {
             Ok(r) => r,
@@ -884,6 +888,11 @@ impl ScriptHost {
             return self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), event_type, EventInit::simple(true, false), true));
         }
         self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true))
+    }
+
+    /// Activate a details disclosure through the normal attribute mutation path.
+    pub fn toggle_details(&mut self, env: &mut dyn HostEnv, node: NodeId) {
+        self.enter(env, |realm| element::toggle_details(realm, NodeRef::main(node)));
     }
 
     /// Apply an embedder fragment navigation to the existing realm. Events are

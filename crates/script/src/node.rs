@@ -1093,6 +1093,7 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
         }
         added
     });
+    crate::element::queue_pending_details_toggles(realm, n.doc);
     // Scripts created through innerHTML never run.
     if n.doc == 0 {
         let st = state();
