@@ -442,6 +442,22 @@ fn nested_column_subgrids_measure_contents_against_definite_standalone_rows() {
 }
 
 #[test]
+fn orthogonal_row_subgrids_fit_independent_inline_tracks_to_the_actual_bound() {
+    let html = "<div id=grid><div id=sub><div><span></span> <span></span></div></div></div>";
+    let css = "body { margin: 0 } #grid { display: grid; width: max-content; place-content: start; \
+               grid-template-rows: ROW } \
+               #sub { display: grid; writing-mode: vertical-rl; grid-template-rows: subgrid; \
+                      font-size: 0; line-height: 0 } \
+               span { display: inline-block; width: 10px; height: 20px; vertical-align: top }";
+    for (row, width, height) in [("auto", 10.0, 40.0), ("25px", 20.0, 25.0)] {
+        let fx = Fx::new(html, &css.replace("ROW", row));
+        let tree = fx.layout();
+        assert_rect!(fx.rect(&tree, "sub"), 0.0, 0.0, width, height, tree);
+        assert!(close(fx.rect(&tree, "grid").h, height), "{}\n{}", row, tree.dump());
+    }
+}
+
+#[test]
 fn opposite_vertical_grid_subgrid_shares_and_reverses_parent_rows() {
     let fx = Fx::new(
         "<div id=grid><div id=sub><div id=item></div></div></div>",
