@@ -736,6 +736,50 @@ fn adopting_a_shadow_host_keeps_nested_roots_and_callback_order() {
 }
 
 #[test]
+fn inserting_a_shadow_root_moves_its_children_and_records_the_removal() {
+    let (mut env, mut host) = setup("<div></div>");
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        const target = document.implementation.createHTMLDocument('');
+        customElements.define('x-shadow-fragment-child', class extends HTMLElement {
+            connectedCallback() { trace.push('connected:' + (this.ownerDocument === target)); }
+            disconnectedCallback() { trace.push('disconnected'); }
+            adoptedCallback(from, to) { trace.push('adopted:' + (from === document && to === target)); }
+        });
+        const host = document.body.appendChild(document.createElement('div'));
+        const root = host.attachShadow({mode: 'open'});
+        const child = root.appendChild(document.createElement('x-shadow-fragment-child'));
+        const nestedRoot = child.attachShadow({mode: 'open'});
+        const text = root.appendChild(document.createTextNode('text'));
+        const observer = new MutationObserver(() => {});
+        observer.observe(root, {childList: true});
+        try { nestedRoot.appendChild(root); }
+        catch (error) { console.log(error.name, root.firstChild === child); }
+        try { target.adoptNode(root); }
+        catch (error) { console.log(error.name, root.firstChild === child); }
+        trace.length = 0;
+        const marker = target.body.appendChild(target.createElement('i'));
+        console.log(target.body.insertBefore(root, marker) === root, trace.join('|'));
+        console.log(host.shadowRoot === root, root.host === host, root.parentNode === null,
+            root.ownerDocument === document, root.childNodes.length, target.body.childNodes.length,
+            target.body.firstChild === child, child.nextSibling === text, text.nextSibling === marker,
+            child.ownerDocument === target, nestedRoot.ownerDocument === target);
+        const records = observer.takeRecords();
+        const record = records[0];
+        console.log(records.length, record?.target === root, record?.removedNodes.length,
+            record?.removedNodes[0] === child, record?.removedNodes[1] === text,
+            record?.addedNodes.length, record?.previousSibling === null, record?.nextSibling === null);
+    "#);
+    assert_eq!(out, [
+        "HierarchyRequestError true",
+        "HierarchyRequestError true",
+        "true disconnected|adopted:true|connected:true",
+        "true true true true 0 3 true true true true true",
+        "1 true 2 true true 0 true true",
+    ]);
+}
+
+#[test]
 fn shadow_adoption_clears_live_adopted_sheet_lists_on_document_change() {
     let (mut env, mut host) = setup("<div></div>");
     let out = run(&mut env, &mut host, r#"

@@ -262,6 +262,10 @@ fn is_connected(n: NodeRef) -> bool {
 /// the target document. Existing wrappers (and their listeners) follow the
 /// moved nodes, so script references stay valid.
 pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeRef {
+    adopt_with_removal(realm, child, target_doc, false)
+}
+
+fn adopt_with_removal(realm: &mut Realm, child: NodeRef, target_doc: u32, already_removed_from_connected_tree: bool) -> NodeRef {
     if child.doc == target_doc {
         return child;
     }
@@ -270,7 +274,8 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     let _source_frame = FrameDocument::lookup(child.doc);
     let removed_from_connected_tree = crate::agent::multi_realm(realm)
         && frame_id_of(child.doc).is_some()
-        && with_doc(child.doc, |d| d.parent(child.node).is_some_and(|parent| d.is_connected(parent)));
+        && (already_removed_from_connected_tree
+            || with_doc(child.doc, |d| d.parent(child.node).is_some_and(|parent| d.is_connected(parent))));
     remove_node(realm, child);
     // (Main document, script-created documents and same-origin frame
     // documents all go through `with_doc`.)
@@ -428,7 +433,13 @@ fn insert_pre_checks(realm: &mut Realm, parent: NodeRef, node: NodeRef) -> JsRes
     if !matches!(parent_kind, Kind::Document | Kind::Fragment | Kind::Element) {
         return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "This node type does not support this method."));
     }
-    if node.doc == parent.doc && (node.node == parent.node || with_doc(parent.doc, |doc| doc.is_ancestor(node.node, parent.node))) {
+    if node.doc == parent.doc && (node.node == parent.node || with_doc(parent.doc, |doc| {
+        if doc.shadow_hosts.is_empty() {
+            doc.is_ancestor(node.node, parent.node)
+        } else {
+            doc.is_shadow_including_inclusive_ancestor(node.node, parent.node)
+        }
+    })) {
         return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "The new child element contains the parent."));
     }
     Ok(parent_kind)
@@ -707,27 +718,36 @@ fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: NodeRef, befor
     if matches!(insertion, Insertion::PreInsert) {
         ensure_insert_validity(realm, parent, child, before, false)?;
     }
-    let inserted: Vec<NodeRef> = if is_fragment(child) {
-        // Replace explicitly adopts its replacement before insertion.
-        let child = if matches!(insertion, Insertion::Replace) {
+    let (fragment, shadow_root) = with_doc(child.doc, |doc| match doc.tag(child.node) {
+        Some("#fragment") => (true, false),
+        Some("#shadow-root") => (true, true),
+        _ => (false, false),
+    });
+    let inserted: Vec<NodeRef> = if fragment {
+        // A shadow root stays with its host. Only its children move.
+        let child = if !shadow_root && matches!(insertion, Insertion::Replace) {
             adopt(realm, child, parent.doc)
         } else {
             child
         };
         let mut kids = children_of(child);
+        let removed_from_connected_tree = shadow_root && child.doc != parent.doc && is_connected(child);
         with_doc(child.doc, |doc| {
             for k in &kids {
                 doc.detach(k.node);
             }
         });
-        if !kids.is_empty() && !state().borrow().observers.is_empty() {
+        if !kids.is_empty() && (shadow_root || !state().borrow().observers.is_empty()) {
             // The source mutation precedes adoption so its node identities
             // follow the children into the destination document.
             record_child_list(realm, child, Vec::new(), kids.clone());
+            if shadow_root && child.doc == 0 && parent.doc != 0 {
+                mark_dirty();
+            }
         }
         if child.doc != parent.doc {
             for k in &mut kids {
-                *k = adopt(realm, *k, parent.doc);
+                *k = adopt_with_removal(realm, *k, parent.doc, removed_from_connected_tree);
             }
         }
         with_doc(parent.doc, |doc| {
