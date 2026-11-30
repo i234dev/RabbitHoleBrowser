@@ -3526,49 +3526,97 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool) -> JsResult<Value> {
     }
     dismiss_popovers_for_dialog(realm, n);
     if n.doc == 0 {
-        focus_open_dialog(realm, n);
+        focus_open_top_layer_element(realm, n);
     }
     Ok(Value::Undefined)
 }
 
-fn focus_open_dialog(realm: &mut Realm, dialog: NodeRef) {
-    let candidates = with_doc(dialog.doc, |doc| {
-        if !doc.is_connected(dialog.node) || doc.attr(dialog.node, "open").is_none() {
+fn focus_open_top_layer_element(realm: &mut Realm, element: NodeRef) {
+    let candidates = with_doc(element.doc, |doc| {
+        let dialog = doc.is_element(element.node, "dialog");
+        if !doc.is_connected(element.node) || !doc.popover_open(element.node) && (!dialog || doc.attr(element.node, "open").is_none()) {
             return None;
         }
-        let autofocus = doc.attr(dialog.node, "autofocus").is_some();
-        let candidates: Vec<_> = doc.shadow_including_descendants(dialog.node).into_iter().skip(1)
-            .filter(|&node| {
-                if !focusable_element(doc, node) { return false; }
+        let autofocus = doc.attr(element.node, "autofocus").is_some();
+        // Traverse this tree in order. A shadow host contributes its focus
+        // delegate at the host's position when its shadow root delegates.
+        let candidates: Vec<_> = doc.descendants(element.node).skip(1)
+            .filter_map(|node| {
+                let autofocus = doc.attr(node, "autofocus").is_some();
+                if !autofocus && (!dialog || doc.explicit_tab_index(node).is_some_and(|index| index < 0)) {
+                    return None;
+                }
                 let mut ancestor = Some(node);
                 while let Some(node) = ancestor {
-                    if node == dialog.node { return true; }
+                    if node == element.node { break; }
                     if doc.is_element(node, "dialog") || doc.attr(node, "hidden").is_some() {
-                        return false;
+                        return None;
                     }
                     ancestor = doc.flat_parent(node);
                 }
-                false
+                if ancestor.is_none() { return None; }
+                let focus = focus_delegate(doc, node).or_else(|| focusable_element(doc, node).then_some(node))?;
+                Some((focus, autofocus))
             })
-            .map(|node| (node, doc.attr(node, "autofocus").is_some()))
             .collect();
-        Some((autofocus, candidates))
+        let own_focus = if dialog {
+            Some(element.node)
+        } else {
+            focus_delegate(doc, element.node).or_else(|| focusable_element(doc, element.node).then_some(element.node))
+        };
+        Some((dialog, autofocus, own_focus, candidates))
     });
-    let Some((autofocus, candidates)) = candidates else { return };
+    let Some((dialog, autofocus, own_focus, candidates)) = candidates else { return };
+    if !dialog && !autofocus && candidates.is_empty() { return; }
     with_env(|env| env.ensure_layout());
     let visible = |node| with_env(|env| env.computed_style(node).is_none_or(|style| {
         style.display != rabbithole_style::Display::None && style.visibility == rabbithole_style::Visibility::Visible
     }));
     let target = if autofocus {
-        dialog.node
+        own_focus
     } else {
         candidates.iter().find(|&&(node, autofocus)| autofocus && visible(node))
             .or_else(|| candidates.iter().find(|&&(node, _)| visible(node)))
-            .map(|&(node, _)| node).unwrap_or(dialog.node)
+            .map(|&(node, _)| node).or_else(|| if dialog { own_focus } else { None })
     };
-    if visible(target) && with_doc(dialog.doc, |doc| !doc.is_inert(target)) {
+    if let Some(target) = target.filter(|&node| visible(node) && with_doc(element.doc, |doc| !doc.is_inert(node))) {
         set_script_focus(realm, Some(target));
+    } else if with_doc(element.doc, |doc| doc.is_modal(element.node)) {
+        let focused = state().borrow().focused;
+        if focused.is_some_and(|node| with_doc(element.doc, |doc| doc.is_inert(node))) {
+            set_script_focus(realm, None);
+        }
     }
+}
+
+fn focus_inside_top_layer(doc: &Document, element: NodeId, focus: NodeId) -> bool {
+    shadow_including_ancestor(doc, element, focus)
+        || std::iter::successors(Some(focus), |&node| doc.flat_parent(node)).any(|node| node == element)
+}
+
+pub(crate) fn update_popover_focus(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let element = this_node(realm, &arg(args, 0), "popover focus")?;
+    if element.doc == 0 {
+        if realm.to_boolean(&arg(args, 1)) {
+            focus_open_top_layer_element(realm, element);
+        } else {
+            let focused = state().borrow().focused;
+            if focused.is_some_and(|focus| with_doc(element.doc, |doc| focus_inside_top_layer(doc, element.node, focus))) {
+                let previous = node_of(realm, &arg(args, 2)).filter(|n| n.doc == element.doc)
+                    .map(|n| n.node).filter(|&node| with_doc(element.doc, |doc| {
+                        doc.is_connected(node) && !doc.is_inert(node) && !focus_inside_top_layer(doc, element.node, node)
+                    }));
+                set_script_focus(realm, previous);
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn top_layer_focused_element(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let element = this_node(realm, &arg(args, 0), "popover focus")?;
+    let focused = (element.doc == 0).then(|| state().borrow().focused).flatten();
+    Ok(wrap_opt(realm, element.doc, focused))
 }
 
 fn dialog_close(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -3628,7 +3676,7 @@ pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>)
     }
     let previous = host.borrow_mut().dialog_previous_focus.remove(&n);
     let focused = host.borrow().focused;
-    if n.doc == 0 && (was_modal || focused.is_some_and(|focus| with_doc(n.doc, |doc| shadow_including_ancestor(doc, n.node, focus)))) {
+    if n.doc == 0 && (was_modal || focused.is_some_and(|focus| with_doc(n.doc, |doc| focus_inside_top_layer(doc, n.node, focus)))) {
         let previous = previous.filter(|&node| with_doc(n.doc, |doc| doc.is_connected(node) && !doc.is_inert(node)));
         set_script_focus(realm, previous);
     }
