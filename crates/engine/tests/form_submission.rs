@@ -37,3 +37,33 @@ fn owner_changes_update_a_retained_collection_and_both_entry_lists() {
     let names = fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
     assert_eq!(names, ["before", "inside", "after"]);
 }
+
+#[test]
+fn submitter_validation_and_form_data_use_the_same_owned_button() {
+    let (engine, mut page) = setup(
+        "<!doctype html><form id=f><input required name=field value=ok></form>+         <button form=f name=action value=save>Save</button>",
+    );
+    assert_eq!(
+        engine.eval_in_page(&mut page, r#"
+            const form = document.getElementById('f'), input = form.elements[0];
+            const button = form.elements[1], events = [];
+            input.addEventListener('invalid', () => events.push('invalid'));
+            form.addEventListener('submit', event => {
+                events.push(event instanceof SubmitEvent && event.submitter === button ? 'submit' : 'wrong source');
+                event.preventDefault();
+            });
+            input.setCustomValidity('Blocked');
+            form.requestSubmit(button);
+            input.setCustomValidity('');
+            form.requestSubmit(button);
+            form.addEventListener('formdata', event => {
+                events.push(event instanceof FormDataEvent && event.bubbles && !event.cancelable ? 'formdata' : 'wrong data event');
+                event.formData.append('added', 'yes');
+                try { new FormData(form); } catch (error) { events.push(error.name); }
+            });
+            const data = new FormData(form, button);
+            [events.join(','), data.get('action'), data.get('added')].join('|')
+        "#),
+        "'invalid,submit,formdata,InvalidStateError|save|yes'",
+    );
+}

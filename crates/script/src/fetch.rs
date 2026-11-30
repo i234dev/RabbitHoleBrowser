@@ -1596,12 +1596,38 @@ pub(crate) fn make_form_data(realm: &mut Realm, fields: Vec<(String, String)>) -
 }
 
 fn form_data_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let mut fields = Vec::new();
-    if let Some(form) = node_of(realm, &arg(args, 0)) {
-        let (f, _) = with_doc(form.doc, |doc| crate::misc::forms_data_set(doc, form.node));
-        fields = f;
+    let form = arg(args, 0);
+    if form.is_undefined() {
+        return Ok(Value::Object(make_form_data(realm, Vec::new())));
     }
-    Ok(Value::Object(make_form_data(realm, fields)))
+    let Some(form) = node_of(realm, &form).filter(|n| with_doc(n.doc, |doc| doc.is_form(n.node))) else {
+        return realm.type_error("The first argument must be an HTMLFormElement.");
+    };
+    let submitter = crate::element::checked_submitter(realm, form, arg(args, 1))?;
+    let host = state();
+    if !host.borrow_mut().constructing_form_data.insert(form) {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The form is already constructing its entry list."));
+    }
+    let fields = with_doc(form.doc, |doc| crate::misc::forms_data_set(doc, form.node, submitter));
+    let data = make_form_data(realm, fields);
+    let _data_root = realm.root_object(data);
+    let event = crate::events::create_event(realm, "FormDataEvent", "formdata", &crate::EventInit::simple(true, false), true);
+    let _event_root = realm.root_object(event);
+    realm.define_property(event, "formData", Value::Object(data), ACC);
+    crate::events::dispatch_object(realm, TargetKey::Node(form), event, None);
+    host.borrow_mut().constructing_form_data.remove(&form);
+
+    // The listener's changes apply to the constructor result, which has its
+    // own entry list. The event's FormData can be retained by script.
+    let fields = realm.host_data::<FormDataData>(data).unwrap().fields.clone();
+    let result = make_form_data(realm, Vec::new());
+    let _result_root = realm.root_object(result);
+    if fields.iter().any(|(_, value)| matches!(value, FormValue::File(_))) {
+        fd_file_roots(realm, result);
+    }
+    realm.host_data_mut::<FormDataData>(result).unwrap().fields = fields;
+    fd_refresh_roots(realm, result);
+    Ok(Value::Object(result))
 }
 
 fn fd_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {

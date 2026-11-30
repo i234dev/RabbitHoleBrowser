@@ -523,14 +523,16 @@
     }
     return f;
   }
+  const formControlDisabled = N.formControlDisabled;
   const barred = (el) => {
-    if (el.disabled || el.closest && el.closest('fieldset[disabled]') && !el.closest('legend')) return true;
+    if (formControlDisabled(el)) return true;
     if (el.localName === 'input' && ['hidden', 'reset', 'button'].includes(el.type)) return true;
     if (el.localName === 'button' && el.type !== 'submit') return true;
     if (['output', 'fieldset', 'object'].includes(el.localName)) return true;
     if (el.hasAttribute && el.hasAttribute('readonly') && ['input', 'textarea'].includes(el.localName)) return true;
     return !!(el.closest && el.closest('datalist'));
   };
+  N.setFactory('invalidFormControl', (el) => !barred(el) && Object.values(validityFlags(el)).some(Boolean));
   function message(el, f) {
     const custom = customMessages.get(el);
     if (custom) return custom;

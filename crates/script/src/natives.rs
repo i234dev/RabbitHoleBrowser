@@ -722,6 +722,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "reflect", 5, crate::reflect::reflect_native);
     realm.define_method(o, "tokenList", 2, crate::element::reflected_token_list);
     realm.define_method(o, "formOwner", 1, crate::element::form_owner_native);
+    realm.define_method(o, "formControlDisabled", 1, crate::element::form_control_disabled);
     realm.define_method(o, "formElementsStamp", 1, crate::element::form_elements_stamp);
     realm.define_method(o, "historyTraverse", 3, crate::window::history_traverse_native);
     realm.define_method(o, "listenersThrew", 0, crate::events::listeners_threw);

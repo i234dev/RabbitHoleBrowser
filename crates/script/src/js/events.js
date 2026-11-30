@@ -210,9 +210,21 @@
     define(name, C);
   }
   for (const [name, , members] of EVENTS) if (!SLOTTED[name]) defaults(g[name], members);
+  class FormDataEvent extends g.Event {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeError('FormDataEvent requires two arguments.');
+      super(type, init);
+      const data = init?.formData;
+      if (!(data instanceof g.FormData)) throw new TypeError('formData must be a FormData object.');
+      assign(this, { formData: data }, { formData: null });
+    }
+  }
+  tag(FormDataEvent, 'FormDataEvent');
+  defaults(FormDataEvent, { formData: null });
+  N.registerProto('FormDataEvent', FormDataEvent.prototype);
+  define('FormDataEvent', FormDataEvent);
   const NEW_EVENTS = [
     ['CommandEvent', g.Event, { source: null, command: '' }],
-    ['FormDataEvent', g.Event, { formData: null }],
     ['PageRevealEvent', g.Event, { viewTransition: null }],
     ['PageSwapEvent', g.Event, { activation: null, viewTransition: null }],
     ['TrackEvent', g.Event, { track: null }],

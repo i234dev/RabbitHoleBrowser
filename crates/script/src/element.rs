@@ -2110,6 +2110,11 @@ pub(crate) fn form_owner_native(realm: &mut Realm, _this: Value, args: &[Value])
     input_form(realm, arg(args, 0), &[])
 }
 
+pub(crate) fn form_control_disabled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let node = this_node(realm, &arg(args, 0), "disabled")?;
+    Ok(Value::Bool(with_doc(node.doc, |doc| doc.form_control_disabled(node.node))))
+}
+
 fn input_labels(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "labels")?;
     let id = get_attribute(n, "id");
@@ -2521,7 +2526,7 @@ fn form_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 
 fn form_submit(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "submit")?;
-    if n.doc == 0 {
+    if n.doc == 0 && !state().borrow().constructing_form_data.contains(&n) {
         with_env(|env| env.submit_form(n.node, None));
     }
     Ok(Value::Undefined)
@@ -2529,16 +2534,29 @@ fn form_submit(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 
 fn form_request_submit(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "requestSubmit")?;
-    let submitter = node_of(realm, &arg(args, 0)).map(|s| s.node);
-    if !crate::events::begin_submission_events(n) {
-        return Ok(Value::Undefined);
-    }
-    let go = crate::events::prepare_submission(realm, n, submitter) && !crate::events::dispatch(realm, TargetKey::Node(n), "submit", crate::EventInit::simple(true, true), false).default_prevented;
-    crate::events::end_submission_events(n);
-    if go && n.doc == 0 {
-        with_env(|env| env.submit_form(n.node, submitter));
-    }
+    let submitter = checked_submitter(realm, n, arg(args, 0))?;
+    crate::events::submit_from_activation(realm, n, submitter);
     Ok(Value::Undefined)
+}
+
+pub(crate) fn checked_submitter(realm: &mut Realm, form: NodeRef, value: Value) -> JsResult<Option<NodeId>> {
+    if matches!(value.v(), V::Null | V::Undefined) {
+        return Ok(None);
+    }
+    let Some(submitter) = node_of(realm, &value) else {
+        return realm.type_error("The submitter is not a submit button.");
+    };
+    let (button, owner) = with_doc(submitter.doc, |doc| {
+        let button = doc.is_submit_button(submitter.node);
+        (button, button.then(|| doc.form_owner(submitter.node)).flatten())
+    });
+    if !button {
+        return realm.type_error("The submitter is not a submit button.");
+    }
+    if submitter.doc != form.doc || owner != Some(form.node) {
+        return Err(crate::misc::dom_exception(realm, "NotFoundError", "The submitter is not owned by this form."));
+    }
+    Ok(Some(submitter.node))
 }
 
 fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
