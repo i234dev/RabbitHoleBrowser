@@ -238,6 +238,24 @@ pub struct EngineEnv<'a> {
 }
 
 impl EngineEnv<'_> {
+    fn navigate_form_request(&mut self, form: NodeId, submitter: Option<NodeId>, request: Option<Request>) {
+        let Some(request) = request else { return };
+        let doc = &self.page.doc;
+        let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target"));
+        if let Some(name) = target.filter(|name| !name.is_empty() && !name.starts_with('_')) {
+            let child = doc.descendants(Document::ROOT).find(|&node| {
+                matches!(doc.tag(node), Some("iframe" | "frame")) && doc.attr(node, "name") == Some(name)
+            });
+            if let Some(node) = child {
+                if self.ensure_frame(node).is_some() {
+                    self.engine.load_frame_request(self.page, node, request);
+                }
+                return;
+            }
+        }
+        self.page.script.pending_navigation = Some(PendingNavigation { request, replace: false });
+    }
+
     fn with_frame_layout<T>(&mut self, frame: Option<u64>, read: impl FnOnce(&Page) -> Option<T>) -> Option<T> {
         let Some(id) = frame.filter(|&id| id != self.page.frame_id) else {
             self.ensure_layout();
@@ -578,22 +596,12 @@ impl HostEnv for EngineEnv<'_> {
         });
     }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
-        if let Some(req) = self.page.submit_request(form, submitter, &|_| Vec::new()) {
-            let doc = &self.page.doc;
-            let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target"));
-            if let Some(name) = target.filter(|name| !name.is_empty() && !name.starts_with('_')) {
-                let child = doc.descendants(Document::ROOT).find(|&node| {
-                    matches!(doc.tag(node), Some("iframe" | "frame")) && doc.attr(node, "name") == Some(name)
-                });
-                if let Some(node) = child {
-                    if self.ensure_frame(node).is_some() {
-                        self.engine.load_frame_request(self.page, node, req);
-                    }
-                    return;
-                }
-            }
-            self.page.script.pending_navigation = Some(PendingNavigation { request: req, replace: false });
-        }
+        let request = self.page.submit_request(form, submitter, &|_| Vec::new());
+        self.navigate_form_request(form, submitter, request);
+    }
+    fn submit_form_entries(&mut self, form: NodeId, submitter: Option<NodeId>, entries: &[(String, rabbithole_script::FormSubmissionValue)]) {
+        let request = crate::forms::submit_request_with_entries(self.page, form, submitter, &|_| Vec::new(), Some(entries));
+        self.navigate_form_request(form, submitter, request);
     }
     fn cookies(&mut self) -> String {
         match &self.engine.loader.fetcher.cookies {

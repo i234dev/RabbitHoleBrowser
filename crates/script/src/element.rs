@@ -2526,9 +2526,7 @@ fn form_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 
 fn form_submit(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "submit")?;
-    if n.doc == 0 && !state().borrow().constructing_form_data.contains(&n) {
-        with_env(|env| env.submit_form(n.node, None));
-    }
+    crate::events::complete_form_submission(realm, n, None);
     Ok(Value::Undefined)
 }
 

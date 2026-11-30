@@ -203,6 +203,17 @@ pub fn form_data_set(
 
 /// Build the HTTP request for submitting `form` (HTML §4.10.21.3).
 pub fn submission_request(page: &Page, form: NodeId, submitter: Option<NodeId>, files: &dyn Fn(NodeId) -> Vec<ChosenFile>) -> Option<Request> {
+    submit_request_with_entries(page, form, submitter, files, None)
+}
+
+pub(crate) fn submit_request_with_entries(
+    page: &Page,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    files: &dyn Fn(NodeId) -> Vec<ChosenFile>,
+    entries: Option<&[(String, rabbithole_script::FormSubmissionValue)]>,
+) -> Option<Request> {
+    use rabbithole_script::FormSubmissionValue;
     let doc = &page.doc;
     if !doc.is_connected(form) {
         return None;
@@ -217,11 +228,31 @@ pub fn submission_request(page: &Page, form: NodeId, submitter: Option<NodeId>, 
     let mut url = if action.trim().is_empty() { page.url.clone() } else { page.resolve(&action)? };
     let method = attr("method").map(|m| m.trim().to_ascii_lowercase()).unwrap_or_else(|| "get".into());
     let enctype = attr("enctype").map(|e| e.trim().to_ascii_lowercase()).unwrap_or_default();
-    let (fields, file_parts) = form_data_set(doc, form, submitter, files);
+    let (fields, file_parts) = if let Some(entries) = entries {
+        let fields = entries.iter().map(|(name, value)| {
+            let value = match value {
+                FormSubmissionValue::Text(text) => text,
+                FormSubmissionValue::File { filename, .. } => filename,
+            };
+            (name.clone(), value.clone())
+        }).collect();
+        (fields, Vec::new())
+    } else {
+        form_data_set(doc, form, submitter, files)
+    };
 
     let req = match method.as_str() {
         "post" if url.is_http() => {
-            let body = if enctype == "multipart/form-data" || !file_parts.is_empty() {
+            let body = if let Some(entries) = entries.filter(|_| enctype == "multipart/form-data") {
+                use rabbithole_net::fetch::MultipartValue;
+                Body::multipart_entries(entries.iter().map(|(name, value)| {
+                    let value = match value {
+                        FormSubmissionValue::Text(text) => MultipartValue::Text(text),
+                        FormSubmissionValue::File { filename, mime, bytes } => MultipartValue::File { filename, mime, bytes },
+                    };
+                    (name.as_str(), value)
+                }))
+            } else if enctype == "multipart/form-data" || !file_parts.is_empty() {
                 Body::multipart(&fields, &file_parts)
             } else if enctype == "text/plain" {
                 let text = fields.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect::<String>();
