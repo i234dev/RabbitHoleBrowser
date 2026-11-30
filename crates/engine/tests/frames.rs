@@ -1300,6 +1300,27 @@ fn resized_frame_is_painted_whole() {
 }
 
 #[test]
+fn bridged_window_frame_element_keeps_the_owning_document_identity() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(&mut e, r#"
+        <iframe id=outer srcdoc="<iframe id='nested'></iframe>"></iframe>
+        <script>
+            let outerLoads = 0;
+            const outerElement = outer.contentWindow.frameElement;
+            const correctBeforeLoad = outerElement === outer;
+            outerElement.addEventListener('load', () => outerLoads++);
+        </script>
+    "#);
+    assert_eq!(eval(&e, &mut page, r#"
+        const child = outer.contentDocument.getElementById('nested');
+        const owner = child.contentWindow.frameElement;
+        [correctBeforeLoad, outerLoads, outer.contentWindow.frameElement === outer,
+         owner === child, owner.ownerDocument === outer.contentDocument].join('|');
+    "#), "true|1|true|true|true");
+}
+
+#[test]
 fn same_origin_child_scripts_its_parent() {
     let mut e = engine();
     let child_src = "<script>var d = parent.document; d.getElementById('out').textContent = 'from child:' + frameElement.id + ':' + (top.document === d) + ':' + d.title + ':' + (frameElement.ownerDocument === d); var s = d.createElement('span'); s.id = 'made'; d.body.appendChild(s);</script>";
