@@ -28,6 +28,7 @@ use std::rc::Rc;
 use rabbithole_dom::{Document, NodeData, NodeId};
 use rabbithole_html::{ParseStatus, Parser};
 use rabbithole_js::{JsResult, Realm, Value};
+use rabbithole_net::Url;
 
 use crate::env::with_env;
 use crate::host::{frame_id_of, mark_dirty, state, with_doc, NodeRef};
@@ -88,8 +89,8 @@ fn in_frame(realm: &mut Realm, d: u32, op: crate::DocumentOp) -> Option<JsResult
 /// A frame realm's side of [`in_frame`]: errors as "Name: message".
 pub(crate) fn foreign_op(realm: &mut Realm, op: crate::DocumentOp) -> crate::FrameReply {
     let r = match op {
-        crate::DocumentOp::Open => open(realm, 0),
-        crate::DocumentOp::Write(text) => write(realm, 0, &text),
+        crate::DocumentOp::Open(url) => open_with_url(realm, 0, url),
+        crate::DocumentOp::Write(text, url) => write_with_url(realm, 0, &text, url),
         crate::DocumentOp::Close => close(realm, 0),
     };
     match r {
@@ -105,15 +106,33 @@ pub(crate) fn foreign_op(realm: &mut Realm, op: crate::DocumentOp) -> crate::Fra
     }
 }
 
+/// A different entry document supplies its URL without a fragment. Its
+/// identity and URL must be captured before a possible realm bridge.
+fn entry_url_for_open(realm: &mut Realm, d: u32) -> Option<Url> {
+    let identity = crate::host::in_entry_realm(realm, || with_env(|env| env.doc().live_point_identity()));
+    if with_doc(d, |doc| identity.is_for_live_points(doc)) {
+        return None;
+    }
+    crate::host::in_entry_realm(realm, || {
+        Url::parse_absolute(&crate::window::current_href()).map(|url| url.without_fragment())
+    })
+}
+
 /// `document.open()` (HTML §8.4.1 "document open steps").
 pub(crate) fn open(realm: &mut Realm, d: u32) -> JsResult<()> {
-    if frame_id_of(d).is_some() {
+    let url = entry_url_for_open(realm, d);
+    open_with_url(realm, d, url)
+}
+
+fn open_with_url(realm: &mut Realm, d: u32, url: Option<Url>) -> JsResult<()> {
+    let frame = frame_id_of(d);
+    if frame.is_some() {
         // Listeners this realm added to the frame's nodes go too (the
         // frame's realm erases its own).
         if check_dynamic_markup(realm, d, "open").is_ok() {
             crate::events::erase_listeners_and_handlers(realm, d);
         }
-        if let Some(r) = in_frame(realm, d, crate::DocumentOp::Open) {
+        if let Some(r) = in_frame(realm, d, crate::DocumentOp::Open(url.clone())) {
             return r;
         }
     }
@@ -138,6 +157,11 @@ pub(crate) fn open(realm: &mut Realm, d: u32) -> JsResult<()> {
     let removed = crate::node::children_of(root);
     with_doc(d, |doc| doc.clear_children(Document::ROOT));
     crate::node::record_child_list(realm, root, Vec::new(), removed);
+    if let Some(url) = url.filter(|_| d == 0 || frame.is_some()) {
+        if with_env(|env| env.document_open_url_changed(frame, &url)) && d == 0 {
+            crate::window::record_document_open_url(realm, &url);
+        }
+    }
     let allow_dsd = with_doc(d, |doc| doc.allow_declarative_shadow_roots);
     let mut parser = Parser::new_with_options(scripting(d), allow_dsd);
     parser.set_insertion_point_at_end();
@@ -183,8 +207,17 @@ fn open_snapshot() {
 
 /// `document.write(text)` (HTML §8.4.3 "document write steps").
 pub(crate) fn write(realm: &mut Realm, d: u32, text: &str) -> JsResult<()> {
+    let url = if frame_id_of(d).is_some() || !has_insertion_point(d) {
+        entry_url_for_open(realm, d)
+    } else {
+        None
+    };
+    write_with_url(realm, d, text, url)
+}
+
+fn write_with_url(realm: &mut Realm, d: u32, text: &str, url: Option<Url>) -> JsResult<()> {
     if frame_id_of(d).is_some() {
-        if let Some(r) = in_frame(realm, d, crate::DocumentOp::Write(text.to_string())) {
+        if let Some(r) = in_frame(realm, d, crate::DocumentOp::Write(text.to_string(), url.clone())) {
             return r;
         }
     }
@@ -203,7 +236,7 @@ pub(crate) fn write(realm: &mut Realm, d: u32, text: &str) -> JsResult<()> {
         ap = parser_of(d);
     }
     if ap.as_ref().map(|a| a.borrow().parser.insertion_point().is_none()).unwrap_or(true) {
-        open(realm, d)?;
+        open_with_url(realm, d, url)?;
         ap = parser_of(d);
     }
     let Some(ap) = ap else { return Ok(()) };

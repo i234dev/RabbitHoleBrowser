@@ -774,6 +774,28 @@ impl HostEnv for EngineEnv<'_> {
             }
         }
     }
+    fn document_open_url_changed(&mut self, frame: Option<u64>, url: &Url) -> bool {
+        let engine = self.engine;
+        let page = match frame {
+            Some(id) if self.frame_fully_active(id) => {
+                let Some(page) = self.scriptable_frame_page(id) else { return false };
+                page
+            }
+            None if self.has_browsing_context() => &mut *self.page,
+            _ => return false,
+        };
+        let href = url.to_string();
+        page.url = url.clone();
+        if url.scheme != "about" {
+            page.base_url = url.clone();
+        }
+        page.doc.url = Some(href.clone());
+        if url.is_http() {
+            page.frames.set_lazy_history_base(url.clone());
+        }
+        engine.frames.borrow_mut().history_url_changed(page.frame_id, &href);
+        true
+    }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
         let request = self.page.submit_request(form, submitter, &|_| Vec::new());
         self.navigate_form_request(form, submitter, request);

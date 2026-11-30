@@ -290,8 +290,8 @@ pub enum FrameCall {
 /// A dynamic markup insertion call on a frame's document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DocumentOp {
-    Open,
-    Write(String),
+    Open(Option<rabbithole_net::Url>),
+    Write(String, Option<rabbithole_net::Url>),
     Close,
 }
 

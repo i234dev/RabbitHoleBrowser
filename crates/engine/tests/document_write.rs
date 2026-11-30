@@ -9,6 +9,39 @@ fn load(source:&str)->(Engine,rabbithole_engine::Page) {
 }
 
 #[test]
+fn document_open_and_implicit_write_use_the_entry_url_without_its_fragment() {
+    for shared in [false, true] {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.scripting = true;
+        engine.loader.load_scripts = true;
+        engine.shared_frame_agents = shared;
+        let mut page = engine.load_html(
+            "<iframe></iframe><iframe></iframe>",
+            Url::parse("https://example.test/entry#fragment").unwrap(),
+            Viewport { width: 800.0, height: 600.0 },
+        );
+        let value = engine.eval_in_page(&mut page, r#"
+            const [a, b] = Array.from(document.querySelectorAll('iframe'));
+            const initial = a.contentDocument, w = a.contentWindow;
+            const oldUrl = initial.URL;
+            const openReturnedSameDocument = initial.open() === initial;
+            b.contentDocument.write('<p id=parsed>implicit open</p>');
+            b.contentDocument.close();
+            [
+                oldUrl, openReturnedSameDocument, a.contentDocument === initial,
+                initial.URL, w.location.href, b.contentDocument.URL,
+                b.contentDocument.getElementById('parsed').textContent, document.URL,
+            ].join('|')
+        "#);
+        assert_eq!(
+            value.trim_matches('\''),
+            "about:blank|true|true|https://example.test/entry|https://example.test/entry|https://example.test/entry|implicit open|https://example.test/entry#fragment",
+            "shared realms {shared}",
+        );
+    }
+}
+
+#[test]
 fn loading_page_writes_three_lines_in_order_before_its_original_tail() {
     let (engine,mut page)=load(r#"<!doctype html><body><div id=a>antes</div><script id=s>
         for(var i=1;i<=3;i++)document.write('<p class=w>linea '+i+'</p>');
