@@ -222,6 +222,7 @@
     };
     Object.defineProperty(target, Symbol.toStringTag, { value: 'Window' });
     const local = new Set();
+    let abortSignal;
     p = new Proxy(target, {
       get(t, key) {
         if (typeof key === 'string' && key !== '' && String(Number(key) >>> 0) === key) {
@@ -242,7 +243,15 @@
         // same-origin frame's nodes are reflected in this realm with this
         // realm's prototypes, so this realm's interfaces stand in for the
         // frame's (`frame.contentWindow.DOMException`, `instanceof`).
-        if (typeof key === 'string' && /^[A-Z]/.test(key) && typeof g[key] === 'function' && sameOrigin(id)) return g[key];
+        if (typeof key === 'string' && /^[A-Z]/.test(key) && typeof g[key] === 'function' && sameOrigin(id)) {
+          // The signal is wrapped locally, but its timeout belongs to the
+          // frame that supplied the interface.
+          if (key === 'AbortSignal') {
+            abortSignal = info(id, 'abortSignal', abortSignal);
+            return abortSignal;
+          }
+          return g[key];
+        }
         if (typeof key === 'string' && key !== '') {
           // Named access to a child frame (`parent.frames['name']`).
           const child = info(id, 'named', key);

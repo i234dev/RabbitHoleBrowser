@@ -857,10 +857,49 @@ fn abort_signal_abort_static(realm: &mut Realm, _this: Value, args: &[Value]) ->
     Ok(Value::Object(s))
 }
 
+struct AbortTimeoutOwner {
+    frame: u64,
+    scope: std::rc::Weak<()>,
+}
+
+impl AbortTimeoutOwner {
+    fn is_active(&self) -> bool {
+        crate::env::with_env(|env| env.active_frame_task_scope(self.frame))
+            .is_some_and(|scope| scope.ptr_eq(&self.scope))
+    }
+}
+
+/// Expose the caller's AbortSignal wrapper with a timeout bound to the
+/// owning frame's current script scope. A saved function stays bound to
+/// that scope even if the WindowProxy now points at a new document.
+pub(crate) fn frame_abort_signal(realm: &mut Realm, frame: u64, cached: Value) -> Value {
+    let Some(scope) = crate::env::with_env(|env| env.active_frame_task_scope(frame)) else {
+        return cached;
+    };
+    if cached.as_object().and_then(|c| realm.native_data::<AbortTimeoutOwner>(c))
+        .is_some_and(|owner| owner.scope.ptr_eq(&scope))
+    {
+        return cached;
+    }
+    let owner = std::rc::Rc::new(AbortTimeoutOwner { frame, scope });
+    let ctor = realm.new_native_function_full("AbortSignal", 0, illegal_ctor, Some(owner.clone()), Vec::new(), true);
+    realm.define_property(ctor, "prototype", Value::Object(proto("AbortSignal")), 0);
+    realm.define_method(ctor, "abort", 1, abort_signal_abort_static);
+    realm.define_method(ctor, "any", 1, abort_signal_any);
+    let timeout = realm.new_native_function_full("timeout", 1, abort_signal_timeout_static, Some(owner), Vec::new(), false);
+    realm.define_property(ctor, "timeout", Value::Object(timeout), HIDDEN);
+    Value::Object(ctor)
+}
+
 fn abort_signal_timeout_static(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let s = new_abort_signal(realm);
     let ms = realm.to_number(arg(args, 0)).unwrap_or(0.0);
-    let f = realm.new_native_function_full("abortTimeout", 0, abort_timeout_fire, None, vec![Value::Object(s)], false);
+    let owner = native_data::<AbortTimeoutOwner>(realm);
+    if owner.as_ref().is_some_and(|owner| !owner.is_active()) {
+        return Ok(Value::Object(s));
+    }
+    let f = realm.new_native_function_full("abortTimeout", 0, abort_timeout_fire,
+        owner.map(|o| o as std::rc::Rc<dyn std::any::Any>), vec![Value::Object(s)], false);
     // The engine's own timer: a page that replaced `setTimeout` must not
     // see (or delay) the signal's timeout task.
     crate::window::add_timer(realm, Value::Object(f), ms, Vec::new(), false);
@@ -868,6 +907,9 @@ fn abort_signal_timeout_static(realm: &mut Realm, _this: Value, args: &[Value]) 
 }
 
 fn abort_timeout_fire(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    if native_data::<AbortTimeoutOwner>(realm).is_some_and(|owner| !owner.is_active()) {
+        return Ok(Value::Undefined);
+    }
     let caps = native_captures(realm);
     if let Some(V::Object(s)) = caps.first().map(Value::v) {
         let e = dom_exception(realm, "TimeoutError", "signal timed out");

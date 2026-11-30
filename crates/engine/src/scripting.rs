@@ -7,7 +7,7 @@ use rabbithole_gfx::Rect;
 use rabbithole_net::{Request, Response, Url};
 use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
 use rabbithole_style::ComputedStyle;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -48,6 +48,7 @@ impl Default for DialogPolicy {
 pub struct ScriptState {
     pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
     pub host: Option<ScriptHost>,
+    frame_task_scope: OnceCell<Rc<()>>,
     console_busy: bool,
     /// DOM changed by scripts since the last style/layout.
     pub dom_dirty: bool,
@@ -734,6 +735,35 @@ impl HostEnv for EngineEnv<'_> {
             None
         }
         id == self.page.frame_id || active_in(self.page, id).unwrap_or(true)
+    }
+    fn active_frame_task_scope(&self, id: u64) -> Option<std::rc::Weak<()>> {
+        fn active_frame(page: &Page, id: u64) -> Option<&Page> {
+            if page.frame_id == id {
+                return Some(page);
+            }
+            page.frames.children.iter()
+                .filter(|c| page.doc.is_connected(c.node))
+                .filter_map(|c| c.page.as_deref())
+                .find_map(|p| active_frame(p, id))
+        }
+
+        let mut branch = &*self.page;
+        let mut owner = active_frame(branch, id);
+        // Script entry takes the running child out of its parent's slot.
+        // Check that each such link is still connected and look for owners
+        // outside the running branch as we walk back up the tree.
+        for ancestor in crate::frames::ancestors() {
+            // SAFETY: live until the running child is restored to its slot.
+            let ancestor = unsafe { &*ancestor };
+            if !ancestor.frames.children.iter().any(|c| c.id == branch.frame_id && ancestor.doc.is_connected(c.node)) {
+                owner = None;
+            }
+            owner = owner.or_else(|| active_frame(ancestor, id));
+            branch = ancestor;
+        }
+        let owner = owner?;
+        (crate::frames::page_origin(owner) == crate::frames::page_origin(self.page))
+            .then(|| Rc::downgrade(owner.script.frame_task_scope.get_or_init(Rc::default)))
     }
     fn frame_url(&self, id: u64) -> Option<String> {
         if id == self.page.frame_id {

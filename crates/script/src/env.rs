@@ -221,6 +221,11 @@ pub trait HostEnv {
     fn frame_exists(&self, id: u64) -> bool {
         id == self.frame_id()
     }
+    /// Identity of a fully active same-origin frame's current script scope.
+    /// The id alone is insufficient because it survives navigation.
+    fn active_frame_task_scope(&self, _id: u64) -> Option<std::rc::Weak<()>> {
+        None
+    }
     /// URL of the document in frame `id`.
     fn frame_url(&self, _id: u64) -> Option<String> {
         None
