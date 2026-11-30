@@ -5,11 +5,12 @@
 //! an uncancelled click (links, submit/reset buttons, checkboxes and radios,
 //! labels, `<details>`/`<summary>`).
 
-use rabbithole_dom::{Document, NodeId};
+use rabbithole_dom::{BoundaryPoint, Document, NodeId};
 use rabbithole_net::Url;
 use rabbithole_script::{EventDetail, EventInit};
 
 use crate::forms::{control_kind, set_attr, ControlKind};
+use crate::select::SelectStart;
 use crate::scripting::{plain_init, EngineEnv, ScriptOutcome};
 use crate::{Engine, Page};
 
@@ -26,6 +27,15 @@ pub struct Modifiers {
 pub const BUTTON_PRIMARY: u8 = 0;
 pub const BUTTON_AUXILIARY: u8 = 1;
 pub const BUTTON_SECONDARY: u8 = 2;
+
+const SELECTION_DRAG_DISTANCE: f32 = 4.0;
+
+#[derive(Debug, Clone)]
+struct SelectionPress {
+    contain: Option<NodeId>,
+    focus: Option<NodeId>,
+    document: rabbithole_dom::DocumentWeak,
+}
 
 /// Pointer state kept per page.
 #[derive(Debug, Clone, Default)]
@@ -50,6 +60,9 @@ pub struct PointerState {
     pub frame_hover: Option<NodeId>,
     /// Iframe the press in progress started in.
     pub frame_press: Option<NodeId>,
+    primary_press_at: Option<(f32, f32)>,
+    selection_press: Option<SelectionPress>,
+    dragged: bool,
 }
 
 /// What the embedder should do after a click.
@@ -300,6 +313,10 @@ impl Engine {
     /// target changed) and `pointermove`/`mousemove`.
     pub fn pointer_move(&self, page: &mut Page, x: f32, y: f32, m: Modifiers) -> ScriptOutcome {
         let mut out = ScriptOutcome::default();
+        if page.pointer.down.is_some() && page.pointer.primary_press_at.is_some_and(|(px, py)| (x - px).hypot(y - py) > SELECTION_DRAG_DISTANCE) {
+            page.pointer.dragged = true;
+        }
+        self.extend_pointer_selection(page, x, y, &mut out);
         self.frame_pointer_move(page, x, y, m, &mut out);
         let target = page.node_at_viewport(x, y);
         let old = page.pointer.hover.filter(|&o| page.doc.is_connected(o));
@@ -409,6 +426,9 @@ impl Engine {
     /// A pointer press with an embedder-supplied consecutive-click count.
     pub fn pointer_down_counted(&self, page: &mut Page, x: f32, y: f32, button: u8, m: Modifiers, count: u8) -> PointerDown {
         page.pointer.frame_press = None;
+        page.pointer.primary_press_at = None;
+        page.pointer.selection_press = None;
+        page.pointer.dragged = false;
         if let Some(d) = self.frame_pointer_down(page, x, y, button, m, count) {
             return d;
         }
@@ -441,6 +461,7 @@ impl Engine {
         }
         page.pointer.down = Some((target, button));
         if button == BUTTON_PRIMARY {
+            page.pointer.primary_press_at = Some((x, y));
             page.state.active = Some(target);
             if page.has_dynamic_rules {
                 self.restyle(page);
@@ -449,6 +470,9 @@ impl Engine {
             if !prevented {
                 let focus = chain(&page.doc, target).into_iter().find(|&n| is_focusable(&page.doc, n));
                 out.merge(self.focus_element(page, focus));
+                if out.navigation.is_none() && document.is_for(&page.doc) && page.doc.is_connected(target) {
+                    self.begin_pointer_selection(page, (x, y), target, m.shift, count, &mut out);
+                }
             }
         }
         PointerDown { target: Some(target), prevented, outcome: out }
@@ -464,13 +488,16 @@ impl Engine {
 
     /// A pointer release belonging to the supplied consecutive-click count.
     pub fn pointer_up_counted(&self, page: &mut Page, x: f32, y: f32, button: u8, m: Modifiers, count: u8) -> PointerUp {
+        page.pointer.primary_press_at = None;
+        page.pointer.selection_press = None;
+        let dragged = std::mem::take(&mut page.pointer.dragged);
         if let Some(up) = self.frame_pointer_up(page, x, y, button, m, count) {
             return up;
         }
         let mut out = ScriptOutcome::default();
         let document = page.doc.weak_identity();
         let target = page.node_at_viewport(x, y);
-        let down = page.pointer.down.take();
+        let down = page.pointer.down.take().filter(|_| !dragged);
         if page.state.active.take().is_some() && page.has_dynamic_rules {
             self.restyle(page);
             out.relayout = true;
@@ -520,6 +547,9 @@ impl Engine {
                 if !dispatched { clicked = None; }
                 action = a;
                 out.merge(o);
+                if count == 2 && dispatched && out.navigation.is_none() && document.is_for(&page.doc) && page.doc.is_connected(c) {
+                    self.dispatch_into(page, &mut out, c, "dblclick", counted_mouse(x, y, button, m, count));
+                }
             } else if button == BUTTON_AUXILIARY {
                 let prevented = self.dispatch_into(page, &mut out, c, "auxclick", mouse(x, y, button, m, true, true));
                 if !prevented && out.navigation.is_none() {
@@ -530,6 +560,100 @@ impl Engine {
             }
         }
         PointerUp { target, clicked, action, outcome: out }
+    }
+
+    fn change_pointer_selection(&self, page: &mut Page, out: &mut ScriptOutcome, update: impl FnOnce(&mut Document)) {
+        let generation = page.doc.selection_generation();
+        update(&mut page.doc);
+        if page.doc.selection_generation() != generation {
+            out.relayout |= self.sync_selection(page);
+            self.dispatch_into(page, out, Document::ROOT, "selectionchange", EventInit::simple(false, false));
+        }
+    }
+
+    fn begin_pointer_selection(&self, page: &mut Page, at: (f32, f32), target: NodeId, shift: bool, count: u8, out: &mut ScriptOutcome) {
+        if page.control_of(target).is_some_and(|control| matches!(page.control_kind(control), ControlKind::Text | ControlKind::Password | ControlKind::TextArea | ControlKind::Other | ControlKind::Select)) {
+            return;
+        }
+        let (dx, dy) = (at.0 + page.page_scroll.0, at.1 + page.page_scroll.1);
+        if shift {
+            if let (Some(selection), Some(point)) = (page.doc.selection(), page.position_at(&page.fonts, dx, dy)) {
+                let contain = page.select_contain_root(selection.anchor().node);
+                self.start_selection_press(page, contain, out, |doc| doc.extend_selection(point));
+                return;
+            }
+        }
+        if count >= 2 {
+            let range = if count >= 3 { page.block_range_at(&page.fonts, dx, dy) } else { page.word_range_at(&page.fonts, dx, dy) };
+            if let Some((start, end)) = range {
+                self.change_pointer_selection(page, out, |doc| doc.set_selection(start, end));
+            }
+            return;
+        }
+        let document = page.doc.weak_identity();
+        let start = page.selection_start_at(&page.fonts, dx, dy, Some(target));
+        if !matches!(start, SelectStart::None) {
+            let prevented = self.dispatch_into(page, out, target, "selectstart", plain_init(true));
+            if out.navigation.is_some() || !document.is_for(&page.doc) || !page.doc.is_connected(target) {
+                return;
+            }
+            if prevented {
+                self.change_pointer_selection(page, out, Document::clear_selection);
+                return;
+            }
+        }
+        match start {
+            SelectStart::None => self.change_pointer_selection(page, out, Document::clear_selection),
+            SelectStart::All(a, b) => self.change_pointer_selection(page, out, |doc| doc.set_selection(a, b)),
+            SelectStart::At(point) if page.doc.is_connected(point.node) => {
+                let contain = page.select_contain_root(point.node);
+                self.start_selection_press(page, contain, out, |doc| doc.set_selection(point, point));
+            }
+            SelectStart::At(_) => {}
+        }
+    }
+
+    fn start_selection_press(&self, page: &mut Page, contain: Option<NodeId>, out: &mut ScriptOutcome, update: impl FnOnce(&mut Document)) {
+        let press = SelectionPress { contain, focus: page.state.focused, document: page.doc.weak_identity() };
+        self.change_pointer_selection(page, out, update);
+        if out.navigation.is_none() && press.document.is_for(&page.doc) && !self.selection_focus_changed(page, &press, out) {
+            page.pointer.selection_press = Some(press);
+        }
+    }
+
+    fn selection_focus_changed(&self, page: &mut Page, press: &SelectionPress, out: &mut ScriptOutcome) -> bool {
+        if page.state.focused == press.focus {
+            return false;
+        }
+        if let Some(control) = page.state.focused.filter(|&node| page.doc.supports_control_selection(node)) {
+            if let Some(parent) = page.doc.parent(control) {
+                let caret = BoundaryPoint { node: parent, offset: page.doc.index_of(control) };
+                self.change_pointer_selection(page, out, |doc| doc.set_selection(caret, caret));
+            }
+        }
+        true
+    }
+
+    fn extend_pointer_selection(&self, page: &mut Page, x: f32, y: f32, out: &mut ScriptOutcome) {
+        let Some(press) = page.pointer.selection_press.take() else { return };
+        if page.pointer.down.is_none() || !press.document.is_for(&page.doc) || self.selection_focus_changed(page, &press, out) {
+            return;
+        }
+        if page.pointer.dragged {
+            let (dx, dy) = (x + page.page_scroll.0, y + page.page_scroll.1);
+            if let Some(mut point) = page.position_at(&page.fonts, dx, dy) {
+                if let Some(root) = press.contain.filter(|&root| page.doc.is_connected(root) && point.node != root && !page.doc.is_ancestor(root, point.node)) {
+                    let start = BoundaryPoint { node: root, offset: 0 };
+                    point = if page.doc.compare_points(point, start).is_lt() { start } else { BoundaryPoint { node: root, offset: page.doc.node_length(root) } };
+                }
+                if page.doc.selection().map(|s| s.focus()) != Some(point) {
+                    self.change_pointer_selection(page, out, |doc| doc.extend_selection(point));
+                }
+            }
+        }
+        if out.navigation.is_none() && press.document.is_for(&page.doc) && !self.selection_focus_changed(page, &press, out) {
+            page.pointer.selection_press = Some(press);
+        }
     }
 
     /// Press and release the primary button at viewport point `(x, y)`.

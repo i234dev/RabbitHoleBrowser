@@ -6,14 +6,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::dom::{BoundaryPoint, ControlDirection, ControlSelection, Document, NodeId};
+use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayoutBox};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_init, mouse_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
-use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome, SelectStart};
+use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
 use super::frame::{Frame, Pixels, VideoLayer};
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
@@ -72,14 +72,10 @@ struct Press {
     button: u8,
     /// Viewport position of the press (CSS px).
     start: (f32, f32),
-    /// Dragging extends the document selection.
-    selecting: bool,
-    /// `user-select: contain` element the selection must stay inside.
-    contain: Option<NodeId>,
     /// Text control whose caret / selection a drag moves.
     control: Option<NodeId>,
     dragged: bool,
-    double: bool,
+    click_count: u8,
 }
 
 #[derive(Default)]
@@ -1590,26 +1586,6 @@ impl Worker {
                     self.page_op(|engine, page| ((), engine.pointer_move(page, x, y, mods)));
                     return;
                 }
-                if p.dragged && p.selecting {
-                    let contain = p.contain;
-                    if let Some(page) = self.page.as_ref() {
-                        let focus = page.position_at(&page.fonts, doc.0, doc.1).map(|mut focus| {
-                            if let Some(root) = contain.filter(|r| *r != focus.node && !page.doc.is_ancestor(*r, focus.node)) {
-                                let start = BoundaryPoint { node: root, offset: 0 };
-                                focus = if page.doc.compare_points(focus, start) == std::cmp::Ordering::Less { start } else { BoundaryPoint { node: root, offset: page.doc.node_length(root) } };
-                            }
-                            focus
-                        });
-                        if let Some(focus) = focus.filter(|f| page.doc.selection().map(|s| s.focus()) != Some(*f)) {
-                            self.change_selection(|page| page.doc.extend_selection(focus));
-                        }
-                        // Scripts still see the moves of a selecting drag
-                        // (drag-to-pan maps and timelines, sliders, sortable
-                        // lists listen for pointermove / mousemove).
-                        self.page_op(|engine, page| ((), engine.pointer_move(page, x, y, mods)));
-                        return;
-                    }
-                }
             }
         }
         // Hover state + pointer/mouse events from the same hit test as clicks.
@@ -1618,7 +1594,6 @@ impl Worker {
         // Cursor and link from the innermost document under the pointer
         // (iframes included).
         let rabbithole_engine::frames::HoverInfo { cursor, link } = page.hover_info(x, y);
-        let _ = doc;
         if (cursor, &link) != (self.sent_hover.0, &self.sent_hover.1) {
             self.sent_hover = (cursor, link.clone());
             self.send(FromContent::Hover { cursor, link });
@@ -1657,52 +1632,6 @@ impl Worker {
         self.dispatch_to(Document::ROOT, "selectionchange", plain_init(false));
     }
 
-    /// Start selecting for a primary press at a document point (CSS UI 4
-    /// `user-select`; click counts pick the granularity). Returns whether
-    /// dragging extends the selection, and the element it must stay in.
-    fn start_selection(&mut self, at: (f32, f32), target: Option<NodeId>, shift: bool, clicks: u8) -> (bool, Option<NodeId>) {
-        let Some(page) = self.page.as_ref() else { return (false, None) };
-        let fonts = page.fonts.clone();
-        if shift {
-            if let (Some(sel), Some(p)) = (page.doc.selection(), page.position_at(&fonts, at.0, at.1)) {
-                let contain = page.select_contain_root(sel.anchor().node);
-                self.change_selection(|page| page.doc.extend_selection(p));
-                return (true, contain);
-            }
-        }
-        if clicks >= 2 {
-            let range = if clicks >= 3 { page.block_range_at(&fonts, at.0, at.1) } else { page.word_range_at(&fonts, at.0, at.1) };
-            if let Some((a, b)) = range {
-                self.change_selection(|page| page.doc.set_selection(a, b));
-            }
-            return (false, None);
-        }
-        let start = page.selection_start_at(&fonts, at.0, at.1, target);
-        if !matches!(start, SelectStart::None) {
-            if let Some(t) = target {
-                if self.dispatch_to(t, "selectstart", plain_init(true)).0 {
-                    self.change_selection(|page| page.doc.clear_selection());
-                    return (false, None);
-                }
-            }
-        }
-        match start {
-            SelectStart::None => {
-                self.change_selection(|page| page.doc.clear_selection());
-                (false, None)
-            }
-            SelectStart::All(a, b) => {
-                self.change_selection(|page| page.doc.set_selection(a, b));
-                (false, None)
-            }
-            SelectStart::At(p) => {
-                let contain = self.page.as_ref().and_then(|page| page.select_contain_root(p.node));
-                self.change_selection(|page| page.doc.set_selection(p, p));
-                (true, contain)
-            }
-        }
-    }
-
     fn page_mouse_event(&mut self, node: NodeId, event_type: &str, css: (f32, f32), button: u8, m: Modifiers) -> (bool, bool) {
         let init = mouse_init(css.0, css.1, button, m.ctrl, m.shift, m.alt, m.meta);
         self.dispatch_to(node, event_type, init)
@@ -1720,7 +1649,7 @@ impl Worker {
         }
         let down = self
             .page_op(|engine, page| {
-                let mut d = engine.pointer_down(page, x, y, button, mods);
+                let mut d = engine.pointer_down_counted(page, x, y, button, mods, click_count);
                 let out = std::mem::take(&mut d.outcome);
                 (d, out)
             })
@@ -1743,13 +1672,12 @@ impl Worker {
         }
         if button == 1 {
             // auxclick (and opening the link in a new tab) on release.
-            self.press = Some(Press { button, start: (x, y), selecting: false, contain: None, control: None, dragged: false, double: false });
+            self.press = Some(Press { button, start: (x, y), control: None, dragged: false, click_count });
             return;
         }
         if button != 0 {
             return;
         }
-        let double = click_count >= 2;
         // Form controls react on press (editing, dropdowns); activation
         // (checkbox toggles, submit, reset) happens with the click.
         let control = node.and_then(|n| self.page.as_ref().and_then(|p| p.control_of(n)));
@@ -1775,7 +1703,7 @@ impl Worker {
                         }
                     }
                     let control = (!down.prevented && click_count < 2).then_some(c);
-                    self.press = Some(Press { button, start: (x, y), selecting: false, contain: None, control, dragged: false, double: false });
+                    self.press = Some(Press { button, start: (x, y), control, dragged: false, click_count });
                     return;
                 }
                 ControlKind::Select => {
@@ -1783,7 +1711,7 @@ impl Worker {
                     if !down.prevented {
                         self.open_select_dropdown(c);
                     }
-                    self.press = Some(Press { button, start: (x, y), selecting: false, contain: None, control: None, dragged: false, double: false });
+                    self.press = Some(Press { button, start: (x, y), control: None, dragged: false, click_count });
                     return;
                 }
                 ControlKind::File => self.send(FromContent::Status("File uploads are not supported yet".into())),
@@ -1794,8 +1722,7 @@ impl Worker {
         if self.focus.take().is_some() {
             self.dirty = true;
         }
-        let (selecting, contain) = if down.prevented { (false, None) } else { self.start_selection(doc, node, mods.shift, click_count) };
-        self.press = Some(Press { button, start: (x, y), selecting, contain, control: None, dragged: false, double });
+        self.press = Some(Press { button, start: (x, y), control: None, dragged: false, click_count });
     }
 
     fn pointer_up(&mut self, x: f32, y: f32, button: u8, mods: Modifiers, inside: bool) {
@@ -1817,7 +1744,7 @@ impl Worker {
             return;
         }
         let Some(up) = self.page_op(|engine, page| {
-            let mut u = engine.pointer_up(page, x, y, button, mods);
+            let mut u = engine.pointer_up_counted(page, x, y, button, mods, p.click_count);
             let out = std::mem::take(&mut u.outcome);
             (u, out)
         }) else {
@@ -1833,11 +1760,6 @@ impl Worker {
             },
             ClickAction::Changed => self.dirty = true,
             ClickAction::None => {}
-        }
-        if p.double && button == 0 {
-            if let Some(n) = up.clicked {
-                self.page_mouse_event(n, "dblclick", (x, y), 0, mods);
-            }
         }
     }
 

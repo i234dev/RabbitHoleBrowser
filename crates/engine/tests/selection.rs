@@ -148,6 +148,54 @@ fn selection_is_shared_with_the_user_agent_and_live() {
 }
 
 #[test]
+fn shared_pointer_selection_drags_copies_and_selects_words() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, PAGE);
+    let mods = rabbithole_engine::Modifiers::default();
+    let a = text_node(&page, "a");
+    engine.pointer_down(&mut page, 2.0, 10.0, 0, mods);
+    engine.pointer_move(&mut page, 120.0, 10.0, mods);
+    let release = engine.pointer_up(&mut page, 120.0, 10.0, 0, mods);
+    assert!(release.clicked.is_none());
+    let selection = page.doc.selection().unwrap();
+    assert_eq!(selection.anchor().node, a);
+    assert_eq!(selection.focus().node, a);
+    assert!(!selection.is_collapsed());
+    let text = page.selection_text(&page.fonts);
+    let before = engine.clipboard_serial();
+    let copy = rabbithole_engine::Modifiers { ctrl: true, ..mods };
+    engine.clipboard_key_default(&mut page, "c", copy, Some("")).expect("copy selection");
+    assert_eq!(engine.copied_text_since(before).as_deref(), Some(text.as_str()));
+
+    check(&engine, &mut page, "window.doubleClickDetail = 0; a.addEventListener('dblclick', event => doubleClickDetail = event.detail);");
+    engine.pointer_down_counted(&mut page, 70.0, 10.0, 0, mods, 2);
+    engine.pointer_up_counted(&mut page, 70.0, 10.0, 0, mods, 2);
+    check(&engine, &mut page, "eq(getSelection().toString(), 'brave', 'word'); eq(doubleClickDetail, 2, 'double-click detail');");
+}
+
+#[test]
+fn shared_pointer_selection_stops_when_a_listener_focuses_a_control() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, "<style>body{margin:0;font:20px sans-serif}p{margin:0}</style><p id=first>Hello brave world</p><textarea id=control>text</textarea>");
+    check(&engine, &mut page, r#"
+        document.addEventListener('selectionchange', () => {
+            if (first.contains(getSelection().focusNode)) control.focus();
+        });
+    "#);
+    let mods = rabbithole_engine::Modifiers::default();
+    engine.pointer_down(&mut page, 2.0, 10.0, 0, mods);
+    engine.pointer_move(&mut page, 120.0, 10.0, mods);
+    engine.pointer_up(&mut page, 120.0, 10.0, 0, mods);
+    check(&engine, &mut page, r#"
+        const selection = getSelection();
+        eq(document.activeElement, control, 'listener focused the control');
+        eq(selection.focusNode, control.parentNode, 'caret stays before the focused control');
+        eq(selection.focusOffset, Array.prototype.indexOf.call(control.parentNode.childNodes, control), 'control boundary');
+        eq(selection.isCollapsed, true, 'drag was cancelled');
+    "#);
+}
+
+#[test]
 fn selectionchange_is_fired() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, PAGE);
