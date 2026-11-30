@@ -625,6 +625,42 @@ fn reentrant_selectedcontent_updates_queue_single_mutation_records() {
 }
 
 #[test]
+fn selectedcontent_option_removals_coalesce_within_one_microtask() {
+    let (mut env, mut host) = setup(r#"
+        <select id=first>
+          <button><selectedcontent></selectedcontent></button>
+          <optgroup><option>zero</option></optgroup>
+          <option>one</option><option>two</option>
+        </select>
+        <select id=second>
+          <button><selectedcontent></selectedcontent></button>
+          <option>zero</option><option>one</option><option>two</option>
+        </select>
+    "#);
+    let out = run(&mut env, &mut host, r#"
+        const first = document.getElementById('first');
+        const second = document.getElementById('second');
+        const firstDisplay = first.querySelector('selectedcontent');
+        const secondDisplay = second.querySelector('selectedcontent');
+        const observer = new MutationObserver(() => {});
+        observer.observe(firstDisplay, {childList: true});
+
+        first.removeChild(first.querySelector('optgroup'));
+        first.options[0].remove();
+        console.log(first.value, firstDisplay.textContent);
+
+        second.options[0].remove();
+        second.selectedIndex = 1;
+        const newCopy = secondDisplay.firstChild;
+        queueMicrotask(() => {
+            console.log(firstDisplay.textContent, observer.takeRecords().length);
+            console.log(secondDisplay.textContent, secondDisplay.firstChild === newCopy);
+        });
+    "#);
+    assert_eq!(out, ["two zero", "two 1", "two true"]);
+}
+
+#[test]
 fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
     let (mut env, mut host) = setup(r#"<div id=target></div><script id=def></script><a is=x-named-anchor name=first></a><a is=x-named-anchor name=""></a>"#);
     host.set_current_script(env.doc.element_by_id("def"));

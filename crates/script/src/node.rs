@@ -1041,8 +1041,11 @@ pub(crate) fn remove_node(realm: &mut Realm, child: NodeRef) {
     let parent = with_doc(child.doc, |doc| doc.parent(child.node));
     let Some(p) = parent else { return };
     let siblings = siblings_for_record(child);
-    with_doc(child.doc, |doc| doc.detach(child.node));
+    let changed_selection = with_doc(child.doc, |doc| doc.detach_with_selectedcontent_update(child.node));
     record_child_list_at(realm, NodeRef { doc: child.doc, node: p }, Vec::new(), vec![child], siblings);
+    if let Some(node) = changed_selection {
+        crate::element::queue_selectedcontent_update(realm, NodeRef { doc: child.doc, node });
+    }
     if child.doc == 0 {
         mark_dirty();
     }

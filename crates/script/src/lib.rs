@@ -463,6 +463,7 @@ impl ScriptHost {
             implicitly_focusable: HashSet::default(),
             mutation_records: HashMap::default(),
             pending_observers: Vec::new(),
+            pending_selectedcontent_updates: Default::default(),
             observer_links: None,
             mutation_job: None,
             mutation_job_queued: false,
