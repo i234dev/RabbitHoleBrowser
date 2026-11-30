@@ -69,6 +69,19 @@ impl Document {
         None
     }
 
+    /// Append blank options as one fragment insertion and normalize the
+    /// select once, after all options are linked.
+    pub fn append_empty_options(&mut self, select: NodeId, count: usize) -> Vec<NodeId> {
+        let mut options = Vec::with_capacity(count);
+        for _ in 0..count {
+            let option = self.create_element("option", vec![]);
+            self.append_child_inner(select, option);
+            options.push(option);
+        }
+        self.normalize_select(select);
+        options
+    }
+
     pub fn is_option_selected(&self, option: NodeId) -> bool {
         self.option_states.get(&option).map_or_else(|| self.attr(option, "selected").is_some(), |s| s.selected)
     }

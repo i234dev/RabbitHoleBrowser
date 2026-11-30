@@ -709,6 +709,11 @@ impl Document {
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        self.append_child_inner(parent, child);
+        self.select_tree_changed(parent, child, true);
+    }
+
+    fn append_child_inner(&mut self, parent: NodeId, child: NodeId) {
         debug_assert!(self.nodes[child].parent.is_none());
         let last = self.nodes[parent].last_child;
         self.nodes[child].parent = Some(parent);
@@ -721,7 +726,6 @@ impl Document {
         self.nodes[parent].last_child = Some(child);
         if self.history.pending.is_some() { self.history_child(parent, child, last, None, true); }
         self.record(Mutation::Children { parent, child });
-        self.select_tree_changed(parent, child, true);
         if matches!(self.autofocus, DocumentAutofocus::Candidates(_)) {
             self.queue_autofocus_insertions(child);
         }

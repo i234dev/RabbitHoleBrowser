@@ -1527,14 +1527,14 @@ fn n_replace_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     let (Some(new), Some(old)) = (new, old) else {
         return Err(realm.throw_type_error("Failed to execute 'replaceChild' on 'Node': parameters must be Nodes."));
     };
-    if old.doc != n.doc {
-        return foreign_child_error(realm, n, new, true).map(|_| Value::Undefined);
-    }
     replace_child(realm, n, new, old)?;
     Ok(arg(args, 1))
 }
 
 pub(crate) fn replace_child(realm: &mut Realm, parent: NodeRef, new: NodeRef, old: NodeRef) -> JsResult<()> {
+    if old.doc != parent.doc {
+        return foreign_child_error(realm, parent, new, true);
+    }
     ensure_insert_validity(realm, parent, new, Some(old.node), true)?;
     // The reference child: the replaced node's next sibling, or the next
     // sibling of the inserted node when that is it.

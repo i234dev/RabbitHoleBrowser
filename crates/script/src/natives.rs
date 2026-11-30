@@ -783,6 +783,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "formOwner", 1, crate::element::form_owner_native);
     realm.define_method(o, "formControlDisabled", 1, crate::element::form_control_disabled);
     realm.define_method(o, "formElementsStamp", 1, crate::element::form_elements_stamp);
+    realm.define_method(o, "selectOptionAtSet", 3, crate::element::select_option_at_set);
     realm.define_method(o, "nextCloseSequence", 0, next_close_sequence);
     realm.define_method(o, "historyTraverse", 3, crate::window::history_traverse_native);
     realm.define_method(o, "listenersThrew", 0, crate::events::listeners_threw);
