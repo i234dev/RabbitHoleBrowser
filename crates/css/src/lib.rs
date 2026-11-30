@@ -1402,11 +1402,28 @@ fn parse_media_feature_folded(inner: &[&Token]) -> MediaFeature {
                 _ => MediaFeature::Unknown,
             }
         }
+        Some(Token::Delim('=')) if inner.len() == 3 => exact_media_dimension(&name, inner[2]),
+        _ => MediaFeature::Unknown,
+    }
+}
+
+fn exact_media_dimension(name: &str, value: &Token) -> MediaFeature {
+    let px = match value {
+        Token::Dimension(value, unit) => to_px(*value, &unit.to_ascii_lowercase()),
+        Token::Number(value) if *value == 0.0 => 0.0,
+        _ => return MediaFeature::Unknown,
+    };
+    match name {
+        "width" => MediaFeature::Width(px),
+        "height" => MediaFeature::Height(px),
         _ => MediaFeature::Unknown,
     }
 }
 
 fn parse_range_feature(inner: &[&Token]) -> MediaFeature {
+    if let [value, Token::Delim('='), Token::Ident(name)] = inner {
+        return exact_media_dimension(&name.to_ascii_lowercase(), value);
+    }
     // (400px <= width <= 700px) -> we only keep the first bound; good enough.
     let (v, u) = match inner.first() {
         Some(Token::Dimension(v, u)) => (*v, u.as_str()),
@@ -1502,6 +1519,11 @@ mod tests {
         assert!(matches("(width >= 0)"));
         assert!(matches("(max-height: 0)"));
         assert!(!matches("(width >= 1)"));
+        assert!(matches("(width = 100px)"));
+        assert!(matches("(100px = width)"));
+        assert!(matches("(height = 0)"));
+        assert!(!matches("(width = 100.01px)"));
+        assert!(!matches("(width = 100)"));
     }
 
     #[test]
