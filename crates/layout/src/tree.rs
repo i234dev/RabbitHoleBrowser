@@ -266,6 +266,18 @@ pub(crate) struct CollapsedEdge {
     pub color: Color,
 }
 
+/// A collapsed grid edge in table-content coordinates, independent of
+/// the layout widths of the cells that touch it.
+#[derive(Debug)]
+pub(crate) struct ProjectedTableBorder {
+    pub rect: Rect,
+    pub clip: Option<Rect>,
+    pub horizontal: bool,
+    pub width: f32,
+    pub style: rabbithole_style::BorderStyle,
+    pub color: Color,
+}
+
 #[derive(Debug)]
 pub(crate) struct TableColumnBackground {
     pub(crate) path: (usize, Option<usize>),
@@ -275,7 +287,10 @@ pub(crate) struct TableColumnBackground {
 
 #[derive(Debug)]
 pub(crate) enum TablePaint {
-    CollapsedEdges(Vec<CollapsedEdge>),
+    CollapsedBorders {
+        edges: Vec<CollapsedEdge>,
+        projected: Option<Vec<ProjectedTableBorder>>,
+    },
     ColumnBackgrounds(Vec<TableColumnBackground>),
 }
 
@@ -352,6 +367,8 @@ pub struct LayoutBox {
     pub clips: bool,
     /// A table with collapsed rows, or a cell intersecting such a row.
     pub(crate) table_tracks_collapsed: bool,
+    /// The table draws this part's ordinary borders on its visible grid.
+    pub(crate) projected_table_border: bool,
     /// `overflow: auto | scroll` — user scrollable.
     pub scroll_container: bool,
     /// Scrollable content size (padding-box relative) of clipping boxes.
@@ -498,6 +515,7 @@ impl LayoutBox {
             bfc_root: false,
             clips: false,
             table_tracks_collapsed: false,
+            projected_table_border: false,
             scroll_container: false,
             scroll_width: 0.0,
             scroll_height: 0.0,
