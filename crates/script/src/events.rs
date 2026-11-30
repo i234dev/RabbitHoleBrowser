@@ -56,6 +56,8 @@ fn event_data<'a>(realm: &'a mut Realm, this: &Value) -> JsResult<&'a mut EventD
     }
 }
 
+pub(crate) const MOUSE_POINTER_ID: i32 = 1;
+
 /// Create an Event object of class `class` (prototype name).
 pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &EventInit, trusted: bool) -> ObjectId {
     let p = proto(class);
@@ -134,7 +136,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
                 ("metaKey", Value::Bool(*meta)),
                 ("relatedTarget", Value::Null),
                 ("detail", Value::Number(if wheel.is_some() { 0.0 } else { count })),
-                ("pointerId", Value::Number(1.0)),
+                ("pointerId", Value::Number(f64::from(MOUSE_POINTER_ID))),
                 ("pointerType", Value::str("mouse")),
                 ("isPrimary", Value::Bool(true)),
                 ("width", Value::Number(1.0)),
@@ -1402,7 +1404,7 @@ fn set_mouse_offset(realm: &mut Realm, key: TargetKey, eid: ObjectId, event_type
 fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
     match &init.detail {
         Some(EventDetail::Mouse { .. }) | Some(EventDetail::MouseClick { .. }) => {
-            if ty.starts_with("pointer") {
+            if ty.starts_with("pointer") || matches!(ty, "gotpointercapture" | "lostpointercapture") {
                 "PointerEvent"
             } else if ty == "wheel" {
                 "WheelEvent"

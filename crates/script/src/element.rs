@@ -11,6 +11,53 @@ use std::collections::HashSet;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
+fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], operation: &str) -> JsResult<(NodeRef, bool)> {
+    let node = this_node(realm, this, operation)?;
+    if !with_doc(node.doc, |doc| doc.element(node.node).is_some()) {
+        return Err(realm.throw_type_error("Illegal invocation: expected an Element."));
+    }
+    let Some(id) = args.first() else {
+        return Err(realm.throw_type_error("The pointerId argument is required."));
+    };
+    let id = rabbithole_js::value::to_int32(realm.to_number(id.clone())?);
+    Ok((node, id == crate::events::MOUSE_POINTER_ID))
+}
+
+fn set_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "setPointerCapture")?;
+    if !active_pointer {
+        return Err(crate::misc::dom_exception(realm, "NotFoundError", "There is no active pointer with this id."));
+    }
+    if !with_doc(node.doc, |doc| doc.is_connected(node.node)) {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The capture target is disconnected."));
+    }
+    let frame = frame_id_of(node.doc);
+    if node.doc == 0 || frame.is_some() {
+        with_env(|env| env.set_pointer_capture(frame, node.node));
+    }
+    Ok(Value::Undefined)
+}
+
+fn release_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "releasePointerCapture")?;
+    if !active_pointer {
+        return Err(crate::misc::dom_exception(realm, "NotFoundError", "There is no active pointer with this id."));
+    }
+    let frame = frame_id_of(node.doc);
+    if node.doc == 0 || frame.is_some() {
+        with_env(|env| env.release_pointer_capture(frame, node.node));
+    }
+    Ok(Value::Undefined)
+}
+
+fn has_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (node, active_pointer) = pointer_capture_arguments(realm, &this, args, "hasPointerCapture")?;
+    let frame = frame_id_of(node.doc);
+    let captured = active_pointer && (node.doc == 0 || frame.is_some())
+        && with_env(|env| env.pending_pointer_capture(frame)) == Some(node.node);
+    Ok(Value::Bool(captured))
+}
+
 // ------------------------------------------------------- attribute reflection
 
 pub(crate) use crate::reflect::{reflect, Reflect};
@@ -3226,9 +3273,9 @@ pub(crate) fn install(realm: &mut Realm) {
     m(realm, "animate", 2, e_animate);
     m(realm, "getAnimations", 0, e_get_animations);
     m(realm, "requestFullscreen", 0, e_rejected_promise);
-    m(realm, "setPointerCapture", 1, e_noop);
-    m(realm, "releasePointerCapture", 1, e_noop);
-    m(realm, "hasPointerCapture", 1, node_false);
+    m(realm, "setPointerCapture", 1, set_pointer_capture);
+    m(realm, "releasePointerCapture", 1, release_pointer_capture);
+    m(realm, "hasPointerCapture", 1, has_pointer_capture);
     m(realm, "checkVisibility", 0, node_true);
     for (prop, attr) in [
         ("role", "role"),
@@ -4110,10 +4157,6 @@ fn id_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
 
 fn node_null(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Null)
-}
-
-fn node_false(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(false))
 }
 
 fn node_true(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
