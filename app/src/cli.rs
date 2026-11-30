@@ -98,7 +98,7 @@ impl Session {
                 engine.loader.fetcher.respect_robots = false;
             }
         }
-        engine.set_local_storage_path(profile.local_storage_path());
+        profile.configure_web_storage(&mut engine);
         Session { engine, profile, cookies, wait_ms: 1000, verbose: false }
     }
 
