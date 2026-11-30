@@ -975,8 +975,8 @@ impl<'a> Layouter<'a> {
             b.contents_fp.set(fp);
             b.collapsed_bottom_margin = c.collapsed_bottom_margin;
             b.bottom_margins = c.bottom_margins;
-            // The widening the contents caused (the box was sized from
-            // its style again above).
+            // Restore the width change from laying out the contents after
+            // sizing the box from its style again above.
             if c.grown_w != 0.0 {
                 b.rect.w += c.grown_w;
                 b.content_rect.w += c.grown_w;
@@ -1501,7 +1501,7 @@ impl<'a> Layouter<'a> {
     /// (content width, margin-left, margin-right).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn compute_width(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>, pb_h: f32, ml: Option<f32>, mr: Option<f32>, mode: WidthMode) -> (f32, f32, f32) {
+    pub(crate) fn compute_width(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>, pb_h: f32, ml: Option<f32>, mr: Option<f32>, mode: WidthMode) -> (f32, f32, f32) {
         let intrinsic_limit = |l: Length| l.is_intrinsic() || rabbithole_style::is_fit_content_fn(l);
         if !intrinsic_limit(b.style.min_width) && !intrinsic_limit(b.style.max_width) && !rabbithole_style::is_fit_content_fn(b.style.width) {
             return self.compute_width_inner(b, cbw, cb_h, pb_h, ml, mr, mode);

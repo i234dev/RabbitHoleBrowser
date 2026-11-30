@@ -917,6 +917,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn paint_stacking_context(&mut self, root: &'t LayoutBox, cb: Rect) {
         let split = self.split_clips.take();
         // (`url()` filters can paint without any content: feFlood.)
+        if root.is_fully_collapsed_table_cell() {
+            return;
+        }
         if root.style.visibility == Visibility::Hidden && root.children.is_empty() && root.lines.is_empty() && !root.style.filters.iter().any(|f| matches!(f, rabbithole_style::FilterOp::Url(_))) {
             return;
         }
@@ -1271,7 +1274,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let mut order = 0usize;
         let (flow_clips, abs_clips) = if root.clips_painted_contents() && !std::ptr::eq(root, self.root) {
             let pr = self.overflow_clip_rect(root);
-            let abs = if root.is_positioned() || root.transform_matrix().is_some() { vec![pr] } else { Vec::new() };
+            let abs = if root.clips_collapsed_table_cell() || root.is_positioned() || root.transform_matrix().is_some() {
+                vec![pr]
+            } else {
+                Vec::new()
+            };
             (vec![pr], abs)
         } else {
             (Vec::new(), Vec::new())
@@ -1471,7 +1478,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let flow_cb = if b.kind == BoxKind::AnonymousBlock || (table_part && !b.is_positioned()) { self.flow_cb } else { b.content_rect };
         let saved_flow_cb = std::mem::replace(&mut self.flow_cb, flow_cb);
         for c in &b.children {
-            if self.hoisted.contains(&(c as *const LayoutBox as usize)) || c.clamped && c.is_positioned() {
+            if self.hoisted.contains(&(c as *const LayoutBox as usize)) || c.clamped && c.is_positioned() || c.is_fully_collapsed_table_cell() {
                 continue;
             }
             let deferred = c.is_positioned() || c.is_stacking_context() || c.flow == Flow::Absolute;
@@ -1521,10 +1528,17 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 // A non-positioned clipping box clips in-flow (relative,
                 // sticky, stacking) descendants but not absolutely
                 // positioned ones (their containing block is outside it).
+                let rect = self.overflow_clip_rect(c);
                 let mut fc = flow_clips.to_vec();
-                fc.push(self.overflow_clip_rect(c));
+                fc.push(rect);
+                let collapse_clip: Vec<_> = if c.clips_collapsed_table_cell() {
+                    abs_clips.iter().copied().chain(std::iter::once(rect)).collect()
+                } else {
+                    Vec::new()
+                };
+                let absolute = if collapse_clip.is_empty() { abs_clips } else { &collapse_clip };
                 let before = out.len();
-                self.collect_deferred(c, cb_for_children, out, order, &fc, abs_clips);
+                self.collect_deferred(c, cb_for_children, out, order, &fc, absolute);
                 self.clip_deferred_by_pieces(c, &mut out[before..], fc.len() - 1);
             } else {
                 self.collect_deferred(c, cb_for_children, out, order, flow_clips, abs_clips);
@@ -1560,7 +1574,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn collect_hoisted_in(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[Rect], abs_clips: &[Rect]) {
         let cb_for_children = if b.is_positioned() { b.padding_rect() } else { cb };
         for c in &b.children {
-            if self.hoisted.contains(&(c as *const LayoutBox as usize)) || c.clamped {
+            if self.hoisted.contains(&(c as *const LayoutBox as usize)) || c.clamped || c.is_fully_collapsed_table_cell() {
                 // Already taken by an outer stacking context.
                 continue;
             }
@@ -1591,9 +1605,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     self.collect_hoisted(c, c.padding_rect(), out, order, &inner, &inner);
                 }
             } else if c.clips_painted_contents() {
+                let rect = self.overflow_clip_rect(c);
                 let mut fc = flow_clips.to_vec();
-                fc.push(self.overflow_clip_rect(c));
-                self.collect_hoisted(c, cb_for_children, out, order, &fc, abs_clips);
+                fc.push(rect);
+                let collapse_clip: Vec<_> = if c.clips_collapsed_table_cell() {
+                    abs_clips.iter().copied().chain(std::iter::once(rect)).collect()
+                } else {
+                    Vec::new()
+                };
+                let absolute = if collapse_clip.is_empty() { abs_clips } else { &collapse_clip };
+                self.collect_hoisted(c, cb_for_children, out, order, &fc, absolute);
             } else {
                 self.collect_hoisted(c, cb_for_children, out, order, flow_clips, abs_clips);
             }
@@ -1708,6 +1729,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
         } else if b.lines.is_empty() {
             for c in b.children.iter().filter(|c| c.flow == Flow::InFlow && !Self::is_deferred(c) && !c.clamped) {
+                if c.is_fully_collapsed_table_cell() {
+                    continue;
+                }
                 if phase == Phase::Backgrounds && c.kind != BoxKind::Text {
                     self.paint_background_and_border(c, false);
                 }

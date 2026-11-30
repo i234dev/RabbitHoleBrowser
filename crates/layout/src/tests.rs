@@ -1862,6 +1862,75 @@ fn collapse_clips_rowspans_after_sizing_their_contents() {
 }
 
 #[test]
+fn collapsed_column_groups_keep_auto_and_fixed_track_sizing() {
+    let markup = "<table><colgroup class=group><col class=first><col class=second></colgroup>\
+                  <colgroup><col class=last></colgroup><tr><td></td><td></td><td></td></tr></table>";
+    for (layout, width) in [("auto", "auto"), ("fixed", "116px")] {
+        for (visibility, expected_widths) in [("visible", [20.0, 30.0, 50.0]), ("collapse", [0.0, 0.0, 50.0])] {
+            let fx = Fixture::new(markup, &format!(
+                "body {{ margin: 0 }} table {{ table-layout: {layout}; width: {width}; border-spacing: 4px 3px }} \
+                 .group {{ visibility: {visibility} }} .first {{ width: 20px; visibility: visible }} \
+                 .second {{ width: 30px }} .last {{ width: 50px }} td {{ height: 20px; padding: 0 }}"
+            ));
+            let tree = fx.layout();
+            let table = fx.find(&tree, "table")[0];
+            assert_eq!(table.rect.h, 26.0);
+            let dropped = visibility == "collapse";
+            assert_eq!(table.rect.w, if dropped { 58.0 } else { 116.0 });
+            let cells = fx.find(&tree, "td");
+            assert_eq!(cells.iter().map(|cell| cell.rect.w).collect::<Vec<_>>(), expected_widths);
+            assert_eq!(cells[2].rect.x, if dropped { 4.0 } else { 62.0 });
+        }
+    }
+}
+
+#[test]
+fn collapse_clips_colspans_from_inline_start_after_sizing_their_contents() {
+    let markup = "<table><col class=collapsed><col class=middle><col class=last>\
+                  <tr><td colspan=2 class=spans><div></div></td><td class=after></td></tr>\
+                  <tr><td class=gone><i></i></td><td></td><td></td></tr></table>";
+    for (dir, green, blue) in [("ltr", 10, 40), ("rtl", 40, 10)] {
+        let fx = Fixture::new(markup, &format!(
+            "body {{ margin: 0 }} table {{ direction: {dir}; width: 70px; table-layout: fixed; border-spacing: 0 }} \
+             .collapsed {{ width: 20px; visibility: collapse }} .middle {{ width: 30px }} .last {{ width: 20px }} \
+             td {{ height: 20px; padding: 0; vertical-align: top }} .spans div {{ width: 100%; height: 20px; background: green }} \
+             .after {{ background: blue }} .gone {{ outline: 4px solid red }} \
+             .gone i {{ position: absolute; width: 50px; height: 20px; background: red }}"
+        ));
+        let tree = fx.layout();
+        let cells = fx.find(&tree, "td");
+        assert_eq!(cells[0].rect.w, 30.0);
+        assert_eq!(cells[2].rect.w, 0.0);
+        let child = fx.find(&tree, "div")[0].rect;
+        assert_eq!(child.w, 50.0);
+        match dir {
+            "ltr" => assert_eq!(child.x, cells[0].rect.x),
+            _ => assert_eq!(child.right(), cells[0].rect.right()),
+        }
+        let mut canvas = Canvas::new(80, 60);
+        paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+        assert_eq!(canvas.data[10 * 80 + green], 0x008000);
+        assert_eq!(canvas.data[10 * 80 + blue], 0x0000ff);
+        assert_eq!(canvas.data[10 * 80 + 55], 0xffffff);
+        assert!(canvas.data.iter().all(|&pixel| pixel != 0xff0000));
+    }
+}
+
+#[test]
+fn captions_follow_the_projected_table_width() {
+    let fx = Fixture::new(
+        "<table><caption><div></div></caption><col class=gone><col><tr><td></td><td></td></tr></table>",
+        "body { margin: 0 } table { width: 100px; table-layout: fixed; border-spacing: 0 } \
+         col { width: 50px } .gone { visibility: collapse } td { padding: 0; height: 20px } \
+         caption div { height: 15px; width: 100% }",
+    );
+    let tree = fx.layout();
+    assert_eq!(fx.find(&tree, "table")[0].rect.w, 50.0);
+    assert_eq!(fx.find(&tree, "caption")[0].rect.w, 50.0);
+    assert_eq!(fx.find(&tree, "div")[0].rect.w, 50.0);
+}
+
+#[test]
 fn collapsed_borders_extend_into_empty_rows_without_changing_their_size() {
     let fx = Fixture::new(
         "<table><tr><td></td><td></td></tr><tr class=gap></tr>\

@@ -665,6 +665,10 @@ impl LayoutBox {
         self.table_tracks_collapsed && self.kind == BoxKind::TableCell
     }
 
+    pub(crate) fn is_fully_collapsed_table_cell(&self) -> bool {
+        self.clips_collapsed_table_cell() && self.rect.is_empty()
+    }
+
     pub(crate) fn clips_painted_contents(&self) -> bool {
         self.clips || self.clips_collapsed_table_cell()
     }
@@ -1594,6 +1598,9 @@ struct Hit {
 
 impl Hit {
     fn hit(&mut self, b: &LayoutBox, x: f32, y: f32) -> Option<NodeId> {
+        if b.is_fully_collapsed_table_cell() {
+            return None;
+        }
         if b.fixed && self.skip_fixed && b.flow == Flow::Absolute {
             // Tested separately in viewport coordinates.
             return None;
