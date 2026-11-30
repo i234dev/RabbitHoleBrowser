@@ -1048,6 +1048,24 @@ fn rich_editing_strips_empty_wrappers_before_adding_a_line_placeholder() {
 }
 
 #[test]
+fn rich_editing_deletes_one_adjacent_noneditable_child_at_a_time() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable>a<span contenteditable=false>one</span><span contenteditable=false>two</span>b</main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection();
+        editor.focus();
+        selection.collapse(editor.firstChild, 1);
+        document.execCommand('forwardDelete');
+        const forward = editor.textContent;
+        document.execCommand('undo');
+        selection.collapse(editor.lastChild, 0);
+        document.execCommand('delete');
+        return [forward, editor.textContent, editor.querySelectorAll('span').length].join('|');
+    })()"#);
+    assert_eq!(result, "atwob|aoneb|1");
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);

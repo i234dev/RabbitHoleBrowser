@@ -1174,6 +1174,31 @@
     }
     return null;
   }
+  function deleteAdjacentNonEditable(t, forward) {
+    const { host, range } = t;
+    if (!range.collapsed) return false;
+    const point = range.startContainer, offset = range.startOffset;
+    if (point.nodeType === 3 && (forward ? offset < point.length : offset > 0)) return false;
+    let node = point.childNodes[forward ? offset : offset - 1] || adjacentNode(point, host, forward);
+    while (node) {
+      if (node.nodeType === 1) {
+        const parent = node.parentElement;
+        if (node.contentEditable === 'false' && editingHost(parent) === host) {
+          node.remove();
+          if (!parent.hasChildNodes() && (parent === host || isBlock(parent))) {
+            parent.appendChild(caretBreak(host.ownerDocument));
+          }
+          return true;
+        }
+        if (!node.isContentEditable || !node.hasChildNodes() || isBlock(node)) return false;
+        node = forward ? node.firstChild : node.lastChild;
+      } else {
+        if (node.nodeType === 3 && node.length) return false;
+        node = adjacentNode(node, host, forward);
+      }
+    }
+    return false;
+  }
   function boundaryLeaf(range, host, forward, whitespace) {
     const point = forward ? range.endContainer : range.startContainer;
     const offset = forward ? range.endOffset : range.startOffset;
@@ -1703,6 +1728,12 @@
     if (cmd === 'inserthtml' && (t.control || t.host.contentEditable === 'plaintext-only')) {
       value = N.editingPlaintext(value);
       cmd = 'inserttext';
+    }
+    // A noneditable child is editable as an object from its surrounding host.
+    if (!t.control && (cmd === 'delete' || cmd === 'forwarddelete') && deleteAdjacentNonEditable(t, cmd === 'forwarddelete')) {
+      state.typing = null;
+      input(t.host, inputTypeFor(cmd));
+      return true;
     }
     // A link being typed (createLink at the caret) splits the surrounding
     // link in the implementation above.
