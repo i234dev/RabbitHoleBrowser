@@ -59,6 +59,30 @@ fn computed_padding_shorthand_serializes_used_percentages_and_compresses_sides()
 }
 
 #[test]
+fn computed_style_refreshes_size_queries_in_custom_functions() {
+    let (e, mut page) = load(
+        "<!doctype html><style>\
+         #container { container-type: size; width: 50px; height: 50px; }\
+         @function --color() {\
+           result: red;\
+           @container (width = 100px) { result: green; }\
+         }\
+         #target { --actual: --color(); color: --color(); }\
+         </style><div id=container><div id=target></div></div>",
+    );
+    let r = eval(&e, &mut page, "\
+        const container = document.getElementById('container');\
+        const computed = getComputedStyle(document.getElementById('target'));\
+        const reads = [computed.getPropertyValue('--actual')];\
+        container.style.width = '100px';\
+        reads.push(computed.color, computed.getPropertyValue('--actual'));\
+        container.style.width = '50px';\
+        reads.push(computed.getPropertyValue('--actual'), computed.color);\
+        reads.join('|')");
+    assert_eq!(r, "red|rgb(0, 128, 0)|green|red|rgb(255, 0, 0)");
+}
+
+#[test]
 fn env_insets_position_fixed_boxes() {
     let (e, mut page) = load(
         "<!doctype html><style>:root { --sab: env(safe-area-inset-bottom, 50px); --sae: env(safe-area-inset-right, 50px) } \

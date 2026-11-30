@@ -678,6 +678,18 @@ impl Engine {
         }
     }
 
+    /// Flush current styles for script reads. A size query inside a custom
+    /// function can make a computed value depend on pending layout.
+    pub(crate) fn flush_computed_style(&self, page: &mut Page) {
+        self.flush_style(page);
+        if (page.incr.layout_dirty || page.incr.layout_full
+            || page.incr.viewport_seen != (page.viewport.width, page.viewport.height))
+            && page.incr.style.as_ref().is_some_and(StyleEngine::has_size_query_functions)
+        {
+            self.flush_layout(page);
+        }
+    }
+
     /// Bring `page.layout` up to date (incrementally when possible). The
     /// display list is left stale (see [`Engine::flush_display_list`]).
     /// Query containers measured by layout feed back into style: when
