@@ -979,6 +979,14 @@ pub(crate) fn frame_document_identity(doc: u32) -> Option<rabbithole_dom::Docume
     with_env(|env| env.frame_document(frame).map(Document::live_point_identity))
 }
 
+pub(crate) fn document_focused_node(doc: u32) -> Option<NodeId> {
+    if doc == 0 {
+        return with_env(|env| env.focused_node(None)).unwrap_or_else(|| state().borrow().focused);
+    }
+    let frame = frame_id_of(doc)?;
+    with_env(|env| env.focused_node(Some(frame))).flatten()
+}
+
 /// Attach a node of the running realm to an object.
 pub(crate) fn hold_node(realm: &mut Realm, obj: ObjectId, node: NodeRef) {
     realm.set_host_data(obj, Box::new(HeldNode::new(node)));

@@ -591,7 +591,7 @@ fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeR
     crate::media::note_child_list(parent, &added, &removed);
     let st = state();
     if parent.doc == 0 && change != ChildListChange::Move && !removed.is_empty() {
-        let focused = st.borrow().focused;
+        let focused = document_focused_node(0);
         if focused.is_some_and(|node| with_doc(0, |doc| !doc.is_connected(node))) {
             // A removed focus target does not regain focus when reinserted.
             st.borrow_mut().focused = None;

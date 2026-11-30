@@ -2127,6 +2127,15 @@ impl Engine {
     }
 
     pub fn set_focus(&self, page: &mut Page, node: Option<NodeId>) -> bool {
+        self.frames.borrow_mut().record_focus(page.frame_id, node);
+        let changed = self.update_page_focus(page, node);
+        if changed && page.has_dynamic_rules {
+            self.restyle(page);
+        }
+        changed
+    }
+
+    pub(crate) fn update_page_focus(&self, page: &mut Page, node: Option<NodeId>) -> bool {
         if page.state.focused == node {
             return false;
         }
@@ -2135,9 +2144,6 @@ impl Engine {
         page.pointer.sequential_focus_start = None;
         page.state.focused = node;
         page.state.focus_visible = node.map(|n| page.focus_should_be_visible(n)).unwrap_or(false);
-        if page.has_dynamic_rules {
-            self.restyle(page);
-        }
         true
     }
 
