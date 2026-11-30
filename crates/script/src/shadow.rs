@@ -336,24 +336,9 @@ pub(crate) fn queue_adopted(moves: &[(NodeRef, NodeRef)]) {
 pub(crate) fn parser_construct_element(realm: &mut Realm, node: NodeId) {
     let n = NodeRef::main(node);
     let Some(def) = definition_for(n) else { return };
-    let (parent, before, attributes) = with_doc(0, |doc| {
-        let parent = doc.parent(node);
-        let before = doc.next_sibling(node);
-        let attributes = doc.element(node).expect("parser custom element").attrs.clone();
-        doc.detach(node);
-        for (name, _) in &attributes {
-            doc.set_attr(node, name, None);
-        }
-        (parent, before, attributes)
-    });
-    state().borrow_mut().throw_on_dynamic_markup += 1;
-    let el = crate::host::upgrade_custom_element(realm, n, &def, true);
+    let (parent, before) = with_doc(0, |doc| (doc.parent(node), doc.next_sibling(node)));
+    let el = construct_parser_token(realm, n, &def);
     let live_node = node_of(realm, &el).unwrap_or(n);
-    for (name, value) in attributes {
-        crate::element::set_attribute(realm, live_node, &name, Some(&value));
-    }
-    drain_ce_reactions(realm);
-    state().borrow_mut().throw_on_dynamic_markup -= 1;
     if let Some(parent) = parent.filter(|_| live_node == n) {
         with_doc(0, |doc| {
             if doc.parent(node).is_none() {
@@ -362,6 +347,100 @@ pub(crate) fn parser_construct_element(realm: &mut Realm, node: NodeId) {
             }
         });
     }
+}
+
+/// Construct a parser token before exposing its attributes or connection.
+fn construct_parser_token(realm: &mut Realm, n: NodeRef, def: &CeDefinition) -> Value {
+    let attributes = with_doc(n.doc, |doc| {
+        let attributes = doc.element(n.node).expect("parser custom element").attrs.clone();
+        doc.detach(n.node);
+        for (name, _) in &attributes {
+            doc.set_attr(n.node, name, None);
+        }
+        attributes
+    });
+    state().borrow_mut().throw_on_dynamic_markup += 1;
+    let el = crate::host::upgrade_custom_element(realm, n, def, true);
+    let live_node = node_of(realm, &el).unwrap_or(n);
+    for (name, value) in attributes {
+        crate::element::set_attribute(realm, live_node, &name, Some(&value));
+    }
+    drain_ce_reactions(realm);
+    state().borrow_mut().throw_on_dynamic_markup -= 1;
+    el
+}
+
+/// The initial load already has an allocated DOM snapshot. For a token
+/// after the defining script, stage its original children separately so
+/// construction, attributes and connection run before its contents arrive.
+fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition) -> bool {
+    if !crate::host::is_later_parser_snapshot_node(n) {
+        return false;
+    }
+    let host = state();
+    let snapshot = {
+        let host = host.borrow();
+        // A script may already have obtained this element from the snapshot.
+        // Preserve that element's visible state when upgrading it.
+        if host.wrappers.contains_key(&n) {
+            return false;
+        }
+        with_doc(n.doc, |doc| {
+            // These are already-visible positions in the snapshot. Its
+            // temporary removal must not collapse their boundary offsets.
+            if doc.has_live_positions() {
+                return None;
+            }
+            let parent = doc.parent(n.node)?;
+            let before = doc.next_sibling(n.node);
+            let mut children = Vec::new();
+            let mut next = None;
+            let mut child = doc.last_child(n.node);
+            while let Some(node) = child {
+                child = doc.prev_sibling(node);
+                let child = NodeRef { doc: n.doc, node };
+                if node > n.node && node < host.parser_snapshot_nodes && !host.wrappers.contains_key(&child) {
+                    children.push((child, next));
+                    doc.detach(node);
+                } else {
+                    next = Some(node);
+                }
+            }
+            Some((parent, before, children))
+        })
+    };
+    let Some((parent, before, children)) = snapshot else { return false };
+
+    let el = construct_parser_token(realm, n, def);
+    let live_node = node_of(realm, &el).unwrap_or(n);
+    if live_node == n {
+        // A customized built-in constructor can insert itself elsewhere.
+        // The parser still inserts the token at its original location.
+        node::remove_node(realm, n);
+        let inserted = with_doc(n.doc, |doc| {
+            let before = before.filter(|&sibling| doc.parent(sibling) == Some(parent));
+            doc.insert_before(parent, n.node, before);
+            doc.parent(n.node) == Some(parent)
+        });
+        if inserted {
+            node::record_child_list(realm, NodeRef { doc: n.doc, node: parent }, vec![n], Vec::new());
+            drain_ce_reactions(realm);
+        }
+    }
+    for (child, before) in children.into_iter().rev() {
+        // Re-read the wrapper, since connection may have adopted the token.
+        let live_node = node_of(realm, &el).unwrap_or(n);
+        let child = node::adopt(realm, child, live_node.doc);
+        let inserted = with_doc(live_node.doc, |doc| {
+            let before = before.filter(|&sibling| live_node.doc == n.doc && doc.parent(sibling) == Some(live_node.node));
+            doc.insert_before(live_node.node, child.node, before);
+            doc.parent(child.node) == Some(live_node.node)
+        });
+        if inserted {
+            node::record_child_list(realm, live_node, vec![child], Vec::new());
+        }
+    }
+    true
 }
 
 pub(crate) fn queue_upgrades(n: NodeRef) {
@@ -423,6 +502,9 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                 }
                 CeReaction::Connected(n) => {
                     let Some(def) = definition_for(n) else { continue };
+                    if construct_snapshot_element(realm, n, &def) {
+                        continue;
+                    }
                     let el = if n.doc == 0 { crate::host::upgrade_custom_element(realm, n, &def, false) } else { wrap(realm, n) };
                     let live_node = node_of(realm, &el).unwrap_or(n);
                     if !state().borrow().ce_upgraded.contains(&live_node) {

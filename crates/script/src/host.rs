@@ -788,7 +788,7 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
     el
 }
 
-fn is_later_parser_snapshot_node(n: NodeRef) -> bool {
+pub(crate) fn is_later_parser_snapshot_node(n: NodeRef) -> bool {
     let script = {
         let host = state();
         let st = host.borrow();
