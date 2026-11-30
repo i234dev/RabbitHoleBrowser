@@ -661,6 +661,33 @@ fn selectedcontent_option_removals_coalesce_within_one_microtask() {
 }
 
 #[test]
+fn custom_element_reactions_keep_the_registered_lifecycle_functions() {
+    let (mut env, mut host) = setup("<div></div>");
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        class XSnapshot extends HTMLElement {
+            static observedAttributes = ['data-flag'];
+            connectedCallback() { trace.push('connected'); }
+            disconnectedCallback() { trace.push('disconnected'); }
+            adoptedCallback(from, to) { trace.push(`adopted:${from === document}:${to === other}`); }
+            attributeChangedCallback(name, before, after) { trace.push(`${name}:${before}:${after}`); }
+        }
+        customElements.define('x-snapshot', XSnapshot);
+        delete XSnapshot.prototype.adoptedCallback;
+        delete XSnapshot.prototype.disconnectedCallback;
+        XSnapshot.prototype.connectedCallback = () => trace.push('modified');
+        const element = document.createElement('x-snapshot');
+        element.attributeChangedCallback = () => trace.push('own property');
+        document.body.appendChild(element);
+        element.setAttribute('data-flag', 'yes');
+        const other = document.implementation.createHTMLDocument('');
+        other.adoptNode(element);
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(out, ["connected|data-flag:null:yes|disconnected|adopted:true:true"]);
+}
+
+#[test]
 fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
     let (mut env, mut host) = setup(r#"<div id=target></div><script id=def></script><a is=x-named-anchor name=first></a><a is=x-named-anchor name=""></a>"#);
     host.set_current_script(env.doc.element_by_id("def"));
