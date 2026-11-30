@@ -1301,6 +1301,25 @@ fn custom_function_typed_attributes_use_local_bindings() {
 }
 
 #[test]
+fn custom_function_style_queries_use_parent_or_fresh_pseudo_origin() {
+    let (doc, tree) = styled(
+        "<main><div id=target></div></main>",
+        "@function --width() {\
+           result: 1px;\
+           @container (style(--flag: parent)) { result: 2px; }\
+           @container (style(--flag: origin)) { result: 3px; }\
+           @container (style(--flag: pseudo)) { result: 4px; }\
+         }\
+         main { --flag: parent; }\
+         #target { --flag: origin; width: --width(); }\
+         #target::before { content: 'test'; --flag: pseudo; width: --width(); }",
+    );
+    let target = doc.element_by_id("target").unwrap();
+    assert_eq!(tree.get(target).unwrap().width, Length::Px(2.0));
+    assert_eq!(tree.pseudo(target, PseudoElement::Before).unwrap().width, Length::Px(3.0));
+}
+
+#[test]
 fn unknown_custom_function_is_invalid_at_computed_value_time() {
     assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
 }

@@ -640,18 +640,12 @@ pub(crate) struct StyledSoFar<'a> {
     pub(crate) vars: &'a [Option<Rc<Vars>>],
 }
 
-impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
-    fn container_names(&self, n: NodeId) -> Option<Vec<String>> {
-        let s = self.styles.get(n)?.as_ref()?;
-        Some(s.container_names.as_deref().cloned().unwrap_or_default())
+impl StyledSoFar<'_> {
+    fn query_property(vars: &Vars, name: &str) -> Option<Vec<Token>> {
+        vars.get(name).map(|v| substitute_vars(v, vars, 0).unwrap_or_else(|| v.to_vec()))
     }
 
-    fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
-        let vars = self.vars.get(n)?.as_ref()?;
-        Some(vars.get(name).map(|v| substitute_vars(v, vars, 0).unwrap_or_else(|| v.to_vec())))
-    }
-
-    fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
+    fn same_query_value(a: &[Token], b: &[Token]) -> bool {
         let strip = |v: &[Token]| -> Vec<Token> { v.iter().filter(|t| !matches!(t, Token::Whitespace)).cloned().collect() };
         let (a, b) = (strip(a), strip(b));
         if a == b {
@@ -662,6 +656,22 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
             (Some(ColorValue::Color(x)), Some(ColorValue::Color(y))) => x == y,
             _ => false,
         }
+    }
+}
+
+impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
+    fn container_names(&self, n: NodeId) -> Option<Vec<String>> {
+        let s = self.styles.get(n)?.as_ref()?;
+        Some(s.container_names.as_deref().cloned().unwrap_or_default())
+    }
+
+    fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
+        let vars = self.vars.get(n)?.as_ref()?;
+        Some(Self::query_property(vars, name))
+    }
+
+    fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
+        Self::same_query_value(a, b)
     }
 }
 
@@ -812,8 +822,9 @@ pub(crate) fn compute_element<'a>(
     };
     let is_root = doc.element(node).map(|e| e.tag == "html").unwrap_or(false);
     let slot = control_pseudo_slot(doc, node);
+    let function_budget = std::cell::Cell::new(65_536);
     let functions = (need_functions || style_attr.iter().any(|d| has_call(&d.value)))
-        .then(|| FunctionSite::new(doc, node, cx));
+        .then(|| FunctionSite::new(doc, node, cx, &function_budget));
     // Function bodies can read target attributes or ancestor containers.
     need_attrs |= functions.is_some() && scopes.has_functions;
     need_attrs |= style_attr.iter().any(uses_attr);
@@ -1117,6 +1128,7 @@ fn cascade_matched(
     }
     // Form controls never have markers: their marker slot carries the
     // style of their own pseudo-element (`::placeholder`, ...).
+    let functions = functions.map(|site| site.with_origin(&out.style, &out.vars));
     let slot_pseudo = slot.unwrap_or(PseudoElement::Marker);
     let pseudos = [PseudoElement::Before, PseudoElement::After, slot_pseudo, PseudoElement::FirstLetter, PseudoElement::FirstLine];
     for which in pseudos {
@@ -1129,11 +1141,11 @@ fn cascade_matched(
             continue;
         }
         let root_fs = if is_root { out.style.font_size } else { root_font_size };
-        let vars = custom_properties(&decls, &out.vars, None, functions, true);
+        let vars = custom_properties(&decls, &out.vars, None, functions.as_ref(), true);
         if !Rc::ptr_eq(&vars, &out.vars) {
             out.pseudo_vars.push((which, vars.clone()));
         }
-        let ps = apply_declarations(&decls, &vars, &out.style, root_fs, env, opts, false, true, functions);
+        let ps = apply_declarations(&decls, &vars, &out.style, root_fs, env, opts, false, true, functions.as_ref());
         match which {
             PseudoElement::Before | PseudoElement::After => {
                 if matches!(ps.content, Content::Items(_)) && !ps.display.is_none() {

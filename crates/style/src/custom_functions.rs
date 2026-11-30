@@ -1,7 +1,8 @@
 //! Evaluation of CSS custom functions. A call has two
 //! independent contexts: its lexical tree scope and its styled element.
 
-use super::{substitute_value, MatchCtx, Matched, ScopeIndex, Vars};
+use super::{substitute_value, MatchCtx, Matched, ScopeIndex, StyledSoFar, Vars};
+use crate::ComputedStyle;
 use crate::values::{number, parse_color_component, parse_length, LengthValue, Lin};
 use rabbithole_css::container::{self, StyleSource};
 use rabbithole_css::function::{arguments, function_contents, split_at_first, split_on, trim, unbrace, wide_keyword, Syntax};
@@ -25,12 +26,42 @@ pub(super) struct FunctionSite<'a> {
     env: &'a MediaEnv,
     state: &'a MatchState,
     styles: Option<&'a dyn StyleSource>,
+    origin: Option<OriginStyle<'a>>,
     element_scope: Option<NodeId>,
-    budget: Cell<usize>,
+    budget: &'a Cell<usize>,
+}
+
+struct OriginStyle<'a> {
+    node: NodeId,
+    style: &'a ComputedStyle,
+    vars: &'a Vars,
+    ancestors: Option<&'a dyn StyleSource>,
+}
+
+impl StyleSource for OriginStyle<'_> {
+    fn container_names(&self, node: NodeId) -> Option<Vec<String>> {
+        if node == self.node {
+            Some(self.style.container_names.as_deref().cloned().unwrap_or_default())
+        } else {
+            self.ancestors?.container_names(node)
+        }
+    }
+
+    fn custom_property(&self, node: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
+        if node == self.node {
+            Some(StyledSoFar::query_property(self.vars, name))
+        } else {
+            self.ancestors?.custom_property(node, name)
+        }
+    }
+
+    fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
+        StyledSoFar::same_query_value(a, b)
+    }
 }
 
 impl<'a> FunctionSite<'a> {
-    pub(super) fn new(doc: &'a Document, node: NodeId, cx: &'a MatchCtx<'_, '_, '_>) -> Self {
+    pub(super) fn new(doc: &'a Document, node: NodeId, cx: &'a MatchCtx<'_, '_, '_>, budget: &'a Cell<usize>) -> Self {
         Self {
             doc,
             node,
@@ -38,8 +69,16 @@ impl<'a> FunctionSite<'a> {
             env: cx.env,
             state: cx.opts.state,
             styles: cx.style_source,
+            origin: None,
             element_scope: doc.containing_shadow_root(node),
-            budget: Cell::new(65_536),
+            budget,
+        }
+    }
+
+    pub(super) fn with_origin<'b>(&'b self, style: &'b ComputedStyle, vars: &'b Vars) -> FunctionSite<'b> {
+        FunctionSite {
+            origin: Some(OriginStyle { node: self.node, style, vars, ancestors: self.styles }),
+            ..*self
         }
     }
 
@@ -92,6 +131,7 @@ impl<'a> FunctionSite<'a> {
         values: &mut BTreeMap<&'b str, &'b [Token]>,
         pseudo: bool,
     ) {
+        let styles = self.origin.as_ref().map(|origin| origin as &dyn StyleSource).or(self.styles);
         for statement in body {
             let nested = match statement {
                 FunctionStatement::Descriptor(d) => {
@@ -102,7 +142,7 @@ impl<'a> FunctionSite<'a> {
                 FunctionStatement::Supports(nested) => nested,
                 FunctionStatement::Container(query, nested) if container::matches(
                     std::slice::from_ref(query), self.doc, self.node, pseudo,
-                    self.state, self.styles, self.env,
+                    self.state, styles, self.env,
                 ) => nested,
                 _ => continue,
             };
@@ -159,7 +199,7 @@ pub(super) struct FunctionEvaluation<'a> {
 impl<'a> FunctionEvaluation<'a> {
     /// Bound expansion and branching even for acyclic call graphs.
     pub(super) fn charge(self, amount: usize) -> Option<()> {
-        let budget = &self.site.budget;
+        let budget = self.site.budget;
         budget.set(budget.get().checked_sub(amount)?);
         Some(())
     }
