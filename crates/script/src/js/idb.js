@@ -87,16 +87,28 @@
     get lowerOpen() { return this[S].lowerOpen; }
     get upperOpen() { return this[S].upperOpen; }
     includes(key) {
+      if (arguments.length < 1) throw new TypeError('IDBKeyRange.includes requires a key.');
       key = toKey(key);
       const st = this[S];
       if (st.lower !== undefined) { const c = cmp(key, st.lower); if (c < 0 || (c === 0 && st.lowerOpen)) return false; }
       if (st.upper !== undefined) { const c = cmp(key, st.upper); if (c > 0 || (c === 0 && st.upperOpen)) return false; }
       return true;
     }
-    static only(v) { const k = toKey(v); return range(k, k, false, false); }
-    static lowerBound(v, open = false) { return range(toKey(v), undefined, !!open, true); }
-    static upperBound(v, open = false) { return range(undefined, toKey(v), true, !!open); }
+    static only(v) {
+      if (arguments.length < 1) throw new TypeError('IDBKeyRange.only requires a key.');
+      const k = toKey(v);
+      return range(k, k, false, false);
+    }
+    static lowerBound(v, open = false) {
+      if (arguments.length < 1) throw new TypeError('IDBKeyRange.lowerBound requires a key.');
+      return range(toKey(v), undefined, !!open, true);
+    }
+    static upperBound(v, open = false) {
+      if (arguments.length < 1) throw new TypeError('IDBKeyRange.upperBound requires a key.');
+      return range(undefined, toKey(v), true, !!open);
+    }
     static bound(l, u, lo = false, uo = false) {
+      if (arguments.length < 2) throw new TypeError('IDBKeyRange.bound requires two keys.');
       l = toKey(l); u = toKey(u);
       const c = cmp(l, u);
       if (c > 0 || (c === 0 && (lo || uo))) throw err('DataError', 'The lower key is greater than the upper key.');
@@ -352,7 +364,10 @@
       return req;
     }
     databases() { return Promise.resolve(Array.from(dbs.values()).map((d) => ({ name: d.name, version: d.version }))); }
-    cmp(a, b) { return cmp(toKey(a), toKey(b)); }
+    cmp(a, b) {
+      if (arguments.length < 2) throw new TypeError('IDBFactory.cmp requires two keys.');
+      return cmp(toKey(a), toKey(b));
+    }
   }
   tag(IDBFactory, 'IDBFactory');
   function openDb(req, name, version) {

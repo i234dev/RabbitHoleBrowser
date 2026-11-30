@@ -1017,6 +1017,30 @@ fn indexeddb_in_memory() {
 }
 
 #[test]
+fn indexeddb_required_key_arguments_distinguish_missing_and_undefined() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const range = IDBKeyRange.bound(1, 5, false, true);
+        for (const [name, fn] of [['only', IDBKeyRange.only],
+          ['lower', IDBKeyRange.lowerBound], ['upper', IDBKeyRange.upperBound],
+          ['bound', IDBKeyRange.bound.bind(IDBKeyRange, 1)],
+          ['includes', range.includes.bind(range)], ['cmp', indexedDB.cmp.bind(indexedDB, 1)]]) {
+          try { fn(); } catch (error) { console.log(name, error.name); }
+          try { fn(undefined); } catch (error) { console.log(name, error.name); }
+        }
+        console.log('valid', range.includes(1), range.includes(5), indexedDB.cmp(1, 2));
+        "#,
+    );
+    assert_eq!(out, [
+        "only TypeError", "only DataError", "lower TypeError", "lower DataError",
+        "upper TypeError", "upper DataError", "bound TypeError", "bound DataError",
+        "includes TypeError", "includes DataError", "cmp TypeError", "cmp DataError",
+        "valid true false -1",
+    ]);
+}
+
+#[test]
 fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
     let out = logs_of(
         "<html><body></body></html>",
