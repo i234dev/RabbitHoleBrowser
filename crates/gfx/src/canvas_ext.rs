@@ -937,9 +937,31 @@ impl Canvas {
     /// `tile` (CSS background-repeat). `repeat_x/y` false = single tile.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_image_tiled(&mut self, image: &Image, area: Rect, origin: Point, tile: (f32, f32), repeat_x: bool, repeat_y: bool, opacity: f32) {
-        if area.is_empty() || tile.0 < 0.5 || tile.1 < 0.5 {
+        if area.is_empty() || image.width == 0 || image.height == 0
+            || !(tile.0.is_finite() && tile.0 > 0.0 && tile.1.is_finite() && tile.1 > 0.0)
+        {
             return;
         }
+        // Filter repeated subpixel tiles along the axes that are too small
+        // to resolve. Painting each copy separately would blend coverage
+        // against the backdrop at every seam and can exceed the tile limit.
+        let (collapse_x, collapse_y) = if tile.0 < 0.5 || tile.1 < 0.5 {
+            let [a, b, c, d, _, _] = self.transform();
+            (repeat_x && tile.0 * a.hypot(b) < 0.5, repeat_y && tile.1 * c.hypot(d) < 0.5)
+        } else {
+            (false, false)
+        };
+        let size = (if collapse_x { 1 } else { image.width }, if collapse_y { 1 } else { image.height });
+        let filtered;
+        let image = if size != (image.width, image.height) {
+            filtered = filter_subpixel_tile(image, size, self.image_smoothing);
+            &filtered
+        } else {
+            image
+        };
+        let origin = Point::new(if collapse_x { area.x } else { origin.x }, if collapse_y { area.y } else { origin.y });
+        let tile = (if collapse_x { area.w } else { tile.0 }, if collapse_y { area.h } else { tile.1 });
+        let (repeat_x, repeat_y) = (repeat_x && !collapse_x, repeat_y && !collapse_y);
         let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
         self.push_clip(area);
         let mut start_x = origin.x;
@@ -962,9 +984,10 @@ impl Canvas {
             let kx = (nx / 48.0).ceil().max(1.0) as u32;
             let ky = (ny / 48.0).ceil().max(1.0) as u32;
             let (w, h) = (image.width, image.height);
-            if (w as u64 * kx as u64) * (h as u64 * ky as u64) <= 4 << 20 {
+            let (bw, bh) = (w as u64 * kx as u64, h as u64 * ky as u64);
+            if bw.saturating_mul(bh) <= 4 << 20 {
                 let px = image.pixels();
-                let (bw, bh) = (w * kx, h * ky);
+                let (bw, bh) = (bw as u32, bh as u32);
                 let mut rgba = Vec::with_capacity(bw as usize * bh as usize * 4);
                 for y in 0..bh {
                     let row = &px[((y % h) * w * 4) as usize..((y % h + 1) * w * 4) as usize];
@@ -1205,6 +1228,30 @@ impl Canvas {
 }
 
 /// Render a rounded box's coverage over `region` (device space).
+/// Reduce each unresolved repeat axis to a single source sample, using the
+/// currently displayed frame of an animated image.
+fn filter_subpixel_tile(image: &Image, size: (u32, u32), smooth: bool) -> Image {
+    use crate::canvas::{sample_box, sample_nearest, Samples};
+
+    let source = Samples::from(image);
+    let (w, h) = size;
+    let (step_x, step_y) = (image.width as f32 / w as f32, image.height as f32 / h as f32);
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        let v = y as f32 * step_y;
+        for x in 0..w {
+            let u = x as f32 * step_x;
+            let rgba = if smooth {
+                sample_box(source, u, v, u + step_x, v + step_y)
+            } else {
+                sample_nearest(source, u + step_x * 0.5, v + step_y * 0.5)
+            };
+            pixels.extend(rgba.map(|channel| channel.round() as u8));
+        }
+    }
+    Image::new(w, h, pixels)
+}
+
 fn shape_mask(shape: &RoundedBox, region: Rect) -> Mask {
     let x0 = region.x.floor() as i32;
     let y0 = region.y.floor() as i32;

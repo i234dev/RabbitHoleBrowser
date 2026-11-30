@@ -551,6 +551,28 @@ fn tiled_images() {
 }
 
 #[test]
+fn subpixel_image_repeats_preserve_opacity_and_the_other_axis() {
+    let image = crate::image::Image::new(2, 2, vec![
+        255, 0, 0, 255, 0, 255, 0, 0,
+        0, 0, 255, 255, 0, 255, 0, 0,
+    ]);
+    let area = Rect::new(1.0, 0.0, 99.0, 3.0);
+    let mut c = Canvas::new(100, 3);
+    c.draw_image_tiled(&image, area, Point::new(0.0, 1.0), (0.2, 2.0), true, false, 1.0);
+    for x in 1..100 {
+        assert_eq!(px(&c, x, 0), Color::WHITE);
+        assert_eq!(px(&c, x, 1), Color::rgb(255, 127, 127));
+        assert_eq!(px(&c, x, 2), Color::rgb(127, 127, 255));
+    }
+    assert_eq!(px(&c, 0, 1), Color::WHITE);
+
+    let mut c = Canvas::new(100, 3);
+    c.draw_image_tiled(&image, area, Point::new(0.0, 1.0), (0.2, 0.2), true, true, 1.0);
+    assert_eq!(px(&c, 1, 0), Color::rgb(191, 127, 191));
+    assert_eq!(px(&c, 99, 2), px(&c, 1, 0));
+}
+
+#[test]
 fn rounded_rect_path_matches_fast_path() {
     let r = Rect::new(5.0, 5.0, 50.0, 30.0);
     let radii = [(10.0, 6.0), (0.0, 0.0), (15.0, 15.0), (4.0, 4.0)];
