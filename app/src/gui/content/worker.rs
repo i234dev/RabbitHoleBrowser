@@ -2118,7 +2118,10 @@ impl Worker {
 
     fn key(&mut self, k: &KeyInput) {
         if !k.pressed {
-            self.page_key_event(k);
+            let prevented = self.page_key_event(k);
+            if let Some(out) = self.page.as_mut().and_then(|page| self.engine.summary_key_default(page, &k.key, false, prevented, k.mods)) {
+                self.apply_outcome(out);
+            }
             return;
         }
         // Keyboard input: focus moved from now on matches `:focus-visible`.
@@ -2145,6 +2148,10 @@ impl Worker {
         if let Some(edit) = self.page.as_mut().and_then(|p| self.engine.editable_key_default(p, &k.key, k.mods)) {
             self.apply_outcome(edit);
             self.dirty = true;
+            return;
+        }
+        if let Some(out) = self.page.as_mut().and_then(|page| self.engine.summary_key_default(page, &k.key, true, false, k.mods)) {
+            self.apply_outcome(out);
             return;
         }
         // Escape closes the topmost modal dialog (after its `cancel`).

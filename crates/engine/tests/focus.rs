@@ -203,6 +203,79 @@ fn script_label_focus_respects_the_label_and_control_focusability() {
 }
 
 #[test]
+fn default_details_summary_renders_and_activates_without_becoming_a_dom_child() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+        <button id=before>Before</button>
+        <details id=disclosure style="line-height:20px;padding:10px">
+          <button id=content>Content</button>
+        </details>
+        <button id=after>After</button>
+    "#);
+    let details = page.doc.element_by_id("disclosure").unwrap();
+    let before = page.doc.element_by_id("before").unwrap();
+    let content = page.doc.element_by_id("content").unwrap();
+    let after = page.doc.element_by_id("after").unwrap();
+    let mods = Modifiers::default();
+    assert_eq!(order(&page), ["before", "disclosure", "after"]);
+    assert!(page.client_rect_of(details).unwrap().h >= 40.0);
+    assert_eq!(engine.eval_in_page(&mut page, r#"
+        document.querySelector('#before').focus();
+        const disclosure = document.querySelector('#disclosure');
+        disclosure.focus();
+        disclosure.click();
+        document.activeElement.id === 'before' && disclosure.tabIndex === -1
+            && !disclosure.querySelector('summary') && !disclosure.open
+    "#), "true");
+
+    engine.key_input(&mut page, "Tab", "Tab", true, mods);
+    assert_eq!(page.state.focused, Some(details));
+    engine.eval_in_page(&mut page, "disclosure.addEventListener('keydown', e => e.preventDefault(), { once: true })");
+    engine.key_input(&mut page, "Enter", "Enter", true, mods);
+    assert!(page.doc.attr(details, "open").is_none());
+    engine.key_input(&mut page, "Enter", "Enter", true, mods);
+    assert!(page.doc.attr(details, "open").is_some());
+    engine.key_input(&mut page, "Tab", "Tab", true, mods);
+    assert_eq!(page.state.focused, Some(content));
+    engine.key_input(&mut page, "Tab", "Tab", true, Modifiers { shift: true, ..mods });
+    assert_eq!(page.state.focused, Some(details));
+    engine.key_input(&mut page, " ", "Space", true, mods);
+    assert!(page.doc.attr(details, "open").is_some());
+    engine.key_input(&mut page, " ", "Space", false, mods);
+    assert!(page.doc.attr(details, "open").is_none());
+    engine.key_input(&mut page, "Tab", "Tab", true, mods);
+    assert_eq!(page.state.focused, Some(after));
+
+    let rect = page.client_rect_of(details).unwrap();
+    engine.click_at(&mut page, rect.x + 3.0, rect.y + 3.0, mods);
+    assert!(page.doc.attr(details, "open").is_none());
+    assert_ne!(page.state.focused, Some(details));
+    engine.eval_in_page(&mut page, "disclosure.addEventListener('click', e => e.preventDefault(), { once: true })");
+    engine.click_at(&mut page, rect.x + 16.0, rect.y + 16.0, mods);
+    assert_eq!(page.state.focused, Some(details));
+    assert!(page.doc.attr(details, "open").is_none());
+    engine.click_at(&mut page, rect.x + 16.0, rect.y + 16.0, mods);
+    assert!(page.doc.attr(details, "open").is_some());
+    let content_rect = page.client_rect_of(content).unwrap();
+    engine.click_at(&mut page, content_rect.x + 3.0, content_rect.y + 3.0, mods);
+    assert!(page.doc.attr(details, "open").is_some());
+    assert_eq!(page.state.focused, Some(content));
+
+    engine.eval_in_page(&mut page, r#"
+        disclosure.open = false;
+        const authorSummary = document.createElement('summary');
+        authorSummary.id = 'authored';
+        authorSummary.textContent = 'Label';
+        disclosure.prepend(authorSummary);
+    "#);
+    engine.focus_element(&mut page, Some(before));
+    engine.key_input(&mut page, "Tab", "Tab", true, mods);
+    assert_eq!(page.state.focused, page.doc.element_by_id("authored"));
+    engine.key_input(&mut page, "Enter", "Enter", true, mods);
+    assert!(page.doc.attr(details, "open").is_some());
+}
+
+#[test]
 fn tab_uses_tree_order_from_focus_outside_the_sequential_order() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, r#"<!doctype html>

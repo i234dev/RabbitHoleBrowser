@@ -50,6 +50,9 @@ pub struct PointerState {
     pub(crate) sequential_focus_start: Option<NodeId>,
     /// Target and button of the press in progress.
     pub down: Option<(NodeId, u8)>,
+    /// Presses on an anonymous summary, whose events target its details host.
+    details_summary_press: bool,
+    summary_space_press: Option<NodeId>,
     /// The open popover related to the initial press (None for an outside press).
     popover_press: Option<NodeId>,
     /// The open dialog related to the initial press.
@@ -103,6 +106,12 @@ fn pointer_target(page: &Page, x: f32, y: f32) -> Option<NodeId> {
         }
         None
     })
+}
+
+#[derive(Clone, Copy)]
+enum ClickTarget {
+    Element(NodeId),
+    DefaultSummary(NodeId),
 }
 
 /// What the embedder should do after a click.
@@ -508,7 +517,9 @@ impl Page {
     fn rendered_focusable(&self, n: NodeId) -> bool {
         let doc = &self.doc;
         let Some(style) = self.styles.get(n) else { return false };
-        if !is_focusable(doc, n) || style.visibility != Visibility::Visible || style.display == Display::Contents {
+        let focusable = is_focusable(doc, n)
+            || doc.has_default_details_summary(n) && !style.content_visibility_hidden && !doc.is_inert(n);
+        if !focusable || style.visibility != Visibility::Visible || style.display == Display::Contents {
             return false;
         }
         let mut ancestor = Some(n);
@@ -579,6 +590,11 @@ impl Page {
         }
         None
     }
+
+    fn hits_default_summary(&self, node: NodeId, x: f32, y: f32) -> bool {
+        self.doc.has_default_details_summary(node)
+            && self.display_list.hits.hits_details_summary(node, x, y, self.page_scroll)
+    }
 }
 
 /// Does the element take typed text (so focusing it by any means shows a
@@ -625,7 +641,7 @@ fn activation_element(doc: &Document, target: NodeId) -> Option<NodeId> {
             "input" => return Some(n),
             "summary" => {
                 let parent = doc.parent(n)?;
-                if doc.is_element(parent, "details") && doc.child_elements(parent).find(|&c| doc.is_element(c, "summary")) == Some(n) {
+                if doc.is_element(parent, "details") && doc.first_details_summary(parent) == Some(n) {
                     return Some(n);
                 }
             }
@@ -813,6 +829,7 @@ impl Engine {
         page.pointer.primary_press_at = None;
         page.pointer.selection_press = None;
         page.pointer.dragged = false;
+        page.pointer.details_summary_press = false;
         if let Some(d) = self.frame_pointer_down(page, x, y, button, m, count) {
             return d;
         }
@@ -822,6 +839,7 @@ impl Engine {
             return PointerDown::default();
         };
         let document = page.doc.weak_identity();
+        let summary = button == BUTTON_PRIMARY && page.hits_default_summary(target, x, y);
         page.pointer.scroll_target = Some(target);
         page.pointer.popover_press = page.doc.related_open_popover(target);
         page.pointer.dialog_press = related_dialog(page, target, x, y);
@@ -845,6 +863,7 @@ impl Engine {
             return PointerDown { target: None, prevented: true, outcome: out };
         }
         page.pointer.down = Some((target, button));
+        page.pointer.details_summary_press = summary;
         if button == BUTTON_PRIMARY {
             page.pointer.primary_press_at = Some((x, y));
             page.state.active = Some(target);
@@ -853,7 +872,11 @@ impl Engine {
                 out.relayout = true;
             }
             if !prevented {
-                let focus = page.click_focus_target(target);
+                let focus = if summary && page.doc.has_default_details_summary(target) {
+                    Some(target)
+                } else {
+                    page.click_focus_target(target)
+                };
                 out.merge(self.focus_element(page, focus));
                 if out.navigation.is_none() && document.is_for(&page.doc) && page.doc.is_connected(target) {
                     page.pointer.sequential_focus_start = page.state.focused.is_none().then_some(target);
@@ -884,6 +907,8 @@ impl Engine {
         let document = page.doc.weak_identity();
         let target = pointer_target(page, x, y);
         let down = page.pointer.down.take().filter(|_| !dragged);
+        let summary_press = std::mem::take(&mut page.pointer.details_summary_press);
+        let summary_release = summary_press && target.is_some_and(|node| page.hits_default_summary(node, x, y));
         if page.state.active.take().is_some() && page.has_dynamic_rules {
             self.restyle(page);
             out.relayout = true;
@@ -941,7 +966,12 @@ impl Engine {
         if let Some(c) = clicked {
             if button == BUTTON_PRIMARY {
                 let mut dispatched = false;
-                let (a, o) = self.click_element_depth(page, c, Some((x, y)), m, 0, count.max(1), &mut dispatched);
+                let target = if summary_release && target == Some(c) && down == Some((c, button)) {
+                    ClickTarget::DefaultSummary(c)
+                } else {
+                    ClickTarget::Element(c)
+                };
+                let (a, o) = self.click_element_depth(page, target, Some((x, y)), m, 0, count.max(1), &mut dispatched);
                 // mouseup may have disabled the candidate. Report an actual
                 // click, not merely the common press/release ancestor.
                 if !dispatched { clicked = None; }
@@ -1071,15 +1101,50 @@ impl Engine {
     /// it was not cancelled. `at` = viewport coordinates of the pointer
     /// (None for synthetic clicks: the element's centre is used).
     pub fn click_element(&self, page: &mut Page, target: NodeId, at: Option<(f32, f32)>, m: Modifiers) -> (ClickAction, ScriptOutcome) {
-        self.click_element_depth(page, target, at, m, 0, 1, &mut false)
+        self.click_element_depth(page, ClickTarget::Element(target), at, m, 0, 1, &mut false)
     }
 
     /// Run the same activation behaviour, with an explicit MouseEvent.detail.
     pub fn click_element_counted(&self, page: &mut Page, target: NodeId, at: Option<(f32, f32)>, m: Modifiers, count: u8) -> (ClickAction, ScriptOutcome) {
-        self.click_element_depth(page, target, at, m, 0, count.max(1), &mut false)
+        self.click_element_depth(page, ClickTarget::Element(target), at, m, 0, count.max(1), &mut false)
     }
 
-    fn click_element_depth(&self, page: &mut Page, target: NodeId, at: Option<(f32, f32)>, m: Modifiers, depth: u32, count: u8, dispatched: &mut bool) -> (ClickAction, ScriptOutcome) {
+    /// Native Enter or Space activation of a focused disclosure summary.
+    pub fn summary_key_default(&self, page: &mut Page, key: &str, pressed: bool, prevented: bool, modifiers: Modifiers) -> Option<ScriptOutcome> {
+        let space = matches!(key, " " | "Spacebar");
+        if !space && !(key == "Enter" && pressed) {
+            return None;
+        }
+        let space_press = if space { page.pointer.summary_space_press.take() } else { None };
+        if prevented || modifiers.ctrl || modifiers.alt || modifiers.meta {
+            return None;
+        }
+        let node = page.state.focused.filter(|&n| page.doc.is_connected(n))?;
+        let target = if page.doc.has_default_details_summary(node) {
+            ClickTarget::DefaultSummary(node)
+        } else if page.doc.is_element(node, "summary") && activation_element(&page.doc, node) == Some(node) {
+            ClickTarget::Element(node)
+        } else {
+            return None;
+        };
+        if !page.rendered_focusable(node) {
+            return None;
+        }
+        if space && pressed {
+            page.pointer.summary_space_press = Some(node);
+            return Some(ScriptOutcome::default());
+        }
+        if space && space_press != Some(node) {
+            return None;
+        }
+        Some(self.click_element_depth(page, target, None, modifiers, 0, 0, &mut false).1)
+    }
+
+    fn click_element_depth(&self, page: &mut Page, click: ClickTarget, at: Option<(f32, f32)>, m: Modifiers, depth: u32, count: u8, dispatched: &mut bool) -> (ClickAction, ScriptOutcome) {
+        let (target, default_summary) = match click {
+            ClickTarget::Element(target) => (target, false),
+            ClickTarget::DefaultSummary(target) => (target, true),
+        };
         let mut out = ScriptOutcome::default();
         let document = page.doc.weak_identity();
         if chain(&page.doc, target).into_iter().any(|n| is_disabled_control(&page.doc, n)) {
@@ -1090,7 +1155,7 @@ impl Engine {
                 .map(|r| (r.x + r.w / 2.0 - page.page_scroll.0, r.y + r.h / 2.0 - page.page_scroll.1))
                 .unwrap_or((0.0, 0.0))
         });
-        let act = activation_element(&page.doc, target);
+        let act = if default_summary { Some(target) } else { activation_element(&page.doc, target) };
         let kind = act.map(|a| control_kind(&page.doc, a)).unwrap_or(ControlKind::Other);
         let image_coordinates = act.filter(|&node| {
             page.doc.is_image_submit_button(node) && page.images.get(&node).is_some_and(|image| !image.broken)
@@ -1153,6 +1218,21 @@ impl Engine {
             out.merge(self.popover_action(page, a, false, true));
             return (ClickAction::Changed, out);
         }
+        let details = if default_summary && page.doc.has_default_details_summary(a) {
+            Some(a)
+        } else if tag == "summary" {
+            page.doc.parent(a)
+        } else {
+            None
+        };
+        if let Some(details) = details {
+            let open = page.doc.attr(details, "open").is_some();
+            set_attr(&mut page.doc, details, "open", if open { None } else { Some("") });
+            self.restyle(page);
+            out.relayout = true;
+            self.dispatch_into(page, &mut out, details, "toggle", EventInit::simple(false, false));
+            return (ClickAction::Changed, out);
+        }
         let action = match tag.as_str() {
             "a" | "area" if is_javascript_url(page.doc.attr(a, "href").unwrap_or("")) => {
                 // `javascript:` links run their code in the page.
@@ -1171,16 +1251,6 @@ impl Engine {
                 }
                 None => ClickAction::None,
             },
-            "summary" => {
-                if let Some(details) = page.doc.parent(a) {
-                    let open = page.doc.attr(details, "open").is_some();
-                    set_attr(&mut page.doc, details, "open", if open { None } else { Some("") });
-                    self.restyle(page);
-                    out.relayout = true;
-                    self.dispatch_into(page, &mut out, details, "toggle", EventInit::simple(false, false));
-                }
-                ClickAction::Changed
-            }
             "label" => {
                 // Clicks on interactive content inside the label are theirs.
                 let inner_interactive = chain(&page.doc, target).into_iter().take_while(|&n| n != a).any(|n| {
@@ -1194,7 +1264,7 @@ impl Engine {
                                 ClickAction::FocusControl(c)
                             }
                             _ => {
-                                let (act, o) = self.click_element_depth(page, c, None, m, depth + 1, count, dispatched);
+                                let (act, o) = self.click_element_depth(page, ClickTarget::Element(c), None, m, depth + 1, count, dispatched);
                                 out.merge(o);
                                 act
                             }

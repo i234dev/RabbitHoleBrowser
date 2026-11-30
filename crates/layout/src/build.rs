@@ -255,8 +255,21 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         // A closed `<details>` renders only its summary: the rest sits in a
         // hidden slot of its shadow tree, so no author `display` can show it.
-        let closed_details = doc.is_element(node, "details") && doc.attr(node, "open").is_none() && doc.shadow_root(node).is_none();
-        let summary = if closed_details { doc.child_elements(node).find(|&c| doc.is_element(c, "summary")) } else { None };
+        let is_details = doc.element(node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Html && e.tag == "details")
+            && doc.shadow_root(node).is_none();
+        let closed_details = is_details && doc.attr(node, "open").is_none();
+        let summary = if is_details { doc.first_details_summary(node) } else { None };
+        if is_details && summary.is_none() {
+            let mut style = ComputedStyle::inherit_from(parent_style);
+            style.display = Display::Block;
+            let style = Rc::new(style);
+            let mut summary = LayoutBox::new(BoxKind::Block, Some(node), style.clone());
+            summary.pseudo = Some(PseudoElement::DetailsSummary);
+            summary.formatting = Formatting::Inline;
+            let label = if closed_details { "▸ Details" } else { "▾ Details" };
+            summary.children.push(Self::text_box(style, label));
+            out.push(summary);
+        }
         // Flat tree: shadow trees replace their host's children and slots
         // render their assigned nodes.
         let children = doc.flat_children(node);
