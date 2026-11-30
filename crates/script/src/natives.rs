@@ -283,7 +283,11 @@ fn editing_clipboard_event(realm: &mut Realm, _this: Value, args: &[Value]) -> J
     let init = crate::EventInit { bubbles: true, cancelable: ty != "input", detail };
     let class = if editing { "InputEvent" } else { "ClipboardEvent" };
     let id = crate::events::create_event(realm, class, &ty, &init, true);
-    realm.define_property(id, if editing { "dataTransfer" } else { "clipboardData" }, transfer, rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
+    if editing {
+        crate::events::set_input_event_transfer(realm, id, transfer);
+    } else {
+        realm.define_property(id, "clipboardData", transfer, rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
+    }
     if let Some(e) = realm.host_data_mut::<crate::events::EventData>(id) { e.composed = true; }
     let result = crate::events::dispatch_object(realm, TargetKey::Node(target), id, None);
     Ok(Value::Bool(!result.default_prevented))

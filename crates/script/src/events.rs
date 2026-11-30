@@ -84,6 +84,9 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
         }),
     );
     realm.set_class_name(id, class);
+    if class == "InputEvent" {
+        set_input_event_transfer(realm, id, Value::Null);
+    }
     // Detail fields as own data properties.
     let wheel = match &init.detail {
         Some(EventDetail::Wheel { x, y, dx, dy, ctrl, shift, alt, meta }) => Some((EventDetail::Mouse { x: *x, y: *y, button: 0, ctrl: *ctrl, shift: *shift, alt: *alt, meta: *meta }, *dx, *dy)),
@@ -164,7 +167,6 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             realm.define_property(id, "data", data.as_deref().map(Value::str).unwrap_or(Value::Null), ACC);
             realm.define_property(id, "inputType", Value::str(input_type), ACC);
             realm.define_property(id, "isComposing", Value::Bool(*is_composing), ACC);
-            realm.define_property(id, "dataTransfer", Value::Null, ACC);
             if let Some((a, b)) = target_range {
                 let _keep = realm.root_object(id);
                 let start = wrap_main(realm, a.node);
@@ -404,10 +406,27 @@ fn input_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let id = event_ctor_generic(realm, "InputEvent", args)?;
     let _keep = realm.root_object(id);
     let dict = arg(args, 1);
-    copy_dict_props(realm, id, &dict, &[("data", Value::Null), ("inputType", Value::str("")), ("isComposing", Value::Bool(false)), ("dataTransfer", Value::Null)])?;
+    copy_dict_props(realm, id, &dict, &[("data", Value::Null), ("inputType", Value::str("")), ("isComposing", Value::Bool(false))])?;
+    let transfer = dict_value(realm, &dict, "dataTransfer")?;
+    if !transfer.is_undefined() {
+        set_input_event_transfer(realm, id, transfer);
+    }
     let ranges = dict_value(realm, &dict, "targetRanges")?;
     if !ranges.is_undefined() { input_ranges(realm, id, &[ranges])?; }
     Ok(Value::Object(id))
+}
+
+pub(crate) fn set_input_event_transfer(realm: &mut Realm, event: ObjectId, transfer: Value) {
+    let slot = state().borrow().input_event_transfer;
+    realm.define_property(event, slot, transfer, 0);
+}
+
+fn input_event_transfer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let slot = PropertyKey::Symbol(state().borrow().input_event_transfer);
+    let transfer = this.as_object().and_then(|event| {
+        realm.obj(event).props.get(&slot).map(|property| property.value.clone())
+    });
+    transfer.ok_or_else(|| realm.throw_type_error("Illegal invocation: not an InputEvent"))
 }
 
 fn focus_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1757,7 +1776,8 @@ pub(crate) fn install(realm: &mut Realm) {
     define_class(realm, "WheelEvent", Some("MouseEvent"), mouse_event_ctor);
     define_class(realm, "DragEvent", Some("MouseEvent"), mouse_event_ctor);
     define_class(realm, "KeyboardEvent", Some("UIEvent"), keyboard_event_ctor);
-    define_class(realm, "InputEvent", Some("UIEvent"), input_event_ctor);
+    let input = define_class(realm, "InputEvent", Some("UIEvent"), input_event_ctor);
+    realm.define_accessor(input, "dataTransfer", Some(input_event_transfer), None, ACC);
     define_class(realm, "FocusEvent", Some("UIEvent"), focus_event_ctor);
     define_class(realm, "CompositionEvent", Some("UIEvent"), composition_event_ctor);
     define_class(realm, "TouchEvent", Some("UIEvent"), generic_sub_event_ctor);
