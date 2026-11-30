@@ -745,29 +745,29 @@ fn event_target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
     Some(key)
 }
 
-fn listener_options(realm: &mut Realm, v: &Value) -> JsResult<(bool, bool, bool, Option<ObjectId>)> {
-    let (c, o, p, s) = listener_options_raw(realm, v)?;
-    Ok((c, o, p.unwrap_or(false), s))
+fn listener_capture(realm: &mut Realm, options: &Value) -> JsResult<bool> {
+    if options.is_object() {
+        Ok(dict_bool(realm, options, "capture")?.unwrap_or(false))
+    } else {
+        Ok(realm.to_boolean(options))
+    }
 }
 
 /// (capture, once, passive if given, signal) of an options argument.
 fn listener_options_raw(realm: &mut Realm, v: &Value) -> JsResult<(bool, bool, Option<bool>, Option<ObjectId>)> {
-    match v.v() {
-        V::Object(_) => {
-            let capture = dict_bool(realm, v, "capture")?.unwrap_or(false);
-            let once = dict_bool(realm, v, "once")?.unwrap_or(false);
-            let passive = dict_bool(realm, v, "passive")?;
-            let signal = dict_value(realm, v, "signal")?;
-            let signal = match signal.v() {
-                V::Undefined => None,
-                V::Object(o) => Some(o),
-                _ => return Err(realm.throw_type_error("Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.")),
-            };
-            Ok((capture, once, passive, signal))
-        }
-        V::Undefined | V::Null => Ok((false, false, None, None)),
-        other => Ok((realm.to_boolean(&other.to_value()), false, None, None)),
+    let capture = listener_capture(realm, v)?;
+    if !v.is_object() {
+        return Ok((capture, false, None, None));
     }
+    let once = dict_bool(realm, v, "once")?.unwrap_or(false);
+    let passive = dict_bool(realm, v, "passive")?;
+    let signal = dict_value(realm, v, "signal")?;
+    let signal = match signal.v() {
+        V::Undefined => None,
+        V::Object(o) => Some(o),
+        _ => return Err(realm.throw_type_error("Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'.")),
+    };
+    Ok((capture, once, passive, signal))
 }
 
 /// DOM "default passive value": touch and wheel listeners on the window,
@@ -789,10 +789,10 @@ fn et_add_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
     };
     let ty = arg_str(realm, args, 0)?;
     let cb = arg(args, 1);
+    let (capture, once, passive, signal) = listener_options_raw(realm, &arg(args, 2))?;
     if !cb.is_object() {
         return Ok(Value::Undefined);
     }
-    let (capture, once, passive, signal) = listener_options_raw(realm, &arg(args, 2))?;
     let passive = passive.unwrap_or_else(|| default_passive(key, &ty));
     if let Some(sig) = signal {
         if get_hidden(realm, sig, "__aborted").truthy() {
@@ -921,7 +921,7 @@ fn et_remove_event_listener(realm: &mut Realm, this: Value, args: &[Value]) -> J
     };
     let ty = arg_str(realm, args, 0)?;
     let cb = arg(args, 1);
-    let (capture, _, _, _) = listener_options(realm, &arg(args, 2))?;
+    let capture = listener_capture(realm, &arg(args, 2))?;
     remove_listener(realm, key, &ty, &cb, capture);
     Ok(Value::Undefined)
 }
