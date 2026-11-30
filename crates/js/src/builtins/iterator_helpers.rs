@@ -1,7 +1,7 @@
 //! The `Iterator` global and the iterator helpers: Iterator.from / concat /
 //! zip / zipKeyed, %IteratorHelperPrototype%, %WrapForValidIteratorPrototype%,
 //! the lazy helpers (map, filter, take, drop, flatMap, chunks, windows), the
-//! eager ones (reduce, toArray, forEach, some, every, find, includes) and the
+//! eager ones (reduce, toArray, forEach, some, every, find, includes, join) and the
 //! `Symbol.dispose` / `Symbol.asyncDispose` methods of the iterator
 //! prototypes.
 //!
@@ -67,6 +67,7 @@ pub fn register(realm: &mut Realm) {
     realm.define_method(ip, "every", 1, proto_every);
     realm.define_method(ip, "find", 1, proto_find);
     realm.define_method(ip, "includes", 1, proto_includes);
+    realm.define_method(ip, "join", 1, proto_join);
     realm.define_method(ip, "chunks", 1, proto_chunks);
     realm.define_method(ip, "windows", 1, proto_windows);
     realm.define_symbol_method(ip, SYM_DISPOSE, "[Symbol.dispose]", 0, iterator_dispose);
@@ -724,6 +725,46 @@ fn proto_to_array(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<V
         out.push(v);
     }
     Ok(realm.new_array_value(out))
+}
+
+fn proto_join(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    require_object(realm, &this, "join")?;
+    let close_on_error = |realm: &mut Realm, error| {
+        if realm.terminating {
+            error
+        } else {
+            close_with_error(realm, &this, error)
+        }
+    };
+    // Convert the separator before looking up `next`, closing on a coercion error.
+    let separator = match arg(args, 0) {
+        Value::Undefined => JsStr::new(","),
+        value => realm.to_string(value).map_err(|error| close_on_error(realm, error))?,
+    };
+    let (iterator, next) = get_iterator_direct(realm, &this)?;
+    let mut result = Vec::new();
+    let mut first = true;
+    let mut until_watchdog = crate::vm::TICK_INTERVAL;
+    while let Some(value) = realm.iterator_step(&iterator, &next)? {
+        until_watchdog -= 1;
+        if until_watchdog == 0 {
+            realm.check_watchdog()?;
+            until_watchdog = crate::vm::TICK_INTERVAL;
+        }
+        let appended = (|| {
+            if !first {
+                super::string::extend_checked(realm, &mut result, separator.as_units())?;
+            }
+            if !value.is_nullish() {
+                let string = realm.to_string(value)?;
+                super::string::extend_checked(realm, &mut result, string.as_units())?;
+            }
+            Ok(())
+        })();
+        appended.map_err(|error| close_on_error(realm, error))?;
+        first = false;
+    }
+    Ok(Value::String(JsStr::from_units(result)))
 }
 
 fn proto_for_each(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
