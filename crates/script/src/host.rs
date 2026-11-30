@@ -1199,6 +1199,8 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
             (n, wrap(realm, n))
         }
     };
+    let wrapper = host_obj(realm, &el).expect("custom element wrapper");
+    def.retain_on_instance(realm, wrapper);
     {
         let host = state();
         let mut st = host.borrow_mut();
@@ -1206,14 +1208,13 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
         st.shadow.instances.insert(n, def);
     }
     with_doc(n.doc, |doc| doc.defined_custom.insert(n.node));
-    realm.obj_mut(host_obj(realm, &el).expect("custom element wrapper")).set_proto(Some(prototype));
+    realm.obj_mut(wrapper).set_proto(Some(prototype));
     Ok(el)
 }
 
 /// Construct an autonomous initial parser token without an upgrade stack.
 /// The result can be a different element from the one created by `super()`.
 pub(crate) fn construct_autonomous_parser_element(realm: &mut Realm, token: NodeRef, def: &crate::shadow::CeDefinition) -> Value {
-    let constructor = def.ctor.as_object().expect("custom element constructor");
     let result = realm.construct(def.ctor.clone(), &[], def.ctor.clone()).and_then(|element| {
         let Some(node) = node_of(realm, &element) else {
             return realm.type_error("An autonomous custom element constructor must return an HTMLElement");
@@ -1238,7 +1239,7 @@ pub(crate) fn construct_autonomous_parser_element(realm: &mut Realm, token: Node
         Err(error) => {
             let _error_root = error.as_object().map(|error| realm.root_object(error));
             let element = wrap(realm, token);
-            failed_custom_element(realm, token, &element, constructor, true, error);
+            failed_custom_element(realm, token, &element, def, true, error);
             element
         }
     }
@@ -1294,12 +1295,12 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
                 def.call_callback(realm, &el, crate::shadow::LifecycleCallback::AttributeChanged, &[Value::str(&name), Value::Null, Value::str(&value), namespace]);
             }
         }
-        Err(e) => failed_custom_element(realm, n, &el, constructor, parser_creates && def.extends.is_none(), e),
+        Err(e) => failed_custom_element(realm, n, &el, def, parser_creates && def.extends.is_none(), e),
     }
     el
 }
 
-fn failed_custom_element(realm: &mut Realm, n: NodeRef, element: &Value, constructor: ObjectId, unknown: bool, error: Value) {
+fn failed_custom_element(realm: &mut Realm, n: NodeRef, element: &Value, def: &crate::shadow::CeDefinition, unknown: bool, error: Value) {
     // `super()` may already have marked the element custom. Failed
     // construction discards its pending reactions and cannot be retried.
     {
@@ -1310,13 +1311,15 @@ fn failed_custom_element(realm: &mut Realm, n: NodeRef, element: &Value, constru
         st.ce_failed.insert(n);
     }
     with_doc(n.doc, |doc| doc.defined_custom.remove(&n.node));
-    if unknown {
-        if let Some(id) = host_obj(realm, element) {
+    if let Some(id) = host_obj(realm, element) {
+        def.clear_from_instance(realm, id);
+        if unknown {
             let prototype = proto("HTMLUnknownElement");
             realm.obj_mut(id).set_proto(Some(prototype));
             realm.set_class_name(id, "HTMLUnknownElement");
         }
     }
+    let constructor = def.ctor.as_object().expect("custom element constructor");
     report_callback_exception(realm, constructor, error, "custom element constructor");
 }
 
