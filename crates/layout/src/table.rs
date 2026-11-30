@@ -13,6 +13,7 @@
 
 use crate::block::{horizontal_extras, Cb, Layouter, WidthMode};
 use crate::float::Bfc;
+use crate::intrinsic::extras_px;
 use crate::tree::{BoxKind, Flow, Formatting, LayoutBox, TableColumnBackground, TablePaint};
 use rabbithole_gfx::{Color, Rect};
 use rabbithole_style::{BorderStyle, BoxSizing, ComputedStyle, Display, Edges, Length, Position, VerticalAlign};
@@ -1004,6 +1005,7 @@ impl<'a> Layouter<'a> {
     /// Lay out a table wrapper's contents: captions above/below the table.
     pub(crate) fn layout_table_wrapper(&mut self, b: &mut LayoutBox, cb: &Cb) -> f32 {
         let content_y = b.content_rect.y;
+        let caption_min = self.table_caption_min_width(b);
         // A wrapper given a height (a stretched or flexed flex item) passes
         // what its captions leave to its table (CSS Tables 3 §3.9.2).
         let table_h = cb.height.map(|h| {
@@ -1020,13 +1022,12 @@ impl<'a> Layouter<'a> {
             let c = &mut b.children[i];
             let mut bfc = Bfc::new();
             if c.formatting == Formatting::Table {
-                let ex = horizontal_extras(&c.style, cb.width);
                 if let Some(h) = table_h {
                     let pad = crate::block::resolve_edges(&c.style.padding, cb.width);
                     let pb_v = pad.top + pad.bottom + c.style.border_width.top + c.style.border_width.bottom;
                     self.forced_content_height = Some((h - pb_v).max(0.0));
                 }
-                self.layout_block(c, cb, y, &mut bfc, WidthMode::Fixed((cb.width - ex).max(0.0)));
+                self.layout_block(c, cb, y, &mut bfc, WidthMode::TableGrid(caption_min));
                 self.forced_content_height = None;
                 y = c.rect.bottom();
             } else if c.flow.is_in_flow() {
@@ -1038,23 +1039,35 @@ impl<'a> Layouter<'a> {
         y - content_y
     }
 
+    /// CAPMIN is the largest min-content contribution of the captions.
+    pub(crate) fn table_caption_min_width(&mut self, wrapper: &mut LayoutBox) -> f32 {
+        let mut min: f32 = 0.0;
+        for caption in wrapper.children.iter_mut().filter(|c| c.formatting != Formatting::Table && c.is_in_flow()) {
+            let extras = extras_px(&caption.style);
+            min = min.max(self.intrinsic(caption).0 + extras);
+        }
+        min
+    }
+
     /// Border-box width of a wrapper's table (to size the wrapper).
     pub(crate) fn wrapped_table_width(&mut self, b: &mut LayoutBox, avail: f32, mode: WidthMode) -> f32 {
         let Some(t) = b.children.iter_mut().find(|c| c.formatting == Formatting::Table) else { return 0.0 };
-        let pb = horizontal_extras(&t.style, avail);
-        if let WidthMode::Fixed(w) = mode {
-            return w;
-        }
-        let (min, max) = self.intrinsic(t);
-        let border_box = t.style.box_sizing == BoxSizing::BorderBox;
-        let content = match t.style.width.resolve(avail) {
-            Some(w) => {
-                let w = if border_box { w - pb } else { w };
-                self.clamp_width(&t.style.clone(), w.max(0.0), avail, pb).max(min)
+        let width = match mode {
+            WidthMode::Fixed(w) => w,
+            _ => {
+                let pb = horizontal_extras(&t.style, avail);
+                let (min, max) = self.intrinsic(t);
+                let content = match t.style.width.resolve(avail) {
+                    Some(w) => {
+                        let w = if t.style.box_sizing == BoxSizing::BorderBox { w - pb } else { w };
+                        self.clamp_width(&t.style.clone(), w.max(0.0), avail, pb).max(min)
+                    }
+                    None => crate::block::shrink_to_fit(min, max, (avail - pb).max(0.0)),
+                };
+                content + pb
             }
-            None => crate::block::shrink_to_fit(min, max, (avail - pb).max(0.0)),
         };
-        content + pb
+        width.max(self.table_caption_min_width(b))
     }
 
     /// Resolve collapsed borders (CSS 2.1 §17.6.2): every cell gets half of

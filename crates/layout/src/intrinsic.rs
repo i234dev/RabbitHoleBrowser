@@ -269,24 +269,14 @@ impl<'a> Layouter<'a> {
                 Formatting::Grid => self.grid_intrinsic(b),
                 Formatting::Table => self.table_intrinsic(b),
                 Formatting::TableWrapper => {
-                    let mut min: f32 = 0.0;
-                    let mut max: f32 = 0.0;
-                    for c in &mut b.children {
-                        if c.formatting == Formatting::Table {
-                            let ex = horizontal_extras(&c.style, 0.0);
-                            let (a, m) = self.intrinsic(c);
-                            min = min.max(a + ex);
-                            max = max.max(m + ex);
-                        } else if c.is_in_flow() {
-                            // Captions wrap to the table's width: only their
-                            // min-content contributes (CSS 2.1 §17.4).
-                            let ex = extras_px(&c.style);
-                            let (a, _) = self.intrinsic(c);
-                            min = min.max(a + ex);
-                            max = max.max(a + ex);
-                        }
+                    let caption_min = self.table_caption_min_width(b);
+                    if let Some(table) = b.children.iter_mut().find(|c| c.formatting == Formatting::Table) {
+                        let extras = horizontal_extras(&table.style, 0.0);
+                        let (min, max) = self.intrinsic(table);
+                        (caption_min.max(min + extras), caption_min.max(max + extras))
+                    } else {
+                        (caption_min, caption_min)
                     }
-                    (min, max)
                 }
                 Formatting::None => (0.0, 0.0),
             }

@@ -277,6 +277,36 @@ fn captions_sit_outside_the_table_box() {
 }
 
 #[test]
+fn caption_min_content_sets_the_table_width_floor() {
+    let fx = Fx::new(
+        r#"<table>
+             <caption><span style='width:50px'></span> <span style='width:30px'></span></caption>
+             <tr><td id=auto_cell></td></tr>
+           </table>
+           <table style='width:20px;max-width:40px;border:3px solid'>
+             <caption style='width:100px;box-sizing:border-box;padding:5px;margin:0 7px'>
+               <div style='width:200px'></div>
+             </caption>
+             <tr><td id=fixed_cell></td></tr>
+           </table>
+           <table id=empty style='border:4px solid'>
+             <caption><div style='width:100px'></div></caption>
+           </table>
+           <table style='width:200px'>
+             <caption id=percent_caption style='width:50%'><div style='width:200px'></div></caption>
+             <tr><td id=wide_cell></td></tr>
+           </table>"#,
+        &format!("{RESET} table {{ border-spacing: 0 }} td {{ padding: 0 }} caption span {{ display: inline-block }}"),
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "auto_cell").w, 50.0, t);
+    assert_px!(fx.rect(&t, "fixed_cell").w, 108.0, t);
+    assert_px!(fx.rect(&t, "empty").w, 100.0, t);
+    assert_px!(fx.rect(&t, "percent_caption").w, 100.0, t);
+    assert_px!(fx.rect(&t, "wide_cell").w, 200.0, t);
+}
+
+#[test]
 fn vertical_align_in_cells() {
     let fx = Fx::new(
         "<table><tr><td id=tall style='height:100px'></td><td id=top style='vertical-align:top'><div id=t1 style='height:10px'></div></td>\
