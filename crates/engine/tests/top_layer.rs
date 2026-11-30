@@ -365,6 +365,36 @@ fn popover_hidden_during_autofocus_keeps_both_toggle_events() {
 }
 
 #[test]
+fn popover_backdrop_lets_pointer_releases_reach_a_disabled_invoker() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><style>
+            body {margin:0}
+            button {width:160px;height:40px}
+            #panel::backdrop {pointer-events:auto!important}
+        </style>
+        <button id=invoker command=toggle-popover commandfor=panel disabled>Menu</button>
+        <div id=panel popover>Popover</div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    eval(&engine, &mut page, r#"
+        var invoker = document.querySelector('#invoker'), panel = document.querySelector('#panel');
+        var closed = 0, activations = 0;
+        panel.addEventListener('beforetoggle', e => { if (e.newState === 'closed') closed++; });
+        panel.addEventListener('command', () => activations++);
+        invoker.addEventListener('click', () => activations++);
+        panel.showPopover();
+    "#);
+    render(&engine, &mut page);
+    assert_eq!(page.node_at_viewport(30.0, 20.0), page.doc.element_by_id("invoker"));
+    engine.pointer_down(&mut page, 30.0, 20.0, 0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "panel.matches(':popover-open')"), "true");
+    engine.pointer_up(&mut page, 30.0, 20.0, 0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "[panel.matches(':popover-open'),closed,activations].join()"), "false,1,0");
+}
+
+#[test]
 fn hidden_backdrop_does_not_target_the_modal_from_a_click_on_inert_content() {
     let mut engine = engine();
     let mut page = engine.load_html(

@@ -181,7 +181,7 @@ dialog:modal { position: fixed; top: 0; bottom: 0; max-width: calc(100% - 6px - 
 html|*[popover]:not(:popover-open):not(:modal) { display: none; }
 html|*:popover-open { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas; }
 html|dialog:popover-open { display: block; }
-:popover-open::backdrop { pointer-events: none; background: transparent; }
+:popover-open::backdrop { pointer-events: none !important; background: transparent; }
 dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 details > summary::marker { content: "\25B8 "; }
 details[open] > summary::marker { content: "\25BE "; }
