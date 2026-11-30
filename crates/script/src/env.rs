@@ -8,6 +8,12 @@ use rabbithole_style::ComputedStyle;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// An owned value from a form entry list, in the order submitted by the page.
+pub enum FormSubmissionValue {
+    Text(String),
+    File { filename: String, mime: String, bytes: Vec<u8> },
+}
+
 /// Services the embedding engine offers to the bindings. One instance is
 /// passed into every `ScriptHost` entry point.
 pub trait HostEnv {
@@ -184,6 +190,10 @@ pub trait HostEnv {
     /// Submit a form (build the request and navigate); `submitter` is the
     /// button used, if any.
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>);
+    /// Submit the entry list after a `formdata` handler has changed it.
+    fn submit_form_entries(&mut self, form: NodeId, submitter: Option<NodeId>, _entries: &[(String, FormSubmissionValue)]) {
+        self.submit_form(form, submitter);
+    }
     /// A script set an image element's `src`/`srcset`. Return true when the
     /// engine loads it and fires `load`/`error` itself (the default fakes a
     /// `load` event).

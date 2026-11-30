@@ -995,8 +995,9 @@ fn notification_request_permission(realm: &mut Realm, _this: Value, _: &[Value])
 
 // ------------------------------------------------------------ form data set
 
-/// Text entries for `new FormData(form, submitter)`, in tree order.
-pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+/// Entry list for FormData and scripted submission, in tree order.
+pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<NodeId>, encoding: &str) -> Vec<(String, crate::FormSubmissionValue)> {
+    use crate::FormSubmissionValue::{File, Text};
     let mut fields = Vec::new();
     for n in doc.form_controls(form) {
         let Some(el) = doc.element(n) else { continue };
@@ -1006,15 +1007,15 @@ pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<Nod
         let name = el.attr("name").unwrap_or("").to_string();
         if Some(n) == submitter && el.tag == "input" && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) {
             let prefix = if name.is_empty() { String::new() } else { format!("{name}.") };
-            fields.push((format!("{prefix}x"), "0".into()));
-            fields.push((format!("{prefix}y"), "0".into()));
+            fields.push((format!("{prefix}x"), Text("0".into())));
+            fields.push((format!("{prefix}y"), Text("0".into())));
             continue;
         }
         if name.is_empty() {
             continue;
         }
         if Some(n) == submitter {
-            fields.push((name, el.attr("value").unwrap_or("").to_string()));
+            fields.push((name, Text(el.attr("value").unwrap_or("").to_string())));
             continue;
         }
         match el.tag.as_str() {
@@ -1023,19 +1024,20 @@ pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<Nod
                 match ty.as_str() {
                     "checkbox" | "radio" => {
                         if doc.is_checked(n) {
-                            fields.push((name, el.attr("value").unwrap_or("on").to_string()));
+                            fields.push((name, Text(el.attr("value").unwrap_or("on").to_string())));
                         }
                     }
-                    "submit" | "button" | "reset" | "image" | "file" => {}
-                    "hidden" if name.eq_ignore_ascii_case("_charset_") => fields.push((name, "UTF-8".into())),
-                    _ => fields.push((name, doc.control_value(n).unwrap_or("").to_string())),
+                    "submit" | "button" | "reset" | "image" => {}
+                    "file" => fields.push((name, File { filename: String::new(), mime: "application/octet-stream".into(), bytes: Vec::new() })),
+                    "hidden" if name.eq_ignore_ascii_case("_charset_") => fields.push((name, Text(encoding.into()))),
+                    _ => fields.push((name, Text(doc.control_value(n).unwrap_or("").to_string()))),
                 }
             }
-            "textarea" => fields.push((name, doc.control_value(n).map(|v| v.to_string()).unwrap_or_else(|| doc.text_content(n)))),
+            "textarea" => fields.push((name, Text(doc.control_value(n).map(str::to_owned).unwrap_or_else(|| doc.text_content(n))))),
             "select" => {
                 for o in doc.select_options(n) {
                     if doc.is_option_selected(o) && !doc.option_disabled(o) {
-                        fields.push((name.clone(), doc.option_value(o)));
+                        fields.push((name.clone(), Text(doc.option_value(o))));
                     }
                 }
             }

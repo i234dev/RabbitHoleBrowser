@@ -96,3 +96,29 @@ fn enter_and_native_click_share_validation_and_submit_events() {
     assert_eq!(out.navigation.unwrap().request.url.query.as_deref(), Some("field=yes&action=second"));
     assert_eq!(engine.eval_in_page(&mut page, "results.join(',')"), "'invalid,first,second'");
 }
+
+#[test]
+fn navigation_encodes_the_entry_list_modified_by_formdata_listeners() {
+    let (engine, mut page) = setup(
+        "<!doctype html><form id=f method=post enctype=multipart/form-data action=/next>+         <input name=original value=one><button id=b>Go</button></form>",
+    );
+    engine.eval_in_page(&mut page, r#"
+        document.getElementById('f').addEventListener('formdata', ({formData}) => {
+            formData.delete('original');
+            formData.append('first', 'one');
+            formData.append('upload', new File(['payload'], 'data.txt', {type:'text/plain'}));
+            formData.append('last', 'three');
+        });
+    "#);
+    let button = page.doc.element_by_id("b").unwrap();
+    let (_, outcome) = engine.click_element(&mut page, button, None, Default::default());
+    let request = outcome.navigation.unwrap().request;
+    let body = request.body.unwrap();
+    assert!(body.content_type.starts_with("multipart/form-data; boundary="));
+    let multipart = String::from_utf8(body.data).unwrap();
+    let first = multipart.find("name=\"first\"").unwrap();
+    let upload = multipart.find("filename=\"data.txt\"").unwrap();
+    let last = multipart.find("name=\"last\"").unwrap();
+    assert!(first < upload && upload < last);
+    assert!(multipart.contains("payload") && !multipart.contains("name=\"original\""));
+}

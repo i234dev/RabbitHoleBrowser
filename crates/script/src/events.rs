@@ -2128,8 +2128,25 @@ pub(crate) fn submit_from_activation(realm: &mut Realm, form: NodeRef, submitter
         }
     };
     end_submission_events(form);
-    if may_submit && with_doc(form.doc, |doc| doc.is_connected(form.node)) {
+    if may_submit {
+        complete_form_submission(realm, form, submitter);
+    }
+}
+
+pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) {
+    if form.doc != 0 || state().borrow().constructing_form_data.contains(&form) {
+        return;
+    }
+    let document = with_doc(form.doc, |doc| doc.is_connected(form.node).then(|| doc.weak_identity()));
+    let Some(document) = document else { return };
+    if !any_listener_on_path(realm, TargetKey::Node(form), "formdata") {
         with_env(|env| env.submit_form(form.node, submitter));
+        return;
+    }
+    if let Ok(entries) = crate::fetch::submission_entries(realm, form, submitter) {
+        if with_doc(form.doc, |doc| document.is_for(doc) && doc.is_connected(form.node)) {
+            with_env(|env| env.submit_form_entries(form.node, submitter, &entries));
+        }
     }
 }
 

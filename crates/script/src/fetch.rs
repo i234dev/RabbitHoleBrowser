@@ -1830,18 +1830,8 @@ fn form_data_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
         return realm.type_error("The first argument must be an HTMLFormElement.");
     };
     let submitter = crate::element::checked_submitter(realm, form, arg(args, 1))?;
-    let host = state();
-    if !host.borrow_mut().constructing_form_data.insert(form) {
-        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The form is already constructing its entry list."));
-    }
-    let fields = with_doc(form.doc, |doc| crate::misc::forms_data_set(doc, form.node, submitter));
-    let data = make_form_data(realm, fields);
+    let data = construct_form_data(realm, form, submitter, "UTF-8")?;
     let _data_root = realm.root_object(data);
-    let event = crate::events::create_event(realm, "FormDataEvent", "formdata", &crate::EventInit::simple(true, false), true);
-    let _event_root = realm.root_object(event);
-    realm.define_property(event, "formData", Value::Object(data), ACC);
-    crate::events::dispatch_object(realm, TargetKey::Node(form), event, None);
-    host.borrow_mut().constructing_form_data.remove(&form);
 
     // The listener's changes apply to the constructor result, which has its
     // own entry list. The event's FormData can be retained by script.
@@ -1854,6 +1844,67 @@ fn form_data_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     realm.host_data_mut::<FormDataData>(result).unwrap().fields = fields;
     fd_refresh_roots(realm, result);
     Ok(Value::Object(result))
+}
+
+fn construct_form_data(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>, encoding: &str) -> JsResult<ObjectId> {
+    let host = state();
+    if !host.borrow_mut().constructing_form_data.insert(form) {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The form is already constructing its entry list."));
+    }
+    let fields = with_doc(form.doc, |doc| crate::misc::forms_data_set(doc, form.node, submitter, encoding));
+    let data = make_form_data(realm, Vec::new());
+    let _data_root = realm.root_object(data);
+    for (name, entry) in fields {
+        let value = match entry {
+            crate::FormSubmissionValue::Text(text) => FormValue::Text(text),
+            crate::FormSubmissionValue::File { filename, mime, bytes } => {
+                let info = FileInfo { name: filename, last_modified: rabbithole_js::builtins::date::now_ms() as i64 };
+                let file = make_blob_object(realm, BlobData { bytes, mime, file: Some(info) }, proto("File"));
+                let id = file.as_object().unwrap();
+                let _file_root = realm.root_object(id);
+                fd_file_roots(realm, data);
+                let fields = &mut realm.host_data_mut::<FormDataData>(data).unwrap().fields;
+                fields.push((name, FormValue::File(id)));
+                fd_refresh_roots(realm, data);
+                continue;
+            }
+        };
+        realm.host_data_mut::<FormDataData>(data).unwrap().fields.push((name, value));
+    }
+    let event = crate::events::create_event(realm, "FormDataEvent", "formdata", &crate::EventInit::simple(true, false), true);
+    let _event_root = realm.root_object(event);
+    realm.define_property(event, "formData", Value::Object(data), ACC);
+    crate::events::dispatch_object(realm, TargetKey::Node(form), event, None);
+    host.borrow_mut().constructing_form_data.remove(&form);
+    Ok(data)
+}
+
+pub(crate) fn submission_entries(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) -> JsResult<Vec<(String, crate::FormSubmissionValue)>> {
+    use crate::FormSubmissionValue;
+    use rabbithole_net::encoding::Encoding;
+    let encoding = with_doc(form.doc, |doc| {
+        doc.attr(form.node, "accept-charset")
+            .and_then(|v| v.split_ascii_whitespace().find_map(Encoding::for_label))
+            .or_else(|| Encoding::for_label(&doc.character_set))
+            .unwrap_or(Encoding::UTF_8)
+            .output_encoding()
+    });
+    let data = construct_form_data(realm, form, submitter, encoding.name())?;
+    let fields = &realm.host_data::<FormDataData>(data).unwrap().fields;
+    Ok(fields.iter().map(|(name, value)| {
+        let value = match value {
+            FormValue::Text(text) => FormSubmissionValue::Text(text.clone()),
+            FormValue::File(id) => {
+                let blob = realm.host_data::<BlobData>(*id).unwrap();
+                FormSubmissionValue::File {
+                    filename: blob.file.as_ref().unwrap().name.clone(),
+                    mime: blob.mime.clone(),
+                    bytes: blob.bytes.clone(),
+                }
+            }
+        };
+        (name.clone(), value)
+    }).collect())
 }
 
 fn fd_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
