@@ -1215,9 +1215,11 @@ fn wrapped_column_source(
     // Implicit auto rows and the stacking axis of Grid Lanes have no
     // independent track input for this sizing phase. Keep their existing
     // intrinsic sizing even when placement later supplies a numeric area.
+    // A nested orthogonal subgrid can get that input from inherited rows.
     if child.wm_wrapper && child.wm_kind != crate::tree::WmKind::Flip && rows.is_some_and(|rows| {
         !style.grid_template_areas.is_empty()
             || style.grid_template_rows.iter().any(|entry| matches!(entry, TrackListItem::Track { .. } | TrackListItem::Repeat { .. }))
+            || rows.inherited.as_ref().is_some_and(|axis| axis.orthogonal_inline_fit)
             || (rows.sized() && fixed_span(&rows.tracks, item.area.row.0, item.area.row.1, row_gap).is_some())
     }) {
         source.with_orthogonal_inline_fit()
