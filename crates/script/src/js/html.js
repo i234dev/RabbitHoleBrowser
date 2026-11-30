@@ -599,13 +599,56 @@
   }
   tag(HTMLOptionsCollection, 'HTMLOptionsCollection');
   define('HTMLOptionsCollection', HTMLOptionsCollection);
-  function namedItemOf(list, name) {
+  function formCollectionIndex(key) {
+    if (typeof key !== 'string') return -1;
+    const index = Number(key) >>> 0;
+    return index !== 0xffffffff && String(index) === key ? index : -1;
+  }
+  function radioNodeList(read) {
+    const target = Object.create(RadioNodeList.prototype);
+    return new Proxy(target, {
+      get(target, key, receiver) {
+        if (key === 'length') return read().length;
+        const index = formCollectionIndex(key);
+        return index >= 0 ? read()[index] : Reflect.get(target, key, receiver);
+      },
+      has(target, key) {
+        const index = formCollectionIndex(key);
+        return index >= 0 ? index < read().length : Reflect.has(target, key);
+      },
+      getOwnPropertyDescriptor(target, key) {
+        const index = formCollectionIndex(key);
+        if (index < 0) return Reflect.getOwnPropertyDescriptor(target, key);
+        const elements = read();
+        return index < elements.length ? { value: elements[index], enumerable: true, configurable: true } : undefined;
+      },
+      ownKeys(target) {
+        return read().map((_, index) => String(index)).concat(Reflect.ownKeys(target));
+      },
+      defineProperty(target, key, descriptor) {
+        return key !== 'length' && formCollectionIndex(key) < 0 && Reflect.defineProperty(target, key, descriptor);
+      },
+      deleteProperty(target, key) {
+        const index = formCollectionIndex(key);
+        return (index < 0 || index >= read().length) && Reflect.deleteProperty(target, key);
+      },
+      preventExtensions() { return false; },
+    });
+  }
+  function namedItemOf(read, name) {
     if (name === '') return null;
-    const hits = Array.from(list).filter((e) => e.id === name || e.getAttribute('name') === name);
+    const matches = (list) => Array.from(list).filter((e) => e.getAttributeNS(null, 'id') === name || e.getAttributeNS(null, 'name') === name);
+    let list = read(), hits = matches(list);
     if (hits.length === 0) return null;
     if (hits.length === 1) return hits[0];
-    const r = Object.setPrototypeOf(hits, RadioNodeList.prototype);
-    return r;
+    return radioNodeList(() => {
+      const current = read();
+      if (current !== list) {
+        list = current;
+        hits = matches(list);
+      }
+      return hits;
+    });
   }
   const elementsDesc = FormP && Object.getOwnPropertyDescriptor(FormP, 'elements');
   if (elementsDesc && elementsDesc.get) {
@@ -629,12 +672,12 @@
         const value = (key) => {
           if (typeof key !== 'string') return undefined;
           if (key === 'length') return read().length;
-          const index = Number(key) >>> 0;
-          if (index !== 0xffffffff && String(index) === key) return read()[index];
-          return namedItemOf(read(), key) ?? undefined;
+          const index = formCollectionIndex(key);
+          if (index >= 0) return read()[index];
+          return namedItemOf(read, key) ?? undefined;
         };
         const target = Object.create(HTMLFormControlsCollection.prototype);
-        hidden(target, 'namedItem', (name) => namedItemOf(read(), String(name)));
+        hidden(target, 'namedItem', (name) => namedItemOf(read, String(name)));
         const list = new Proxy(target, {
           get(target, key, receiver) {
             return key !== 'length' && Reflect.has(target, key)
