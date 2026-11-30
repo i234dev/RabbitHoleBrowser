@@ -294,11 +294,18 @@ fn adopt_with_removal(realm: &mut Realm, child: NodeRef, target_doc: u32, alread
         }
         (snapshot, root, old, sheet_roots)
     });
+    let source_has_global = crate::shadow::document_registry_binding(realm, child.doc) == rabbithole_dom::CustomElementRegistry::Global;
+    let destination_registry = crate::shadow::document_registry_binding(realm, target_doc);
+    let registries = snapshot.has_custom_element_registry_associations();
     let (copied, new) = with_doc(target_doc, |doc| {
         let root = doc.import_adopted_subtree(&snapshot, snapshot_root);
-        (root, doc.shadow_including_descendants(root))
+        let nodes = doc.shadow_including_descendants(root);
+        if registries || !source_has_global || destination_registry != rabbithole_dom::CustomElementRegistry::Global {
+            doc.retarget_custom_element_registries(&nodes, source_has_global, destination_registry);
+        }
+        (root, nodes)
     });
-    if snapshot.has_custom_element_registry_associations() {
+    if registries {
         let scopes = with_doc(target_doc, |doc| {
             new.iter().filter_map(|&node| match doc.custom_element_registry(node) {
                 rabbithole_dom::CustomElementRegistry::Scoped(id) => Some(id),

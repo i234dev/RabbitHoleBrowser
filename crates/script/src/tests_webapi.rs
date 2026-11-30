@@ -483,6 +483,30 @@ fn scoped_registry_initializes_null_associations_without_replacing_existing_ones
 }
 
 #[test]
+fn adoption_retargets_null_and_global_registries_and_preserves_scoped_ones() {
+    let out = result_of("<!doctype html><body>", r#"
+        const destination = document.implementation.createHTMLDocument();
+        const scope = new CustomElementRegistry();
+        const scopedNode = document.createElement('x-scope', {customElementRegistry: scope});
+        const defaultNode = document.createElement('div');
+        const temporaryNull = document.createElement('div', {customElementRegistry: null});
+        const temporaryRoot = temporaryNull.attachShadow({mode: 'open', customElementRegistry: null});
+        const fragment = document.createElement('div');
+        fragment.setHTMLUnsafe('<div customelementregistry><x-scope></x-scope></div>');
+        const persistentNull = fragment.firstElementChild;
+        const inheritedNull = persistentNull.firstElementChild;
+        for (const node of [scopedNode, defaultNode, temporaryNull, persistentNull]) destination.adoptNode(node);
+        const noGlobal = defaultNode.customElementRegistry === null && temporaryNull.customElementRegistry === null;
+        for (const node of [scopedNode, defaultNode, temporaryNull, persistentNull]) document.adoptNode(node);
+        window.result = [noGlobal, scopedNode.customElementRegistry === scope,
+            defaultNode.customElementRegistry === customElements, temporaryNull.customElementRegistry === customElements,
+            temporaryRoot.customElementRegistry === customElements,
+            persistentNull.customElementRegistry === null && inheritedNull.customElementRegistry === null].join('|');
+    "#);
+    assert_eq!(out, "'true|true|true|true|true|true'");
+}
+
+#[test]
 fn custom_element_reaction_order() {
     let (mut env, mut host) = setup("<html><body><x-pre a=1></x-pre></body></html>");
     run(

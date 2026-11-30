@@ -187,7 +187,7 @@ fn definition_at(doc: &Document, n: NodeRef) -> Option<std::rc::Rc<CeDefinition>
             definition
         }
         RegistryBinding::Global => sstate(|s| definition_in(s, n, &element.tag, is)),
-        RegistryBinding::Null => None,
+        RegistryBinding::Null { .. } => None,
     }
 }
 
@@ -1050,7 +1050,7 @@ pub(crate) fn custom_element_registry_value(realm: &mut Realm, node: NodeRef) ->
     let binding = with_doc(node.doc, |doc| doc.custom_element_registry(node.node));
     match binding {
         RegistryBinding::Scoped(id) => scoped_registry(id).map(|registry| registry.object),
-        RegistryBinding::Null => None,
+        RegistryBinding::Null { .. } => None,
         RegistryBinding::Global => global_registry_owner(realm, node.doc)
             .and_then(|owner| owner.borrow().protos.get("__customElements").copied()),
     }.map_or(Value::Null, Value::Object)
@@ -1214,13 +1214,19 @@ pub(crate) fn retain_registry_on_wrapper(realm: &mut Realm, node: NodeRef, wrapp
     realm.define_property(wrapper, key, Value::Object(registry.object), 0);
 }
 
+pub(crate) fn document_registry_binding(realm: &mut Realm, doc: u32) -> RegistryBinding {
+    let binding = with_doc(doc, |doc| doc.custom_element_registry(Document::ROOT));
+    if binding == RegistryBinding::Global && global_registry_owner(realm, doc).is_none() {
+        RegistryBinding::Null { keep: false }
+    } else {
+        binding
+    }
+}
+
 pub(crate) fn registry_creation_option(realm: &mut Realm, doc: u32, options: &Value, customized_builtin: bool) -> JsResult<RegistryBinding> {
     let option = dict_value(realm, options, "customElementRegistry")?;
     if option.is_undefined() {
-        let binding = with_doc(doc, |doc| doc.custom_element_registry(Document::ROOT));
-        if binding == RegistryBinding::Global && global_registry_owner(realm, doc).is_none() {
-            return Ok(RegistryBinding::Null);
-        }
+        let binding = document_registry_binding(realm, doc);
         retain_registry_in_document(realm, doc, binding);
         return Ok(binding);
     }
@@ -1228,7 +1234,7 @@ pub(crate) fn registry_creation_option(realm: &mut Realm, doc: u32, options: &Va
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", "An element cannot specify both is and customElementRegistry."));
     }
     if matches!(option.v(), rabbithole_js::V::Null) {
-        return Ok(RegistryBinding::Null);
+        return Ok(RegistryBinding::Null { keep: false });
     }
     let registry = registry_receiver(realm, &option)?;
     if let Some(id) = registry.scoped {
@@ -1466,7 +1472,7 @@ fn ce_initialize(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
     }
     let binding = registry.scoped.map_or(RegistryBinding::Global, RegistryBinding::Scoped);
     let no_global = global_registry_owner(realm, root.doc).is_none();
-    let is_null = |old| old == RegistryBinding::Null || old == RegistryBinding::Global && no_global;
+    let is_null = |old: RegistryBinding| old.is_null() || old == RegistryBinding::Global && no_global;
     let (assigned, candidates) = with_doc(root.doc, |doc| {
         let mut assigned = Vec::new();
         let mut candidates = Vec::new();
