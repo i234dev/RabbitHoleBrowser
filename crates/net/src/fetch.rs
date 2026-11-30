@@ -446,6 +446,28 @@ pub struct ApiResponse {
     pub url_list: Vec<Url>,
 }
 
+type BodyChunk = Result<Vec<u8>, FetchError>;
+
+/// Demand-driven handle to a single response reader. Dropping the handle
+/// closes the command channel, so an idle worker releases its reader.
+pub struct ApiBodyStream {
+    requests: std::sync::mpsc::Sender<std::sync::mpsc::Sender<BodyChunk>>,
+}
+
+impl ApiBodyStream {
+    pub fn read(&self) -> std::sync::mpsc::Receiver<BodyChunk> {
+        let (reply, result) = std::sync::mpsc::channel();
+        let _ = self.requests.send(reply);
+        result
+    }
+}
+
+/// Fetch metadata and a body that may still be arriving.
+pub struct ApiStreamResponse {
+    pub head: ApiResponse,
+    pub body: Option<ApiBodyStream>,
+}
+
 /// Shared network state: connection pools, HTTP cache, CORS preflight
 /// cache. One per browser profile; `Fetcher`s clone the `Arc`.
 pub struct NetContext {
@@ -1480,6 +1502,63 @@ impl Fetcher {
         rx
     }
 
+    /// Fetch over HTTP(S) without waiting for the whole body. A consumer's
+    /// read schedules at most one bounded chunk; no chunk is prefetched.
+    pub fn fetch_api_stream_async(&self, mut req: Request) -> std::sync::mpsc::Receiver<Result<ApiStreamResponse, FetchError>> {
+        let (heads, result) = std::sync::mpsc::channel();
+        let fetcher = self.clone();
+        std::thread::spawn(move || {
+            if req.mode.is_none() {
+                req = req.with_mode(RequestMode::Cors, CredentialsMode::SameOrigin);
+            }
+            let log_id = fetcher.log.as_ref().map(|log| log.begin(&req));
+            let outcome = match fetcher.run_observed(&req) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
+                        log.fail(id, &error.to_string());
+                    }
+                    let _ = heads.send(Err(error));
+                    return;
+                }
+            };
+            let Outcome { url, status, headers, mut body, content_length, kind, url_list } = outcome;
+            let (content_type, charset) = parse_content_type(headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or(""));
+            if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
+                log.finish(id, status, &content_type, content_length, None);
+            }
+            let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
+            let head = ApiResponse {
+                response: Response { url, status, content_type, charset, body: Vec::new(), headers },
+                kind,
+                redirected: url_list.len() > 1,
+                url_list,
+            };
+            let (commands, reads) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<BodyChunk>>();
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { requests: commands }) })).is_err() || !has_body {
+                return;
+            }
+            let mut remaining = fetcher.max_body;
+            while let Ok(reply) = reads.recv() {
+                let mut chunk = vec![0; remaining.saturating_add(1).min(32 * 1024)];
+                let data = match body.read(&mut chunk) {
+                    Ok(len) if len <= remaining => {
+                        remaining -= len;
+                        chunk.truncate(len);
+                        Ok(chunk)
+                    }
+                    Ok(_) => Err(FetchError::TooLarge),
+                    Err(error) => Err(FetchError::Io(error.to_string())),
+                };
+                let end = data.as_ref().map_or(true, Vec::is_empty);
+                if reply.send(data).is_err() || end {
+                    break;
+                }
+            }
+        });
+        result
+    }
+
     pub fn fetch_many(&self, urls: &[Url], parallelism: usize) -> Vec<Result<Response, FetchError>> {
         let parallelism = parallelism.max(1).min(urls.len().max(1));
         let results: Mutex<Vec<Option<Result<Response, FetchError>>>> = Mutex::new((0..urls.len()).map(|_| None).collect());
@@ -1774,6 +1853,50 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_fetch_stream_delivers_headers_and_chunks_before_eof() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc::channel;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (allow_chunk, wait_for_chunk) = channel();
+        let deadline = Duration::from_secs(5);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(deadline)).unwrap();
+            {
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\n").unwrap();
+            wait_for_chunk.recv_timeout(deadline).unwrap();
+            socket.write_all(b"abcd").unwrap();
+            // The client must release the transport upon cancel, while the
+            // server is still holding the second half of the response.
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        let url = Url::parse_absolute(&format!("http://{addr}/body")).unwrap();
+        let started = Fetcher::default().fetch_api_stream_async(Request::get(url));
+        let stream = started.recv_timeout(deadline).unwrap().unwrap();
+        assert_eq!(stream.head.response.status, 200);
+        let body = stream.body.unwrap();
+        let chunk = body.read();
+        assert!(matches!(chunk.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        allow_chunk.send(()).unwrap();
+        assert_eq!(chunk.recv_timeout(deadline).unwrap().unwrap(), b"abcd");
+        drop(body);
+        server.join().unwrap();
+    }
 
     #[test]
     fn multipart_preserves_entry_order_and_file_bytes() {

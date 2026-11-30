@@ -111,6 +111,9 @@ impl HostEnv for WorkerEnv<'_> {
     fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         self.outer.fetch_background(req)
     }
+    fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        self.outer.fetch_background_stream(req)
+    }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         self.outer.open_websocket(url, protocols)
     }

@@ -127,24 +127,26 @@
     }
     tee() {
       const reader = this.getReader();
+      const bytes = this[S].controller[S].bytes;
       let canceled = [false, false], reasons = [], resolveCancel;
       const cancelPromise = new Promise((r) => { resolveCancel = r; });
       const branches = [];
-      let pulling = false;
+      let reading = null;
       const pull = () => {
-        if (pulling) return Promise.resolve();
-        pulling = true;
-        return reader.read().then(({ value, done }) => {
-          pulling = false;
+        if (reading) return reading;
+        reading = reader.read().then(({ value, done }) => {
           if (done) { for (let i = 0; i < 2; i++) if (!canceled[i]) branches[i][S].controller.close(); resolveCancel(); return; }
+          const values = [value, !canceled[1] && value instanceof Uint8Array ? new Uint8Array(value) : value];
           for (let i = 0; i < 2; i++) if (!canceled[i]) {
-            const v = i === 1 && value instanceof Uint8Array ? new Uint8Array(value) : value;
-            branches[i][S].controller.enqueue(v);
+            branches[i][S].controller.enqueue(values[i]);
           }
-        }, (e) => { pulling = false; for (let i = 0; i < 2; i++) branches[i][S].controller.error(e); resolveCancel(); });
+        }, (e) => { for (let i = 0; i < 2; i++) branches[i][S].controller.error(e); resolveCancel(); })
+          .finally(() => { reading = null; });
+        return reading;
       };
       for (let i = 0; i < 2; i++) {
         branches.push(new ReadableStream({
+          type: bytes ? 'bytes' : undefined,
           pull,
           cancel: (reason) => {
             canceled[i] = true; reasons[i] = reason;
@@ -153,7 +155,10 @@
           },
         }));
       }
-      reader.closed.catch((e) => { for (const b of branches) if (b[S].state === 'readable') b[S].controller.error(e); });
+      reader.closed.catch((e) => {
+        for (const b of branches) if (b[S].state === 'readable') b[S].controller.error(e);
+        resolveCancel();
+      });
       return branches;
     }
     values(options = {}) { return makeAsyncIterator(this, !!(options && options.preventCancel)); }
@@ -207,9 +212,17 @@
     if (s.closeRequested || stream[S].state !== 'readable') throw new TypeError('Cannot enqueue a chunk into a closed or errored stream');
     const reader = stream[S].reader;
     if (reader && reader[S].requests.length > 0) {
-      const req = reader[S].requests.shift();
-      if (reader instanceof ReadableStreamBYOBReader) fillByob(req, chunk);
-      else req.resolve({ value: chunk, done: false });
+      if (reader instanceof ReadableStreamBYOBReader) {
+        let remaining = chunk;
+        while (remaining.byteLength > 0 && reader[S].requests.length > 0) {
+          const rest = fillByob(reader[S].requests.shift(), remaining);
+          remaining = remaining.subarray(remaining.byteLength - rest);
+        }
+        if (remaining.byteLength > 0) {
+          s.queue.push({ chunk: remaining, size: remaining.byteLength });
+          s.queueSize += remaining.byteLength;
+        }
+      } else reader[S].requests.shift().resolve({ value: chunk, done: false });
     } else {
       let sz = 1;
       try { sz = s.bytes ? chunk.byteLength : s.size(chunk); } catch (e) { errorStream(stream, e); throw e; }
@@ -349,7 +362,17 @@
       const item = c[S].queue[0];
       let value;
       if (view) {
-        const left = new Promise((resolve) => { const rest = fillByob({ view, resolve }, item.chunk); if (rest > 0) { item.chunk = item.chunk.subarray(item.chunk.byteLength - rest); item.size = rest; c[S].queueSize -= item.chunk.byteLength - rest; } else { c[S].queue.shift(); c[S].queueSize -= item.size; } });
+        const left = new Promise((resolve) => {
+          const rest = fillByob({ view, resolve }, item.chunk);
+          const consumed = item.size - rest;
+          if (rest > 0) {
+            item.chunk = item.chunk.subarray(consumed);
+            item.size = rest;
+          } else {
+            c[S].queue.shift();
+          }
+          c[S].queueSize -= consumed;
+        });
         if (c[S].closeRequested && c[S].queue.length === 0) closeStream(stream); else callPull(c);
         return left;
       }

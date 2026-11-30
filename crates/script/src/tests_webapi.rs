@@ -726,6 +726,33 @@ fn streams_readable_writable_transform() {
 }
 
 #[test]
+fn tee_byte_streams_preserve_byob_remainders() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            let pulls = 0;
+            const source = new ReadableStream({
+                type: 'bytes',
+                pull(controller) {
+                    pulls++;
+                    controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+                    controller.close();
+                },
+            });
+            const [a, b] = source.tee();
+            const ar = a.getReader({ mode: 'byob' });
+            const br = b.getReader();
+            await Promise.resolve();
+            console.log('before reads', pulls);
+            const [short, whole] = await Promise.all([ar.read(new Uint8Array(1)), br.read()]);
+            const rest = await ar.read(new Uint8Array(3));
+            const done = await ar.read(new Uint8Array(1));
+            console.log(short.value.join(), rest.value.join(), whole.value.join(), done.done, pulls);
+        })();
+    "#);
+    assert_eq!(out, ["before reads 0", "1 2,3,4 1,2,3,4 true 1"]);
+}
+
+#[test]
 fn live_ranges_follow_detached_adopted_nodes_and_subsequent_mutations() {
     let out = logs_of(
         "<html><body></body></html>",
