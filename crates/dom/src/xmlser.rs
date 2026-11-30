@@ -5,7 +5,8 @@
 //! fails (InvalidStateError in the bindings) instead of producing markup
 //! that would not parse back.
 
-use crate::{Document, Namespace, NodeData, NodeId};
+use crate::serialization::{children_of, Children, DocumentSource, LocalAddress, SerializationSource};
+use crate::{Document, NodeData, NodeId};
 use std::collections::HashMap;
 
 pub const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -48,11 +49,20 @@ impl PrefixMap {
     }
 }
 
-struct Ser<'a> {
-    doc: &'a Document,
+struct Ser {
     wf: bool,
     prefix_index: usize,
     out: String,
+}
+
+enum Descendants<A> {
+    Children(Children<A>),
+    Element {
+        children: Children<A>,
+        qualified: String,
+        inherited: Option<String>,
+        map: PrefixMap,
+    },
 }
 
 type R = Result<(), String>;
@@ -71,29 +81,75 @@ fn is_name(s: &str) -> bool {
     }
 }
 
-impl Ser<'_> {
-    fn fail(&self, msg: &str) -> R {
+impl Ser {
+    fn new(wf: bool) -> Self {
+        Self { wf, prefix_index: 1, out: String::new() }
+    }
+
+    fn fail<T>(&self, msg: &str) -> Result<T, String> {
         Err(msg.to_string())
     }
 
-    fn node(&mut self, n: NodeId, ns: Option<&str>, map: &mut PrefixMap) -> R {
-        let doc = self.doc;
+    fn children<S: SerializationSource>(
+        &mut self,
+        source: &S,
+        children: Children<S::Address>,
+        ns: Option<&str>,
+        map: &PrefixMap,
+    ) -> R {
+        let mut next = children.first(source)?;
+        while let Some(child) = next {
+            next = self.node(source, child, ns, map)?;
+        }
+        Ok(())
+    }
+
+    fn node<S: SerializationSource>(
+        &mut self,
+        source: &S,
+        at: S::Address,
+        ns: Option<&str>,
+        map: &PrefixMap,
+    ) -> Result<Option<S::Address>, String> {
+        let (next, descendants) = source.read(at, |doc, node| {
+            let next = doc.next_sibling(node).map(|sibling| source.local(at, sibling));
+            let descendants = self.write_node(source, at, doc, node, ns, map)?;
+            Ok::<_, String>((next, descendants))
+        })??;
+        match descendants {
+            Some(Descendants::Children(children)) => self.children(source, children, ns, map)?,
+            Some(Descendants::Element { children, qualified, inherited, map }) => {
+                self.children(source, children, inherited.as_deref(), &map)?;
+                self.out.push_str("</");
+                self.out.push_str(&qualified);
+                self.out.push('>');
+            }
+            None => {}
+        }
+        Ok(next)
+    }
+
+    /// Keep the namespace state in the serializer while traversing across
+    /// document boundaries. The arena borrow ends before writing children.
+    fn write_node<S: SerializationSource>(
+        &mut self,
+        source: &S,
+        at: S::Address,
+        doc: &Document,
+        n: NodeId,
+        ns: Option<&str>,
+        map: &PrefixMap,
+    ) -> Result<Option<Descendants<S::Address>>, String> {
         match &doc.node(n).data {
             NodeData::Element(e) if e.tag == "#fragment" || e.tag == "#shadow-root" => {
-                for c in doc.children(n) {
-                    self.node(c, ns, map)?;
-                }
-                Ok(())
+                Ok(Some(Descendants::Children(children_of(source, at, doc, n))))
             }
-            NodeData::Element(_) => self.element(n, ns, map),
+            NodeData::Element(_) => self.element(source, at, doc, n, ns, map),
             NodeData::Document => {
                 if self.wf && doc.child_elements(n).next().is_none() {
                     return self.fail("the document has no document element");
                 }
-                for c in doc.children(n) {
-                    self.node(c, ns, map)?;
-                }
-                Ok(())
+                Ok(Some(Descendants::Children(children_of(source, at, doc, n))))
             }
             NodeData::Comment(data) => {
                 if let Some(target) = doc.pi_target(n) {
@@ -108,7 +164,7 @@ impl Ser<'_> {
                     self.out.push(' ');
                     self.out.push_str(data);
                     self.out.push_str("?>");
-                    return Ok(());
+                    return Ok(None);
                 }
                 if self.wf && (!data.chars().all(is_char) || data.contains("--") || data.ends_with('-')) {
                     return self.fail("the comment is not well-formed");
@@ -116,14 +172,14 @@ impl Ser<'_> {
                 self.out.push_str("<!--");
                 self.out.push_str(data);
                 self.out.push_str("-->");
-                Ok(())
+                Ok(None)
             }
             NodeData::Text(t) => {
                 if doc.is_cdata(n) {
                     self.out.push_str("<![CDATA[");
                     self.out.push_str(t);
                     self.out.push_str("]]>");
-                    return Ok(());
+                    return Ok(None);
                 }
                 if self.wf && !t.chars().all(is_char) {
                     return self.fail("the text contains characters that are not allowed in XML");
@@ -136,7 +192,7 @@ impl Ser<'_> {
                         c => self.out.push(c),
                     }
                 }
-                Ok(())
+                Ok(None)
             }
             NodeData::Doctype(d) => {
                 if self.wf && !d.public_id.chars().all(|c| c.is_ascii_alphanumeric() || " \r\n-'()+,./:=?;!*#@$_%".contains(c)) {
@@ -161,18 +217,18 @@ impl Ser<'_> {
                     self.out.push('"');
                 }
                 self.out.push('>');
-                Ok(())
+                Ok(None)
             }
         }
     }
 
     /// Attributes of `n` as (namespace, prefix, local name, value).
-    fn attrs(&self, n: NodeId) -> Vec<(Option<String>, Option<String>, String, String)> {
-        let Some(e) = self.doc.element(n) else { return Vec::new() };
+    fn attrs(doc: &Document, n: NodeId) -> Vec<(Option<String>, Option<String>, String, String)> {
+        let Some(e) = doc.element(n) else { return Vec::new() };
         e.attrs
             .iter()
             .map(|(k, v)| {
-                let ns = self.doc.attr_namespace(n, k).map(|s| s.to_string());
+                let ns = doc.attr_namespace(n, k).map(|s| s.to_string());
                 let (prefix, local) = match (&ns, k.split_once(':')) {
                     (Some(_), Some((p, l))) => (Some(p.to_string()), l.to_string()),
                     _ => (None, k.clone()),
@@ -211,8 +267,15 @@ impl Ser<'_> {
         p
     }
 
-    fn element(&mut self, n: NodeId, context_ns: Option<&str>, parent_map: &mut PrefixMap) -> R {
-        let doc = self.doc;
+    fn element<S: SerializationSource>(
+        &mut self,
+        source: &S,
+        at: S::Address,
+        doc: &Document,
+        n: NodeId,
+        context_ns: Option<&str>,
+        parent_map: &PrefixMap,
+    ) -> Result<Option<Descendants<S::Address>>, String> {
         let e = doc.element(n).expect("element");
         let local = e.tag.as_str();
         if self.wf && (local.contains(':') || !is_name(local)) {
@@ -221,7 +284,7 @@ impl Ser<'_> {
         let el_ns: Option<&str> = e.ns.uri();
         let el_prefix = e.prefix.as_deref();
         let mut map = parent_map.clone();
-        let attrs = self.attrs(n);
+        let attrs = Self::attrs(doc, n);
         // Record the namespace information.
         let mut local_prefixes: HashMap<String, Option<String>> = HashMap::new();
         let mut local_default: Option<String> = None;
@@ -340,24 +403,18 @@ impl Ser<'_> {
             self.out.push('"');
         }
         let html = el_ns == Some(HTML_NS);
-        let content = if html && local == "template" { doc.template_contents.get(&n).copied().unwrap_or(n) } else { n };
-        let empty = doc.first_child(content).is_none();
+        let children = children_of(source, at, doc, n);
+        let empty = matches!(children, Children::Local(None));
         if html && empty && VOID.contains(&local) {
             self.out.push_str(" />");
-            return Ok(());
+            return Ok(None);
         }
         if !html && empty {
             self.out.push_str("/>");
-            return Ok(());
+            return Ok(None);
         }
         self.out.push('>');
-        for c in doc.children(content) {
-            self.node(c, inherited.as_deref(), &mut map)?;
-        }
-        self.out.push_str("</");
-        self.out.push_str(&qualified);
-        self.out.push('>');
-        Ok(())
+        Ok(Some(Descendants::Element { children, qualified, inherited, map }))
     }
 }
 
@@ -366,24 +423,47 @@ impl Document {
     /// serialization"); `Err` when `require_well_formed` and the node
     /// cannot be serialized as well-formed XML.
     pub fn serialize_xml(&self, id: NodeId, require_well_formed: bool) -> Result<String, String> {
-        let mut s = Ser { doc: self, wf: require_well_formed, prefix_index: 1, out: String::new() };
-        let mut map = PrefixMap::default();
-        map.add(Some(XML_NS), "xml");
-        s.node(id, None, &mut map)?;
-        Ok(s.out)
+        serialize_xml(&DocumentSource(self), LocalAddress::new(id), require_well_formed)
     }
 
     /// The XML serializations of `id`'s children, concatenated (`innerHTML`
     /// of an element of an XML document).
     pub fn serialize_xml_children(&self, id: NodeId, require_well_formed: bool) -> Result<String, String> {
-        let id = match self.element(id) {
-            Some(e) if e.tag == "template" && e.ns == Namespace::Html => self.template_contents.get(&id).copied().unwrap_or(id),
-            _ => id,
-        };
-        let mut out = String::new();
-        for c in self.children(id) {
-            out.push_str(&self.serialize_xml(c, require_well_formed)?);
-        }
-        Ok(out)
+        serialize_xml_children(&DocumentSource(self), LocalAddress::new(id), require_well_formed)
     }
+}
+
+fn initial_prefixes() -> PrefixMap {
+    let mut map = PrefixMap::default();
+    map.add(Some(XML_NS), "xml");
+    map
+}
+
+/// Produce an XML serialization of a node in a possibly multi-arena tree.
+pub fn serialize_xml<S: SerializationSource>(
+    source: &S,
+    at: S::Address,
+    require_well_formed: bool,
+) -> Result<String, String> {
+    let mut serializer = Ser::new(require_well_formed);
+    serializer.node(source, at, None, &initial_prefixes())?;
+    Ok(serializer.out)
+}
+
+/// Each top-level child of an XML fragment starts a fresh namespace map
+/// and prefix counter. Its own descendants share that serialization state.
+pub fn serialize_xml_children<S: SerializationSource>(
+    source: &S,
+    at: S::Address,
+    require_well_formed: bool,
+) -> Result<String, String> {
+    let children = source.read(at, |doc, n| children_of(source, at, doc, n))?;
+    let mut next = children.first(source)?;
+    let mut out = String::new();
+    while let Some(child) = next {
+        let mut serializer = Ser::new(require_well_formed);
+        next = serializer.node(source, child, None, &initial_prefixes())?;
+        out.push_str(&serializer.out);
+    }
+    Ok(out)
 }

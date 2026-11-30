@@ -98,6 +98,7 @@ pub(crate) struct RealmEntry {
     /// The document this realm had when its frame dropped it (see
     /// `ScriptHost::retire_document`): its nodes stay usable.
     pub(crate) retired: Option<crate::host::AuxiliaryDocument>,
+    pub(crate) template_frames: RefCell<crate::templates::FrameRetentions>,
 }
 
 /// The realms of an agent, by realm index (kept in `Realm::host_data`).
@@ -108,6 +109,7 @@ pub(crate) struct AgentTable {
     // The heap's symbol table lasts as long as the agent.
     custom_element_definition_key: Option<SymbolId>,
     custom_element_registry_key: Option<SymbolId>,
+    template_fragment_document: Option<SymbolId>,
 }
 
 pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {
@@ -456,6 +458,53 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
     let me = active().serial;
     let i = t.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.serial == me))?;
     Some((i, n))
+}
+
+pub(crate) fn template_attachment_owner(realm: &Realm, host: NodeRef) -> Option<&RealmEntry> {
+    let table = table(realm)?;
+    if let Some(auxiliary) = crate::host::AuxiliaryDocument::lookup(host.doc) {
+        // An auxiliary template can have a wrapper even before anyone
+        // obtained a wrapper for its owner document.
+        for entry in table.entries.iter().flatten() {
+            if entry.retired.as_ref() == Some(&auxiliary) {
+                return Some(entry);
+            }
+            let Ok(state) = entry.state.try_borrow() else { continue };
+            if let Some(index) = state.extra_docs.iter().position(|doc| *doc == auxiliary) {
+                if state.wrappers.contains_key(&NodeRef { doc: index as u32 + 1, node: host.node }) {
+                    return Some(entry);
+                }
+            }
+        }
+    }
+    let (index, _) = owner_of(realm, host)?;
+    table.entries.get(index)?.as_ref()
+}
+
+/// A reachable fragment wrapper keeps its current shared owner realm.
+/// The template edge itself only holds the native arena.
+pub(crate) fn update_template_fragment_document(realm: &mut Realm, node: NodeRef) {
+    if !multi_realm(realm) {
+        return;
+    }
+    let Some((index, owned)) = owner_of(realm, node) else { return };
+    let Some(entry) = table(realm).and_then(|table| table.entries[index].as_ref()) else { return };
+    let (wrapper, document) = {
+        let Ok(state) = entry.state.try_borrow() else { return };
+        let Some(&wrapper) = state.wrappers.get(&owned) else { return };
+        let document = (owned.doc == 0 && entry.attached).then_some(state.document_obj);
+        (wrapper, document)
+    };
+    let key = match table(realm).and_then(|table| table.template_fragment_document) {
+        Some(key) => key,
+        None if document.is_some() => {
+            let key = realm.new_private_symbol(rabbithole_js::JsStr::new("HTMLTemplateElement contents owner"));
+            table_mut(realm).unwrap().template_fragment_document = Some(key);
+            key
+        }
+        None => return,
+    };
+    realm.define_property(wrapper, rabbithole_js::PropertyKey::Symbol(key), document.map_or(rabbithole_js::Value::Null, rabbithole_js::Value::Object), 0);
 }
 
 /// Nodes moved between documents' arenas while several realms share the

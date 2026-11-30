@@ -56,6 +56,66 @@ fn loading_writes_continue_fragmented_tags_unicode_entities_and_crlf() {
 }
 
 #[test]
+fn document_write_follows_open_template_nodes_after_adoption() {
+    let (mut env, mut host) = setup("<body></body>");
+    let logs = run(&mut env, &mut host, r#"
+        for (const move of ['child', 'fragment', 'host']) {
+            const d = document.implementation.createHTMLDocument();
+            const other = document.implementation.createHTMLDocument();
+            d.open();
+            d.write('<body><template id=t><div>A<span></span>');
+            const t = d.getElementById('t');
+            const fragment = t.content;
+            const child = fragment.firstElementChild;
+            other.adoptNode({ child, fragment, host: t }[move]);
+            d.write('<b>B</b></div></template><i>C</i>');
+            d.close();
+            console.log(move, t.content === fragment, child.lastElementChild.textContent,
+                        d.body.lastElementChild.textContent);
+        }
+        const d = document.implementation.createHTMLDocument();
+        const other = document.implementation.createHTMLDocument();
+        d.open();
+        d.write('<body><template id=t><b id=b><p id=p>A');
+        const fragment = d.getElementById('t').content;
+        const p = fragment.querySelector('#p');
+        other.adoptNode(p);
+        d.write('</b>B</p></template><i>C</i>');
+        d.close();
+        console.log(p === fragment.querySelector('#p'), p.ownerDocument === fragment.ownerDocument,
+                    p.innerHTML, d.body.lastElementChild.textContent);
+    "#);
+    assert_eq!(logs, ["child true B C", "fragment true B C", "host true B C", "true true <b id=\"b\">A</b>B C"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn template_stream_keeps_the_container_and_reference_after_adoption() {
+    let (mut env, mut host) = setup("<body></body>");
+    let logs = run(&mut env, &mut host, r#"
+        (async () => {
+            const template = document.createElement('template');
+            template.innerHTML = '<i>C</i>';
+            const contents = template.content;
+            const reference = contents.firstChild;
+            const writer = template.streamPrependHTMLUnsafe().getWriter();
+            const other = document.implementation.createHTMLDocument();
+            other.adoptNode(contents);
+            await writer.write('<b>A');
+            const b = contents.firstChild;
+            const third = document.implementation.createHTMLDocument();
+            third.adoptNode(template);
+            await writer.write('B</b>');
+            await writer.close();
+            console.log(contents === template.content, b === contents.firstChild,
+                        reference === contents.lastChild, template.innerHTML);
+        })().catch(error => console.log(String(error)));
+    "#);
+    assert_eq!(logs, ["true true true <b>AB</b><i>C</i>"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
 fn loading_nested_parser_scripts_write_before_outer_continuation() {
     let (mut env,mut host)=setup("<div id=a>antes</div><script id=s></script><div id=b>despues</div>");
     host.set_current_script(Some(find(&env,"script")));

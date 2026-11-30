@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rabbithole_dom::{Document, NodeData, NodeId};
-use rabbithole_html::{ParseStatus, Parser};
+use rabbithole_html::{ParseStatus, ParsedAdoption, ParsedNode, Parser};
 use rabbithole_js::{JsResult, Realm, Value};
 use rabbithole_net::Url;
 
@@ -306,15 +306,15 @@ fn pump(realm: &mut Realm, d: u32, ap: &Shared) {
         if ap.borrow().pending_blocking.is_some() {
             break;
         }
-        let before = with_doc(d, |doc| doc.node_count());
         let should_construct: Option<fn(&Document, NodeId) -> bool> =
             (d == 0 && crate::shadow::any_definitions()).then_some(crate::shadow::parser_constructs_element);
-        let status = with_doc(d, |doc| ap.borrow_mut().parser.run_until_custom_element(doc, should_construct));
-        let after = with_doc(d, |doc| doc.node_count());
+        let mut slice = run_slice(realm, d, &mut ap.borrow_mut().parser, should_construct);
+        let status = slice.status;
+        replay_adoptions(realm, std::mem::take(&mut slice.adoptions));
         if let ParseStatus::CustomElement(node) = status {
             crate::shadow::parser_construct_element(realm, node);
         }
-        after_parse_slice(realm, d, before, after);
+        after_parse_slice(realm, d, &slice);
         match status {
             ParseStatus::CustomElement(_) => crate::shadow::drain_ce_reactions(realm),
             ParseStatus::NeedInput => break,
@@ -408,7 +408,132 @@ fn classify(d: u32, node: NodeId) -> ScriptKind {
 
 /// Nodes the parser created in the last slice: custom element reactions
 /// and mutation records for the ones it inserted under existing nodes.
-fn after_parse_slice(realm: &mut Realm, d: u32, before: usize, after: usize) {
+fn parse_node_counts(document: u32) -> (usize, usize) {
+    let (main, inert) = with_doc(document, |doc| (doc.node_count(), doc.associated_template_document()));
+    (main, inert.map(|doc| doc.read(Document::node_count)).unwrap_or(0))
+}
+
+fn resolve_parsed_nodes(realm: &Realm, document: u32, created: &[ParsedNode]) -> Vec<NodeRef> {
+    let inert = created.iter().any(|node| matches!(node, ParsedNode::Template(_))).then(|| {
+        let handle = with_doc(document, |doc| doc.associated_template_document()).expect("template parser arena");
+        crate::AuxiliaryDocument::from(handle).local_id()
+    });
+    created.iter().map(|node| match node {
+        ParsedNode::Document(node) => NodeRef { doc: document, node: *node },
+        ParsedNode::Template(node) => NodeRef { doc: inert.expect("template parser arena"), node: *node },
+        ParsedNode::External(node) => crate::host::resolve_node_location(realm, &node.location()).expect("external parser arena"),
+    }).collect()
+}
+
+struct ParseSlice {
+    status: ParseStatus,
+    before: (usize, usize),
+    after: usize,
+    external_floors: Vec<(u32, usize)>,
+    created: Vec<ParsedNode>,
+    adoptions: Vec<ParsedAdoption>,
+}
+
+#[derive(Default)]
+struct LentParserDocuments {
+    from: Vec<(u32, usize)>,
+    documents: Vec<Document>,
+}
+
+impl Drop for LentParserDocuments {
+    fn drop(&mut self) {
+        for ((key, _), document) in self.from.iter().copied().zip(self.documents.drain(..)) {
+            with_doc(key, |slot| *slot = document);
+        }
+    }
+}
+
+fn run_slice(realm: &Realm, d: u32, parser: &mut Parser, should_construct: Option<fn(&Document, NodeId) -> bool>) -> ParseSlice {
+    let before = parse_node_counts(d);
+    let linked: Vec<_> = parser.referenced_locations().collect();
+    let mut lent = LentParserDocuments::default();
+    if !linked.is_empty() {
+        let (primary, inert) = with_doc(d, |doc| (doc.live_point_identity(), doc.associated_template_document()));
+        let inert = inert.map(|doc| doc.write(Document::live_point_identity));
+        let mut keys = Vec::new();
+        for location in linked {
+            if location.document == primary || inert.as_ref() == Some(&location.document) {
+                continue;
+            }
+            if let Some(node) = crate::host::resolve_node_location(realm, &location) {
+                if !keys.contains(&node.doc) {
+                    keys.push(node.doc);
+                }
+            }
+        }
+        for key in keys {
+            let document = with_doc(key, Document::lend_to_parser);
+            lent.from.push((key, document.node_count()));
+            lent.documents.push(document);
+        }
+    }
+    parser.track_created_nodes();
+    let status = with_doc(d, |doc| parser.run_with_arenas(doc, &mut lent.documents, should_construct));
+    let external_floors = lent.from.clone();
+    drop(lent);
+    let after = with_doc(d, |doc| doc.node_count());
+    ParseSlice {
+        status, before, after, external_floors,
+        created: parser.take_created_nodes(),
+        adoptions: parser.take_adoptions(),
+    }
+}
+
+fn replay_adoptions(realm: &mut Realm, adoptions: Vec<ParsedAdoption>) {
+    for adoption in adoptions {
+        let source = crate::host::resolve_node_location(realm, &adoption.source).expect("source parser arena");
+        let parent = crate::host::resolve_node_location(realm, &adoption.target_parent).expect("destination parser arena");
+        if let Some((old, previous, next)) = adoption.source_parent {
+            crate::node::record_child_list_at(realm, NodeRef { doc: source.doc, node: old }, Vec::new(), vec![source], Some((previous, next)));
+        }
+        let moved_from_frame = adoption.was_connected && frame_id_of(source.doc).is_some() && crate::agent::multi_realm(realm);
+        let inserted = crate::node::finish_adoption(realm, source, parent.doc, adoption.tree, moved_from_frame);
+        if with_doc(parent.doc, |doc| doc.parent(inserted.node)) == Some(parent.node) {
+            crate::node::record_child_list(realm, parent, vec![inserted], Vec::new());
+            if parent.doc == 0 {
+                mark_dirty();
+            }
+        }
+    }
+}
+
+fn after_parse_slice(realm: &mut Realm, d: u32, slice: &ParseSlice) {
+    if slice.created.iter().any(|node| !matches!(node, ParsedNode::Document(_))) {
+        let mut groups: Vec<(NodeRef, Vec<NodeRef>)> = Vec::new();
+        let inert = slice.created.iter().any(|node| matches!(node, ParsedNode::Template(_))).then(|| {
+            let handle = with_doc(d, |doc| doc.associated_template_document()).expect("template parser arena");
+            crate::AuxiliaryDocument::from(handle).local_id()
+        });
+        for node in resolve_parsed_nodes(realm, d, &slice.created) {
+            let floor = if node.doc == d {
+                slice.before.0
+            } else if inert == Some(node.doc) {
+                slice.before.1
+            } else {
+                slice.external_floors.iter().find(|(doc, _)| *doc == node.doc).map(|(_, floor)| *floor).unwrap_or(0)
+            };
+            let Some(parent) = with_doc(node.doc, |doc| doc.parent(node.node)).filter(|&parent| parent < floor) else { continue };
+            let parent = NodeRef { doc: node.doc, node: parent };
+            match groups.last_mut() {
+                Some((p, children)) if *p == parent => children.push(node),
+                _ => groups.push((parent, vec![node])),
+            }
+        }
+        if groups.iter().any(|(parent, _)| parent.doc == 0) {
+            mark_dirty();
+        }
+        for (parent, children) in groups {
+            crate::node::record_child_list(realm, parent, children, Vec::new());
+        }
+        return;
+    }
+    let before = slice.before.0;
+    let after = slice.after;
     let groups: Vec<(NodeId, Vec<NodeId>)> = with_doc(d, |doc| {
         let mut groups: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
         for n in before..after {
@@ -493,70 +618,85 @@ pub(crate) fn set_fragment_html(realm: &mut Realm, _: Value, args: &[Value]) -> 
     let html = arg_str(realm, args, 1)?;
     let run_scripts = realm.to_boolean(&arg(args, 2));
     let sanitize = arg(args, 3);
-    let d = target.doc;
-    let (container, context, staging, existing_shadow, first) = with_doc(d, |doc| {
+    let (context, tag, ns, attrs, form, template) = with_doc(target.doc, |doc| {
         let ctx = doc.shadow_host(target.node).unwrap_or(target.node);
         let el = doc.element(ctx).expect("fragment context element");
-        let (tag, ns) = (el.tag.clone(), el.ns.clone());
-        let container = if doc.is_element(target.node, "template") {
-            doc.template_content(target.node)
-        } else {
-            target.node
-        };
         let form = doc.ancestor_or_self(ctx, |node| doc.is_element(node, "form"));
-        let staging = doc.copy_single_node(ctx);
-        let existing_shadow = doc.shadow_root(ctx).is_some();
+        let template = target.node == ctx && el.tag == "template" && el.ns == rabbithole_dom::Namespace::Html;
+        (ctx, el.tag.clone(), el.ns.clone(), el.attrs.clone(), form, template)
+    });
+    let parent = if template { crate::templates::content(realm, target)? } else { target };
+    let d = parent.doc;
+    let container = parent.node;
+    let same_document = d == target.doc;
+    let context = same_document.then_some(context);
+    let form = same_document.then_some(form).flatten();
+    let sanitize_elements = realm.is_callable(&sanitize);
+    let template_contents = (template && sanitize_elements).then(|| with_doc(d, |doc| doc.stable_node(container)));
+    let (staging, existing_shadow, created) = with_doc(d, |doc| {
+        let staging = match context {
+            Some(id) => doc.copy_single_node(id),
+            None => doc.create_element_ns(ns.clone(), None, &tag, attrs),
+        };
+        let existing_shadow = context.and_then(|id| doc.shadow_root(id)).is_some();
         if existing_shadow {
             doc.attach_shadow(staging);
         }
-        let first = doc.node_count();
-        let mut parser = Parser::new_fragment(staging, &tag, ns, staging, None, form, d == 0 || frame_id_of(d).is_some(), true);
+        let mut parser = Parser::new_fragment(staging, &tag, ns, staging, None, form, target.doc == 0 || frame_id_of(target.doc).is_some(), true);
+        if sanitize_elements {
+            parser.track_created_nodes();
+        }
         parser.append(&html);
         parser.close();
         while parser.run(doc) != ParseStatus::Finished {}
-        (container, ctx, staging, existing_shadow, first)
+        (staging, existing_shadow, parser.take_created_nodes())
     });
     // Include template contents and closed shadow roots in the sanitizer's
     // input. All of these nodes still belong to the detached fragment.
-    if realm.is_callable(&sanitize) {
-        let elements: Vec<_> = with_doc(d, |doc| {
-            (first..doc.node_count())
-                .filter(|&id| doc.element(id).is_some_and(|el| !el.tag.starts_with('#')))
-                .collect()
-        });
-        let nodes = elements.into_iter().map(|node| wrap(realm, NodeRef { doc: d, node })).collect();
+    if sanitize_elements {
+        let nodes = resolve_parsed_nodes(realm, d, &created).into_iter()
+            .filter(|n| with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|el| !el.tag.starts_with('#'))))
+            .map(|node| wrap(realm, node)).collect();
         let nodes = realm.new_array_value(nodes);
         realm.call(sanitize, Value::Undefined, &[nodes])?;
     }
-    let parent = NodeRef { doc: d, node: container };
+    if let Some(contents) = template_contents {
+        let current = crate::host::resolve_node_location(realm, &contents.location()).ok_or_else(||
+            hierarchy_error(realm, "The template contents document is unavailable."))?;
+        if current != parent {
+            let children = crate::node::children_of(NodeRef { doc: d, node: staging });
+            let removed = crate::node::children_of(current);
+            with_doc(current.doc, |doc| doc.clear_children(current.node));
+            let added: Vec<_> = children.into_iter().map(|child| crate::node::adopt(realm, child, current.doc)).collect();
+            with_doc(current.doc, |doc| {
+                for child in &added {
+                    doc.insert_before(current.node, child.node, None);
+                }
+                fragment_scripts(doc, added.iter().map(|node| node.node), run_scripts);
+            });
+            crate::node::record_child_list(realm, current, added, removed);
+            crate::shadow::flush(realm);
+            return Ok(Value::Undefined);
+        }
+    }
     let removed = crate::node::children_of(parent);
     let (added, scripts, shadow_children) = with_doc(d, |doc| {
         let children: Vec<_> = doc.children(staging).collect();
         doc.clear_children(container);
         for &child in &children {
-            doc.append_child(container, child);
+            doc.insert_before(container, child, None);
         }
         let mut shadow_children = Vec::new();
-        if !existing_shadow && doc.shadow_root(context).is_none() {
-            if let Some(root) = doc.shadow_roots.remove(&staging) {
-                doc.shadow_roots.insert(context, root);
-                doc.shadow_hosts.insert(root, context);
-                shadow_children.extend(doc.children(root));
+        if let Some(context) = context {
+            if !existing_shadow && doc.shadow_root(context).is_none() {
+                if let Some(root) = doc.shadow_roots.remove(&staging) {
+                    doc.shadow_roots.insert(context, root);
+                    doc.shadow_hosts.insert(root, context);
+                    shadow_children.extend(doc.children(root));
+                }
             }
         }
-        let scripts: Vec<_> = shadow_children
-            .iter()
-            .chain(&children)
-            .flat_map(|&id| doc.shadow_including_descendants(id))
-            .filter(|&id| doc.is_element(id, "script"))
-            .collect();
-        for &id in &scripts {
-            if run_scripts {
-                doc.script_started.remove(&id);
-            } else {
-                doc.script_started.insert(id);
-            }
-        }
+        let scripts = fragment_scripts(doc, shadow_children.iter().chain(&children).copied(), run_scripts);
         (
             children.into_iter().map(|node| NodeRef { doc: d, node }).collect(),
             scripts,
@@ -565,7 +705,7 @@ pub(crate) fn set_fragment_html(realm: &mut Realm, _: Value, args: &[Value]) -> 
     });
     crate::node::record_child_list(realm, parent, added, removed);
     if !shadow_children.is_empty() {
-        if let Some(root) = with_doc(d, |doc| doc.shadow_root(context)) {
+        if let Some(root) = context.and_then(|context| with_doc(d, |doc| doc.shadow_root(context))) {
             crate::node::record_child_list(
                 realm,
                 NodeRef { doc: d, node: root },
@@ -588,13 +728,26 @@ pub(crate) fn set_fragment_html(realm: &mut Realm, _: Value, args: &[Value]) -> 
     Ok(Value::Undefined)
 }
 
+fn fragment_scripts(doc: &mut Document, roots: impl Iterator<Item = NodeId>, run_scripts: bool) -> Vec<NodeId> {
+    let scripts: Vec<_> = roots.flat_map(|node| doc.shadow_including_descendants(node))
+        .filter(|&node| doc.is_element(node, "script")).collect();
+    for &node in &scripts {
+        if run_scripts {
+            doc.script_started.remove(&node);
+        } else {
+            doc.script_started.insert(node);
+        }
+    }
+    scripts
+}
+
 /// A streaming fragment parser (`streamHTML()`, `streamAppendHTML()`, ...)
 /// writing into a live container.
 struct StreamParser {
     parser: Parser,
     doc: u32,
-    container: NodeId,
-    before: Option<NodeId>,
+    container: rabbithole_dom::StableNode,
+    before: Option<rabbithole_dom::StableNode>,
     run_scripts: bool,
     closed: bool,
 }
@@ -622,55 +775,54 @@ pub(crate) fn stream_open(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
     let run_scripts = flag(realm, "runScripts")?;
     let dsd = flag(realm, "dsd")?;
     let check = flag(realm, "check")?;
-    let d = n.doc;
     // The container whose children are written, and the context element.
     let positional = matches!(pos.as_str(), "before" | "after" | "replaceWith");
     let container = if positional {
-        let parent = with_doc(d, |doc| doc.parent(n.node));
+        let parent = with_doc(n.doc, |doc| doc.parent(n.node));
         let Some(p) = parent else { return Err(hierarchy_error(realm, "The node has no parent.")) };
-        let ok = with_doc(d, |doc| match doc.element(p) {
+        let ok = with_doc(n.doc, |doc| match doc.element(p) {
             None => false,
-            Some(e) if e.tag == "#fragment" => doc.template_contents.values().any(|&c| c == p),
+            Some(e) if e.tag == "#fragment" => doc.template_host_endpoint(p).is_some(),
             Some(_) => true,
         });
         if !ok {
             return Err(hierarchy_error(realm, "The node's parent is not an element, shadow root or template contents."));
         }
-        p
+        NodeRef { doc: n.doc, node: p }
     } else {
-        // A template's markup is its content's.
-        with_doc(d, |doc| match doc.element(n.node) {
-            Some(e) if e.tag == "template" && e.ns == rabbithole_dom::Namespace::Html => doc.template_content(n.node),
-            _ => n.node,
-        })
+        if with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|el| el.tag == "template" && el.ns == rabbithole_dom::Namespace::Html)) {
+            crate::templates::content(realm, n)?
+        } else {
+            n
+        }
     };
     if check {
         return Ok(Value::Undefined);
     }
-    let (context, ctx_tag, ctx_ns, form) = with_doc(d, |doc| {
-        // Shadow roots parse in their host's context, template contents in
-        // the template's; other fragments as a <body>.
-        let ctx = if let Some(h) = doc.shadow_host(container) {
-            Some(h)
-        } else if let Some((&t, _)) = doc.template_contents.iter().find(|(_, &c)| c == container) {
-            Some(t)
-        } else if doc.element(container).map(|e| !e.tag.starts_with('#')).unwrap_or(false) {
-            Some(container)
+    let d = container.doc;
+    let context = with_doc(d, |doc| {
+        doc.shadow_host(container.node).or_else(||
+            doc.element(container.node).filter(|e| !e.tag.starts_with('#')).map(|_| container.node))
+    }).map(|node| NodeRef { doc: d, node }).or_else(|| crate::templates::host(realm, container));
+    let context_doc = context.map_or(d, |ctx| ctx.doc);
+    let scripting = context_doc == 0 || frame_id_of(context_doc).is_some();
+    let (context_id, ctx_tag, ctx_ns, form) = if let Some(ctx) = context {
+        let (tag, ns, attrs, form) = with_doc(ctx.doc, |doc| {
+            let el = doc.element(ctx.node).expect("fragment parser context element");
+            let form = doc.ancestor_or_self(ctx.node, |a| doc.element(a).is_some_and(|el| el.tag == "form" && el.ns == rabbithole_dom::Namespace::Html));
+            (el.tag.clone(), el.ns.clone(), el.attrs.clone(), form)
+        });
+        if ctx.doc == d {
+            (ctx.node, tag, ns, form)
         } else {
-            None
-        };
-        match ctx {
-            Some(c) => {
-                let e = doc.element(c).expect("element");
-                let form = doc.ancestor_or_self(c, |a| doc.element(a).map(|e| e.tag == "form" && e.ns == rabbithole_dom::Namespace::Html).unwrap_or(false));
-                (c, e.tag.clone(), e.ns.clone(), form)
-            }
-            None => {
-                let body = doc.create_element("body", vec![]);
-                (body, "body".to_string(), rabbithole_dom::Namespace::Html, None)
-            }
+            let replacement = with_doc(d, |doc| doc.create_element_ns(ns.clone(), None, &tag, attrs));
+            (replacement, tag, ns, None)
         }
-    });
+    } else {
+        let body = with_doc(d, |doc| doc.create_element("body", Vec::new()));
+        (body, "body".into(), rabbithole_dom::Namespace::Html, None)
+    };
+    let container = container.node;
     let mut removed = Vec::new();
     let before = match pos.as_str() {
         "html" => {
@@ -692,9 +844,13 @@ pub(crate) fn stream_open(realm: &mut Realm, _this: Value, args: &[Value]) -> Js
     if !removed.is_empty() {
         crate::node::record_child_list(realm, NodeRef { doc: d, node: container }, Vec::new(), removed);
     }
-    let scripting = d == 0 || frame_id_of(d).is_some();
-    let mut parser = Parser::new_fragment(context, &ctx_tag, ctx_ns, container, before, form, scripting, dsd);
+    let mut parser = Parser::new_fragment(context_id, &ctx_tag, ctx_ns, container, before, form, scripting, dsd);
     parser.set_pause_on_scripts(run_scripts);
+    parser.track_created_nodes();
+    let (container, before) = with_doc(d, |doc| {
+        parser.track_fragment_anchors(doc);
+        (doc.stable_node(container), before.map(|node| doc.stable_node(node)))
+    });
     let o = realm.new_object();
     realm.set_host_data(o, Box::new(RefCell::new(StreamParser { parser, doc: d, container, before, run_scripts, closed: false })));
     if d == 0 {
@@ -730,14 +886,19 @@ pub(crate) fn stream_close(realm: &mut Realm, _this: Value, args: &[Value]) -> J
 fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>) -> JsResult<Value> {
     let (d, container, before, run_scripts, closed) = {
         let s = realm.host_data::<RefCell<StreamParser>>(o).expect("stream").borrow();
-        (s.doc, s.container, s.before, s.run_scripts, s.closed)
+        (s.doc, s.container.location(), s.before.as_ref().map(|node| node.location()), s.run_scripts, s.closed)
     };
     if closed {
         return Ok(realm.new_array_value(Vec::new()));
     }
     // The reference node must still be a child of the container.
-    if let Some(b) = before {
-        if with_doc(d, |doc| doc.parent(b)) != Some(container) {
+    if let Some(before) = before {
+        let kept_parent = crate::host::resolve_node_location(realm, &container).is_some_and(|parent| {
+            crate::host::resolve_node_location(realm, &before).is_some_and(|next| {
+                parent.doc == next.doc && with_doc(parent.doc, |doc| doc.parent(next.node)) == Some(parent.node)
+            })
+        });
+        if !kept_parent {
             return Err(hierarchy_error(realm, "The reference node is no longer a child of the stream's parent."));
         }
     }
@@ -752,17 +913,17 @@ fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>)
             }
         }
     }
-    let start = with_doc(d, |doc| doc.node_count());
+    let mut created = Vec::new();
     loop {
-        let before_slice = with_doc(d, |doc| doc.node_count());
-        let status = {
+        let mut slice = {
             let s = realm.host_data::<RefCell<StreamParser>>(o).expect("stream");
             let mut s = s.borrow_mut();
-            with_doc(d, |doc| s.parser.run(doc))
+            run_slice(realm, d, &mut s.parser, None)
         };
-        let after_slice = with_doc(d, |doc| doc.node_count());
-        after_parse_slice(realm, d, before_slice, after_slice);
-        match status {
+        replay_adoptions(realm, std::mem::take(&mut slice.adoptions));
+        after_parse_slice(realm, d, &slice);
+        created.extend(slice.created);
+        match slice.status {
             ParseStatus::Script(node) => {
                 let connected = with_doc(d, |doc| doc.is_connected(node));
                 if run_scripts {
@@ -779,28 +940,32 @@ fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>)
         }
     }
     // Scripts of a stream that does not run them never run.
-    let created: Vec<NodeId> = with_doc(d, |doc| (start..doc.node_count()).filter(|&n| doc.element(n).map(|e| !e.tag.starts_with('#')).unwrap_or(false)).collect());
+    let created: Vec<_> = resolve_parsed_nodes(realm, d, &created).into_iter()
+        .filter(|n| with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|el| !el.tag.starts_with('#'))))
+        .collect();
     if run_scripts {
-        let ran: Vec<NodeId> = if d == 0 { created.iter().copied().filter(|n| state().borrow().ran_scripts.contains(n)).collect() } else { Vec::new() };
-        with_doc(d, |doc| {
-            for &n in &created {
-                if doc.tag(n) == Some("script") && !ran.contains(&n) {
-                    doc.script_started.remove(&n);
-                }
+        for &n in &created {
+            if n.doc == 0 && state().borrow().ran_scripts.contains(&n.node) {
+                continue;
             }
-        });
+            with_doc(n.doc, |doc| {
+                if doc.is_element(n.node, "script") {
+                    doc.script_started.remove(&n.node);
+                }
+            });
+        }
     }
     if d == 0 && !run_scripts {
         let st = state();
         let mut st = st.borrow_mut();
         with_doc(0, |doc| {
             for &n in &created {
-                if doc.is_element(n, "script") {
-                    st.ran_scripts.insert(n);
+                if n.doc == 0 && doc.is_element(n.node, "script") {
+                    st.ran_scripts.insert(n.node);
                 }
             }
         });
     }
-    let vals: Vec<Value> = created.into_iter().map(|n| crate::host::wrap(realm, NodeRef { doc: d, node: n })).collect();
+    let vals: Vec<Value> = created.into_iter().map(|n| crate::host::wrap(realm, n)).collect();
     Ok(realm.new_array_value(vals))
 }

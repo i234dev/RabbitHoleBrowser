@@ -201,6 +201,22 @@ pub enum ParseStatus {
     Finished,
 }
 
+/// Address of a node allocated during a parser slice, in creation order.
+#[derive(Clone, Debug)]
+pub enum ParsedNode {
+    Document(NodeId),
+    Template(NodeId),
+    External(rabbithole_dom::StableNode),
+}
+
+pub struct ParsedAdoption {
+    pub source: rabbithole_dom::NodeLocation,
+    pub source_parent: Option<(NodeId, Option<NodeId>, Option<NodeId>)>,
+    pub was_connected: bool,
+    pub target_parent: rabbithole_dom::NodeLocation,
+    pub tree: rabbithole_dom::AdoptedTree,
+}
+
 /// An incremental, re-entrant HTML document parser working on a live
 /// [`Document`] (the "script-created parser" of `document.open()`, or a
 /// network parser fed in chunks). Input is added with [`Parser::append`]
@@ -292,6 +308,18 @@ impl Parser {
         self.finished
     }
 
+    pub fn track_created_nodes(&mut self) {
+        self.tb.created_nodes.get_or_insert_with(Vec::new);
+    }
+
+    pub fn take_created_nodes(&mut self) -> Vec<ParsedNode> {
+        self.tb.created_nodes.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    pub fn take_adoptions(&mut self) -> Vec<ParsedAdoption> {
+        std::mem::take(&mut self.tb.adoptions)
+    }
+
     /// The insertion point, if defined.
     pub fn insertion_point(&self) -> Option<usize> {
         self.tk.insertion_point()
@@ -327,23 +355,39 @@ impl Parser {
     }
 
     pub fn run_until_custom_element(&mut self, doc: &mut Document, should_construct: Option<fn(&Document, NodeId) -> bool>) -> ParseStatus {
+        self.run_with_arenas(doc, &mut Vec::new(), should_construct)
+    }
+
+    /// Arena locations the tree builder might still address after yielding.
+    pub fn referenced_locations(&self) -> impl Iterator<Item = rabbithole_dom::NodeLocation> + '_ {
+        self.tb.bookmarks.values().chain(&self.tb.template_bookmarks).map(|node| node.location())
+    }
+
+    /// A stream's container, context and insertion reference may move
+    /// between opening the stream and providing its first input.
+    pub fn track_fragment_anchors(&mut self, doc: &mut Document) {
+        let open = &mut self.tb;
+        for node in [open.context, open.form, open.root_before, open.stream_container].into_iter().flatten() {
+            open.bookmarks.entry(node).or_insert_with(|| doc.stable_node(node));
+        }
+    }
+
+    pub fn run_with_arenas(&mut self, doc: &mut Document, external: &mut Vec<Document>, should_construct: Option<fn(&Document, NodeId) -> bool>) -> ParseStatus {
         if self.finished {
             return ParseStatus::Finished;
         }
         std::mem::swap(doc, &mut self.tb.doc);
-        if std::mem::take(&mut self.tb.mode_reset_pending) {
-            self.tb.merge_floor = self.tb.doc.node_count();
-            if self.tb.stream_container.is_some() && self.tb.open.is_empty() {
-                let html = self.tb.doc.create_element("html", vec![]);
-                self.tb.open.push(html);
-            }
-            self.tb.reset_insertion_mode();
-        }
-        let status = self.tb.run_tokens_until_custom_element(&mut self.tk, should_construct);
-        if status == ParseStatus::Finished && self.merge_following_text {
-            self.tb.merge_following_text();
+        std::mem::swap(external, &mut self.tb.external_trees);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.tb.run_tokens_until_custom_element(&mut self.tk, should_construct, self.merge_following_text)
+        }));
+        if outcome.is_err() {
+            self.tb.release_arenas();
+            self.finished = true;
         }
         std::mem::swap(doc, &mut self.tb.doc);
+        std::mem::swap(external, &mut self.tb.external_trees);
+        let status = outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if status == ParseStatus::Finished {
             self.finished = true;
         }
@@ -461,8 +505,65 @@ const SVG_ATTRS: &[(&str, &str)] = &[
     ("ychannelselector", "yChannelSelector"), ("zoomandpan", "zoomAndPan"),
 ];
 
+// Parser stack addresses use the high bit for the associated inert
+// template arena. Addresses handed to the DOM always omit it.
+const TEMPLATE_TREE: NodeId = 1 << (NodeId::BITS - 1);
+const EXTERNAL_TREE: NodeId = 1 << (NodeId::BITS - 2);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ExternalNode {
+    arena: usize,
+    local: NodeId,
+}
+
+#[derive(Default)]
+struct ExternalAddresses {
+    nodes: Vec<ExternalNode>,
+    indices: std::collections::HashMap<ExternalNode, NodeId>,
+}
+
+impl ExternalAddresses {
+    fn encode(&mut self, node: ExternalNode) -> NodeId {
+        *self.indices.entry(node).or_insert_with(|| {
+            let id = EXTERNAL_TREE | self.nodes.len();
+            self.nodes.push(node);
+            id
+        })
+    }
+
+    fn decode(&self, id: NodeId) -> ExternalNode {
+        self.nodes[id & !EXTERNAL_TREE]
+    }
+}
+
+struct TemplateTree {
+    handle: rabbithole_dom::TemplateDocument,
+    document: Document,
+}
+
+impl TemplateTree {
+    fn lease(handle: rabbithole_dom::TemplateDocument) -> Self {
+        let document = handle.write(Document::lend_to_parser);
+        Self { handle, document }
+    }
+}
+
+impl Drop for TemplateTree {
+    fn drop(&mut self) {
+        self.handle.write(|stored| std::mem::swap(stored, &mut self.document));
+    }
+}
+
 struct TreeBuilder {
     doc: Document,
+    template_tree: Option<TemplateTree>,
+    external_trees: Vec<Document>,
+    leased_external: Vec<rabbithole_dom::TemplateDocument>,
+    external_addresses: std::cell::RefCell<ExternalAddresses>,
+    bookmarks: std::collections::HashMap<NodeId, rabbithole_dom::StableNode>,
+    template_bookmarks: Vec<rabbithole_dom::StableNode>,
+    created_nodes: Option<Vec<ParsedNode>>,
+    adoptions: Vec<ParsedAdoption>,
     open: Vec<NodeId>,
     afe: Vec<Afe>,
     mode: Mode,
@@ -501,6 +602,7 @@ struct TreeBuilder {
     mode_reset_pending: bool,
     /// Nodes below this id existed before the parser started.
     merge_floor: NodeId,
+    template_merge_floor: NodeId,
     /// The fragment root is a live node (streaming): never changed itself.
     live_root: bool,
     /// Streaming: the live node the fragment's root children go into (the
@@ -512,6 +614,14 @@ impl TreeBuilder {
     fn new(scripting: bool) -> TreeBuilder {
         TreeBuilder {
             doc: Document::new(),
+            template_tree: None,
+            external_trees: Vec::new(),
+            leased_external: Vec::new(),
+            external_addresses: Default::default(),
+            bookmarks: Default::default(),
+            template_bookmarks: Vec::new(),
+            created_nodes: None,
+            adoptions: Vec::new(),
             open: Vec::new(),
             afe: Vec::new(),
             mode: Mode::Initial,
@@ -536,6 +646,7 @@ impl TreeBuilder {
             root_before: None,
             mode_reset_pending: false,
             merge_floor: 0,
+            template_merge_floor: 0,
             live_root: false,
             stream_container: None,
         }
@@ -547,10 +658,48 @@ impl TreeBuilder {
     }
 
     fn run_tokens(&mut self, tk: &mut Tokenizer) -> ParseStatus {
-        self.run_tokens_until_custom_element(tk, None)
+        self.run_tokens_until_custom_element(tk, None, false)
     }
 
-    fn run_tokens_until_custom_element(&mut self, tk: &mut Tokenizer, should_construct: Option<fn(&Document, NodeId) -> bool>) -> ParseStatus {
+    fn run_tokens_until_custom_element(&mut self, tk: &mut Tokenizer, should_construct: Option<fn(&Document, NodeId) -> bool>, join_trailing_text: bool) -> ParseStatus {
+        if let Some(inert) = self.doc.associated_template_document() {
+            self.template_tree = Some(TemplateTree::lease(inert));
+        }
+        self.restore_bookmarks();
+        if std::mem::take(&mut self.mode_reset_pending) {
+            self.merge_floor = self.doc.node_count();
+            if let Some(inert) = &self.template_tree {
+                self.template_merge_floor = inert.document.node_count();
+            }
+            if self.stream_container.is_some() && self.open.is_empty() {
+                let html = self.doc.create_element("html", Vec::new());
+                self.note_created(html);
+                self.open.push(html);
+            }
+            self.reset_insertion_mode();
+        }
+        let status = self.build_tokens(tk, should_construct);
+        if status != ParseStatus::Finished {
+            self.save_bookmarks();
+        } else if join_trailing_text {
+            self.merge_following_text();
+        }
+        self.release_arenas();
+        if status == ParseStatus::Finished {
+            self.mirror_selectedcontent();
+        }
+        status
+    }
+
+    fn release_arenas(&mut self) {
+        for handle in self.leased_external.drain(..).rev() {
+            let document = self.external_trees.pop().expect("external template arena");
+            handle.write(|slot| *slot = document);
+        }
+        self.template_tree = None;
+    }
+
+    fn build_tokens(&mut self, tk: &mut Tokenizer, should_construct: Option<fn(&Document, NodeId) -> bool>) -> ParseStatus {
         loop {
             tk.allow_cdata = self.adjusted_current().map(|n| !self.is_ns(n, Namespace::Html)).unwrap_or(false);
             let tok = tk.next_token();
@@ -608,7 +757,6 @@ impl TreeBuilder {
             }
         }
         self.doc.html_parser_token_end = Some(self.doc.node_count());
-        self.mirror_selectedcontent();
         ParseStatus::Finished
     }
 
@@ -648,6 +796,167 @@ impl TreeBuilder {
 
     // ------------------------------------------------------------ helpers
 
+    fn address_at(&self, location: &rabbithole_dom::NodeLocation) -> Option<NodeId> {
+        if location.document.is_for_live_points(&self.doc) {
+            return Some(location.node);
+        }
+        if self.template_tree.as_ref().is_some_and(|tree| location.document.is_for_live_points(&tree.document)) {
+            return Some(TEMPLATE_TREE | location.node);
+        }
+        let arena = self.external_trees.iter().position(|doc| location.document.is_for_live_points(doc))?;
+        Some(self.external_addresses.borrow_mut().encode(ExternalNode { arena, local: location.node }))
+    }
+
+    fn restore_bookmarks(&mut self) {
+        self.external_addresses.get_mut().nodes.clear();
+        self.external_addresses.get_mut().indices.clear();
+        if self.bookmarks.is_empty() {
+            return;
+        }
+        let locations = std::mem::take(&mut self.bookmarks);
+        let replacements: std::collections::HashMap<_, _> = locations.iter().map(|(&old, node)| {
+            (old, self.address_at(&node.location()).expect("arena required by the parser"))
+        }).collect();
+        self.replace_open_addresses(&replacements);
+        self.template_bookmarks.clear();
+    }
+
+    fn replace_open_addresses(&mut self, replacements: &std::collections::HashMap<NodeId, NodeId>) {
+        let update = |node: &mut NodeId| {
+            if let Some(&next) = replacements.get(node) {
+                *node = next;
+            }
+        };
+        self.open.iter_mut().for_each(update);
+        for entry in &mut self.afe {
+            if let Afe::El(node, _) = entry {
+                update(node);
+            }
+        }
+        for node in [&mut self.head, &mut self.form, &mut self.context, &mut self.root_before, &mut self.stream_container].into_iter().flatten() {
+            update(node);
+        }
+        self.dsd_contents = std::mem::take(&mut self.dsd_contents).into_iter().map(|(mut template, mut root)| {
+            update(&mut template);
+            update(&mut root);
+            (template, root)
+        }).collect();
+    }
+
+    fn save_bookmarks(&mut self) {
+        let mut nodes = self.open.clone();
+        nodes.extend(self.afe.iter().filter_map(|entry| match entry {
+            Afe::El(node, _) => Some(*node),
+            Afe::Marker => None,
+        }));
+        nodes.extend([self.head, self.form, self.context, self.root_before, self.stream_container].into_iter().flatten());
+        nodes.extend(self.dsd_contents.iter().flat_map(|(&template, &root)| [template, root]));
+        nodes.sort_unstable();
+        nodes.dedup();
+        for node in nodes {
+            let local = self.local_node(node);
+            let doc = self.document_for_mut(node);
+            let saved = doc.stable_node(local);
+            let contents = match doc.template_content_endpoint(local) {
+                Some(rabbithole_dom::TemplateEndpoint::Remote(contents)) => Some(contents.clone()),
+                Some(rabbithole_dom::TemplateEndpoint::Local(fragment)) => Some(doc.stable_node(*fragment)),
+                None => None,
+            };
+            if let Some(contents) = contents {
+                self.template_bookmarks.push(contents);
+            }
+            self.bookmarks.insert(node, saved);
+        }
+    }
+
+    #[inline]
+    fn local_node(&self, node: NodeId) -> NodeId {
+        if node & EXTERNAL_TREE != 0 {
+            self.external_addresses.borrow().decode(node).local
+        } else {
+            node & !TEMPLATE_TREE
+        }
+    }
+
+    #[inline]
+    fn document_for(&self, node: NodeId) -> &Document {
+        if node & EXTERNAL_TREE != 0 {
+            let arena = self.external_addresses.borrow().decode(node).arena;
+            &self.external_trees[arena]
+        } else if node & TEMPLATE_TREE == 0 {
+            &self.doc
+        } else {
+            &self.template_tree.as_ref().expect("template tree lease").document
+        }
+    }
+
+    #[inline]
+    fn document_for_mut(&mut self, node: NodeId) -> &mut Document {
+        if node & EXTERNAL_TREE != 0 {
+            let arena = self.external_addresses.borrow().decode(node).arena;
+            &mut self.external_trees[arena]
+        } else if node & TEMPLATE_TREE == 0 {
+            &mut self.doc
+        } else {
+            &mut self.template_tree.as_mut().expect("template tree lease").document
+        }
+    }
+
+    fn parser_node_from_scope(&self, scope: NodeId, local: NodeId) -> NodeId {
+        if scope & EXTERNAL_TREE != 0 {
+            let arena = self.external_addresses.borrow().decode(scope).arena;
+            self.external_addresses.borrow_mut().encode(ExternalNode { arena, local })
+        } else {
+            (scope & TEMPLATE_TREE) | local
+        }
+    }
+
+    fn note_created(&mut self, node: NodeId) {
+        if self.created_nodes.is_some() {
+            let address = self.creation_record(node);
+            self.created_nodes.as_mut().expect("parser creation log").push(address);
+        }
+    }
+
+    fn creation_record(&mut self, node: NodeId) -> ParsedNode {
+        if node & EXTERNAL_TREE != 0 {
+            let local = self.local_node(node);
+            ParsedNode::External(self.document_for_mut(node).stable_node(local))
+        } else if node & TEMPLATE_TREE == 0 {
+            ParsedNode::Document(node)
+        } else {
+            ParsedNode::Template(node & !TEMPLATE_TREE)
+        }
+    }
+
+    fn replace_created_addresses(&mut self, replacements: &std::collections::HashMap<NodeId, NodeId>) {
+        if let Some(mut created) = self.created_nodes.take() {
+            for entry in &mut created {
+                let old = match entry {
+                    ParsedNode::Document(node) => *node,
+                    ParsedNode::Template(node) => *node | TEMPLATE_TREE,
+                    // Its stable handle has already been moved.
+                    ParsedNode::External(_) => continue,
+                };
+                if let Some(&next) = replacements.get(&old) {
+                    *entry = self.creation_record(next);
+                }
+            }
+            self.created_nodes = Some(created);
+        }
+    }
+
+    fn parser_created(&self, node: NodeId) -> bool {
+        let floor = if node & EXTERNAL_TREE != 0 {
+            0
+        } else if node & TEMPLATE_TREE == 0 {
+            self.merge_floor
+        } else {
+            self.template_merge_floor
+        };
+        self.local_node(node) >= floor
+    }
+
     fn current(&self) -> Option<NodeId> {
         self.open.last().copied()
     }
@@ -660,7 +969,7 @@ impl TreeBuilder {
     }
 
     fn el(&self, n: NodeId) -> (&str, &Namespace) {
-        match self.doc.element(n) {
+        match self.document_for(n).element(self.local_node(n)) {
             Some(e) => (e.tag.as_str(), &e.ns),
             None => ("", &Namespace::None),
         }
@@ -707,8 +1016,8 @@ impl TreeBuilder {
         let (t, ns) = self.el(n);
         match ns {
             Namespace::MathMl if t == "annotation-xml" => self
-                .doc
-                .attr(n, "encoding")
+                .document_for(n)
+                .attr(self.local_node(n), "encoding")
                 .map(|e| e.eq_ignore_ascii_case("text/html") || e.eq_ignore_ascii_case("application/xhtml+xml"))
                 .unwrap_or(false),
             Namespace::Svg => matches!(t, "foreignObject" | "desc" | "title"),
@@ -838,7 +1147,7 @@ impl TreeBuilder {
         }
         // Inside a template: its template contents (or declarative shadow root).
         if place.1.is_none() && self.is_html(place.0, "template") {
-            if let Some(&c) = self.dsd_contents.get(&place.0).or_else(|| self.doc.template_contents.get(&place.0)) {
+            if let Some(c) = self.dsd_contents.get(&place.0).copied().or_else(|| self.contents_for_template(place.0)) {
                 return (c, None);
             }
         }
@@ -857,8 +1166,8 @@ impl TreeBuilder {
             }
             let Some(tb) = last_table else { return (self.open[0], None) };
             let table = self.open[tb];
-            if let Some(parent) = self.doc.parent(table) {
-                return (parent, Some(table));
+            if let Some(parent) = self.document_for(table).parent(self.local_node(table)) {
+                return (self.parser_node_from_scope(table, parent), Some(table));
             }
             return (self.open[tb - 1], None);
         }
@@ -866,24 +1175,70 @@ impl TreeBuilder {
     }
 
     fn insert_at(&mut self, place: (NodeId, Option<NodeId>), node: NodeId) {
-        match place.1 {
-            Some(before) => self.doc.insert_before(place.0, node, Some(before)),
-            None => self.doc.append_child(place.0, node),
+        if !std::ptr::eq(self.document_for(place.0), self.document_for(node)) {
+            self.insert_adopted(place, node);
+            return;
+        }
+        let parent = self.local_node(place.0);
+        let before = place.1.map(|n| self.local_node(n));
+        let node = self.local_node(node);
+        let doc = self.document_for_mut(place.0);
+        doc.insert_before(parent, node, before);
+    }
+
+    fn insert_adopted(&mut self, place: (NodeId, Option<NodeId>), from: NodeId) -> std::collections::HashMap<NodeId, NodeId> {
+        use rabbithole_dom::{NodeLocation, TemplateEndpoint};
+
+        let local = self.local_node(from);
+        let source = self.document_for_mut(from);
+        let old_location = NodeLocation { document: source.live_point_identity(), node: local };
+        let source_parent = source.parent(local).map(|p| (p, source.prev_sibling(local), source.next_sibling(local)));
+        let was_connected = source.is_connected(local);
+        source.detach(local);
+        let snapshot = source.snapshot_adoption(local);
+
+        let parent = self.local_node(place.0);
+        let before = place.1.map(|n| self.local_node(n));
+        let target = self.document_for_mut(place.0);
+        let new_parent = NodeLocation { document: target.live_point_identity(), node: parent };
+        let tree = target.receive_adoption(snapshot);
+        for (host, contents) in &tree.templates {
+            target.attach_template_content(*host, TemplateEndpoint::Remote(contents.clone()));
+        }
+        target.insert_before(parent, tree.root, before);
+        let replacements = tree.nodes.iter().map(|&(old, new)| (
+            self.parser_node_from_scope(from, old),
+            self.parser_node_from_scope(place.0, new),
+        )).collect();
+        self.replace_open_addresses(&replacements);
+        self.replace_created_addresses(&replacements);
+        self.adoptions.push(ParsedAdoption { source: old_location, source_parent, was_connected, target_parent: new_parent, tree });
+        replacements
+    }
+
+    fn contents_for_template(&self, template: NodeId) -> Option<NodeId> {
+        use rabbithole_dom::TemplateEndpoint;
+        match self.document_for(template).template_content_endpoint(self.local_node(template))? {
+            TemplateEndpoint::Local(fragment) => Some(self.parser_node_from_scope(template, *fragment)),
+            TemplateEndpoint::Remote(fragment) => self.address_at(&fragment.location()),
         }
     }
 
     /// See [`Parser::set_merge_following_text`].
     fn merge_following_text(&mut self) {
         let Some(next) = self.root_before else { return };
-        let Some(prev) = self.doc.prev_sibling(next) else { return };
-        if prev < self.merge_floor || self.doc.is_cdata(prev) || self.doc.is_cdata(next) {
+        let local = self.local_node(next);
+        let doc = self.document_for(next);
+        let Some(prev) = doc.prev_sibling(local) else { return };
+        if !self.parser_created(self.parser_node_from_scope(next, prev)) || doc.is_cdata(prev) || doc.is_cdata(local) {
             return;
         }
-        let NodeData::Text(tail) = &self.doc.node(next).data else { return };
+        let NodeData::Text(tail) = &doc.node(local).data else { return };
         let tail = tail.clone();
-        if let NodeData::Text(t) = &mut self.doc.node_mut(prev).data {
+        let doc = self.document_for_mut(next);
+        if let NodeData::Text(t) = &mut doc.node_mut(prev).data {
             t.push_str(&tail);
-            self.doc.detach(next);
+            doc.detach(local);
         }
     }
 
@@ -892,51 +1247,96 @@ impl TreeBuilder {
         if place.0 == Document::ROOT {
             return;
         }
+        let doc = self.document_for(place.0);
         let prev = match place.1 {
-            Some(b) => self.doc.prev_sibling(b),
-            None => self.doc.last_child(place.0),
-        };
+            Some(b) => doc.prev_sibling(self.local_node(b)),
+            None => doc.last_child(self.local_node(place.0)),
+        }.map(|prev| self.parser_node_from_scope(place.0, prev));
         // Text nodes the parser did not create (streaming into a live
         // node) are left alone.
-        if let Some(p) = prev.filter(|&p| p >= self.merge_floor && !self.doc.is_cdata(p)) {
-            if let NodeData::Text(t) = &mut self.doc.node_mut(p).data {
+        if let Some(p) = prev.filter(|&p| self.parser_created(p) && !doc.is_cdata(self.local_node(p))) {
+            let local = self.local_node(p);
+            if let NodeData::Text(t) = &mut self.document_for_mut(p).node_mut(local).data {
                 t.push_str(s);
                 return;
             }
         }
-        let t = self.doc.create_text(s);
+        let t = self.document_for_mut(place.0).create_text(s);
+        let t = self.parser_node_from_scope(place.0, t);
+        self.note_created(t);
         self.insert_at(place, t);
     }
 
     fn insert_comment(&mut self, c: String, place: Option<(NodeId, Option<NodeId>)>) {
         let place = place.unwrap_or_else(|| self.insertion_place(None));
-        let n = match self.pi_target.take() {
-            Some(t) => self.doc.create_pi(&t, &c),
-            None => self.doc.create(NodeData::Comment(c)),
+        let pi_target = self.pi_target.take();
+        let doc = self.document_for_mut(place.0);
+        let n = match pi_target {
+            Some(t) => doc.create_pi(&t, &c),
+            None => doc.create(NodeData::Comment(c)),
         };
+        let n = self.parser_node_from_scope(place.0, n);
+        self.note_created(n);
         self.insert_at(place, n);
     }
 
-    fn create_element(&mut self, tag: &Tag, ns: Namespace) -> NodeId {
-        if ns == Namespace::Html {
-            let el = self.doc.create_element(&tag.name, tag.attrs.clone());
-            if tag.name == "template" {
-                self.doc.template_content(el);
-            }
-            el
+    fn create_element(&mut self, scope: NodeId, tag: &Tag, ns: Namespace) -> NodeId {
+        let doc = self.document_for_mut(scope);
+        let element = if ns == Namespace::Html {
+            doc.create_element(&tag.name, tag.attrs.clone())
         } else {
-            self.doc.create_element_ns(ns, None, &tag.name, tag.attrs.clone())
-        }
+            doc.create_element_ns(ns, None, &tag.name, tag.attrs.clone())
+        };
+        let element = self.parser_node_from_scope(scope, element);
+        self.note_created(element);
+        element
+    }
+
+    fn establish_template_contents(&mut self, template: NodeId) {
+        use rabbithole_dom::TemplateEndpoint;
+        let local = self.local_node(template);
+        let Some(owner) = self.document_for_mut(template).template_owner_document() else {
+            self.document_for_mut(template).template_content(local);
+            return;
+        };
+        let host = self.document_for_mut(template).stable_node(local);
+        let inert = if template & EXTERNAL_TREE != 0 {
+            let identity = owner.write(Document::live_point_identity);
+            let existing = self.external_trees.iter().position(|doc| identity.is_for_live_points(doc));
+            let arena = if let Some(index) = existing {
+                index
+            } else {
+                self.external_trees.push(owner.write(Document::lend_to_parser));
+                self.leased_external.push(owner);
+                self.external_trees.len() - 1
+            };
+            &mut self.external_trees[arena]
+        } else {
+            if self.template_tree.is_none() {
+                self.template_tree = Some(TemplateTree::lease(owner));
+            }
+            &mut self.template_tree.as_mut().expect("template tree lease").document
+        };
+        let fragment = inert.create_element("#fragment", Vec::new());
+        inert.attach_template_host(fragment, TemplateEndpoint::Remote(host));
+        let fragment = inert.stable_node(fragment);
+        self.document_for_mut(template).attach_template_content(local, TemplateEndpoint::Remote(fragment));
     }
 
     fn insert_element(&mut self, tag: &Tag, ns: Namespace) -> NodeId {
         let place = self.insertion_place(None);
-        let el = self.create_element(tag, ns);
-        if self.doc.has_custom_element_registry_associations() {
-            let registry = self.doc.custom_element_registry(place.0);
-            if self.doc.custom_element_registry(el) == rabbithole_dom::CustomElementRegistry::Global {
-                self.doc.set_custom_element_registry(el, registry.for_parsed_child());
+        let el = self.create_element(place.0, tag, ns);
+        let parent = self.local_node(place.0);
+        let element = self.local_node(el);
+        let doc = self.document_for_mut(place.0);
+        if doc.has_custom_element_registry_associations() {
+            let registry = doc.custom_element_registry(parent);
+            if doc.custom_element_registry(element) == rabbithole_dom::CustomElementRegistry::Global {
+                doc.set_custom_element_registry(element, registry.for_parsed_child());
             }
+        }
+        if tag.name == "template" && self.is_ns(el, Namespace::Html) {
+            self.establish_template_contents(el);
         }
         self.insert_at(place, el);
         self.open.push(el);
@@ -975,8 +1375,9 @@ impl TreeBuilder {
         let self_closing = tag.self_closing;
         let is_script = tag.name == "script";
         let el = self.insert_element(&tag, ns);
+        let local = self.local_node(el);
         if is_script && (self.fragment || !self.scripting) {
-            self.doc.script_started.insert(el);
+            self.document_for_mut(el).script_started.insert(local);
         }
         // "Adjust foreign attributes": xlink:*, xml:* and xmlns get their
         // namespaces.
@@ -987,7 +1388,7 @@ impl TreeBuilder {
                 "xmlns" | "xmlns:xlink" => "http://www.w3.org/2000/xmlns/",
                 _ => continue,
             };
-            self.doc.set_attr_namespace(el, n, Some(ns));
+            self.document_for_mut(el).set_attr_namespace(local, n, Some(ns));
         }
         if self_closing {
             self.pop();
@@ -1098,7 +1499,7 @@ impl TreeBuilder {
                 }
                 return true;
             };
-            let furthest_block = self.open[fb_index];
+            let mut furthest_block = self.open[fb_index];
             let common_ancestor = self.open[fe_stack - 1];
             // Bookmark: None = the formatting element's position.
             let mut bookmark_after: Option<NodeId> = None;
@@ -1125,30 +1526,38 @@ impl TreeBuilder {
                     Afe::El(_, t) => t.clone(),
                     Afe::Marker => unreachable!(),
                 };
-                let new_el = self.create_element(&tag, Namespace::Html);
+                let new_el = self.create_element(last_node, &tag, Namespace::Html);
                 self.afe[ai] = Afe::El(new_el, tag);
                 self.open[node_index] = new_el;
                 if last_node == furthest_block {
                     bookmark_after = Some(new_el);
                 }
-                self.doc.detach(last_node);
-                self.doc.append_child(new_el, last_node);
+                let local = self.local_node(last_node);
+                self.document_for_mut(last_node).detach(local);
+                self.insert_at((new_el, None), last_node);
                 last_node = new_el;
             }
-            self.doc.detach(last_node);
             let place = self.insertion_place(Some(common_ancestor));
-            self.insert_at(place, last_node);
+            if std::ptr::eq(self.document_for(place.0), self.document_for(last_node)) {
+                self.insert_at(place, last_node);
+            } else {
+                let addresses = self.insert_adopted(place, last_node);
+                furthest_block = addresses.get(&furthest_block).copied().unwrap_or(furthest_block);
+                bookmark_after = bookmark_after.map(|after| addresses.get(&after).copied().unwrap_or(after));
+            }
             let fe_tag = match self.afe_index(fe).map(|i| &self.afe[i]) {
                 Some(Afe::El(_, t)) => t.clone(),
                 _ => Tag { name: subject.to_string(), attrs: Vec::new(), self_closing: false },
             };
-            let new_el = self.create_element(&fe_tag, Namespace::Html);
-            let kids: Vec<NodeId> = self.doc.children(furthest_block).collect();
+            let new_el = self.create_element(furthest_block, &fe_tag, Namespace::Html);
+            let kids: Vec<NodeId> = self.document_for(furthest_block).children(self.local_node(furthest_block))
+                .map(|child| self.parser_node_from_scope(furthest_block, child)).collect();
             for k in kids {
-                self.doc.detach(k);
-                self.doc.append_child(new_el, k);
+                let local = self.local_node(k);
+                self.document_for_mut(k).detach(local);
+                self.insert_at((new_el, None), k);
             }
-            self.doc.append_child(furthest_block, new_el);
+            self.insert_at((furthest_block, None), new_el);
             match bookmark_after {
                 None => {
                     if let Some(i) = self.afe_index(fe) {
@@ -1305,7 +1714,8 @@ impl TreeBuilder {
                     }
                     if self.el(node).0.to_ascii_lowercase() == name {
                         if name == "script" && self.scripting && !self.fragment && self.is_ns(node, Namespace::Svg) {
-                            self.doc.remember_parsed_svg_script_text(node);
+                            let local = self.local_node(node);
+                            self.document_for_mut(node).remember_parsed_svg_script_text(local);
                         }
                         self.pop_until_node(node);
                         return;
@@ -1367,6 +1777,7 @@ impl TreeBuilder {
             Tok::Doctype(d) => {
                 let data = DoctypeData { name: d.name.clone().unwrap_or_default(), public_id: d.public_id.clone().unwrap_or_default(), system_id: d.system_id.clone().unwrap_or_default() };
                 let n = self.doc.create(NodeData::Doctype(data.clone()));
+                self.note_created(n);
                 self.doc.append_child(Document::ROOT, n);
                 self.doc.quirks_mode = doctype_quirks(&d);
                 self.mode = Mode::BeforeHtml;
@@ -1385,7 +1796,7 @@ impl TreeBuilder {
             Tok::Comment(c) => self.insert_comment(c, Some((Document::ROOT, None))),
             Tok::Chars(ref s) if is_ws_str(s) => {}
             Tok::Start(ref t) if t.name == "html" => {
-                let el = self.create_element(t, Namespace::Html);
+                let el = self.create_element(Document::ROOT, t, Namespace::Html);
                 self.doc.append_child(Document::ROOT, el);
                 self.open.push(el);
                 self.mode = Mode::BeforeHead;
@@ -1393,6 +1804,7 @@ impl TreeBuilder {
             Tok::End(ref n) if !matches!(n.as_str(), "head" | "body" | "html" | "br") => {}
             _ => {
                 let el = self.doc.create_element("html", vec![]);
+                self.note_created(el);
                 self.doc.append_child(Document::ROOT, el);
                 self.open.push(el);
                 self.mode = Mode::BeforeHead;
@@ -1440,11 +1852,12 @@ impl TreeBuilder {
             }
             Tok::Start(ref t) if t.name == "script" => {
                 let place = self.insertion_place(None);
-                let el = self.create_element(t, Namespace::Html);
+                let el = self.create_element(place.0, t, Namespace::Html);
                 // Fragment parsers and parsers without scripting make
                 // scripts that never run.
                 if self.fragment || !self.scripting {
-                    self.doc.script_started.insert(el);
+                    let local = self.local_node(el);
+                    self.document_for_mut(el).script_started.insert(local);
                 }
                 self.insert_at(place, el);
                 self.open.push(el);
@@ -1493,17 +1906,19 @@ impl TreeBuilder {
         let declarative = self.allow_dsd && matches!(mode.as_deref(), Some("open" | "closed")) && host.is_some() && host != self.open.first().copied()
             && !(self.fragment && host == self.context);
         let host = match host {
-            Some(h) if declarative && !self.doc.shadow_roots.contains_key(&h) && self.doc.can_host_shadow(h) => h,
+            Some(h) if declarative && self.document_for(h).shadow_root(self.local_node(h)).is_none() && self.document_for(h).can_host_shadow(self.local_node(h)) => h,
             _ => {
                 self.insert_html(t);
                 return;
             }
         };
-        let template = self.create_element(t, Namespace::Html);
+        let template = self.create_element(host, t, Namespace::Html);
         self.open.push(template);
-        let root = self.doc.attach_shadow(host);
+        let host_id = self.local_node(host);
+        let doc = self.document_for_mut(host);
+        let root = doc.attach_shadow(host_id);
         let flag = |n: &str| t.attrs.iter().any(|(a, _)| a == n);
-        self.doc.shadow_info.insert(root, rabbithole_dom::ShadowInfo {
+        doc.shadow_info.insert(root, rabbithole_dom::ShadowInfo {
             open: mode.as_deref() == Some("open"), declarative: true, available_to_internals: true,
             manual: t.attrs.iter().any(|(a, v)| a == "shadowrootslotassignment" && v.eq_ignore_ascii_case("manual")),
             clonable: flag("shadowrootclonable"),
@@ -1515,8 +1930,8 @@ impl TreeBuilder {
             self.doc.set_custom_element_registry(root, rabbithole_dom::CustomElementRegistry::Null { keep: true });
         }
         let reference = t.attrs.iter().find(|(name, _)| name == "shadowrootreferencetarget").map(|(_, value)| value.clone());
-        self.doc.set_shadow_reference_target(root, reference);
-        self.dsd_contents.insert(template, root);
+        doc.set_shadow_reference_target(root, reference);
+        self.dsd_contents.insert(template, self.parser_node_from_scope(host, root));
     }
 
     fn generic_raw(&mut self, t: &Tag, state: State) {
@@ -2025,7 +2440,7 @@ impl TreeBuilder {
                 let el = self.pop();
                 self.mode = self.original_mode;
                 if let Some(el) = el {
-                    if self.pause_on_scripts && self.is_html(el, "script") {
+                    if self.pause_on_scripts && el & (TEMPLATE_TREE | EXTERNAL_TREE) == 0 && self.is_html(el, "script") {
                         self.pending_script = Some(el);
                     }
                 }
@@ -2603,5 +3018,79 @@ mod tests {
         assert_eq!(doc.child_elements(svg).count(), 2);
         let p = doc.find_element("p").unwrap();
         assert!(doc.text_content(p).contains("after"));
+    }
+
+    #[test]
+    fn selectedcontent_copies_nested_template_payloads_after_parsing() {
+        let markup = concat!(
+            "<select><button><selectedcontent></selectedcontent></button>",
+            "<option selected><template><template><b>payload</b></template></template></option></select>",
+        );
+        let mut streamed = Document::new();
+        let mut parser = Parser::new(false);
+        parser.append(markup);
+        assert_eq!(parser.run(&mut streamed), ParseStatus::NeedInput);
+        parser.close();
+        assert_eq!(parser.run(&mut streamed), ParseStatus::Finished);
+
+        for doc in [parse(markup), streamed] {
+            let selectedcontent = doc.find_element("selectedcontent").unwrap();
+            let option = doc.find_element("option").unwrap();
+            let copy = doc.first_child(selectedcontent).unwrap();
+            let original = doc.first_child(option).unwrap();
+            let contents = |template| match doc.template_content_endpoint(template).unwrap() {
+                rabbithole_dom::TemplateEndpoint::Remote(fragment) => fragment.location(),
+                _ => panic!("template contents should have an inert owner"),
+            };
+            let original_contents = contents(original);
+            let copied_contents = contents(copy);
+            assert_ne!(original_contents.node, copied_contents.node);
+            doc.associated_template_document().unwrap().read(|inert| {
+                let nested_contents = |location: rabbithole_dom::NodeLocation| {
+                    assert!(location.document.is_for_live_points(inert));
+                    let nested = inert.first_child(location.node).unwrap();
+                    inert.template_content_fragment(nested).unwrap()
+                };
+                assert_ne!(nested_contents(original_contents), nested_contents(copied_contents));
+            });
+            assert_eq!(
+                doc.serialize(selectedcontent, false),
+                "<template><template><b>payload</b></template></template>",
+            );
+        }
+    }
+
+    #[test]
+    fn open_template_formatting_follows_and_readopts_the_same_element() {
+        let mut document = Document::new();
+        let mut parser = Parser::new(false);
+        parser.append("<body><template id=t><b id=b><p id=p>A");
+        assert_eq!(parser.run(&mut document), ParseStatus::NeedInput);
+        let host = document.element_by_id("t").unwrap();
+        let Some(rabbithole_dom::TemplateEndpoint::Remote(contents)) = document.template_content_endpoint(host) else {
+            panic!("expected template contents in the inert document");
+        };
+        let contents = contents.location().node;
+        let inert = document.associated_template_document().unwrap();
+        let (p, snapshot) = inert.write(|inert| {
+            let p = inert.descendants(contents).find(|&node| inert.attr(node, "id") == Some("p")).unwrap();
+            let identity = inert.stable_node(p);
+            inert.detach(p);
+            (identity, inert.snapshot_adoption(p))
+        });
+        let mut other = Document::new();
+        other.receive_adoption(snapshot);
+
+        parser.append("</b>B</p></template><i>C</i>");
+        parser.close();
+        assert_eq!(parser.run_with_arenas(&mut document, &mut vec![other], None), ParseStatus::Finished);
+        let location = p.location();
+        inert.read(|inert| {
+            assert!(location.document.is_for_live_points(inert));
+            assert_eq!(inert.parent(location.node), Some(contents));
+            assert_eq!(inert.serialize(location.node, false), "<b id=\"b\">A</b>B");
+        });
+        assert_eq!(parser.take_adoptions().len(), 1);
+        assert_eq!(document.text_content(document.last_child(document.body().unwrap()).unwrap()), "C");
     }
 }

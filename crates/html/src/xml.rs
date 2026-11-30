@@ -513,6 +513,7 @@ pub fn try_parse_xml(input: &str) -> Result<Document, String> {
     p.doc.is_html = false;
     p.doc.content_type = "application/xml".to_string();
     p.document()?;
+    p.doc.adopt_template_contents(Document::ROOT, false);
     Ok(p.doc)
 }
 
@@ -542,6 +543,22 @@ mod tests {
         let svg = d.descendants(Document::ROOT).find(|&n| d.tag(n) == Some("svg")).unwrap();
         assert_eq!(d.element(svg).unwrap().ns, Namespace::Svg);
         assert!(d.doctype().is_some());
+    }
+
+    #[test]
+    fn xhtml_template_uses_an_inert_xml_document() {
+        let d = try_parse_xml("<template xmlns='http://www.w3.org/1999/xhtml'><span>inert</span></template>").unwrap();
+        let t = d.first_child(Document::ROOT).unwrap();
+        assert!(d.first_child(t).is_none());
+        let Some(rabbithole_dom::TemplateEndpoint::Remote(contents)) = d.template_content_endpoint(t) else {
+            panic!("expected template contents in the inert document");
+        };
+        let location = contents.location();
+        d.associated_template_document().unwrap().read(|inert| {
+            assert!(location.document.is_for_live_points(inert));
+            assert!(!inert.is_html);
+            assert_eq!(inert.text_content(location.node), "inert");
+        });
     }
 
     #[test]

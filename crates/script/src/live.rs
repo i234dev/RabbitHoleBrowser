@@ -107,8 +107,7 @@ impl Drop for PointOwner {
         location.unregister();
         let auxiliary = location.auxiliary.clone().or_else(|| location.frame_arena.as_ref()?.retired());
         if let Some(arena) = auxiliary {
-            if let Ok(mut doc) = arena.0.try_borrow_mut() {
-                doc.remove_live_point(location.slot);
+            if arena.try_write(|doc| doc.remove_live_point(location.slot)).is_some() {
                 return;
             }
         }

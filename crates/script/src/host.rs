@@ -3,7 +3,7 @@
 
 use crate::env::with_env;
 use rabbithole_js::V;
-use rabbithole_dom::{Document, NodeId};
+use rabbithole_dom::{Document, NodeId, NodeLocation, TemplateDocument};
 use rabbithole_js::{JsResult, JsStr, ObjectId, PropertyKey, Realm, Value, HIDDEN};
 use std::cell::RefCell;
 /// Maps of the host state hash with the engine's Fx hasher: node / id keys
@@ -417,14 +417,34 @@ pub(crate) fn frame_doc_ref(frame: u64) -> Option<u32> {
 /// Detached documents have no browsing context. Same-origin realms that
 /// receive one of their nodes must share the arena, with a realm-local id.
 #[derive(Clone)]
-pub struct AuxiliaryDocument(pub(crate) Rc<RefCell<Document>>);
+pub struct AuxiliaryDocument(AuxiliaryDocumentStorage);
+
+#[derive(Clone)]
+enum AuxiliaryDocumentStorage {
+    Detached(Rc<RefCell<Document>>),
+    Template(TemplateDocument),
+}
 
 impl From<Document> for AuxiliaryDocument {
-    fn from(doc: Document) -> Self { Self(Rc::new(RefCell::new(doc))) }
+    fn from(doc: Document) -> Self {
+        Self(AuxiliaryDocumentStorage::Detached(Rc::new(RefCell::new(doc))))
+    }
+}
+
+impl From<TemplateDocument> for AuxiliaryDocument {
+    fn from(doc: TemplateDocument) -> Self {
+        Self(AuxiliaryDocumentStorage::Template(doc))
+    }
 }
 
 impl PartialEq for AuxiliaryDocument {
-    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (AuxiliaryDocumentStorage::Detached(a), AuxiliaryDocumentStorage::Detached(b)) => Rc::ptr_eq(a, b),
+            (AuxiliaryDocumentStorage::Template(a), AuxiliaryDocumentStorage::Template(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for AuxiliaryDocument {
@@ -432,6 +452,37 @@ impl std::fmt::Debug for AuxiliaryDocument {
 }
 
 impl AuxiliaryDocument {
+    fn read<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
+        match &self.0 {
+            AuxiliaryDocumentStorage::Detached(doc) => f(&doc.borrow()),
+            AuxiliaryDocumentStorage::Template(doc) => doc.read(f),
+        }
+    }
+
+    fn write<R>(&self, f: impl FnOnce(&mut Document) -> R) -> R {
+        match &self.0 {
+            AuxiliaryDocumentStorage::Detached(doc) => f(&mut doc.borrow_mut()),
+            AuxiliaryDocumentStorage::Template(doc) => doc.write(f),
+        }
+    }
+
+    pub(crate) fn try_write<R>(&self, f: impl FnOnce(&mut Document) -> R) -> Option<R> {
+        match &self.0 {
+            AuxiliaryDocumentStorage::Detached(doc) => {
+                let mut doc = doc.try_borrow_mut().ok()?;
+                Some(f(&mut doc))
+            }
+            AuxiliaryDocumentStorage::Template(doc) => doc.try_write(f),
+        }
+    }
+
+    pub(crate) fn borrow_retired(&self) -> std::cell::RefMut<'_, Document> {
+        match &self.0 {
+            AuxiliaryDocumentStorage::Detached(doc) => doc.borrow_mut(),
+            AuxiliaryDocumentStorage::Template(_) => unreachable!("a template document has no browsing context to retire"),
+        }
+    }
+
     pub(crate) fn lookup(doc: u32) -> Option<Self> {
         if doc == 0 || doc & FRAME_DOC != 0 { return None; }
         state().borrow().extra_docs.get((doc - 1) as usize).cloned()
@@ -446,14 +497,86 @@ impl AuxiliaryDocument {
     }
 }
 
+/// Resolve an arena identity in the running realm. Template attachments
+/// store these identities rather than a realm-local auxiliary index.
+pub(crate) fn resolve_node_location(realm: &Realm, location: &NodeLocation) -> Option<NodeRef> {
+    let matches = |doc: &Document| location.document.is_for_live_points(doc);
+    let associated = |inert: Option<TemplateDocument>| {
+        inert.filter(|inert| inert.read(matches)).map(AuxiliaryDocument::from)
+    };
+    let node = location.node;
+    if with_doc(0, |doc| matches(doc)) {
+        return Some(NodeRef::main(node));
+    }
+    let local = state().borrow().extra_docs.iter().position(|doc| doc.read(matches));
+    if let Some(index) = local {
+        return Some(NodeRef { doc: index as u32 + 1, node });
+    }
+    if let Some(doc) = associated(with_doc(0, |doc| doc.associated_template_document())) {
+        return Some(NodeRef { doc: doc.local_id(), node });
+    }
+    let auxiliary_inert = state().borrow().extra_docs.iter()
+        .find_map(|doc| associated(doc.read(Document::associated_template_document)));
+    if let Some(doc) = auxiliary_inert {
+        return Some(NodeRef { doc: doc.local_id(), node });
+    }
+    if let Some(table) = crate::agent::table(realm) {
+        for entry in table.entries.iter().flatten() {
+            let retained = entry.template_frames.borrow_mut().retired(&location.document);
+            if let Some(doc) = retained {
+                return Some(NodeRef { doc: doc.local_id(), node });
+            }
+        }
+    }
+    let frames: Vec<_> = FRAME_ARENAS.with(|arenas| {
+        arenas.borrow().values().filter_map(std::rc::Weak::upgrade).map(FrameDocument).collect()
+    });
+    for frame in frames {
+        if frame.0.identity == location.document {
+            return Some(NodeRef { doc: frame.local_doc(), node });
+        }
+        let frame_doc = frame.local_doc();
+        if let Some(doc) = associated(with_doc(frame_doc, |doc| doc.associated_template_document())) {
+            return Some(NodeRef { doc: doc.local_id(), node });
+        }
+    }
+    for realm_entry in crate::agent::table(realm)?.entries.iter().flatten() {
+        if let Some(doc) = &realm_entry.retired {
+            if doc.read(matches) {
+                return Some(NodeRef { doc: doc.local_id(), node });
+            }
+            if let Some(doc) = associated(doc.read(Document::associated_template_document)) {
+                return Some(NodeRef { doc: doc.local_id(), node });
+            }
+        }
+        let auxiliary = realm_entry.state.borrow().extra_docs.iter().find_map(|doc| {
+            if doc.read(matches) { Some(doc.clone()) }
+            else { associated(doc.read(Document::associated_template_document)) }
+        });
+        if let Some(doc) = auxiliary {
+            return Some(NodeRef { doc: doc.local_id(), node });
+        }
+        if realm_entry.attached {
+            if let Some(frame_doc) = frame_doc_ref(realm_entry.frame) {
+                if with_doc(frame_doc, |doc| matches(doc)) {
+                    return Some(NodeRef { doc: frame_doc, node });
+                }
+                if let Some(doc) = associated(with_doc(frame_doc, |doc| doc.associated_template_document())) {
+                    return Some(NodeRef { doc: doc.local_id(), node });
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn with_doc<R>(doc: u32, f: impl FnOnce(&mut Document) -> R) -> R {
     if doc == 0 {
         return with_env(|env| f(env.doc()));
     }
     if let Some(arena) = FrameDocument::lookup(doc) {
         if let Some(retired) = arena.retired() {
-            let mut document = retired.0.borrow_mut();
-            return f(&mut document);
+            return retired.write(f);
         }
         return with_env(|env| {
             if let Some(current) = env.frame_document(arena.0.frame).filter(|d| arena.0.identity.is_for_live_points(d)) {
@@ -469,7 +592,7 @@ pub(crate) fn with_doc<R>(doc: u32, f: impl FnOnce(&mut Document) -> R) -> R {
         });
     }
     match AuxiliaryDocument::lookup(doc) {
-        Some(d) => f(&mut d.0.borrow_mut()),
+        Some(d) => d.write(f),
         None => f(&mut Document::new()),
     }
 }
@@ -477,14 +600,13 @@ pub(crate) fn with_doc<R>(doc: u32, f: impl FnOnce(&mut Document) -> R) -> R {
 /// Read nodes while an event or collection already borrows the host state.
 pub(crate) fn with_doc_in_state<R>(st: &HostState, doc: u32, f: impl FnOnce(&Document) -> R) -> R {
     if let Some(retired) = FrameDocument::lookup(doc).and_then(|arena| arena.retired()) {
-        let document = retired.0.borrow();
-        return f(&document);
+        return retired.read(f);
     }
     if doc == 0 || doc & FRAME_DOC != 0 {
         return with_doc(doc, |document| f(document));
     }
     match st.extra_docs.get((doc - 1) as usize) {
-        Some(d) => f(&d.0.borrow()),
+        Some(d) => d.read(f),
         None => f(&Document::new()),
     }
 }
@@ -863,6 +985,9 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
             return realm.in_realm(index, |r| wrap(r, NodeRef::main(n.node)));
         }
     }
+    if let Some(value) = retired_wrapper(realm, n) {
+        return value;
+    }
     if is_bridged_doc(n.doc) && FrameDocument::lookup(n.doc).is_none() {
         return Value::Null;
     }
@@ -903,6 +1028,23 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     state().borrow_mut().wrappers.insert(n, wrapper);
     crate::shadow::retain_registry_on_wrapper(realm, n, wrapper);
     Value::Object(wrapper)
+}
+
+/// A retired realm's own document has an auxiliary alias in surviving
+/// realms. Reuse its live wrapper when following a native attachment.
+fn retired_wrapper(realm: &mut Realm, node: NodeRef) -> Option<Value> {
+    if !crate::agent::multi_realm(realm) {
+        return None;
+    }
+    let document = AuxiliaryDocument::lookup(node.doc)?;
+    let wrapper = crate::agent::table(realm)?.entries.iter().flatten().find_map(|entry| {
+        if entry.retired.as_ref() != Some(&document) {
+            return None;
+        }
+        entry.state.try_borrow().ok()?.wrappers.get(&NodeRef::main(node.node)).copied()
+    })?;
+    let value = realm.heap.upgrade_weak(wrapper)?;
+    (node_of(realm, &value) == Some(node)).then_some(value)
 }
 
 pub(crate) fn wrap_main(realm: &mut Realm, node: NodeId) -> Value {

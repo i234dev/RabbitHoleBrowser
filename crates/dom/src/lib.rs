@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+mod adoption;
 mod details;
 mod form;
 mod history;
@@ -13,11 +14,18 @@ mod index;
 mod live;
 mod select;
 mod selection;
+mod serialization;
+mod stable_node;
+mod templates;
 mod xmlser;
+pub use adoption::{AdoptedTree, AdoptionSnapshot};
 pub use details::DetailsToggle;
 pub use history::{EditMutation, EditReplay};
 pub use selection::{CustomHighlight, DocSelection, HighlightRange, SelectionRange};
-pub use xmlser::{XML_NS, XMLNS_NS};
+pub use serialization::{serialize_html, SerializationSource};
+pub use stable_node::{NodeLocation, StableNode, WeakStableNode};
+pub use templates::{TemplateDocument, TemplateEndpoint};
+pub use xmlser::{serialize_xml, serialize_xml_children, XML_NS, XMLNS_NS};
 pub use live::{BoundaryPoint, IteratorPosition};
 
 pub type NodeId = usize;
@@ -43,6 +51,13 @@ impl CustomElementRegistry {
     fn effective_global(self) -> Self {
         if self == Self::Global { self } else { Self::Null { keep: false } }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeCopy {
+    Local,
+    DomClone,
+    Adoption,
 }
 
 /// Text-control offsets use UTF-16 code units, as the HTML selection API does.
@@ -336,6 +351,7 @@ pub struct Document {
     live_point_identity: Option<DocumentIdentity>,
     history: history::History,
     pub nodes: Vec<Node>,
+    stable_nodes: stable_node::StableNodes,
     /// Incremented on every mutation made through the `Document` API.
     epoch: u64,
     /// Record mutations into `log` (off while parsing).
@@ -366,7 +382,10 @@ pub struct Document {
     custom_element_is: HashMap<NodeId, String>,
     /// `<template>` element → its content (a parentless `#fragment` node):
     /// a template's children live there, not in the tree.
-    pub template_contents: HashMap<NodeId, NodeId>,
+    template_contents: HashMap<NodeId, TemplateEndpoint>,
+    template_hosts: HashMap<NodeId, TemplateEndpoint>,
+    template_document: Option<TemplateDocument>,
+    is_template_document: bool,
     /// Attachment options belong to the root for its entire lifetime.
     pub shadow_info: HashMap<NodeId, ShadowInfo>,
     /// The same-document portion of each slot's ordered manual assignment.
@@ -517,6 +536,7 @@ impl Document {
                 data: NodeData::Document,
             }],
             epoch: 0,
+            stable_nodes: Default::default(),
             tracking: false,
             log: MutationLog::default(),
             shadow_roots: HashMap::new(),
@@ -528,6 +548,9 @@ impl Document {
             custom_element_registries: HashMap::new(),
             custom_element_is: HashMap::new(),
             template_contents: HashMap::new(),
+            template_hosts: HashMap::new(),
+            template_document: None,
+            is_template_document: false,
             shadow_info: HashMap::new(),
             manual_slot_nodes: HashMap::new(),
             manual_slot_for: HashMap::new(),
@@ -592,6 +615,14 @@ impl Document {
     pub fn live_point_identity(&mut self) -> DocumentWeak {
         let identity = self.live_point_identity.get_or_insert_with(DocumentIdentity::new);
         DocumentWeak(std::sync::Arc::downgrade(&identity.0))
+    }
+
+    /// Temporarily lend the arena to a parser. A frame's stable address
+    /// must still identify the empty slot into which it will be restored.
+    pub fn lend_to_parser(&mut self) -> Self {
+        let mut slot = Self::new();
+        slot.live_point_identity = self.live_point_identity.as_ref().map(|id| DocumentIdentity(id.0.clone()));
+        std::mem::replace(self, slot)
     }
 
     /// document.open replaces an incarnation while retaining the arena/Realm.
@@ -1432,21 +1463,25 @@ impl Document {
     /// Clone a node and, when requested, its descendants. A clonable shadow
     /// root includes its own descendants even when the host clone is shallow.
     pub fn clone_subtree(&mut self, root: NodeId, deep: bool) -> NodeId {
+        self.clone_subtree_with_mode(root, deep, NodeCopy::Local)
+    }
+
+    /// Clone the node and its ordinary and clonable shadow trees. The DOM
+    /// caller clones template contents through their owner documents.
+    pub fn clone_dom_tree(&mut self, root: NodeId, deep: bool) -> NodeId {
+        self.clone_subtree_with_mode(root, deep, NodeCopy::DomClone)
+    }
+
+    fn clone_subtree_with_mode(&mut self, root: NodeId, deep: bool, mode: NodeCopy) -> NodeId {
         let copy = self.copy_single_node(root);
         if deep {
             let children: Vec<NodeId> = self.children(root).collect();
             for c in children {
-                let cc = self.clone_subtree(c, true);
+                let cc = self.clone_subtree_with_mode(c, true, mode);
                 self.append_child(copy, cc);
             }
-            // Cloning a template clones its content.
-            if let Some(&content) = self.template_contents.get(&root) {
-                let target = self.template_content(copy);
-                let kids: Vec<NodeId> = self.children(content).collect();
-                for c in kids {
-                    let cc = self.clone_subtree(c, true);
-                    self.append_child(target, cc);
-                }
+            if mode == NodeCopy::Local {
+                self.clone_local_template_contents(root, copy);
             }
         }
         if let Some((root, info)) = self.clonable_shadow_root(root) {
@@ -1458,11 +1493,53 @@ impl Document {
             }
             let children: Vec<NodeId> = self.children(root).collect();
             for child in children {
-                let cloned = self.clone_subtree(child, true);
+                let cloned = self.clone_subtree_with_mode(child, true, mode);
                 self.append_child(target, cloned);
             }
         }
         copy
+    }
+
+    fn clone_local_template_contents(&mut self, template: NodeId, copy: NodeId) {
+        let source = match self.template_content_endpoint(template).cloned() {
+            Some(TemplateEndpoint::Local(fragment)) => fragment,
+            Some(TemplateEndpoint::Remote(fragment)) => {
+                let location = fragment.location();
+                if self.is_template_document && location.document.is_for_live_points(self) {
+                    location.node
+                } else {
+                    // This native caller can access its own associated
+                    // arena. Arbitrary external owners need the script
+                    // attachment resolver.
+                    let Some(owner) = self.associated_template_document() else { return };
+                    let cloned = owner.write(|inert| {
+                        if !location.document.is_for_live_points(inert) {
+                            return None;
+                        }
+                        let host = self.stable_node(copy);
+                        let destination = inert.create_element("#fragment", Vec::new());
+                        inert.attach_template_host(destination, TemplateEndpoint::Remote(host));
+                        inert.clone_template_children(location.node, destination);
+                        Some(inert.stable_node(destination))
+                    });
+                    if let Some(fragment) = cloned {
+                        self.attach_template_content(copy, TemplateEndpoint::Remote(fragment));
+                    }
+                    return;
+                }
+            }
+            None => return,
+        };
+        let destination = self.template_content(copy);
+        self.clone_template_children(source, destination);
+    }
+
+    fn clone_template_children(&mut self, source: NodeId, destination: NodeId) {
+        let children: Vec<NodeId> = self.children(source).collect();
+        for child in children {
+            let copied = self.clone_subtree_with_mode(child, true, NodeCopy::Local);
+            self.append_child(destination, copied);
+        }
     }
 
     /// Deep-copy a subtree from another document into this one; the copy
@@ -1473,21 +1550,26 @@ impl Document {
 
     /// Clone a node from another document, with optional light descendants.
     pub fn import_node(&mut self, other: &Document, root: NodeId, deep: bool) -> NodeId {
-        self.copy_from_document(other, root, deep, false)
+        self.copy_from_document(other, root, deep, NodeCopy::Local)
+    }
+
+    /// Cross-arena equivalent of `clone_dom_tree`.
+    pub fn import_dom_tree(&mut self, other: &Document, root: NodeId, deep: bool) -> NodeId {
+        self.copy_from_document(other, root, deep, NodeCopy::DomClone)
     }
 
     /// Copy the contents of an adopted subtree across arenas. Adoption
     /// preserves shadow roots and custom element state independently of
     /// whether the host is clonable.
     pub fn import_adopted_subtree(&mut self, other: &Document, root: NodeId) -> NodeId {
-        self.copy_from_document(other, root, true, true)
+        self.copy_from_document(other, root, true, NodeCopy::Adoption)
     }
 
-    fn copy_from_document(&mut self, other: &Document, root: NodeId, deep: bool, adopting: bool) -> NodeId {
+    fn copy_from_document(&mut self, other: &Document, root: NodeId, deep: bool, mode: NodeCopy) -> NodeId {
         let copy = self.create(other.nodes[root].data.clone());
         self.copy_attr_namespaces_from(Some(other), root, copy);
         self.copy_node_kind(Some(other), root, copy);
-        if adopting && other.defined_custom.contains(&root) {
+        if mode == NodeCopy::Adoption && other.defined_custom.contains(&root) {
             self.defined_custom.insert(copy);
         }
         if let Some(is) = other.custom_element_is.get(&root) {
@@ -1504,18 +1586,20 @@ impl Document {
         }
         if deep {
             for c in other.children(root) {
-                let cc = self.copy_from_document(other, c, true, adopting);
+                let cc = self.copy_from_document(other, c, true, mode);
                 self.append_child(copy, cc);
             }
-            if let Some(&content) = other.template_contents.get(&root) {
-                let target = self.template_content(copy);
-                for c in other.children(content) {
-                    let cc = self.import_subtree(other, c);
-                    self.append_child(target, cc);
+            if mode == NodeCopy::Local {
+                if let Some(content) = other.template_content_fragment(root) {
+                    let target = self.template_content(copy);
+                    for c in other.children(content) {
+                        let cc = self.import_subtree(other, c);
+                        self.append_child(target, cc);
+                    }
                 }
             }
         }
-        let shadow = if adopting {
+        let shadow = if mode == NodeCopy::Adoption {
             other.shadow_root(root).map(|shadow| (shadow, other.shadow_info.get(&shadow).copied()))
         } else {
             other.clonable_shadow_root(root).map(|(shadow, info)| (shadow, Some(info)))
@@ -1530,7 +1614,7 @@ impl Document {
                 self.shadow_reference_targets.insert(target, id);
             }
             for child in other.children(root) {
-                let cloned = self.copy_from_document(other, child, true, adopting);
+                let cloned = self.copy_from_document(other, child, true, mode);
                 self.append_child(target, cloned);
             }
         }
@@ -1574,16 +1658,45 @@ impl Document {
             let cc = self.import_subtree_taking(other, c);
             self.append_child(copy, cc);
         }
-        if let Some(&content) = other.template_contents.get(&root) {
-            let target = self.template_content(copy);
-            let mut cur = other.nodes[content].first_child;
-            while let Some(c) = cur {
-                cur = other.nodes[c].next_sibling;
-                let cc = self.import_subtree_taking(other, c);
-                self.append_child(target, cc);
+        match other.template_content_endpoint(root).cloned() {
+            Some(TemplateEndpoint::Local(fragment)) => self.import_template_children(copy, other, fragment),
+            Some(TemplateEndpoint::Remote(fragment)) => {
+                let location = fragment.location();
+                if let Some(inert) = other.associated_template_document() {
+                    inert.write(|inert| {
+                        debug_assert!(location.document.is_for_live_points(inert));
+                        self.import_template_children(copy, inert, location.node);
+                    });
+                }
             }
+            None => {}
         }
         copy
+    }
+
+    fn import_template_children(&mut self, template: NodeId, source: &mut Document, fragment: NodeId) {
+        fn transfer(target: &mut Document, destination: NodeId, source: &mut Document, fragment: NodeId) {
+            let mut cursor = source.first_child(fragment);
+            while let Some(child) = cursor {
+                cursor = source.next_sibling(child);
+                let copy = target.import_subtree_taking(source, child);
+                target.append_child(destination, copy);
+            }
+        }
+
+        if let Some(inert) = self.template_owner_document() {
+            let host = self.stable_node(template);
+            let imported = inert.write(|doc| {
+                let destination = doc.create_element("#fragment", Vec::new());
+                doc.attach_template_host(destination, TemplateEndpoint::Remote(host));
+                transfer(doc, destination, source, fragment);
+                doc.stable_node(destination)
+            });
+            self.attach_template_content(template, TemplateEndpoint::Remote(imported));
+        } else {
+            let destination = self.template_content(template);
+            transfer(self, destination, source, fragment);
+        }
     }
 
     /// Remove all children of `parent` (detached, not freed).
@@ -1809,15 +1922,76 @@ impl Document {
 
     // ---------------------------------------------------------- templates
 
+    /// The associated inert template document, created on first use.
+    /// An inert template document is itself its appropriate owner.
+    pub fn template_owner_document(&mut self) -> Option<TemplateDocument> {
+        if self.is_template_document {
+            return None;
+        }
+        Some(self.template_document.get_or_insert_with(|| TemplateDocument::new(self.is_html)).clone())
+    }
+
+    pub fn associated_template_document(&self) -> Option<TemplateDocument> {
+        self.template_document.clone()
+    }
+
     /// The content fragment of `<template>` element `template`, created on
     /// first use.
     pub fn template_content(&mut self, template: NodeId) -> NodeId {
-        if let Some(&c) = self.template_contents.get(&template) {
+        if let Some(c) = self.template_content_fragment(template) {
             return c;
         }
+        assert!(self.template_content_endpoint(template).is_none());
         let f = self.create_element("#fragment", vec![]);
-        self.template_contents.insert(template, f);
+        self.attach_template_content(template, TemplateEndpoint::Local(f));
+        self.attach_template_host(f, TemplateEndpoint::Local(template));
         f
+    }
+
+    pub fn template_content_fragment(&self, template: NodeId) -> Option<NodeId> {
+        match self.template_content_endpoint(template)? {
+            TemplateEndpoint::Local(fragment) => Some(*fragment),
+            TemplateEndpoint::Remote(_) => None,
+        }
+    }
+
+    pub fn template_host(&self, fragment: NodeId) -> Option<NodeId> {
+        match self.template_host_endpoint(fragment)? {
+            TemplateEndpoint::Local(template) => Some(*template),
+            TemplateEndpoint::Remote(_) => None,
+        }
+    }
+
+    pub fn template_content_endpoint(&self, template: NodeId) -> Option<&TemplateEndpoint> {
+        self.template_contents.get(&template)
+    }
+
+    pub fn has_template_contents(&self) -> bool {
+        !self.template_contents.is_empty()
+    }
+
+    pub fn has_template_hosts(&self) -> bool {
+        !self.template_hosts.is_empty()
+    }
+
+    pub fn template_host_endpoint(&self, fragment: NodeId) -> Option<&TemplateEndpoint> {
+        self.template_hosts.get(&fragment)
+    }
+
+    pub fn attach_template_content(&mut self, template: NodeId, content: TemplateEndpoint) {
+        self.template_contents.insert(template, content);
+    }
+
+    pub fn take_template_content(&mut self, template: NodeId) -> Option<TemplateEndpoint> {
+        self.template_contents.remove(&template)
+    }
+
+    pub fn attach_template_host(&mut self, fragment: NodeId, host: TemplateEndpoint) {
+        self.template_hosts.insert(fragment, host);
+    }
+
+    pub fn take_template_host(&mut self, fragment: NodeId) -> Option<TemplateEndpoint> {
+        self.template_hosts.remove(&fragment)
     }
 
     /// After parsing: move the children of every `<template>` under `root`
@@ -1826,6 +2000,9 @@ impl Document {
     /// instead becomes the shadow root of its parent element.
     pub fn adopt_template_contents(&mut self, root: NodeId, declarative_shadow: bool) {
         let templates: Vec<NodeId> = self.descendants(root).filter(|&n| self.element(n).map(|e| e.tag == "template" && e.ns == Namespace::Html).unwrap_or(false)).collect();
+        if templates.is_empty() {
+            return;
+        }
         // Innermost first, so nested templates end up in their parent's content.
         for t in templates.into_iter().rev() {
             let mode = if declarative_shadow { self.attr(t, "shadowrootmode").map(|m| m.to_ascii_lowercase()) } else { None };
@@ -1860,9 +2037,33 @@ impl Document {
                 }
                 self.append_child(target, k);
             }
-            if target != self.template_contents.get(&t).copied().unwrap_or(usize::MAX) {
+            if Some(target) != self.template_content_fragment(t) {
                 self.detach(t);
             }
+        }
+
+        let templates: Vec<_> = self.shadow_including_descendants(root).into_iter()
+            .filter_map(|node| self.template_content_fragment(node).map(|contents| (node, contents)))
+            .collect();
+        if templates.is_empty() {
+            return;
+        }
+        let Some(inert) = self.template_owner_document() else { return };
+        for (template, contents) in templates {
+            let host = self.stable_node(template);
+            let linked = inert.write(|doc| {
+                let new = doc.create_element("#fragment", Vec::new());
+                doc.attach_template_host(new, TemplateEndpoint::Remote(host));
+                let children: Vec<_> = self.children(contents).collect();
+                for child in children {
+                    let copy = doc.import_subtree_taking(self, child);
+                    doc.append_child(new, copy);
+                }
+                doc.stable_node(new)
+            });
+            self.attach_template_content(template, TemplateEndpoint::Remote(linked));
+            self.take_template_host(contents);
+            self.clear_children(contents);
         }
     }
 
@@ -2175,136 +2376,6 @@ impl Document {
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
-    }
-
-    /// Serialize a subtree back to HTML (for `innerHTML`/`outerHTML`).
-    pub fn serialize(&self, id: NodeId, include_self: bool) -> String {
-        self.serialize_with_shadows(id, include_self, None)
-    }
-
-    /// [`Document::serialize`] with shadow roots: `shadows(host)` gives
-    /// the shadow root to serialize for `host` and the `<template
-    /// shadowrootmode=...>` start tag to put it in (`getHTML()`).
-    pub fn serialize_with_shadows(&self, id: NodeId, include_self: bool, shadows: Option<&dyn Fn(NodeId) -> Option<(NodeId, String)>>) -> String {
-        let mut out = String::new();
-        if include_self {
-            self.serialize_into(id, &mut out, shadows);
-        } else {
-            if let Some(f) = shadows {
-                if let Some((root, open)) = f(id) {
-                    out.push_str(&open);
-                    for c in self.children(root) {
-                        self.serialize_into(c, &mut out, shadows);
-                    }
-                    out.push_str("</template>");
-                }
-            }
-            let id = self.template_contents.get(&id).copied().unwrap_or(id);
-            for c in self.children(id) {
-                self.serialize_into(c, &mut out, shadows);
-            }
-        }
-        out
-    }
-
-    /// The HTML fragment serialization algorithm (HTML §13.3) for one node.
-    fn serialize_into(&self, id: NodeId, out: &mut String, shadows: Option<&dyn Fn(NodeId) -> Option<(NodeId, String)>>) {
-        const VOID: &[&str] = &[
-            "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr",
-        ];
-        fn escape(s: &str, out: &mut String, attr: bool) {
-            for c in s.chars() {
-                match c {
-                    '&' => out.push_str("&amp;"),
-                    '\u{a0}' => out.push_str("&nbsp;"),
-                    '<' => out.push_str("&lt;"),
-                    '>' => out.push_str("&gt;"),
-                    '"' if attr => out.push_str("&quot;"),
-                    c => out.push(c),
-                }
-            }
-        }
-        match &self.nodes[id].data {
-            NodeData::Document => {
-                for c in self.children(id) {
-                    self.serialize_into(c, out, shadows);
-                }
-            }
-            NodeData::Element(e) => {
-                let tag = match (&e.ns, &e.prefix) {
-                    (Namespace::Html | Namespace::Svg | Namespace::MathMl, _) | (_, None) => e.tag.clone(),
-                    (_, Some(p)) => format!("{p}:{}", e.tag),
-                };
-                out.push('<');
-                out.push_str(&tag);
-                for (k, v) in &e.attrs {
-                    out.push(' ');
-                    out.push_str(k);
-                    out.push_str("=\"");
-                    escape(v, out, true);
-                    out.push('"');
-                }
-                out.push('>');
-                let html = e.ns == Namespace::Html;
-                if html && VOID.contains(&e.tag.as_str()) {
-                    return;
-                }
-                let raw = html && matches!(e.tag.as_str(), "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext");
-                if let Some(f) = shadows {
-                    if let Some((root, open)) = f(id) {
-                        out.push_str(&open);
-                        for c in self.children(root) {
-                            self.serialize_into(c, out, shadows);
-                        }
-                        out.push_str("</template>");
-                    }
-                }
-                let id = if html && e.tag == "template" { self.template_contents.get(&id).copied().unwrap_or(id) } else { id };
-                for c in self.children(id) {
-                    if raw {
-                        if let NodeData::Text(t) = &self.nodes[c].data {
-                            out.push_str(t);
-                            continue;
-                        }
-                    }
-                    self.serialize_into(c, out, shadows);
-                }
-                out.push_str("</");
-                out.push_str(&tag);
-                out.push('>');
-            }
-            NodeData::Text(t) => {
-                // Text of raw-text elements is serialized as is, also when
-                // the element itself is not part of the output (`innerHTML`
-                // of a `<script type=text/template>`, which templating
-                // libraries read back).
-                let raw = self.nodes[id].parent.and_then(|p| self.element(p)).map(|e| e.ns == Namespace::Html && matches!(e.tag.as_str(), "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext")).unwrap_or(false);
-                if raw {
-                    out.push_str(t);
-                } else {
-                    escape(t, out, false);
-                }
-            }
-            NodeData::Comment(c) => match self.pi_target(id) {
-                Some(t) => {
-                    out.push_str("<?");
-                    out.push_str(t);
-                    out.push(' ');
-                    out.push_str(c);
-                    out.push_str("?>");
-                }
-                None => {
-                    out.push_str("<!--");
-                    out.push_str(c);
-                    out.push_str("-->");
-                }
-            },
-            NodeData::Doctype(d) => {
-                out.push_str("<!DOCTYPE ");
-                out.push_str(&d.name);
-                out.push('>');
-            }
-        }
     }
 
     pub fn element(&self, id: NodeId) -> Option<&ElementData> {
