@@ -665,6 +665,29 @@ fn grid_lanes_columns_fill_shortest_lane() {
 }
 
 #[test]
+fn grid_lanes_row_fit_tolerance_uses_intrinsic_content_height() {
+    let html = "<div id=g><div style='width:60px'></div><div style='width:30px'></div>\
+                <div id=third style='width:40px'></div></div>";
+    for (sizing, grid_width, third_x, third_y) in [
+        ("width: 150px", 150.0, 60.0, 0.0),
+        ("width: max-content", 100.0, 60.0, 0.0),
+        ("width: max-content; max-height: 100px", 70.0, 30.0, 200.0),
+    ] {
+        let css = format!(
+            "body {{ margin: 0 }} #g {{ display: grid-lanes; grid-template-rows: repeat(2, 200px); \
+             fit-tolerance: calc(5% + 20px); {sizing} }}"
+        );
+        let fx = Fx::new(html, &css);
+        let t = fx.layout();
+        let grid = fx.by_id(&t, "g");
+        let third = fx.by_id(&t, "third");
+        assert_near!(grid.content_rect.w, grid_width);
+        assert_near!(third.rect.x - grid.content_rect.x, third_x);
+        assert_near!(third.rect.y - grid.content_rect.y, third_y);
+    }
+}
+
+#[test]
 fn grid_lanes_auto_tracks_share_space_with_gaps() {
     let html = "<div id=g><div id=a>Some text here</div><div id=b>More words in this one</div><div id=c>x</div><div id=d style='grid-column: span 2'>A spanning item with some long text in it</div></div>";
     let css = "#g { display: grid-lanes; grid-template-columns: auto auto auto; gap: 20px; width: 340px; padding: 20px } #g > div { padding: 10px }";

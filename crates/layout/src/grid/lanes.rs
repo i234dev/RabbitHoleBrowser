@@ -41,12 +41,18 @@ fn row_lanes(b: &LayoutBox) -> bool {
 
 /// The tie threshold of the placement algorithm (`fit-tolerance`; `normal`
 /// is 1em), resolved against the grid-axis content size.
-fn tolerance(style: &ComputedStyle, grid_size: Option<f32>) -> f32 {
+fn tolerance(style: &ComputedStyle, grid_size: impl FnOnce() -> f32) -> f32 {
     match style.fit_tolerance {
         None => style.font_size,
         Some(Length::Px(v)) => v.max(0.0),
-        Some(l) => l.resolve_or_zero(grid_size.unwrap_or(0.0)).max(0.0),
+        Some(l) => l.resolve_or_zero(grid_size()).max(0.0),
     }
+}
+
+fn intrinsic_row_content_height(style: &ComputedStyle, cbw: f32, rows_extent: f32) -> f32 {
+    let min_h = definite_height_limit(style, cbw, false).unwrap_or(0.0);
+    let max_h = definite_height_limit(style, cbw, true).unwrap_or(f32::INFINITY);
+    rows_extent.min(max_h).max(min_h)
 }
 
 struct Placement {
@@ -641,7 +647,7 @@ impl<'a> Layouter<'a> {
             self.size_column_lanes(b, &mut tl, &items, GridSpace::Definite(cbw), col_gap, cbw, stretch);
             let (col_pos, _) = subgrid::positions(&tl, col_gap, avail, style.justify_content);
             let mirror = mirrored(b, &tl);
-            let tol = tolerance(&style, avail);
+            let tol = tolerance(&style, || cbw);
             let tracks = tl.tracks.clone();
             let mut placed: Vec<(f32, f32)> = vec![(0.0, 0.0); items.len()];
             let pl = place(&items, &tl.tracks, tol, row_gap, dir.track_reverse, dense, |i, s| {
@@ -767,9 +773,7 @@ impl<'a> Layouter<'a> {
         let row_gap = if avail.is_none() && tl.inherited.is_none() && !style.row_gap_normal && matches!(style.row_gap, Length::Percent(_) | Length::Calc(..) | Length::Math(_)) {
             // (Against the content height the container takes: the rows'
             // extent within its definite min-/max-height.)
-            let min_h = definite_height_limit(&style, cbw, false).unwrap_or(0.0);
-            let max_h = definite_height_limit(&style, cbw, true).unwrap_or(f32::INFINITY);
-            let used = style.row_gap.resolve_or_zero(rows_extent.min(max_h).max(min_h)).max(0.0);
+            let used = style.row_gap.resolve_or_zero(intrinsic_row_content_height(&style, cbw, rows_extent)).max(0.0);
             if used != row_gap {
                 row_pos = subgrid::positions(&tl, used, row_avail, style.align_content).0;
             }
@@ -777,7 +781,9 @@ impl<'a> Layouter<'a> {
         } else {
             row_gap
         };
-        let tol = tolerance(&style, avail);
+        let tol = tolerance(&style, || {
+            avail.unwrap_or_else(|| intrinsic_row_content_height(&style, cbw, rows_extent))
+        });
         let tracks = tl.tracks.clone();
         let mut placed: Vec<(f32, f32)> = vec![(0.0, 0.0); items.len()];
         let pl = place(&items, &tl.tracks, tol, col_gap, dir.track_reverse, dense, |i, s| {
@@ -924,7 +930,12 @@ impl<'a> Layouter<'a> {
             let available=if tl.inherited.as_ref().is_some_and(|axis|axis.definite) {None} else {avail_w};
             let widths=self.row_lane_widths(b,&tl,&items,row_gap,fixed_h,0.,available,MeasurePhase::Initial);
             self.size_row_lanes(b, &mut tl, &items, &widths, fixed_h, row_gap, 0.0, false);
-            let tol = tolerance(&style, fixed_h);
+            let tol = tolerance(&style, || {
+                fixed_h.unwrap_or_else(|| {
+                    let rows_extent = subgrid::positions(&tl, row_gap, None, style.align_content).1;
+                    intrinsic_row_content_height(&style, 0.0, rows_extent)
+                })
+            });
             let pl = place(&items, &tl.tracks, tol, col_gap, style.grid_lanes_direction.track_reverse, false, |i, _| widths[i] + items[i].edges.pb_h + items[i].edges.margin_sum(Axis::Row));
             out[k] = pl.range;
         }
