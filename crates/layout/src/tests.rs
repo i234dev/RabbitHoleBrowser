@@ -1664,6 +1664,20 @@ fn table_row_group_height_resolves_percentage_rows_before_distributing() {
 }
 
 #[test]
+fn table_row_group_percentage_cannot_exceed_table_allocation_by_itself() {
+    let html = "<table><tbody><tr><td><div></div></td></tr></tbody></table>";
+    for (cell_height, expected) in [(0, 100.0), (130, 130.0)] {
+        let css = format!(
+            "table {{ border-collapse: collapse; height: 100px }} tbody {{ height: 200% }} \
+             td {{ padding: 0 }} td div {{ height: {cell_height}px }}"
+        );
+        let fx = Fixture::new(html, &css);
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "tbody")[0].rect.h, expected);
+    }
+}
+
+#[test]
 fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
     let fx = Fixture::new(
         "<table><tbody><tr><td></td><td></td></tr><tr><td></td><td></td></tr></tbody></table>",
