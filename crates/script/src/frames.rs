@@ -7,7 +7,55 @@
 
 use crate::env::with_env;
 use crate::host::{arg, root_value, state};
-use rabbithole_js::{JsResult, Realm, Value};
+use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+pub(crate) type FrameProxyCache = Rc<RefCell<HashMap<u64, CachedFrameProxy>>>;
+
+pub(crate) struct CachedFrameProxy {
+    proxy: ObjectId,
+    lifetime: Weak<FrameProxyLifetime>,
+}
+
+/// A private object on the Proxy's target owns this token. The cache and
+/// its entries do not root either the Proxy or its backing realm.
+struct FrameProxyLifetime {
+    id: u64,
+    cache: Weak<RefCell<HashMap<u64, CachedFrameProxy>>>,
+}
+
+impl Drop for FrameProxyLifetime {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.upgrade() {
+            let mut cache = cache.borrow_mut();
+            if cache.get(&self.id).is_some_and(|entry| std::ptr::eq(entry.lifetime.as_ptr(), self)) {
+                cache.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
+    let proxy = state().borrow().frame_proxies.as_ref()?.borrow().get(&id)
+        .and_then(|entry| entry.lifetime.upgrade().map(|_| entry.proxy))?;
+    realm.heap.upgrade_weak(proxy)
+}
+
+fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId) {
+    let st = state();
+    let (cache, key) = {
+        let mut st = st.borrow_mut();
+        let key = PropertyKey::Symbol(st.frame_proxy_lifetime);
+        (st.frame_proxies.get_or_insert_with(Default::default).clone(), key)
+    };
+    let lifetime = Rc::new(FrameProxyLifetime { id, cache: Rc::downgrade(&cache) });
+    let marker = realm.new_object();
+    cache.borrow_mut().insert(id, CachedFrameProxy { proxy, lifetime: Rc::downgrade(&lifetime) });
+    realm.set_host_data(marker, Box::new(lifetime));
+    realm.define_property(target, key, Value::Object(marker), 0);
+}
 
 // A FrameId survives navigation, but transferred-port capabilities must not
 // reconnect to a new realm whose local bridge counter starts at zero.
@@ -233,6 +281,13 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     Ok(match what.as_str() {
         "self" => Value::Number(id as f64),
         "sharedEnabled" => Value::Bool(with_env(|env| env.shared_frame_agents())),
+        "cachedProxy" => cached_proxy(realm, id).unwrap_or(Value::Undefined),
+        "cacheProxy" => {
+            if let (Some(proxy), Some(target)) = (arg(args, 2).as_object(), arg(args, 3).as_object()) {
+                cache_proxy(realm, id, proxy, target);
+            }
+            Value::Undefined
+        }
         // The current global backing a same-agent WindowProxy.
         "shared" => match shared_realm(realm, id) {
             Some(index) => Value::Object(realm.realm_global(index)),

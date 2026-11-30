@@ -1383,6 +1383,18 @@ impl Heap {
         self.objects.get(id.0 as usize).and_then(|o| o.as_ref())
     }
 
+    /// Fetch a weakly cached object while it can still be recovered. The
+    /// caller must verify that the slot has not been reused first.
+    pub fn upgrade_weak(&mut self, id: ObjectId) -> Option<Value> {
+        self.try_get(id)?;
+        if self.phase == GcPhase::Sweeping && self.marks.get(id.0 as usize) == Some(&WHITE) {
+            return None;
+        }
+        let value = Value::Object(id);
+        self.shade_value(&value);
+        Some(value)
+    }
+
     /// Write barrier: while marking, an object about to change is scanned
     /// first if it was not yet (snapshot at the beginning: the references
     /// it held when the cycle started are kept). Callers that write into

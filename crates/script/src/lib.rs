@@ -412,6 +412,8 @@ impl ScriptHost {
             wrappers: HashMap::default(),
             child_lists: HashMap::default(),
             protos: HashMap::default(),
+            frame_proxies: None,
+            frame_proxy_lifetime: realm.new_private_symbol(rabbithole_js::JsStr::new("WindowProxy.lifetime")),
             parsed_selectors: HashMap::default(),
             url_links,
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
