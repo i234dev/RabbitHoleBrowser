@@ -382,3 +382,49 @@ fn observers_run_before_each_painted_frame() {
         assert_eq!(page.doc.text_content(label), format!("w{w}"));
     }
 }
+
+#[test]
+fn cssom_hit_queries_retarget_the_full_stack_across_shadow_and_top_layer() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <style>
+          body { height: 100vh }
+          #host, #under { position: absolute; inset: 0 auto auto 0; width: 100px; height: 60px }
+          #host { z-index: 1; font: 20px/24px sans-serif }
+          dialog { position: fixed; top: 100px; left: 120px; right: auto; bottom: auto; margin: 0 }
+        </style>
+        <div id=under></div><div id=host></div><dialog id=modal>Modal</dialog>
+    "#);
+    let result = eval(&e, &mut page, r#"
+        const host = document.getElementById('host');
+        const under = document.getElementById('under');
+        const root = host.attachShadow({mode: 'closed'});
+        root.innerHTML = '<slot>fallback text</slot>';
+        const slot = root.querySelector('slot');
+        const docHits = document.elementsFromPoint(5, 6);
+        const rootHits = root.elementsFromPoint(5, 6);
+        const fallback = document.elementFromPoint(5, 6) === host &&
+            root.elementFromPoint(5, 6) === slot &&
+            docHits[0] === host && docHits.indexOf(under) > 0 &&
+            rootHits[0] === slot && rootHits.indexOf(host) > 0 &&
+            docHits.at(-1) === document.documentElement &&
+            rootHits.at(-1) === document.documentElement;
+
+        host.innerHTML = '<span id=assigned>light text</span>';
+        const span = host.firstChild;
+        const detached = document.createElement('div').attachShadow({mode: 'open'});
+        const assigned = document.elementFromPoint(5, 6) === span &&
+            root.elementFromPoint(5, 6) === span &&
+            detached.elementsFromPoint(5, 6)[0] === span;
+        let argumentErrors = 0;
+        try { root.elementsFromPoint(1); } catch (e) { if (e instanceof TypeError) argumentErrors++; }
+        try { document.elementFromPoint(NaN, 1); } catch (e) { if (e instanceof TypeError) argumentErrors++; }
+        const viewport = root.elementFromPoint(-1, 4) === null &&
+            document.elementsFromPoint(1, -2).length === 0;
+        document.getElementById('modal').showModal();
+        const hitsInModal = document.elementsFromPoint(5, 6);
+        const modal = !hitsInModal.includes(host) && !hitsInModal.includes(under) && !hitsInModal.includes(span);
+        [fallback, assigned, viewport, argumentErrors === 2, modal].join(',')
+    "#);
+    assert_eq!(result, "true,true,true,true,true");
+}
