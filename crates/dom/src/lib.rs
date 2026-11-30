@@ -224,6 +224,8 @@ pub struct ShadowInfo {
     pub serializable: bool,
     pub declarative: bool,
     pub available_to_internals: bool,
+    /// Declarative roots marked to retain a null custom element registry.
+    pub keep_registry_null: bool,
 }
 
 /// DOM "valid element local name".
@@ -1655,6 +1657,7 @@ impl Document {
                         clonable: self.attr(t, "shadowrootclonable").is_some(),
                         serializable: self.attr(t, "shadowrootserializable").is_some(),
                         delegates_focus: self.attr(t, "shadowrootdelegatesfocus").is_some(),
+                        keep_registry_null: self.attr(t, "shadowrootcustomelementregistry").is_some(),
                     };
                     self.shadow_info.insert(r, info);
                     let reference = self.attr(t, "shadowrootreferencetarget").map(str::to_owned);

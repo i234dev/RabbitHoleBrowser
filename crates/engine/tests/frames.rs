@@ -1570,6 +1570,38 @@ fn same_origin_window_keeps_assigned_objects_and_nodes_with_their_identity() {
 }
 
 #[test]
+fn adopted_declarative_shadow_roots_use_the_owner_documents_global_registry() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, r#"
+        <template id=source>
+          <div id=global><template shadowrootmode=open shadowrootclonable></template></div>
+          <div id=keep-null><template shadowrootmode=open shadowrootclonable shadowrootcustomelementregistry></template></div>
+        </template>
+        <iframe srcdoc="<!doctype html><body>"></iframe>
+    "#);
+    let output = eval(&e, &mut page, r#"(() => {
+        const clone = document.querySelector('#source').content.cloneNode(true);
+        const frame = document.querySelector('iframe');
+        const destination = frame.contentDocument;
+        const registry = frame.contentWindow.customElements;
+        destination.body.appendChild(clone);
+        const root = destination.querySelector('#global').shadowRoot;
+        const nullRoot = destination.querySelector('#keep-null').shadowRoot;
+        const frameless = document.implementation.createHTMLDocument();
+        const unmapped = frameless.createElement('div').attachShadow({mode: 'open'});
+        return [
+            !!registry && registry !== customElements,
+            root.ownerDocument === destination,
+            root.customElementRegistry === registry,
+            nullRoot.customElementRegistry === null,
+            unmapped.customElementRegistry === null,
+        ].join(',');
+    })()"#);
+    assert_eq!(output, "true,true,true,true,true");
+}
+
+#[test]
 fn programmatic_focus_retargets_events_within_a_same_origin_frames_shadow_root() {
     let mut e = engine();
     e.shared_frame_agents = true;

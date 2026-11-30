@@ -730,6 +730,7 @@ fn e_attach_shadow(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         manual,
         clonable: dict_bool(realm, &init, "clonable")?.unwrap_or(false),
         serializable: dict_bool(realm, &init, "serializable")?.unwrap_or(false),
+        keep_registry_null: false,
     };
     let reference = dict_value(realm, &init, "referenceTarget")?;
     let reference = if reference.is_nullish() { None } else { Some(realm.to_rust_string(reference)?) };
@@ -973,6 +974,31 @@ fn sr_host(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let r = this_root(realm, &this)?;
     let h = with_doc(r.doc, |doc| doc.shadow_host(r.node));
     Ok(wrap_opt(realm, r.doc, h))
+}
+
+fn sr_custom_element_registry(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let root = this_root(realm, &this)?;
+    if shadow_info(root).is_some_and(|info| info.keep_registry_null) {
+        return Ok(Value::Null);
+    }
+
+    // Adoption changes the owner document without changing the wrapper's
+    // realm. Use the document's native registry, even if a page replaces
+    // the public window property.
+    let owner = if root.doc == 0 {
+        Some(state())
+    } else if let Some(frame) = frame_id_of(root.doc) {
+        crate::frames::shared_realm(realm, frame)
+            .and_then(|index| crate::agent::table(realm)?.entries.get(index as usize)?.as_ref())
+            .map(|entry| entry.state.clone())
+    } else {
+        AuxiliaryDocument::lookup(root.doc).or_else(|| FrameDocument::lookup(root.doc)?.retired())
+            .and_then(|document| crate::agent::table(realm)?.entries.iter().flatten()
+                .find(|entry| entry.retired.as_ref() == Some(&document))
+                .map(|entry| entry.state.clone()))
+    };
+    Ok(owner.and_then(|owner| owner.borrow().protos.get("__customElements").copied())
+        .map_or(Value::Null, Value::Object))
 }
 
 fn sr_delegates_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1294,6 +1320,7 @@ pub(crate) fn install(realm: &mut Realm) {
     for (name, g) in [
         ("mode", sr_mode as rabbithole_js::NativeFn),
         ("host", sr_host),
+        ("customElementRegistry", sr_custom_element_registry),
         ("delegatesFocus", sr_delegates_focus),
         ("slotAssignment", sr_slot_assignment),
         ("clonable", sr_clonable),
