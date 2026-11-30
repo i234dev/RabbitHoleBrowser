@@ -28,6 +28,28 @@ fn rgb(c: &Canvas, x: u32, y: u32) -> (u8, u8, u8) {
     (((p >> 16) & 0xff) as u8, ((p >> 8) & 0xff) as u8, (p & 0xff) as u8)
 }
 
+#[test]
+fn svg_attribute_composes_with_individual_transforms_but_css_transform_overrides_it() {
+    let mut e = engine(false);
+    let page = load(
+        &mut e,
+        r#"<!doctype html><style>body { margin: 0 } svg { display: block }</style>
+        <svg width="160" height="120">
+          <rect width="20" height="10" fill="lime" transform="scale(2)" style="translate: 30px 20px"/>
+          <rect y="60" width="12" height="12" fill="lime" transform="translate(40 0)" style="translate: 30px; transform: none"/>
+          <rect y="80" width="12" height="12" fill="lime" transform="translate(40 0)" style="transform: initial"/>
+        </svg>"#,
+    );
+    let mut canvas = Canvas::new(800, 600);
+    e.render(&page, &mut canvas, 0.0, 0.0);
+    assert_eq!(rgb(&canvas, 60, 30), (0, 255, 0));
+    assert_eq!(rgb(&canvas, 80, 50), (255, 255, 255));
+    assert_eq!(rgb(&canvas, 35, 65), (0, 255, 0));
+    assert_eq!(rgb(&canvas, 75, 65), (255, 255, 255));
+    assert_eq!(rgb(&canvas, 5, 85), (0, 255, 0));
+    assert_eq!(rgb(&canvas, 45, 85), (255, 255, 255));
+}
+
 /// Children laid out far outside the viewport inside a scaled-down
 /// container are painted where the transform puts them: culling used to
 /// compare their untransformed rects with the viewport (layout and

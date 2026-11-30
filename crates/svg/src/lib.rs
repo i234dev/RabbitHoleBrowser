@@ -16,7 +16,7 @@ mod text;
 mod units;
 
 pub use color::{named_color, parse_color, ColorSpec};
-pub use units::ViewBox;
+pub use units::{parse_transform as parse_transform_attribute, ViewBox};
 
 use parse::Built;
 use rabbithole_dom::{Document, NodeId};

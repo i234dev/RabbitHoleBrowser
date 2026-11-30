@@ -519,6 +519,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "transform" => {
             if let Some(ops) = parse_transform(comps, ctx) {
                 style.transform = ops;
+                style.transform_specified = true;
             }
         }
         "transform-origin" => {

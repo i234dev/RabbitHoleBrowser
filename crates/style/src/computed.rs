@@ -1867,6 +1867,8 @@ pub struct ComputedStyle {
     pub box_shadow: Vec<Shadow>,
     pub text_shadow: Vec<Shadow>,
     pub transform: Vec<TransformOp>,
+    /// A CSS declaration for `transform`, including `none`, overrides the SVG attribute.
+    pub transform_specified: bool,
     pub transform_origin: (Length, Length),
     /// Individual transforms and 3D properties (`None`: all initial).
     pub transform3d: Option<Box<Transform3dProps>>,
@@ -2282,6 +2284,7 @@ impl ComputedStyle {
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),
             transform: Vec::new(),
+            transform_specified: false,
             transform_origin: (Length::Percent(50.0), Length::Percent(50.0)),
             transform3d: None,
             outline_width: 3.0,
