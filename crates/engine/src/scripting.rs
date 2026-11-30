@@ -146,12 +146,12 @@ impl LocalStorage {
         ls
     }
 
-    pub fn save(&mut self) {
+    pub fn save(&mut self) -> std::io::Result<()> {
         use std::io::Write;
 
-        let Some(path) = &self.path else { return };
+        let Some(path) = &self.path else { return Ok(()) };
         if !self.dirty {
-            return;
+            return Ok(());
         }
         let mut out = String::new();
         for (o, m) in &self.data {
@@ -159,9 +159,9 @@ impl LocalStorage {
                 out.push_str(&format!("{}\t{}\t{}\n", o, escape(k), escape(v)));
             }
         }
-        if rabbithole_net::storage_io::atomic_write(path, |file| file.write_all(out.as_bytes())).is_ok() {
-            self.dirty = false;
-        }
+        rabbithole_net::storage_io::atomic_write(path, |file| file.write_all(out.as_bytes()))?;
+        self.dirty = false;
+        Ok(())
     }
 
     pub fn get(&self, origin: &str, key: &str) -> Option<String> {
@@ -1699,7 +1699,7 @@ impl Engine {
         out.dialogs = std::mem::take(&mut page.script.dialogs);
         out.scroll_to = page.requested_scroll.take();
         if let Ok(mut ls) = self.local_storage.lock() {
-            ls.save();
+            let _ = ls.save();
         }
         out
     }

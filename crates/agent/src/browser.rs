@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rabbithole_engine::dom::{Document, DocumentWeak, NodeId};
 use rabbithole_engine::net::{CookieJar, HeaderProfile, NetLog, Request, Url};
+use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry, ServiceWorkerRegistry};
 use rabbithole_engine::scripting::ScriptOutcome;
 use rabbithole_engine::style::{Display, Visibility};
 use rabbithole_engine::{DialogPolicy, Engine, Loaded, LocalStorage, Modifiers, Page, Viewport};
@@ -23,7 +24,7 @@ use crate::wait::{self, Settled};
 /// Startup configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Persistent profile of the default context (cookies, localStorage);
+    /// Persistent profile of the default context (cookies and web storage);
     /// `None` = in-memory only.
     pub profile_dir: Option<PathBuf>,
     /// Identify as RabbitHoleBot and respect robots.txt (opt-in; default
@@ -81,6 +82,8 @@ pub struct Context {
     pub name: String,
     pub cookies: Arc<Mutex<CookieJar>>,
     storage: Arc<Mutex<LocalStorage>>,
+    indexed_db: IndexedDbRegistry,
+    service_workers: ServiceWorkerRegistry,
     dir: PathBuf,
     persistent: bool,
 }
@@ -89,11 +92,26 @@ impl Context {
     fn new(name: &str, dir: PathBuf, persistent: bool) -> Context {
         let _ = std::fs::create_dir_all(&dir);
         let jar = if persistent { CookieJar::load(&dir.join("cookies.txt")).unwrap_or_default() } else { CookieJar::new() };
-        if !persistent {
-            let _ = std::fs::remove_file(dir.join("localstorage.txt"));
+        let service_workers = ServiceWorkerRegistry::default();
+        let (storage, indexed_db) = if persistent {
+            let indexed_db = IndexedDbRegistry::open(dir.join("indexed-db")).unwrap_or_else(|error| {
+                eprintln!("RabbitHole IndexedDB context storage: {error}");
+                IndexedDbRegistry::default()
+            });
+            let cache = CacheStorage::open(dir.join("cache-storage.bin"));
+            if let Err(error) = cache.and_then(|cache| {
+                service_workers.configure_cache_storage(cache).map_err(std::io::Error::other)
+            }) {
+                eprintln!("RabbitHole Cache Storage context: {error}");
+            }
+            (LocalStorage::load(dir.join("localstorage.txt")), indexed_db)
+        } else {
+            (LocalStorage::default(), IndexedDbRegistry::default())
+        };
+        Context {
+            name: name.to_string(), cookies: Arc::new(Mutex::new(jar)), storage: Arc::new(Mutex::new(storage)),
+            indexed_db, service_workers, dir, persistent,
         }
-        let storage = Arc::new(Mutex::new(LocalStorage::load(dir.join("localstorage.txt"))));
-        Context { name: name.to_string(), cookies: Arc::new(Mutex::new(jar)), storage, dir, persistent }
     }
 
     fn save_cookies(&self) {
@@ -277,6 +295,8 @@ impl Agent {
             return;
         }
         self.engine.share_local_storage(self.contexts[ci].storage.clone());
+        self.engine.indexed_db = self.contexts[ci].indexed_db.clone();
+        self.engine.service_workers = self.contexts[ci].service_workers.clone();
         self.engine.loader.fetcher.cookies = Some(self.contexts[ci].cookies.clone());
         self.current_ctx = ci;
     }
@@ -1242,7 +1262,7 @@ impl Agent {
         let ci = self.active.map(|t| self.tabs[t].ctx).unwrap_or(0);
         self.activate_ctx(ci);
         if let Ok(mut ls) = self.contexts[ci].storage.lock() {
-            ls.save();
+            let _ = ls.save();
         }
         let jar = self.contexts[ci].cookies.lock().map_err(|_| "cookie jar poisoned")?.to_netscape_with_session();
         std::fs::write(dir.join("cookies.txt"), jar).map_err(|e| e.to_string())?;
