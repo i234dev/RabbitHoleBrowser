@@ -8824,10 +8824,10 @@ commands.insertparagraph = {
             appendPlaceholderBreak(newContainer);
         }
 
-        // RabbitHole: the split may leave whitespace at the end of container
-        // and at the start of new container, where it must not collapse.
-        canonicalizeWhitespace(container, getNodeLength(container));
-        canonicalizeWhitespace(newContainer, 0);
+        // The whitespace was canonicalized before splitting. A visible
+        // space that became a line edge now needs protection, not deletion.
+        canonicalizeWhitespace(container, getNodeLength(container), false);
+        canonicalizeWhitespace(newContainer, 0, false);
 
         // "Call collapse(new container, 0) on the context object's Selection."
         getSelection().collapse(newContainer, 0);
