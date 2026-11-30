@@ -619,6 +619,7 @@ struct ShareKey {
     vars: usize,
     root_fs: u32,
     is_root: bool,
+    in_top_layer: bool,
     slot: Option<PseudoElement>,
     presentational: usize,
     style_attr: usize,
@@ -842,6 +843,7 @@ pub(crate) fn compute_element<'a>(
         vars: Rc::as_ptr(parent_vars) as usize,
         root_fs: root_font_size.to_bits(),
         is_root,
+        in_top_layer: doc.top_layer.contains(&node),
         slot,
         presentational: Rc::as_ptr(&presentational) as usize,
         style_attr: Rc::as_ptr(&style_attr) as usize,
@@ -1573,6 +1575,17 @@ fn apply_declarations(
     // when inherited).
     if let Some(n) = style.line_height_number {
         style.line_height = Some((n * style.font_size).max(0.0));
+    }
+
+    // Top-layer elements generate a positioned box even if their authored
+    // display does not generate a box or their position is in-flow.
+    if !pseudo && doc.top_layer.contains(&node) {
+        if !matches!(style.position, Position::Absolute | Position::Fixed) {
+            style.position = Position::Absolute;
+        }
+        if style.display == Display::Contents {
+            style.display = Display::Block;
+        }
     }
 
     // Blockification (CSS Display §2.7): the root, out-of-flow and floated

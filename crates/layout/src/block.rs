@@ -2209,9 +2209,18 @@ impl<'a> Layouter<'a> {
 
     fn layout_absolute(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>) {
         let fixed_cb = std::mem::take(&mut self.fixed_cb);
-        self.layout_absolute_in(c, cb, static_right, static_rect, fixed_cb);
+        // A top-layer box is positioned as a sibling of the document root.
+        let top_layer = c.pseudo.is_none() && c.abs_node().is_some_and(|n| self.ctx.doc.top_layer.contains(&n));
+        let cb = if top_layer {
+            c.static_pos = (0.0, 0.0);
+            c.static_align = None;
+            Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height)
+        } else {
+            cb
+        };
+        self.layout_absolute_in(c, cb, static_right && !top_layer, static_rect, fixed_cb && !top_layer);
         self.fixed_cb = fixed_cb;
-        if fixed_cb && c.style.position == Position::Fixed {
+        if fixed_cb && !top_layer && c.style.position == Position::Fixed {
             // Positioned against a transformed ancestor, not the viewport.
             c.fixed = false;
         }
@@ -2223,14 +2232,6 @@ impl<'a> Layouter<'a> {
         } else {
             cb
         };
-        // A box in the top layer is laid out as a child of the initial
-        // containing block: its static position is the ICB's origin.
-        let mut static_right = static_right;
-        if !self.ctx.doc.top_layer.is_empty() && c.abs_node().is_some_and(|n| self.ctx.doc.top_layer.contains(&n)) {
-            c.static_pos = (0.0, 0.0);
-            c.static_align = None;
-            static_right = false;
-        }
         let style = c.style.clone();
         let anchored = if self.anchor_areas.is_empty() { None } else {
             c.abs_node().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
