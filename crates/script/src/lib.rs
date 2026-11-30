@@ -575,6 +575,7 @@ impl ScriptHost {
         // epoch the new document can reach again) would be served.
         st.child_lists.retain(|k, _| k.doc != doc);
         st.ce_upgraded.retain(|k| k.doc != doc);
+        st.shadow.instances.retain(|k, _| k.doc != doc);
         st.ce_failed.retain(|k| k.doc != doc);
         st.shadow.slot_cache.retain(|k, _| k.doc != doc);
         st.shadow.manual.retain(|slot, nodes| {

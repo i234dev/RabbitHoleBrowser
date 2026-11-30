@@ -266,9 +266,16 @@ fn pump(realm: &mut Realm, d: u32, ap: &Shared) {
             break;
         }
         let before = with_doc(d, |doc| doc.node_count());
-        let status = with_doc(d, |doc| ap.borrow_mut().parser.run(doc));
-        after_parse_slice(realm, d, before, true);
+        let should_construct: Option<fn(&Document, NodeId) -> bool> =
+            (d == 0 && crate::shadow::any_definitions()).then_some(crate::shadow::parser_constructs_element);
+        let status = with_doc(d, |doc| ap.borrow_mut().parser.run_until_custom_element(doc, should_construct));
+        let after = with_doc(d, |doc| doc.node_count());
+        if let ParseStatus::CustomElement(node) = status {
+            crate::shadow::parser_construct_element(realm, node);
+        }
+        after_parse_slice(realm, d, before, after);
         match status {
+            ParseStatus::CustomElement(_) => crate::shadow::drain_ce_reactions(realm),
             ParseStatus::NeedInput => break,
             ParseStatus::Script(node) => {
                 if ap.borrow().kind == ParserKind::Snapshot {
@@ -360,11 +367,8 @@ fn classify(d: u32, node: NodeId) -> ScriptKind {
 
 /// Nodes the parser created in the last slice: custom element reactions
 /// and mutation records for the ones it inserted under existing nodes.
-/// `sync_custom`: a document.write parser, which creates custom elements
-/// synchronously (streams sanitize first and upgrade afterwards).
-fn after_parse_slice(realm: &mut Realm, d: u32, before: usize, sync_custom: bool) {
+fn after_parse_slice(realm: &mut Realm, d: u32, before: usize, after: usize) {
     let groups: Vec<(NodeId, Vec<NodeId>)> = with_doc(d, |doc| {
-        let after = doc.node_count();
         let mut groups: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
         for n in before..after {
             if matches!(doc.node(n).data, NodeData::Document) {
@@ -390,10 +394,6 @@ fn after_parse_slice(realm: &mut Realm, d: u32, before: usize, sync_custom: bool
     }
     if d == 0 {
         mark_dirty();
-    }
-    if d == 0 && sync_custom {
-        let after = with_doc(d, |doc| doc.node_count());
-        crate::shadow::parser_created_elements(realm, (before..after).collect());
     }
 }
 
@@ -719,7 +719,8 @@ fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>)
             let mut s = s.borrow_mut();
             with_doc(d, |doc| s.parser.run(doc))
         };
-        after_parse_slice(realm, d, before_slice, false);
+        let after_slice = with_doc(d, |doc| doc.node_count());
+        after_parse_slice(realm, d, before_slice, after_slice);
         match status {
             ParseStatus::Script(node) => {
                 let connected = with_doc(d, |doc| doc.is_connected(node));

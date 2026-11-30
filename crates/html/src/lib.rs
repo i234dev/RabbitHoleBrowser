@@ -194,6 +194,9 @@ pub enum ParseStatus {
     /// A `<script>` end tag was processed: run the script element, then
     /// call [`Parser::run`] again.
     Script(NodeId),
+    /// A newly inserted element whose script constructor must run before
+    /// another token is consumed. The caller supplies the registry lookup.
+    CustomElement(NodeId),
     /// The end of the stream was reached: parsing is complete.
     Finished,
 }
@@ -320,6 +323,10 @@ impl Parser {
     /// Run the tokenizer and tree builder on `doc` until the available
     /// input is consumed, a script must run, or the stream ends.
     pub fn run(&mut self, doc: &mut Document) -> ParseStatus {
+        self.run_until_custom_element(doc, None)
+    }
+
+    pub fn run_until_custom_element(&mut self, doc: &mut Document, should_construct: Option<fn(&Document, NodeId) -> bool>) -> ParseStatus {
         if self.finished {
             return ParseStatus::Finished;
         }
@@ -332,7 +339,7 @@ impl Parser {
             }
             self.tb.reset_insertion_mode();
         }
-        let status = self.tb.run_tokens(&mut self.tk);
+        let status = self.tb.run_tokens_until_custom_element(&mut self.tk, should_construct);
         if status == ParseStatus::Finished && self.merge_following_text {
             self.tb.merge_following_text();
         }
@@ -540,6 +547,10 @@ impl TreeBuilder {
     }
 
     fn run_tokens(&mut self, tk: &mut Tokenizer) -> ParseStatus {
+        self.run_tokens_until_custom_element(tk, None)
+    }
+
+    fn run_tokens_until_custom_element(&mut self, tk: &mut Tokenizer, should_construct: Option<fn(&Document, NodeId) -> bool>) -> ParseStatus {
         loop {
             tk.allow_cdata = self.adjusted_current().map(|n| !self.is_ns(n, Namespace::Html)).unwrap_or(false);
             let tok = tk.next_token();
@@ -564,9 +575,15 @@ impl TreeBuilder {
                 }
                 Token::EndTag { name } => self.dispatch(Tok::End(name)),
                 Token::StartTag { name, attrs, self_closing } => {
+                    let before = self.doc.node_count();
                     self.dispatch(Tok::Start(Tag { name, attrs, self_closing }));
                     if let Some(s) = self.switch_to.take() {
                         tk.set_state(s);
+                    }
+                    if let Some(matches) = should_construct {
+                        if let Some(node) = (before..self.doc.node_count()).find(|&node| matches(&self.doc, node)) {
+                            return ParseStatus::CustomElement(node);
+                        }
                     }
                 }
                 Token::Text(mut t) => {

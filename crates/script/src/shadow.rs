@@ -48,6 +48,9 @@ pub struct CeDefinition {
 pub struct ShadowState {
     pub ce_queue: Vec<CeReaction>,
     pub definitions: HashMap<String, std::rc::Rc<CeDefinition>>,
+    /// Definition of each constructed element, independent of later `is`
+    /// attribute changes and of the document it moves to.
+    pub instances: HashMap<NodeRef, std::rc::Rc<CeDefinition>>,
     pub waiters: HashMap<String, Vec<Value>>,
     /// Last known assigned nodes per slot (for `slotchange`).
     pub slot_cache: HashMap<NodeRef, Vec<NodeId>>,
@@ -85,14 +88,18 @@ pub(crate) fn shadow_info(root: NodeRef) -> Option<ShadowInfo> {
 /// The definition that applies to element `n` (autonomous by tag, or a
 /// customized built-in through `is`).
 pub(crate) fn definition_for(n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
-    // (Only HTML elements are custom elements.)
-    let (tag, is) = with_doc(n.doc, |doc| match doc.element(n.node) {
-        Some(e) if e.ns == rabbithole_dom::Namespace::Html => (Some(e.tag.clone()), doc.attr(n.node, "is").map(|t| t.to_ascii_lowercase())),
-        _ => (None, None),
-    });
-    let tag = tag?;
+    if let Some(def) = sstate(|s| s.instances.get(&n).cloned()) {
+        return Some(def);
+    }
+    with_doc(n.doc, |doc| definition_at(doc, n.node))
+}
+
+fn definition_at(doc: &Document, n: NodeId) -> Option<std::rc::Rc<CeDefinition>> {
+    let element = doc.element(n).filter(|el| el.ns == rabbithole_dom::Namespace::Html)?;
+    let tag = &element.tag;
+    let is = doc.attr(n, "is").map(str::to_ascii_lowercase);
     sstate(|s| {
-        if let Some(d) = s.definitions.get(&tag) {
+        if let Some(d) = s.definitions.get(tag) {
             if d.extends.is_none() {
                 return Some(d.clone());
             }
@@ -108,8 +115,12 @@ pub(crate) fn definition_for(n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
     })
 }
 
-fn any_definitions() -> bool {
+pub(crate) fn any_definitions() -> bool {
     sstate(|s| !s.definitions.is_empty())
+}
+
+pub(crate) fn parser_constructs_element(doc: &Document, n: NodeId) -> bool {
+    doc.is_connected(n) && definition_at(doc, n).is_some()
 }
 
 /// Connected to its document (the main one, a frame's, or one created by
@@ -295,35 +306,36 @@ pub(crate) fn queue_adopted(moves: &[(NodeRef, NodeRef)]) {
     }
 }
 
-/// Custom elements a script-created parser (`document.write`) just made:
-/// the parser creates them synchronously, before their children arrive
-/// (HTML "create an element for the token"), so each is constructed and
-/// connected in tree order with its parsed children set aside meanwhile.
-pub(crate) fn parser_created_elements(realm: &mut Realm, nodes: Vec<NodeId>) {
-    if !any_definitions() {
-        return;
-    }
-    let customs: Vec<NodeRef> = nodes.into_iter().map(NodeRef::main).filter(|&n| definition_for(n).is_some() && is_connected(n)).collect();
-    for n in customs {
-        let Some(def) = definition_for(n) else { continue };
-        sstate(|s| s.ce_queue.retain(|r| !matches!(r, CeReaction::Connected(m) | CeReaction::Upgrade(m) if *m == n)));
-        let kids: Vec<NodeId> = with_doc(0, |doc| {
-            let kids: Vec<NodeId> = doc.children(n.node).collect();
-            for &k in &kids {
-                doc.detach(k);
-            }
-            kids
-        });
-        let el = crate::host::upgrade_custom_element(realm, n, &def, true);
-        let live_node = node_of(realm, &el).unwrap_or(n);
-        if state().borrow().ce_upgraded.contains(&live_node) && is_connected(live_node) {
-            call_callback(realm, &el, "connectedCallback", &[]);
+/// Construct the element whose start tag just paused a script-created
+/// parser. The provisional token node has not been reported to observers.
+/// The constructor sees the preceding tree, before this element, its
+/// attributes, or its following content enter it.
+pub(crate) fn parser_construct_element(realm: &mut Realm, node: NodeId) {
+    let n = NodeRef::main(node);
+    let Some(def) = definition_for(n) else { return };
+    let (parent, before, attributes) = with_doc(0, |doc| {
+        let parent = doc.parent(node);
+        let before = doc.next_sibling(node);
+        let attributes = doc.element(node).expect("parser custom element").attrs.clone();
+        doc.detach(node);
+        for (name, _) in &attributes {
+            doc.set_attr(node, name, None);
         }
+        (parent, before, attributes)
+    });
+    state().borrow_mut().throw_on_dynamic_markup += 1;
+    let el = crate::host::upgrade_custom_element(realm, n, &def, true);
+    let live_node = node_of(realm, &el).unwrap_or(n);
+    for (name, value) in attributes {
+        crate::element::set_attribute(realm, live_node, &name, Some(&value));
+    }
+    drain_ce_reactions(realm);
+    state().borrow_mut().throw_on_dynamic_markup -= 1;
+    if let Some(parent) = parent.filter(|_| live_node == n) {
         with_doc(0, |doc| {
-            for k in kids {
-                if doc.parent(k).is_none() {
-                    doc.append_child(n.node, k);
-                }
+            if doc.parent(node).is_none() {
+                let before = before.filter(|&sibling| doc.parent(sibling) == Some(parent));
+                doc.insert_before(parent, node, before);
             }
         });
     }
