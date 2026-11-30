@@ -3466,13 +3466,11 @@ pub(crate) fn install(realm: &mut Realm) {
 /// document borrow, because beforetoggle can synchronously modify the DOM.
 fn dismiss_popovers_for_dialog(realm: &mut Realm, dialog: NodeRef) {
     let popovers: Vec<_> = with_doc(dialog.doc, |doc| {
-        doc.light_dismiss_popovers().rev().take_while(|&popover| {
-            !std::iter::successors(doc.flat_parent(dialog.node), |&n| doc.flat_parent(n)).any(|n| n == popover)
-        }).collect()
+        doc.popovers_to_dismiss(doc.topmost_popover_ancestor(dialog.node, None)).collect()
     });
     for node in popovers {
         if with_doc(dialog.doc, |doc| doc.popover_open(node)) {
-            crate::events::popover_action(realm, NodeRef { doc: dialog.doc, node }, true);
+            crate::events::popover_action(realm, NodeRef { doc: dialog.doc, node }, true, false);
         }
     }
 }
@@ -3836,10 +3834,11 @@ pub(crate) fn popover_state(realm: &mut Realm, _: Value, args: &[Value]) -> JsRe
     if let Some(value) = args.get(1) {
         let open = realm.to_boolean(value);
         let source = args.get(2).and_then(|v| node_of(realm, v)).filter(|s| s.doc == n.doc).map(|s| s.node);
+        let ancestor = args.get(3).and_then(|v| node_of(realm, v)).filter(|s| s.doc == n.doc).map(|s| s.node);
         with_doc(n.doc, |doc| {
             if !open || doc.is_connected(n.node) && !doc.is_modal(n.node)
                 && doc.element(n.node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html && el.attr("popover").is_some()) {
-                doc.set_popover_open_from(n.node, open, source);
+                doc.set_popover_open_with_ancestor(n.node, open, source, ancestor);
             }
         });
         if n.doc == 0 { mark_dirty(); }
@@ -3849,9 +3848,28 @@ pub(crate) fn popover_state(realm: &mut Realm, _: Value, args: &[Value]) -> JsRe
 
 pub(crate) fn open_popovers(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &arg(args, 0), "popover")?;
-    let nodes: Vec<_> = with_doc(n.doc, |doc| doc.top_layer.iter().copied().filter(|&id| doc.popover_open(id)).collect());
+    let mode = arg_str(realm, args, 1)?;
+    let nodes: Vec<_> = with_doc(n.doc, |doc| doc.popover_stack(&mode).collect());
     let values = nodes.into_iter().map(|node| wrap(realm, NodeRef { doc: n.doc, node })).collect();
     Ok(realm.new_array_value(values))
+}
+
+pub(crate) fn popover_open_mode(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "popover")?;
+    Ok(with_doc(n.doc, |doc| doc.popover_open_mode(n.node)).map(Value::str).unwrap_or(Value::Null))
+}
+
+pub(crate) fn popover_ancestor(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "popover")?;
+    let source = args.get(1).and_then(|v| node_of(realm, v)).filter(|s| s.doc == n.doc).map(|s| s.node);
+    let ancestor = with_doc(n.doc, |doc| doc.topmost_popover_ancestor(n.node, source));
+    Ok(ancestor.map(|node| wrap(realm, NodeRef { doc: n.doc, node })).unwrap_or(Value::Null))
+}
+
+pub(crate) fn popover_hint_parent(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "popover")?;
+    let parent = with_doc(n.doc, |doc| doc.popover_hint_parent());
+    Ok(parent.map(|node| wrap(realm, NodeRef { doc: n.doc, node })).unwrap_or(Value::Null))
 }
 
 /// `__rhNative.attrNamespace(element, storedName)`: the attribute's

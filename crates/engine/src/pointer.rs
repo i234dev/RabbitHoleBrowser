@@ -444,11 +444,11 @@ impl Engine {
         (prevented, out)
     }
 
-    fn popover_action(&self, page: &mut Page, node: NodeId, dismiss: bool) -> ScriptOutcome {
+    fn popover_action(&self, page: &mut Page, node: NodeId, dismiss: bool, restore_focus: bool) -> ScriptOutcome {
         if let Some(mut host) = page.script.host.take() {
             let mut env = EngineEnv { engine: self, page };
             host.realm().begin_task();
-            host.popover_action(&mut env, node, dismiss);
+            host.popover_action(&mut env, node, dismiss, restore_focus);
             host.run_jobs(&mut env);
             host.realm().set_deadline(None);
             page.script.host = Some(host);
@@ -473,7 +473,7 @@ impl Engine {
         }
         let (target, _) = target?;
         if page.doc.popover_open(target) {
-            return Some(self.popover_action(page, target, true));
+            return Some(self.popover_action(page, target, true, true));
         }
         if page.doc.dialog_closed_by(target) == "none" {
             return Some(ScriptOutcome::default());
@@ -591,10 +591,10 @@ impl Engine {
         if let Some(t) = target {
             if button == BUTTON_PRIMARY && down.is_some_and(|(_, pressed)| pressed == button) && !page.doc.top_layer.is_empty() &&
                 page.doc.related_open_popover(t) == press_popover {
-                let dismiss: Vec<_> = page.doc.light_dismiss_popovers().rev().take_while(|&p| Some(p) != press_popover).collect();
+                let dismiss: Vec<_> = page.doc.popovers_to_dismiss(press_popover).collect();
                 for p in dismiss {
                     if !document.is_for(&page.doc) { break; }
-                    if page.doc.popover_open(p) { out.merge(self.popover_action(page, p, true)); }
+                    if page.doc.popover_open(p) { out.merge(self.popover_action(page, p, true, false)); }
                 }
                 if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
                     return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
@@ -836,7 +836,7 @@ impl Engine {
         let tag = page.doc.tag(a).unwrap_or("").to_string();
         if page.doc.attr(a, "popovertarget").is_some() && page.doc.attr(a, "disabled").is_none()
             && (kind == ControlKind::Button || matches!(kind, ControlKind::Reset | ControlKind::Submit) && page.form_of(a).is_none()) {
-            out.merge(self.popover_action(page, a, false));
+            out.merge(self.popover_action(page, a, false, true));
             return (ClickAction::Changed, out);
         }
         let action = match tag.as_str() {

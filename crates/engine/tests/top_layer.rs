@@ -222,6 +222,41 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn popover_hint_branch_preserves_only_the_related_auto_stack() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><style>
+            [popover] { inset:auto; top:20px; width:70px; height:45px }
+            #outer { left:20px } #inner { left:140px }
+            #hint { left:260px } #child { left:380px }
+        </style>
+        <div id=outer popover>Outer</div><div id=inner popover>Inner</div>
+        <div id=hint popover=hint>Hint</div><div id=child popover>Child</div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        var outer = document.getElementById('outer'), inner = document.getElementById('inner');
+        var hint = document.getElementById('hint'), child = document.getElementById('child');
+        var visible = () => [...document.querySelectorAll(':popover-open')].map(e => e.id).join(',');
+        outer.showPopover();
+        inner.showPopover({source: outer});
+        hint.showPopover({source: outer});
+        child.showPopover({source: hint});
+        visible() + '|' + child.popover;
+    "#), "outer,inner,hint,child|auto");
+    render(&engine, &mut page);
+    engine.click_at(&mut page, 395.0, 35.0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "visible()"), "outer,hint,child");
+    assert_eq!(eval(&engine, &mut page, r#"
+        var log = [];
+        for (const p of [outer,hint,child]) p.onbeforetoggle = () => log.push(p.id);
+        outer.hidePopover();
+        visible() + '|' + log.join(',');
+    "#), "|child,hint,outer");
+}
+
+#[test]
 fn outside_pointer_release_dismisses_a_popover_before_listeners_even_if_press_was_cancelled() {
     let mut e = engine();
     let mut page = e.load_html(
