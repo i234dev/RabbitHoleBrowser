@@ -2990,6 +2990,9 @@ pub(crate) struct XhrData {
     pub response_url: String,
     pub ready_state: u8,
     pub sent: bool,
+    /// A body-bearing send is in its initial loadstart dispatch, before
+    /// the request or any upload progress has been handed to the network.
+    upload_before_dispatch: bool,
     window_realm: Option<u16>,
     generation: u64,
     sent_at: std::time::Instant,
@@ -3027,6 +3030,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             response_url: String::new(),
             ready_state: 0,
             sent: false,
+            upload_before_dispatch: false,
             window_realm,
             generation: 0,
             sent_at: std::time::Instant::now(),
@@ -3095,6 +3099,7 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         d.is_async = is_async;
         d.headers.clear();
         d.sent = false;
+        d.upload_before_dispatch = false;
         d.ready_state = 1;
         changed
     };
@@ -3174,7 +3179,18 @@ fn xhr_end(realm: &mut Realm, o: ObjectId, generation: u64, event: &str, loaded:
     let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
     xhr.ready_state = 4;
     xhr.sent = false;
+    let early_upload_abort = std::mem::take(&mut xhr.upload_before_dispatch) && event == "abort";
     fire_xhr_event(realm, o, "readystatechange");
+    if early_upload_abort && xhr_generation(realm, o, generation) {
+        let upload = realm.obj(o).props.get(&PropertyKey::str("upload")).and_then(|property| property.value.as_object());
+        if let Some(upload) = upload {
+            realm.native_root(Value::Object(upload));
+            fire_xhr_progress(realm, upload, "abort", 0, None);
+            if xhr_generation(realm, o, generation) {
+                fire_xhr_progress(realm, upload, "loadend", 0, None);
+            }
+        }
+    }
     if xhr_generation(realm, o, generation) {
         fire_xhr_progress(realm, o, event, loaded, total);
     }
@@ -3284,6 +3300,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             }
         }
         d.sent = true;
+        d.upload_before_dispatch = d.is_async && body.is_some();
         d.sent_at = started;
         (d.is_async, d.generation)
     };
@@ -3293,6 +3310,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         if !xhr_generation(realm, o, generation) {
             return Ok(Value::Undefined);
         }
+        realm.host_data_mut::<XhrData>(o).unwrap().upload_before_dispatch = false;
         if let Ok(request) = &request {
             let background = with_env(|env| {
                 env.fetch_background_xhr(request.clone()).map(FetchReceiver::Xhr)
