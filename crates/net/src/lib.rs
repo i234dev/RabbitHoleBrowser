@@ -16,6 +16,7 @@ pub mod charset;
 pub mod encoding;
 pub mod cookies;
 pub mod cache;
+pub mod storage_io;
 pub mod client;
 pub mod cors;
 pub mod mime;

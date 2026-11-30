@@ -147,6 +147,8 @@ impl LocalStorage {
     }
 
     pub fn save(&mut self) {
+        use std::io::Write;
+
         let Some(path) = &self.path else { return };
         if !self.dirty {
             return;
@@ -157,11 +159,9 @@ impl LocalStorage {
                 out.push_str(&format!("{}\t{}\t{}\n", o, escape(k), escape(v)));
             }
         }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        if rabbithole_net::storage_io::atomic_write(path, |file| file.write_all(out.as_bytes())).is_ok() {
+            self.dirty = false;
         }
-        let _ = std::fs::write(path, out);
-        self.dirty = false;
     }
 
     pub fn get(&self, origin: &str, key: &str) -> Option<String> {
