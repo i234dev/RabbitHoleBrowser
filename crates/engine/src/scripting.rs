@@ -653,6 +653,9 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.navigate(url, true);
     }
+    fn history_url_changed(&mut self, url: &str) {
+        self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
+    }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
         let request = self.page.submit_request(form, submitter, &|_| Vec::new());
         self.navigate_form_request(form, submitter, request);
