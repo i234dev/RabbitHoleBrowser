@@ -16,14 +16,7 @@ pub struct ChosenFile {
 /// Nearest ancestor `<form>` of a control (or the form referenced by its
 /// `form` attribute).
 pub fn form_of(doc: &Document, node: NodeId) -> Option<NodeId> {
-    if let Some(id) = doc.attr(node, "form") {
-        if let Some(f) = doc.element_by_id(id) {
-            if doc.is_element(f, "form") {
-                return Some(f);
-            }
-        }
-    }
-    doc.ancestor_or_self(node, |n| doc.is_element(n, "form"))
+    doc.form_owner(node)
 }
 
 /// Is this element a form control whose value is submitted?
@@ -114,19 +107,7 @@ pub fn form_data_set(
 ) -> (Vec<(String, String)>, Vec<(String, String, String, Vec<u8>)>) {
     let mut fields: Vec<(String, String)> = Vec::new();
     let mut file_parts = Vec::new();
-    let form_id = doc.attr(form, "id").map(|s| s.to_string());
-
-    // Controls are descendants of the form, plus any element whose `form`
-    // attribute points at it.
-    let mut controls: Vec<NodeId> = doc.descendants(form).filter(|&n| is_control(doc, n)).collect();
-    if let Some(id) = &form_id {
-        for n in doc.descendants(Document::ROOT) {
-            if is_control(doc, n) && doc.attr(n, "form") == Some(id.as_str()) && !controls.contains(&n) {
-                controls.push(n);
-            }
-        }
-    }
-    for n in controls {
+    for n in doc.form_controls(form).filter(|&n| is_control(doc, n)) {
         if is_disabled(doc, n) {
             continue;
         }
@@ -339,7 +320,7 @@ impl Page {
     /// and checkedness are dropped, so the `value` / `checked` attributes
     /// (the defaults) apply again.
     pub fn reset_form(&mut self, form: NodeId) {
-        let controls: Vec<NodeId> = self.doc.descendants(form).filter(|&n| is_control(&self.doc, n)).collect();
+        let controls: Vec<NodeId> = self.doc.form_controls(form).filter(|&n| is_control(&self.doc, n)).collect();
         for n in controls {
             match control_kind(&self.doc, n) {
                 ControlKind::Text | ControlKind::Password | ControlKind::Other | ControlKind::TextArea => self.doc.set_control_value(n, None),
