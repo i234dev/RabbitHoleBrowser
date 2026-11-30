@@ -312,6 +312,10 @@ pub struct Document {
     pub template_contents: HashMap<NodeId, NodeId>,
     /// Attachment options belong to the root for its entire lifetime.
     pub shadow_info: HashMap<NodeId, ShadowInfo>,
+    /// The same-document portion of each slot's ordered manual assignment.
+    manual_slot_nodes: HashMap<NodeId, Vec<NodeId>>,
+    /// The inverse of `manual_slot_nodes` for flat-tree parent lookups.
+    manual_slot_for: HashMap<NodeId, NodeId>,
     /// Text nodes that are CDATA sections (`CDATASection`).
     pub cdata: std::collections::HashSet<NodeId>,
     /// Comment nodes that are processing instructions, with their target
@@ -447,6 +451,8 @@ impl Document {
             defined_custom: std::collections::HashSet::new(),
             template_contents: HashMap::new(),
             shadow_info: HashMap::new(),
+            manual_slot_nodes: HashMap::new(),
+            manual_slot_for: HashMap::new(),
             cdata: std::collections::HashSet::new(),
             pi_targets: HashMap::new(),
             script_started: std::collections::HashSet::new(),
@@ -1307,8 +1313,12 @@ impl Document {
         self.attr(id, "slot").unwrap_or("")
     }
 
-    fn is_slottable(&self, id: NodeId) -> bool {
-        matches!(self.nodes[id].data, NodeData::Element(_) | NodeData::Text(_))
+    pub fn is_slottable(&self, id: NodeId) -> bool {
+        match self.nodes.get(id).map(|node| &node.data) {
+            Some(NodeData::Element(element)) => !element.tag.starts_with('#'),
+            Some(NodeData::Text(_)) => true,
+            _ => false,
+        }
     }
 
     /// The first `<slot>` in `root`'s tree (tree order) named `name`.
@@ -1328,6 +1338,10 @@ impl Document {
         if !self.is_slottable(id) {
             return None;
         }
+        if self.shadow_info.get(&root).is_some_and(|info| info.manual) {
+            let slot = *self.manual_slot_for.get(&id)?;
+            return (self.containing_shadow_root(slot) == Some(root)).then_some(slot);
+        }
         self.find_slot(root, self.slottable_name(id))
     }
 
@@ -1342,11 +1356,51 @@ impl Document {
             return Vec::new();
         }
         let Some(host) = self.shadow_host(root) else { return Vec::new() };
+        if self.shadow_info.get(&root).is_some_and(|info| info.manual) {
+            return self.manual_slot_nodes.get(&slot).into_iter().flatten().copied()
+                .filter(|&node| self.parent(node) == Some(host)).collect();
+        }
         let name = self.attr(slot, "name").unwrap_or("");
         if self.find_slot(root, name) != Some(slot) {
             return Vec::new();
         }
         self.children(host).filter(|&c| self.is_slottable(c) && self.slottable_name(c) == name).collect()
+    }
+
+    /// Replace a manual assignment after all affected slots are known.
+    /// The script layer retains assignments that span document arenas.
+    pub fn set_manual_slot_nodes(&mut self, slot: NodeId, nodes: Vec<NodeId>) -> bool {
+        let old = self.manual_slot_nodes.remove(&slot).unwrap_or_default();
+        if old == nodes {
+            if !old.is_empty() {
+                self.manual_slot_nodes.insert(slot, old);
+            }
+            return false;
+        }
+        for &node in &old {
+            if self.manual_slot_for.get(&node) == Some(&slot) {
+                self.manual_slot_for.remove(&node);
+            }
+        }
+        for &node in &nodes {
+            self.manual_slot_for.insert(node, slot);
+        }
+        let host = self.containing_shadow_root(slot).filter(|root| self.shadow_info.get(root).is_some_and(|info| info.manual))
+            .and_then(|root| self.shadow_host(root));
+        if let Some(host) = host {
+            // Recompute styles and boxes for the old and new flat-tree
+            // children. The light DOM itself has not been mutated.
+            let mut affected = std::collections::HashSet::new();
+            for node in old.into_iter().chain(nodes.iter().copied()) {
+                if self.parent(node) == Some(host) && affected.insert(node) {
+                    self.record(Mutation::Node { node });
+                }
+            }
+        }
+        if !nodes.is_empty() {
+            self.manual_slot_nodes.insert(slot, nodes);
+        }
+        host.is_some()
     }
 
     /// Children in the flat tree (what gets rendered): a shadow host's

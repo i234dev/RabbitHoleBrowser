@@ -572,7 +572,10 @@ impl ScriptHost {
         st.ce_upgraded.retain(|k| k.doc != doc);
         st.ce_failed.retain(|k| k.doc != doc);
         st.shadow.slot_cache.retain(|k, _| k.doc != doc);
-        st.shadow.manual.retain(|k, _| k.doc != doc);
+        st.shadow.manual.retain(|slot, nodes| {
+            nodes.retain(|node| node.doc != doc);
+            slot.doc != doc && !nodes.is_empty()
+        });
         st.listeners.retain(|k, _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.listener_counts.retain(|(k, _), _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.inline_handlers.retain(|(n, _), _| n.doc != doc);
