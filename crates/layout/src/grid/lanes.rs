@@ -404,6 +404,8 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
+        let dir = style.grid_lanes_direction;
+        let align_row_baselines = rows && !dir.fill_reverse && !dir.track_reverse;
         let items = placements
             .into_iter()
             .map(|(idx, p)| {
@@ -411,6 +413,11 @@ impl<'a> Layouter<'a> {
                 let (span, fixed) = match p {
                     Ok((s, e)) => ((e - s).max(1) as usize, Some(s as usize)),
                     Err(k) => (k.max(1) as usize, None),
+                };
+                let align = if cs.align_self == ItemAlign::Auto {
+                    (style.align_items, style.align_items_flags)
+                } else {
+                    (cs.align_self, cs.align_self_flags)
                 };
                 LaneItem {
                     idx,
@@ -422,7 +429,8 @@ impl<'a> Layouter<'a> {
                     } else {
                         justify_for_pass(cs.justify_self, cs.justify_self_flags, cs.direction == rabbithole_style::Direction::Rtl, mirror)
                     },
-                    align: last_baseline_as_end(if cs.align_self == ItemAlign::Auto { (style.align_items, style.align_items_flags) } else { (cs.align_self, cs.align_self_flags) }),
+                    // Row lanes can share last baselines along their grid axis.
+                    align: if align_row_baselines { align.0 } else { last_baseline_as_end(align) },
                 }
             })
             .collect();
