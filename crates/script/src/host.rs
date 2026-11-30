@@ -175,8 +175,6 @@ pub struct HostState {
     pub mutation_job: Option<rabbithole_js::Root>,
     pub mutation_job_queued: bool,
     pub observer_links: Option<rabbithole_js::SymbolId>,
-    /// Active entries in the custom element definitions' construction stacks.
-    pub ce_constructing: Vec<CustomElementConstruction>,
     /// Custom elements whose constructor already ran.
     pub ce_upgraded: HashSet<NodeRef>,
     /// Elements whose upgrade constructor threw ("failed" custom element
@@ -245,6 +243,7 @@ pub struct HostState {
 pub(crate) struct CustomElementConstruction {
     constructor: ObjectId,
     pub(crate) wrapper: ObjectId,
+    definition: Rc<crate::shadow::CeDefinition>,
     consumed: bool,
 }
 
@@ -902,6 +901,7 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     };
     root_frame_wrapper(realm, n.doc, wrapper);
     state().borrow_mut().wrappers.insert(n, wrapper);
+    crate::shadow::retain_registry_on_wrapper(realm, n, wrapper);
     Value::Object(wrapper)
 }
 
@@ -1158,15 +1158,14 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
     let V::Object(nt_id) = nt.clone().v() else {
         return Err(realm.throw_type_error("Illegal constructor"));
     };
-    let def = state()
-        .borrow()
-        .shadow
-        .global_registry
-        .borrow()
-        .definitions
-        .values()
-        .find(|d| matches!(d.ctor.v(), V::Object(id) if id == nt_id))
-        .cloned();
+    let active_definition = crate::agent::table(realm).and_then(|agent| {
+        agent.ce_constructing.iter().rev().find(|entry| entry.constructor == nt_id)
+            .map(|entry| entry.definition.clone())
+    });
+    let def = active_definition.or_else(|| {
+        state().borrow().shadow.global_registry.borrow().definitions.values()
+            .find(|definition| definition.ctor.as_object() == Some(nt_id)).cloned()
+    });
     let Some(def) = def else {
         return Err(realm.throw_type_error("Illegal constructor"));
     };
@@ -1187,7 +1186,8 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
         }
     };
     let _prototype_root = realm.root_object(prototype);
-    let pending = state().borrow_mut().ce_constructing.iter_mut().rev().find(|entry| entry.constructor == nt_id)
+    let pending = crate::agent::table_mut(realm).expect("script agent").ce_constructing
+        .iter_mut().rev().find(|entry| entry.constructor == nt_id)
         .map(|entry| (!std::mem::replace(&mut entry.consumed, true)).then_some(entry.wrapper));
     let (n, el) = match pending {
         Some(Some(wrapper)) => {
@@ -1254,13 +1254,13 @@ pub(crate) fn construct_autonomous_parser_element(realm: &mut Realm, token: Node
 
 /// Run a custom element's constructor for an existing node (upgrade) if it
 /// has not run yet. Returns the element wrapper.
-pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate::shadow::CeDefinition, synchronous_creation: bool) -> Value {
+pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &Rc<crate::shadow::CeDefinition>, synchronous_creation: bool) -> Value {
     let el = wrap(realm, n);
     if state().borrow().ce_upgraded.contains(&n) || state().borrow().ce_failed.contains(&n) {
         return el;
     }
     let wrapper = el.as_object().expect("custom element wrapper");
-    if state().borrow().ce_constructing.iter().any(|entry| entry.wrapper == wrapper) {
+    if crate::agent::table(realm).is_some_and(|agent| agent.ce_constructing.iter().any(|entry| entry.wrapper == wrapper)) {
         return el;
     }
     let initial_attributes: Vec<_> = if def.observed.is_empty() {
@@ -1279,9 +1279,12 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
     };
     let parser_creates = synchronous_creation || is_later_parser_snapshot_node(n);
     let constructor = def.ctor.as_object().expect("custom element constructor");
-    state().borrow_mut().ce_constructing.push(CustomElementConstruction { constructor, wrapper, consumed: false });
+    crate::agent::table_mut(realm).expect("script agent").ce_constructing.push(CustomElementConstruction {
+        constructor, wrapper, definition: def.clone(), consumed: false,
+    });
     let result = realm.construct(def.ctor.clone(), &[], def.ctor.clone());
-    let construction = state().borrow_mut().ce_constructing.pop().expect("active construction entry");
+    let construction = crate::agent::table_mut(realm).expect("script agent").ce_constructing.pop()
+        .expect("active construction entry");
     // The same element can be adopted in its constructor; its wrapper
     // follows that element and remains the identity to compare.
     let n = node_of(realm, &el).expect("custom element wrapper after construction");
@@ -1292,7 +1295,12 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate:
     };
     match result {
         Ok(_) => {
-            state().borrow_mut().ce_upgraded.insert(n);
+            {
+                let host = state();
+                let mut host = host.borrow_mut();
+                host.ce_upgraded.insert(n);
+                host.shadow.instances.insert(n, def.clone());
+            }
             with_doc(n.doc, |doc| doc.defined_custom.insert(n.node));
             if n.doc == 0 {
                 mark_dirty();

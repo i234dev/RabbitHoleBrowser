@@ -180,6 +180,11 @@ fn d_default_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     crate::frames::expose_window(realm, window, None)
 }
 
+fn d_custom_element_registry(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let doc = this_doc(realm, &this)?;
+    Ok(crate::shadow::custom_element_registry_value(realm, NodeRef { doc, node: Document::ROOT }))
+}
+
 fn d_active_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     let focused = document_focused_node(d);
@@ -304,20 +309,37 @@ fn d_create_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     let xml = with_doc(d, |doc| (!doc.is_html).then(|| doc.content_type == "application/xhtml+xml"));
     if let Some(xhtml) = xml {
         let ns = if xhtml { Namespace::Html } else { Namespace::None };
-        let node = with_doc(d, |doc| doc.create_element_ns(ns, None, &tag, vec![]));
-        return Ok(wrap(realm, NodeRef { doc: d, node }));
+        let registry = crate::shadow::registry_creation_option(realm, d, &arg(args, 1), false)?;
+        let node = with_doc(d, |doc| {
+            let node = doc.create_element_ns(ns, None, &tag, vec![]);
+            doc.set_custom_element_registry(node, registry);
+            node
+        });
+        let n = NodeRef { doc: d, node };
+        if xhtml && matches!(registry, rabbithole_dom::CustomElementRegistry::Scoped(_)) {
+            if let Some(def) = crate::shadow::definition_for(n) {
+                let element = crate::host::upgrade_custom_element(realm, n, &def, true);
+                crate::shadow::flush(realm);
+                return Ok(element);
+            }
+        }
+        return Ok(wrap(realm, n));
     }
     let options = arg(args, 1);
     let is_attr = dict_str(realm, &options, "is")?;
+    let registry = crate::shadow::registry_creation_option(realm, d, &options, is_attr.is_some())?;
     let node = with_doc(d, |doc| {
         let mut attrs = Vec::new();
         if let Some(isv) = is_attr {
             attrs.push(("is".to_string(), isv));
         }
-        doc.create_element(&tag.to_ascii_lowercase(), attrs)
+        let node = doc.create_element(&tag.to_ascii_lowercase(), attrs);
+        doc.set_custom_element_registry(node, registry);
+        node
     });
     // Defined custom elements are created by running their constructor.
-    if let Some(def) = (d == 0).then(|| crate::shadow::definition_for(NodeRef { doc: d, node })).flatten() {
+    if let Some(def) = (d == 0 || matches!(registry, rabbithole_dom::CustomElementRegistry::Scoped(_)))
+        .then(|| crate::shadow::definition_for(NodeRef { doc: d, node })).flatten() {
         let el = crate::host::upgrade_custom_element(realm, NodeRef { doc: d, node }, &def, true);
         crate::shadow::flush(realm);
         return Ok(el);
@@ -379,14 +401,20 @@ fn d_create_element_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
     let svg = ns == Namespace::Svg;
     let html = ns == Namespace::Html;
     let mut attrs = Vec::new();
+    let options = arg(args, 2);
     if html {
-        if let Some(is) = dict_str(realm, &arg(args, 2), "is")? {
+        if let Some(is) = dict_str(realm, &options, "is")? {
             attrs.push(("is".to_string(), is));
         }
     }
-    let node_id = with_doc(d, |doc| doc.create_element_ns(ns, prefix, &local, attrs));
+    let registry = crate::shadow::registry_creation_option(realm, d, &options, !attrs.is_empty())?;
+    let node_id = with_doc(d, |doc| {
+        let node = doc.create_element_ns(ns, prefix, &local, attrs);
+        doc.set_custom_element_registry(node, registry);
+        node
+    });
     let node = NodeRef { doc: d, node: node_id };
-    if html && d == 0 {
+    if html && (d == 0 || matches!(registry, rabbithole_dom::CustomElementRegistry::Scoped(_))) {
         if let Some(def) = crate::shadow::definition_for(node) {
             let el = crate::host::upgrade_custom_element(realm, node, &def, true);
             crate::shadow::flush(realm);
@@ -953,6 +981,7 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "cookie", d_cookie_get, Some(d_cookie_set));
     acc(realm, "readyState", d_ready_state, None);
     acc(realm, "defaultView", d_default_view, None);
+    acc(realm, "customElementRegistry", d_custom_element_registry, None);
     acc(realm, "activeElement", d_active_element, None);
     acc(realm, "scrollingElement", d_scrolling_element, None);
     acc(realm, "currentScript", d_current_script, None);

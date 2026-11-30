@@ -104,8 +104,10 @@ pub(crate) struct RealmEntry {
 #[derive(Default)]
 pub(crate) struct AgentTable {
     pub(crate) entries: Vec<Option<RealmEntry>>,
+    pub(crate) ce_constructing: Vec<crate::host::CustomElementConstruction>,
     // The heap's symbol table lasts as long as the agent.
     custom_element_definition_key: Option<SymbolId>,
+    custom_element_registry_key: Option<SymbolId>,
 }
 
 pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {
@@ -122,6 +124,15 @@ pub(crate) fn custom_element_definition_key(realm: &mut Realm) -> SymbolId {
     }
     let key = realm.new_private_symbol(JsStr::new("CustomElement.definition"));
     table_mut(realm).expect("script agent").custom_element_definition_key = Some(key);
+    key
+}
+
+pub(crate) fn custom_element_registry_key(realm: &mut Realm) -> SymbolId {
+    if let Some(key) = table(realm).and_then(|table| table.custom_element_registry_key) {
+        return key;
+    }
+    let key = realm.new_private_symbol(JsStr::new("CustomElement.registry"));
+    table_mut(realm).expect("script agent").custom_element_registry_key = Some(key);
     key
 }
 

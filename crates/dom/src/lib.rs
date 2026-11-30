@@ -22,6 +22,15 @@ pub use live::{BoundaryPoint, IteratorPosition};
 
 pub type NodeId = usize;
 
+/// Registry association fixed when an element or shadow root is created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CustomElementRegistry {
+    #[default]
+    Global,
+    Null,
+    Scoped(u64),
+}
+
 /// Text-control offsets use UTF-16 code units, as the HTML selection API does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ControlSelection {
@@ -337,6 +346,7 @@ pub struct Document {
     pub sheet_overrides: Tracked<HashMap<NodeId, (String, String)>>,
     /// Custom elements whose constructor ran (`:defined`).
     pub defined_custom: std::collections::HashSet<NodeId>,
+    custom_element_registries: HashMap<NodeId, CustomElementRegistry>,
     /// Built-in custom element names fixed at creation, independent of the
     /// mutable `is` content attribute.
     custom_element_is: HashMap<NodeId, String>,
@@ -501,6 +511,7 @@ impl Document {
             css_font_faces: Vec::new(),
             sheet_overrides: Tracked::default(),
             defined_custom: std::collections::HashSet::new(),
+            custom_element_registries: HashMap::new(),
             custom_element_is: HashMap::new(),
             template_contents: HashMap::new(),
             shadow_info: HashMap::new(),
@@ -683,7 +694,11 @@ impl Document {
     fn create_html_element(&mut self, tag: String, prefix: Option<String>, attrs: Vec<(String, String)>) -> NodeId {
         let is = attrs.iter().find(|(name, _)| name == "is").map(|(_, value)| value.clone());
         let open_details = tag == "details" && attrs.iter().any(|(name, _)| name == "open");
+        let null_registry = attrs.iter().any(|(name, _)| name == "customelementregistry");
         let element = self.create(NodeData::Element(ElementData { tag, attrs, ns: Namespace::Html, prefix }));
+        if null_registry {
+            self.set_custom_element_registry(element, CustomElementRegistry::Null);
+        }
         if open_details {
             self.note_details_toggle(element, true);
         }
@@ -695,6 +710,46 @@ impl Document {
 
     pub fn custom_element_is(&self, node: NodeId) -> Option<&str> {
         self.custom_element_is.get(&node).map(String::as_str)
+    }
+
+    pub fn custom_element_registry(&self, node: NodeId) -> CustomElementRegistry {
+        self.custom_element_registries.get(&node).copied().unwrap_or_else(|| {
+            if self.shadow_info.get(&node).is_some_and(|info| info.keep_registry_null) {
+                CustomElementRegistry::Null
+            } else {
+                CustomElementRegistry::Global
+            }
+        })
+    }
+
+    pub fn set_custom_element_registry(&mut self, node: NodeId, registry: CustomElementRegistry) {
+        if registry == CustomElementRegistry::Global {
+            self.custom_element_registries.remove(&node);
+        } else {
+            self.custom_element_registries.insert(node, registry);
+        }
+    }
+
+    pub fn has_custom_element_registry_associations(&self) -> bool {
+        !self.custom_element_registries.is_empty()
+    }
+
+    /// Propagate the context registry to newly parsed elements only.
+    pub fn inherit_parsed_custom_element_registry(&mut self, root: NodeId, registry: CustomElementRegistry) {
+        let nodes: Vec<_> = self.descendants(root).filter(|&node| self.element(node).is_some()).collect();
+        for node in nodes {
+            if self.custom_element_registry(node) != CustomElementRegistry::Global {
+                continue;
+            }
+            let registry = if node == root {
+                registry
+            } else {
+                self.parent(node).map_or(registry, |parent| self.custom_element_registry(parent))
+            };
+            if registry != CustomElementRegistry::Global {
+                self.set_custom_element_registry(node, registry);
+            }
+        }
     }
 
     /// The DOCTYPE child of the document, if any.
@@ -739,6 +794,10 @@ impl Document {
         let cdata = src.is_cdata(from);
         let target = src.pi_target(from).map(|s| s.to_string());
         let started = !src.script_started.is_empty() && src.script_started.contains(&from);
+        let registry = src.custom_element_registries.get(&from).copied();
+        if let Some(registry) = registry {
+            self.set_custom_element_registry(to, registry);
+        }
         if cdata {
             self.cdata.insert(to);
         }
@@ -1314,6 +1373,7 @@ impl Document {
         if let Some((root, info)) = self.clonable_shadow_root(root) {
             let target = self.attach_shadow(copy);
             self.shadow_info.insert(target, info);
+            self.set_custom_element_registry(target, self.custom_element_registry(root));
             if let Some(id) = self.shadow_reference_targets.get(&root).cloned() {
                 self.shadow_reference_targets.insert(target, id);
             }
@@ -1386,6 +1446,7 @@ impl Document {
             if let Some(info) = info {
                 self.shadow_info.insert(target, info);
             }
+            self.set_custom_element_registry(target, other.custom_element_registry(root));
             if let Some(id) = other.shadow_reference_targets.get(&root).cloned() {
                 self.shadow_reference_targets.insert(target, id);
             }

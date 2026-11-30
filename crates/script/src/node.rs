@@ -298,6 +298,17 @@ fn adopt_with_removal(realm: &mut Realm, child: NodeRef, target_doc: u32, alread
         let root = doc.import_adopted_subtree(&snapshot, snapshot_root);
         (root, doc.shadow_including_descendants(root))
     });
+    if snapshot.has_custom_element_registry_associations() {
+        let scopes = with_doc(target_doc, |doc| {
+            new.iter().filter_map(|&node| match doc.custom_element_registry(node) {
+                rabbithole_dom::CustomElementRegistry::Scoped(id) => Some(id),
+                _ => None,
+            }).collect::<std::collections::HashSet<_>>()
+        });
+        for id in scopes {
+            crate::shadow::retain_registry_in_document(realm, target_doc, rabbithole_dom::CustomElementRegistry::Scoped(id));
+        }
+    }
     debug_assert_eq!(old.len(), new.len());
     let moves: Vec<(NodeRef, NodeRef)> = old.into_iter().zip(new).map(|(o, n)| (NodeRef { doc: child.doc, node: o }, NodeRef { doc: target_doc, node: n })).collect();
     crate::live::adopt_live_points(&moves);
@@ -1141,9 +1152,14 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
     let added = with_doc(n.doc, |doc| {
         doc.clear_children(n.node);
         let mut added = Vec::new();
+        let registry = doc.custom_element_registry(n.node);
+        let associate = registry != rabbithole_dom::CustomElementRegistry::Global || frag.has_custom_element_registry_associations();
         let kids: Vec<rabbithole_dom::NodeId> = frag.children(frag_body).collect();
         for c in kids {
             let copy = doc.import_subtree_taking(&mut frag, c);
+            if associate {
+                doc.inherit_parsed_custom_element_registry(copy, registry);
+            }
             doc.append_child(n.node, copy);
             added.push(NodeRef { doc: n.doc, node: copy });
         }
@@ -1256,8 +1272,13 @@ pub(crate) fn try_parse_html_into(ctx: NodeRef, html: &str) -> Result<Vec<NodeRe
     let children: Vec<_> = frag.children(frag_body).collect();
     Ok(with_doc(ctx.doc, |doc| {
         let mut out = Vec::new();
+        let registry = doc.custom_element_registry(ctx.node);
+        let associate = registry != rabbithole_dom::CustomElementRegistry::Global || frag.has_custom_element_registry_associations();
         for c in children {
             let copy = doc.import_subtree_taking(&mut frag, c);
+            if associate {
+                doc.inherit_parsed_custom_element_registry(copy, registry);
+            }
             out.push(NodeRef { doc: ctx.doc, node: copy });
         }
         out
