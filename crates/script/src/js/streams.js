@@ -126,58 +126,74 @@
         loop();
       });
     }
-    tee() {
-      const reader = this.getReader();
-      const bytes = this[S].controller[S].bytes;
-      let canceled = [false, false], reasons = [], resolveCancel;
-      const cancelPromise = new Promise((r) => { resolveCancel = r; });
-      const branches = [];
-      let reading = false;
-      const fail = (error) => {
-        for (const branch of branches) errorStream(branch, error);
-        resolveCancel();
-      };
-      const pull = () => {
-        if (reading) return;
-        reading = true;
-        reader.read().then(({ value, done }) => {
-          if (done) {
-            for (const branch of branches) {
-              if (branch[S].state === 'readable') closeController(branch[S].controller);
-            }
-            resolveCancel();
-            return;
-          }
-          if (branches.every(branch => branch[S].state !== 'readable')) return;
-          const duplicate = bytes && !canceled[1] ? new Uint8Array(value) : value;
-          for (let i = 0; i < 2; i++) {
-            const branch = branches[i];
-            if (branch[S].state !== 'readable') continue;
-            branch[S].controller.enqueue(i === 0 ? value : duplicate);
-          }
-          reading = false;
-          // Replenish the emptiest branch once both have received the chunk.
-          if (branches.some(branch => shouldPull(branch[S].controller))) pull();
-        }).catch(fail);
-      };
-      for (let i = 0; i < 2; i++) {
-        branches.push(new ReadableStream({
-          type: bytes ? 'bytes' : undefined,
-          pull,
-          cancel: (reason) => {
-            canceled[i] = true; reasons[i] = reason;
-            if (canceled[0] && canceled[1]) { const r = reader.cancel(reasons); resolveCancel(r); }
-            return cancelPromise;
-          },
-        }));
-      }
-      reader.closed.catch(fail);
-      return branches;
-    }
+    tee() { return tee(this); }
     values(options = {}) { return makeAsyncIterator(this, !!(options && options.preventCancel)); }
     [Symbol.asyncIterator](options) { return this.values(options); }
   }
   tag(ReadableStream, 'ReadableStream');
+
+  function tee(stream, cloneChunk) {
+    const reader = new ReadableStreamDefaultReader(stream);
+    const bytes = stream[S].controller[S].bytes;
+    let canceled = [false, false], reasons = [], resolveCancel;
+    const cancelPromise = new Promise((r) => { resolveCancel = r; });
+    cancelPromise.catch(() => {});
+    const branches = [];
+    let reading = false;
+    const errorBranches = (error) => {
+      for (const branch of branches) errorStream(branch, error);
+    };
+    const fail = (error) => {
+      errorBranches(error);
+      resolveCancel();
+    };
+    const pull = () => {
+      if (reading) return;
+      reading = true;
+      reader.read().then(({ value, done }) => {
+        if (done) {
+          for (const branch of branches) {
+            if (branch[S].state === 'readable') closeController(branch[S].controller);
+          }
+          resolveCancel();
+          return;
+        }
+        if (branches.every(branch => branch[S].state !== 'readable')) return;
+        let duplicate = value;
+        if (!canceled[1]) {
+          try {
+            if (bytes) duplicate = new Uint8Array(value);
+            else if (cloneChunk) duplicate = cloneChunk(value);
+          } catch (error) {
+            errorBranches(error);
+            resolveCancel(reader.cancel(error));
+            return;
+          }
+        }
+        for (let i = 0; i < 2; i++) {
+          const branch = branches[i];
+          if (branch[S].state !== 'readable') continue;
+          branch[S].controller.enqueue(i === 0 ? value : duplicate);
+        }
+        reading = false;
+        // Replenish the emptiest branch once both have received the chunk.
+        if (branches.some(branch => shouldPull(branch[S].controller))) pull();
+      }).catch(fail);
+    };
+    for (let i = 0; i < 2; i++) {
+      branches.push(new ReadableStream({
+        type: bytes ? 'bytes' : undefined,
+        pull,
+        cancel: (reason) => {
+          canceled[i] = true; reasons[i] = reason;
+          if (canceled[0] && canceled[1]) { const r = reader.cancel(reasons); resolveCancel(r); }
+          return cancelPromise;
+        },
+      }));
+    }
+    reader.closed.catch(fail);
+    return branches;
+  }
 
   function makeAsyncIterator(stream, preventCancel) {
     const reader = stream.getReader();
@@ -701,7 +717,9 @@
   define('TextDecoderStream', TextDecoderStream);
   define('CompressionStream', CompressionStream);
   define('DecompressionStream', DecompressionStream);
+  const structuredClone = g.structuredClone;
   hidden(g, '__rhStreams', {
+    cloneBody: (stream) => tee(stream, structuredClone),
     isDisturbed: (s) => !!(s && s[S] && s[S].disturbed),
     isByteStream: (s) => !!s?.[S]?.controller?.[S]?.bytes,
   });
