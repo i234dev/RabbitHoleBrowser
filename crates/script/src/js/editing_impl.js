@@ -1177,8 +1177,7 @@
   function isBlockSeparator(node) {
     if (node.localName !== 'br') return false;
     const before = node.previousSibling, after = node.nextSibling;
-    const beforeBlock = isBlock(before), afterBlock = isBlock(after);
-    return (beforeBlock || afterBlock) && (!before || beforeBlock) && (!after || afterBlock);
+    return isBlock(before) && (!after || isBlock(after));
   }
   function deleteAdjacentElement(t, forward) {
     const { host, range } = t;
