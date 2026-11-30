@@ -2130,6 +2130,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn ordinary_table_border(b: &LayoutBox) -> bool {
         b.style.border_image.is_none()
             && b.style.border_shape.is_none()
+            && b.style.corner_shape.iter().all(|corner| *corner == rabbithole_style::CornerShape::Round)
             && b.col_pieces.is_none()
     }
 
