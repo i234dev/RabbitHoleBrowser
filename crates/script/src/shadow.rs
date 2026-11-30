@@ -1038,13 +1038,9 @@ fn sr_inner_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 
 fn sr_active_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let r = this_root(realm, &this)?;
-    let focused = state().borrow().focused;
-    let Some(f) = focused else { return Ok(Value::Null) };
-    if r.doc != 0 {
-        return Ok(Value::Null);
-    }
+    let Some(f) = document_focused_node(r.doc) else { return Ok(Value::Null) };
     // Retarget the document's connected focus against this shadow root.
-    let target = with_doc(0, |doc| {
+    let target = with_doc(r.doc, |doc| {
         if !doc.is_connected(f) {
             return None;
         }

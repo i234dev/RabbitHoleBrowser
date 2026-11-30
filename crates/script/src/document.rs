@@ -181,12 +181,12 @@ fn d_default_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
 
 fn d_active_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    let focused = state().borrow().focused;
-    let n = match focused {
+    let focused = document_focused_node(d);
+    let n = with_doc(d, |doc| match focused {
         // Focus inside a shadow tree is seen as its host by the document.
-        Some(f) if d == 0 && with_doc(0, |doc| doc.is_connected(f)) => Some(with_doc(0, |doc| crate::shadow::retarget(doc, f, Document::ROOT))),
-        _ => with_doc(d, |doc| doc.body()),
-    };
+        Some(f) if doc.is_connected(f) => Some(crate::shadow::retarget(doc, f, Document::ROOT)),
+        _ => doc.body(),
+    });
     Ok(wrap_opt(realm, d, n))
 }
 

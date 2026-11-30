@@ -1294,6 +1294,7 @@ impl HostEnv for EngineEnv<'_> {
         self.page.frames.children.iter_mut().find(|c| c.node == node).and_then(|c| c.page.as_mut()).map(|p| std::mem::take(&mut p.script.frame_initial_load_pending)).unwrap_or(false)
     }
     fn selector_state(&mut self, frame: Option<u64>) -> rabbithole_css::MatchState {
+        let frame_id = frame.unwrap_or(self.page.frame_id);
         let state = if let Some(id) = frame {
             let origin = crate::frames::page_origin(self.page);
             let target = crate::frames::ancestor_page(id).or_else(|| crate::frames::find_frame_page_mut(self.page, id));
@@ -1305,13 +1306,25 @@ impl HostEnv for EngineEnv<'_> {
             &self.page.state
         };
         // History is private. Script selector APIs always see links as unvisited.
+        let focused = self.engine.frames.borrow().focused_node(frame_id).unwrap_or(state.focused);
         rabbithole_css::MatchState {
-            focused: state.focused, focus_visible: state.focus_visible, active: state.active,
+            focused, focus_visible: state.focus_visible && state.focused == focused, active: state.active,
             hovered: state.hovered, target_id: state.target_id.clone(), ..Default::default()
         }
     }
 
+    fn focused_node(&mut self, frame: Option<u64>) -> Option<Option<NodeId>> {
+        Some(match frame {
+            Some(id) if id != self.page.frame_id => {
+                let focus = self.engine.frames.borrow().focused_node(id);
+                focus.unwrap_or_else(|| self.selector_state(Some(id)).focused)
+            }
+            _ => self.engine.focused_node(self.page),
+        })
+    }
+
     fn focus_node(&mut self, node: Option<NodeId>) {
+        self.engine.frames.borrow_mut().record_focus(self.page.frame_id, node);
         if self.page.state.focused != node {
             self.page.doc.break_edit_group();
             self.page.pointer.sequential_focus_start = None;
@@ -1482,7 +1495,7 @@ impl Engine {
             }
         };
         // A static document can receive focus before a script host exists.
-        host.set_focused(page.state.focused);
+        host.set_focused(self.focused_node(page));
         page.script.agent = Some(host.agent());
         page.script.realm_serial = Some(host.realm_serial());
         host
@@ -2188,6 +2201,9 @@ impl Engine {
     /// side effects.
     pub(crate) fn settle(&self, page: &mut Page, default_prevented: bool) -> ScriptOutcome {
         let mut out = ScriptOutcome { default_prevented, ..Default::default() };
+        if page.frame_depth != 0 || !page.frames.children.is_empty() {
+            self.sync_page_focus(page);
+        }
         let host_dirty = page.script.host.as_mut().map(|h| h.take_dirty()).unwrap_or(false);
         if page.script.dom_dirty || host_dirty {
             page.script.dom_dirty = false;

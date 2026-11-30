@@ -1691,6 +1691,51 @@ fn shared_frame_focus_reentry_resumes_the_original_listener_without_stale_focusi
 }
 
 #[test]
+fn programmatic_child_focus_updates_the_parent_chain_synchronously() {
+    let first = r#"
+        <button id="a">A</button><button id="b">B</button>
+        <script>
+            window.parentAtFocus = null;
+            window.keyHits = 0;
+            a.addEventListener('focus', () => {
+                window.parentAtFocus = parent.document.activeElement.id;
+                b.focus();
+            });
+            b.addEventListener('keydown', () => window.keyHits++);
+        </script>
+    "#;
+    for shared in [false, true] {
+        let mut e = engine();
+        e.shared_frame_agents = shared;
+        let mut page = load(&mut e, &format!(r#"
+            <button id="outside">Outside</button>
+            <iframe id="first" srcdoc="{}"></iframe>
+            <iframe id="second" srcdoc="<button id='c'>C</button>"></iframe>
+        "#, escape_attr(first)));
+        assert_eq!(eval(&e, &mut page, r#"
+            const outside = document.getElementById('outside');
+            const first = document.getElementById('first'), second = document.getElementById('second');
+            const one = first.contentDocument, two = second.contentDocument;
+            const a = one.getElementById('a'), b = one.getElementById('b'), c = two.getElementById('c');
+            const active = doc => doc.activeElement.id || doc.activeElement.localName;
+            const snapshot = () => [active(document), active(one), active(two)].join('|');
+            outside.focus();
+            a.focus();
+            [first.contentWindow.parentAtFocus, snapshot()].join('|');
+        "#), "first|first|b|body", "shared realms {shared}");
+        e.key_input(&mut page, "x", "KeyX", true, Default::default());
+        assert_eq!(eval(&e, &mut page, "first.contentWindow.keyHits"), "1");
+        assert_eq!(eval(&e, &mut page, "b.blur(); snapshot()"), "first|body|body");
+        assert_eq!(eval(&e, &mut page, "a.focus(); outside.focus(); snapshot()"), "outside|body|body");
+        assert_eq!(eval(&e, &mut page, "a.focus(); c.focus(); snapshot()"), "second|body|c");
+        eval(&e, &mut page, "second.srcdoc = '<button id=next>Next</button>'");
+        settle(&e, &mut page);
+        assert_eq!(eval(&e, &mut page, "[active(document), active(second.contentDocument)].join('|')"), "second|body");
+        assert_eq!(eval(&e, &mut page, "second.remove(); active(document)"), "body");
+    }
+}
+
+#[test]
 fn a_same_origin_frames_range_keeps_its_identity_and_tracks_both_realms_edits() {
     let mut e = engine();
     let inner = "<p id=text>alphabet</p><script>var live=document.createRange();live.setStart(text.firstChild,1);live.setEnd(text.firstChild,5);function contents(){return live.toString()} function move(){live.setStart(text.firstChild,2)}</script>";

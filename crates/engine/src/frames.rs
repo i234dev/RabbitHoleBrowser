@@ -419,10 +419,17 @@ pub(crate) struct StorageNotice {
 #[derive(Debug, Default, Clone)]
 struct FrameEntry {
     parent: Option<u64>,
+    owner: Option<NodeId>,
     children: Vec<u64>,
     url: String,
     /// `name` attribute of the hosting iframe (named frame access).
     name: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct FrameFocus {
+    frame: u64,
+    node: Option<NodeId>,
 }
 
 #[derive(Clone)]
@@ -446,12 +453,65 @@ impl From<PendingNavigation> for FrameNavigation {
 #[derive(Default)]
 pub struct FrameRegistry {
     entries: HashMap<u64, FrameEntry>,
+    /// The focused browsing context and its local node, keyed by top-level context.
+    focused: HashMap<u64, FrameFocus>,
     pub(crate) outbox: Vec<FrameMessage>,
     pub(crate) navigations: Vec<(u64, FrameNavigation)>,
     pub(crate) storage: Vec<StorageNotice>,
 }
 
 impl FrameRegistry {
+    fn focus_root(&self, mut frame: u64) -> u64 {
+        while let Some(parent) = self.parent(frame) {
+            frame = parent;
+        }
+        frame
+    }
+
+    fn child_towards(&self, ancestor: u64, mut frame: u64) -> Option<u64> {
+        while let Some(parent) = self.parent(frame) {
+            if parent == ancestor {
+                return Some(frame);
+            }
+            frame = parent;
+        }
+        None
+    }
+
+    /// A frame in the focus chain exposes its next child owner, or its
+    /// local focus at the end of the chain. An inactive child has no focus.
+    pub(crate) fn focused_node(&self, frame: u64) -> Option<Option<NodeId>> {
+        let root = self.focus_root(frame);
+        let Some(focus) = self.focused.get(&root) else {
+            return (frame != root).then_some(None);
+        };
+        Some(if focus.frame == frame {
+            focus.node
+        } else {
+            self.child_towards(frame, focus.frame).and_then(|child| self.entries.get(&child)?.owner)
+        })
+    }
+
+    pub(crate) fn record_focus(&mut self, frame: u64, node: Option<NodeId>) {
+        if !self.entries.contains_key(&frame) {
+            return;
+        }
+        let root = self.focus_root(frame);
+        let current = self.focused.get(&root).map_or(root, |focus| focus.frame);
+        // Clearing the focused element leaves its browsing context focused.
+        // A blur in a different branch cannot take focus from that context.
+        if node.is_some() || frame == current || self.child_towards(frame, current).is_some() {
+            self.focused.insert(root, FrameFocus { frame, node });
+        }
+    }
+
+    fn reset_document_focus(&mut self, frame: u64) {
+        let root = self.focus_root(frame);
+        if let Some(focus) = self.focused.get_mut(&root).filter(|focus| focus.frame == frame) {
+            focus.node = None;
+        }
+    }
+
     pub(crate) fn history_url_changed(&mut self, id: u64, url: &str) {
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.url = url.to_owned();
@@ -479,6 +539,18 @@ impl FrameRegistry {
         self.entries.get(&id)?.children.iter().copied().find(|c| self.entries.get(c).and_then(|e| e.name.as_deref()) == Some(name))
     }
     fn remove_tree(&mut self, id: u64) {
+        if !self.focused.is_empty() {
+            let root = self.focus_root(id);
+            if let Some(focus) = self.focused.get(&root).copied() {
+                if focus.frame == id || self.child_towards(id, focus.frame).is_some() {
+                    if let Some(parent) = self.parent(id) {
+                        self.focused.insert(root, FrameFocus { frame: parent, node: None });
+                    } else {
+                        self.focused.remove(&root);
+                    }
+                }
+            }
+        }
         if let Some(e) = self.entries.remove(&id) {
             for c in e.children {
                 self.remove_tree(c);
@@ -548,6 +620,21 @@ fn find_box(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
 }
 
 impl Engine {
+    pub(crate) fn focused_node(&self, page: &Page) -> Option<NodeId> {
+        self.frames.borrow().focused_node(page.frame_id).unwrap_or(page.state.focused)
+    }
+
+    pub(crate) fn sync_page_focus(&self, page: &mut Page) -> Option<NodeId> {
+        let focused = self.focused_node(page).filter(|&node| page.doc.is_connected(node));
+        if self.update_page_focus(page, focused) {
+            page.script.dom_dirty |= page.has_dynamic_rules;
+            if let Some(host) = page.script.host.as_mut() {
+                host.set_focused(focused);
+            }
+        }
+        focused
+    }
+
     /// Run `f` on the page of child frame `i`, detached from `page` and
     /// with `page` on the ancestor stack (so scripts in the child can reach
     /// their parent's document). The child is put back afterwards.
@@ -564,7 +651,9 @@ impl Engine {
                 c.page = Some(child);
             }
         }
-        // The child's scripts may have changed this document.
+        // The child's scripts may have changed this document or activated
+        // its frame owner while this document's script host was in use.
+        self.sync_page_focus(page);
         if page.script.dom_dirty && page.script.host.is_some() {
             page.script.dom_dirty = false;
             self.restyle(page);
@@ -931,6 +1020,7 @@ impl Engine {
         for c in &page.frames.children {
             let e = reg.entries.entry(c.id).or_default();
             e.parent = Some(id);
+            e.owner = Some(c.node);
             e.name = page.doc.attr(c.node, "name").map(|s| s.to_string());
             if let Some(p) = &c.page {
                 e.url = p.script.host.as_ref().and_then(|host| host.location_override()).unwrap_or_else(|| p.url.to_string());
@@ -1113,6 +1203,7 @@ impl Engine {
             let mut reg = self.frames.borrow_mut();
             let e = reg.entries.entry(id).or_default();
             e.parent = Some(page.frame_id);
+            e.owner = Some(node);
             e.url = child.url.to_string();
             e.name = page.doc.attr(node, "name").map(|s| s.to_string());
             let parent = reg.entries.entry(page.frame_id).or_default();
@@ -1142,6 +1233,7 @@ impl Engine {
         for i in 0..page.frames.children.len() {
             let c = &mut page.frames.children[i];
             let Some(p) = c.page.as_mut() else { continue };
+            self.sync_page_focus(p);
             let mut changed = self.sync_dirty_frames(p);
             if p.script.dom_dirty {
                 p.script.dom_dirty = false;
@@ -1549,8 +1641,12 @@ impl Engine {
                 host.forget_frame_document(id);
             }
         }
-        if let Some(entry) = self.frames.borrow_mut().entries.get_mut(&id) {
-            entry.url = child.url.to_string();
+        {
+            let mut registry = self.frames.borrow_mut();
+            registry.reset_document_focus(id);
+            if let Some(entry) = registry.entries.get_mut(&id) {
+                entry.url = child.url.to_string();
+            }
         }
         {
             let _ancestor = AncestorGuard::push(page);
@@ -1912,7 +2008,7 @@ impl Engine {
     }
 
     pub fn frame_key_event_with_paste(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> Option<ScriptOutcome> {
-        let node = page.state.focused?;
+        let node = self.focused_node(page).filter(|&node| page.doc.is_connected(node))?;
         let i = Self::child_index(page, node)?;
         page.frames.children[i].page.as_ref()?;
         let mut o = self.with_child(page, i, |child| match self.frame_key_event_with_paste(child, key, code, pressed, m, paste) {
@@ -1964,7 +2060,8 @@ impl Engine {
 /// Keyboard input for a page without the embedder's editing machinery
 /// (a frame): key events to the focused element, simple text editing.
 fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> ScriptOutcome {
-    let target = page.state.focused.or_else(|| page.doc.body());
+    let focused = engine.sync_page_focus(page);
+    let target = focused.or_else(|| page.doc.body());
     let Some(target) = target else { return ScriptOutcome::default() };
     let init = crate::scripting::key_init(key, code, m.ctrl, m.shift, m.alt, m.meta, false);
     let mut out = engine.dispatch_event(page, target, if pressed { "keydown" } else { "keyup" }, init);
