@@ -222,6 +222,33 @@ fn popover_beforetoggle_can_cancel_and_toggle_events_coalesce() {
 }
 
 #[test]
+fn popover_transitions_stay_in_their_original_document() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><iframe></iframe><div id=opening popover></div><div id=closing popover></div>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"(() => {
+        const other = document.querySelector('iframe').contentDocument;
+        const opening = document.getElementById('opening'), closing = document.getElementById('closing');
+        function outcome(action) {
+            try { action(); return ''; } catch (error) { return error.name; }
+        }
+        opening.addEventListener('beforetoggle', () => other.body.append(opening), {once:true});
+        const showError = outcome(() => opening.showPopover());
+        closing.showPopover();
+        closing.addEventListener('beforetoggle', () => {
+            other.body.append(closing);
+            closing.showPopover();
+        }, {once:true});
+        const hideError = outcome(() => closing.hidePopover());
+        return [showError, opening.ownerDocument === other, opening.matches(':popover-open'),
+            hideError, closing.ownerDocument === other, closing.matches(':popover-open')].join('|');
+    })()"#), "InvalidStateError|true|false|InvalidStateError|true|true");
+}
+
+#[test]
 fn invoker_commands_share_activation_and_can_be_canceled() {
     let mut engine = engine();
     let mut page = engine.load_html(

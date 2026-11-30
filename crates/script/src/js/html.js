@@ -1231,13 +1231,20 @@
       throw domError('The element cannot change its popover state.', 'InvalidStateError');
     return true;
   }
-  function dismissPopoverStack(element, mode, keep, restoreFocus) {
-    const stack = N.openPopovers(element, mode);
+  function checkPopoverDocument(element, doc, reportDocumentChange) {
+    if (element.ownerDocument === doc) return true;
+    if (reportDocumentChange) throw domError('The popover moved to a different document.', 'InvalidStateError');
+    return false;
+  }
+  function dismissPopoverStack(doc, mode, keep, restoreFocus) {
+    const stack = N.openPopovers(doc, mode);
     for (let i = stack.length - 1; i >= 0 && stack[i] !== keep; i--) {
-      if (N.popoverState(stack[i])) changePopover(stack[i], false, null, restoreFocus);
+      if (stack[i].ownerDocument === doc && N.popoverState(stack[i])) {
+        changePopover(stack[i], false, null, {restoreFocus});
+      }
     }
   }
-  function changePopover(element, open, source, restoreFocus = true, attributeChanged = false) {
+  function changePopover(element, open, source, {restoreFocus = true, attributeChanged = false, reportDocumentChange = false} = {}) {
     const transitions = open ? showingPopovers : hidingPopovers;
     if (transitions.has(element) || !checkPopover(element, open, attributeChanged)) return;
     const oldState = open ? 'closed' : 'open', newState = open ? 'open' : 'closed';
@@ -1252,27 +1259,28 @@
       let ancestor = null;
       const fireBeforeToggle = () => element.dispatchEvent(new ToggleEventCtor('beforetoggle', {oldState,newState,source,cancelable:open}));
       if (open) {
-        if (!fireBeforeToggle() || !checkPopover(element, true)) return;
+        if (!fireBeforeToggle() || !checkPopover(element, true) || !checkPopoverDocument(element, doc, reportDocumentChange)) return;
         const mode = element.popover;
         if (mode !== 'manual') {
           ancestor = N.popoverAncestor(element, source);
           const ancestorMode = ancestor === null ? null : N.popoverOpenMode(ancestor);
-          dismissPopoverStack(element, 'hint', ancestor, false);
-          if (mode === 'auto' && ancestorMode !== 'hint') dismissPopoverStack(element, 'auto', ancestor, false);
+          dismissPopoverStack(doc, 'hint', ancestor, false);
+          if (mode === 'auto' && ancestorMode !== 'hint') dismissPopoverStack(doc, 'auto', ancestor, false);
           if (element.popover !== mode) throw domError('The popover mode changed while updating the top layer.', 'InvalidStateError');
         }
       } else {
-        if (closingMode === 'hint') dismissPopoverStack(element, 'hint', element, restoreFocus);
+        if (closingMode === 'hint') dismissPopoverStack(doc, 'hint', element, restoreFocus);
         if (closingMode === 'auto') {
-          if (N.popoverHintParent(element) === element) dismissPopoverStack(element, 'hint', null, restoreFocus);
-          dismissPopoverStack(element, 'auto', element, restoreFocus);
+          if (N.popoverHintParent(doc) === element) dismissPopoverStack(doc, 'hint', null, restoreFocus);
+          dismissPopoverStack(doc, 'auto', element, restoreFocus);
         }
-        if (!N.popoverState(element)) return;
+        if (!N.popoverState(element) || !checkPopoverDocument(element, doc, reportDocumentChange)) return;
         fireBeforeToggle();
       }
       if (open ? !checkPopover(element, true) : !N.popoverState(element)) return;
+      if (!checkPopoverDocument(element, doc, reportDocumentChange)) return;
       const firstInStack = open && element.popover !== 'manual' &&
-        !N.openPopovers(element, 'hint').length && !N.openPopovers(element, 'auto').length;
+        !N.openPopovers(doc, 'hint').length && !N.openPopovers(doc, 'auto').length;
       const focused = firstInStack ? N.topLayerFocusedElement(element) : null;
       N.popoverState(element, open, source, ancestor);
       if (open) {
@@ -1291,14 +1299,14 @@
       if (markClosing) closingPopoverStacks.delete(doc);
     }
   }
-  N.setFactory('popoverAttributeChanged', (element) => { changePopover(element, false, null, true, true); });
+  N.setFactory('popoverAttributeChanged', (element) => { changePopover(element, false, null, {attributeChanged: true}); });
   N.setFactory('popoverCommand', (target, source, command) => {
     if (target.popover === null) return;
     const open = command === 'show-popover' || command === 'toggle-popover' && !N.popoverState(target);
     if (!target.matches(':modal') && target.ownerDocument.fullscreenElement !== target) changePopover(target, open, source);
   });
   N.setFactory('popoverAction', (element, dismiss, restoreFocus) => {
-    if (dismiss) { changePopover(element, false, null, restoreFocus); return true; }
+    if (dismiss) { changePopover(element, false, null, {restoreFocus}); return true; }
     const target = element.popoverTargetElement;
     if (!target || target.popover == null || element.matches(':disabled')) return false;
     const action = element.popoverTargetAction;
@@ -1312,12 +1320,12 @@
     if (!(source instanceof g.HTMLElement)) throw new TypeError('Expected an HTMLElement source');
     return source;
   }
-  method(HE, 'showPopover', function (options = {}) { changePopover(this, true, popoverSource(options)); }, true);
-  method(HE, 'hidePopover', function () { changePopover(this, false, null); }, true);
+  method(HE, 'showPopover', function (options = {}) { changePopover(this, true, popoverSource(options), {reportDocumentChange: true}); }, true);
+  method(HE, 'hidePopover', function () { changePopover(this, false, null, {reportDocumentChange: true}); }, true);
   method(HE, 'togglePopover', function (options) {
     const dictionary = options != null && (typeof options === 'object' || typeof options === 'function');
     const force = dictionary ? options.force : options;
-    changePopover(this, force === undefined ? !N.popoverState(this) : !!force, dictionary ? popoverSource(options) : null);
+    changePopover(this, force === undefined ? !N.popoverState(this) : !!force, dictionary ? popoverSource(options) : null, {reportDocumentChange: true});
     return N.popoverState(this);
   }, true);
 
