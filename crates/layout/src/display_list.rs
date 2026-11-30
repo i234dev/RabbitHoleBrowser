@@ -2101,7 +2101,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if !border_first {
                 self.paint_shaped_border(b, sb);
             }
-        } else if style.has_visible_border() && !border_image && !Self::table_border_layer(b) {
+        } else if style.has_visible_border() && !border_image
+            && !(Self::ordinary_table_border(b) && (Self::table_border_layer(b) || b.projected_table_border))
+        {
             let item = Self::regular_border_item(style, rect, geom.radii);
             if b.kind == BoxKind::TableCell && Self::ordinary_table_border(b)
                 && self.column_background_table.is_some_and(Self::table_border_layer)
@@ -2112,7 +2114,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
         }
         if !Self::table_border_layer(b) {
-            if let Some(TablePaint::CollapsedEdges(edges)) = b.table_paint.as_deref() {
+            if let Some(TablePaint::CollapsedBorders { edges, projected: None }) = b.table_paint.as_deref() {
                 self.paint_collapsed_edges(b, edges);
             }
         }
@@ -2140,7 +2142,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn table_border_layer(b: &LayoutBox) -> bool {
-        b.formatting == Formatting::Table && b.style.border_collapse && Self::ordinary_table_border(b)
+        b.formatting == Formatting::Table && b.style.border_collapse
+            && (Self::ordinary_table_border(b) || matches!(b.table_paint.as_deref(), Some(TablePaint::CollapsedBorders { projected: Some(_), .. })))
     }
 
     fn regular_border_item(style: &rabbithole_style::ComputedStyle, rect: Rect, radii: Radii) -> DisplayItem {
@@ -2157,11 +2160,35 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn paint_table_border_layer(&mut self, table: &LayoutBox, start: usize) {
-        if table.style.visibility != Visibility::Hidden && self.visible(&table.rect) {
+        if let Some(TablePaint::CollapsedBorders { projected: Some(borders), .. }) = table.table_paint.as_deref() {
+            for border in borders {
+                let (x, y) = (table.content_rect.x, table.content_rect.y);
+                let rect = border.rect.translate(x, y);
+                let clip = border.clip.map(|clip| clip.translate(x, y));
+                if !self.visible(&clip.unwrap_or(rect)) {
+                    continue;
+                }
+                if let Some(clip) = clip {
+                    self.list.push(DisplayItem::PushClip(clip));
+                }
+                let mut widths = [0.0; 4];
+                widths[usize::from(!border.horizontal)] = border.width;
+                self.list.push(DisplayItem::Border {
+                    rect,
+                    widths,
+                    colors: [border.color; 4],
+                    styles: [border.style; 4],
+                    radii: [(0.0, 0.0); 4],
+                });
+                if clip.is_some() {
+                    self.list.push(DisplayItem::PopClip);
+                }
+            }
+        } else if table.style.visibility != Visibility::Hidden && self.visible(&table.rect) {
             if table.style.has_visible_border() {
                 self.list.push(Self::regular_border_item(&table.style, table.rect, box_radii(table)));
             }
-            if let Some(TablePaint::CollapsedEdges(edges)) = table.table_paint.as_deref() {
+            if let Some(TablePaint::CollapsedBorders { edges, .. }) = table.table_paint.as_deref() {
                 self.paint_collapsed_edges(table, edges);
             }
         }

@@ -83,7 +83,7 @@ struct Grid {
 }
 
 fn has_collapsed_columns(table: &LayoutBox) -> bool {
-    !table.style.border_collapse && table.children.iter().filter(|part| is_column(part)).any(|part| {
+    table.children.iter().filter(|part| is_column(part)).any(|part| {
         part.style.visibility_collapse || part.children.iter().any(|column| is_column(column) && column.style.visibility_collapse)
     })
 }
@@ -268,9 +268,6 @@ struct ProjectedColumns {
 
 impl ProjectedColumns {
     fn new(table: &LayoutBox, grid: &Grid, widths: &[f32], spacing: f32) -> Option<Self> {
-        if table.style.border_collapse {
-            return None;
-        }
         let mut collapsed = Vec::new();
         for col in &grid.col_boxes {
             let part = &table.children[col.path.0];
@@ -926,7 +923,7 @@ impl<'a> Layouter<'a> {
             if let Length::Px(h) = row.style.height {
                 row_h[r] = h.max(0.0);
             }
-            if separate && (row.style.visibility_collapse || g.row_group[r].is_some_and(|group| b.children[group].style.visibility_collapse)) {
+            if row.style.visibility_collapse || g.row_group[r].is_some_and(|group| b.children[group].style.visibility_collapse) {
                 if collapsed_rows.is_empty() {
                     collapsed_rows.resize(nrows, false);
                 }
@@ -1026,8 +1023,9 @@ impl<'a> Layouter<'a> {
         let keep_row = |r: usize| !collapsed_rows.get(r).copied().unwrap_or(false);
         let first = (0..nrows).find(|&r| keep_row(r));
         let last = (0..nrows).rfind(|&r| keep_row(r));
-        let keep_group = |b: &LayoutBox, group: usize| !separate || !b.children[group].style.visibility_collapse;
+        let keep_group = |b: &LayoutBox, group: usize| !b.children[group].style.visibility_collapse;
         b.table_tracks_collapsed = !collapsed_rows.is_empty() || g.empty_groups.iter().any(|&(group, _)| !keep_group(b, group));
+        let project_borders = !separate && (b.table_tracks_collapsed || projected.is_some());
         let mut row_y = vec![0.0f32; nrows];
         let grid_top = content_y + if first.is_some() { vs } else { 0.0 };
         let mut y = grid_top;
@@ -1096,6 +1094,7 @@ impl<'a> Layouter<'a> {
                 (height + count.saturating_sub(1) as f32 * vs, count)
             };
             cell.table_tracks_collapsed = columns_collapsed || visible_rows != info.rowspan;
+            cell.projected_table_border = project_borders;
             let extra = used_h - cell.rect.h;
             cell.rect.h = used_h;
             cell.content_rect.h = (cell.content_rect.h + extra).max(0.0);
@@ -1103,6 +1102,7 @@ impl<'a> Layouter<'a> {
         for (r, p) in g.rows.iter().enumerate() {
             let row = row_mut(b, *p);
             let height = if keep_row(r) { row_h[r] } else { 0.0 };
+            row.projected_table_border = project_borders;
             row.rect = Rect::new(grid_x, row_y[r], grid_w, height);
             row.content_rect = row.rect;
             row.margin = Edges::all(0.0);
@@ -1125,6 +1125,7 @@ impl<'a> Layouter<'a> {
                 };
                 cursor = bottom;
                 let grp = &mut b.children[i];
+                grp.projected_table_border = project_borders;
                 grp.rect = Rect::new(grid_x, top, grid_w, bottom - top);
                 grp.content_rect = grp.rect;
                 grp.margin = Edges::all(0.0);
@@ -1176,8 +1177,27 @@ impl<'a> Layouter<'a> {
         if g.cells.iter().any(|c| cell_ref(b, c).style.border_shape.is_some()) {
             fold_part_backgrounds(b, &g);
         }
-        if !b.style.border_collapse {
+        if separate {
             b.table_paint = if hs != 0.0 || vs != 0.0 { column_backgrounds(b, &g).map(Box::new) } else { None };
+        } else {
+            let paint = if project_borders {
+                let rows = (0..nrows).filter(|&r| keep_row(r)).map(|r| (r, row_y[r] - content_y, row_y[r] - content_y + row_h[r])).collect();
+                let mut columns: Vec<_> = (0..n).filter_map(|c| {
+                    let (x, width, count) = visible_span(c, 1);
+                    (count != 0).then_some((c, x - content_x, x - content_x + width))
+                }).collect();
+                if rtl {
+                    columns.reverse();
+                }
+                Some(self.projected_border_segments(b, &g, rows, columns, rtl))
+            } else {
+                None
+            };
+            if let Some(TablePaint::CollapsedBorders { projected, .. }) = b.table_paint.as_deref_mut() {
+                *projected = paint;
+            } else if paint.is_some() {
+                b.table_paint = Some(Box::new(TablePaint::CollapsedBorders { edges: Vec::new(), projected: paint }));
+            }
         }
         // Anything else (stray out-of-flow boxes) sits at the table origin.
         for c in b.children.iter_mut() {
@@ -1195,7 +1215,7 @@ impl<'a> Layouter<'a> {
             return None;
         }
         let grid = build_grid(table, self.ctx.doc);
-        let hs = table.style.border_spacing.0;
+        let hs = self.spacing(table).0;
         let spacing = if grid.ncols > 0 { (grid.ncols + 1) as f32 * hs } else { 0.0 };
         let extras = horizontal_extras(&table.style, cb.width);
         let unprojected = self.compute_width(table, cb.width, cb.height, extras, Some(0.0), Some(0.0), WidthMode::TableGrid(caption_min)).0;
@@ -1280,26 +1300,55 @@ impl<'a> Layouter<'a> {
         width.max(self.table_caption_min_width(b))
     }
 
+
+    fn projected_border_segments(
+        &self,
+        table: &LayoutBox,
+        grid: &Grid,
+        rows: Vec<TrackBand>,
+        columns: Vec<TrackBand>,
+        rtl: bool,
+    ) -> Vec<crate::tree::ProjectedTableBorder> {
+        if rows.is_empty() || columns.is_empty() {
+            return Vec::new();
+        }
+        let vertical = table.style.layout_transposed.then_some(table.style.writing_mode);
+        let orig = |b: &LayoutBox| self.cascaded_table_border_style(b, vertical);
+        let table_style = orig(table);
+        let cells: Vec<_> = grid.cells.iter().map(|cell| orig(cell_ref(table, cell))).collect();
+        let row_styles: Vec<_> = grid.rows.iter().map(|&row| orig(row_ref(table, row))).collect();
+        let (col_styles, col_groups) = grid_column_border_styles(table, grid, &orig);
+        let row_groups: Vec<_> = table.children.iter().map(|child| is_row_group(child).then(|| orig(child))).collect();
+        let borders = VisibleTableBorders {
+            grid, rows: &rows, columns: &columns, rtl, table: &table_style, cells: &cells,
+            row_styles: &row_styles, row_groups: &row_groups, col_styles: &col_styles, col_groups: &col_groups,
+        };
+        borders.segments()
+    }
+
+    fn cascaded_table_border_style(&self, b: &LayoutBox, vertical: Option<rabbithole_style::WritingMode>) -> Rc<ComputedStyle> {
+        if b.pseudo.is_none() {
+            if let Some(style) = b.node.and_then(|n| self.ctx.styles.get(n)) {
+                return match vertical {
+                    Some(wm) => Rc::new(crate::wm::transposed_as(style, wm)),
+                    None => style.clone(),
+                };
+            }
+        }
+        b.style.clone()
+    }
+
     /// Resolve collapsed borders (CSS 2.1 §17.6.2): every cell gets half of
     /// each winning border (style and color of the winner), the table gets
     /// the outer halves and no padding.
     pub(crate) fn resolve_collapsed_borders(&mut self, table: &mut LayoutBox) {
-        table.table_paint = None;
-        let g = build_grid(table, self.ctx.doc);
-        // A vertical table is laid out transposed: so are the cascaded
-        // borders read here.
-        let vertical = table.style.layout_transposed.then_some(table.style.writing_mode);
-        let orig = |b: &LayoutBox| -> Rc<ComputedStyle> {
-            if b.pseudo.is_none() {
-                if let Some(s) = b.node.and_then(|n| self.ctx.styles.get(n)) {
-                    return match vertical {
-                        Some(wm) => Rc::new(crate::wm::transposed_as(s, wm)),
-                        None => s.clone(),
-                    };
-                }
-            }
-            b.style.clone()
+        let projection = match table.table_paint.take().as_deref_mut() {
+            Some(TablePaint::CollapsedBorders { projected, .. }) => projected.take(),
+            _ => None,
         };
+        let g = build_grid(table, self.ctx.doc);
+        let vertical = table.style.layout_transposed.then_some(table.style.writing_mode);
+        let orig = |b: &LayoutBox| self.cascaded_table_border_style(b, vertical);
         let tstyle = orig(table);
         let nrows = g.rows.len();
         let ncols = g.ncols;
@@ -1348,10 +1397,10 @@ impl<'a> Layouter<'a> {
             cell_mut(table, c).style = Rc::new(s);
         }
         let (segmented, edges) = collapsed_border_segments(table, &g, &new_cells, tw, tb);
-        table.table_paint = if edges.is_empty() && !segmented.iter().any(|s| *s) {
+        table.table_paint = if projection.is_none() && edges.is_empty() && !segmented.iter().any(|s| *s) {
             None
         } else {
-            Some(Box::new(TablePaint::CollapsedEdges(edges)))
+            Some(Box::new(TablePaint::CollapsedBorders { edges, projected: projection }))
         };
         let mut ts = (*tstyle).clone();
         ts.padding = Edges::all(Length::ZERO);
@@ -1366,72 +1415,69 @@ impl<'a> Layouter<'a> {
 // Collapsed border candidate: width, style, color, and origin rank.
 type BorderCandidate = (f32, BorderStyle, Color, u8);
 
-/// Find the winners on the sides of each cell in this grid. Cell identities
-/// use tree paths independently of their track indices in the grid.
-fn collapsed_border_winners(
+fn side(s: &ComputedStyle, k: usize, rank: u8) -> BorderCandidate {
+    let (w, st, c) = match k {
+        0 => (s.border_width.top, s.border_style.top, s.border_color.top),
+        1 => (s.border_width.right, s.border_style.right, s.border_color.right),
+        2 => (s.border_width.bottom, s.border_style.bottom, s.border_color.bottom),
+        _ => (s.border_width.left, s.border_style.left, s.border_color.left),
+    };
+    (if st.is_visible() { w } else { 0.0 }, st, c, rank)
+}
+fn style_rank(s: BorderStyle) -> u8 {
+    match s {
+        BorderStyle::Double => 6,
+        BorderStyle::Solid => 5,
+        BorderStyle::Dashed => 4,
+        BorderStyle::Dotted => 3,
+        BorderStyle::Ridge => 2,
+        BorderStyle::Groove => 1,
+        BorderStyle::None | BorderStyle::Hidden => 0,
+    }
+}
+fn better(a: BorderCandidate, b: BorderCandidate) -> BorderCandidate {
+    // `hidden` suppresses every other border (CSS 2.1 §17.6.2.1).
+    if a.1 == BorderStyle::Hidden {
+        return a;
+    }
+    if b.1 == BorderStyle::Hidden {
+        return b;
+    }
+    let ka = (a.0, style_rank(a.1), a.3);
+    let kb = (b.0, style_rank(b.1), b.3);
+    if kb.0 > ka.0 || (kb.0 == ka.0 && (kb.1 > ka.1 || (kb.1 == ka.1 && kb.2 > ka.2))) {
+        b
+    } else {
+        a
+    }
+}
+// Two cells' borders differing only in colour: the one nearer the
+// start (left in ltr, right in rtl: the previous column) and the
+// top wins (CSS 2.1 §17.6.2.1, rule 5).
+fn earlier_wins(own: BorderCandidate, earlier: BorderCandidate) -> BorderCandidate {
+    let b = better(own, earlier);
+    if b.1 != BorderStyle::Hidden && own.1 != BorderStyle::Hidden && b == own && own.0 == earlier.0 && style_rank(own.1) == style_rank(earlier.1) && own.3 == earlier.3 {
+        earlier
+    } else {
+        b
+    }
+}
+const CELL: u8 = 6;
+const ROW: u8 = 5;
+const GROUP: u8 = 4;
+const COL: u8 = 3;
+const COLGROUP: u8 = 2;
+const TABLE: u8 = 1;
+
+type TrackBand = (usize, f32, f32);
+type ColumnGroupBorderStyle = Option<(usize, Rc<ComputedStyle>)>;
+
+fn grid_column_border_styles(
     table: &LayoutBox,
     g: &Grid,
-    tstyle: &ComputedStyle,
-    cell_styles: &[Rc<ComputedStyle>],
     orig: &impl Fn(&LayoutBox) -> Rc<ComputedStyle>,
-) -> Vec<[BorderCandidate; 4]> {
-    let nrows = g.rows.len();
+) -> (Vec<Option<Rc<ComputedStyle>>>, Vec<ColumnGroupBorderStyle>) {
     let ncols = g.ncols;
-    let row_styles: Vec<Rc<ComputedStyle>> = g.rows.iter().map(|p| orig(row_ref(table, *p))).collect();
-    let group_style = |r: usize| -> Option<Rc<ComputedStyle>> { g.row_group[r].map(|i| orig(&table.children[i])) };
-    fn side(s: &ComputedStyle, k: usize, rank: u8) -> BorderCandidate {
-        let (w, st, c) = match k {
-            0 => (s.border_width.top, s.border_style.top, s.border_color.top),
-            1 => (s.border_width.right, s.border_style.right, s.border_color.right),
-            2 => (s.border_width.bottom, s.border_style.bottom, s.border_color.bottom),
-            _ => (s.border_width.left, s.border_style.left, s.border_color.left),
-        };
-        (if st.is_visible() { w } else { 0.0 }, st, c, rank)
-    }
-    fn style_rank(s: BorderStyle) -> u8 {
-        match s {
-            BorderStyle::Double => 6,
-            BorderStyle::Solid => 5,
-            BorderStyle::Dashed => 4,
-            BorderStyle::Dotted => 3,
-            BorderStyle::Ridge => 2,
-            BorderStyle::Groove => 1,
-            BorderStyle::None | BorderStyle::Hidden => 0,
-        }
-    }
-    fn better(a: BorderCandidate, b: BorderCandidate) -> BorderCandidate {
-        // `hidden` suppresses every other border (CSS 2.1 §17.6.2.1).
-        if a.1 == BorderStyle::Hidden {
-            return a;
-        }
-        if b.1 == BorderStyle::Hidden {
-            return b;
-        }
-        let ka = (a.0, style_rank(a.1), a.3);
-        let kb = (b.0, style_rank(b.1), b.3);
-        if kb.0 > ka.0 || (kb.0 == ka.0 && (kb.1 > ka.1 || (kb.1 == ka.1 && kb.2 > ka.2))) {
-            b
-        } else {
-            a
-        }
-    }
-    // Two cells' borders differing only in colour: the one nearer the
-    // start (left in ltr, right in rtl: the previous column) and the
-    // top wins (CSS 2.1 §17.6.2.1, rule 5).
-    fn earlier_wins(own: BorderCandidate, earlier: BorderCandidate) -> BorderCandidate {
-        let b = better(own, earlier);
-        if b.1 != BorderStyle::Hidden && own.1 != BorderStyle::Hidden && b == own && own.0 == earlier.0 && style_rank(own.1) == style_rank(earlier.1) && own.3 == earlier.3 {
-            earlier
-        } else {
-            b
-        }
-    }
-    const CELL: u8 = 6;
-    const ROW: u8 = 5;
-    const GROUP: u8 = 4;
-    const COL: u8 = 3;
-    const COLGROUP: u8 = 2;
-    const TABLE: u8 = 1;
     // Column and column-group styles per column (their boxes carry no
     // borders: read them from the cascade).
     let mut col_style: Vec<Option<Rc<ComputedStyle>>> = vec![None; ncols];
@@ -1451,6 +1497,211 @@ fn collapsed_border_winners(
             }
         }
     }
+    (col_style, colgroup)
+}
+
+const NO_BORDER: BorderCandidate = (0.0, BorderStyle::None, Color::TRANSPARENT, 0);
+
+struct VisibleTableBorders<'a> {
+    grid: &'a Grid,
+    rows: &'a [TrackBand],
+    columns: &'a [TrackBand],
+    rtl: bool,
+    table: &'a ComputedStyle,
+    cells: &'a [Rc<ComputedStyle>],
+    row_styles: &'a [Rc<ComputedStyle>],
+    row_groups: &'a [Option<Rc<ComputedStyle>>],
+    col_styles: &'a [Option<Rc<ComputedStyle>>],
+    col_groups: &'a [ColumnGroupBorderStyle],
+}
+
+#[derive(Clone, Copy)]
+struct VisibleSeam {
+    border: BorderCandidate,
+    paint: [bool; 2],
+}
+
+impl VisibleSeam {
+    fn widths(self) -> [f32; 2] {
+        let w = self.border.0;
+        [earlier_border_half(w), later_border_half(w)]
+    }
+
+    fn extent(self, side: usize) -> f32 {
+        if self.paint[side] { self.widths()[side] } else { 0.0 }
+    }
+
+    fn segment(
+        self,
+        horizontal: bool,
+        cross: f32,
+        along: (f32, f32),
+    ) -> Option<(BorderCandidate, crate::tree::ProjectedTableBorder)> {
+        let (width, style, color, _) = self.border;
+        if width <= 0.0 || !style.is_visible() || along.1 <= along.0 {
+            return None;
+        }
+        let [first, second] = self.widths();
+        let start = cross - first;
+        let end = cross + second;
+        let clip_start = if self.paint[0] { start } else { cross };
+        let clip_end = if self.paint[1] { end } else { cross };
+        if clip_end <= clip_start {
+            return None;
+        }
+        let area = |lo, hi| if horizontal {
+            Rect::new(along.0, lo, along.1 - along.0, hi - lo)
+        } else {
+            Rect::new(lo, along.0, hi - lo, along.1 - along.0)
+        };
+        let rect = area(start, end);
+        let clip = (clip_start != start || clip_end != end).then(|| area(clip_start, clip_end));
+        Some((self.border, crate::tree::ProjectedTableBorder { rect, clip, horizontal, width, style, color }))
+    }
+}
+
+impl VisibleTableBorders<'_> {
+    fn cell_candidates(&self, before: Option<usize>, after: Option<usize>, sides: [usize; 2], earlier: usize) -> VisibleSeam {
+        let parts = [before, after];
+        let candidate = |i: usize| parts[i].map_or(NO_BORDER, |c| side(&self.cells[c], sides[i], CELL));
+        let paint = parts.map(|c| c.is_none_or(|c| self.cells[c].visibility != rabbithole_style::Visibility::Hidden));
+        VisibleSeam { border: better(candidate(earlier), candidate(1 - earlier)), paint }
+    }
+
+    fn horizontal(&self, edge: usize, col: usize) -> VisibleSeam {
+        let before = edge.checked_sub(1).map(|r| self.rows[r].0);
+        let after = self.rows.get(edge).map(|r| r.0);
+        let col = self.columns[col].0;
+        let a = before.and_then(|r| self.grid.slots[r][col]);
+        let b = after.and_then(|r| self.grid.slots[r][col]);
+        if a.is_some() && a == b {
+            return VisibleSeam { border: NO_BORDER, paint: [false; 2] };
+        }
+        let mut seam = self.cell_candidates(a, b, [2, 0], 0);
+        let groups = [before, after].map(|r| r.and_then(|r| self.grid.row_group[r]));
+        for (i, (row, edge_side)) in [(before, 2), (after, 0)].into_iter().enumerate() {
+            if let Some(row) = row {
+                seam.border = better(seam.border, side(&self.row_styles[row], edge_side, ROW));
+                if groups[0] != groups[1] {
+                    if let Some(group) = groups[i].and_then(|g| self.row_groups[g].as_ref()) {
+                        seam.border = better(seam.border, side(group, edge_side, GROUP));
+                    }
+                }
+            } else {
+                let edge_side = 2 - edge_side;
+                if let Some(col_style) = &self.col_styles[col] {
+                    seam.border = better(seam.border, side(col_style, edge_side, COL));
+                }
+                if let Some((_, group)) = &self.col_groups[col] {
+                    seam.border = better(seam.border, side(group, edge_side, COLGROUP));
+                }
+                seam.border = better(seam.border, side(self.table, edge_side, TABLE));
+                seam.paint[i] = self.table.visibility != rabbithole_style::Visibility::Hidden;
+            }
+        }
+        seam
+    }
+
+    fn vertical(&self, row: usize, edge: usize) -> VisibleSeam {
+        let before = edge.checked_sub(1).map(|c| self.columns[c].0);
+        let after = self.columns.get(edge).map(|c| c.0);
+        let row = self.rows[row].0;
+        let a = before.and_then(|c| self.grid.slots[row][c]);
+        let b = after.and_then(|c| self.grid.slots[row][c]);
+        if a.is_some() && a == b {
+            return VisibleSeam { border: NO_BORDER, paint: [false; 2] };
+        }
+        let mut seam = self.cell_candidates(a, b, [1, 3], usize::from(self.rtl));
+        let groups = [before, after].map(|c| c.and_then(|c| self.col_groups[c].as_ref().map(|g| g.0)));
+        let owners = [(before, 1), (after, 3)];
+        for i in [usize::from(self.rtl), usize::from(!self.rtl)] {
+            let (col, edge_side) = owners[i];
+            if let Some(col) = col {
+                if let Some(col_style) = &self.col_styles[col] {
+                    seam.border = better(seam.border, side(col_style, edge_side, COL));
+                }
+                if groups[0] != groups[1] {
+                    if let Some((_, group)) = &self.col_groups[col] {
+                        seam.border = better(seam.border, side(group, edge_side, COLGROUP));
+                    }
+                }
+            } else {
+                let edge_side = 4 - edge_side;
+                seam.border = better(seam.border, side(&self.row_styles[row], edge_side, ROW));
+                if let Some(group) = self.grid.row_group[row].and_then(|g| self.row_groups[g].as_ref()) {
+                    seam.border = better(seam.border, side(group, edge_side, GROUP));
+                }
+                seam.border = better(seam.border, side(self.table, edge_side, TABLE));
+                seam.paint[i] = self.table.visibility != rabbithole_style::Visibility::Hidden;
+            }
+        }
+        seam
+    }
+
+    fn segments(&self) -> Vec<crate::tree::ProjectedTableBorder> {
+        let nr = self.rows.len();
+        let nc = self.columns.len();
+        let horizontal: Vec<_> = (0..=nr).map(|r| (0..nc).map(|c| self.horizontal(r, c)).collect::<Vec<_>>()).collect();
+        let vertical: Vec<_> = (0..nr).map(|r| (0..=nc).map(|c| self.vertical(r, c)).collect::<Vec<_>>()).collect();
+        let mut segments = Vec::new();
+        for r in 0..=nr {
+            let before = r.checked_sub(1).map(|r| self.rows[r].2);
+            let after = self.rows.get(r).map(|r| r.1);
+            let y = before.or(after).unwrap();
+            let join = |c: usize, side| {
+                let extent = |row: &Vec<VisibleSeam>| row[c].extent(side);
+                let before = r.checked_sub(1).map_or(0.0, |r| extent(&vertical[r]));
+                let after = vertical.get(r).map_or(0.0, extent);
+                before.max(after)
+            };
+            for (c, &(_, left, right)) in self.columns.iter().enumerate() {
+                let along = (left - join(c, 0), right + join(c + 1, 1));
+                let winner = horizontal[r][c];
+                if let (Some(before), Some(after)) = (before, after) {
+                    if after > before {
+                        let first = VisibleSeam { paint: [winner.paint[0], false], ..winner };
+                        let second = VisibleSeam { paint: [false, winner.paint[1]], ..winner };
+                        segments.extend(first.segment(true, before, along));
+                        segments.extend(second.segment(true, after, along));
+                        continue;
+                    }
+                }
+                segments.extend(winner.segment(true, y, along));
+            }
+        }
+        for (r, &(_, top, bottom)) in self.rows.iter().enumerate() {
+            let join = |c: usize, edge: usize, side| {
+                let before = c.checked_sub(1).map_or(0.0, |c| horizontal[edge][c].extent(side));
+                let after = horizontal[edge].get(c).map_or(0.0, |seam| seam.extent(side));
+                before.max(after)
+            };
+            for c in 0..=nc {
+                let x = self.columns.get(c).map_or(self.columns[nc - 1].2, |c| c.1);
+                segments.extend(vertical[r][c].segment(
+                    false, x, (top - join(c, r, 0), bottom + join(c, r + 1, 1)),
+                ));
+            }
+        }
+        // At crossings, paint higher-priority borders above weaker ones.
+        segments.sort_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then_with(|| (style_rank(a.1), a.3).cmp(&(style_rank(b.1), b.3))));
+        segments.into_iter().map(|(_, segment)| segment).collect()
+    }
+}
+
+/// Find the winners on the sides of each cell in this grid. Cell identities
+/// use tree paths independently of their track indices in the grid.
+fn collapsed_border_winners(
+    table: &LayoutBox,
+    g: &Grid,
+    tstyle: &ComputedStyle,
+    cell_styles: &[Rc<ComputedStyle>],
+    orig: &impl Fn(&LayoutBox) -> Rc<ComputedStyle>,
+) -> Vec<[BorderCandidate; 4]> {
+    let nrows = g.rows.len();
+    let ncols = g.ncols;
+    let row_styles: Vec<Rc<ComputedStyle>> = g.rows.iter().map(|p| orig(row_ref(table, *p))).collect();
+    let group_style = |r: usize| -> Option<Rc<ComputedStyle>> { g.row_group[r].map(|i| orig(&table.children[i])) };
+    let (col_style, colgroup) = grid_column_border_styles(table, g, orig);
     let has_cols = !g.col_boxes.is_empty();
     let group_id = |k: usize| colgroup[k].as_ref().map(|(i, _)| *i);
     let col_side = |cand: BorderCandidate, k: usize, sd: usize| -> BorderCandidate {

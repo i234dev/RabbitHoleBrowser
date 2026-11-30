@@ -2004,6 +2004,54 @@ fn captions_follow_the_projected_table_width() {
 }
 
 #[test]
+fn collapsed_border_row_projection_retains_metrics_but_changes_the_shared_paint() {
+    let fx = Fixture::new(
+        "<table><tr><td class=before></td></tr><tr class=removed><td></td></tr><tr><td class=after></td></tr></table>",
+        "body { margin: 0 } table { border-collapse: collapse } td { width: 30px; height: 20px; padding: 0 } \
+         .before { border-bottom: 4px solid red } .removed { visibility: collapse } \
+         .removed td { border-top: 10px solid orange; border-bottom: 10px solid orange } \
+         .after { border-top: 6px solid blue }",
+    );
+    let tree = fx.layout();
+    let rows = fx.find(&tree, "tr");
+    assert_eq!(rows.iter().map(|row| row.rect.h).collect::<Vec<_>>(), [25.0, 0.0, 25.0]);
+    let cells = fx.find(&tree, "td");
+    assert_eq!(cells[0].style.border_width.bottom, 5.0);
+    assert_eq!(cells[2].style.border_width.top, 5.0);
+    let mut canvas = Canvas::new(80, 80);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    let pixel = |y: usize| canvas.data[y * 80 + 10];
+    assert_eq!(pixel(20), 0xffffff);
+    assert_eq!(pixel(23), 0x0000ff);
+    assert_eq!(pixel(27), 0x0000ff);
+    assert_eq!(pixel(29), 0xffffff);
+}
+
+#[test]
+fn collapsed_border_column_projection_resolves_each_segment_of_a_rowspan() {
+    let fx = Fixture::new(
+        "<table><col><col class=removed><col>\
+         <tr><td rowspan=2 class=before></td><td class=spacer></td><td class=top></td></tr>\
+         <tr><td class=spacer></td><td class=bottom></td></tr></table>",
+        "body { margin: 0 } table { border-collapse: collapse } td { width: 20px; height: 20px; padding: 0 } \
+         .removed { visibility: collapse } .before { border-right: 4px solid red } \
+         .spacer { border-left: 10px solid orange; border-right: 10px solid orange } \
+         .top { border-left: 6px solid blue } .bottom { border-left: 2px solid green }",
+    );
+    let tree = fx.layout();
+    let cells = fx.find(&tree, "td");
+    assert_eq!(cells[0].style.border_width.right, 5.0);
+    assert_eq!(cells[1].rect.w, 0.0);
+    assert_eq!(cells[3].rect.w, 0.0);
+    let seam = cells[0].rect.right() as usize;
+    let mut canvas = Canvas::new(80, 80);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    assert_eq!(canvas.data[10 * 80 + seam], 0x0000ff);
+    assert_eq!(canvas.data[30 * 80 + seam], 0xff0000);
+    assert_eq!(canvas.data[30 * 80 + seam + 3], 0xffffff);
+}
+
+#[test]
 fn collapsed_table_borders_paint_after_block_backgrounds_before_inline_content() {
     let markup = "<table><tr><td><div class=overflow><div class=overlay></div></div></td></tr></table>";
     for (display, color) in [("block", 0x008000), ("inline-block", 0xff0000)] {
