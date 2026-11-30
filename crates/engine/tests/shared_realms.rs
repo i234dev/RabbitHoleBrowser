@@ -90,6 +90,28 @@ fn same_origin_frames_share_objects_with_per_realm_intrinsics() {
 }
 
 #[test]
+fn response_body_buffers_use_the_receivers_realm() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<p>receiver</p>"));
+    eval(&e, &mut page, r#"
+        var bufferRealms;
+        (async () => {
+            const realm = frames[0];
+            const arrayBuffer = await Response.prototype.arrayBuffer.call(new realm.Response(new realm.Uint8Array([1])));
+            const bytes = await Response.prototype.bytes.call(new realm.Response(new realm.Uint8Array([2])));
+            bufferRealms = [
+                Object.getPrototypeOf(arrayBuffer) === realm.ArrayBuffer.prototype,
+                Object.getPrototypeOf(bytes) === realm.Uint8Array.prototype,
+                Object.getPrototypeOf(bytes.buffer) === realm.ArrayBuffer.prototype,
+                new Uint8Array(arrayBuffer)[0], bytes[0],
+            ].join();
+        })().catch(error => bufferRealms = String(error));
+    "#);
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "bufferRealms"), "true,true,true,1,2");
+}
+
+#[test]
 fn a_frame_calls_into_its_parent_while_the_parent_runs() {
     let mut e = engine();
     let inner = "<script>function relay(n) { return parent.back(n) + 1; } function leaf(n) { return n * 2; }</script>";
