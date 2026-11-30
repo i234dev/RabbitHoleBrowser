@@ -304,8 +304,12 @@ fn custom_element_callback_errors_report_to_the_callbacks_realm() {
         target.savedError = marker;
         const seen = [];
         window.addEventListener('error', event => { seen.push('owner'); event.preventDefault(); });
-        target.addEventListener('error', event => {
-            seen.push(event.target === target, event.error === marker, event.message);
+        target.onerror = function (message, source, line, column, error) {
+            seen.push(this === target, error === marker, message);
+            return true;
+        };
+        target.addEventListener('error', function (event) {
+            seen.push(this === event.currentTarget, event.target === target, event.error === marker);
             event.preventDefault();
         });
         target.reportError = () => seen.push('overwritten');
@@ -316,24 +320,34 @@ fn custom_element_callback_errors_report_to_the_callbacks_realm() {
         document.body.appendChild(element);
         [...seen, element instanceof XReported].join('|');
     "#);
-    assert_eq!(result, "true|true|marker|true");
+    assert_eq!(result, "true|true|marker|true|true|true|true");
 }
 
 #[test]
 fn window_event_targets_use_the_callers_window_identity() {
     let mut e = engine();
-    let mut page = load(&mut e, &with_frame("<script>window.addEventListener('probe', e => { window.seen = e.target === window && e.currentTarget === window && e.composedPath()[0] === window; });</script>"));
+    let mut page = load(&mut e, &with_frame(r#"<script>
+        window.addEventListener('probe', function (event) {
+            window.seen = this === window && event.target === window &&
+                event.currentTarget === window && event.composedPath()[0] === window;
+        });
+    </script>"#));
     let result = check(&e, &mut page, "f", r#"
         const w = f.contentWindow;
-        let observed;
-        w.addEventListener('probe', e => {
-            observed = e.target === w && e.currentTarget === w && e.composedPath()[0] === w;
-        });
+        let observed, objectObserved;
+        w.addEventListener('probe', function (event) {
+            observed = this === w && event.target === w &&
+                event.currentTarget === w && event.composedPath()[0] === w;
+        }, {once: true});
+        const observer = {
+            handleEvent(event) { objectObserved = this === observer && event.currentTarget === w; }
+        };
+        w.addEventListener('probe', observer);
         const event = new w.Event('probe');
         w.dispatchEvent(event);
-        [observed, w.seen, event.target === w, event.currentTarget === null].join(',');
+        [observed, objectObserved, w.seen, event.target === w, event.currentTarget === null].join(',');
     "#);
-    assert_eq!(result, "true,true,true,true");
+    assert_eq!(result, "true,true,true,true,true");
 }
 
 #[test]
