@@ -19,7 +19,11 @@ impl Engine {
         let shortcut = mods.ctrl || mods.meta;
         let extend = mods.shift && matches!(key, "ArrowLeft" | "ArrowRight");
         let all = shortcut && matches!(key, "a" | "A");
-        if !(extend || all) || mods.alt || page.state.focused.is_some_and(|node| crate::pointer::is_text_entry(&page.doc, node)) {
+        let native_control = page.state.focused.is_some_and(|node| {
+            matches!(page.doc.tag(node), Some("input" | "textarea"))
+                && crate::pointer::is_text_entry(&page.doc, node)
+        });
+        if !(extend || all) || mods.alt || native_control {
             return None;
         }
         let host = page.state.focused.and_then(|node| page.doc.editing_host(node));
