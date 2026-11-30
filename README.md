@@ -20,7 +20,7 @@ _Both images were produced by RabbitHole's renderer: every pixel comes from its 
 
 ## Status (v0.2.57)
 
-[Download RabbitHole 0.2.56 for Windows, Linux or Apple silicon](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.56).
+[Download RabbitHole 0.2.57 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.57).
 
 RabbitHole is young but already runs real, heavy sites: Google search,
 YouTube (playback with sound and AV1/VP9 video), Wikipedia,
@@ -42,7 +42,14 @@ editing commands, including focus and selection restoration. The cascade
 evaluates parameterless CSS custom functions with tree-scoped names and
 container conditions, including on elements styled through `::part()`.
 Android arm64 builds use the baseline JavaScript JIT by default.
+Repeated DOM queries reuse previously parsed selectors and match the current
+document on every call.
 [Targeted compatibility checks](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md)
+
+On 30 November, repeated selector queries dropped from 13.68 to 2.68 ms in a
+paired Dell fixture. Full Speedometer 3.1 measured 0.99813× versus 0.2.56
+and 0.99419× versus 0.2.55. The 0.2.56 difference fell within the observed
+same-binary variation. [Dell measurements](docs/benchmarks/speedometer-2026-11-30-v0.2.57.md)
 
 Version 0.2.56 adds scrolling with the arrow keys, Space, Page Up, Page Down,
 Home and End. It corrects grid, flex and vertical layout, inline fixed
@@ -353,16 +360,16 @@ CSSOM, and bounded legacy frameset geometry. Directed visual checks passed
 
 | Suite | Result | Notes |
 |---|---|---|
-| **test262** (ECMAScript) | **99.99 %** (46,060 / 46,064 run) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT; 1,200 / 1,200 eligible Intl cases. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
-| **WPT testharness** (web APIs: DOM, HTML, Encoding, Fetch, WebCrypto, editing, CSSOM, …) | **91.7 %** (1,943,677 / 2,118,802 subtests, 38,226 pages) | 2026-11-27, 0.2.50 engine `ea1b94b4`, WPT `831baf28`, natively discovered browser pages (1,946 wptserve variants not run); 0.2.48 had 89.8 % of 1,757,131 (pages that now complete add subtests), 0.2.45 87.4 % and 0.1.44 44.0 %; [measurement](docs/benchmarks/wpt-2026-11-27-v0.2.50.md) and `tools/wpt/` |
-| **WPT CSS reftests** (pixel comparison) | **87.0 %** (17,066 / 19,627) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`, 8 workers with automatic mouse actions. CSS Box, CSS Color and Selectors pass every reftest in their directories. [Measurement](docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md) |
-| **WebAssembly spec testsuite** | **100 %** (66,757 / 66,757) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, corpus `92a3d806`, profile ci, `spec_full`. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
-| html5lib tree construction | 1,945 / 1,945 | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`; 1,939 parser cases and 6 with script execution. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+| **test262** (ECMAScript) | **99.99 %** (46,060 / 46,064 run) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT. The 1,200 eligible Intl cases passed. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| **WPT testharness** (web APIs) | **91.9 %** (1,948,419 / 2,119,767 subtests, 38,226 pages) | Historical full run on 2026-11-29, 0.2.56 snapshot `51dc6a1c`, WPT `831baf28`, native browser manifest excluding wptserve variants. [Measurement](docs/benchmarks/wpt-2026-11-29-v0.2.56.md) |
+| **WPT CSS reftests** (pixel comparison) | **87.0 %** (17,066 / 19,627) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, WPT `831baf28`, 8 workers with automatic mouse actions. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| **WebAssembly spec testsuite** | **100 %** (66,757 / 66,757) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, corpus `92a3d806`, profile ci, `spec_full`. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| html5lib tree construction | 1,945 / 1,945 | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, WPT `831baf28`, 1,939 parser cases and 6 with script execution. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WHATWG URL tests | 899 / 899 (+ 278 / 278 setters) | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`, profile ci. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | Acid2 | **0 pixels** different from the reference | 2026-11-29, 0.2.56 candidate `51dc6a1c`, committed fixtures, both JIT modes, profile ci. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | Acid3 | 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`, numbered testharness cases. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | Framework suite (React 18/19, Vue 3, Svelte 5, Lit 3, Preact, Solid, Alpine, htmx, jQuery) | 66 / 66 in both modes | functional DOM/input checks on 2026-11-14 (Europe/Madrid), v0.1.11 source `b88c8ff`, WSL2/Linux x86-64; JIT off/on with threshold 0 and incremental-GC stress, profile ci; [measurement](docs/benchmarks/frameworks-2026-11-14-v0.1.11.json), not a timing benchmark |
-| Speedometer 3.1 | **0.992×** vs published 0.2.55 (median, 1 of 8 pairs) | 2026-11-29, candidate `51dc6a1c`, corpus `1386415be8fe`; 8 alternating pairs, 20 workloads × 3 iterations, aligned headless release, default JIT, i7-12700H/WSL2 x86-64/CPU 8. [Measurement](docs/benchmarks/speedometer-2026-11-29-v0.2.56.md) |
+| Speedometer 3.1 on the Dell | **0.99813×** vs pooled 0.2.56 (4 of 8 rounds) | 2026-11-30, candidate `a5be0de0`, corpus `1386415be8fe`, 20 workloads × 3 iterations, aligned headless release, native JIT and i7-12700H/WSL2 x86-64/CPU 8. [Measurement](docs/benchmarks/speedometer-2026-11-30-v0.2.57.md) |
 | JavaScript microbenchmarks | 27 cases, 432 observations | 2026-11-15, same v0.1.18 source and release/CPU conditions; individual medians/ranges, no aggregate speedup. `array_map` is **0.990×**. [All cases](docs/benchmarks/performance-2026-11-15-v0.1.18.md#individual-javascript-microbenchmarks) |
 | Directed CSS pixel controls | 33 / 33 | 2026-11-15, bootstrap source `37cb93d`, profile ci; CSS code identical to final 0.1.18. 31 WPT cases and 2 local controls; no fresh global CSS/WPT percentage. [Scope](docs/benchmarks/performance-2026-11-15-v0.1.18.md#directed-css-controls) |
 
