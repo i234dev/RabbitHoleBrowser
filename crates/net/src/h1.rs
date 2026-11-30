@@ -202,14 +202,14 @@ pub fn framing(method: &str, head: &Head) -> Framing {
         return Framing::Empty;
     }
     if let Some(te) = head.get("transfer-encoding") {
-        if te.to_ascii_lowercase().split(',').any(|t| t.trim() == "chunked") {
+        if te.to_ascii_lowercase().split(',').any(|t| t.trim_matches([' ', '\t']) == "chunked") {
             return Framing::Chunked;
         }
         return Framing::Close;
     }
     if let Some(cl) = head.get("content-length") {
         // Duplicate identical values ("5, 5") are tolerated.
-        let first = cl.split(',').next().unwrap_or("").trim();
+        let first = cl.split(',').next().unwrap_or("").trim_matches([' ', '\t']);
         if let Ok(n) = first.parse::<u64>() {
             return if n == 0 { Framing::Empty } else { Framing::Length(n) };
         }
@@ -226,7 +226,7 @@ pub fn keep_alive(head: &Head, framing: Framing) -> bool {
     if head.http10 {
         conn.contains("keep-alive")
     } else {
-        !conn.split(',').any(|t| t.trim() == "close")
+        !conn.split(',').any(|t| t.trim_matches([' ', '\t']) == "close")
     }
 }
 

@@ -38,12 +38,12 @@ impl CacheControl {
         let mut cc = CacheControl::default();
         for value in values {
             for d in value.split(',') {
-                let d = d.trim();
+                let d = d.trim_matches([' ', '\t']);
                 if d.is_empty() {
                     continue;
                 }
                 let (name, arg) = match d.split_once('=') {
-                    Some((n, a)) => (n.trim().to_ascii_lowercase(), Some(a.trim().trim_matches('"'))),
+                    Some((n, a)) => (n.trim_matches([' ', '\t']).to_ascii_lowercase(), Some(a.trim_matches([' ', '\t']).trim_matches('"'))),
                     None => (d.to_ascii_lowercase(), None),
                 };
                 let num = || arg.and_then(|a| a.parse::<u64>().ok());
@@ -165,7 +165,7 @@ impl CacheEntry {
     /// Current age in seconds (RFC 9111 4.2.3).
     pub fn current_age(&self, now: u64) -> u64 {
         let date = self.header("date").and_then(parse_http_date).unwrap_or(self.response_time);
-        let age_value = self.header("age").and_then(|a| a.trim().parse::<u64>().ok()).unwrap_or(0);
+        let age_value = self.header("age").and_then(|a| a.trim_matches([' ', '\t']).parse::<u64>().ok()).unwrap_or(0);
         let apparent_age = self.response_time.saturating_sub(date);
         let response_delay = self.response_time.saturating_sub(self.request_time);
         let corrected_age_value = age_value + response_delay;
@@ -249,7 +249,7 @@ pub(crate) fn storable_request<T: AsRef<[u8]>>(method: &str, status: u16, req_he
     if rcc.no_store || cc.no_store {
         return false;
     }
-    if header(resp_headers, "vary").map(|v| v.split(',').any(|p| p.trim() == "*")).unwrap_or(false) {
+    if header(resp_headers, "vary").map(|v| v.split(',').any(|p| p.trim_matches([' ', '\t']) == "*")).unwrap_or(false) {
         return false;
     }
     if request_header(req_headers, "authorization").is_some() && !(cc.public || cc.must_revalidate || cc.s_maxage.is_some()) {
@@ -642,7 +642,7 @@ impl HttpCache {
         let vary: Vec<(String, Vec<u8>)> = header(resp_headers, "vary")
             .map(|v| {
                 v.split(',')
-                    .map(|n| n.trim().to_ascii_lowercase())
+                    .map(|n| n.trim_matches([' ', '\t']).to_ascii_lowercase())
                     .filter(|n| !n.is_empty())
                     .map(|n| {
                         let val = request_header(req_headers, &n).map(normalize_vary_value).unwrap_or_default();

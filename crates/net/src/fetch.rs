@@ -1283,7 +1283,7 @@ impl Fetcher {
             }
         }
         let encoded = !crate::coding::content_codings(&resp.headers).is_empty();
-        let content_length = if encoded { None } else { resp.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.trim().parse::<u64>().ok()) };
+        let content_length = if encoded { None } else { resp.headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.trim_matches([' ', '\t']).parse::<u64>().ok()) };
         let decoded = if method == "HEAD" { resp.body } else { decode_content(&resp.headers, resp.body) };
         let body: Box<dyn Read + Send> = match &cache {
             Some(c) if cache::storable_request(method, resp.status, headers, &resp.headers) => Box::new(CacheTee {

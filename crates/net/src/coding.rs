@@ -17,7 +17,7 @@ pub fn content_codings(headers: &[(String, String)]) -> Vec<String> {
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         .flat_map(|(_, v)| v.split(','))
-        .map(|c| c.trim().to_ascii_lowercase())
+        .map(|c| c.trim_matches([' ', '\t']).to_ascii_lowercase())
         .filter(|c| !c.is_empty() && c != "identity")
         .collect()
 }
