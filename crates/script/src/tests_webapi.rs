@@ -1986,6 +1986,37 @@ fn dom_token_list_iterators_track_attribute_changes() {
     assert_eq!(out, "'true|true|true|true|true|true|true|true'");
 }
 
+#[test]
+fn adopted_element_keeps_live_token_lists() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const el = document.createElement('output');
+        const classes = el.classList;
+        const outputFor = el.htmlFor;
+        classes.add('initial');
+        outputFor.add('before');
+        const iterator = outputFor.values();
+        const first = iterator.next().value;
+        const newDoc = document.implementation.createHTMLDocument('');
+        newDoc.adoptNode(el);
+        outputFor.add('after');
+        el.setAttribute('class', 'new token');
+        window.result = [
+            el.ownerDocument === newDoc,
+            el.htmlFor === outputFor,
+            String(outputFor),
+            el.getAttribute('for'),
+            first,
+            iterator.next().value,
+            el.classList === classes,
+            [...classes].join(' ')
+        ].join('|');
+        "#,
+    );
+    assert_eq!(out, "'true|true|before after|before after|before|after|true|new token'");
+}
+
 /// `navigator.connection`, the battery manager and `navigator.mediaDevices`
 /// are event targets: media players subscribe to connection `change` at
 /// startup, and a plain object there aborted their whole bundle.
