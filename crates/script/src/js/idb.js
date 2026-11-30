@@ -277,6 +277,7 @@
     if (st.snapshot) {
       const data = dbs.get(st.db[S].name);
       if (data) { data.stores = st.snapshot.stores; data.version = st.snapshot.version; }
+      if (st.mode === 'versionchange') st.db[S].version = st.snapshot.version;
     }
     st.db[S].txs.delete(tx);
     task(() => {

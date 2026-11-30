@@ -1057,6 +1057,46 @@ fn indexeddb_required_key_arguments_distinguish_missing_and_undefined() {
 }
 
 #[test]
+fn indexeddb_aborted_upgrade_restores_visible_version_before_events() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        function abortUpgrade(name, version) {
+          return new Promise(resolve => {
+            const request = indexedDB.open(name, version);
+            let database;
+            request.onupgradeneeded = () => {
+              database = request.result;
+              const transaction = request.transaction;
+              console.log(name, 'upgrade', database.version);
+              transaction.onabort = () => console.log(name, 'abort', transaction.db.version);
+              transaction.abort();
+            };
+            request.onerror = () => {
+              console.log(name, 'error', database.version, request.error.name);
+              resolve();
+            };
+          });
+        }
+        (async () => {
+          await abortUpgrade('new', 2);
+          await new Promise(resolve => {
+            const request = indexedDB.open('old', 1);
+            request.onsuccess = () => { request.result.close(); resolve(); };
+          });
+          await abortUpgrade('old', 2);
+          console.log('databases', JSON.stringify(await indexedDB.databases()));
+        })();
+        "#,
+    );
+    assert_eq!(out, [
+        "new upgrade 2", "new abort 0", "new error 0 AbortError",
+        "old upgrade 2", "old abort 1", "old error 1 AbortError",
+        "databases [{\"name\":\"old\",\"version\":1}]",
+    ]);
+}
+
+#[test]
 fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
     let out = logs_of(
         "<html><body></body></html>",
