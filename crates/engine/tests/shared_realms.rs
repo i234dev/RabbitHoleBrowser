@@ -223,6 +223,32 @@ fn moving_custom_elements_to_a_frame_delivers_disconnection_before_adoption() {
 }
 
 #[test]
+fn moving_a_shadow_host_to_a_frame_adopts_its_root_and_custom_element() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<title>Frame</title>"));
+    let result = check(&e, &mut page, "f", r#"
+        const target = f.contentDocument;
+        const trace = [];
+        class XShadowChild extends HTMLElement {
+            disconnectedCallback() { trace.push('disconnected'); }
+            adoptedCallback(from, to) { trace.push('adopted:' + (from === document && to === target)); }
+            connectedCallback() { trace.push('connected:' + (this.ownerDocument === target)); }
+        }
+        customElements.define('x-shadow-child', XShadowChild);
+        const host = document.createElement('div');
+        const root = host.attachShadow({mode: 'open'});
+        const child = root.appendChild(document.createElement('x-shadow-child'));
+        document.body.appendChild(host);
+        trace.length = 0;
+        target.body.appendChild(host);
+        [...trace, host.shadowRoot === root, root.firstChild === child,
+            root.ownerDocument === target, child.ownerDocument === target,
+            child instanceof XShadowChild, child.matches(':defined')].join('|');
+    "#);
+    assert_eq!(result, "disconnected|adopted:true|connected:true|true|true|true|true|true|true");
+}
+
+#[test]
 fn custom_element_construction_errors_report_to_the_definition_global() {
     let mut e = engine();
     let mut page = load(&mut e, &format!("{}<iframe id=owner srcdoc='<p>Owner</p>'></iframe>",

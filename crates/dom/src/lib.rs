@@ -1290,9 +1290,23 @@ impl Document {
 
     /// Clone a node from another document, with optional light descendants.
     pub fn import_node(&mut self, other: &Document, root: NodeId, deep: bool) -> NodeId {
+        self.copy_from_document(other, root, deep, false)
+    }
+
+    /// Copy the contents of an adopted subtree across arenas. Adoption
+    /// preserves shadow roots and custom element state independently of
+    /// whether the host is clonable.
+    pub fn import_adopted_subtree(&mut self, other: &Document, root: NodeId) -> NodeId {
+        self.copy_from_document(other, root, true, true)
+    }
+
+    fn copy_from_document(&mut self, other: &Document, root: NodeId, deep: bool, adopting: bool) -> NodeId {
         let copy = self.create(other.nodes[root].data.clone());
         self.copy_attr_namespaces_from(Some(other), root, copy);
         self.copy_node_kind(Some(other), root, copy);
+        if adopting && other.defined_custom.contains(&root) {
+            self.defined_custom.insert(copy);
+        }
         if let Some(is) = other.custom_element_is.get(&root) {
             self.custom_element_is.insert(copy, is.clone());
         }
@@ -1307,7 +1321,7 @@ impl Document {
         }
         if deep {
             for c in other.children(root) {
-                let cc = self.import_subtree(other, c);
+                let cc = self.copy_from_document(other, c, true, adopting);
                 self.append_child(copy, cc);
             }
             if let Some(&content) = other.template_contents.get(&root) {
@@ -1318,14 +1332,21 @@ impl Document {
                 }
             }
         }
-        if let Some((root, info)) = other.clonable_shadow_root(root) {
+        let shadow = if adopting {
+            other.shadow_root(root).map(|shadow| (shadow, other.shadow_info.get(&shadow).copied()))
+        } else {
+            other.clonable_shadow_root(root).map(|(shadow, info)| (shadow, Some(info)))
+        };
+        if let Some((root, info)) = shadow {
             let target = self.attach_shadow(copy);
-            self.shadow_info.insert(target, info);
+            if let Some(info) = info {
+                self.shadow_info.insert(target, info);
+            }
             if let Some(id) = other.shadow_reference_targets.get(&root).cloned() {
                 self.shadow_reference_targets.insert(target, id);
             }
             for child in other.children(root) {
-                let cloned = self.import_subtree(other, child);
+                let cloned = self.copy_from_document(other, child, true, adopting);
                 self.append_child(target, cloned);
             }
         }

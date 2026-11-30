@@ -688,6 +688,50 @@ fn custom_element_reactions_keep_the_registered_lifecycle_functions() {
 }
 
 #[test]
+fn adopting_a_shadow_host_keeps_nested_roots_and_callback_order() {
+    let (mut env, mut host) = setup("<div></div>");
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        const target = document.implementation.createHTMLDocument('');
+        class XShadowAdopt extends HTMLElement {
+            connectedCallback() { trace.push('connect:' + this.id); }
+            disconnectedCallback() { trace.push('disconnect:' + this.id); }
+            adoptedCallback(from, to) { trace.push(`adopt:${this.id}:${from === document && to === target}`); }
+        }
+        customElements.define('x-shadow-adopt', XShadowAdopt);
+        function create(id) {
+            const element = document.createElement('x-shadow-adopt');
+            element.id = id;
+            return element;
+        }
+        const outer = create('outer');
+        const closed = outer.attachShadow({mode: 'closed'});
+        const inner = closed.appendChild(create('inner'));
+        const open = inner.attachShadow({mode: 'open'});
+        const deep = open.appendChild(create('deep'));
+        const light = outer.appendChild(create('light'));
+        closed.addEventListener('verify', () => trace.push('listener'));
+        document.body.appendChild(outer);
+        trace.length = 0;
+        target.adoptNode(outer);
+        console.log(trace.join('|'));
+        console.log(closed.host === outer, outer.shadowRoot === null, closed.firstChild === inner,
+            inner.shadowRoot === open, open.firstChild === deep, outer.firstChild === light,
+            [outer, closed, inner, open, deep, light].every(node => node.ownerDocument === target),
+            deep.matches(':defined'), inner.cloneNode(true).shadowRoot === null);
+        trace.length = 0;
+        target.body.appendChild(outer);
+        inner.dispatchEvent(new Event('verify', {bubbles: true}));
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(out, [
+        "disconnect:outer|disconnect:inner|disconnect:deep|disconnect:light|adopt:outer:true|adopt:inner:true|adopt:deep:true|adopt:light:true",
+        "true true true true true true true true true",
+        "connect:outer|connect:inner|connect:deep|connect:light|listener",
+    ]);
+}
+
+#[test]
 fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
     let (mut env, mut host) = setup(r#"<div id=target></div><script id=def></script><a is=x-named-anchor name=first></a><a is=x-named-anchor name=""></a>"#);
     host.set_current_script(env.doc.element_by_id("def"));
