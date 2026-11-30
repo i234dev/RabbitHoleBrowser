@@ -586,7 +586,7 @@ pub(crate) fn make_weak(realm: &mut Realm, index: u16, state: &Rc<RefCell<HostSt
     let mut own: std::collections::HashSet<rabbithole_js::ObjectId> = st.own_roots.iter().copied().collect();
     own.extend(st.wrappers.values().copied());
     own.extend(st.protos.values().copied());
-    own.extend(st.child_lists.values().map(|(l, _)| *l));
+    own.extend(st.child_lists.values().map(|list| list.0));
     own.insert(st.root_array);
     own.insert(st.document_obj);
     drop(st);
