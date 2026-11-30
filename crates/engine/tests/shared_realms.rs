@@ -244,6 +244,31 @@ fn custom_element_construction_errors_report_to_the_definition_global() {
 }
 
 #[test]
+fn custom_element_callback_errors_report_to_the_callbacks_realm() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<title>Callbacks</title>"));
+    let result = check(&e, &mut page, "f", r#"
+        const target = f.contentWindow;
+        const marker = new Error('marker');
+        target.savedError = marker;
+        const seen = [];
+        window.addEventListener('error', event => { seen.push('owner'); event.preventDefault(); });
+        target.addEventListener('error', event => {
+            seen.push(event.target === target, event.error === marker, event.message);
+            event.preventDefault();
+        });
+        target.reportError = () => seen.push('overwritten');
+        class XReported extends HTMLElement {}
+        XReported.prototype.connectedCallback = new target.Function('throw savedError');
+        customElements.define('x-reported', XReported);
+        const element = document.createElement('x-reported');
+        document.body.appendChild(element);
+        [...seen, element instanceof XReported].join('|');
+    "#);
+    assert_eq!(result, "true|true|marker|true");
+}
+
+#[test]
 fn window_event_targets_use_the_callers_window_identity() {
     let mut e = engine();
     let mut page = load(&mut e, &with_frame("<script>window.addEventListener('probe', e => { window.seen = e.target === window && e.currentTarget === window && e.composedPath()[0] === window; });</script>"));
