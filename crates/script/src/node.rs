@@ -274,10 +274,20 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     remove_node(realm, child);
     // (Main document, script-created documents and same-origin frame
     // documents all go through `with_doc`.)
-    let (snapshot, snapshot_root, old) = with_doc(child.doc, |doc| {
+    let (snapshot, snapshot_root, old, sheet_roots) = with_doc(child.doc, |doc| {
         let mut snapshot = Document::new();
         let root = snapshot.import_adopted_subtree(doc, child.node);
-        (snapshot, root, doc.shadow_including_descendants(child.node))
+        let old = doc.shadow_including_descendants(child.node);
+        let mut sheet_roots = Vec::new();
+        if !doc.adopted_styles.is_empty() {
+            for (index, &node) in old.iter().enumerate() {
+                if doc.is_shadow_root(node) && doc.adopted_styles.contains_key(&node) {
+                    doc.adopted_styles.remove(&node);
+                    sheet_roots.push(index);
+                }
+            }
+        }
+        (snapshot, root, old, sheet_roots)
     });
     let (copied, new) = with_doc(target_doc, |doc| {
         let root = doc.import_adopted_subtree(&snapshot, snapshot_root);
@@ -288,6 +298,9 @@ pub(crate) fn adopt(realm: &mut Realm, child: NodeRef, target_doc: u32) -> NodeR
     crate::live::adopt_live_points(&moves);
     repoint_wrappers(realm, &moves, removed_from_connected_tree);
     crate::shadow::repoint_manual_slots(&moves);
+    if !sheet_roots.is_empty() {
+        crate::cssom::clear_adopted_style_sheets(realm, sheet_roots.into_iter().map(|index| moves[index].1));
+    }
     // Inserting a fragment from another document moves its children out:
     // the source fragment is left empty.
     if is_fragment(child) {
