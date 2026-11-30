@@ -2127,8 +2127,18 @@ impl Engine {
     }
 
     pub fn set_focus(&self, page: &mut Page, node: Option<NodeId>) -> bool {
-        self.frames.borrow_mut().record_focus(page.frame_id, node);
-        let changed = self.update_page_focus(page, node);
+        use rabbithole_script::focus::FocusUpdate;
+        let update = if node.is_some() { FocusUpdate::ActivateContext } else { FocusUpdate::ClearElement };
+        self.set_focus_with_update(page, node, update)
+    }
+
+    pub(crate) fn set_focus_with_update(&self, page: &mut Page, node: Option<NodeId>, update: rabbithole_script::focus::FocusUpdate) -> bool {
+        let focused = {
+            let mut registry = self.frames.borrow_mut();
+            registry.update_focus(page.frame_id, node, update);
+            if registry.document_has_focus(page.frame_id) { node } else { None }
+        };
+        let changed = self.update_page_focus(page, focused);
         if changed && page.has_dynamic_rules {
             self.restyle(page);
         }

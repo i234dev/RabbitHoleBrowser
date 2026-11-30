@@ -1907,9 +1907,17 @@ impl crate::focus::FocusContext for Realm {
         current_script_focus()
     }
 
-    fn set_focused(&mut self, target: Option<NodeId>) {
+    fn focused_context(&mut self) -> Option<u64> {
+        with_env(|env| env.focused_context())
+    }
+
+    fn focus_is_in_descendant(&mut self) -> bool {
+        with_env(|env| env.focus_is_in_descendant())
+    }
+
+    fn set_focused(&mut self, target: Option<NodeId>, update: crate::focus::FocusUpdate) {
         state().borrow_mut().focused = target;
-        with_env(|env| env.focus_node(target));
+        with_env(|env| env.update_focus(target, update));
     }
 
     fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
