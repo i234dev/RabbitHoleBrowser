@@ -4,6 +4,7 @@
 
 use crate::transport::Stream;
 use crate::url::Url;
+use crate::RequestHeaderValue;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::Instant;
 
@@ -24,7 +25,7 @@ impl H1Conn {
 
 /// Serialize and send a request. `headers` must not contain Host,
 /// Content-Length or Connection.
-pub fn write_request(conn: &mut H1Conn, method: &str, url: &Url, headers: &[(String, String)], body: Option<&[u8]>, proxy_auth: Option<&str>) -> io::Result<()> {
+pub fn write_request(conn: &mut H1Conn, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&[u8]>, proxy_auth: Option<&str>) -> io::Result<()> {
     let target = if conn.via_proxy {
         url.without_fragment().to_string()
     } else {
@@ -35,38 +36,36 @@ pub fn write_request(conn: &mut H1Conn, method: &str, url: &Url, headers: &[(Str
         }
         t
     };
-    let mut head = String::with_capacity(512);
-    head.push_str(method);
-    head.push(' ');
-    head.push_str(&target);
-    head.push_str(" HTTP/1.1\r\nHost: ");
-    head.push_str(&url.host_with_port());
-    head.push_str("\r\nConnection: keep-alive\r\n");
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(method.as_bytes());
+    buf.push(b' ');
+    buf.extend_from_slice(target.as_bytes());
+    buf.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    buf.extend_from_slice(url.host_with_port().as_bytes());
+    buf.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("connection") {
             continue;
         }
-        // Header injection guard.
-        if k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+        if !crate::headers::valid_wire_header(name, value.as_bytes()) {
             continue;
         }
-        head.push_str(k);
-        head.push_str(": ");
-        head.push_str(v);
-        head.push_str("\r\n");
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(b": ");
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
     }
-    if let Some(a) = proxy_auth.filter(|_| conn.via_proxy) {
-        head.push_str("Proxy-Authorization: ");
-        head.push_str(a);
-        head.push_str("\r\n");
+    if let Some(auth) = proxy_auth.filter(|_| conn.via_proxy) {
+        buf.extend_from_slice(b"Proxy-Authorization: ");
+        buf.extend_from_slice(auth.as_bytes());
+        buf.extend_from_slice(b"\r\n");
     }
     match body {
-        Some(b) => head.push_str(&format!("Content-Length: {}\r\n", b.len())),
-        None if matches!(method, "POST" | "PUT" | "PATCH") => head.push_str("Content-Length: 0\r\n"),
+        Some(body) => write!(buf, "Content-Length: {}\r\n", body.len())?,
+        None if matches!(method, "POST" | "PUT" | "PATCH") => buf.extend_from_slice(b"Content-Length: 0\r\n"),
         None => {}
     }
-    head.push_str("\r\n");
-    let mut buf = head.into_bytes();
+    buf.extend_from_slice(b"\r\n");
     let stream = conn.io.get_mut();
     match body {
         Some(b) if b.len() <= 64 * 1024 => {

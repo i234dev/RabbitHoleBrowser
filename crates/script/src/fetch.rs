@@ -7,7 +7,7 @@ use rabbithole_js::V;
 use crate::host::*;
 use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN};
-use rabbithole_net::{Body, Request, Url};
+use rabbithole_net::{Body, Request, RequestHeaderValue, Url};
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
@@ -664,16 +664,25 @@ fn request_header_change_allowed(fields: &[(String, String)], name: &str, edit: 
     }
     match edit {
         HeaderEdit::Delete => true,
-        HeaderEdit::Set(value) => name != "range" && rabbithole_net::cors::is_safelisted_request_header(name, value),
+        HeaderEdit::Set(value) => name != "range" && is_safelisted_byte_string(name, value),
         HeaderEdit::Append(value) => {
             if name == "range" {
                 return false;
             }
             let joined = fields.iter().filter(|(key, _)| key == name).map(|(_, v)| v.as_str())
                 .chain(std::iter::once(value)).collect::<Vec<_>>().join(", ");
-            rabbithole_net::cors::is_safelisted_request_header(name, &joined)
+            is_safelisted_byte_string(name, &joined)
         }
     }
+}
+
+fn is_safelisted_byte_string(name: &str, value: &str) -> bool {
+    if value.is_ascii() {
+        return rabbithole_net::cors::is_safelisted_request_header(name, value);
+    }
+    RequestHeaderValue::from_byte_string(value).is_some_and(|value| {
+        rabbithole_net::cors::is_safelisted_request_header_bytes(name, value.as_bytes())
+    })
 }
 
 fn header_change_allowed(realm: &mut Realm, id: ObjectId, name: &str, edit: HeaderEdit) -> JsResult<bool> {
@@ -1456,6 +1465,13 @@ pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: 
     Value::Object(o)
 }
 
+/// The request's Web IDL Headers view interprets every wire octet
+/// independently, even when the sequence would also decode as UTF-8.
+pub(crate) fn make_network_request(realm: &mut Realm, source: &Request) -> Value {
+    let headers = source.headers.iter().map(|(name, value)| (name.clone(), value.to_byte_string())).collect();
+    make_request(realm, &source.url.to_string(), &source.method, headers, source.body.as_ref().map(|body| body.data.clone()))
+}
+
 fn navigation_of(realm: &mut Realm, input: &Value) -> JsResult<Option<Request>> {
     let source = input.as_object().and_then(|id| realm.host_data::<BodyData>(id)).and_then(|body| body.navigation.clone());
     let Some(mut source) = source else { return Ok(None) };
@@ -1463,7 +1479,8 @@ fn navigation_of(realm: &mut Realm, input: &Value) -> JsResult<Option<Request>> 
     // list. Copy its current Headers before cloning or forwarding the request.
     let headers = realm.get_str(input.clone(), "headers")?;
     realm.native_root(headers.clone());
-    source.headers = headers_from_init(realm, &headers)?;
+    source.headers = byte_string_headers(headers_from_init(realm, &headers)?)
+        .map_err(|error| realm.throw_type_error(&error))?;
     Ok(Some(source))
 }
 fn credentials_name(value: rabbithole_net::CredentialsMode) -> &'static str { match value { rabbithole_net::CredentialsMode::Omit => "omit", rabbithole_net::CredentialsMode::Include => "include", _ => "same-origin" } }
@@ -1471,7 +1488,7 @@ fn redirect_name(value: rabbithole_net::RedirectMode) -> &'static str { match va
 /// Only host-created FetchEvents can create this slot. Clone preserves it;
 /// public RequestInit.mode='navigate' can never acquire it.
 pub(crate) fn make_navigation_request(realm: &mut Realm, source: &Request) -> Value {
-    let request = make_request(realm, &source.url.to_string(), &source.method, source.headers.clone(), source.body.as_ref().map(|b| b.data.clone()));
+    let request = make_network_request(realm, source);
     realm.native_root(request.clone());
     let id = request.as_object().unwrap();
     realm.host_data_mut::<BodyData>(id).unwrap().navigation = Some(source.clone());
@@ -1866,23 +1883,26 @@ pub(crate) fn cancel_fetch(realm: &mut Realm, _: Value, args: &[Value]) -> JsRes
     Ok(Value::Undefined)
 }
 
+fn byte_string_headers(fields: Vec<(String, String)>) -> Result<Vec<(String, RequestHeaderValue)>, String> {
+    fields.into_iter().map(|(name, value)| {
+        let value = RequestHeaderValue::from_byte_string(&value).ok_or("Cannot convert value to a header ByteString")?;
+        Ok((name, value))
+    }).collect()
+}
+
 /// Build the network request for a script-initiated fetch.
-fn build_request(url: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<Request, String> {
-    let Some(u) = Url::parse_absolute(url) else {
+fn build_request(url: &str, method: &str, headers: Vec<(String, RequestHeaderValue)>, body: Option<&[u8]>) -> Result<Request, String> {
+    let Some(url) = Url::parse_absolute(url) else {
         return Err(format!("Failed to fetch: invalid URL {url}"));
     };
-    let mut req = Request::new(method, u);
-    if let Some(body) = body {
-        let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
-        req.body = Some(Body { content_type, data: body.to_vec() });
-    }
-    for (k, v) in headers {
-        if k != "content-type" || body.is_none() {
-            req = req.with_header(k, v);
-        }
-    }
+    let mut request = Request::new(method, url);
+    request.headers = headers;
+    // A script body type (including a generated one) already lives in
+    // Headers. Passing it through the native text-only body field would
+    // serialize non-ASCII parameters with a second encoding.
+    request.body = body.map(|body| Body { content_type: String::new(), data: body.to_vec() });
     let (referer, policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
-    Ok(req.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin))
+    Ok(request.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin))
 }
 
 /// Deliver finished background requests (called from the timer loop).
@@ -1949,6 +1969,7 @@ pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], bo
     }
     // Fetch-standard semantics (CORS, credentials, opaque responses) are
     // applied by the network layer for requests with a mode.
+    let headers = headers.iter().map(|(name, value)| (name.clone(), value.clone().into())).collect();
     let req = build_request(url, method, headers, (!body.is_empty()).then_some(body))?;
     with_env(|env| env.fetch(req))
 }
@@ -1980,7 +2001,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     let (p, resolve, reject) = realm.new_promise();
     for id in [p, resolve, reject] { realm.native_root(Value::Object(id)); }
     let request = (|| -> JsResult<(Request, bool)> {
-        let mut req = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { source.clone() } else { build_request(&url, &method, &headers, body.as_deref()).map_err(|e| realm.throw_type_error(&e))? };
+        let mut req = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { source.clone() } else { build_request(&url, &method, Vec::new(), body.as_deref()).map_err(|e| realm.throw_type_error(&e))? };
         // Dangling markup mitigation: a network error.
         if let V::String(s) = input.v() {
             if req.url.is_http() && rabbithole_net::Url::potentially_dangling_markup(&s.to_rust_string()) {
@@ -2032,12 +2053,10 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             if !matches!(req.method.as_str(), "GET" | "HEAD" | "POST") {
                 return Err(realm.throw_type_error("Unsafe request method is unsupported in no-cors mode"));
             }
-            if let Some(b) = req.body.as_mut().filter(|b| !rabbithole_net::cors::is_safelisted_request_header("content-type", &b.content_type)) {
-                b.content_type.clear();
-            }
         }
         if navigation.is_none() || overridden {
-            req.headers = request_headers(std::mem::take(&mut req.headers), no_cors);
+            req.headers = byte_string_headers(request_headers(headers, no_cors))
+                .map_err(|error| realm.throw_type_error(&error))?;
             let referrer = request_init_member(realm, &init, &referrer_input, "referrer")?;
             if !referrer.is_undefined() {
                 let referrer = request_referrer_value(realm, referrer)?;
@@ -2644,7 +2663,7 @@ pub(crate) fn blob_url_response(url: &str) -> Option<rabbithole_net::Response> {
     })
 }
 
-fn blob_url_request(url: &str, method: &str, headers: &[(String, String)]) -> Result<rabbithole_net::Response, String> {
+fn blob_url_request<T: AsRef<[u8]>>(url: &str, method: &str, headers: &[(String, T)]) -> Result<rabbithole_net::Response, String> {
     if method != "GET" {
         return Err("Only GET can read a blob URL".into());
     }
@@ -2655,6 +2674,7 @@ fn blob_url_request(url: &str, method: &str, headers: &[(String, String)]) -> Re
         return Err("A blob URL accepts only one byte range".into());
     }
     let length = response.body.len();
+    let value = std::str::from_utf8(value.as_ref()).map_err(|_| "Invalid blob byte range")?;
     let (start, end) = parse_blob_byte_range(value, length).ok_or("Invalid blob byte range")?;
     let range_length = end - start + 1;
     response.body.copy_within(start..=end, 0);
@@ -3203,7 +3223,7 @@ fn xhr_complete(realm: &mut Realm, o: ObjectId, generation: u64, result: Result<
 
 fn xhr_request(realm: &Realm, o: ObjectId, body: Option<&[u8]>) -> Result<Request, String> {
     let xhr = realm.host_data::<XhrData>(o).unwrap();
-    let mut request = build_request(&xhr.url, &xhr.method, &xhr.headers, body)?;
+    let mut request = build_request(&xhr.url, &xhr.method, byte_string_headers(xhr.headers.clone())?, body)?;
     if xhr.with_credentials {
         request.credentials = rabbithole_net::CredentialsMode::Include;
     }

@@ -263,7 +263,7 @@ impl H2Conn {
         scheme: &str,
         authority: &str,
         path: &str,
-        headers: &[(String, String)],
+        headers: &[(String, crate::RequestHeaderValue)],
         body: Option<&[u8]>,
         priority: Option<StreamPriority>,
     ) -> Result<H2Response, H2Error> {
@@ -292,17 +292,19 @@ impl H2Conn {
             st.last_used = Instant::now();
         }
         // 2. Allocate the id and write the header block, in order.
-        let mut fields: Vec<(String, String)> = Vec::with_capacity(headers.len() + 5);
-        fields.push((":method".into(), method.to_string()));
-        fields.push((":authority".into(), authority.to_string()));
-        fields.push((":scheme".into(), scheme.to_string()));
-        fields.push((":path".into(), if path.is_empty() { "/".into() } else { path.to_string() }));
-        for (k, v) in headers {
-            let k = k.to_ascii_lowercase();
-            if matches!(k.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "host" | "te") {
+        let mut fields: Vec<(String, crate::RequestHeaderValue)> = Vec::with_capacity(headers.len() + 5);
+        fields.push((":method".into(), method.into()));
+        fields.push((":authority".into(), authority.into()));
+        fields.push((":scheme".into(), scheme.into()));
+        fields.push((":path".into(), if path.is_empty() { "/".into() } else { path.into() }));
+        for (name, value) in headers {
+            let name = name.to_ascii_lowercase();
+            if matches!(name.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "host" | "te")
+                || !crate::headers::valid_wire_header(&name, value.as_bytes())
+            {
                 continue;
             }
-            fields.push((k, v.clone()));
+            fields.push((name, value.clone()));
         }
         let has_body = body.map(|b| !b.is_empty()).unwrap_or(false);
         let id;
@@ -318,7 +320,7 @@ impl H2Conn {
                 (st.peer_max_frame, send_window)
             };
             let _ = init_window;
-            let block = w.encoder.encode(&fields);
+            let block = w.encoder.encode_bytes(fields.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
             let mut out = Vec::with_capacity(block.len() + 32);
             let prio = priority.map(|p| (0u32, false, (p.weight.clamp(1, 256) - 1) as u8));
             header_frames(id, &block, !has_body, max_frame, prio, &mut out);

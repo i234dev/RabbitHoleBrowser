@@ -42,7 +42,7 @@ pub struct WireRequest<'a> {
     pub method: &'a str,
     pub url: &'a Url,
     /// Headers in send order (no Host / Content-Length / Connection).
-    pub headers: &'a [(String, String)],
+    pub headers: &'a [(String, crate::RequestHeaderValue)],
     pub body: Option<&'a [u8]>,
     pub priority: Priority,
     /// Image-like resources are delivered incrementally (RFC 9218).
@@ -421,9 +421,9 @@ impl Client {
         }
         let prio = req.priority.h2(req.incremental);
         let mut headers = req.headers.to_vec();
-        headers.push(("priority".into(), format!("u={}{}", prio.urgency, if prio.incremental { ", i" } else { "" })));
+        headers.push(("priority".into(), format!("u={}{}", prio.urgency, if prio.incremental { ", i" } else { "" }).into()));
         if let Some(b) = req.body {
-            headers.push(("content-length".into(), b.len().to_string()));
+            headers.push(("content-length".into(), b.len().to_string().into()));
         }
         let r = conn.send_request(req.method, &req.url.scheme, &authority, &path, &headers, req.body, Some(prio))?;
         self.stats.h2_requests.fetch_add(1, Ordering::Relaxed);

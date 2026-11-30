@@ -76,10 +76,28 @@ impl CacheControl {
         }
         cc
     }
+
+    fn from_request_headers<T: AsRef<[u8]>>(headers: &[(String, T)]) -> CacheControl {
+        let controls = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("cache-control"));
+        let mut cc = CacheControl::parse(controls.clone()
+            .flat_map(|(_, value)| value.as_ref().split(|&byte| byte == b','))
+            .filter_map(|directive| std::str::from_utf8(directive).ok()));
+        if controls.count() == 0 && headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("pragma") && value.as_ref().windows(b"no-cache".len())
+                .any(|value| value.eq_ignore_ascii_case(b"no-cache"))
+        }) {
+            cc.no_cache = true;
+        }
+        cc
+    }
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+fn request_header<'a, T: AsRef<[u8]>>(headers: &'a [(String, T)], name: &str) -> Option<&'a [u8]> {
+    headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_ref())
 }
 
 /// A stored response.
@@ -95,7 +113,7 @@ pub struct CacheEntry {
     pub request_time: u64,
     pub response_time: u64,
     /// Request header values selected by Vary, at store time.
-    pub vary: Vec<(String, String)>,
+    pub vary: Vec<(String, Vec<u8>)>,
 }
 
 /// What the cache can do for a request.
@@ -171,16 +189,23 @@ impl CacheEntry {
     }
 
     /// Whether the request headers select this variant.
-    fn vary_matches(&self, req_headers: &[(String, String)]) -> bool {
+    fn vary_matches<T: AsRef<[u8]>>(&self, req_headers: &[(String, T)]) -> bool {
         self.vary.iter().all(|(name, stored)| {
-            let cur = header(req_headers, name).map(normalize_vary_value).unwrap_or_default();
+            let cur = request_header(req_headers, name).map(normalize_vary_value).unwrap_or_default();
             cur == *stored
         })
     }
 }
 
-fn normalize_vary_value(v: &str) -> String {
-    v.split(',').map(|p| p.trim()).collect::<Vec<_>>().join(",")
+fn normalize_vary_value(value: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(value.len());
+    for (index, part) in value.split(|&byte| byte == b',').enumerate() {
+        if index != 0 {
+            normalized.push(b',');
+        }
+        normalized.extend_from_slice(part.trim_ascii());
+    }
+    normalized
 }
 
 /// Statuses cacheable by default (heuristic freshness allowed).
@@ -208,13 +233,17 @@ pub enum CacheMode {
 
 /// Should this response be stored? (RFC 9111 3)
 pub fn storable(method: &str, status: u16, req_headers: &[(String, String)], resp_headers: &[(String, String)]) -> bool {
+    storable_request(method, status, req_headers, resp_headers)
+}
+
+pub(crate) fn storable_request<T: AsRef<[u8]>>(method: &str, status: u16, req_headers: &[(String, T)], resp_headers: &[(String, String)]) -> bool {
     if method != "GET" {
         return false;
     }
     if !(200..600).contains(&status) || status == 206 {
         return false;
     }
-    let rcc = CacheControl::from_headers(req_headers);
+    let rcc = CacheControl::from_request_headers(req_headers);
     let cc = CacheControl::from_headers(resp_headers);
     if rcc.no_store || cc.no_store {
         return false;
@@ -222,7 +251,7 @@ pub fn storable(method: &str, status: u16, req_headers: &[(String, String)], res
     if header(resp_headers, "vary").map(|v| v.split(',').any(|p| p.trim() == "*")).unwrap_or(false) {
         return false;
     }
-    if header(req_headers, "authorization").is_some() && !(cc.public || cc.must_revalidate || cc.s_maxage.is_some()) {
+    if request_header(req_headers, "authorization").is_some() && !(cc.public || cc.must_revalidate || cc.s_maxage.is_some()) {
         return false;
     }
     let explicit = cc.max_age.is_some() || header(resp_headers, "expires").is_some() || cc.public;
@@ -366,56 +395,52 @@ impl DiskCache {
 
 fn encode_entry(e: &CacheEntry) -> Vec<u8> {
     let clean = |s: &str| s.replace(['\n', '\r'], " ");
-    let mut head = String::new();
-    head.push_str(DISK_MAGIC);
-    head.push('\n');
-    head.push_str(&clean(&e.url));
-    head.push('\n');
-    head.push_str(&format!("{}\n{}\n{}\n{}\n", e.status, e.request_time, e.response_time, e.vary.len()));
-    for (k, v) in &e.vary {
-        head.push_str(&format!("{}\t{}\n", clean(k), clean(v)));
+    let mut out = format!("{DISK_MAGIC}\n{}\n{}\n{}\n{}\n{}\n", clean(&e.url), e.status, e.request_time, e.response_time, e.vary.len()).into_bytes();
+    for (name, value) in &e.vary {
+        out.extend_from_slice(clean(name).as_bytes());
+        out.push(b'\t');
+        out.extend(value.iter().map(|&byte| if matches!(byte, b'\r' | b'\n') { b' ' } else { byte }));
+        out.push(b'\n');
     }
-    head.push_str(&format!("{}\n", e.headers.len()));
-    for (k, v) in &e.headers {
-        head.push_str(&format!("{}\t{}\n", clean(k), clean(v)));
+    out.extend_from_slice(format!("{}\n", e.headers.len()).as_bytes());
+    for (name, value) in &e.headers {
+        out.extend_from_slice(format!("{}\t{}\n", clean(name), clean(value)).as_bytes());
     }
-    head.push_str(&format!("{}\n", e.body.len()));
-    let mut out = head.into_bytes();
+    out.extend_from_slice(format!("{}\n", e.body.len()).as_bytes());
     out.extend_from_slice(&e.body);
     out
 }
 
 fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
     let mut pos = 0usize;
-    let mut line = || -> Option<String> {
+    let mut line = || -> Option<&[u8]> {
         let rest = data.get(pos..)?;
         let nl = rest.iter().position(|&b| b == b'\n')?;
-        let s = String::from_utf8_lossy(&rest[..nl]).into_owned();
         pos += nl + 1;
-        Some(s)
+        Some(&rest[..nl])
     };
-    if line()? != DISK_MAGIC {
+    if line()? != DISK_MAGIC.as_bytes() {
         return None;
     }
-    let url = line()?;
-    let status = line()?.parse().ok()?;
-    let request_time = line()?.parse().ok()?;
-    let response_time = line()?.parse().ok()?;
-    let nvary: usize = line()?.parse().ok()?;
+    let url = String::from_utf8_lossy(line()?).into_owned();
+    let status = std::str::from_utf8(line()?).ok()?.parse().ok()?;
+    let request_time = std::str::from_utf8(line()?).ok()?.parse().ok()?;
+    let response_time = std::str::from_utf8(line()?).ok()?.parse().ok()?;
+    let nvary: usize = std::str::from_utf8(line()?).ok()?.parse().ok()?;
     let mut vary = Vec::new();
     for _ in 0..nvary {
-        let l = line()?;
-        let (k, v) = l.split_once('\t')?;
-        vary.push((k.to_string(), v.to_string()));
+        let entry = line()?;
+        let sep = entry.iter().position(|&byte| byte == b'\t')?;
+        vary.push((String::from_utf8_lossy(&entry[..sep]).into_owned(), entry[sep + 1..].to_vec()));
     }
-    let nh: usize = line()?.parse().ok()?;
+    let nh: usize = std::str::from_utf8(line()?).ok()?.parse().ok()?;
     let mut headers = Vec::new();
     for _ in 0..nh.min(10_000) {
-        let l = line()?;
-        let (k, v) = l.split_once('\t')?;
-        headers.push((k.to_string(), v.to_string()));
+        let entry = String::from_utf8_lossy(line()?);
+        let (name, value) = entry.split_once('\t')?;
+        headers.push((name.to_owned(), value.to_owned()));
     }
-    let len: usize = line()?.parse().ok()?;
+    let len = std::str::from_utf8(line()?).ok()?.parse().ok()?;
     let body = data.get(pos..pos.checked_add(len)?)?.to_vec();
     Some(CacheEntry { url, status, headers, body: Arc::new(body), request_time, response_time, vary })
 }
@@ -480,6 +505,10 @@ impl HttpCache {
 
     /// Find a stored variant of `key` matching the request headers.
     pub fn get(&self, key: &str, req_headers: &[(String, String)]) -> Option<Arc<CacheEntry>> {
+        self.get_request(key, req_headers)
+    }
+
+    fn get_request<T: AsRef<[u8]>>(&self, key: &str, req_headers: &[(String, T)]) -> Option<Arc<CacheEntry>> {
         {
             let mut mem = self.mem.lock().unwrap();
             mem.tick += 1;
@@ -502,14 +531,18 @@ impl HttpCache {
 
     /// Decide how to answer a GET from the cache.
     pub fn lookup(&self, key: &str, req_headers: &[(String, String)], mode: CacheMode) -> Lookup {
+        self.lookup_request(key, req_headers, mode)
+    }
+
+    pub(crate) fn lookup_request<T: AsRef<[u8]>>(&self, key: &str, req_headers: &[(String, T)], mode: CacheMode) -> Lookup {
         if matches!(mode, CacheMode::NoStore | CacheMode::Reload) {
             return Lookup::Miss;
         }
-        let Some(e) = self.get(key, req_headers) else { return Lookup::Miss };
+        let Some(e) = self.get_request(key, req_headers) else { return Lookup::Miss };
         if matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached) {
             return Lookup::Fresh(e);
         }
-        let rcc = CacheControl::from_headers(req_headers);
+        let rcc = CacheControl::from_request_headers(req_headers);
         let cc = e.cache_control();
         let now = now_secs();
         let age = e.current_age(now);
@@ -582,16 +615,21 @@ impl HttpCache {
     /// Store a complete response (body already content-decoded).
     #[allow(clippy::too_many_arguments)]
     pub fn store(&self, key: &str, method: &str, status: u16, req_headers: &[(String, String)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64) -> bool {
-        if body.len() > self.max_entry || !storable(method, status, req_headers, resp_headers) {
+        self.store_request(key, method, status, req_headers, resp_headers, body, request_time, response_time)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_request<T: AsRef<[u8]>>(&self, key: &str, method: &str, status: u16, req_headers: &[(String, T)], resp_headers: &[(String, String)], body: Vec<u8>, request_time: u64, response_time: u64) -> bool {
+        if body.len() > self.max_entry || !storable_request(method, status, req_headers, resp_headers) {
             return false;
         }
-        let vary: Vec<(String, String)> = header(resp_headers, "vary")
+        let vary: Vec<(String, Vec<u8>)> = header(resp_headers, "vary")
             .map(|v| {
                 v.split(',')
                     .map(|n| n.trim().to_ascii_lowercase())
                     .filter(|n| !n.is_empty())
                     .map(|n| {
-                        let val = header(req_headers, &n).map(normalize_vary_value).unwrap_or_default();
+                        let val = request_header(req_headers, &n).map(normalize_vary_value).unwrap_or_default();
                         (n, val)
                     })
                     .collect()
@@ -747,6 +785,20 @@ mod tests {
         let k8 = "https://a.test/aged";
         c.store(k8, "GET", 200, &[], &hv(&[("cache-control", "max-age=100"), ("age", "200")]), b"x".to_vec(), now, now);
         assert!(matches!(c.lookup(k8, &[], CacheMode::Default), Lookup::Revalidate(..)));
+    }
+
+    #[test]
+    fn vary_keeps_distinct_wire_octets_and_roundtrips_them() {
+        let cache = HttpCache::memory(1 << 20);
+        let now = now_secs();
+        let key = "https://a.test/headers";
+        let response = hv(&[("cache-control", "max-age=100"), ("vary", "X-Test")]);
+        let raw = [("X-Test".to_owned(), crate::RequestHeaderValue::from_bytes(vec![0xe9]))];
+        assert!(cache.store_request(key, "GET", 200, &raw, &response, b"raw".to_vec(), now, now));
+        let Lookup::Fresh(entry) = cache.lookup_request(key, &raw, CacheMode::Default) else { panic!("raw entry missing") };
+        assert!(matches!(cache.lookup(key, &hv(&[("X-Test", "é")]), CacheMode::Default), Lookup::Miss));
+        let decoded = decode_entry(&encode_entry(&entry)).unwrap();
+        assert_eq!(decoded.vary, [(String::from("x-test"), vec![0xe9])]);
     }
 
     #[test]
