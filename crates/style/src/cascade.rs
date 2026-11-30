@@ -1911,14 +1911,20 @@ fn env_value(name: &str) -> Option<Token> {
 
 /// Does a value parse as one of the types of an `attr()` `type(...)`
 /// syntax (`<color>`, `<length> | <percentage>`, `*`, ...)?
-fn attr_type_matches(syntax: &[Token], value: &[Token]) -> bool {
-    let value: Vec<Token> = value.iter().filter(|t| !matches!(t, Token::Whitespace)).cloned().collect();
+fn attr_type_matches(syntax: &[Token], source: &[Token]) -> bool {
+    let value: Vec<Token> = source.iter().filter(|t| !matches!(t, Token::Whitespace)).cloned().collect();
     let one = |ty: &str| -> bool {
         let v = value.as_slice();
         match ty {
             "*" => true,
             "color" => values::parse_color_component(v).is_some(),
-            "length" => matches!(v, [Token::Dimension(..)] | [Token::Number(_)]) && values::parse_length(v).is_some_and(|l| !matches!(l, values::LengthValue::Percent(_) | values::LengthValue::Auto)),
+            "length" => !source.iter().any(|t| matches!(t, Token::Percentage(_)))
+                && values::parse_length(rabbithole_css::function::trim(source)).is_some_and(|length| match length {
+                    values::LengthValue::Auto | values::LengthValue::Percent(_) => false,
+                    values::LengthValue::Calc(lin) => !lin.is_number,
+                    values::LengthValue::Math(_, terms) => terms.iter().all(|lin| !lin.is_number),
+                    _ => true,
+                }),
             "percentage" => matches!(v, [Token::Percentage(_)]),
             "length-percentage" => matches!(v, [Token::Percentage(_)]) || (matches!(v, [Token::Dimension(..)] | [Token::Number(_)]) && values::parse_length(v).is_some()),
             "number" => matches!(v, [Token::Number(_)]),
@@ -1996,12 +2002,20 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
         Kind::String => Some(vec![Token::String(raw)]),
         Kind::Syntax(syntax) => {
             let toks = rabbithole_css::Tokenizer::tokenize(raw.trim());
-            // Attribute values never substitute further functions.
-            if !toks.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("attr"))) && attr_type_matches(&syntax, &toks) {
-                Some(toks)
-            } else {
-                use_fallback(fallback)
-            }
+            let needs_local_context = toks.iter().any(|t| matches!(t, Token::Function(f)
+                if f.starts_with("--") || ["var", "attr", "if", "inherit"].iter().any(|name| f.eq_ignore_ascii_case(name))));
+            let candidate = if needs_local_context {
+                evaluation.and_then(|scope| substitute_value(&toks, vars, depth + 1, Some(scope))).filter(|value| {
+                    // Attribute substitution must not introduce network URLs.
+                    value.iter().all(|t| match t {
+                        Token::Url(_) | Token::BadUrl | Token::String(_) | Token::BadString => false,
+                        Token::Function(f) => ["calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "rgb", "rgba", "hsl", "hsla"]
+                            .iter().any(|name| f.eq_ignore_ascii_case(name)),
+                        _ => true,
+                    })
+                })
+            } else { Some(toks) };
+            candidate.filter(|tokens| attr_type_matches(&syntax, tokens)).or_else(|| use_fallback(fallback))
         }
         Kind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
             [Token::Number(n)] => Some(vec![if unit == "%" { Token::Percentage(*n) } else { Token::Dimension(*n, unit) }]),
