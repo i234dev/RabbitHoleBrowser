@@ -1763,6 +1763,9 @@ impl Document {
                         keep_registry_null: self.attr(t, "shadowrootcustomelementregistry").is_some(),
                     };
                     self.shadow_info.insert(r, info);
+                    if info.keep_registry_null {
+                        self.set_custom_element_registry(r, CustomElementRegistry::Null);
+                    }
                     let reference = self.attr(t, "shadowrootreferencetarget").map(str::to_owned);
                     self.set_shadow_reference_target(r, reference);
                     r
@@ -1772,6 +1775,10 @@ impl Document {
             let kids: Vec<NodeId> = self.children(t).collect();
             for k in kids {
                 self.detach(k);
+                let registry = self.custom_element_registry(target);
+                if registry != CustomElementRegistry::Global {
+                    self.inherit_parsed_custom_element_registry(k, registry);
+                }
                 self.append_child(target, k);
             }
             if target != self.template_contents.get(&t).copied().unwrap_or(usize::MAX) {
