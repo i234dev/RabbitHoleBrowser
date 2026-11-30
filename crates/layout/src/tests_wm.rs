@@ -427,6 +427,20 @@ fn first_line_line_height_sizes_the_first_line() {
 }
 
 #[test]
+fn opposite_vertical_grid_subgrid_shares_and_reverses_parent_rows() {
+    let fx = Fx::new(
+        "<div id=grid><div id=sub><div id=item></div></div></div>",
+        "body { margin: 0 } \
+         #grid { display: grid; writing-mode: vertical-lr; width: 150px; height: 80px; \
+                 grid-template: 50px 100px / 30px 50px } \
+         #sub { display: grid; writing-mode: vertical-rl; grid-template: subgrid / 80px; \
+                grid-area: span 2 / span 2 }",
+    );
+    let tree = fx.layout();
+    assert_rect!(fx.rect(&tree, "item"), 50.0, 0.0, 100.0, 80.0, tree);
+}
+
+#[test]
 fn orthogonal_rtl_subgrid_inherits_rows_as_reversed_columns() {
     let fx = Fx::new(
         "<div id=grid><div id=sub><div id=item>x</div></div></div>",
