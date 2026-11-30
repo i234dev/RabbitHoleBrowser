@@ -89,6 +89,63 @@ fn removed_iframes_stop_exposing_their_browsing_context_synchronously() {
     assert_eq!(result, "true");
 }
 
+#[test]
+fn reattaching_iframes_in_one_task_creates_fresh_browsing_contexts() {
+    let mut e = engine();
+    let mut page = load(&mut e, "<iframe></iframe><div></div>");
+    let result = eval(&e, &mut page, r#"
+        (() => {
+            const frame = document.querySelector('iframe');
+            const container = document.querySelector('div');
+            const firstWindow = frame.contentWindow;
+            const firstDocument = frame.contentDocument;
+            container.moveBefore(frame, null);
+            if (frame.contentWindow !== firstWindow ||
+                frame.contentDocument !== firstDocument) return 'move';
+
+            frame.remove();
+            document.body.append(frame);
+            if (!firstWindow.closed || !frame.contentWindow ||
+                frame.contentWindow === firstWindow ||
+                frame.contentDocument === firstDocument) return 'reattach';
+
+            const frameBody = frame.contentDocument.body;
+            const nested = frameBody.ownerDocument.createElement('iframe');
+            frameBody.append(nested);
+            const nestedWindow = nested.contentWindow;
+            frameBody.replaceChildren();
+            frameBody.append(nested);
+            if (!nestedWindow.closed || !nested.contentWindow ||
+                nested.contentWindow === nestedWindow) return 'nested';
+            return 'ok';
+        })()
+    "#);
+    assert_eq!(result, "ok");
+}
+
+#[test]
+fn a_frame_can_return_a_value_while_replacing_its_own_context() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"<iframe srcdoc="<script>
+        function replaceContext() {
+            const element = frameElement;
+            const body = element.ownerDocument.body;
+            element.remove();
+            body.append(element);
+            return true;
+        }
+    </script>"></iframe>"#);
+    let result = eval(&e, &mut page, r#"
+        (() => {
+            const frame = document.querySelector('iframe');
+            const child = frame.contentWindow;
+            return child.replaceContext() === true && child.closed &&
+                frame.contentWindow !== child;
+        })()
+    "#);
+    assert_eq!(result, "true");
+}
+
 /// A frame inside a shadow tree keeps its browsing context: frames were
 /// only looked for in the document tree, so the shadow tree's frame lost
 /// its document on the next sync, and nodes scripts had appended to it

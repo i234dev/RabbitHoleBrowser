@@ -714,7 +714,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn frame_children(&self, id: u64) -> Vec<u64> {
         if id == self.page.frame_id {
-            return self.page.frames.children.iter().map(|c| c.id).collect();
+            return self.page.frames.children.iter().filter(|c| self.page.doc.is_connected(c.node)).map(|c| c.id).collect();
         }
         self.engine.frames.borrow().children(id)
     }
@@ -791,8 +791,27 @@ impl HostEnv for EngineEnv<'_> {
         let owner_page = if let Some(ancestor) = crate::frames::ancestor_page(owner) { ancestor }
             else { crate::frames::find_frame_page_mut(self.page, owner)? };
         if crate::frames::page_origin(owner_page) != origin || !owner_page.doc.is_connected(node) { return None; }
-        if let Some(child) = owner_page.frames.get(node) { return Some(child.id); }
+        if let Some(child) = owner_page.frames.get(node) {
+            if engine.frames.borrow().exists(child.id) {
+                return Some(child.id);
+            }
+        }
         engine.create_blank_frame(owner_page, node)
+    }
+    fn discard_disconnected_frames(&mut self, owner: u64) {
+        if owner == self.page.frame_id {
+            self.engine.discard_disconnected_frames(self.page);
+            return;
+        }
+        let origin = crate::frames::page_origin(self.page);
+        let owner_page = if let Some(ancestor) = crate::frames::ancestor_page(owner) {
+            Some(ancestor)
+        } else {
+            crate::frames::find_frame_page_mut(self.page, owner)
+        };
+        if let Some(owner_page) = owner_page.filter(|page| crate::frames::page_origin(page) == origin) {
+            self.engine.discard_disconnected_frames(owner_page);
+        }
     }
     fn frame_document(&mut self, id: u64) -> Option<&mut Document> {
         let origin = crate::frames::page_origin(self.page);
@@ -882,7 +901,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn frame_named_child(&self, id: u64, name: &str) -> Option<u64> {
         if id == self.page.frame_id {
-            return self.page.frames.children.iter().find(|c| self.page.doc.attr(c.node, "name") == Some(name)).map(|c| c.id);
+            return self.page.frames.children.iter().find(|c| self.page.doc.attr(c.node, "name") == Some(name) && self.page.doc.is_connected(c.node)).map(|c| c.id);
         }
         self.engine.frames.borrow().named_child(id, name)
     }

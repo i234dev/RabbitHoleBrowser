@@ -504,6 +504,16 @@ pub(crate) fn siblings_for_record(node: NodeRef) -> Option<(Option<NodeId>, Opti
 
 /// [`record_child_list`] with the record's previous / next siblings.
 pub(crate) fn record_child_list_at(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>) {
+    if !removed.is_empty() {
+        with_env(|env| {
+            if parent.doc == 0 {
+                let owner = env.frame_id();
+                env.discard_disconnected_frames(owner);
+            } else if parent.doc & FRAME_DOC != 0 {
+                env.discard_disconnected_frames(u64::from(parent.doc & !FRAME_DOC));
+            }
+        });
+    }
     crate::shadow::on_child_list(parent, &added, &removed);
     crate::media::note_child_list(parent, &added, &removed);
     let st = state();
