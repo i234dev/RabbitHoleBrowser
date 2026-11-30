@@ -157,12 +157,13 @@ fn offset_parent_skips_foreign_shadow_scopes_without_changing_layout_offsets() {
         const closed = check('closed');
         const transformed = container.appendChild(document.createElement('div'));
         transformed.style.transform = 'translateX(10px)';
-        transformed.innerHTML = '<div id=ordinary style="position:fixed;left:25px;top:15px"></div><dialog style="position:fixed"></dialog>';
+        transformed.innerHTML = '<div id=ordinary style="position:fixed;left:25px;top:15px"></div><dialog style="position:fixed"><div id=modalChild style="position:fixed"></div></dialog>';
         const ordinary = transformed.querySelector('#ordinary');
         const contained = ordinary.offsetParent === transformed && ordinary.offsetLeft === 25 && ordinary.offsetTop === 15;
         const dialog = transformed.querySelector('dialog');
         dialog.showModal();
-        [open, closed, contained, dialog.offsetParent === null].join(';')
+        const modal = dialog.offsetParent === null && dialog.firstElementChild.offsetParent === null;
+        [open, closed, contained, modal].join(';')
     "#);
     assert_eq!(result, "true,true,true,true;true,true,true,true;true;true");
 }
