@@ -1145,10 +1145,11 @@ impl Fetcher {
 
     /// One exchange with the HTTP cache in front of the network.
     #[allow(clippy::too_many_arguments)]
-    fn hop(&self, method: &str, url: &Url, headers: &[(String, String)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool) -> Result<Hop, FetchError> {
+    fn hop(&self, method: &str, url: &Url, headers: &[(String, String)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
-        let user_conditional = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range", "range"].iter().any(|n| has_header(headers, n));
-        let cache = self.net.cache.clone().filter(|_| method == "GET" && !user_conditional && mode != CacheMode::NoStore);
+        let conditional = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"].iter().any(|name| has_header(headers, name));
+        let mode = if fetch_cache_headers && mode == CacheMode::Default && conditional { CacheMode::NoStore } else { mode };
+        let cache = self.net.cache.clone().filter(|_| method == "GET" && !conditional && !has_header(headers, "range") && mode != CacheMode::NoStore);
         let mut send_headers = headers.to_vec();
         let mut stale: Option<Arc<CacheEntry>> = None;
         if let Some(c) = &cache {
@@ -1179,6 +1180,21 @@ impl Fetcher {
                     }
                     self.net.client.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+        }
+        if fetch_cache_headers {
+            match mode {
+                CacheMode::NoCache if !has_header(&send_headers, "cache-control") => {
+                    send_headers.push(("cache-control".into(), "max-age=0".into()));
+                }
+                CacheMode::NoStore | CacheMode::Reload => {
+                    for name in ["pragma", "cache-control"] {
+                        if !has_header(&send_headers, name) {
+                            send_headers.push((name.into(), "no-cache".into()));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let t_req = cache::now_secs();
@@ -1246,7 +1262,7 @@ impl Fetcher {
         let url = url.clone();
         let headers = headers.to_vec();
         std::thread::spawn(move || {
-            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false) {
+            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false) {
                 let _ = std::io::copy(&mut h.body, &mut std::io::sink());
             }
             me.net.revalidating.lock().unwrap().remove(&key);
@@ -1288,7 +1304,7 @@ impl Fetcher {
         }
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
         h.push(("Accept-Language".into(), self.accept_language.clone()));
-        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false)?;
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false, false)?;
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
         let r = cors::check_preflight(hop.status, &hop.headers, origin, include_creds, method, unsafe_headers).map_err(FetchError::Cors)?;
         self.net.preflight.put(origin, url, include_creds, r);
@@ -1386,7 +1402,7 @@ impl Fetcher {
                 None
             };
             let headers = self.build_headers(req, &redirect_headers, site, origin_header, referer, body.as_ref(), cookie);
-            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable)?;
+            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
             if include_creds {
                 if let Some(jar) = &self.cookies {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
