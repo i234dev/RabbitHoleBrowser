@@ -184,6 +184,9 @@ impl RuleIndex {
                     self.host.push(idx);
                     continue;
                 }
+                if rabbithole_css::selector::may_match_host(sel) {
+                    self.host.push(idx);
+                }
                 let last: &Compound = sel.compounds.last().expect("non-empty selector");
                 if let Some(keys) = subject_cover(last, 0) {
                     for key in keys {
