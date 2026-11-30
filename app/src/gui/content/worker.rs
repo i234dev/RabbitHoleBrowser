@@ -2046,20 +2046,18 @@ impl Worker {
 
     /// Submit the form containing `control`.
     fn submit_form(&mut self, control: NodeId, submitter: Option<NodeId>) {
-        let Some(page) = self.page.as_ref() else { return };
-        let Some(form) = page.form_of(control) else {
-            self.send(FromContent::Status("This control is not inside a form".into()));
-            return;
-        };
-        let submitter = submitter.or_else(|| page.default_submitter(form));
-        let (prevented, navigated) = self.dispatch_to(form, "submit", plain_init(true));
-        if prevented || navigated {
-            return;
-        }
-        let Some(page) = self.page.as_ref() else { return };
-        let Some(req) = page.submit_request(form, submitter, &|_| Vec::new()) else { return };
-        self.end_edit();
-        self.send(FromContent::Navigate { request: req, push_history: true });
+        let _ = self.page_op(|engine, page| {
+            let outcome = if let Some(button) = submitter {
+                if let Some(form) = page.form_of(button) {
+                    engine.submit_form_from_user(page, form, Some(button))
+                } else {
+                    ScriptOutcome::default()
+                }
+            } else {
+                engine.implicit_form_submit(page, control)
+            };
+            ((), outcome)
+        });
     }
 
     fn toggle_control_with_events(&mut self, node: NodeId) {

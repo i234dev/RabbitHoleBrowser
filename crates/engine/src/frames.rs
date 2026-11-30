@@ -1541,13 +1541,17 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
     }
     if m.ctrl || m.alt || m.meta { return out; }
     let Some(focused) = page.state.focused else { return out };
-    if !crate::pointer::is_text_entry(&page.doc, focused) || page.doc.attr(focused, "contenteditable").is_some() {
-        if key == "Enter" {
-            if let Some(form) = page.form_of(focused) {
-                let o = engine.dispatch_event(page, form, "submit", crate::scripting::plain_init(true));
-                out.merge(o);
-            }
+    if key == "Enter" {
+        if page.doc.is_submit_button(focused) && !page.doc.form_control_disabled(focused) {
+            out.merge(engine.click_element(page, focused, None, m).1);
+            return out;
         }
+        if page.doc.is_element(focused, "input") {
+            out.merge(engine.implicit_form_submit(page, focused));
+            return out;
+        }
+    }
+    if !crate::pointer::is_text_entry(&page.doc, focused) || page.doc.attr(focused, "contenteditable").is_some() {
         return out;
     }
     if let Some(edit) = engine.frame_control_key_default(page, focused, key) {
