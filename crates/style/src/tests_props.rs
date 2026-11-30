@@ -1320,6 +1320,20 @@ fn custom_function_style_queries_use_parent_or_fresh_pseudo_origin() {
 }
 
 #[test]
+fn custom_function_conditions_compare_typed_bindings_in_the_winning_frame() {
+    let (doc, tree) = styled(
+        "<div></div>",
+        "@function --outer(--color <color>) { result: --query(); }\
+         @function --query() { result: if(style(--color: red): 11px; else: 0px); }\
+         @function --raw(--color) { result: if(style(--color: red): 0px; style(--color: #f00): 12px; else: 1px); }\
+         div { width: --outer(#f00); height: --raw(#f00); }",
+    );
+    let div = style_of(&doc, &tree, "div");
+    assert_eq!(div.width, Length::Px(11.0));
+    assert_eq!(div.height, Length::Px(12.0));
+}
+
+#[test]
 fn unknown_custom_function_is_invalid_at_computed_value_time() {
     assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
 }
