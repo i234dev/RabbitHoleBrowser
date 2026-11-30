@@ -178,6 +178,11 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
                 let _ = input_ranges(realm, id, &[start, Value::Number(a.offset as f64), end, Value::Number(b.offset as f64)]);
             }
         }
+        Some(EventDetail::Focus { related }) => {
+            let _event_root = realm.root_object(id);
+            let related = wrap_opt(realm, 0, *related);
+            realm.define_property(id, "relatedTarget", related, ACC);
+        }
         Some(EventDetail::Animation { name, elapsed, pseudo, transition }) => {
             realm.define_property(id, if *transition { "propertyName" } else { "animationName" }, Value::str(name), ACC);
             realm.define_property(id, "elapsedTime", Value::Number(*elapsed as f64), ACC);
@@ -1354,21 +1359,6 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
         }
     }
     dispatch_object(realm, key, eid, None)
-}
-
-/// Dispatch one event in a focus transition within this document.
-pub(crate) fn dispatch_focus_event(realm: &mut Realm, node: NodeId, related: Option<NodeId>, event_type: &str) {
-    let target = TargetKey::Node(NodeRef::main(node));
-    if !any_listener_on_path(realm, target, event_type) {
-        return;
-    }
-    let bubbles = matches!(event_type, "focusin" | "focusout");
-    let event = create_event(realm, "FocusEvent", event_type, &EventInit::simple(bubbles, false), true);
-    let _event_root = realm.root_object(event);
-    let related = wrap_opt(realm, 0, related);
-    realm.define_property(event, "relatedTarget", related, ACC);
-    realm.host_data_mut::<EventData>(event).expect("focus event data").composed = true;
-    dispatch_object(realm, target, event, None);
 }
 
 /// `offsetX`/`offsetY` of a mouse event: the pointer relative to the

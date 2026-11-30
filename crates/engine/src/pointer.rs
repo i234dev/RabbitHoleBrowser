@@ -686,6 +686,42 @@ fn activation_element(doc: &Document, target: NodeId) -> Option<NodeId> {
     None
 }
 
+struct FocusInput<'a> {
+    engine: &'a Engine,
+    page: &'a mut Page,
+    document: rabbithole_dom::DocumentWeak,
+    outcome: ScriptOutcome,
+}
+
+impl rabbithole_script::focus::FocusContext for FocusInput<'_> {
+    fn focused(&mut self) -> Option<NodeId> {
+        let page = &mut *self.page;
+        let local = page.state.focused;
+        crate::scripting::EngineEnv { engine: self.engine, page }.focused_node(None).unwrap_or(local)
+    }
+
+    fn set_focused(&mut self, node: Option<NodeId>) {
+        self.outcome.relayout |= self.engine.set_focus(self.page, node);
+        if let Some(host) = self.page.script.host.as_mut() {
+            host.set_focused(node);
+        }
+    }
+
+    fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
+        if self.document.is_for(&self.page.doc) {
+            self.outcome.merge(self.engine.dispatch_event(
+                self.page, node, event_type, EventInit::focus(event_type, related),
+            ));
+        }
+    }
+
+    fn can_focus(&mut self, node: NodeId) -> bool {
+        self.document.is_for(&self.page.doc)
+            && self.page.doc.is_connected(node)
+            && !self.page.doc.is_inert(node)
+    }
+}
+
 impl Engine {
     fn dispatch_into(&self, page: &mut Page, out: &mut ScriptOutcome, target: NodeId, ty: &str, init: EventInit) -> bool {
         if !page.doc.is_connected(target) {
@@ -743,29 +779,17 @@ impl Engine {
     /// Move focus to `node` (None = blur), dispatching `blur`/`focusout`
     /// and `focus`/`focusin`. No-op when it already has focus.
     pub fn focus_element(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
-        let mut out = ScriptOutcome::default();
         if node.is_some_and(|node| page.doc.is_inert(node)) {
-            return out;
+            return ScriptOutcome::default();
         }
-        let old = page.state.focused;
-        if old == node {
-            return out;
-        }
-        if self.set_focus(page, node) {
-            out.relayout = true;
-        }
-        if let Some(h) = page.script.host.as_mut() {
-            h.set_focused(node);
-        }
-        if let Some(o) = old {
-            self.dispatch_into(page, &mut out, o, "blur", EventInit::simple(false, false));
-            self.dispatch_into(page, &mut out, o, "focusout", EventInit::simple(true, false));
-        }
-        if let Some(n) = node {
-            self.dispatch_into(page, &mut out, n, "focus", EventInit::simple(false, false));
-            self.dispatch_into(page, &mut out, n, "focusin", EventInit::simple(true, false));
-        }
-        out
+        let mut input = FocusInput {
+            engine: self,
+            document: page.doc.weak_identity(),
+            page,
+            outcome: ScriptOutcome::default(),
+        };
+        rabbithole_script::focus::transition(&mut input, node);
+        input.outcome
     }
 
     /// The pointer moved to viewport point `(x, y)`: update hover state and

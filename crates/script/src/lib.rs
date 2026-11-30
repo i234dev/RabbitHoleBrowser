@@ -13,6 +13,7 @@ mod document;
 mod element;
 mod env;
 mod events;
+pub mod focus;
 mod fetch;
 mod frames;
 mod host;
@@ -166,6 +167,7 @@ pub enum EventDetail {
     Wheel { x: f32, y: f32, dx: f32, dy: f32, ctrl: bool, shift: bool, alt: bool, meta: bool },
     Key { key: String, code: String, ctrl: bool, shift: bool, alt: bool, meta: bool, repeat: bool },
     Input { data: Option<String>, input_type: String, is_composing: bool, target_range: Option<(rabbithole_dom::BoundaryPoint, rabbithole_dom::BoundaryPoint)> },
+    Focus { related: Option<NodeId> },
     /// `transition*` (TransitionEvent: `name` = propertyName) or
     /// `animation*` (AnimationEvent: `name` = animationName) events.
     Animation { name: String, elapsed: f32, pseudo: String, transition: bool },
@@ -183,6 +185,14 @@ pub struct EventInit {
 impl EventInit {
     pub fn simple(bubbles: bool, cancelable: bool) -> EventInit {
         EventInit { bubbles, cancelable, detail: None }
+    }
+
+    pub fn focus(event_type: &str, related: Option<NodeId>) -> EventInit {
+        EventInit {
+            bubbles: matches!(event_type, "focusin" | "focusout"),
+            cancelable: false,
+            detail: Some(EventDetail::Focus { related }),
+        }
     }
 }
 
