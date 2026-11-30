@@ -743,6 +743,9 @@ pub(crate) fn target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
             if let Some(n) = realm.host_data::<NodeRef>(o) {
                 return Some(TargetKey::Node(*n));
             }
+            if matches!(realm.obj(o).kind, rabbithole_js::ObjectKind::Proxy { .. }) {
+                if let Some(n) = node_of(realm, this) { return Some(TargetKey::Node(n)); }
+            }
             if o == realm.global() || Some(o) == state().borrow().protos.get("__window").copied() {
                 return Some(TargetKey::Window);
             }
@@ -2053,7 +2056,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             };
             let fw = wrap(realm, NodeRef { doc: n.doc, node: f });
             if pre.kind == Activation::Reset {
-                let _ = realm.invoke(fw, "reset", &[]);
+                let _ = crate::element::form_reset(realm, fw, &[]);
             } else {
                 submit_from_activation(realm, NodeRef { doc: n.doc, node: f }, Some(n.node));
             }

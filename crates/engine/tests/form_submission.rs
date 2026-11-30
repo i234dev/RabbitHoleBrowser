@@ -16,7 +16,9 @@ fn setup(html: &str) -> (Engine, Page) {
 #[test]
 fn owner_changes_update_a_retained_collection_and_both_entry_lists() {
     let (engine, mut page) = setup(
-        "<!doctype html><input form=f name=before value=1>+         <form id=f><input name=inside value=2><input form=missing name=ignored></form>+         <input form=f name=after value=3>",
+        "<!doctype html><input form=f name=before value=1>\
+         <form id=f><input name=inside value=2><input form=missing name=ignored></form>\
+         <input form=f name=after value=3>",
     );
     assert_eq!(
         engine.eval_in_page(&mut page, r#"
@@ -41,7 +43,8 @@ fn owner_changes_update_a_retained_collection_and_both_entry_lists() {
 #[test]
 fn submitter_validation_and_form_data_use_the_same_owned_button() {
     let (engine, mut page) = setup(
-        "<!doctype html><form id=f><input required name=field value=ok></form>+         <button form=f name=action value=save>Save</button>",
+        "<!doctype html><form id=f><input required name=field value=ok></form>\
+         <button form=f name=action value=save>Save</button>",
     );
     assert_eq!(
         engine.eval_in_page(&mut page, r#"
@@ -71,7 +74,9 @@ fn submitter_validation_and_form_data_use_the_same_owned_button() {
 #[test]
 fn enter_and_native_click_share_validation_and_submit_events() {
     let (engine, mut page) = setup(
-        "<!doctype html><button id=first form=f name=action value=first disabled>First</button>+         <form id=f action=/next><input id=field name=field required>+         <button id=second name=action value=second>Second</button></form>",
+        "<!doctype html><button id=first form=f name=action value=first disabled>First</button>\
+         <form id=f action=/next><input id=field name=field required>\
+         <button id=second name=action value=second>Second</button></form>",
     );
     engine.eval_in_page(&mut page, r#"
         var first = document.getElementById('first'), field = document.getElementById('field');
@@ -100,7 +105,8 @@ fn enter_and_native_click_share_validation_and_submit_events() {
 #[test]
 fn navigation_encodes_the_entry_list_modified_by_formdata_listeners() {
     let (engine, mut page) = setup(
-        "<!doctype html><form id=f method=post enctype=multipart/form-data action=/next>+         <input name=original value=one><button id=b>Go</button></form>",
+        "<!doctype html><form id=f method=post enctype=multipart/form-data action=/next>\
+         <input name=original value=one><button id=b>Go</button></form>",
     );
     engine.eval_in_page(&mut page, r#"
         document.getElementById('f').addEventListener('formdata', ({formData}) => {
@@ -144,7 +150,11 @@ fn autocomplete_reflects_raw_writes_and_normalizes_the_idl_value() {
 #[test]
 fn form_controls_follow_shadow_reference_targets_with_host_retargeting() {
     let (engine, mut page) = setup(
-        "<!doctype html><button id=reset type=reset form=host>Reset</button>+         <input id=image type=image form=host>+         <div id=host><template shadowrootmode=open shadowrootreferencetarget=actual>+         <form id=actual><input value=default></form></template></div>+         <div id=other></div>",
+        "<!doctype html><button id=reset type=reset form=host>Reset</button>\
+         <input id=image type=image form=host>\
+         <div id=host><template shadowrootmode=open shadowrootreferencetarget=actual>\
+         <form id=actual><input value=default></form></template></div>\
+         <div id=other></div>",
     );
     assert_eq!(
         engine.eval_in_page(&mut page, r#"
@@ -160,5 +170,28 @@ fn form_controls_follow_shadow_reference_targets_with_host_retargeting() {
             [...before, input.value, reset.form === other, form.elements.length].join('|')
         "#),
         "'true|true|2|true|default|true|1'",
+    );
+}
+
+#[test]
+fn named_property_form_wrappers_keep_node_and_event_identity_after_adoption() {
+    let (engine, mut page) = setup(
+        "<!doctype html><form id=f><input required name=elements><input name=reset value=default>\
+         <button type=reset>Reset</button></form>",
+    );
+    assert_eq!(
+        engine.eval_in_page(&mut page, r#"
+            const form = document.getElementById('f'), input = form.elements, reset = form.reset;
+            let calls = 0;
+            form.addEventListener('reset', e => { if (e.target === form) calls++; });
+            const first = [form[0] === input, HTMLFormElement.prototype.checkValidity.call(form)];
+            const other = document.implementation.createHTMLDocument('adoption');
+            other.body.appendChild(form);
+            reset.value = 'changed';
+            form[2].click();
+            [first, form.ownerDocument === other, other.getElementById('f') === form,
+                form[1] === reset, reset.value, calls].join('|')
+        "#),
+        "'true,false|true|true|true|default|1'",
     );
 }
