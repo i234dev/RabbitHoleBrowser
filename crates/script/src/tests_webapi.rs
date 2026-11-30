@@ -454,6 +454,33 @@ fn initial_html_custom_element_stages_attributes_connection_and_children() {
 }
 
 #[test]
+fn customized_images_use_the_custom_element_construction_stack() {
+    let out = result_of("<div></div>", r#"
+        const trace = [];
+        class XImage extends HTMLImageElement {
+            static observedAttributes = ['alt'];
+            constructor() { super(); trace.push('construct:' + this.localName); }
+            connectedCallback() { trace.push('connected:' + this.isConnected); }
+            attributeChangedCallback(name, old, value) { trace.push(`${name}:${old}:${value}`); }
+        }
+        customElements.define('x-image', XImage, {extends: 'img'});
+        const custom = document.createElement('img', {is: 'x-image'});
+        document.body.append(custom);
+        custom.alt = 'alt text';
+        console.log(custom instanceof XImage, custom instanceof HTMLImageElement, trace.join(','));
+
+        class SizedImage extends Image {}
+        const legacy = new SizedImage(20, 30);
+        console.log(legacy instanceof SizedImage, legacy instanceof HTMLImageElement,
+            Image !== HTMLImageElement, Image.prototype === HTMLImageElement.prototype,
+            legacy.getAttribute('width'), legacy.getAttribute('height'));
+        try { new HTMLImageElement(); } catch (e) { console.log(e.name); }
+        try { Image(); } catch (e) { console.log(e.name); }
+    "#);
+    assert_eq!(out, ["true true construct:img,connected:true,alt:null:alt text", "true true true true 20 30", "TypeError", "TypeError"]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",

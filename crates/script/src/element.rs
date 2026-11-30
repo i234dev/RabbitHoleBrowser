@@ -2671,19 +2671,28 @@ fn img_decode(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 fn image_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let w = args.first().filter(|v| !v.is_undefined()).map(|v| realm.to_number(v.clone())).transpose()?;
-    let h = args.get(1).filter(|v| !v.is_undefined()).map(|v| realm.to_number(v.clone())).transpose()?;
+    let target = realm.new_target();
+    if target.is_undefined() {
+        return realm.type_error("Image must be constructed with new");
+    }
+    let w = args.first().filter(|v| !v.is_undefined()).map(|v| realm.to_uint32(v.clone())).transpose()?;
+    let h = args.get(1).filter(|v| !v.is_undefined()).map(|v| realm.to_uint32(v.clone())).transpose()?;
+    let prototype = realm.get_str(target, "prototype")?.as_object();
     let node = with_doc(0, |doc| {
         let mut attrs = Vec::new();
         if let Some(w) = w {
-            attrs.push(("width".to_string(), format!("{}", w as i64)));
+            attrs.push(("width".to_string(), w.to_string()));
         }
         if let Some(h) = h {
-            attrs.push(("height".to_string(), format!("{}", h as i64)));
+            attrs.push(("height".to_string(), h.to_string()));
         }
         doc.create_element("img", attrs)
     });
-    Ok(wrap_main(realm, node))
+    let image = wrap_main(realm, node);
+    if let Some(prototype) = prototype {
+        realm.obj_mut(image.as_object().expect("image wrapper")).set_proto(Some(prototype));
+    }
+    Ok(image)
 }
 
 /// Setting `img.src` from script fires `load` asynchronously (we cannot
@@ -3224,7 +3233,7 @@ pub(crate) fn install(realm: &mut Realm) {
     reflect(realm, form, "noValidate", "novalidate", Reflect::Bool);
 
     // --- HTMLImageElement
-    let img = define_class(realm, "HTMLImageElement", Some("HTMLElement"), image_ctor);
+    let img = define_class(realm, "HTMLImageElement", Some("HTMLElement"), crate::host::html_element_ctor);
     realm.define_accessor(img, "src", Some(img_src_get), Some(img_src_set), ACC);
     realm.define_accessor(img, "currentSrc", Some(img_current_src), None, ACC);
     realm.define_accessor(img, "srcset", Some(img_srcset_get), Some(img_srcset_set), ACC);
@@ -3238,8 +3247,9 @@ pub(crate) fn install(realm: &mut Realm) {
         reflect(realm, img, p, at, Reflect::Str);
     }
     reflect(realm, img, "isMap", "ismap", Reflect::Bool);
-    let img_ctor = realm.obj(img).props.get(&PropertyKey::str("constructor")).map(|p| p.value.clone()).unwrap_or(Value::Undefined);
-    realm.define_global("Image", img_ctor);
+    let legacy_image = realm.new_native_function_full("Image", 0, image_ctor, None, Vec::new(), true);
+    realm.define_property(legacy_image, "prototype", Value::Object(img), 0);
+    realm.define_global("Image", Value::Object(legacy_image));
 
     // --- HTMLScriptElement
     let script = define_class(realm, "HTMLScriptElement", Some("HTMLElement"), crate::host::html_element_ctor);
