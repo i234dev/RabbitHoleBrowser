@@ -95,8 +95,14 @@
         case 'Error': return { t: 'e', id, n: String(v.name), m: String(v.message) };
       }
       if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView && ArrayBuffer.isView(v)) {
-        const bytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-        return { t: 'ta', id, k: tag, v: Array.from(bytes) };
+        const buffer = v.buffer;
+        try {
+          bufferLength.call(buffer);
+        } catch (_) {
+          const bytes = new Uint8Array(buffer, v.byteOffset, v.byteLength);
+          return { t: 'ta', id, k: tag, v: Array.from(bytes) };
+        }
+        return { t: 'ta', id, k: tag, b: enc(buffer), o: v.byteOffset, l: tag === 'DataView' ? v.byteLength : v.length };
       }
       if (codec.isPort(v)) {
         if (!ports || !ports.has(v)) throw cloneError(tag);
@@ -139,8 +145,8 @@
         case 'ck': out = codec.cryptoKey ? codec.cryptoKey.decode(x.v) : undefined; break;
         case 'ta': {
           const C = globalThis[x.k] || Uint8Array;
-          const buf = new Uint8Array(x.v).buffer;
-          out = x.k === 'DataView' ? new DataView(buf) : new C(buf);
+          const buf = x.b === undefined ? new Uint8Array(x.v).buffer : dec(x.b);
+          out = x.k === 'DataView' ? new DataView(buf, x.o, x.l) : new C(buf, x.o, x.l);
           break;
         }
         case 'e': {
