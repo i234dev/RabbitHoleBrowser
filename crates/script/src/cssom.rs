@@ -1630,6 +1630,8 @@ fn css_escape(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value
     for (i, c) in s.chars().enumerate() {
         if c == '\0' {
             out.push('\u{fffd}');
+        } else if c.is_ascii_control() {
+            out.push_str(&format!("\\{:x} ", c as u32));
         } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
             if i == 0 && c.is_ascii_digit() {
                 out.push_str(&format!("\\{:x} ", c as u32));
