@@ -129,6 +129,42 @@ fn modal_focus_stays_inside_and_returns_after_closing() {
 }
 
 #[test]
+fn script_focus_scrolls_but_dialog_focus_restoration_does_not() {
+    let mut engine = engine();
+    for show in ["show", "showModal"] {
+        let mut page = engine.load_html(
+            r#"<!doctype html>
+            <button id=offscreen style="position:absolute;top:610px">Outside the viewport</button>
+            <dialog id=dialog><button>Inside the dialog</button></dialog>"#,
+            Url::parse("https://example.test/").unwrap(),
+            Viewport { width: 800.0, height: 600.0 },
+        );
+        assert_eq!(eval(&engine, &mut page, r#"
+            const button = document.getElementById('offscreen');
+            const dialog = document.getElementById('dialog');
+            let scrollEvents = 0;
+            document.addEventListener('scroll', () => scrollEvents++);
+            button.focus({preventScroll: true});
+            [document.activeElement === button, scrollY, scrollEvents].join('|');
+        "#), "true|0|0");
+        engine.tick(&mut page);
+        assert_eq!(eval(&engine, &mut page, r#"
+            button.blur();
+            button.focus();
+            [document.activeElement === button, scrollY > 0, scrollEvents].join('|');
+        "#), "true|true|0");
+        engine.tick(&mut page);
+        assert_eq!(eval(&engine, &mut page, "scrollEvents"), "1");
+        assert_eq!(eval(&engine, &mut page, &format!(r#"
+            dialog.{show}();
+            scrollTo(0, 0);
+            dialog.close();
+            [document.activeElement === button, scrollY].join('|');
+        "#)), "true|0", "{show}");
+    }
+}
+
+#[test]
 fn close_watchers_and_modeless_dialogs_are_ordered_for_escape() {
     let mut engine = engine();
     let mut page = engine.load_html(

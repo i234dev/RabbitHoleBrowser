@@ -1606,12 +1606,20 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         }
         _ => {}
     }
+    scroll_into_view(n, &block, &inline, false);
+    Ok(Value::Undefined)
+}
+
+fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool) {
     if n.doc != 0 || !with_doc(0, |doc| doc.is_connected(n.node)) {
-        return Ok(Value::Undefined);
+        return;
     }
     // The new offset along one axis of a scrollport [lo, hi) for a target
     // [t0, t1) (all in the same coordinates), from the current offset.
-    fn aligned(cur: f32, lo: f32, hi: f32, t0: f32, t1: f32, how: &str, flip: bool) -> f32 {
+    let aligned = |cur: f32, lo: f32, hi: f32, t0: f32, t1: f32, how: &str, flip: bool| {
+        if only_if_needed && t0 >= lo && t1 <= hi {
+            return cur;
+        }
         let how = match (how, flip) {
             ("start", true) => "end",
             ("end", true) => "start",
@@ -1634,7 +1642,7 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
                 }
             }
         }
-    }
+    };
     // Scrolling boxes from the innermost out, then the viewport.
     let mut cur = with_doc(0, |doc| doc.flat_parent(n.node));
     while let Some(p) = cur {
@@ -1673,7 +1681,7 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
                 let (lo_x, lo_y) = (pr.x + bl, pr.y + bt);
                 let vertical = !matches!(s.writing_mode, rabbithole_style::WritingMode::HorizontalTb);
                 let rtl = s.direction == rabbithole_style::Direction::Rtl;
-                let (bx, by) = if vertical { (&block, &inline) } else { (&inline, &block) };
+                let (bx, by) = if vertical { (block, inline) } else { (inline, block) };
                 let flip_x = if vertical { s.writing_mode == rabbithole_style::WritingMode::VerticalRl } else { rtl };
                 let flip_y = vertical && (rtl != (s.writing_mode == rabbithole_style::WritingMode::SidewaysLr));
                 let nx = aligned(sx, lo_x, lo_x + cw, t.x, t.x + t.w, bx, flip_x);
@@ -1688,18 +1696,19 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     while let Some(x) = c {
         if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed).unwrap_or(false) {
             // Stuck / fixed in the viewport already.
-            return Ok(Value::Undefined);
+            return;
         }
         c = with_doc(0, |doc| doc.flat_parent(x));
     }
     with_env(|env| {
         let (vw, vh) = env.viewport();
         let (sx, sy) = env.scroll();
-        let nx = aligned(sx, sx, sx + vw, t.x, t.x + t.w, &inline, false);
-        let ny = aligned(sy, sy, sy + vh, t.y, t.y + t.h, &block, false);
-        env.set_scroll(nx.max(0.0), ny.max(0.0));
+        let nx = aligned(sx, sx, sx + vw, t.x, t.x + t.w, inline, false).max(0.0);
+        let ny = aligned(sy, sy, sy + vh, t.y, t.y + t.h, block, false).max(0.0);
+        if !only_if_needed || (nx, ny) != (sx, sy) {
+            env.set_scroll(nx, ny);
+        }
     });
-    Ok(Value::Undefined)
 }
 
 fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
@@ -1828,9 +1837,10 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
     })
 }
 
-pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "focus")?;
-    if forward_to_frame(n, "focus") {
+    let prevent_scroll = dict_bool(realm, &arg(args, 0), "preventScroll")?.unwrap_or(false);
+    if forward_to_frame(n, |node| crate::FrameCall::Focus { node, prevent_scroll }) {
         return Ok(Value::Undefined);
     }
     if n.doc != 0 {
@@ -1882,6 +1892,9 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
         return Ok(Value::Undefined);
     };
     set_script_focus(realm, Some(target));
+    if !prevent_scroll && focused != Some(target) && state().borrow().focused == Some(target) {
+        scroll_into_view(NodeRef::main(target), "center", "center", true);
+    }
     Ok(Value::Undefined)
 }
 
@@ -1897,7 +1910,7 @@ fn set_script_focus(realm: &mut Realm, target: Option<NodeId>) {
 
 fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "blur")?;
-    if forward_to_frame(n, "blur") {
+    if forward_to_frame(n, |node| crate::FrameCall::Method { node, name: "blur".into() }) {
         return Ok(Value::Undefined);
     }
     let focused = state().borrow().focused;
@@ -1912,9 +1925,9 @@ fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 
 /// `click()` / `focus()` / `blur()` on a node of a same-origin child
 /// frame run in the frame's realm (its listeners and default actions).
-fn forward_to_frame(n: NodeRef, method: &str) -> bool {
+fn forward_to_frame(n: NodeRef, call: impl FnOnce(NodeId) -> crate::FrameCall) -> bool {
     let Some(frame) = frame_id_of(n.doc) else { return false };
-    match crate::frames::call_frame(frame, crate::FrameCall::Method { node: n.node, name: method.to_string() }) {
+    match crate::frames::call_frame(frame, call(n.node)) {
         Some(crate::FrameReply::Error(m)) => {
             crate::host::log("error", &format!("Uncaught {m}"));
             true
@@ -1927,7 +1940,7 @@ fn forward_to_frame(n: NodeRef, method: &str) -> bool {
 /// `element.click()`: dispatch a synthetic click and run the default action.
 fn e_click(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "click")?;
-    if forward_to_frame(n, "click") {
+    if forward_to_frame(n, |node| crate::FrameCall::Method { node, name: "click".into() }) {
         return Ok(Value::Undefined);
     }
     crate::events::synthetic_click(realm, n);

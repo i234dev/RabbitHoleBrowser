@@ -235,6 +235,15 @@ pub(crate) fn foreign(realm: &mut Realm, call: crate::FrameCall) -> crate::Frame
             let n = crate::host::wrap(realm, crate::host::NodeRef::main(node));
             realm.invoke(n, &name, &[]).map(|_| Value::Undefined)
         }
+        FrameCall::Focus { node, prevent_scroll } => {
+            let n = crate::host::wrap(realm, crate::host::NodeRef::main(node));
+            let _root = realm.root(n.clone());
+            let options = prevent_scroll.then(|| {
+                crate::host::object_from(realm, vec![("preventScroll", Value::Bool(true))])
+            });
+            let _options_root = options.as_ref().map(|value| realm.root(value.clone()));
+            realm.invoke(n, "focus", options.as_slice()).map(|_| Value::Undefined)
+        }
         FrameCall::GetGlobal { name } => api_call(realm, "foreignGet", &[Value::str(&name)]),
         FrameCall::FrameElement => {
             return match with_env(|env| env.frame_element()) {
