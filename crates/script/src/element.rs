@@ -3588,14 +3588,14 @@ fn focus_open_top_layer_element(realm: &mut Realm, element: NodeRef) {
                     ancestor = doc.flat_parent(node);
                 }
                 if ancestor.is_none() { return None; }
-                let focus = focus_delegate(doc, node).or_else(|| focusable_element(doc, node).then_some(node))?;
+                let focus = doc.shadow_focus_delegate(node, &|child| focusable_element(doc, child)).or_else(|| focusable_element(doc, node).then_some(node))?;
                 Some((focus, autofocus))
             })
             .collect();
         let own_focus = if dialog {
             Some(element.node)
         } else {
-            focus_delegate(doc, element.node).or_else(|| focusable_element(doc, element.node).then_some(element.node))
+            doc.shadow_focus_delegate(element.node, &|child| focusable_element(doc, child)).or_else(|| focusable_element(doc, element.node).then_some(element.node))
         };
         Some((dialog, autofocus, own_focus, candidates))
     });
