@@ -104,6 +104,25 @@ fn focusing_body_without_tabindex_preserves_current_keyboard_position() {
 }
 
 #[test]
+fn tab_starts_at_a_non_focusable_pointer_target() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, r#"<!doctype html>
+        <button id=before>Before</button>
+        <div id=start style="width:200px;height:80px">Pick this area</div>
+        <button id=after>After</button>
+    "#);
+    let start = page.doc.element_by_id("start").unwrap();
+    let rect = page.client_rect_of(start).unwrap();
+    for (shift, next) in [(false, "after"), (true, "before")] {
+        let press = engine.click_at(&mut page, rect.x + 5.0, rect.y + 5.0, Modifiers::default());
+        assert_eq!(press.target, Some(start));
+        assert_eq!(page.state.focused, None);
+        engine.key_input(&mut page, "Tab", "Tab", true, Modifiers { shift, ..Modifiers::default() });
+        assert_eq!(page.state.focused, page.doc.element_by_id(next));
+    }
+}
+
+#[test]
 fn tab_uses_tree_order_from_focus_outside_the_sequential_order() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, r#"<!doctype html>
