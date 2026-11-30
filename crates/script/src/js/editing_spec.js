@@ -8468,10 +8468,31 @@ commands.insertparagraph = {
         //
         // RabbitHole: the new paragraph keeps the inline formatting of the
         // deleted selection, as in other browsers.
-        var collapsed = getActiveRange().collapsed;
+        var originalRange = getActiveRange();
+        var collapsed = originalRange.collapsed;
+        var originalText = originalRange.startContainer;
+        var originalBlock = originalText.parentNode;
+        var replacePlainBlock = !collapsed && originalText.nodeType == Node.TEXT_NODE
+            && originalRange.endContainer == originalText && originalRange.startOffset == 0
+            && originalRange.endOffset == originalText.length && isHtmlElement(originalBlock, "div")
+            && !originalBlock.attributes.length && originalBlock.childNodes.length == 1
+            && isEditingHost(originalBlock.parentNode) && originalBlock.parentNode.childNodes.length == 1;
         deleteSelection();
         if (!collapsed) {
             carriedOverrides = recordCarriedOverrides();
+        }
+        if (replacePlainBlock && originalBlock.parentNode) {
+            // Replacing the sole plain line starts in the editor's default
+            // paragraph type, leaving a break for the preceding empty line.
+            var paragraph = document.createElement(defaultSingleLineContainerName);
+            paragraph.appendChild(document.createElement("br"));
+            originalBlock.parentNode.insertBefore(document.createElement("br"), originalBlock);
+            originalBlock.parentNode.insertBefore(paragraph, originalBlock);
+            originalBlock.remove();
+            getSelection().collapse(paragraph, 0);
+            getActiveRange().setStart(paragraph, 0);
+            getActiveRange().collapse(true);
+            return true;
         }
 
         // "If the active range's start node is neither editable nor an editing

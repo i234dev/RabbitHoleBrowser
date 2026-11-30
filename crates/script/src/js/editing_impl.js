@@ -1189,12 +1189,15 @@
     while (node) {
       if (node.nodeType === 1) {
         const parent = node.parentElement;
-        if ((node.contentEditable === 'false' || atomicEditingElements.has(node.localName) || isBlockSeparator(node)) &&
+        const emptyParagraph = node.localName === 'div' && !node.hasChildNodes() && !node.attributes.length &&
+          isBlock(node) && isBlock(node.previousSibling) && isBlock(node.nextSibling);
+        if ((node.contentEditable === 'false' || atomicEditingElements.has(node.localName) || isBlockSeparator(node) || emptyParagraph) &&
             editingHost(parent) === host) {
           node.remove();
           if (!parent.hasChildNodes() && (parent === host || isBlock(parent))) {
             parent.appendChild(caretBreak(host.ownerDocument));
           }
+          if (emptyParagraph) joinParagraphs(t, forward ? 'forwarddelete' : 'delete');
           return true;
         }
         if (!node.isContentEditable || !node.hasChildNodes() || isBlock(node)) return false;
