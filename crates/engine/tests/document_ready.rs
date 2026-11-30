@@ -7,9 +7,10 @@ const VIEW: Viewport = Viewport { width: 800.0, height: 600.0 };
 #[test]
 fn late_script_realm_observes_a_completed_static_document() {
     let mut engine = Engine::new_bundled_fonts_only();
-    let mut page = engine.load_html("<!doctype html><title>Static</title>", Url::parse("about:blank").unwrap(), VIEW);
+    let mut page = engine.load_html("<!doctype html><title>Static</title><input id=auto autofocus>", Url::parse("about:blank").unwrap(), VIEW);
     assert!(page.script.host.is_none(), "static loading stays lazy");
-    assert_eq!(engine.eval_in_page(&mut page, "document.readyState"), "'complete'");
+    assert_eq!(page.state.focused, page.doc.element_by_id("auto"));
+    assert_eq!(engine.eval_in_page(&mut page, "document.readyState+'|'+document.activeElement.id"), "'complete|auto'");
 }
 
 #[test]
@@ -22,4 +23,88 @@ fn early_script_realm_stays_loading_until_completion_and_fires_load_once() {
     assert_eq!(engine.eval_in_page(&mut page, "document.readyState+'|'+seen.join(',')"), "'complete|dom,load'");
     assert!(engine.continue_page_load(&mut page, None));
     assert_eq!(engine.eval_in_page(&mut page, "seen.join(',')"), "'dom,load'");
+}
+
+#[test]
+fn document_autofocus_waits_for_parser_and_filters_candidates() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(r#"<!doctype html>
+      <style>#hidden { display:none }</style>
+      <dialog><input autofocus></dialog>
+      <div popover><input autofocus></div>
+      <input id=hidden autofocus>
+      <input autofocus disabled>
+      <div autofocus>Unfocusable</div>
+      <input id=removed autofocus>
+      <div id=host autofocus>
+        <template shadowrootmode=open shadowrootdelegatesfocus>
+          <input id=delegate>
+        </template>
+      </div>
+      <input id=after autofocus>
+      <script>
+      window.seen = [document.readyState + ':' + document.activeElement.tagName];
+      document.getElementById('removed').remove();
+      document.addEventListener('DOMContentLoaded', () => seen.push('dom'));
+      const host = document.getElementById('host');
+      host.shadowRoot.getElementById('delegate').addEventListener('focus', () => {
+        seen.push(document.readyState + ':' + document.activeElement.id + '/' + host.shadowRoot.activeElement.id);
+      });
+      window.addEventListener('load', () => seen.push('load'));
+      </script>
+    "#, Url::parse("https://example.test/").unwrap(), VIEW);
+    assert_eq!(engine.eval_in_page(&mut page, "seen.join(',')"), "'loading:BODY,dom,interactive:host/delegate,load'");
+}
+
+#[test]
+fn document_autofocus_preserves_fragment_navigation_and_script_focus() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut fragment = engine.load_html(
+        "<!doctype html><input autofocus><div id=target></div>",
+        Url::parse("https://example.test/#tar%67et").unwrap(), VIEW,
+    );
+    assert!(fragment.state.focused.is_none());
+    assert_eq!(engine.eval_in_page(&mut fragment, "document.activeElement.tagName"), "'BODY'");
+
+    let page = engine.load_html(
+        "<!doctype html><input autofocus><button id=chosen>Keep</button><script>document.getElementById('chosen').focus()</script>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    assert_eq!(page.state.focused, page.doc.element_by_id("chosen"));
+
+    let mut redirect = engine.load_html(
+        "<!doctype html><input autofocus><script>location.href='/next'</script>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    assert!(redirect.state.focused.is_none());
+    assert_eq!(engine.take_page_navigation(&mut redirect).unwrap().request.url.path, "/next");
+}
+
+#[test]
+fn document_autofocus_applies_to_dynamic_insertion_once_per_page() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=modal><input id=inner autofocus></dialog><input id=invalid autofocus disabled>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    assert!(page.state.focused.is_none());
+    assert_eq!(engine.eval_in_page(&mut page, r#"
+        const field = document.createElement('input');
+        field.autofocus = true;
+        field.id = 'first';
+        document.body.append(field);
+        document.activeElement.tagName
+    "#), "'BODY'");
+    assert_eq!(page.next_script_due(), Some(0.0));
+    engine.tick(&mut page);
+    assert_eq!(page.state.focused, page.doc.element_by_id("first"));
+
+    engine.eval_in_page(&mut page, r#"
+        document.activeElement.blur();
+        document.body.insertAdjacentHTML('beforeend', '<input id=second autofocus>');
+    "#);
+    engine.tick(&mut page);
+    assert!(page.state.focused.is_none());
+    let active = engine.eval_in_page(&mut page, "document.getElementById('modal').showModal(); document.activeElement.id");
+    assert_eq!(active, "'inner'");
 }

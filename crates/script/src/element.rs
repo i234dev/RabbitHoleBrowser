@@ -3621,6 +3621,9 @@ fn focus_open_top_layer_element(realm: &mut Realm, element: NodeRef) {
             set_script_focus(realm, None);
         }
     }
+    if dialog || autofocus || target.is_some() {
+        with_doc(element.doc, |doc| doc.stop_document_autofocus());
+    }
 }
 
 fn focus_inside_top_layer(doc: &Document, element: NodeId, focus: NodeId) -> bool {

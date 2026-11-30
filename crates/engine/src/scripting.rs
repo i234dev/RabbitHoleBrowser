@@ -1557,14 +1557,49 @@ impl Engine {
         self.finish_parsed_document(page)
     }
 
+    /// Initial parser work (including its script and microtask checkpoints)
+    /// and dynamic DOM insertion only enqueue candidates. Focus is applied
+    /// after a layout opportunity, once per top-level document.
+    fn flush_document_autofocus(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        if page.frame_depth != 0 || !page.doc.has_autofocus_candidates() {
+            return out;
+        }
+        if page.script.pending_navigation.is_some() {
+            return out;
+        }
+        let fragment = page.location_url().fragment;
+        if page.state.focused.is_some() || fragment.as_deref().is_some_and(|fragment| {
+            page.anchor_node(&rabbithole_net::percent_decode(fragment)).is_some()
+        }) {
+            page.doc.stop_document_autofocus();
+            return out;
+        }
+
+        self.flush_style(page);
+        if page.incr.dirty() {
+            self.relayout_only(page);
+            out.relayout = true;
+        }
+        let candidates = page.doc.take_autofocus_candidates();
+        if let Some(target) = candidates.into_iter().find_map(|node| page.document_autofocus_target(node)) {
+            // Focus listeners can open dialogs, insert further candidates or
+            // navigate. Consume document autofocus before firing them.
+            page.doc.stop_document_autofocus();
+            out.merge(self.focus_element(page, Some(target)));
+        }
+        out
+    }
+
     fn finish_parsed_document(&self, page: &mut Page) -> ScriptOutcome {
         // The initial layout discovered parser-inserted frames. Include
         // children added or removed by scripts and DOMContentLoaded listeners.
         page.frames.advance_parser_lazy_frames(None);
         self.sync_frames(page);
+        let mut out = self.flush_document_autofocus(page);
         // Prefetched images are already available, but their listeners
         // must run before the window and owning iframe report completion.
-        let mut out = self.fire_image_events(page, true);
+        out.merge(self.fire_image_events(page, true));
         if page.has_load_delaying_resource() {
             page.script.waiting_for_load = true;
             out.merge(self.settle(page, false));
@@ -1605,8 +1640,12 @@ impl Engine {
     /// callbacks change is restyled, so the painted frame never shows the
     /// state before them. Embedders call this right before painting.
     pub fn update_rendering(&self, page: &mut Page) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        if page.autofocus_due() {
+            out.merge(self.flush_document_autofocus(page));
+        }
         let Some(mut host) = page.script.host.take() else {
-            return ScriptOutcome::default();
+            return out;
         };
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
         let ran = {
@@ -1617,10 +1656,9 @@ impl Engine {
         };
         page.script.host = Some(host);
         if ran {
-            self.settle(page, false)
-        } else {
-            ScriptOutcome::default()
+            out.merge(self.settle(page, false));
         }
+        out
     }
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
@@ -1680,6 +1718,9 @@ impl Engine {
             }
             let frames_out = self.tick_frames(page);
             out.merge(frames_out);
+            if out.navigation.is_none() && page.autofocus_due() {
+                out.merge(self.flush_document_autofocus(page));
+            }
             if page.script.waiting_for_load && !page.has_load_delaying_resource() {
                 page.script.waiting_for_load = false;
                 out.merge(self.finish_window_load(page));
@@ -2097,6 +2138,11 @@ impl Page {
         self.script.host.as_mut().map(|h| h.take_session_changes()).unwrap_or_default()
     }
 
+    fn autofocus_due(&self) -> bool {
+        self.frame_depth == 0 && (self.script.load_complete || self.script.waiting_for_load)
+            && self.script.pending_navigation.is_none() && self.doc.has_autofocus_candidates()
+    }
+
     /// Earliest time (engine ms) a timer or animation frame is due.
     pub fn next_script_due(&self) -> Option<f64> {
         let scripts = self.script.host.as_ref().and_then(|h| h.next_due());
@@ -2113,7 +2159,7 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || self.script.scroll_event_pending {
+        if !self.script.link_events.is_empty() || self.script.scroll_event_pending || self.autofocus_due() {
             due = Some(0.0);
         }
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {
