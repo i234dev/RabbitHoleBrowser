@@ -1228,27 +1228,37 @@ pub(crate) fn event_parent(doc: &Document, node: NodeId, composed: bool, target_
     Some(host)
 }
 
-/// The propagation path for a target: [(key, invocation target,
-/// shadow-adjusted target)] from the target to the document and window.
-fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &str, related: Option<NodeRef>, source: Option<NodeRef>) -> Vec<(TargetKey, Value, Value)> {
+struct EventPathEntry {
+    key: TargetKey,
+    invocation_target: Value,
+    adjusted_target: Value,
+    in_shadow_tree: bool,
+}
+
+/// The propagation path from the target to the document and window.
+fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &str, related: Option<NodeRef>, source: Option<NodeRef>) -> Vec<EventPathEntry> {
     let mut path = Vec::new();
     match key {
         TargetKey::Window => {
             let w = window_value(realm);
-            path.push((TargetKey::Window, w.clone(), w));
+            path.push(EventPathEntry { key, invocation_target: w.clone(), adjusted_target: w, in_shadow_tree: false });
         }
-        TargetKey::Object(o) => path.push((key, Value::Object(o), Value::Object(o))),
+        TargetKey::Object(o) => path.push(EventPathEntry {
+            key, invocation_target: Value::Object(o), adjusted_target: Value::Object(o), in_shadow_tree: false,
+        }),
         TargetKey::Node(n) => {
-            let mut chain: Vec<(NodeId, NodeId)> = Vec::new();
+            let mut chain = Vec::new();
             let mut reaches_document = false;
             let related = related.filter(|r| r.doc == n.doc);
             let source = source.filter(|source| source.doc == n.doc);
             with_doc(n.doc, |doc| {
                 let source = source.filter(|source| source.node < doc.node_count());
                 let target_root = doc.tree_root(n.node);
+                let has_shadow_trees = !doc.shadow_hosts.is_empty();
+                let mut in_shadow_tree = doc.is_shadow_root(target_root);
                 let mut cur = Some(n.node);
                 while let Some(c) = cur {
-                    let adjusted = if doc.shadow_hosts.is_empty() { n.node } else { crate::shadow::retarget(doc, n.node, c) };
+                    let adjusted = if has_shadow_trees { crate::shadow::retarget(doc, n.node, c) } else { n.node };
                     // Across a shadow boundary the adjusted target and
                     // related target can become the same host. The path
                     // ends before that host, rather than only suppressing
@@ -1266,21 +1276,26 @@ fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &st
                     }) {
                         break;
                     }
-                    chain.push((c, adjusted));
+                    chain.push((c, adjusted, in_shadow_tree));
                     if c == Document::ROOT {
                         reaches_document = true;
                     }
                     cur = event_parent(doc, c, composed, target_root);
+                    // Following a DOM parent stays in the same tree. A
+                    // slot or shadow host can enter or leave a shadow tree.
+                    if let Some(parent) = cur.filter(|&parent| has_shadow_trees && Some(parent) != doc.parent(c)) {
+                        in_shadow_tree = doc.is_shadow_root(doc.tree_root(parent));
+                    }
                     if chain.len() > 100_000 {
                         break;
                     }
                 }
             });
-            for (c, adjusted) in chain {
+            for (c, adjusted, in_shadow_tree) in chain {
                 let r = NodeRef { doc: n.doc, node: c };
                 let v = wrap(realm, r);
                 let t = if adjusted == c { v.clone() } else { wrap(realm, NodeRef { doc: n.doc, node: adjusted }) };
-                path.push((TargetKey::Node(r), v, t));
+                path.push(EventPathEntry { key: TargetKey::Node(r), invocation_target: v, adjusted_target: t, in_shadow_tree });
             }
             // DOM Document "get the parent": load has no parent, even in
             // capture and even when a synthetic load is marked bubbling.
@@ -1288,8 +1303,10 @@ fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &st
             // Window is excluded. A load targeted at Window keeps its path.
             if n.doc == 0 && reaches_document && event_type != "load" {
                 let w = window_value(realm);
-                let doc_target = path.last().map(|(_, _, t)| t.clone()).unwrap_or(Value::Null);
-                path.push((TargetKey::Window, w, doc_target));
+                let doc_target = path.last().map(|entry| entry.adjusted_target.clone()).unwrap_or(Value::Null);
+                path.push(EventPathEntry {
+                    key: TargetKey::Window, invocation_target: w, adjusted_target: doc_target, in_shadow_tree: false,
+                });
             }
         }
     }
@@ -1509,14 +1526,17 @@ fn retarget_ref(a: NodeRef, b: Option<NodeRef>) -> NodeRef {
     })
 }
 
-/// After a dispatch: the event's target and relatedTarget are those seen
-/// from the outermost tree; if either is still in a shadow tree, both are
-/// cleared (DOM "clearTargets").
-fn clear_targets(realm: &mut Realm, eid: ObjectId, path: &[(TargetKey, Value, Value)], related: Option<NodeRef>) {
-    let last_target = path.last().and_then(|(_, _, t)| node_of(realm, t));
+/// Determine the outermost targets and whether they must be cleared while
+/// the DOM still matches the dispatch path.
+fn post_dispatch_targets(realm: &Realm, path: &[EventPathEntry], related: Option<NodeRef>) -> (bool, Option<NodeRef>) {
+    let last_target = path.last().and_then(|entry| node_of(realm, &entry.adjusted_target));
     let rel = related.map(|r| retarget_ref(r, last_target));
     let in_shadow = |n: NodeRef| with_doc(n.doc, |doc| doc.is_shadow_root(doc.tree_root(n.node)));
     let clear = last_target.map(in_shadow).unwrap_or(false) || rel.map(in_shadow).unwrap_or(false);
+    (clear, rel)
+}
+
+fn finish_dispatch_targets(realm: &mut Realm, eid: ObjectId, clear: bool, related: Option<NodeRef>) {
     if clear {
         if let Some(d) = realm.host_data_mut::<EventData>(eid) {
             d.target = Value::Null;
@@ -1524,7 +1544,7 @@ fn clear_targets(realm: &mut Realm, eid: ObjectId, path: &[(TargetKey, Value, Va
         if related.is_some() {
             realm.define_property(eid, "relatedTarget", Value::Null, ACC);
         }
-    } else if let Some(r) = rel {
+    } else if let Some(r) = related {
         let v = wrap(realm, r);
         realm.define_property(eid, "relatedTarget", v, ACC);
     }
@@ -1543,39 +1563,49 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     let related = related_target_of(realm, eid);
     let mut path = build_path(realm, key, composed, &ty, related, source);
     if let TargetKey::Object(target) = key {
-        path.extend(parents.iter().map(|&parent| (TargetKey::Object(parent), Value::Object(parent), Value::Object(target))));
+        path.extend(parents.iter().map(|&parent| EventPathEntry {
+            key: TargetKey::Object(parent), invocation_target: Value::Object(parent),
+            adjusted_target: Value::Object(target), in_shadow_tree: false,
+        }));
     }
     if let Some(t) = target_override {
         // dispatchEvent on a non-node target object (keep its identity).
         if !matches!(key, TargetKey::Node(_)) {
             for p in path.iter_mut() {
-                p.2 = t.clone();
+                p.adjusted_target = t.clone();
             }
         }
     }
-    let target_value = path.first().map(|(_, _, t)| t.clone()).unwrap_or(Value::Null);
+    let finish_targets = related.is_some() || matches!(key, TargetKey::Node(_));
+    let (clear_targets, final_related) = if finish_targets {
+        post_dispatch_targets(realm, &path, related)
+    } else {
+        (false, None)
+    };
+    let target_value = path.first().map(|entry| entry.adjusted_target.clone()).unwrap_or(Value::Null);
     let bubbles = {
         let d = realm.host_data_mut::<EventData>(eid).expect("event data");
         d.dispatching = true;
         d.target = target_value.clone();
-        d.path = path.iter().map(|(_, v, _)| v.clone()).collect();
+        d.path = path.iter().map(|entry| entry.invocation_target.clone()).collect();
         d.bubbles
     };
     let default_action = default_action_for(realm, key, &ty);
     // Synthetic clicks: the activation target and its legacy
     // pre-activation behavior (checkboxes / radios change first).
     let activation = if is_synthetic_click(realm, eid) { pre_activation(&path, bubbles) } else { None };
-    state().borrow_mut().event_stack.push(eid);
     // The event object and the path's targets are only held by this Rust
     // frame between listener calls: keep them alive across GCs that
     // listeners trigger.
     let _event_root = realm.root_object(eid);
-    let _path_roots: Vec<rabbithole_js::Root> = path.iter().map(|(_, v, t)| (realm.root(v.clone()), realm.root(t.clone()))).flat_map(|(a, b)| [a, b]).collect();
+    let _path_roots: Vec<rabbithole_js::Root> = path.iter().flat_map(|entry| {
+        [realm.root(entry.invocation_target.clone()), realm.root(entry.adjusted_target.clone())]
+    }).collect();
     let mut handled = false;
 
     // An entry whose shadow-adjusted target is itself is "at target"
     // (the target, or a shadow host the event was retargeted to).
-    let at_target = |p: &(TargetKey, Value, Value)| match (p.1.v(), p.2.v()) {
+    let at_target = |entry: &EventPathEntry| match (entry.invocation_target.v(), entry.adjusted_target.v()) {
         (V::Object(a), V::Object(b)) => a == b,
         _ => false,
     };
@@ -1591,7 +1621,6 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         _ => false,
     };
     if skip {
-        state().borrow_mut().event_stack.pop();
         let d = realm.host_data_mut::<EventData>(eid).expect("event data");
         d.dispatching = false;
         d.phase = 0;
@@ -1600,7 +1629,7 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         d.immediate_stopped = false;
         d.path.clear();
         let prevented = d.default_prevented;
-        clear_targets(realm, eid, &path, related);
+        finish_dispatch_targets(realm, eid, clear_targets, final_related);
         return DispatchResult { default_prevented: prevented, handled: false, default_action: DefaultAction::None };
     }
     let set_related = |realm: &mut Realm, k: &TargetKey| {
@@ -1619,15 +1648,15 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         if stopped(realm, eid) {
             break;
         }
-        let (k, v, t) = entry;
-        set_related(realm, k);
+        let EventPathEntry { key, invocation_target, adjusted_target, .. } = entry;
+        set_related(realm, key);
         let phase = if at_target(entry) { 2 } else { 1 };
         if i != 0 && phase == 1 {
-            set_phase_target(realm, eid, 1, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, true, checkpoint);
+            set_phase_target(realm, eid, 1, invocation_target.clone(), adjusted_target.clone());
+            handled |= invoke_listeners(realm, entry, eid, &ty, true, checkpoint);
         } else if phase == 2 {
-            set_phase_target(realm, eid, 2, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, true, checkpoint);
+            set_phase_target(realm, eid, 2, invocation_target.clone(), adjusted_target.clone());
+            handled |= invoke_listeners(realm, entry, eid, &ty, true, checkpoint);
         }
     }
     // Target / bubble phase: target → … → window.
@@ -1635,18 +1664,17 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
         if stopped(realm, eid) {
             break;
         }
-        let (k, v, t) = entry;
-        set_related(realm, k);
+        let EventPathEntry { key, invocation_target, adjusted_target, .. } = entry;
+        set_related(realm, key);
         let is_target = i == 0 || at_target(entry);
         if is_target {
-            set_phase_target(realm, eid, 2, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, false, checkpoint);
+            set_phase_target(realm, eid, 2, invocation_target.clone(), adjusted_target.clone());
+            handled |= invoke_listeners(realm, entry, eid, &ty, false, checkpoint);
         } else if bubbles {
-            set_phase_target(realm, eid, 3, v.clone(), t.clone());
-            handled |= invoke_listeners(realm, *k, v, eid, &ty, false, checkpoint);
+            set_phase_target(realm, eid, 3, invocation_target.clone(), adjusted_target.clone());
+            handled |= invoke_listeners(realm, entry, eid, &ty, false, checkpoint);
         }
     }
-    state().borrow_mut().event_stack.pop();
     let d = realm.host_data_mut::<EventData>(eid).expect("event data");
     d.dispatching = false;
     d.phase = 0;
@@ -1655,15 +1683,13 @@ fn dispatch_with_parents(realm: &mut Realm, key: TargetKey, eid: ObjectId, targe
     d.propagation_stopped = false;
     d.immediate_stopped = false;
     // The target stays the one seen from the outermost tree.
-    if let Some((_, _, t)) = path.last() {
-        d.target = t.clone();
+    if let Some(entry) = path.last() {
+        d.target = entry.adjusted_target.clone();
     }
     d.path.clear();
     let default_prevented = d.default_prevented;
     if d.has_input_ranges { let _ = input_ranges(realm, eid, &[]); }
-    if related.is_some() || matches!(key, TargetKey::Node(_)) {
-        clear_targets(realm, eid, &path, related);
-    }
+    finish_dispatch_targets(realm, eid, clear_targets, final_related);
     if let Some(pre) = activation {
         let target = match key {
             TargetKey::Node(n) => Some(n),
@@ -1708,9 +1734,22 @@ fn set_phase_target(realm: &mut Realm, eid: ObjectId, phase: u8, current: Value,
     }
 }
 
-/// Run the listeners of one target for `ty` in the given phase. Returns
-/// whether any ran.
-fn run_inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, eid: ObjectId, ty: &str) -> bool {
+/// A shadow-tree listener leaves any surrounding current event in place.
+/// Use the path's flag even if an earlier listener reparented this node.
+fn with_window_event<R>(realm: &mut Realm, eid: ObjectId, in_shadow_tree: bool, callback: impl FnOnce(&mut Realm) -> R) -> R {
+    if in_shadow_tree {
+        return callback(realm);
+    }
+    let state = state();
+    state.borrow_mut().event_stack.push(eid);
+    let result = callback(realm);
+    state.borrow_mut().event_stack.pop();
+    result
+}
+
+fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, checkpoint: bool) -> bool {
+    let key = entry.key;
+    let current = &entry.invocation_target;
     let ev = Value::Object(eid);
     let Some(h) = inline_handler(realm, key, current, ty) else { return false };
     if crate::agent::multi_realm(realm) && crate::agent::callback_inactive(realm, &h) {
@@ -1726,26 +1765,32 @@ fn run_inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, eid: O
         None
     };
     let special_error = fields.is_some();
-    let r = realm.call(h, current.clone(), fields.as_deref().unwrap_or(&[ev]));
-    match r {
-        Ok(v) => {
-            if matches!(v.v(), V::Bool(cancel) if cancel == special_error) && ty != "mouseover" {
-                if let Some(d) = realm.host_data_mut::<EventData>(eid) {
-                    if d.cancelable {
-                        d.default_prevented = true;
+    with_window_event(realm, eid, entry.in_shadow_tree, |realm| {
+        match realm.call(h, current.clone(), fields.as_deref().unwrap_or(&[ev])) {
+            Ok(v) => {
+                if matches!(v.v(), V::Bool(cancel) if cancel == special_error) && ty != "mouseover" {
+                    if let Some(d) = realm.host_data_mut::<EventData>(eid) {
+                        if d.cancelable {
+                            d.default_prevented = true;
+                        }
                     }
                 }
             }
+            Err(e) => {
+                LISTENER_THREW.with(|c| c.set(true));
+                report_error(realm, &e, &format!("on{ty} handler"))
+            }
         }
-        Err(e) => {
-            LISTENER_THREW.with(|c| c.set(true));
-            report_error(realm, &e, &format!("on{ty} handler"))
-        }
-    }
+        if checkpoint { run_listener_checkpoint(realm); }
+    });
     true
 }
 
-fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: ObjectId, ty: &str, capture: bool, checkpoint: bool) -> bool {
+/// Run the listeners of one target for the event type in the given phase.
+/// Returns whether any ran.
+fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, capture: bool, checkpoint: bool) -> bool {
+    let key = entry.key;
+    let current = &entry.invocation_target;
     let mut ran = false;
     let ev = Value::Object(eid);
     let snapshot: Vec<Listener> = {
@@ -1765,8 +1810,7 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
     // Content-attribute handlers (`onclick="..."`) come first when no IDL
     // handler marker has been registered yet.
     if !capture && !snapshot.iter().any(|l| l.is_handler) {
-        ran |= run_inline_handler(realm, key, current, eid, ty);
-        if checkpoint && ran { run_listener_checkpoint(realm); }
+        ran |= run_inline_handler(realm, entry, eid, ty, checkpoint);
     }
     for l in snapshot {
         if l.removed.get() {
@@ -1776,9 +1820,7 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             break;
         }
         if l.is_handler {
-            let invoked = run_inline_handler(realm, key, current, eid, ty);
-            ran |= invoked;
-            if checkpoint && invoked { run_listener_checkpoint(realm); }
+            ran |= run_inline_handler(realm, entry, eid, ty, checkpoint);
             continue;
         }
         if shared && crate::agent::callback_inactive(realm, &l.callback) {
@@ -1795,23 +1837,25 @@ fn invoke_listeners(realm: &mut Realm, key: TargetKey, current: &Value, eid: Obj
             }
         }
         realm.begin_task();
-        let r = if realm.is_callable(&cb) {
-            realm.call(cb, current.clone(), &[ev.clone()])
-        } else {
-            match realm.get_str(cb.clone(), "handleEvent") {
-                Ok(h) if realm.is_callable(&h) => realm.call(h, cb, &[ev.clone()]),
-                Ok(_) => Err(realm.throw_type_error("The listener's handleEvent is not callable.")),
-                Err(e) => Err(e),
+        with_window_event(realm, eid, entry.in_shadow_tree, |realm| {
+            let r = if realm.is_callable(&cb) {
+                realm.call(cb, current.clone(), &[ev.clone()])
+            } else {
+                match realm.get_str(cb.clone(), "handleEvent") {
+                    Ok(h) if realm.is_callable(&h) => realm.call(h, cb, &[ev.clone()]),
+                    Ok(_) => Err(realm.throw_type_error("The listener's handleEvent is not callable.")),
+                    Err(e) => Err(e),
+                }
+            };
+            if let Some(d) = realm.host_data_mut::<EventData>(eid) {
+                d.in_passive = false;
             }
-        };
-        if let Some(d) = realm.host_data_mut::<EventData>(eid) {
-            d.in_passive = false;
-        }
-        if let Err(e) = r {
-            LISTENER_THREW.with(|c| c.set(true));
-            report_error(realm, &e, &format!("{ty} listener"));
-        }
-        if checkpoint { run_listener_checkpoint(realm); }
+            if let Err(e) = r {
+                LISTENER_THREW.with(|c| c.set(true));
+                report_error(realm, &e, &format!("{ty} listener"));
+            }
+            if checkpoint { run_listener_checkpoint(realm); }
+        });
     }
     ran
 }
@@ -2160,13 +2204,13 @@ fn radio_group(n: NodeRef) -> Vec<NodeRef> {
 
 /// Pick the activation target on `path` (target first) and run its
 /// legacy-pre-activation behavior.
-fn pre_activation(path: &[(TargetKey, Value, Value)], bubbles: bool) -> Option<PreActivation> {
+fn pre_activation(path: &[EventPathEntry], bubbles: bool) -> Option<PreActivation> {
     let mut found = None;
-    for (i, (k, _, _)) in path.iter().enumerate() {
+    for (i, entry) in path.iter().enumerate() {
         if i > 0 && !bubbles {
             break;
         }
-        let TargetKey::Node(n) = *k else { continue };
+        let TargetKey::Node(n) = entry.key else { continue };
         let kind = with_doc(n.doc, |doc| {
             // Disabled controls have no activation behavior.
             let disabled = doc.element(n.node).map(|e| matches!(e.tag.as_str(), "input" | "button") && e.attr("disabled").is_some()).unwrap_or(false);
