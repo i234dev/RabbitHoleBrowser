@@ -794,20 +794,77 @@
   }
   const optionsDesc = g.HTMLSelectElement && Object.getOwnPropertyDescriptor(g.HTMLSelectElement.prototype, 'options');
   if (optionsDesc && optionsDesc.get) {
+    const selectProto = g.HTMLSelectElement.prototype;
+    const lengthDesc = Object.getOwnPropertyDescriptor(selectProto, 'length');
+    const indexDesc = Object.getOwnPropertyDescriptor(selectProto, 'selectedIndex');
+    const { add, remove, namedItem } = selectProto;
     const arrayValues = Array.prototype.values;
-    Object.defineProperty(g.HTMLSelectElement.prototype, Symbol.iterator, {
-      value: function values() { return arrayValues.call(optionsDesc.get.call(this)); },
+    const selectTargets = new WeakMap(), collections = new WeakMap(), snapshots = new WeakMap();
+    function currentOptions(select) {
+      const stamp = formElementsStamp(select);
+      let cached = snapshots.get(select);
+      if (cached?.stamp !== stamp) {
+        cached = { stamp, list: optionsDesc.get.call(select) };
+        snapshots.set(select, cached);
+      }
+      return cached.list;
+    }
+    function optionsProxy(target, select) {
+      const own = (key) => Object.getOwnPropertyDescriptor(currentOptions(select), key);
+      return new Proxy(target, {
+        get(target, key, receiver) {
+          return Reflect.has(target, key) ? Reflect.get(target, key, receiver) : own(key)?.value;
+        },
+        set(target, key, value, receiver) {
+          const index = formCollectionIndex(key);
+          if (index < 0) return Reflect.set(target, key, value, receiver);
+          N.selectOptionAtSet(select, index, value);
+          return true;
+        },
+        has(target, key) { return Reflect.has(target, key) || own(key) !== undefined; },
+        getOwnPropertyDescriptor(target, key) {
+          return Reflect.getOwnPropertyDescriptor(target, key) || (!Reflect.has(target, key) ? own(key) : undefined);
+        },
+        ownKeys(target) {
+          return Reflect.ownKeys(currentOptions(select)).filter(key => !Reflect.has(target, key)).concat(Reflect.ownKeys(target));
+        },
+        defineProperty(target, key, descriptor) {
+          return formCollectionIndex(key) < 0 && Reflect.defineProperty(target, key, descriptor);
+        },
+        deleteProperty(target, key) {
+          return formCollectionIndex(key) < 0 ? Reflect.deleteProperty(target, key) : own(key) === undefined;
+        },
+        preventExtensions() { return false; },
+      });
+    }
+    N.setFactory('selectWrapper', (select) => {
+      const wrapper = optionsProxy(select, select);
+      selectTargets.set(wrapper, select);
+      return wrapper;
+    });
+    Object.defineProperty(selectProto, Symbol.iterator, {
+      value: function values() { return arrayValues.call(this.options); },
       configurable: true, writable: true,
     });
-    Object.defineProperty(g.HTMLSelectElement.prototype, 'options', {
+    Object.defineProperty(selectProto, 'options', {
       get() {
-        const sel = this;
-        const list = optionsDesc.get.call(this);
-        Object.setPrototypeOf(list, HTMLOptionsCollection.prototype);
-        hidden(list, 'add', (el, before) => sel.add(el, before));
-        hidden(list, 'remove', (i) => sel.remove(i));
-        Object.defineProperty(list, 'selectedIndex', { get: () => sel.selectedIndex, set: (v) => { sel.selectedIndex = v; }, configurable: true });
-        hidden(list, 'namedItem', (name) => Array.from(list).find((o) => o.id === name || o.getAttribute('name') === name) || null);
+        const select = selectTargets.get(this) ?? this;
+        const cached = collections.get(select);
+        if (cached) return cached;
+        currentOptions(select);
+        const target = Object.create(HTMLOptionsCollection.prototype);
+        Object.defineProperties(target, {
+          length: { get: () => currentOptions(select).length, set: (value) => lengthDesc.set.call(select, value), configurable: true },
+          selectedIndex: { get: () => indexDesc.get.call(select), set: (value) => indexDesc.set.call(select, value), configurable: true },
+        });
+        hidden(target, 'add', (option, before) => add.call(select, option, before));
+        hidden(target, 'remove', function (index) {
+          if (!arguments.length) throw new TypeError('An option index is required');
+          remove.call(select, index === undefined ? 0 : index);
+        });
+        hidden(target, 'namedItem', (name) => namedItem.call(select, name));
+        const list = optionsProxy(target, select);
+        collections.set(select, list);
         return list;
       }, configurable: true, enumerable: true,
     });

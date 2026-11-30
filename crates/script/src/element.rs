@@ -2233,8 +2233,8 @@ fn input_set_range_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     let replacement = arg_str(realm, args, 0)?;
     let sel = with_doc(n.doc, |doc| doc.control_selection(n.node));
     let (mut start, mut end) = if args.len() >= 3 || args.len() == 2 {
-        let start = selection_offset(realm, arg(args, 1))?;
-        let end = selection_offset(realm, arg(args, 2))?;
+        let start = unsigned_long(realm, arg(args, 1))?;
+        let end = unsigned_long(realm, arg(args, 2))?;
         if start > end {
             return Err(crate::misc::dom_exception(realm, "IndexSizeError", "The provided start value is larger than the end value."));
         }
@@ -2273,7 +2273,7 @@ fn input_set_range_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     Ok(Value::Undefined)
 }
 
-fn selection_offset(realm: &mut Realm, value: Value) -> JsResult<usize> {
+fn unsigned_long(realm: &mut Realm, value: Value) -> JsResult<usize> {
     let number = realm.to_number(value)?;
     Ok(if number.is_finite() { number.trunc().rem_euclid(4294967296.0) as usize } else { 0 })
 }
@@ -2309,7 +2309,7 @@ fn input_selection_direction(realm: &mut Realm, this: Value, _: &[Value]) -> JsR
 fn input_selection_start_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "selectionStart")?;
     require_control_selection(realm, n)?;
-    let start = selection_offset(realm, arg(args, 0))?;
+    let start = unsigned_long(realm, arg(args, 0))?;
     let old = with_doc(n.doc, |doc| doc.control_selection(n.node));
     set_control_selection(realm, n, start, old.end.max(start), old.direction);
     Ok(Value::Undefined)
@@ -2318,7 +2318,7 @@ fn input_selection_start_set(realm: &mut Realm, this: Value, args: &[Value]) -> 
 fn input_selection_end_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "selectionEnd")?;
     require_control_selection(realm, n)?;
-    let end = selection_offset(realm, arg(args, 0))?;
+    let end = unsigned_long(realm, arg(args, 0))?;
     let old = with_doc(n.doc, |doc| doc.control_selection(n.node));
     set_control_selection(realm, n, old.start, end, old.direction);
     Ok(Value::Undefined)
@@ -2336,8 +2336,8 @@ fn input_selection_direction_set(realm: &mut Realm, this: Value, args: &[Value])
 fn input_set_selection_range(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "setSelectionRange")?;
     require_control_selection(realm, n)?;
-    let start = selection_offset(realm, arg(args, 0))?;
-    let end = selection_offset(realm, arg(args, 1))?;
+    let start = unsigned_long(realm, arg(args, 0))?;
+    let end = unsigned_long(realm, arg(args, 1))?;
     let direction = if args.len() > 2 { selection_direction(&arg_str(realm, args, 2)?) } else { ControlDirection::None };
     set_control_selection(realm, n, start, end, direction);
     Ok(Value::Undefined)
@@ -2403,6 +2403,64 @@ fn select_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     Ok(Value::Number(options_of(n).len() as f64))
 }
 
+const MAX_OPTIONS_LENGTH: usize = 100_000;
+
+fn append_empty_options(realm: &mut Realm, select: NodeRef, count: usize) {
+    let options = with_doc(select.doc, |doc| doc.append_empty_options(select.node, count));
+    let added = options.into_iter().map(|node| NodeRef { doc: select.doc, node }).collect();
+    node::record_child_list(realm, select, added, Vec::new());
+    if select.doc == 0 { mark_dirty(); }
+}
+
+fn select_length_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let select = this_node(realm, &this, "length")?;
+    let length = unsigned_long(realm, arg(args, 0))?;
+    let options = options_of(select);
+    if length > options.len() && length <= MAX_OPTIONS_LENGTH {
+        append_empty_options(realm, select, length - options.len());
+    } else {
+        for &node in options.iter().skip(length).rev() {
+            remove_node(realm, NodeRef { doc: select.doc, node });
+        }
+        if crate::shadow::has_pending_reactions() {
+            rabbithole_js::request_post_native();
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn select_option_at_set(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let select = this_node(realm, &arg(args, 0), "select option")?;
+    let index = unsigned_long(realm, arg(args, 1))?;
+    let value = arg(args, 2);
+    let options = options_of(select);
+    let existing = options.get(index).copied();
+    if value.is_nullish() {
+        if let Some(node) = existing {
+            remove_node(realm, NodeRef { doc: select.doc, node });
+            if crate::shadow::has_pending_reactions() {
+                rabbithole_js::request_post_native();
+            }
+        }
+        return Ok(Value::Undefined);
+    }
+    let Some(option) = node_of(realm, &value).filter(|n| with_doc(n.doc, |doc| {
+        doc.element(n.node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html && el.tag == "option")
+    })) else {
+        return realm.type_error("An indexed option must be an HTMLOptionElement");
+    };
+    if let Some(node) = existing {
+        let parent = with_doc(select.doc, |doc| doc.parent(node)).expect("an option in the list has a parent");
+        node::replace_child(realm, NodeRef { doc: select.doc, node: parent }, option, NodeRef { doc: select.doc, node })?;
+    } else if index < MAX_OPTIONS_LENGTH {
+        if index > options.len() {
+            append_empty_options(realm, select, index - options.len());
+        }
+        insert_node(realm, select, option, None)?;
+    }
+    Ok(Value::Undefined)
+}
+
 fn select_add(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "add")?;
     let Some(opt) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
@@ -2419,21 +2477,34 @@ fn select_remove(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
     let n = this_node(realm, &this, "remove")?;
     match args.first() {
         Some(v) if !v.is_undefined() => {
-            let i = realm.to_number(v.clone())?;
-            if let Some(o) = options_of(n).get(i as usize).copied() {
+            let i = unsigned_long(realm, v.clone())?;
+            if let Some(o) = options_of(n).get(i).copied() {
                 remove_node(realm, NodeRef { doc: n.doc, node: o });
             }
         }
         _ => remove_node(realm, n),
+    }
+    if crate::shadow::has_pending_reactions() {
+        rabbithole_js::request_post_native();
     }
     Ok(Value::Undefined)
 }
 
 fn select_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "item")?;
-    let i = realm.to_number(arg(args, 0))?;
-    let o = options_of(n).get(i.max(0.0) as usize).copied();
+    let index = unsigned_long(realm, arg(args, 0))?;
+    let o = options_of(n).get(index).copied();
     Ok(wrap_opt(realm, n.doc, o))
+}
+
+fn select_named_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let select = this_node(realm, &this, "namedItem")?;
+    let name = arg_str(realm, args, 0)?;
+    if name.is_empty() { return Ok(Value::Null); }
+    let option = with_doc(select.doc, |doc| doc.select_options(select.node).into_iter().find(|&node| {
+        ["id", "name"].iter().any(|attr| doc.attr(node, attr) == Some(name.as_str()) && doc.attr_namespace(node, attr).is_none())
+    }));
+    Ok(wrap_opt(realm, select.doc, option))
 }
 
 fn option_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -3223,14 +3294,14 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(sel, "options", Some(select_options), None, ACC);
     realm.define_accessor(sel, "selectedOptions", Some(select_selected_options), None, ACC);
     realm.define_accessor(sel, "selectedIndex", Some(select_selected_index_get), Some(select_selected_index_set), ACC);
-    realm.define_accessor(sel, "length", Some(select_length), None, ACC);
+    realm.define_accessor(sel, "length", Some(select_length), Some(select_length_set), ACC);
     realm.define_accessor(sel, "form", Some(input_form), None, ACC);
     realm.define_accessor(sel, "labels", Some(input_labels), None, ACC);
     realm.define_accessor(sel, "validity", Some(input_validity), None, ACC);
     realm.define_method(sel, "add", 2, select_add);
     realm.define_method(sel, "remove", 1, select_remove);
     realm.define_method(sel, "item", 1, select_item);
-    realm.define_method(sel, "namedItem", 1, select_item);
+    realm.define_method(sel, "namedItem", 1, select_named_item);
     realm.define_method(sel, "checkValidity", 0, node_true);
     realm.define_method(sel, "reportValidity", 0, node_true);
     realm.define_method(sel, "setCustomValidity", 1, e_noop);

@@ -559,11 +559,16 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     let id = realm.new_object_with_proto(Some(p));
     hold_node(realm, id, n);
     realm.set_class_name(id, class_name);
-    let wrapper = if proto_name == "HTMLFormElement" {
-        let factory = state().borrow().factories.get("formWrapper").cloned();
+    let factory_name = match proto_name {
+        "HTMLFormElement" => Some("formWrapper"),
+        "HTMLSelectElement" => Some("selectWrapper"),
+        _ => None,
+    };
+    let wrapper = if let Some(factory_name) = factory_name {
+        let factory = state().borrow().factories.get(factory_name).cloned();
         factory.and_then(|factory| {
             let _keep = realm.root_object(id);
-            call_logged(realm, &factory, Value::Undefined, &[Value::Object(id)], "HTMLFormElement wrapper").as_object()
+            call_logged(realm, &factory, Value::Undefined, &[Value::Object(id)], factory_name).as_object()
         }).unwrap_or(id)
     } else {
         id
