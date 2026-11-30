@@ -535,6 +535,31 @@ fn removing_a_modal_ancestor_drops_modal_state_but_preserves_the_open_attribute(
 }
 
 #[test]
+fn a_dialog_shown_as_popover_accepts_script_focus_without_tabindex() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><button id=prior>Outside</button><dialog id=panel popover><button id=inside>Inside</button></dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    let result = eval(&engine, &mut page, r#"
+        const prior = document.getElementById('prior');
+        const panel = document.getElementById('panel');
+        const focusId = () => document.activeElement?.id;
+        prior.focus();
+        panel.showPopover();
+        const initial = focusId();
+        panel.focus();
+        const direct = focusId();
+        panel.hidePopover();
+        const restored = focusId();
+        panel.focus();
+        [initial, direct, restored, focusId()].join(',');
+    "#);
+    assert_eq!(result, "inside,panel,prior,prior");
+}
+
+#[test]
 fn computed_overlay_follows_the_top_layer_and_ignores_author_values() {
     let mut engine = engine();
     let mut page = engine.load_html(

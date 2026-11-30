@@ -1730,7 +1730,7 @@ fn shadow_including_ancestor(doc: &rabbithole_dom::Document, n: NodeId, of: Node
     false
 }
 
-fn label_focus_is_rendered(node: NodeId) -> bool {
+fn focus_target_is_rendered(node: NodeId) -> bool {
     use rabbithole_style::{Display, Visibility};
     with_env(|env| {
         if env.computed_style(node).is_some_and(|style| {
@@ -1765,11 +1765,11 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
     if n.doc != 0 {
         return Ok(Value::Undefined);
     }
-    let Some((inert, label)) = with_doc(n.doc, |doc| doc.is_connected(n.node).then(|| {
-        let label = doc.element(n.node).is_some_and(|element| {
-            element.ns == rabbithole_dom::Namespace::Html && element.tag == "label"
-        });
-        (doc.is_inert(n.node), label)
+    let Some((inert, label, shown_dialog)) = with_doc(n.doc, |doc| doc.is_connected(n.node).then(|| {
+        let tag = doc.element(n.node).filter(|element| element.ns == rabbithole_dom::Namespace::Html)
+            .map(|element| element.tag.as_str());
+        let shown_dialog = tag == Some("dialog") && (doc.attr(n.node, "open").is_some() || doc.popover_open(n.node));
+        (doc.is_inert(n.node), tag == Some("label"), shown_dialog)
     })) else { return Ok(Value::Undefined) };
     if inert && !label {
         return Ok(Value::Undefined);
@@ -1792,11 +1792,13 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<V
         }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node))
     };
     let target = if label {
-        target.filter(|&node| label_focus_is_rendered(node)).or_else(|| {
+        target.filter(|&node| focus_target_is_rendered(node)).or_else(|| {
             let control = with_doc(n.doc, |doc| crate::events::labeled_control(doc, n.node)
                 .filter(|&node| doc.is_connected(node) && focusable_element(doc, node)));
-            control.filter(|&node| label_focus_is_rendered(node))
+            control.filter(|&node| focus_target_is_rendered(node))
         })
+    } else if shown_dialog {
+        target.or(Some(n.node)).filter(|&node| focus_target_is_rendered(node))
     } else {
         target
     };
