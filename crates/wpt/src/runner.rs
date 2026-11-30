@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rabbithole_engine::{Engine, Viewport};
+use rabbithole_engine::pointer::PointerUp;
+use rabbithole_engine::{ClickAction, Engine, Page, Viewport};
 use serde_json::Value;
 
 use crate::discover::TestId;
@@ -151,13 +152,28 @@ fn set_modifier(m: &mut rabbithole_engine::Modifiers, key: &str, down: bool) {
     }
 }
 
+/// Follow hyperlinks that navigate the runner's live document in place.
+fn apply_click_navigation(engine: &Engine, page: &mut Page, up: PointerUp) {
+    if up.outcome.navigation.is_some() {
+        return;
+    }
+    if let ClickAction::Navigate { url, new_tab: false } = up.action {
+        let current = page.location_url();
+        if current.without_fragment() == url.without_fragment() && (current.fragment.is_some() || url.fragment.is_some()) {
+            let push = current != url;
+            let _ = engine.navigate_fragment(page, url, push, false);
+        }
+    }
+}
+
 /// Perform one test_driver request with the engine's input pipeline.
-fn perform_test_driver(engine: &Engine, page: &mut rabbithole_engine::Page, req: &Value) -> Result<(), String> {
+fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<(), String> {
     let num = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
     let mut m = rabbithole_engine::Modifiers::default();
     match req["action"].as_str().unwrap_or("") {
         "click" => {
-            let _ = engine.click_at(page, num(&req["x"]), num(&req["y"]), m);
+            let up = engine.click_at(page, num(&req["x"]), num(&req["y"]), m);
+            apply_click_navigation(engine, page, up);
         }
         "keys" => {
             for c in req["keys"].as_str().unwrap_or("").chars() {
@@ -206,6 +222,7 @@ fn perform_test_driver(engine: &Engine, page: &mut rabbithole_engine::Page, req:
                             let count = pressed_click.take().filter(|(pressed, _)| *pressed == button).map_or(1, |(_, count)| count);
                             let up = engine.pointer_up_counted(page, px, py, button, m, count);
                             last_click = up.clicked.map(|_| (button, px, py, count));
+                            apply_click_navigation(engine, page, up);
                         }
                         ("key", t @ ("keyDown" | "keyUp")) => {
                             let c = a["value"].as_str().and_then(|v| v.chars().next()).unwrap_or('\0');
@@ -426,4 +443,62 @@ pub fn run_all(base: &str, tests: &[TestId], opts: &RunOptions, progress: &(dyn 
     });
     let v = std::mem::take(&mut *results.lock().unwrap());
     v.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rabbithole_engine::net::Url;
+    use serde_json::json;
+
+    #[test]
+    fn driver_clicks_follow_fragment_links_and_finish_scrolling() {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.scripting = true;
+        engine.loader.load_scripts = true;
+        let html = r##"<!doctype html>
+            <div style="width: 100px">
+              <template shadowrootmode="open" shadowrootdelegatesfocus><slot></slot></template>
+              <a id="link" href="#heading">Link</a>
+              <div style="height: 2000px"></div>
+              <h1 id="heading">Heading</h1>
+            </div>
+            <script>
+              var events = [];
+              document.addEventListener('scroll', () => events.push('scroll'));
+              document.addEventListener('scrollend', () => events.push('scrollend'));
+            </script>"##;
+        for use_actions in [false, true] {
+            let url = Url::parse("http://example.test/driver-fragment.html").unwrap();
+            let mut page = engine.load_html(html, url, Viewport { width: 800.0, height: 600.0 });
+            let document = page.doc.weak_identity();
+            let click = |page: &mut Page, id: &str| {
+                let rect = page.rect_of(page.doc.element_by_id(id).unwrap()).unwrap();
+                let x = rect.x + rect.w / 2.0 - page.page_scroll.0;
+                let y = rect.y + rect.h / 2.0 - page.page_scroll.1;
+                let request = if use_actions {
+                    json!({"action": "actions", "sources": [{"type": "pointer", "actions": [
+                        {"type": "pointerMove", "x": x, "y": y},
+                        {"type": "pointerDown", "button": 0},
+                        {"type": "pointerUp", "button": 0}
+                    ]}]})
+                } else {
+                    json!({"action": "click", "x": x, "y": y})
+                };
+                perform_test_driver(&engine, page, &request).unwrap();
+                let _ = engine.tick(page);
+            };
+
+            click(&mut page, "link");
+            assert!(document.is_for(&page.doc));
+            assert_eq!(page.location_url().fragment.as_deref(), Some("heading"));
+            let scrolled = page.page_scroll.1;
+            assert!(scrolled > 1000.0);
+            assert_eq!(engine.eval_in_page(&mut page, "events.join()"), "'scroll,scrollend'");
+
+            click(&mut page, "heading");
+            assert_eq!(page.page_scroll.1, scrolled);
+            assert_eq!(engine.eval_in_page(&mut page, "events.join()"), "'scroll,scrollend'");
+        }
+    }
 }
