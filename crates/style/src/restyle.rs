@@ -1377,6 +1377,25 @@ impl StyleEngine {
         &self.state
     }
 
+    /// Resolve CSS calls in a keyframe using its defining stylesheet's
+    /// scope and the element's own computed custom properties.
+    pub fn resolve_keyframe_functions<'a>(
+        &self,
+        doc: &Document,
+        tree: &StyledTree,
+        node: NodeId,
+        scope: Option<NodeId>,
+        declarations: &'a [rabbithole_css::Declaration],
+    ) -> std::borrow::Cow<'a, [rabbithole_css::Declaration]> {
+        if !declarations.iter().any(|decl| rabbithole_css::value_uses_custom_function(&decl.value)) {
+            return std::borrow::Cow::Borrowed(declarations);
+        }
+        let empty = Vars::empty();
+        let vars = self.vars.get(node).and_then(Option::as_deref).unwrap_or(&empty);
+        let source = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        std::borrow::Cow::Owned(crate::cascade::resolve_keyframe_functions(doc, node, scope, declarations, vars, &self.index, &self.env, &self.state, &source))
+    }
+
     /// Does any rule use `:hover`/`:focus`/`:active`/`:target`?
     pub fn has_dynamic_rules(&self) -> bool {
         !self.inval.hover.is_empty() || !self.inval.focus.is_empty() || !self.inval.active.is_empty() || self.inval.target != 0
