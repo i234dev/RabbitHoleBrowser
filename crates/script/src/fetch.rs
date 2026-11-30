@@ -1128,12 +1128,17 @@ fn body_blob(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
             return rejected(realm, "TypeError", &msg);
         }
     };
-    let headers = realm.get_str(this, "headers")?;
-    let ct = headers.as_object().and_then(|o| realm.host_data::<HeadersData>(o)).map_or_else(String::new, |data| {
-        rabbithole_net::mime::from_content_type_headers(data.list.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str()))
-    });
+    let ct = body_mime(realm, this)?;
     let blob = make_blob(realm, bytes, &ct);
     resolved(realm, blob)
+}
+
+fn body_mime(realm: &mut Realm, body: Value) -> JsResult<String> {
+    let headers = realm.get_str(body, "headers")?;
+    Ok(headers.as_object().and_then(|id| realm.host_data::<HeadersData>(id)).map_or_else(String::new, |data| {
+        rabbithole_net::mime::from_content_type_headers(data.list.iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str()))
+    }))
 }
 
 fn body_form_data(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1144,9 +1149,115 @@ fn body_form_data(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
             return rejected(realm, "TypeError", &msg);
         }
     };
-    let s = String::from_utf8_lossy(&bytes).into_owned();
-    let fd = make_form_data(realm, parse_query(&s));
+    let mime = body_mime(realm, this)?;
+    let (essence, parameters) = mime.split_once(';').unwrap_or((&mime, ""));
+    let fd = match essence {
+        "application/x-www-form-urlencoded" => make_form_data(realm, parse_query(&decode_utf8(&bytes))),
+        "multipart/form-data" => {
+            let Some(boundary) = rabbithole_net::mime::parse_parameters(parameters).into_iter()
+                .find_map(|(name, value)| (name == "boundary").then_some(value))
+            else {
+                return rejected(realm, "TypeError", "A multipart body requires a boundary");
+            };
+            let Some(entries) = parse_multipart_form(&bytes, boundary.as_bytes()) else {
+                return rejected(realm, "TypeError", "Invalid multipart form data");
+            };
+            let fields = entries.into_iter().map(|entry| {
+                let value = match entry.filename {
+                    Some(name) => {
+                        let file = FileInfo { name, last_modified: rabbithole_js::builtins::date::now_ms() as i64 };
+                        let id = make_blob_object(realm, BlobData { bytes: entry.bytes.to_vec(), mime: entry.mime, file: Some(file) }, proto("File"));
+                        FormValue::File(id.as_object().unwrap())
+                    }
+                    None => FormValue::Text(decode_utf8(entry.bytes).into_owned()),
+                };
+                (entry.name, value)
+            }).collect();
+            make_form_data_fields(realm, fields)
+        }
+        _ => return rejected(realm, "TypeError", "The body is not form data"),
+    };
     resolved(realm, Value::Object(fd))
+}
+
+struct MultipartPart<'a> {
+    name: String,
+    filename: Option<String>,
+    mime: String,
+    bytes: &'a [u8],
+}
+
+fn multipart_delimiter_suffix(bytes: &[u8]) -> Option<(bool, &[u8])> {
+    let (closing, bytes) = bytes.strip_prefix(b"--").map_or((false, bytes), |rest| (true, rest));
+    let end = bytes.iter().position(|byte| !matches!(*byte, b' ' | b'\t')).unwrap_or(bytes.len());
+    let bytes = &bytes[end..];
+    if closing && bytes.is_empty() {
+        return Some((true, bytes));
+    }
+    bytes.strip_prefix(b"\r\n").map(|rest| (closing, rest))
+}
+
+fn find_multipart_delimiter<'a>(bytes: &'a [u8], marker: &[u8]) -> Option<(usize, bool, &'a [u8])> {
+    bytes.windows(marker.len()).enumerate().find_map(|(index, window)| {
+        if window != marker {
+            return None;
+        }
+        multipart_delimiter_suffix(&bytes[index + marker.len()..]).map(|(closing, rest)| (index, closing, rest))
+    })
+}
+
+fn parse_multipart_form<'a>(bytes: &'a [u8], boundary: &[u8]) -> Option<Vec<MultipartPart<'a>>> {
+    if boundary.is_empty() || boundary.len() > 70 || boundary.last() == Some(&b' ')
+        || !boundary.iter().all(|byte| byte.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(byte))
+    {
+        return None;
+    }
+    let first_marker = [&b"--"[..], boundary].concat();
+    let marker = [&b"\r\n"[..], first_marker.as_slice()].concat();
+    let first = bytes.strip_prefix(&first_marker[..]).and_then(multipart_delimiter_suffix)
+        .or_else(|| find_multipart_delimiter(bytes, &marker).map(|(_, closing, rest)| (closing, rest)))?;
+    let (mut closing, mut remaining) = first;
+    let mut fields = Vec::new();
+    while !closing {
+        let header_end = remaining.windows(4).position(|bytes| bytes == b"\r\n\r\n")?;
+        // Header grammar parses byte strings. Decode UTF-8 only after
+        // extracting the field and file names.
+        let headers: String = remaining[..header_end].iter().map(|byte| char::from(*byte)).collect();
+        let mut name = None;
+        let mut filename = None;
+        let mut mime = String::new();
+        for line in headers.split("\r\n") {
+            let (field, value) = line.split_once(':')?;
+            if !rabbithole_net::mime::is_http_token(field) {
+                return None;
+            }
+            if field.eq_ignore_ascii_case("content-disposition") {
+                let (disposition, parameters) = value.split_once(';')?;
+                if !disposition.trim().eq_ignore_ascii_case("form-data") {
+                    return None;
+                }
+                for (key, value) in rabbithole_net::mime::parse_parameters(parameters) {
+                    let bytes: Vec<u8> = value.chars().map(|character| character as u8).collect();
+                    match key.as_str() {
+                        "name" => name = Some(String::from_utf8_lossy(&bytes).into_owned()),
+                        "filename" => filename = Some(String::from_utf8_lossy(&bytes).into_owned()),
+                        _ => {}
+                    }
+                }
+            } else if field.eq_ignore_ascii_case("content-type") {
+                mime = rabbithole_net::mime::from_content_type_headers(std::iter::once(value));
+            }
+        }
+        let body = &remaining[header_end + 4..];
+        let (end, last, rest) = find_multipart_delimiter(body, &marker)?;
+        if mime.is_empty() && filename.is_some() {
+            mime = "text/plain".into();
+        }
+        fields.push(MultipartPart { name: name?, filename, mime, bytes: &body[..end] });
+        closing = last;
+        remaining = rest;
+    }
+    Some(fields)
 }
 
 fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1942,11 +2053,20 @@ pub(crate) struct FormDataData {
 }
 
 pub(crate) fn make_form_data(realm: &mut Realm, fields: Vec<(String, String)>) -> ObjectId {
+    let fields = fields.into_iter().map(|(key, value)| (key, FormValue::Text(value))).collect();
+    make_form_data_fields(realm, fields)
+}
+
+fn make_form_data_fields(realm: &mut Realm, fields: Vec<(String, FormValue)>) -> ObjectId {
     let p = proto("FormData");
     let o = realm.new_object_with_proto(Some(p));
-    let fields = fields.into_iter().map(|(k, v)| (k, FormValue::Text(v))).collect();
+    let has_file = fields.iter().any(|(_, value)| matches!(value, FormValue::File(_)));
     realm.set_host_data(o, Box::new(FormDataData { fields }));
     realm.set_class_name(o, "FormData");
+    if has_file {
+        fd_file_roots(realm, o);
+        fd_refresh_roots(realm, o);
+    }
     o
 }
 

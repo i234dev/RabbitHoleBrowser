@@ -14,42 +14,12 @@ struct MimeType {
 impl MimeType {
     fn parse(input: &str) -> Option<Self> {
         let input = input.trim_matches(WHITESPACE);
-        let (essence, mut tail) = input.split_once(';').unwrap_or((input, ""));
+        let (essence, tail) = input.split_once(';').unwrap_or((input, ""));
         let (ty, subtype) = essence.trim_end_matches(WHITESPACE).split_once('/')?;
         if !is_http_token(ty) || !is_http_token(subtype) {
             return None;
         }
-        let mut result = Self { essence: format!("{ty}/{subtype}").to_ascii_lowercase(), parameters: Vec::new() };
-        while !tail.is_empty() {
-            tail = tail.trim_start_matches(WHITESPACE);
-            let end = tail.find([';', '=']).unwrap_or(tail.len());
-            let name = &tail[..end];
-            tail = &tail[end..];
-            if let Some(value) = tail.strip_prefix('=') {
-                let quoted = value.starts_with('"');
-                let mut decoded = String::new();
-                if quoted {
-                    let mut chars = value[1..].chars();
-                    while let Some(c) = chars.next() {
-                        if c == '"' { break; }
-                        decoded.push(if c == '\\' { chars.next().unwrap_or('\\') } else { c });
-                    }
-                    tail = chars.as_str();
-                } else {
-                    let end = value.find(';').unwrap_or(value.len());
-                    decoded.push_str(value[..end].trim_end_matches(WHITESPACE));
-                    tail = &value[end..];
-                }
-                if is_http_token(name) && (quoted || !decoded.is_empty())
-                    && decoded.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
-                    && !result.parameters.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
-                {
-                    result.parameters.push((name.to_ascii_lowercase(), decoded));
-                }
-            }
-            tail = tail.split_once(';').map_or("", |(_, rest)| rest);
-        }
-        Some(result)
+        Some(Self { essence: format!("{ty}/{subtype}").to_ascii_lowercase(), parameters: parse_parameters(tail) })
     }
 
     fn serialize(self) -> String {
@@ -71,6 +41,41 @@ impl MimeType {
         }
         out
     }
+}
+
+/// Parse the parameter section of a MIME type or Content-Disposition field.
+pub fn parse_parameters(mut tail: &str) -> Vec<(String, String)> {
+    let mut parameters: Vec<(String, String)> = Vec::new();
+    while !tail.is_empty() {
+        tail = tail.trim_start_matches(WHITESPACE);
+        let end = tail.find([';', '=']).unwrap_or(tail.len());
+        let name = &tail[..end];
+        tail = &tail[end..];
+        if let Some(value) = tail.strip_prefix('=') {
+            let quoted = value.starts_with('"');
+            let mut decoded = String::new();
+            if quoted {
+                let mut chars = value[1..].chars();
+                while let Some(c) = chars.next() {
+                    if c == '"' { break; }
+                    decoded.push(if c == '\\' { chars.next().unwrap_or('\\') } else { c });
+                }
+                tail = chars.as_str();
+            } else {
+                let end = value.find(';').unwrap_or(value.len());
+                decoded.push_str(value[..end].trim_end_matches(WHITESPACE));
+                tail = &value[end..];
+            }
+            if is_http_token(name) && (quoted || !decoded.is_empty())
+                && decoded.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
+                && !parameters.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                parameters.push((name.to_ascii_lowercase(), decoded));
+            }
+        }
+        tail = tail.split_once(';').map_or("", |(_, rest)| rest);
+    }
+    parameters
 }
 
 /// Extract a MIME type from all Content-Type values in header-list order.

@@ -726,6 +726,27 @@ fn streams_readable_writable_transform() {
 }
 
 #[test]
+fn fetch_form_data_decodes_mime_and_preserves_binary_parts() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const form = new FormData();
+            form.append('repeat', 'first');
+            form.append('file', new Blob([new Uint8Array([0, 10, 128, 255])], { type: 'application/octet-stream' }), 'détaillé.bin');
+            form.append('repeat', 'second');
+            const parsed = await new Response(form).formData();
+            const file = parsed.get('file');
+            console.log([...parsed.keys()].join(), parsed.getAll('repeat').join(), file.name, file.type);
+            console.log(Array.from(new Uint8Array(await file.arrayBuffer())).join());
+            const encoded = await new Response('space=value+with+space', { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }).formData();
+            console.log(encoded.get('space'));
+            try { await new Response('not-form-data').formData(); } catch (error) { console.log(error.name); }
+        })();
+    "#);
+    assert_eq!(out, ["repeat,file,repeat first,second détaillé.bin application/octet-stream", "0,10,128,255",
+                     "value with space", "TypeError"]);
+}
+
+#[test]
 fn tee_byte_streams_preserve_byob_remainders() {
     let out = logs_of("<body></body>", r#"
         (async () => {
