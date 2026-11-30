@@ -57,7 +57,7 @@ impl<'a> Layouter<'a> {
         // against the original area axes before WM transposes its numeric Cb.
         // Keep the resulting geometry, then restore the original styles.
         let scope=super::estimate::Scope::new(child,bases,bases[0],GridAxis::Rows,OperationKind::Layout,&mut self.grid_work);
-        self.layout_grid_item_with_inline(scope.node,item,x,y,width,height,inline);
+        self.layout_grid_item_with_inline(scope.node,item,x,y,width,height,inline,height);
     }
 
     #[allow(clippy::too_many_arguments)]

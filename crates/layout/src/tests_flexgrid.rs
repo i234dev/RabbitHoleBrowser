@@ -657,6 +657,25 @@ fn inline_column_lanes_use_the_highest_baseline_of_all_track_starts() {
 }
 
 #[test]
+fn subgrid_block_percentages_use_the_local_area_after_edge_adjustments() {
+    let html = "<div id=grid><div id=subgrid><div id=percent></div><div id=fixed></div></div></div>";
+    let css = "#grid { display: grid; grid-template: auto auto / 200px; height: 300px; row-gap: 60px } \
+               #subgrid { display: grid; grid-template-rows: subgrid; grid-row: span 2; \
+               row-gap: 40px; padding: 5px 10px 10px } \
+               #percent, #fixed { align-self: start; width: 100px } \
+               #percent { height: 100%; margin-bottom: -20px } #fixed { height: 100px }";
+    let fx = Fx::new(html, css);
+    let tree = fx.layout();
+    let grid = fx.by_id(&tree, "grid");
+    let percent = fx.by_id(&tree, "percent");
+    let fixed = fx.by_id(&tree, "fixed");
+    assert_near!(percent.rect.y, grid.content_rect.y + 5.0);
+    assert_near!(percent.rect.h, 77.5);
+    assert_near!(fixed.rect.y, grid.content_rect.y + 122.5);
+    assert_near!(fixed.rect.h, 100.0);
+}
+
+#[test]
 fn subgrid_places_named_area_over_its_intersecting_tracks() {
     let html = "<div id=grid><div id=subgrid><div id=nested><div id=item></div></div></div></div>";
     let css = "#grid { display: grid; width: 350px; grid-template-columns: repeat(7, 50px); \
