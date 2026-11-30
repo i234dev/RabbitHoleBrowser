@@ -832,7 +832,9 @@ pub(crate) struct BodyData {
 struct NetworkBody {
     reader: Option<rabbithole_net::fetch::ApiBodyStream>,
     keepalive: Option<KeepaliveReservation>,
-    opaque_completion: Option<rabbithole_js::Root>,
+    // PendingFetchRead roots the completion's resolving functions and
+    // clears this reference before those roots are released.
+    opaque_completion: Option<ObjectId>,
 }
 
 /// The upload counts against its client group until the fetch finishes,
@@ -1014,7 +1016,7 @@ pub(crate) fn take_opaque_fetch_completion(realm: &mut Realm, _: Value, args: &[
         .and_then(|owner| realm.host_data_mut::<BodyData>(owner))
         .and_then(|body| body.network.as_mut())
         .and_then(|network| network.opaque_completion.take());
-    Ok(completion.map_or(Value::Undefined, |root| root.value()))
+    Ok(completion.map_or(Value::Undefined, Value::Object))
 }
 
 pub(crate) fn fetch_take_body_bytes(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -1061,7 +1063,7 @@ pub(crate) fn fetch_cancel_body(realm: &mut Realm, _: Value, args: &[Value]) -> 
 fn take_network_body_reader(realm: &mut Realm, owner: ObjectId) -> Option<rabbithole_net::fetch::ApiBodyStream> {
     let body = realm.host_data_mut::<BodyData>(owner)?.network.as_mut()?;
     drop(body.keepalive.take());
-    drop(body.opaque_completion.take());
+    body.opaque_completion = None;
     body.reader.take()
 }
 
@@ -1889,10 +1891,7 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
     if let Some(o) = value.as_object() {
         let redirected = reply.response_type != "opaque" && reply.redirected;
         realm.define_property(o, "redirected", Value::Bool(redirected), ACC);
-        let opaque_completion = completion.map(|result| {
-            let promise = queue_fetch_read(realm, o, result);
-            realm.root_object(promise)
-        });
+        let opaque_completion = completion.map(|result| queue_fetch_read(realm, o, result));
         realm.host_data_mut::<BodyData>(o).unwrap().network = reader.map(|reader| NetworkBody {
             reader: Some(reader),
             keepalive,
