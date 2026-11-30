@@ -698,6 +698,29 @@ fn cssom_style_sheet_edits_reach_the_engine() {
 }
 
 #[test]
+fn cssom_selector_text_serializes_attribute_case_flags_after_comments() {
+    let out = logs_of(
+        "<html><head><style id=s>div {} @media all { span {} }</style></head></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        const rule = sheet.cssRules[0];
+        rule.selectorText = '[data-value="a/**/b"/**/i]';
+        console.log(rule.selectorText);
+        const nested = sheet.cssRules[1].cssRules[0];
+        nested.selectorText = ':is([*|data-value=AbC/**//**/s/**/]) .child';
+        console.log(nested.selectorText, nested.cssText);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            r#"[data-value="a/**/b" i]"#,
+            ":is([*|data-value=AbC s]) .child :is([*|data-value=AbC s]) .child { }",
+        ],
+    );
+}
+
+#[test]
 fn messaging_workers_and_blob_urls() {
     let out = logs_of(
         "<html><body></body></html>",
