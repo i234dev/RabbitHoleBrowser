@@ -246,6 +246,14 @@ fn popover_transitions_stay_in_their_original_document() {
         return [showError, opening.ownerDocument === other, opening.matches(':popover-open'),
             hideError, closing.ownerDocument === other, closing.matches(':popover-open')].join('|');
     })()"#), "InvalidStateError|true|false|InvalidStateError|true|true");
+    assert_eq!(eval(&engine, &mut page, r#"
+        var frame = document.querySelector('iframe'), parentKeydowns = 0;
+        document.addEventListener('keydown', () => ++parentKeydowns);
+        frame.focus();
+        document.activeElement === frame
+    "#), "true");
+    engine.key_input(&mut page, "Escape", "Escape", true, Default::default());
+    assert_eq!(eval(&engine, &mut page, "[frame.contentDocument.querySelector('#closing').matches(':popover-open'), parentKeydowns].join('|')"), "false|0");
 }
 
 #[test]
