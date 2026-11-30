@@ -734,6 +734,14 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn history_url_changed(&mut self, url: &str) {
         self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
+        let current = &self.page.url;
+        if current.is_http() {
+            if let Some(base) = Url::parse(url).filter(|base| {
+                base.scheme == current.scheme && base.host == current.host && base.port == current.port
+            }) {
+                self.page.frames.set_lazy_history_base(base);
+            }
+        }
     }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
         let request = self.page.submit_request(form, submitter, &|_| Vec::new());
@@ -1341,13 +1349,13 @@ impl Engine {
             if s.source.trim().is_empty() && s.url.is_none() {
                 continue;
             }
-            if s.is_async && s.url.is_some() {
+            if s.runs_during_parse() {
+                classic.push(s);
+            } else if s.is_async && s.url.is_some() {
                 page.doc.script_started.insert(s.node);
                 asyncs.push(s);
-            } else if s.defer && s.url.is_some() || s.is_module {
-                deferred.push(s);
             } else {
-                classic.push(s);
+                deferred.push(s);
             }
         }
         if !asyncs.is_empty() {
@@ -1444,7 +1452,18 @@ impl Engine {
             // do not count), so a runaway script is stopped without failing
             // the scripts after it.
             while let Some(s) = queue.pop_front() {
+                let blocking = s.runs_during_parse();
                 Self::run_load_time_script(&mut host, &mut env, s);
+                if blocking {
+                    let next = queue.front().filter(|script| script.runs_during_parse()).map(|script| script.node);
+                    if env.page.frames.advance_parser_lazy_frames(next) {
+                        // Capture each parser span after the previous
+                        // script and its jobs, before the next script.
+                        env.page.script.host = Some(host);
+                        self.sync_frames(env.page);
+                        host = env.page.script.host.take().expect("frame reconciliation retains the script host");
+                    }
+                }
                 if slice.is_some_and(|d| start.elapsed() >= d) && !queue.is_empty() {
                     break;
                 }
@@ -1539,6 +1558,7 @@ impl Engine {
     fn finish_parsed_document(&self, page: &mut Page) -> ScriptOutcome {
         // The initial layout discovered parser-inserted frames. Include
         // children added or removed by scripts and DOMContentLoaded listeners.
+        page.frames.advance_parser_lazy_frames(None);
         self.sync_frames(page);
         // Prefetched images are already available, but their listeners
         // must run before the window and owning iframe report completion.

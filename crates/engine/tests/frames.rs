@@ -447,6 +447,46 @@ fn deferred_iframe_navigation_snapshots_url_and_referrer_policy() {
 }
 
 #[test]
+fn parser_lazy_iframes_capture_the_history_url_at_their_insertion() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/original/page", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <script>
+            window.onload = () => {
+                history.pushState(null, '', '/ignored/');
+                for (const frame of document.querySelectorAll('iframe')) frame.hidden = false;
+            };
+        </script>
+        <iframe loading=lazy hidden src="first"></iframe>
+        <script>
+            history.pushState(null, '', '/intermediate/');
+            Promise.resolve().then(() => history.replaceState(null, '', '/after-first-script/'));
+        </script>
+        <iframe loading=lazy hidden src="second"></iframe>
+        <script>
+            history.pushState(null, '', '/after-second-script/');
+            const frame = document.createElement('iframe');
+            frame.hidden = true;
+            frame.loading = 'lazy';
+            frame.src = 'dynamic';
+            document.body.append(frame);
+        </script>
+        <iframe loading=lazy hidden src="third"></iframe>
+    "#, page_url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    let mut requests = recorder.paths();
+    requests.sort_unstable();
+    assert_eq!(requests, [
+        "/after-first-script/second",
+        "/after-second-script/dynamic",
+        "/after-second-script/third",
+        "/original/first",
+    ]);
+    assert_eq!(eval(&e, &mut page, "location.pathname"), "/ignored/");
+}
+
+#[test]
 fn parser_scripts_resolve_against_the_base_seen_at_their_element() {
     let mut loader = rabbithole_engine::Loader::new();
     loader.defer_scripts = true;
