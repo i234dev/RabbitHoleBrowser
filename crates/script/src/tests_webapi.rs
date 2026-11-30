@@ -743,6 +743,39 @@ fn cssom_selector_text_serializes_attribute_case_flags_after_comments() {
 }
 
 #[test]
+fn cssom_nested_rules_keep_declaration_runs_in_order() {
+    let out = logs_of(
+        "<html></html>",
+        r#"
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('.a { --first: 1; .b { --inner:2; } --middle:3; @media all { --group:4; } --last:5; }');
+        const rule = sheet.cssRules[0];
+        console.log(rule.style.cssText, rule.cssRules.length);
+        const child = rule.cssRules[0];
+        child.selectorText = '> .c, :is(.x, &[data-value="&"])';
+        console.log(child.selectorText);
+        const group = rule.cssRules[2];
+        group.insertRule('width: 10px; height: 20px', 0);
+        console.log(group.cssRules[0].cssText, group.cssRules[1].cssText);
+        const declaration = rule.cssRules[1];
+        console.log(declaration instanceof CSSNestedDeclarations, declaration.parentRule === rule, declaration.cssText);
+        declaration.style = '';
+        console.log(rule.cssText.includes('--middle'), rule.cssText.includes('--last'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "--first: 1; 4",
+            r#"& > .c, :is(.x, &[data-value="&"])"#,
+            "width: 10px; height: 20px; --group: 4;",
+            "true true --middle: 3;",
+            "false true",
+        ],
+    );
+}
+
+#[test]
 fn messaging_workers_and_blob_urls() {
     let out = logs_of(
         "<html><body></body></html>",

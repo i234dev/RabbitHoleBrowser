@@ -1118,6 +1118,46 @@ pub fn serialize_type_selectors(source: &str, declarations: &[Token]) -> String 
     result.trim().to_owned()
 }
 
+/// CSSOM exposes the implicit nesting selector in each alternative.
+pub fn serialize_nested_selectors(source: &str) -> String {
+    let mut lexer = crate::Tokenizer::new(source);
+    let mut nesting = crate::Nesting::default();
+    let mut out = String::new();
+    let mut start = 0;
+    let mut end = 0;
+    let mut first = true;
+    let mut leading_combinator = false;
+    let mut has_parent = false;
+    let mut append = |text: &str, implicit: bool| {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        if implicit {
+            out.push_str("& ");
+        }
+        out.push_str(text.trim());
+    };
+    while let Some(token) = lexer.next_token() {
+        if token == Token::Comma && nesting.is_empty() {
+            append(&source[start..end], leading_combinator || !has_parent);
+            start = lexer.position();
+            first = true;
+            leading_combinator = false;
+            has_parent = false;
+        } else {
+            if first && token != Token::Whitespace {
+                leading_combinator = matches!(token, Token::Delim('>' | '+' | '~'));
+                first = false;
+            }
+            has_parent |= token == Token::Delim('&');
+            nesting.feed(&token);
+        }
+        end = lexer.position();
+    }
+    append(&source[start..], leading_combinator || !has_parent);
+    out
+}
+
 /// Parse `an+b` micro-syntax from tokens.
 fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
     let significant: Vec<_> = toks.iter().filter(|t| **t != Token::Whitespace).collect();

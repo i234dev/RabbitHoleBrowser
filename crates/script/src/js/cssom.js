@@ -25,10 +25,11 @@
 
   // Split CSS source into top-level chunks: { prelude, block } (block is the
   // text inside braces, or null for statements ending with ';').
-  function splitRules(src) {
+  function splitRules(src, declarations = false) {
     const out = [];
     let i = 0, n = src.length, start = 0;
     let depth = 0, prelude = null, blockStart = 0;
+    const closes = [];
     while (i < n) {
       const c = src[i];
       if (c === '\\') { i += 2; continue; }
@@ -49,12 +50,28 @@
         i++;
         continue;
       }
+      if (c === '(' || c === '[') {
+        closes.push(c === '(' ? ')' : ']');
+        i++;
+        continue;
+      }
+      if (closes.length) {
+        if (c === closes[closes.length - 1]) closes.pop();
+        i++;
+        continue;
+      }
       if (c === '{') {
-        if (depth === 0) { prelude = src.slice(start, i); blockStart = i + 1; }
+        if (depth === 0) {
+          const head = src.slice(start, i);
+          if (!declarations || !/^\s*--[^\s:]+\s*:/.test(head)) {
+            prelude = head;
+            blockStart = i + 1;
+          }
+        }
         depth++;
       } else if (c === '}') {
         depth--;
-        if (depth === 0) {
+        if (depth === 0 && prelude !== null) {
           out.push({ prelude: prelude.trim(), block: src.slice(blockStart, i) });
           prelude = null;
           start = i + 1;
@@ -67,6 +84,10 @@
       i++;
     }
     if (depth > 0 && prelude !== null) out.push({ prelude: prelude.trim(), block: src.slice(blockStart) });
+    else if (declarations) {
+      const tail = src.slice(start).trim();
+      if (tail) out.push({ prelude: tail, block: null });
+    }
     return out;
   }
 
@@ -136,23 +157,25 @@
     }
     return out.join(' ');
   }
-  function parseDecls(text, allowed) {
+  function parseDecls(text, allowed, validate = false) {
     const out = [];
     let i = 0, start = 0, depth = 0;
-    const n = text.length;
+    let n = text.length;
     const flush = (end) => {
-      const part = text.slice(start, end).replace(/\/\*[\s\S]*?\*\//g, '').trim();
+      const part = text.slice(start, end).trim();
       start = end + 1;
       if (!part) return;
       const colon = part.indexOf(':');
       if (colon <= 0) return;
       let name = part.slice(0, colon).trim();
+      if (/[\s{}&.]/.test(name)) return;
       let value = part.slice(colon + 1).trim();
       let important = false;
       const m = /!\s*important\s*$/i.exec(value);
       if (m) { important = true; value = value.slice(0, m.index).trim(); }
       if (!name.startsWith('--')) name = name.toLowerCase();
       if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
+      if (validate && !CSS.supports(name, value)) return;
       if (checkedProperties.has(name) || /anchor(?:-size)?\(/i.test(value)) {
         value = N.cssomSpecifiedValue(name, value);
         if (value === null) return;
@@ -162,6 +185,12 @@
     while (i < n) {
       const c = text[i];
       if (c === '"' || c === "'") { i++; while (i < n && text[i] !== c) { if (text[i] === '\\') i++; i++; } }
+      else if (c === '\\') i++;
+      else if (c === '/' && text[i + 1] === '*') {
+        const end = text.indexOf('*/', i + 2);
+        text = text.slice(0, i) + ' ' + text.slice(end < 0 ? n : end + 2);
+        n = text.length;
+      }
       else if (c === '(' || c === '[' || c === '{') depth++;
       else if (c === ')' || c === ']' || c === '}') depth--;
       else if (c === ';' && depth <= 0) flush(i);
@@ -177,9 +206,9 @@
 
   // Declarations of a rule: a Proxy so `style.color = ...` works like the
   // element.style object (whose prototype, CSSStyleDeclaration, it shares).
-  function makeDecl(rule, text, allowed) {
+  function makeDecl(rule, text, allowed, parsed = null) {
     // Parsed on first use: most rules are only serialized back.
-    const st = { raw: text || '', parsed: null, rule };
+    const st = { raw: text || '', parsed, rule };
     Object.defineProperty(st, 'decls', { get() { if (!this.parsed) this.parsed = parseDecls(this.raw, allowed); return this.parsed; }, set(v) { this.parsed = v; } });
     const changed = () => { if (st.rule) touch(st.rule); };
     const get = (p) => declarationValue(st.decls,p)[1];
@@ -329,18 +358,26 @@
     return declarations.join(';');
   }
 
+  function styleAncestor(rule, stopAtScope = false) {
+    while (rule) {
+      if (rule instanceof CSSStyleRule) return rule;
+      if (stopAtScope && rule instanceof CSSScopeRule) return null;
+      rule = rule[S].parentRule;
+    }
+    return null;
+  }
+
   class CSSStyleRule extends CSSRule {
     get selectorText() {
       const selector = this[S].selector;
-      if (!/[\s*|]/.test(selector)) return selector;
-      return N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '');
+      const nested = !!styleAncestor(this[S].parentRule, true);
+      if (!nested && !/[\s*|]/.test(selector)) return selector;
+      return N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
     }
     set selectorText(v) {
       const selector = `${v}`.trim();
-      let parent = this[S].parentRule;
-      while (parent && !(parent instanceof CSSStyleRule)) parent = parent[S].parentRule;
       const namespaces = selector.includes('|') ? selectorNamespaces(this) : '';
-      if (!N.cssomValidSelector(selector, !!parent, namespaces)) return;
+      if (!N.cssomValidSelector(selector, !!styleAncestor(this[S].parentRule, true), namespaces)) return;
       this[S].selector = selector;
       touch(this);
     }
@@ -490,7 +527,10 @@
   }
   tag(CSSPropertyRule, 'CSSPropertyRule');
   const unq = (s) => String(s).trim().replace(/^["']|["']$/g, '');
-  class CSSNestedDeclarations extends CSSRule { get style() { return this[S].style; } }
+  class CSSNestedDeclarations extends CSSRule {
+    get style() { return this[S].style; }
+    set style(v) { this[S].style.cssText = v; }
+  }
   tag(CSSNestedDeclarations, 'CSSNestedDeclarations');
 
   function newRule(C, type, data) {
@@ -499,11 +539,20 @@
     return r;
   }
 
-  function serializeChildren(r) { return r[S].children.map((c) => '  ' + c.cssText).join('\n'); }
+  function serializeChildren(r) { return r[S].children.map((c) => c.cssText).filter(Boolean).map((text) => '  ' + text).join('\n'); }
+
+  function serializeGroup(name, rule) {
+    const children = serializeChildren(rule);
+    return `${name} {\n${children ? children + '\n' : ''}}`;
+  }
+
+  const nestedGroups = new Set(['media', 'supports', 'container', 'layer', 'scope', 'starting-style', 'document', '-moz-document']);
+  const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values']);
 
   // Build a rule object from a split chunk.
   function parseChunk(chunk, sheet, parent, inKeyframes) {
     const { prelude, block } = chunk;
+    const context = { sheet, parentRule: parent || null };
     let r;
     if (inKeyframes) {
       const selector = normKey(prelude);
@@ -515,19 +564,21 @@
       const m = /^@([-\w]+)\s*([\s\S]*)$/.exec(prelude);
       const name = m ? m[1].toLowerCase() : '';
       const rest = m ? m[2].trim() : '';
+      const insideStyle = !!styleAncestor(parent);
+      if (insideStyle && (block === null || !nestedGroups.has(name))) return null;
       const group = (C, type, kw) => {
-        const rr = newRule(C, type, { condition: rest });
-        rr[S].children = parseList(block || '', sheet, rr);
-        rr[S].text = () => `@${kw} ${rr[S].condition} {\n${serializeChildren(rr)}\n}`;
+        const rr = newRule(C, type, { ...context, condition: rest });
+        rr[S].children = insideStyle ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
+        rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition ? ' ' + rr[S].condition : ''}`, rr);
         return rr;
       };
       switch (block === null ? name + ';' : name) {
         case 'media': r = group(CSSMediaRule, TYPES.MEDIA_RULE, 'media'); break;
         case 'supports': r = group(CSSSupportsRule, TYPES.SUPPORTS_RULE, 'supports'); break;
         case 'container': r = group(CSSContainerRule, 0, 'container'); break;
-        case 'layer': r = group(CSSLayerBlockRule, 0, 'layer'); if (!rest) r[S].text = () => `@layer {\n${serializeChildren(r)}\n}`; break;
+        case 'layer': r = group(CSSLayerBlockRule, 0, 'layer'); break;
         case 'scope': r = group(CSSScopeRule, 0, 'scope'); break;
-        case 'starting-style': r = group(CSSStartingStyleRule, 0, 'starting-style'); r[S].text = () => `@starting-style {\n${serializeChildren(r)}\n}`; break;
+        case 'starting-style': r = group(CSSStartingStyleRule, 0, 'starting-style'); break;
         case 'document': case '-moz-document': r = group(CSSGroupingRule, 0, name); break;
         case 'keyframes': case '-webkit-keyframes': case '-moz-keyframes': {
           r = newRule(CSSKeyframesRule, TYPES.KEYFRAMES_RULE, { condition: unq(rest) });
@@ -602,16 +653,20 @@
           }
       }
     } else {
-      if (!prelude) return null;
-      r = newRule(CSSStyleRule, TYPES.STYLE_RULE, { selector: prelude });
-      // CSS nesting: nested rules inside the block.
-      const nested = block.indexOf('{') >= 0 ? splitNested(block) : null;
-      r[S].style = makeDecl(r, nested ? nested.decls : block);
-      if (nested) r[S].children = nested.rules.map((c) => parseChunk(c, sheet, r, false)).filter(Boolean);
+      if (!prelude || block === null) return null;
+      r = newRule(CSSStyleRule, TYPES.STYLE_RULE, { ...context, selector: prelude });
+      const insideStyle = !!styleAncestor(parent);
+      if (insideStyle && !N.cssomValidSelector(prelude, !!styleAncestor(parent, true), prelude.includes('|') ? selectorNamespaces(r) : '')) return null;
+      const nested = block.includes('{') ? parseNestedBody(block, r, true) : null;
+      const declarations = nested ? nested.leading : block;
+      r[S].style = makeDecl(r, declarations, undefined, (insideStyle || nested) ? parseDecls(declarations) : null);
+      if (nested) r[S].children = nested.children;
       r[S].text = () => {
         const decls = r[S].style.cssText;
         if (!r[S].children.length) return `${r.selectorText} { ${decls}${decls ? ' ' : ''}}`;
-        return `${r.selectorText} {${decls ? ' ' + decls : ''}\n${serializeChildren(r)}\n}`;
+        const children = serializeChildren(r);
+        const body = [decls ? '  ' + decls : '', children].filter(Boolean).join('\n');
+        return `${r.selectorText} {\n${body ? body + '\n' : ''}}`;
       };
     }
     r[S].sheet = sheet;
@@ -620,33 +675,69 @@
     return r;
   }
 
-  // Separate declarations from nested rules inside a style rule block.
-  function splitNested(block) {
-    let decls = '';
-    const rules = [];
-    for (const ch of splitRules(block)) {
-      if (ch.block === null) decls += ch.prelude + ';';
-      else {
-        // "color: red; .x" → the part before the last ';' are declarations.
-        const k = ch.prelude.lastIndexOf(';');
-        if (k >= 0) { decls += ch.prelude.slice(0, k + 1); ch.prelude = ch.prelude.slice(k + 1).trim(); }
-        rules.push(ch);
+  function makeNestedDeclarations(text, parent, validate = false) {
+    const declarations = parseDecls(text, undefined, validate);
+    if (!declarations.length) return null;
+    const rule = newRule(CSSNestedDeclarations, 0, { sheet: parent[S].sheet, parentRule: parent });
+    rule[S].style = makeDecl(rule, '', undefined, declarations);
+    rule[S].text = () => rule[S].style.cssText;
+    return rule;
+  }
+
+  // Only declarations preceding the first nested rule belong to an outer
+  // style rule's own declaration block. Group rules always expose runs.
+  function parseNestedBody(text, parent, ownStyle) {
+    const children = [];
+    let leading = '', pending = '';
+    const flush = () => {
+      if (ownStyle && !children.length) leading = pending;
+      else if (pending) {
+        const rule = makeNestedDeclarations(pending, parent);
+        if (rule) children.push(rule);
+      }
+      pending = '';
+    };
+    for (const chunk of splitRules(text, true)) {
+      if (chunk.block === null && chunk.prelude[0] !== '@') {
+        pending += chunk.prelude + ';';
+        continue;
+      }
+      const rule = parseChunk(chunk, parent[S].sheet, parent, false);
+      if (rule) {
+        flush();
+        children.push(rule);
       }
     }
-    return { decls, rules };
+    flush();
+    return { leading, children };
   }
 
   function parseList(text, sheet, parent) {
-    return splitRules(String(text)).map((c) => parseChunk(c, sheet, parent, false)).filter(Boolean);
+    const rules = [];
+    if (!parent) sheet[S].rules = rules;
+    for (const chunk of splitRules(String(text))) {
+      const rule = parseChunk(chunk, sheet, parent, false);
+      if (rule) rules.push(rule);
+    }
+    return rules;
   }
 
   function insertInto(owner, list, text, index) {
     index = index === undefined ? 0 : Number(index) >>> 0;
     if (index > list.length) throw domError(`Failed to execute 'insertRule' on '${owner instanceof CSSStyleSheet ? 'CSSStyleSheet' : 'CSSRule'}': The index provided (${index}) is larger than the maximum index (${list.length}).`, 'IndexSizeError');
-    const chunks = splitRules(String(text));
-    if (chunks.length !== 1) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
     const sheet = owner instanceof CSSStyleSheet ? owner : owner[S].sheet;
-    const rule = parseChunk(chunks[0], sheet, owner instanceof CSSStyleSheet ? null : owner, false);
+    const parent = owner instanceof CSSStyleSheet ? null : owner;
+    const insideStyle = !!styleAncestor(parent);
+    const input = String(text);
+    const chunks = splitRules(input, insideStyle);
+    let rule = null;
+    if (insideStyle && chunks.length && chunks.every((chunk) => chunk.block === null && chunk.prelude[0] !== '@')) {
+      rule = makeNestedDeclarations(input, parent, true);
+    } else if (chunks.length === 1) {
+      const name = /^@([-\w]+)/.exec(chunks[0].prelude)?.[1].toLowerCase();
+      if (insideStyle && nonNestedRules.has(name)) throw domError('Rule is not permitted inside a style rule.', 'HierarchyRequestError');
+      rule = parseChunk(chunks[0], sheet, parent, false);
+    }
     if (!rule) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
     if (owner instanceof CSSStyleSheet && rule instanceof CSSImportRule && owner[S].constructed) throw domError("Can't insert @import rules into a constructed stylesheet.", 'SyntaxError');
     list.splice(index, 0, rule);
