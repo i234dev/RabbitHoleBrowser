@@ -1288,6 +1288,19 @@ fn custom_function_results_apply_rollback_in_the_calling_cascade() {
 }
 
 #[test]
+fn custom_function_typed_attributes_use_local_bindings() {
+    let (doc, tree) = styled(
+        "<div data-value='var(--width)' data-call='--indirect()'></div>",
+        "@function --width() returns <length> { --width: calc(10px + 2px); result: attr(data-value type(<length>)); }\
+         @function --indirect() { result: attr(data-call type(*)); }\
+         div { --width: 99px; --cycle: --indirect(); width: --width(); height: var(--cycle, 9px); }",
+    );
+    let div = style_of(&doc, &tree, "div");
+    assert_eq!(div.width, Length::Px(12.0));
+    assert_eq!(div.height, Length::Px(9.0));
+}
+
+#[test]
 fn unknown_custom_function_is_invalid_at_computed_value_time() {
     assert_eq!(one("width: 20px; width: --missing()").width, Length::Auto);
 }
