@@ -950,6 +950,9 @@ impl LayoutBox {
     /// static position). An ancestor's relative offset, scroll offset or
     /// reuse by translation does not move it.
     pub(crate) fn translate_with_parent(&mut self, dx: f32, dy: f32, inside: bool) {
+        if self.style.overlay {
+            return;
+        }
         if !inside && self.flow == Flow::Absolute && self.style.position == Position::Fixed {
             let inset = &self.style.inset;
             let dx = if inset.left.is_auto() && inset.right.is_auto() { dx } else { 0.0 };
@@ -1296,6 +1299,7 @@ impl LayoutTree {
             }
         }
         fn walk(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, out: &mut std::collections::HashMap<NodeId, Rect>) {
+            let coordinates = if b.style.overlay { None } else { coordinates };
             let container = b.node.or(container);
             for line in &b.lines {
                 for f in &line.fragments {
@@ -1342,6 +1346,7 @@ impl LayoutTree {
             false
         }
         fn walk(b: &LayoutBox, container: Option<NodeId>, coordinates: Option<Matrix>, doc: &rabbithole_dom::Document, node: NodeId, out: &mut Vec<Rect>) {
+            let coordinates = if b.style.overlay { None } else { coordinates };
             let container = b.node.or(container);
             for line in &b.lines {
                 let mut acc: Option<Rect> = None;
@@ -1379,6 +1384,22 @@ impl LayoutTree {
             b = &b.children[i];
         }
         Some(b)
+    }
+
+    /// The physical top-layer box, including its writing-mode wrapper.
+    pub fn top_layer_box(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&LayoutBox> {
+        let path = guided_path(&self.root, doc, node)?;
+        let mut b = &self.root;
+        if b.style.overlay && b.abs_node() == Some(node) {
+            return Some(b);
+        }
+        for i in path {
+            b = &b.children[i];
+            if b.style.overlay && b.abs_node() == Some(node) {
+                return Some(b);
+            }
+        }
+        None
     }
 
     /// Whether the box intersects the viewport and its ancestor scrollports,
@@ -1483,6 +1504,9 @@ impl LayoutTree {
         for index in path {
             coordinates = b.child_coordinates(coordinates);
             b = &b.children[index];
+            if b.style.overlay {
+                coordinates = None;
+            }
         }
         Some((b, coordinates))
     }

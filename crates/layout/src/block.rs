@@ -2255,16 +2255,28 @@ impl<'a> Layouter<'a> {
     fn layout_absolute(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>) {
         let fixed_cb = std::mem::take(&mut self.fixed_cb);
         // A top-layer box is positioned as a sibling of the document root.
-        let top_layer = c.pseudo.is_none() && c.abs_node().is_some_and(|n| self.ctx.doc.top_layer.contains(&n));
-        let cb = if top_layer {
+        let top_layer = c.style.overlay;
+        let saved_rtl = self.abs_cb_rtl;
+        let (cb, static_rect) = if top_layer {
             c.static_pos = (0.0, 0.0);
             c.static_align = None;
-            Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height)
+            self.abs_cb_rtl = self.ctx.doc.html_element().and_then(|n| self.ctx.styles.get(n))
+                .is_some_and(|style| style.direction == rabbithole_style::Direction::Rtl);
+            let cb = Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height);
+            let sr = StaticRect {
+                block_level: true,
+                x: cb.x,
+                w: cb.w,
+                rtl: self.abs_cb_rtl,
+                justify_items: (ItemAlign::Normal, Default::default()),
+            };
+            (cb, Some(sr))
         } else {
-            cb
+            (cb, static_rect)
         };
         self.layout_absolute_in(c, cb, static_right && !top_layer, static_rect, fixed_cb && !top_layer);
         self.fixed_cb = fixed_cb;
+        self.abs_cb_rtl = saved_rtl;
         if fixed_cb && !top_layer && c.style.position == Position::Fixed {
             // Positioned against a transformed ancestor, not the viewport.
             c.fixed = false;
@@ -2724,6 +2736,9 @@ pub(crate) fn content_bounds(b: &LayoutBox) -> Rect {
 /// contains absolutely positioned boxes; `fixed_in`: fixed ones)?
 #[inline]
 fn contained_out_of_flow(c: &LayoutBox, abs_in: bool, fixed_in: bool) -> bool {
+    if c.style.overlay {
+        return false;
+    }
     if c.flow != Flow::Absolute {
         return true;
     }
@@ -2923,6 +2938,9 @@ pub(crate) fn scroll_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
     crate::table::translate_contents(b, dx, dy);
     fn unscroll(b: &mut LayoutBox, dx: f32, dy: f32) {
         for c in &mut b.children {
+            if c.style.overlay {
+                continue;
+            }
             if c.flow == Flow::Absolute {
                 // (Fixed-position boxes kept their inset-given position.)
                 if c.style.position != Position::Fixed {
@@ -2940,7 +2958,7 @@ pub(crate) fn scroll_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
 
 /// Max right / bottom extents of the tree (border boxes and lines).
 fn bounds(b: &LayoutBox) -> (f32, f32) {
-    if b.fixed && b.flow == Flow::Absolute {
+    if b.style.overlay || b.fixed && b.flow == Flow::Absolute {
         return (0.0, 0.0);
     }
     let mut r = b.rect.right();
