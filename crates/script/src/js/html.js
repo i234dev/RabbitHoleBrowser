@@ -809,8 +809,9 @@
       }
       return cached.list;
     }
-    function optionsProxy(target, select) {
-      const own = (key) => Object.getOwnPropertyDescriptor(currentOptions(select), key);
+    function optionsProxy(target, select, namedProperties) {
+      const supportedKey = (key) => typeof key === 'string' && (namedProperties || formCollectionIndex(key) >= 0);
+      const own = (key) => supportedKey(key) ? Object.getOwnPropertyDescriptor(currentOptions(select), key) : undefined;
       return new Proxy(target, {
         get(target, key, receiver) {
           return Reflect.has(target, key) ? Reflect.get(target, key, receiver) : own(key)?.value;
@@ -826,7 +827,7 @@
           return Reflect.getOwnPropertyDescriptor(target, key) || (!Reflect.has(target, key) ? own(key) : undefined);
         },
         ownKeys(target) {
-          return Reflect.ownKeys(currentOptions(select)).filter(key => !Reflect.has(target, key)).concat(Reflect.ownKeys(target));
+          return Reflect.ownKeys(currentOptions(select)).filter(key => supportedKey(key) && !Reflect.has(target, key)).concat(Reflect.ownKeys(target));
         },
         defineProperty(target, key, descriptor) {
           return formCollectionIndex(key) < 0 && Reflect.defineProperty(target, key, descriptor);
@@ -838,35 +839,36 @@
       });
     }
     N.setFactory('selectWrapper', (select) => {
-      const wrapper = optionsProxy(select, select);
+      const wrapper = optionsProxy(select, select, false);
       selectTargets.set(wrapper, select);
       return wrapper;
     });
+    function options() {
+      const select = selectTargets.get(this) ?? this;
+      const cached = collections.get(select);
+      if (cached) return cached;
+      currentOptions(select);
+      const target = Object.create(HTMLOptionsCollection.prototype);
+      Object.defineProperties(target, {
+        length: { get: () => currentOptions(select).length, set: (value) => lengthDesc.set.call(select, value), configurable: true },
+        selectedIndex: { get: () => indexDesc.get.call(select), set: (value) => indexDesc.set.call(select, value), configurable: true },
+      });
+      hidden(target, 'add', (option, before) => add.call(select, option, before));
+      hidden(target, 'remove', function (index) {
+        if (!arguments.length) throw new TypeError('An option index is required');
+        remove.call(select, index === undefined ? 0 : index);
+      });
+      hidden(target, 'namedItem', (name) => namedItem.call(select, name));
+      const list = optionsProxy(target, select, true);
+      collections.set(select, list);
+      return list;
+    }
     Object.defineProperty(selectProto, Symbol.iterator, {
-      value: function values() { return arrayValues.call(this.options); },
+      value: function values() { return arrayValues.call(options.call(this)); },
       configurable: true, writable: true,
     });
     Object.defineProperty(selectProto, 'options', {
-      get() {
-        const select = selectTargets.get(this) ?? this;
-        const cached = collections.get(select);
-        if (cached) return cached;
-        currentOptions(select);
-        const target = Object.create(HTMLOptionsCollection.prototype);
-        Object.defineProperties(target, {
-          length: { get: () => currentOptions(select).length, set: (value) => lengthDesc.set.call(select, value), configurable: true },
-          selectedIndex: { get: () => indexDesc.get.call(select), set: (value) => indexDesc.set.call(select, value), configurable: true },
-        });
-        hidden(target, 'add', (option, before) => add.call(select, option, before));
-        hidden(target, 'remove', function (index) {
-          if (!arguments.length) throw new TypeError('An option index is required');
-          remove.call(select, index === undefined ? 0 : index);
-        });
-        hidden(target, 'namedItem', (name) => namedItem.call(select, name));
-        const list = optionsProxy(target, select);
-        collections.set(select, list);
-        return list;
-      }, configurable: true, enumerable: true,
+      get: options, configurable: true, enumerable: true,
     });
   }
   method(g.HTMLSelectElement, 'showPicker', function () {});
