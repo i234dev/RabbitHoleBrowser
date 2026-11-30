@@ -302,15 +302,6 @@
     });
   }
 
-  // ------------------------------------------------------- moveBefore
-  for (const C of [g.Element, g.Document, g.DocumentFragment]) {
-    method(C, 'moveBefore', function (node, child) {
-      if (!(node instanceof g.Node)) throw new TypeError("Failed to execute 'moveBefore': parameter 1 is not of type 'Node'.");
-      if (child !== null && child !== undefined && child.parentNode !== this) throw domError("Failed to execute 'moveBefore': The node before which the new node is to be inserted is not a child of this node.", 'NotFoundError');
-      if (node.isConnected !== this.isConnected) throw domError("Failed to execute 'moveBefore': State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.", 'HierarchyRequestError');
-      this.insertBefore(node, child ?? null);
-    });
-  }
   // Scoped custom element registries: everything uses the global registry.
   for (const C of [g.Document, g.Element, g.ShadowRoot].filter(Boolean)) acc(C, 'customElementRegistry', function () { return this.nodeType === 1 && !this.localName.includes('-') && !this.shadowRoot ? null : g.customElements; });
   if (g.CustomElementRegistry) method(g.CustomElementRegistry, 'initialize', function (root) { if (root) this.upgrade(root); });

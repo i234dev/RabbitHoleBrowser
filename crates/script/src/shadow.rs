@@ -19,6 +19,7 @@ pub enum CeReaction {
     Upgrade(NodeRef),
     Connected(NodeRef),
     Disconnected(NodeRef),
+    Moved(NodeRef),
     /// Moved from document `.1` to document `.2` (document ids).
     Adopted(NodeRef, u32, u32),
     Attr(NodeRef, String, Option<String>, Option<String>),
@@ -27,7 +28,7 @@ pub enum CeReaction {
 impl CeReaction {
     fn target_mut(&mut self) -> &mut NodeRef {
         match self {
-            Self::Upgrade(node) | Self::Connected(node) | Self::Disconnected(node)
+            Self::Upgrade(node) | Self::Connected(node) | Self::Disconnected(node) | Self::Moved(node)
             | Self::Adopted(node, ..) | Self::Attr(node, ..) => node,
         }
     }
@@ -40,6 +41,7 @@ pub struct CeDefinition {
     pub ctor: Value,
     pub extends: Option<String>,
     pub observed: Vec<String>,
+    pub connected_move: Option<Value>,
     /// `static disabledFeatures` contains "shadow": no attachShadow().
     pub disable_shadow: bool,
 }
@@ -138,8 +140,8 @@ fn subtree_elements(n: NodeRef) -> Vec<NodeRef> {
 
 /// Called for every child-list mutation (from `node::record_child_list`):
 /// queue custom element reactions and slot re-assignment checks.
-pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeRef]) -> bool {
-    let defs = any_definitions();
+pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeRef], moving: bool) -> bool {
+    let defs = !moving && any_definitions();
     let has_shadow = with_doc(parent.doc, |doc| !doc.shadow_roots.is_empty());
     if !defs && !has_shadow {
         return false;
@@ -193,10 +195,13 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
         if eager {
             // Slots leaving a shadow tree lose their assigned nodes.
             let gone: Vec<NodeRef> = with_doc(parent.doc, |doc| {
-                if doc.containing_shadow_root(parent.node).is_none() && !doc.is_shadow_root(parent.node) {
+                let old_root = doc.containing_shadow_root(parent.node);
+                if old_root.is_none() {
                     return Vec::new();
                 }
-                removed.iter().flat_map(|n| doc.descendants(n.node).filter(|&d| doc.is_element(d, "slot")).map(|d| NodeRef { doc: parent.doc, node: d }).collect::<Vec<_>>()).collect()
+                removed.iter().flat_map(|n| doc.descendants(n.node)
+                    .filter(|&d| doc.is_element(d, "slot") && (!moving || doc.containing_shadow_root(d) != old_root))
+                    .map(|d| NodeRef { doc: parent.doc, node: d }).collect::<Vec<_>>()).collect()
             });
             for slot in gone {
                 let had = sstate(|s| s.slot_cache.insert(slot, Vec::new())).is_some_and(|v| !v.is_empty());
@@ -211,6 +216,24 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
         }
     }
     has_shadow
+}
+
+/// Connected-move steps queue work in shadow-including tree order. Each
+/// custom element falls back to one disconnect/connect pair if no dedicated
+/// callback was registered.
+pub(crate) fn queue_moved(root: NodeRef) {
+    if !any_definitions() || !is_connected(root) {
+        return;
+    }
+    let moved = subtree_elements(root);
+    let host = state();
+    let mut st = host.borrow_mut();
+    for element in moved {
+        if st.ce_upgraded.contains(&element) {
+            st.shadow.ce_queue.push(CeReaction::Moved(element));
+            rabbithole_js::request_post_native();
+        }
+    }
 }
 
 /// DOM "signal a slot change" for `slot`.
@@ -413,6 +436,19 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                     }
                     let el = wrap(realm, n);
                     call_callback(realm, &el, "disconnectedCallback", &[]);
+                }
+                CeReaction::Moved(n) => {
+                    let Some(def) = definition_for(n) else { continue };
+                    if !state().borrow().ce_upgraded.contains(&n) {
+                        continue;
+                    }
+                    let el = wrap(realm, n);
+                    if let Some(callback) = &def.connected_move {
+                        call_logged(realm, callback, el, &[], "connectedMoveCallback");
+                    } else {
+                        call_callback(realm, &el, "disconnectedCallback", &[]);
+                        call_callback(realm, &el, "connectedCallback", &[]);
+                    }
                 }
                 CeReaction::Adopted(n, from, to) => {
                     if !state().borrow().ce_upgraded.contains(&n) {
@@ -935,12 +971,13 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': an element definition is running."));
     }
     sstate(|s| s.defining = true);
-    let read = (|| -> JsResult<(Vec<String>, bool)> {
+    let read = (|| -> JsResult<(Vec<String>, bool, Option<Value>)> {
         let prototype = realm.get_str(ctor.clone(), "prototype")?;
         if !prototype.is_object() {
             return Err(realm.throw_type_error("Failed to execute 'define' on 'CustomElementRegistry': The prototype of the constructor is not an object."));
         }
         let mut has_attribute_changed = false;
+        let mut connected_move = None;
         for cb in ["connectedCallback", "disconnectedCallback", "connectedMoveCallback", "adoptedCallback", "attributeChangedCallback"] {
             let v = realm.get_str(prototype.clone(), cb)?;
             if !v.is_undefined() && !realm.is_callable(&v) {
@@ -948,6 +985,9 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
             }
             if cb == "attributeChangedCallback" && !v.is_undefined() {
                 has_attribute_changed = true;
+            }
+            if cb == "connectedMoveCallback" && !v.is_undefined() {
+                connected_move = Some(v);
             }
         }
         let mut observed = Vec::new();
@@ -975,12 +1015,15 @@ fn ce_define(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
                 }
             }
         }
-        Ok((observed, disable_shadow))
+        Ok((observed, disable_shadow, connected_move))
     })();
     sstate(|s| s.defining = false);
-    let (observed, disable_shadow) = read?;
+    let (observed, disable_shadow, connected_move) = read?;
     root_value(realm, &ctor);
-    let def = CeDefinition { name: name.clone(), ctor: ctor.clone(), extends: extends.clone(), observed, disable_shadow };
+    if let Some(callback) = &connected_move {
+        root_value(realm, callback);
+    }
+    let def = CeDefinition { name: name.clone(), ctor: ctor.clone(), extends: extends.clone(), observed, connected_move, disable_shadow };
     sstate(|s| {
         s.definitions.insert(name.clone(), std::rc::Rc::new(def));
     });

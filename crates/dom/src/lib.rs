@@ -755,14 +755,18 @@ impl Document {
     /// Detach `child` from its parent (it stays allocated; `parent` becomes
     /// None). No-op for the document node.
     pub fn detach(&mut self, child: NodeId) {
+        self.detach_inner(child, false);
+    }
+
+    fn detach_inner(&mut self, child: NodeId, moving: bool) {
         let Some(parent) = self.nodes[child].parent else { return };
-        if !self.open_popovers.is_empty() {
+        if !moving && !self.open_popovers.is_empty() {
             let removed: Vec<_> = self.open_popovers.keys().copied()
                 .filter(|&n| self.is_shadow_including_inclusive_ancestor(child, n)).collect();
             for node in removed { self.set_popover_open(node, false); }
         }
         if self.has_live_positions() {
-            self.live_before_remove(parent, child);
+            self.live_before_remove(parent, child, moving);
         }
         let prev = self.nodes[child].prev_sibling;
         let next = self.nodes[child].next_sibling;
@@ -781,6 +785,15 @@ impl Document {
         if self.history.pending.is_some() { self.history_child(parent, child, prev, next, false); }
         self.record(Mutation::Children { parent, child });
         self.select_tree_changed(parent, child, false);
+    }
+
+    /// State-preserving move within one shadow-including tree.
+    pub fn move_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        if child == parent || self.is_ancestor(child, parent) || reference == Some(child) {
+            return;
+        }
+        self.detach_inner(child, true);
+        self.insert_before(parent, child, reference);
     }
 
     /// Insert `child` into `parent` before `reference` (append when None).

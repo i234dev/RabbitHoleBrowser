@@ -522,7 +522,11 @@ pub(crate) fn siblings_for_record(node: NodeRef) -> Option<(Option<NodeId>, Opti
 
 /// [`record_child_list`] with the record's previous / next siblings.
 pub(crate) fn record_child_list_at(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>) {
-    if crate::shadow::on_child_list(parent, &added, &removed) {
+    record_child_list_with_move(realm, parent, added, removed, siblings, false);
+}
+
+fn record_child_list_with_move(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>, moving: bool) {
+    if crate::shadow::on_child_list(parent, &added, &removed, moving) {
         crate::shadow::schedule_microtask_work(realm);
     }
     crate::media::note_child_list(parent, &added, &removed);
@@ -1427,6 +1431,54 @@ fn n_insert_before(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     };
     insert_node(realm, n, child, before)?;
     Ok(arg(args, 0))
+}
+
+fn n_move_before(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let parent = this_node(realm, &this, "moveBefore")?;
+    let Some(node) = node_of(realm, &arg(args, 0)) else {
+        return Err(realm.throw_type_error("Failed to execute 'moveBefore': parameter 1 is not of type 'Node'."));
+    };
+    let before = match args.get(1) {
+        None => return Err(realm.throw_type_error("Failed to execute 'moveBefore': 2 arguments required.")),
+        Some(value) if value.is_nullish() => None,
+        Some(value) => Some(node_of(realm, value).ok_or_else(|| realm.throw_type_error("Failed to execute 'moveBefore': parameter 2 is not of type 'Node'."))?),
+    };
+    let old_parent = (node.doc == parent.doc).then(|| with_doc(node.doc, |doc| {
+        let root = |node| std::iter::successors(Some(node), |&n| doc.shadow_including_parent(n)).last();
+        (root(node.node) == root(parent.node)
+            && !doc.is_shadow_including_inclusive_ancestor(node.node, parent.node)
+            && matches!(kind_of(doc, node.node), Kind::Element | Kind::Text | Kind::Other))
+            .then(|| doc.parent(node.node)).flatten()
+    })).flatten();
+    let Some(old_parent) = old_parent else {
+        return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "Cannot move a node outside its shadow-including tree or into its own descendants."));
+    };
+    if before.is_some_and(|r| r.doc != parent.doc || with_doc(parent.doc, |doc| doc.parent(r.node)) != Some(parent.node)) {
+        return Err(crate::misc::dom_exception(realm, "NotFoundError", "The reference node is not a child of this node."));
+    }
+    if before == Some(node) {
+        return Ok(Value::Undefined);
+    }
+    let before = before.map(|node| node.node);
+    if parent.node == Document::ROOT && old_parent == parent.node {
+        let bad = with_doc(parent.doc, |doc| doc.element(node.node).is_some() && before.is_some_and(|before| {
+            std::iter::successors(Some(before), |&child| doc.next_sibling(child)).any(|child| kind_of(doc, child) == Kind::Doctype)
+        }));
+        if bad {
+            return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "The document element cannot be moved before its doctype."));
+        }
+    } else {
+        ensure_insert_validity(realm, parent, node, before, false)?;
+    }
+    let previous_siblings = siblings_for_record(node);
+    with_doc(parent.doc, |doc| doc.move_before(parent.node, node.node, before));
+    record_child_list_with_move(realm, NodeRef { doc: parent.doc, node: old_parent }, Vec::new(), vec![node], previous_siblings, true);
+    record_child_list_with_move(realm, parent, vec![node], Vec::new(), None, true);
+    crate::shadow::queue_moved(node);
+    if parent.doc == 0 {
+        mark_dirty();
+    }
+    Ok(Value::Undefined)
 }
 
 fn n_remove_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -2370,6 +2422,7 @@ pub(crate) fn install_parent_node(realm: &mut Realm, p: ObjectId) {
     realm.define_method(p, "prepend", 0, n_prepend);
     realm.define_method(p, "append", 0, n_append);
     realm.define_method(p, "replaceChildren", 0, n_replace_children);
+    realm.define_method(p, "moveBefore", 2, n_move_before);
     realm.define_method(p, "querySelector", 1, n_query_selector);
     realm.define_method(p, "querySelectorAll", 1, n_query_selector_all);
 }
