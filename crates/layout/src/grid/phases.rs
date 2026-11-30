@@ -131,6 +131,9 @@ impl MeasureInputs {
     pub(super) fn through_wrapper(&self,kind:WmKind,budget:&mut WorkBudget)->Self {
         budget.charge(subgrid::source_work(&self.columns).saturating_add(subgrid::source_work(&self.rows)).saturating_mul(2));
         let (columns,rows)=subgrid::through_wrapper(self.columns.clone(),self.rows.clone(),kind);
+        if kind == WmKind::Flip {
+            return Self { columns, rows, ..self.clone() };
+        }
         Self{spaces:[self.spaces[1],self.spaces[0]],containing:[self.containing[1],self.containing[0]],gaps:[self.gaps[1],self.gaps[0]],layouts:[self.layouts[1],self.layouts[0]],edge_basis:self.edge_basis,columns,rows,swapped:!self.swapped}
     }
     /// A descendant in the same writing mode keeps the parent-point mapping;

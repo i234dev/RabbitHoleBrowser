@@ -140,8 +140,11 @@ fn reverse(source: Option<AxisInheritance>) -> Option<AxisInheritance> {
     })
 }
 
-/// Express parent-space sources in an orthogonal wrapper's inner space.
+/// Express parent-space sources in a writing-mode wrapper's inner space.
 pub(super) fn through_wrapper(columns: Option<AxisInheritance>, rows: Option<AxisInheritance>, kind: WmKind) -> (Option<AxisInheritance>,Option<AxisInheritance>) {
+    if kind == WmKind::Flip {
+        return (columns, reverse(rows));
+    }
     let crossed=|source:Option<AxisInheritance>|source.map(|mut source| {
         if let AxisInheritance::Tracks(axis)=&mut source {
             let axis=Arc::make_mut(axis);axis.crossed_axes=!axis.crossed_axes;
@@ -155,7 +158,10 @@ pub(super) fn through_wrapper(columns: Option<AxisInheritance>, rows: Option<Axi
 
 pub(super) fn requests(b: &LayoutBox) -> (bool,bool) {
     if b.wm_wrapper {
-        return b.children.first().map_or((false,false),|inner| {let (columns,rows)=requests(inner);(rows,columns)});
+        return b.children.first().map_or((false, false), |inner| {
+            let (columns, rows) = requests(inner);
+            if b.wm_kind == WmKind::Flip { (columns, rows) } else { (rows, columns) }
+        });
     }
     // Layout and paint containment make the grid independent (CSS Contain
     // §3.2/§3.4): a contained `subgrid` behaves as a standalone grid. Size
@@ -169,7 +175,10 @@ pub(super) fn requests(b: &LayoutBox) -> (bool,bool) {
 /// repeats. Auto-fill then fills the resulting used span; it cannot enlarge
 /// the span from which its own repetition count is determined.
 pub(super) fn automatic_span(b:&LayoutBox,rows:bool)->Option<usize> {
-    if b.wm_wrapper {return b.children.first().and_then(|inner|automatic_span(inner,!rows));}
+    if b.wm_wrapper {
+        let inner_rows = rows ^ (b.wm_kind != WmKind::Flip);
+        return b.children.first().and_then(|inner| automatic_span(inner, inner_rows));
+    }
     if b.formatting!=Formatting::Grid {return None;}
     let list=if rows {&b.style.grid_template_rows} else {&b.style.grid_template_columns};
     let Some(TrackListItem::Subgrid{line_names})=list.first() else {return None;};
@@ -589,12 +598,17 @@ impl<'a> Layouter<'a> {
         let _probe = self.grid_publication.probe_grid();
         let _depth=self.grid_work.enter(b.children.len().saturating_add(1));
         if b.wm_wrapper {
-            let reverse=if rows {b.wm_kind==WmKind::Ccw} else {b.wm_kind==WmKind::Cw};
+            let swaps_axes = b.wm_kind != WmKind::Flip;
+            let reverse = matches!((rows, b.wm_kind), (true, WmKind::Ccw | WmKind::Flip) | (false, WmKind::Cw));
             let count=shared(b,rows).map_or(0,|axis|axis.sizes.len());
             let Some(inner)=b.children.first_mut() else {return Vec::new();};
-            let inner_inline=shared(inner,false).filter(|axis|axis.definite).map(|axis|(axis.extent()-axis.inset_start-axis.inset_end).max(0.));
-            let mut result=self.subgrid_axis_contributions(inner,!rows,inner_inline,phase);
-            // Orthogonal items do not share the parent's baseline groups.
+            let inner_inline = match shared(inner, false) {
+                Some(axis) => axis.definite.then(|| (axis.extent() - axis.inset_start - axis.inset_end).max(0.0)),
+                None if !swaps_axes => inline_size,
+                None => None,
+            };
+            let mut result=self.subgrid_axis_contributions(inner,rows ^ swaps_axes,inner_inline,phase);
+            // A wrapper changes the baseline axis or direction.
             for c in &mut result {c.baseline=None;}
             if reverse {for c in &mut result {let start=c.start;c.start=count.saturating_sub(c.end);c.end=count.saturating_sub(start);}}
             return result;
@@ -693,6 +707,28 @@ mod tests {
         let (_,rows)=through_wrapper(Some(source),None,WmKind::Reflect);
         let Some(AxisInheritance::Tracks(rows))=rows else {panic!("missing mapped rows")};
         assert_eq!(rows.sizes,[100.,150.]);assert_eq!(rows.starts,[0.,150.]);
+    }
+
+    #[test]
+    fn block_axis_reversal_keeps_subgrid_requests_and_inline_tracks() {
+        let parent = parent();
+        let source = section(&parent, &[0.0, 150.0], 0, 2, 50.0, true);
+        let (columns, rows) = through_wrapper(Some(source.clone()), Some(source), WmKind::Flip);
+        let Some(AxisInheritance::Tracks(columns)) = columns else { panic!("missing columns") };
+        let Some(AxisInheritance::Tracks(rows)) = rows else { panic!("missing rows") };
+        assert_eq!(columns.sizes, [100.0, 150.0]);
+        assert_eq!(rows.sizes, [150.0, 100.0]);
+        assert_eq!(rows.starts, [0.0, 200.0]);
+        assert_eq!(rows.names[0], ["last"]);
+        assert!(!columns.crossed_axes && !rows.crossed_axes);
+
+        let mut wrapper = LayoutBox::new(BoxKind::Block, None, Rc::new(ComputedStyle::initial()));
+        wrapper.wm_wrapper = true;
+        wrapper.wm_kind = WmKind::Flip;
+        wrapper.children.push(child());
+        assert_eq!(requests(&wrapper), (true, false));
+        assert_eq!(automatic_span(&wrapper, false), Some(1));
+        assert_eq!(automatic_span(&wrapper, true), None);
     }
 
     #[test]
