@@ -177,6 +177,8 @@ fn perform_test_driver(engine: &Engine, page: &mut rabbithole_engine::Page, req:
             let sources = req["sources"].as_array().cloned().unwrap_or_default();
             let ticks = sources.iter().map(|s| s["actions"].as_array().map(|a| a.len()).unwrap_or(0)).max().unwrap_or(0);
             let (mut px, mut py) = (0.0f32, 0.0f32);
+            let mut last_click: Option<(u8, f32, f32, u8)> = None;
+            let mut pressed_click = None;
             for i in 0..ticks {
                 for src in &sources {
                     let Some(a) = src["actions"].as_array().and_then(|a| a.get(i)) else { continue };
@@ -186,16 +188,24 @@ fn perform_test_driver(engine: &Engine, page: &mut rabbithole_engine::Page, req:
                             let (x, y) = if a["origin"].as_str() == Some("pointer") { (px + num(&a["x"]), py + num(&a["y"])) } else { (num(&a["x"]), num(&a["y"])) };
                             px = x;
                             py = y;
+                            if last_click.is_some_and(|(_, x, y, _)| (px - x).hypot(py - y) > 4.0) {
+                                last_click = None;
+                            }
                             let _ = engine.pointer_move(page, x, y, m);
                         }
                         ("pointer", "pointerDown") => {
-                            let _ = engine.pointer_down(page, px, py, button, m);
+                            let count = last_click.filter(|(previous, ..)| *previous == button)
+                                .map_or(1, |(_, _, _, count)| count.saturating_add(1));
+                            pressed_click = Some((button, count));
+                            let _ = engine.pointer_down_counted(page, px, py, button, m, count);
                         }
                         ("wheel", "scroll") => {
                             let _ = engine.scroll_at(page, num(&a["x"]), num(&a["y"]), num(&a["deltaX"]), num(&a["deltaY"]));
                         }
                         ("pointer", "pointerUp") => {
-                            let _ = engine.pointer_up(page, px, py, button, m);
+                            let count = pressed_click.take().filter(|(pressed, _)| *pressed == button).map_or(1, |(_, count)| count);
+                            let up = engine.pointer_up_counted(page, px, py, button, m, count);
+                            last_click = up.clicked.map(|_| (button, px, py, count));
                         }
                         ("key", t @ ("keyDown" | "keyUp")) => {
                             let c = a["value"].as_str().and_then(|v| v.chars().next()).unwrap_or('\0');
