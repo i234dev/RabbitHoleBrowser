@@ -1161,11 +1161,9 @@ fn static_align_factor(value: ItemAlign, flags: rabbithole_style::AlignFlags, it
 
 /// Whether the columns of an RTL grid are laid out mirrored: column line 1
 /// at the right content edge (§7.1, the inline axis runs right to left).
-/// Grid lanes use their own restrictions for reversing shared columns.
 fn mirrored(b: &LayoutBox, cols: &TrackList) -> bool {
     b.style.direction == rabbithole_style::Direction::Rtl
         && cols.inherited.as_ref().is_none_or(|shared| shared.flipped)
-        && (!(b.style.grid_lanes || subgrid::inherits_stacking(b)) || !b.children.iter().any(|c| subgrid::requests(c).0))
 }
 
 /// Inline-axis self-alignment for the left-to-right pass of a grid whose
@@ -2022,7 +2020,7 @@ impl<'a> Layouter<'a> {
         let _probe = self.grid_publication.probe_grid();
         let style=b.style.clone();
         let lanes=style.grid_lanes||subgrid::inherits_stacking(b);
-        let mirror = !lanes && mirrored(b, cols);
+        let mirror = mirrored(b, cols);
         let mut out=Vec::new();
         for it in items {
             let child=&mut b.children[it.idx];
