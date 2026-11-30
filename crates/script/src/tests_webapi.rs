@@ -2653,6 +2653,30 @@ fn file_read_completion_processes_slotchanges_before_loadend() {
 }
 
 #[test]
+fn xhr_reopen_from_headers_received_retires_the_first_response() {
+    let out = logs_of("<body></body>", r#"
+        const first = URL.createObjectURL(new Blob(['first']));
+        const second = URL.createObjectURL(new Blob(['second']));
+        const xhr = new XMLHttpRequest();
+        let reopened = false;
+        xhr.onloadstart = event => console.log('loadstart', xhr.readyState, event instanceof ProgressEvent);
+        xhr.onreadystatechange = () => {
+            console.log('state', xhr.readyState);
+            if (xhr.readyState === 2 && !reopened) {
+                reopened = true;
+                xhr.open('GET', second);
+                xhr.send();
+            }
+        };
+        xhr.onloadend = () => console.log('complete', xhr.responseText);
+        xhr.open('GET', first);
+        xhr.send();
+    "#);
+    assert_eq!(out, ["state 1", "loadstart 1 true", "state 2", "state 1", "loadstart 1 true",
+                     "state 2", "state 3", "state 4", "complete second"]);
+}
+
+#[test]
 fn xhr_validates_methods_and_headers_before_sending() {
     let (mut env, mut host) = setup("<body></body>");
     let out = run(&mut env, &mut host, r#"

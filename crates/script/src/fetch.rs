@@ -506,21 +506,23 @@ enum HeaderGuard {
 
 impl HeadersData {
     fn sorted(&mut self) -> &[(String, String)] {
-        self.sorted.get_or_insert_with(|| {
-            let mut fields = self.list.clone();
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut combined: Vec<(String, String)> = Vec::new();
-            for (name, value) in fields {
-                if let Some((_, previous)) = combined.last_mut().filter(|(key, _)| *key == name && name != "set-cookie") {
-                    previous.push_str(", ");
-                    previous.push_str(&value);
-                } else {
-                    combined.push((name, value));
-                }
-            }
-            combined
-        })
+        self.sorted.get_or_insert_with(|| combined_headers(&self.list))
     }
+}
+
+fn combined_headers(fields: &[(String, String)]) -> Vec<(String, String)> {
+    let mut fields = fields.to_vec();
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut combined: Vec<(String, String)> = Vec::new();
+    for (name, value) in fields {
+        if let Some((_, previous)) = combined.last_mut().filter(|(key, _)| *key == name && name != "set-cookie") {
+            previous.push_str(", ");
+            previous.push_str(&value);
+        } else {
+            combined.push((name, value));
+        }
+    }
+    combined
 }
 
 fn headers_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
@@ -1492,7 +1494,7 @@ pub(crate) enum FetchSink {
     /// `fetch()`: settle the promise (resolve, reject functions; rooted).
     Promise(Value, Value, String),
     /// Asynchronous `XMLHttpRequest` (rooted).
-    Xhr(ObjectId),
+    Xhr(ObjectId, u64),
 }
 
 /// Owned bytes/metadata only: no Value or heap identity crosses worker realms.
@@ -1573,36 +1575,35 @@ fn build_request(url: &str, method: &str, headers: &[(String, String)], body: Op
     Ok(req.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin))
 }
 
-/// Start a request on a background thread when the environment can (http
-/// URLs); the caller polls the receiver. `None`: perform it synchronously.
-fn start_background(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>> {
-    if url.starts_with("blob:") {
-        return None;
-    }
-    let req = build_request(url, method, headers, (!body.is_empty()).then_some(body)).ok()?;
-    if !req.url.is_http() {
-        return None;
-    }
-    with_env(|env| env.fetch_background(req))
-}
-
 /// Deliver finished background requests (called from the timer loop).
 /// Returns whether any completed.
 pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
-    let ready: Vec<(FetchSink, Result<FetchReply, String>)> = {
+    let ready: Vec<(FetchSink, Result<FetchReply, String>, bool)> = {
         let st = state();
         let mut st = st.borrow_mut();
+        let now = st.last_tick;
         let mut out = Vec::new();
         let mut i = 0;
         while i < st.pending_fetches.len() {
+            let timed_out = match &st.pending_fetches[i].sink {
+                FetchSink::Xhr(o, generation) => realm.host_data::<XhrData>(*o).is_some_and(|xhr| {
+                    xhr.generation == *generation && xhr.timeout != 0 && now >= xhr.sent_at + xhr.timeout as f64
+                }),
+                _ => false,
+            };
+            if timed_out {
+                let p = st.pending_fetches.remove(i);
+                out.push((p.sink, Err("request timed out".into()), true));
+                continue;
+            }
             match st.pending_fetches[i].rx.try_recv() {
                 Ok(r) => {
                     let p = st.pending_fetches.remove(i);
-                    out.push((p.sink, r));
+                    out.push((p.sink, r, false));
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     let p = st.pending_fetches.remove(i);
-                    out.push((p.sink, Err("network error".into())));
+                    out.push((p.sink, Err("network error".into()), false));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
             }
@@ -1610,7 +1611,7 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
         out
     };
     let any = !ready.is_empty();
-    for (sink, r) in ready {
+    for (sink, r, timed_out) in ready {
         match sink {
             FetchSink::Promise(resolve, reject, _url) => {
                 match r {
@@ -1626,11 +1627,8 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                 crate::host::unroot_value(realm, &resolve);
                 crate::host::unroot_value(realm, &reject);
             }
-            FetchSink::Xhr(o) => {
-                if realm.host_data::<XhrData>(o).map(|d| d.sent).unwrap_or(false) {
-                    xhr_store_result(realm, o, r.map(|reply| reply.response));
-                    xhr_finish_events(realm, o);
-                }
+            FetchSink::Xhr(o, generation) => {
+                xhr_complete(realm, o, generation, r.map(|reply| reply.response), if timed_out { "timeout" } else { "error" });
                 crate::host::unroot_value(realm, &Value::Object(o));
             }
         }
@@ -2536,7 +2534,11 @@ pub(crate) struct XhrData {
     pub response_url: String,
     pub ready_state: u8,
     pub sent: bool,
-    pub aborted: bool,
+    generation: u64,
+    sent_at: f64,
+    timeout: u32,
+    with_credentials: bool,
+    response_type: String,
 }
 
 fn xhr_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
@@ -2547,6 +2549,9 @@ fn xhr_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
 }
 
 fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    if realm.new_target().is_undefined() {
+        return realm.type_error("XMLHttpRequest requires new");
+    }
     let p = realm.proto_from_new_target(proto("XMLHttpRequest"));
     let o = realm.new_object_with_proto(Some(p));
     realm.set_host_data(
@@ -2563,14 +2568,15 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             response_url: String::new(),
             ready_state: 0,
             sent: false,
-            aborted: false,
+            generation: 0,
+            sent_at: 0.0,
+            timeout: 0,
+            with_credentials: false,
+            response_type: String::new(),
         }),
     );
     realm.set_class_name(o, "XMLHttpRequest");
-    realm.define_property(o, "responseType", Value::str(""), ALL);
-    realm.define_property(o, "timeout", Value::Number(0.0), ALL);
-    realm.define_property(o, "withCredentials", Value::Bool(false), ALL);
-    let upload = realm.new_object_with_proto(Some(proto("EventTarget")));
+    let upload = realm.new_object_with_proto(Some(proto("XMLHttpRequestUpload")));
     realm.define_property(o, "upload", Value::Object(upload), HIDDEN);
     Ok(Value::Object(o))
 }
@@ -2597,9 +2603,6 @@ fn forbidden_method(method: &str) -> bool {
 fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
     if args.len() < 2 { return Err(realm.throw_type_error("open requires a method and URL")); }
-    if get_hidden(realm, o, "__responseDocument").is_object() {
-        set_hidden(realm, o, "__responseDocument", Value::Undefined);
-    }
     let method = byte_string(realm, args, 0)?;
     let url = arg_str(realm, args, 1)?;
     if !rabbithole_net::mime::is_http_token(&method) {
@@ -2614,17 +2617,27 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         None => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL '{url}'"))),
     };
     let is_async = args.get(2).map(|v| realm.to_boolean(v)).unwrap_or(true);
-    {
+    let window = state().borrow().worker_info.is_none();
+    let changed = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
+        if !is_async && window && (d.timeout != 0 || !d.response_type.is_empty()) {
+            return Err(crate::misc::dom_exception(realm, "InvalidAccessError", "Synchronous XMLHttpRequest cannot set a timeout or response type in a window"));
+        }
+        let changed = d.ready_state != 1;
+        d.generation = d.generation.wrapping_add(1);
         d.method = method;
         d.url = url;
         d.is_async = is_async;
         d.headers.clear();
         d.sent = false;
-        d.aborted = false;
         d.ready_state = 1;
+        changed
+    };
+    xhr_forget_pending(realm, o);
+    xhr_clear_response(realm, o);
+    if changed {
+        fire_xhr_event(realm, o, "readystatechange");
     }
-    fire_xhr_event(realm, o, "readystatechange");
     Ok(Value::Undefined)
 }
 
@@ -2656,127 +2669,230 @@ fn fire_xhr_event(realm: &mut Realm, o: ObjectId, ty: &str) {
     crate::events::dispatch(realm, TargetKey::Object(o), ty, crate::EventInit::simple(false, false), true);
 }
 
-/// Perform the request now and fill the response fields.
-fn xhr_perform(realm: &mut Realm, o: ObjectId) {
-    let (url, method, headers, body) = {
-        let d = realm.host_data::<XhrData>(o).unwrap();
-        (d.url.clone(), d.method.clone(), d.headers.clone(), d.body.clone())
+fn fire_xhr_progress(realm: &mut Realm, target: ObjectId, ty: &str, loaded: usize, total: Option<u64>) {
+    let event = crate::events::create_event(realm, "ProgressEvent", ty, &crate::EventInit::simple(false, false), true);
+    realm.define_property(event, "lengthComputable", Value::Bool(total.is_some()), ACC);
+    realm.define_property(event, "loaded", Value::Number(loaded as f64), ACC);
+    realm.define_property(event, "total", Value::Number(total.unwrap_or(0) as f64), ACC);
+    crate::events::dispatch_object(realm, TargetKey::Object(target), event, None);
+}
+
+fn xhr_generation(realm: &Realm, o: ObjectId, generation: u64) -> bool {
+    realm.host_data::<XhrData>(o).is_some_and(|xhr| xhr.generation == generation)
+}
+
+fn xhr_forget_pending(realm: &mut Realm, o: ObjectId) {
+    let removed = {
+        let st = state();
+        let mut st = st.borrow_mut();
+        let before = st.pending_fetches.len();
+        st.pending_fetches.retain(|pending| !matches!(&pending.sink, FetchSink::Xhr(id, _) if *id == o));
+        before - st.pending_fetches.len()
     };
-    let r = do_fetch(&url, &method, &headers, &body);
-    xhr_store_result(realm, o, r);
-}
-
-/// Fill the response fields of XHR `o` from a finished request.
-fn xhr_store_result(realm: &mut Realm, o: ObjectId, r: Result<rabbithole_net::Response, String>) {
-    match r {
-        Ok(resp) => {
-            let d = realm.host_data_mut::<XhrData>(o).unwrap();
-            d.status = resp.status;
-            d.status_text = status_text(resp.status).to_string();
-            d.response_headers = resp.headers;
-            d.response_url = resp.url.to_string();
-            d.body = resp.body;
-            d.ready_state = 4;
-        }
-        Err(_) => {
-            let d = realm.host_data_mut::<XhrData>(o).unwrap();
-            d.status = 0;
-            d.body = Vec::new();
-            d.ready_state = 4;
-            d.aborted = true;
-        }
+    for _ in 0..removed {
+        crate::host::unroot_value(realm, &Value::Object(o));
     }
 }
 
-fn xhr_finish_events(realm: &mut Realm, o: ObjectId) {
-    let failed = realm.host_data::<XhrData>(o).map(|d| d.aborted).unwrap_or(true);
+fn xhr_clear_response(realm: &mut Realm, o: ObjectId) {
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    xhr.status = 0;
+    xhr.status_text.clear();
+    xhr.response_headers.clear();
+    xhr.response_url.clear();
+    xhr.body.clear();
+    set_hidden(realm, o, "__responseDocument", Value::Undefined);
+    set_hidden(realm, o, "__xhrResponse", Value::Undefined);
+}
+
+fn xhr_end(realm: &mut Realm, o: ObjectId, generation: u64, event: &str, loaded: usize, total: Option<u64>) {
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    xhr.ready_state = 4;
+    xhr.sent = false;
     fire_xhr_event(realm, o, "readystatechange");
-    if failed {
-        fire_xhr_event(realm, o, "error");
-    } else {
-        fire_xhr_event(realm, o, "load");
+    if xhr_generation(realm, o, generation) {
+        fire_xhr_progress(realm, o, event, loaded, total);
     }
-    fire_xhr_event(realm, o, "loadend");
+    if xhr_generation(realm, o, generation) {
+        fire_xhr_progress(realm, o, "loadend", loaded, total);
+    }
 }
 
-/// Job: deliver the result of an asynchronous XHR.
-fn xhr_deliver(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    let caps = native_captures(realm);
-    if let Some(V::Object(o)) = caps.first().map(Value::v) {
-        let o = o;
-        if realm.host_data::<XhrData>(o).map(|d| d.sent).unwrap_or(false) {
-            fire_xhr_event(realm, o, "loadstart");
-            let (url, method, headers, body) = {
-                let d = realm.host_data::<XhrData>(o).unwrap();
-                (d.url.clone(), d.method.clone(), d.headers.clone(), d.body.clone())
-            };
-            if let Some(rx) = start_background(&url, &method, &headers, &body) {
-                crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx: FetchReceiver::Network(rx), sink: FetchSink::Xhr(o), promise: None, cancellation: None });
-                return Ok(Value::Undefined);
-            }
-            xhr_perform(realm, o);
-            xhr_finish_events(realm, o);
+fn xhr_complete(realm: &mut Realm, o: ObjectId, generation: u64, result: Result<rabbithole_net::Response, String>, failure: &str) {
+    if !xhr_generation(realm, o, generation) || !realm.host_data::<XhrData>(o).unwrap().sent {
+        return;
+    }
+    let Ok(mut response) = result else {
+        xhr_clear_response(realm, o);
+        xhr_end(realm, o, generation, failure, 0, None);
+        return;
+    };
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    let is_async = xhr.is_async;
+    let total = response.header("content-length").and_then(|length| length.parse::<u64>().ok()).filter(|length| *length != 0);
+    xhr.status = response.status;
+    xhr.status_text = status_text(response.status).to_string();
+    response.url.fragment = None;
+    xhr.response_url = response.url.to_string();
+    response.headers.retain(|(name, _)| !is_response_cookie(name));
+    xhr.response_headers = response.headers;
+    if xhr.method == "HEAD" {
+        response.body.clear();
+    }
+    if is_async {
+        xhr.ready_state = 2;
+        fire_xhr_event(realm, o, "readystatechange");
+        if !xhr_generation(realm, o, generation) {
+            return;
         }
+    }
+    let loaded = response.body.len();
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    xhr.body = response.body;
+    if is_async && loaded != 0 {
+        xhr.ready_state = 3;
+        fire_xhr_event(realm, o, "readystatechange");
+        if !xhr_generation(realm, o, generation) {
+            return;
+        }
+        fire_xhr_progress(realm, o, "progress", loaded, total);
+        if !xhr_generation(realm, o, generation) {
+            return;
+        }
+    }
+    xhr_end(realm, o, generation, "load", loaded, total);
+}
+
+fn xhr_request(realm: &Realm, o: ObjectId, body: Option<&[u8]>) -> Result<Request, String> {
+    let xhr = realm.host_data::<XhrData>(o).unwrap();
+    let mut request = build_request(&xhr.url, &xhr.method, &xhr.headers, body)?;
+    if xhr.with_credentials {
+        request.credentials = rabbithole_net::CredentialsMode::Include;
+    }
+    Ok(request)
+}
+
+fn xhr_perform(request: Request) -> Result<rabbithole_net::Response, String> {
+    if request.url.scheme == "blob" {
+        return blob_url_response(&request.url.to_string()).ok_or_else(|| "Unknown blob URL".into());
+    }
+    with_env(|env| env.fetch(request))
+}
+
+struct XhrFallback {
+    request: Result<Request, String>,
+    generation: u64,
+}
+
+fn xhr_deliver(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    let Some(task) = native_data::<XhrFallback>(realm) else { return Ok(Value::Undefined) };
+    let Some(target) = native_captures(realm).first().and_then(Value::as_object) else { return Ok(Value::Undefined) };
+    if xhr_generation(realm, target, task.generation) {
+        let response = task.request.clone().and_then(xhr_perform);
+        xhr_complete(realm, target, task.generation, response, "error");
     }
     Ok(Value::Undefined)
 }
 
 fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
-    let (body, ct) = body_bytes_from_value(realm, &arg(args, 0))?;
-    let is_async = {
+    let value = arg(args, 0);
+    let (mut body, mut ct) = if value.is_nullish() {
+        (None, None)
+    } else {
+        let (bytes, ct) = body_bytes_from_value(realm, &value)?;
+        (Some(bytes), ct)
+    };
+    let started = with_env(|env| env.now_ms());
+    let (is_async, generation) = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
         if d.ready_state != 1 || d.sent {
             return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The object's state must be OPENED."));
         }
-        d.body = body;
+        if matches!(d.method.as_str(), "GET" | "HEAD") {
+            body = None;
+            ct = None;
+        }
         if let Some(ct) = ct {
-            if !d.headers.iter().any(|(k, _)| k == "content-type") && !d.body.is_empty() {
+            if !d.headers.iter().any(|(k, _)| k == "content-type") {
                 d.headers.push(("content-type".into(), ct));
             }
         }
         d.sent = true;
-        d.is_async
+        d.sent_at = started;
+        (d.is_async, d.generation)
     };
+    let request = xhr_request(realm, o, body.as_deref());
     if is_async {
-        let f = realm.new_native_function_full("xhrDeliver", 0, xhr_deliver, None, vec![Value::Object(o)], false);
-        realm.enqueue_callback(Value::Object(f), Value::Undefined, Vec::new());
-    } else {
-        xhr_perform(realm, o);
-        xhr_finish_events(realm, o);
+        fire_xhr_progress(realm, o, "loadstart", 0, None);
+        if !xhr_generation(realm, o, generation) {
+            return Ok(Value::Undefined);
+        }
+        if let Ok(request) = &request {
+            if let Some(rx) = with_env(|env| env.fetch_background(request.clone())) {
+                crate::host::root_value(realm, &Value::Object(o));
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx: FetchReceiver::Network(rx), sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None });
+                return Ok(Value::Undefined);
+            }
+        }
+        let task = std::rc::Rc::new(XhrFallback { request, generation });
+        let callback = realm.new_native_function_full("xhrDeliver", 0, xhr_deliver, Some(task), vec![Value::Object(o)], false);
+        crate::window::add_timer(realm, Value::Object(callback), 0.0, Vec::new(), false);
+        return Ok(Value::Undefined);
+    }
+    let response = request.and_then(xhr_perform);
+    let failed = response.is_err();
+    xhr_complete(realm, o, generation, response, "error");
+    if failed {
+        return Err(crate::misc::dom_exception(realm, "NetworkError", "XMLHttpRequest did not receive a response"));
     }
     Ok(Value::Undefined)
 }
 
 fn xhr_abort(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
-    {
+    let (active, generation, was_done) = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
-        d.aborted = true;
-        d.sent = false;
-        d.ready_state = 0;
+        let active = d.sent && matches!(d.ready_state, 1..=3);
+        let done = d.ready_state == 4;
+        if active || done {
+            d.generation = d.generation.wrapping_add(1);
+        }
+        (active, d.generation, done)
+    };
+    xhr_forget_pending(realm, o);
+    if active || was_done {
+        xhr_clear_response(realm, o);
     }
-    fire_xhr_event(realm, o, "abort");
+    if active {
+        xhr_end(realm, o, generation, "abort", 0, None);
+    }
+    if (active || was_done) && xhr_generation(realm, o, generation) {
+        realm.host_data_mut::<XhrData>(o).unwrap().ready_state = 0;
+    }
     Ok(Value::Undefined)
 }
 
 fn xhr_get_response_header(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
-    let k = arg_str(realm, args, 0)?.to_ascii_lowercase();
+    let k = byte_string(realm, args, 0)?.to_ascii_lowercase();
     let vals: Vec<String> = realm.host_data::<XhrData>(o).unwrap().response_headers.iter().filter(|(kk, _)| *kk == k).map(|(_, v)| v.clone()).collect();
     Ok(if vals.is_empty() { Value::Null } else { Value::str(&vals.join(", ")) })
 }
 
 fn xhr_get_all_response_headers(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
-    let s: String = realm.host_data::<XhrData>(o).unwrap().response_headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let list = &realm.host_data::<XhrData>(o).unwrap().response_headers;
+    let s: String = combined_headers(list).into_iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     Ok(Value::str(&s))
 }
 
 fn xhr_override_mime(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
     let mime = arg_str(realm, args, 0)?;
+    if realm.host_data::<XhrData>(o).unwrap().ready_state >= 3 {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The response body is already loading"));
+    }
     set_hidden(realm, o, "__overrideMime", Value::str(&mime));
     Ok(Value::Undefined)
 }
@@ -2797,7 +2913,7 @@ fn xhr_document(realm: &mut Realm, this: &Value, html_allowed: bool) -> JsResult
     let (done, body, content_type, url) = {
         let d = realm.host_data::<XhrData>(o).unwrap();
         let ct = d.response_headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
-        (d.ready_state == 4, d.body.clone(), ct, d.response_url.clone())
+        (d.ready_state == 4 && d.status != 0, d.body.clone(), ct, d.response_url.clone())
     };
     if !done {
         return Ok(Value::Null);
@@ -2840,25 +2956,100 @@ xhr_getter!(xhr_ready_state, |d: &XhrData| Value::Number(d.ready_state as f64));
 xhr_getter!(xhr_status, |d: &XhrData| Value::Number(d.status as f64));
 xhr_getter!(xhr_status_text, |d: &XhrData| Value::str(&d.status_text));
 xhr_getter!(xhr_response_url, |d: &XhrData| Value::str(&d.response_url));
-xhr_getter!(xhr_response_text, |d: &XhrData| Value::str(&String::from_utf8_lossy(&d.body)));
+xhr_getter!(xhr_timeout, |d: &XhrData| Value::Number(d.timeout as f64));
+xhr_getter!(xhr_with_credentials, |d: &XhrData| Value::Bool(d.with_credentials));
+xhr_getter!(xhr_response_type, |d: &XhrData| Value::str(&d.response_type));
+
+fn xhr_set_timeout(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let o = xhr_of(realm, &this)?;
+    let timeout = realm.to_uint32(arg(args, 0))?;
+    let window = state().borrow().worker_info.is_none();
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    if window && !xhr.is_async {
+        return Err(crate::misc::dom_exception(realm, "InvalidAccessError", "Synchronous XMLHttpRequest cannot set a timeout in a window"));
+    }
+    xhr.timeout = timeout;
+    Ok(Value::Undefined)
+}
+
+fn xhr_set_with_credentials(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let o = xhr_of(realm, &this)?;
+    let value = realm.to_boolean(&arg(args, 0));
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    if xhr.ready_state > 1 || xhr.sent {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "withCredentials requires an unsent XMLHttpRequest"));
+    }
+    xhr.with_credentials = value;
+    Ok(Value::Undefined)
+}
+
+fn xhr_set_response_type(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let o = xhr_of(realm, &this)?;
+    let response_type = arg_str(realm, args, 0)?;
+    let window = state().borrow().worker_info.is_none();
+    if !matches!(response_type.as_str(), "" | "text" | "arraybuffer" | "blob" | "document" | "json")
+        || (!window && response_type == "document")
+    {
+        return Ok(Value::Undefined);
+    }
+    let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
+    if xhr.ready_state >= 3 {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The response body is already loading"));
+    }
+    if window && !xhr.is_async {
+        return Err(crate::misc::dom_exception(realm, "InvalidAccessError", "Synchronous XMLHttpRequest cannot set a response type in a window"));
+    }
+    xhr.response_type = response_type;
+    Ok(Value::Undefined)
+}
+
+fn xhr_response_text(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let o = xhr_of(realm, &this)?;
+    let xhr = realm.host_data::<XhrData>(o).unwrap();
+    if !matches!(xhr.response_type.as_str(), "" | "text") {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "responseText requires a text response"));
+    }
+    if xhr.ready_state < 3 {
+        return Ok(Value::str(""));
+    }
+    let override_mime = get_hidden(realm, o, "__overrideMime");
+    let mime = match override_mime.v() {
+        V::String(mime) => mime.to_rust_string(),
+        _ => xhr.response_headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default(),
+    };
+    let (_, charset) = rabbithole_net::parse_content_type(&mime);
+    Ok(Value::str(&rabbithole_net::decode_text(&xhr.body, charset.as_deref())))
+}
 
 fn xhr_response(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
-    let rt = realm.get_str(this.clone(), "responseType")?;
-    let rt = realm.to_rust_string(rt)?;
-    let body = realm.host_data::<XhrData>(o).unwrap().body.clone();
-    match rt.as_str() {
+    let xhr = realm.host_data::<XhrData>(o).unwrap();
+    let rt = xhr.response_type.clone();
+    if matches!(rt.as_str(), "" | "text") {
+        return xhr_response_text(realm, this, &[]);
+    }
+    if xhr.ready_state != 4 || xhr.status == 0 {
+        return Ok(Value::Null);
+    }
+    let body = xhr.body.clone();
+    let cached = get_hidden(realm, o, "__xhrResponse");
+    if !cached.is_undefined() {
+        return Ok(cached);
+    }
+    let value = match rt.as_str() {
         "json" => {
             let s = String::from_utf8_lossy(&body).into_owned();
             let json = realm.get_str(Value::Object(realm.global()), "JSON")?;
             let parse = realm.get_str(json.clone(), "parse")?;
-            Ok(realm.call(parse, json, &[Value::str(&s)]).unwrap_or(Value::Null))
+            realm.call(parse, json, &[Value::str(&s)]).unwrap_or(Value::Null)
         }
-        "arraybuffer" => Ok(make_array_buffer(realm, body)),
-        "blob" => Ok(make_blob(realm, body, "")),
-        "document" => xhr_document(realm, &this, true),
-        _ => Ok(Value::str(&String::from_utf8_lossy(&body))),
-    }
+        "arraybuffer" => make_array_buffer(realm, body),
+        "blob" => make_blob(realm, body, ""),
+        "document" => xhr_document(realm, &this, true)?,
+        _ => Value::Null,
+    };
+    set_hidden(realm, o, "__xhrResponse", value.clone());
+    Ok(value)
 }
 
 fn xhr_response_xml(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -2995,6 +3186,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(xhr, "responseText", Some(xhr_response_text), None, ACC);
     realm.define_accessor(xhr, "response", Some(xhr_response), None, ACC);
     realm.define_accessor(xhr, "responseXML", Some(xhr_response_xml), None, ACC);
+    realm.define_accessor(xhr, "timeout", Some(xhr_timeout), Some(xhr_set_timeout), ACC);
+    realm.define_accessor(xhr, "withCredentials", Some(xhr_with_credentials), Some(xhr_set_with_credentials), ACC);
+    realm.define_accessor(xhr, "responseType", Some(xhr_response_type), Some(xhr_set_response_type), ACC);
     for (k, v) in [("UNSENT", 0.0), ("OPENED", 1.0), ("HEADERS_RECEIVED", 2.0), ("LOADING", 3.0), ("DONE", 4.0)] {
         realm.define_property(xhr, k, Value::Number(v), 0);
     }
