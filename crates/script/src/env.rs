@@ -291,6 +291,16 @@ pub trait HostEnv {
     fn frame_computed_style(&mut self, _id: u64, _node: NodeId) -> Option<Rc<ComputedStyle>> {
         None
     }
+    /// Computed custom property of a node or pseudo-element in a same-origin frame.
+    fn frame_computed_custom_property(
+        &mut self,
+        _id: u64,
+        _node: NodeId,
+        _pseudo: Option<rabbithole_css::PseudoElement>,
+        _name: &str,
+    ) -> Option<Vec<rabbithole_css::Token>> {
+        None
+    }
     /// Viewport of a same-origin frame, in CSS pixels.
     fn frame_viewport(&mut self, _id: u64) -> Option<(f32, f32)> { None }
     /// As used_grid_tracks, in the identified same-origin document.

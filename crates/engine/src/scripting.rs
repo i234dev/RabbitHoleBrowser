@@ -280,6 +280,19 @@ impl EngineEnv<'_> {
         self.engine.flush_layout(child);
         read(child)
     }
+
+    fn custom_property(
+        page: &Page,
+        node: NodeId,
+        pseudo: Option<rabbithole_css::PseudoElement>,
+        name: &str,
+    ) -> Option<Vec<rabbithole_css::Token>> {
+        let style = page.incr.style_engine()?;
+        match pseudo {
+            Some(pseudo) => style.pseudo_custom_property(node, pseudo, name),
+            None => style.custom_property(node, name),
+        }
+    }
 }
 
 impl HostEnv for EngineEnv<'_> {
@@ -467,11 +480,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn computed_custom_property(&mut self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         self.engine.flush_style(self.page);
-        let style = self.page.incr.style_engine()?;
-        match pseudo {
-            Some(pseudo) => style.pseudo_custom_property(node, pseudo, name),
-            None => style.custom_property(node, name),
-        }
+        Self::custom_property(self.page, node, pseudo, name)
     }
     fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::PseudoElement::*;
@@ -886,6 +895,15 @@ impl HostEnv for EngineEnv<'_> {
             return self.engine.computed_style_now(child, node);
         }
         child.styles.get(node).cloned().or_else(|| self.engine.unrendered_style(child, node))
+    }
+    fn frame_computed_custom_property(
+        &mut self,
+        id: u64,
+        node: NodeId,
+        pseudo: Option<rabbithole_css::PseudoElement>,
+        name: &str,
+    ) -> Option<Vec<rabbithole_css::Token>> {
+        self.with_frame_layout(Some(id), |page| Self::custom_property(page, node, pseudo, name))
     }
     fn frame_viewport(&mut self, id: u64) -> Option<(f32, f32)> {
         self.ensure_layout();
