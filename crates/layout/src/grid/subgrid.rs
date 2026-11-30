@@ -579,7 +579,10 @@ pub(super) fn empty_edge_contributions(b:&LayoutBox,rows:bool,_gap:f32,items:&mu
     let count = axis.sizes.len();
     let empty = items.is_empty();
     let mut placeholder = |start, end, size: f32| {
-        if size > 0.0 {
+        if size > 0.0 && !items.iter().any(|item| {
+            item.start == start && item.end == end
+                && item.minimum >= size && item.min >= size && item.max >= size
+        }) {
             items.push(Contribution { start, end, min: size, max: size, auto_min: false, minimum: size, baseline: None });
         }
     };
