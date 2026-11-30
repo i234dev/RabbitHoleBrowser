@@ -1363,6 +1363,39 @@ fn indexeddb_upgrade_waits_for_the_connection_to_close() {
 }
 
 #[test]
+fn indexeddb_abort_restores_renamed_handles_without_reusing_deleted_wrappers() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const open = indexedDB.open('rename', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('books').createIndex('by_title', 'title');
+        open.onsuccess = () => {
+          open.result.close();
+          const upgrade = indexedDB.open('rename', 2);
+          upgrade.onupgradeneeded = () => {
+            const db = upgrade.result, tx = upgrade.transaction;
+            const oldStore = tx.objectStore('books'), oldIndex = oldStore.index('by_title');
+            oldStore.name = 'archive';
+            oldIndex.name = 'by_subject';
+            const newStore = db.createObjectStore('books');
+            console.log('before', tx.objectStore('archive') === oldStore,
+              oldStore.index('by_subject') === oldIndex, newStore !== oldStore);
+            tx.abort();
+            console.log('after', oldStore.name, oldIndex.name, Array.from(db.objectStoreNames).join(','));
+            try { newStore.get(1); } catch (error) { console.log('new', error.name); }
+            try { oldIndex.get(1); } catch (error) { console.log('restored', error.name); }
+          };
+          upgrade.onerror = () => {};
+        };
+        "#,
+    );
+    assert_eq!(out, [
+        "before true true true", "after books by_title books",
+        "new InvalidStateError", "restored TransactionInactiveError",
+    ]);
+}
+
+#[test]
 fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
     let out = logs_of(
         "<html><body></body></html>",
