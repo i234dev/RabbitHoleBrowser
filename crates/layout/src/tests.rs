@@ -1862,6 +1862,31 @@ fn collapse_clips_rowspans_after_sizing_their_contents() {
 }
 
 #[test]
+fn intrinsic_colspan_growth_prefers_auto_columns_before_projection() {
+    let markup = "<table><col><col class=middle><col>\
+                  <tr><td class=first></td><td><i></i></td><td class=last></td></tr>\
+                  <tr><td colspan=3><div></div></td></tr></table>";
+    for (visibility, table_width, middle_width, span_width) in [
+        ("visible", 216.0, 84.0, 210.0),
+        ("collapse", 129.0, 0.0, 123.0),
+    ] {
+        let fx = Fixture::new(markup, &format!(
+            "body {{ margin: 0 }} table {{ border-spacing: 3px }} td {{ padding: 0 }} \
+             .first {{ width: 50px }} .last {{ width: 70px }} .middle {{ visibility: {visibility} }} \
+             div {{ width: 210px; height: 10px }} i {{ display: block; width: 30px; height: 10px }}"
+        ));
+        let tree = fx.layout();
+        let cells = fx.find(&tree, "td");
+        assert_eq!(fx.find(&tree, "table")[0].rect.w, table_width);
+        assert_eq!(cells[0].rect.w, 50.0);
+        assert_eq!(cells[1].rect.w, middle_width);
+        assert_eq!(cells[2].rect.w, 70.0);
+        assert_eq!(cells[3].rect.w, span_width);
+        assert_eq!(fx.find(&tree, "div")[0].rect.w, 210.0);
+    }
+}
+
+#[test]
 fn collapsed_column_groups_keep_auto_and_fixed_track_sizing() {
     let markup = "<table><colgroup class=group><col class=first><col class=second></colgroup>\
                   <colgroup><col class=last></colgroup><tr><td></td><td></td><td></td></tr></table>";

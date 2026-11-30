@@ -17,6 +17,7 @@ use crate::intrinsic::extras_px;
 use crate::tree::{BoxKind, Flow, Formatting, LayoutBox, TableColumnBackground, TablePaint};
 use rabbithole_gfx::{Color, Rect};
 use rabbithole_style::{BorderStyle, BoxSizing, ComputedStyle, Display, Edges, Length, Position, VerticalAlign};
+use std::ops::Range;
 use std::rc::Rc;
 
 pub(crate) fn is_row_group(b: &LayoutBox) -> bool {
@@ -570,6 +571,28 @@ impl<'a> Layouter<'a> {
         }
     }
 
+    /// A spanning cell grows the columns it covers by the same width
+    /// priorities as the table. In particular, auto columns take excess
+    /// before columns with a declared width grow past that width.
+    fn apply_mixed_colspan_widths(cols: &mut Columns, range: Range<usize>, min: f32, max: f32) {
+        for c in range.clone() {
+            cols.max[c] = cols.fixed[c].unwrap_or(cols.max[c]).max(cols.min[c]);
+        }
+        if min > cols.min[range.clone()].iter().sum::<f32>() {
+            let fitted = Self::distribute(cols, range.clone(), min);
+            for (c, fitted) in range.clone().zip(fitted) {
+                cols.min[c] = cols.min[c].max(fitted);
+                cols.max[c] = cols.max[c].max(cols.min[c]);
+            }
+        }
+        if max > cols.max[range.clone()].iter().sum::<f32>() {
+            let fitted = Self::distribute(cols, range.clone(), max);
+            for (c, fitted) in range.zip(fitted) {
+                cols.max[c] = cols.max[c].max(fitted);
+            }
+        }
+    }
+
     /// Per-column min/max widths (cell border boxes).
     fn column_constraints(&mut self, table: &mut LayoutBox, g: &Grid) -> Columns {
         let n = g.ncols;
@@ -630,6 +653,13 @@ impl<'a> Layouter<'a> {
                 }
             } else {
                 let gaps = (info.colspan - 1) as f32 * hs;
+                let range = s..e;
+                let fixed = |c: usize| cols.fixed[c].is_some() && cols.pct[c].is_none();
+                let auto = |c: usize| cols.fixed[c].is_none() && cols.pct[c].is_none();
+                if !table.style.border_collapse && range.clone().any(fixed) && range.clone().any(auto) {
+                    Self::apply_mixed_colspan_widths(&mut cols, range, cmin - gaps, cmax - gaps);
+                    continue;
+                }
                 let sum_min: f32 = cols.min[s..e].iter().sum::<f32>() + gaps;
                 let sum_max: f32 = cols.max[s..e].iter().sum::<f32>() + gaps;
                 let weights: Vec<f32> = cols.max[s..e].to_vec();
@@ -692,37 +722,41 @@ impl<'a> Layouter<'a> {
     }
 
     /// Distribute the available column width `w` (excluding spacing).
-    fn distribute(cols: &Columns, w: f32) -> Vec<f32> {
-        let n = cols.min.len();
-        let sum_min: f32 = cols.min.iter().sum();
+    fn distribute(cols: &Columns, range: Range<usize>, w: f32) -> Vec<f32> {
+        let min = &cols.min[range.clone()];
+        let max = &cols.max[range.clone()];
+        let fixed_widths = &cols.fixed[range.clone()];
+        let pct = &cols.pct[range];
+        let n = min.len();
+        let sum_min: f32 = min.iter().sum();
         if n == 0 {
             return Vec::new();
         }
         if w <= sum_min {
-            return cols.min.clone();
+            return min.to_vec();
         }
-        let mut out = cols.min.clone();
+        let mut out = min.to_vec();
         // Percentage columns first.
         let mut remaining = w - sum_min;
         let mut pct_total = 0.0;
         for c in 0..n {
-            if let Some(p) = cols.pct[c] {
+            if let Some(p) = pct[c] {
                 let p = p.min(100.0 - pct_total).max(0.0);
                 pct_total += p;
-                let want = (w * p / 100.0).max(cols.min[c]);
-                let add = (want - cols.min[c]).min(remaining).max(0.0);
+                let want = (w * p / 100.0).max(min[c]);
+                let add = (want - min[c]).min(remaining).max(0.0);
                 out[c] += add;
                 remaining -= add;
             }
         }
-        let fixed: Vec<usize> = (0..n).filter(|&c| cols.pct[c].is_none() && cols.fixed[c].is_some()).collect();
-        let auto: Vec<usize> = (0..n).filter(|&c| cols.pct[c].is_none() && cols.fixed[c].is_none()).collect();
+        let fixed: Vec<usize> = (0..n).filter(|&c| pct[c].is_none() && fixed_widths[c].is_some()).collect();
+        let auto: Vec<usize> = (0..n).filter(|&c| pct[c].is_none() && fixed_widths[c].is_none()).collect();
         // Grow fixed columns to their width, then auto columns to max.
         for set in [&fixed, &auto] {
             if remaining <= 0.0 {
                 break;
             }
-            let need: Vec<f32> = set.iter().map(|&c| (cols.max[c] - out[c]).max(0.0)).collect();
+            let need: Vec<f32> = set.iter().map(|&c| (max[c] - out[c]).max(0.0)).collect();
             let total: f32 = need.iter().sum();
             if total <= 0.0 {
                 continue;
@@ -792,7 +826,7 @@ impl<'a> Layouter<'a> {
             self.fixed_columns(table, grid, assignable)
         } else {
             let constraints = self.column_constraints(table, grid);
-            Self::distribute(&constraints, assignable)
+            Self::distribute(&constraints, 0..grid.ncols, assignable)
         }
     }
 
