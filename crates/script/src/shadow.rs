@@ -5,7 +5,6 @@
 //! The shadow trees themselves live in the DOM crate (`Document::
 //! attach_shadow`, flat-tree helpers) so style and layout render them.
 
-use crate::env::with_env;
 use crate::host::*;
 use crate::node::{self, ChildListChange};
 use rabbithole_dom::{valid_custom_element_name, CustomElementRegistry as RegistryBinding, Document, DocumentWeak, NodeId, ShadowInfo};
@@ -115,7 +114,7 @@ struct Registry {
 }
 
 thread_local! {
-    static SCOPED_REGISTRIES: RefCell<HashMap<u64, Weak<Registry>>> = RefCell::new(HashMap::new());
+    static SCOPED_REGISTRIES: RefCell<HashMap<u64, Weak<Registry>>> = RefCell::default();
 }
 
 impl Drop for Registry {
