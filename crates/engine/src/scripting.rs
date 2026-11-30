@@ -1006,7 +1006,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn frame_document_handle(&mut self, id: u64) -> Option<rabbithole_script::FrameDocument> {
         if self.engine.shared_frame_agents { return None; }
-        let page = self.scriptable_frame_page(id)?;
+        let page = if id == self.page.frame_id { &mut *self.page } else { self.scriptable_frame_page(id)? };
         if page.frame_document_handle.is_none() {
             page.frame_document_handle = rabbithole_script::FrameDocument::new(id, &mut page.doc);
         }

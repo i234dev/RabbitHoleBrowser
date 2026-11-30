@@ -12,21 +12,23 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-pub(crate) type FrameProxyCache = Rc<RefCell<HashMap<u64, CachedFrameProxy>>>;
+pub(crate) type BridgeObjectCache = Rc<RefCell<HashMap<u64, CachedBridgeObject>>>;
 
-pub(crate) struct CachedFrameProxy {
-    proxy: ObjectId,
-    lifetime: Weak<FrameProxyLifetime>,
+pub(crate) struct CachedBridgeObject {
+    object: ObjectId,
+    target: ObjectId,
+    marker: ObjectId,
+    lifetime: Weak<BridgeObjectLifetime>,
 }
 
-/// A private object on the Proxy's target owns this token. The cache and
-/// its entries do not root either the Proxy or its backing realm.
-struct FrameProxyLifetime {
+/// A private JS object owns this token. The cache and its entries have
+/// no strong edge to the wrapper, its realm, or a retained DOM arena.
+struct BridgeObjectLifetime {
     id: u64,
-    cache: Weak<RefCell<HashMap<u64, CachedFrameProxy>>>,
+    cache: Weak<RefCell<HashMap<u64, CachedBridgeObject>>>,
 }
 
-impl Drop for FrameProxyLifetime {
+impl Drop for BridgeObjectLifetime {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.upgrade() {
             let mut cache = cache.borrow_mut();
@@ -37,10 +39,38 @@ impl Drop for FrameProxyLifetime {
     }
 }
 
-pub(crate) fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
-    let proxy = state().borrow().frame_proxies.as_ref()?.borrow().get(&id)
-        .and_then(|entry| entry.lifetime.upgrade().map(|_| entry.proxy))?;
-    realm.heap.upgrade_weak(proxy)
+pub(crate) fn cached_bridge_object(realm: &mut Realm, cache: &BridgeObjectCache, key: &PropertyKey, id: u64) -> Option<Value> {
+    let (object, target, marker) = {
+        let cache = cache.borrow();
+        let entry = cache.get(&id)?;
+        entry.lifetime.upgrade()?;
+        (entry.object, entry.target, entry.marker)
+    };
+    // A GC sweep can recycle the object slot before collecting its marker.
+    let actual = realm.heap.try_get(target)?.props.get(key)?.value.as_object()?;
+    if actual != marker {
+        return None;
+    }
+    if object != target && !matches!(&realm.heap.try_get(object)?.kind, rabbithole_js::ObjectKind::Proxy { target: t, .. } if *t == target) {
+        return None;
+    }
+    realm.heap.upgrade_weak(object)
+}
+
+pub(crate) fn cache_bridge_object(realm: &mut Realm, cache: &BridgeObjectCache, key: PropertyKey, id: u64, object: ObjectId, target: ObjectId) {
+    let _root = realm.root_object(object);
+    let lifetime = Rc::new(BridgeObjectLifetime { id, cache: Rc::downgrade(cache) });
+    let marker = realm.new_object();
+    cache.borrow_mut().insert(id, CachedBridgeObject { object, target, marker, lifetime: Rc::downgrade(&lifetime) });
+    realm.set_host_data(marker, Box::new(lifetime));
+    realm.define_property(target, key, Value::Object(marker), 0);
+}
+
+fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
+    let st = state();
+    let st = st.borrow();
+    let key = PropertyKey::Symbol(st.frame_proxy_lifetime);
+    cached_bridge_object(realm, st.frame_proxies.as_ref()?, &key, id)
 }
 
 fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId) {
@@ -50,11 +80,7 @@ fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId) {
         let key = PropertyKey::Symbol(st.frame_proxy_lifetime);
         (st.frame_proxies.get_or_insert_with(Default::default).clone(), key)
     };
-    let lifetime = Rc::new(FrameProxyLifetime { id, cache: Rc::downgrade(&cache) });
-    let marker = realm.new_object();
-    cache.borrow_mut().insert(id, CachedFrameProxy { proxy, lifetime: Rc::downgrade(&lifetime) });
-    realm.set_host_data(marker, Box::new(lifetime));
-    realm.define_property(target, key, Value::Object(marker), 0);
+    cache_bridge_object(realm, &cache, key, id, proxy, target);
 }
 
 // A FrameId survives navigation, but transferred-port capabilities must not

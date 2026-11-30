@@ -156,7 +156,12 @@ impl LivePoint {
             let previous = &owner.location;
             previous.unregister();
             with_doc(from_doc, |doc| doc.remove_live_point(previous.slot));
-            owner.location = PointLocation::new(to_doc, slot, identity);
+            let mut location = PointLocation::new(to_doc, slot, identity);
+            if to_doc == 0 && owner.shared_id.is_some() {
+                location.frame_arena = crate::env::with_env(|env| env.frame_document_handle(env.frame_id()))
+                    .filter(|arena| arena.matches(&location.identity));
+            }
+            owner.location = location;
         }
         self.register();
     }
@@ -225,24 +230,42 @@ impl std::fmt::Debug for SharedRange {
 }
 
 impl SharedRange {
-    fn key(&self) -> Value { Value::str(&self.start.shared_id().to_string()) }
+    fn cache() -> (crate::frames::BridgeObjectCache, rabbithole_js::PropertyKey) {
+        let st = state();
+        let mut st = st.borrow_mut();
+        let key = rabbithole_js::PropertyKey::Symbol(st.shared_range_lifetime);
+        let cache = st.shared_ranges.get_or_insert_with(Default::default).clone();
+        (cache, key)
+    }
 
     pub(crate) fn export(realm: &mut Realm, range: Value) -> Option<Self> {
         let factory = state().borrow().factories.get("rangePoints")?.clone();
-        let handles = realm.call(factory,Value::Undefined,std::slice::from_ref(&range)).ok()?;
+        let _range = realm.root(range.clone());
+        let handles = realm.call(factory, Value::Undefined, std::slice::from_ref(&range)).ok()?;
         if !handles.is_object() { return None; }
-        let a = realm.get_str(handles.clone(),"0").ok()?;
-        let b = realm.get_str(handles,"1").ok()?;
+        let _handles = realm.root(handles.clone());
+        let a = realm.get_str(handles.clone(), "0").ok()?;
+        let b = realm.get_str(handles, "1").ok()?;
         let shared = Self {
             start: realm.host_data::<LivePoint>(a.as_object()?)?.clone(),
             end: realm.host_data::<LivePoint>(b.as_object()?)?.clone(),
         };
-        let factory = state().borrow().factories.get("sharedRange")?.clone();
-        realm.call(factory,Value::Undefined,&[shared.key(),range]).ok()?;
+        let id = shared.start.shared_id();
+        shared.end.shared_id();
+        let object = range.as_object()?;
+        let (cache, key) = Self::cache();
+        if crate::frames::cached_bridge_object(realm, &cache, &key, id).and_then(|v| v.as_object()) != Some(object) {
+            crate::frames::cache_bridge_object(realm, &cache, key, id, object, object);
+        }
         Some(shared)
     }
 
     pub(crate) fn wrapper(&self, realm: &mut Realm) -> JsResult<Value> {
+        let id = self.start.shared_id();
+        let (cache, key) = Self::cache();
+        if let Some(wrapper) = crate::frames::cached_bridge_object(realm, &cache, &key, id) {
+            return Ok(wrapper);
+        }
         let factory = state().borrow().factories.get("sharedRange").cloned();
         let Some(factory) = factory else { return Ok(Value::Undefined) };
         self.start.retain_frame_arena();
@@ -250,7 +273,11 @@ impl SharedRange {
         let a = self.start.wrapper(realm);
         let _start = realm.root(a.clone());
         let b = self.end.wrapper(realm);
-        realm.call(factory,Value::Undefined,&[self.key(),Value::Null,a,b])
+        let wrapper = realm.call(factory, Value::Undefined, &[a,b])?;
+        if let Some(object) = wrapper.as_object() {
+            crate::frames::cache_bridge_object(realm, &cache, key, id, object, object);
+        }
+        Ok(wrapper)
     }
 }
 
