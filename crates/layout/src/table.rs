@@ -1231,7 +1231,7 @@ impl<'a> Layouter<'a> {
 }
 
 /// A cell with no in-flow content (for `empty-cells: hide`).
-fn cell_is_empty(cell: &LayoutBox) -> bool {
+pub(crate) fn cell_is_empty(cell: &LayoutBox) -> bool {
     use crate::tree::InlineItem;
     cell.children.iter().all(|c| !c.is_in_flow())
         && cell.items.iter().all(|it| match it {
