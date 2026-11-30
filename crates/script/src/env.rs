@@ -228,6 +228,11 @@ pub trait HostEnv {
         rabbithole_css::MatchState::default()
     }
 
+    /// The live focus from the embedder, when it tracks the focus chain.
+    /// `Some(None)` reports an active document with no focused element.
+    fn focused_node(&mut self, _frame: Option<u64>) -> Option<Option<NodeId>> {
+        None
+    }
     fn focus_node(&mut self, node: Option<NodeId>);
     /// Submit a form (build the request and navigate); `submitter` is the
     /// button used, if any.

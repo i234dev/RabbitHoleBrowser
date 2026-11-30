@@ -11,6 +11,66 @@ fn order(page: &Page) -> Vec<String> {
 }
 
 #[test]
+fn reentrant_script_focus_clears_the_old_target_and_skips_superseded_focusin() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = load(&mut engine, "<button id=a>A</button><button id=b>B</button>");
+    let trace = engine.eval_in_page(&mut page, r#"(() => {
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        const trace = [];
+        const active = () => document.activeElement.id || document.activeElement.localName;
+        for (const node of [a, b]) {
+            for (const type of ['focus', 'focusin', 'blur', 'focusout']) {
+                node.addEventListener(type, event => {
+                    trace.push([node.id, type, event.relatedTarget?.id || '-', active()].join(':'));
+                });
+            }
+        }
+        a.addEventListener('focus', () => b.focus(), {once: true});
+        a.addEventListener('focus', () => trace.push('a:tail:' + active()));
+        a.focus();
+        trace.push('return:' + active());
+        return trace.join('|');
+    })()"#);
+    assert_eq!(trace.trim_matches('\''), concat!(
+        "a:focus:-:a|a:blur:b:body|a:focusout:b:body|",
+        "b:focus:a:b|b:focusin:a:b|a:tail:b|return:b"
+    ));
+}
+
+#[test]
+fn reentrant_blur_preserves_the_old_focusout_and_redirects_the_pending_focus() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = load(&mut engine, "<button id=a>A</button><button id=b>B</button><button id=c>C</button>");
+    let trace = engine.eval_in_page(&mut page, r#"(() => {
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        const c = document.getElementById('c');
+        const trace = [];
+        const active = () => document.activeElement.id || document.activeElement.localName;
+        a.focus();
+        for (const node of [a, b, c]) {
+            for (const type of ['focus', 'focusin', 'blur', 'focusout']) {
+                node.addEventListener(type, event => {
+                    trace.push([node.id, type, event.relatedTarget?.id || '-', active()].join(':'));
+                });
+            }
+        }
+        a.addEventListener('blur', () => c.focus(), {once: true});
+        a.addEventListener('focusout', () => c.blur(), {once: true});
+        b.focus();
+        trace.push('return:' + active());
+        return trace.join('|');
+    })()"#);
+    assert_eq!(trace.trim_matches('\''), concat!(
+        "a:blur:b:body|c:focus:-:c|c:focusin:-:c|a:focusout:-:c|",
+        "c:blur:-:body|c:focusout:-:body|return:body"
+    ));
+}
+
+#[test]
 fn sequential_focus_skips_hidden_disabled_and_negative_controls() {
     let mut engine = Engine::new_bundled_fonts_only();
     let page = load(&mut engine, r#"<!doctype html>
