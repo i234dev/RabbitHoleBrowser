@@ -1216,10 +1216,12 @@ fn build_path(realm: &mut Realm, key: TargetKey, composed: bool, event_type: &st
                             break;
                         }
                     }
-                    // A sourced event stops where a boundary retargets
-                    // the target and the source to the same host. An
-                    // invocation targeting its own host still starts there.
-                    if adjusted != n.node && source.is_some_and(|source| crate::shadow::retarget(doc, source.node, c) == adjusted) {
+                    // A boundary can merge distinct source and target nodes.
+                    // When they were already the same node, a composed event
+                    // still reaches that node's shadow hosts.
+                    if adjusted != n.node && source.is_some_and(|source| {
+                        source != n && crate::shadow::retarget(doc, source.node, c) == adjusted
+                    }) {
                         break;
                     }
                     chain.push((c, adjusted));
