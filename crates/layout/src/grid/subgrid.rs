@@ -591,14 +591,14 @@ pub(super) fn automatic_contributions(budget:&mut WorkBudget,items:Vec<Contribut
 /// Grid2 §9 edge placeholders account for the outer layer of a subgrid.
 /// An occupied track may still need an empty placeholder when a negative
 /// gap adjustment reduces the real item's contribution below that layer.
-/// An entirely empty subgrid contributes its combined layers over its span.
+/// Keep separate edges on their own tracks, including for empty subgrids.
+/// Only a single-track subgrid has both edges on the same track.
 pub(super) fn empty_edge_contributions(b:&LayoutBox,rows:bool,_gap:f32,items:&mut Vec<Contribution>) {
     let Some(axis) = shared(b, rows).filter(|axis| !axis.sizes.is_empty()) else {
         compact_contributions(items);
         return;
     };
     let count = axis.sizes.len();
-    let empty = items.is_empty();
     let mut placeholder = |start, end, size: f32| {
         if size > 0.0 && !items.iter().any(|item| {
             item.start == start && item.end == end
@@ -607,7 +607,7 @@ pub(super) fn empty_edge_contributions(b:&LayoutBox,rows:bool,_gap:f32,items:&mu
             items.push(Contribution { start, end, min: size, max: size, auto_min: false, minimum: size, baseline: None });
         }
     };
-    if empty || count == 1 {
+    if count == 1 {
         placeholder(0, count, axis.inset_start + axis.inset_end);
     } else {
         placeholder(0, 1, axis.inset_start);
@@ -998,11 +998,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_subgrids_contribute_their_edges_across_all_tracks() {
+    fn empty_subgrids_contribute_to_each_edge_track() {
         let parent=parent();let mut b=child();let mut saved=Vec::new();
         install(&mut b,Some(section(&parent,&[0.,150.],0,2,50.,true)),None,300.,&mut saved);
         let mut items=vec![];empty_edge_contributions(&b,false,50.,&mut items);
-        assert_eq!(items,[Contribution{start:0,end:2,min:20.,max:20.,auto_min:false,minimum:20.,baseline:None}]);
+        assert_eq!(items,[
+            Contribution{start:0,end:1,min:10.,max:10.,auto_min:false,minimum:10.,baseline:None},
+            Contribution{start:1,end:2,min:10.,max:10.,auto_min:false,minimum:10.,baseline:None},
+        ]);
     }
 
     #[test]
