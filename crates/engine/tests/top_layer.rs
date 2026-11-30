@@ -273,6 +273,40 @@ fn details_toggle_events_are_queued_once_for_all_activation_paths() {
 }
 
 #[test]
+fn named_details_switch_in_the_same_tree_and_notify_implicit_closures() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><main id=group></main><div id=host></div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        const group = document.querySelector('#group');
+        group.innerHTML = '<details name=group id=first open></details><details name=group id=second open></details>';
+        const [first, second] = group.children;
+        const shadow = document.querySelector('#host').attachShadow({mode: 'open'});
+        shadow.innerHTML = '<details name=group open></details>';
+        const isolated = shadow.firstElementChild;
+        [first.open, second.open, isolated.open].join('|')
+    "#), "true|false|true");
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, r#"
+        const observed = [];
+        const watcher = new MutationObserver(records => observed.push(...records.map(r => [r.target.id, r.oldValue === null].join(':'))));
+        watcher.observe(group, { subtree: true, attributes: true, attributeOldValue: true });
+        second.open = true;
+        const candidate = document.createElement('details');
+        candidate.id = 'candidate';
+        candidate.name = 'group';
+        candidate.open = true;
+        watcher.observe(candidate, { attributes: true, attributeOldValue: true });
+        group.prepend(candidate);
+        [first.open, second.open, isolated.open, candidate.open].join('|')
+    "#), "false|true|true|false");
+    assert_eq!(eval(&engine, &mut page, "observed.join('|')"), "second:true|first:false|candidate:false");
+}
+
+#[test]
 fn imperative_popover_options_validate_source_and_no_op_toggles() {
     let mut engine = engine();
     let mut page = engine.load_html(

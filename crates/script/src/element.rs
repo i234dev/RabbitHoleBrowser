@@ -100,9 +100,6 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         let changed_selection = select.filter(|&select| doc.first_selected_option(select) != previous_selection);
         (old, close_popover, aria, changed_selection)
     });
-    if name == "open" {
-        queue_pending_details_toggles(realm, n.doc);
-    }
     if aria {
         crate::aria::attribute_changed(n, &name);
     }
@@ -114,6 +111,9 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
     }
     node::record_attribute(realm, n, &name, old);
+    if matches!(name.as_ref(), "open" | "name") {
+        queue_pending_details_toggles(realm, n.doc);
+    }
     if let Some(node) = changed_selection {
         update_selectedcontent(realm, NodeRef { doc: n.doc, node });
     }
@@ -151,9 +151,15 @@ pub(crate) fn toggle_details(realm: &mut Realm, n: NodeRef) {
 }
 
 pub(crate) fn queue_pending_details_toggles(realm: &mut Realm, doc: u32) {
-    for (node, open) in with_doc(doc, Document::take_details_toggles) {
-        let (old, new) = if open { ("closed", "open") } else { ("open", "closed") };
-        queue_element_toggle(realm, NodeRef { doc, node }, old, new, None);
+    for change in with_doc(doc, Document::take_details_toggles) {
+        let node = NodeRef { doc, node: change.node };
+        if let Some(old) = change.group_old_value {
+            crate::shadow::on_attribute(node, "open", Some(old.clone()), None);
+            node::record_attribute(realm, node, "open", Some(old));
+        }
+        let old = if change.was_open { "open" } else { "closed" };
+        let new = if change.open { "open" } else { "closed" };
+        queue_element_toggle(realm, node, old, new, None);
     }
 }
 
@@ -252,7 +258,7 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         Some((k, _)) => k,
         None => qname.clone(),
     };
-    if ns.is_none() && (matches!(name.as_str(), "popover" | "open") || option_selection_attribute(&name)) {
+    if ns.is_none() && (matches!(name.as_str(), "popover" | "open" | "name") || option_selection_attribute(&name)) {
         set_attribute(realm, n, &name, Some(&value));
         return Ok(Value::Undefined);
     }
@@ -4205,7 +4211,7 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
     let ns = ns_arg(realm, args, 0)?;
     let local = arg_str(realm, args, 1)?;
     if let Some((k, _)) = find_attr_ns(n, ns.as_deref(), &local) {
-        if ns.is_none() && (matches!(k.as_str(), "popover" | "open") || option_selection_attribute(&k)) {
+        if ns.is_none() && (matches!(k.as_str(), "popover" | "open" | "name") || option_selection_attribute(&k)) {
             set_attribute(realm, n, &k, None);
             return Ok(Value::Undefined);
         }

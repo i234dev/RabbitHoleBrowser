@@ -724,6 +724,9 @@ pub(crate) fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: Nod
         vec![child]
     };
     record_child_list(realm, parent, inserted.clone(), Vec::new());
+    if with_doc(parent.doc, |doc| doc.has_pending_details_toggles()) {
+        crate::element::queue_pending_details_toggles(realm, parent.doc);
+    }
     if parent.doc == 0 {
         mark_dirty();
         if is_connected(parent) {
@@ -1196,11 +1199,12 @@ fn scripting_doc(doc: u32) -> bool {
 /// the document of `ctx` (detached, in order). Invalid XML produces an error.
 pub(crate) fn try_parse_html_into(ctx: NodeRef, html: &str) -> Result<Vec<NodeRef>, String> {
     let context = tag_of(ctx).filter(|t| t != "#fragment").unwrap_or_else(|| "div".into());
-    let (frag, frag_body) = parse_fragment_for(ctx, &context, html)?;
+    let (mut frag, frag_body) = parse_fragment_for(ctx, &context, html)?;
+    let children: Vec<_> = frag.children(frag_body).collect();
     Ok(with_doc(ctx.doc, |doc| {
         let mut out = Vec::new();
-        for c in frag.children(frag_body) {
-            let copy = doc.import_subtree(&frag, c);
+        for c in children {
+            let copy = doc.import_subtree_taking(&mut frag, c);
             out.push(NodeRef { doc: ctx.doc, node: copy });
         }
         out

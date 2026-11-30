@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+mod details;
 mod form;
 mod history;
 mod index;
@@ -13,6 +14,7 @@ mod live;
 mod select;
 mod selection;
 mod xmlser;
+pub use details::DetailsToggle;
 pub use history::{EditMutation, EditReplay};
 pub use selection::{CustomHighlight, DocSelection, HighlightRange, SelectionRange};
 pub use xmlser::{XML_NS, XMLNS_NS};
@@ -355,7 +357,9 @@ pub struct Document {
     /// Assigning src can replace deferred navigation even when the text is unchanged.
     pub pending_iframe_src: std::collections::HashSet<NodeId>,
     /// Ordered notifications of changes to the presence of a details open attribute.
-    pending_details_toggles: Vec<(NodeId, bool)>,
+    pending_details_toggles: Vec<DetailsToggle>,
+    /// Fast path for documents that have never had a nonempty details name.
+    has_named_details: bool,
     autofocus: DocumentAutofocus,
     /// Quirks mode decided by the parser from the DOCTYPE.
     pub quirks_mode: QuirksMode,
@@ -497,6 +501,7 @@ impl Document {
             pending_srcdoc: Default::default(),
             pending_iframe_src: Default::default(),
             pending_details_toggles: Vec::new(),
+            has_named_details: false,
             autofocus: DocumentAutofocus::default(),
             quirks_mode: QuirksMode::NoQuirks,
             allow_declarative_shadow_roots: false,
@@ -637,7 +642,7 @@ impl Document {
                 self.lookup.add_element(id, el, false);
             }
         }
-        self.record_initial_dialog_close_order(id);
+        self.note_created_disclosure(id);
         if matches!(self.autofocus, DocumentAutofocus::Absent) && self.has_autofocus_attribute(id) {
             self.autofocus = DocumentAutofocus::Candidates(Vec::new());
         }
@@ -666,7 +671,7 @@ impl Document {
         let open_details = tag == "details" && attrs.iter().any(|(name, _)| name == "open");
         let element = self.create(NodeData::Element(ElementData { tag, attrs, ns: Namespace::Html, prefix }));
         if open_details {
-            self.pending_details_toggles.push((element, true));
+            self.note_details_toggle(element, true);
         }
         if let Some(is) = is {
             self.custom_element_is.insert(element, is);
@@ -734,6 +739,7 @@ impl Document {
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
         self.append_child_inner(parent, child);
         self.select_options_inserted(parent, child);
+        self.details_inserted(child);
     }
 
     fn append_child_inner(&mut self, parent: NodeId, child: NodeId) {
@@ -873,9 +879,11 @@ impl Document {
         self.close_order.insert(node, sequence);
     }
 
-    fn record_initial_dialog_close_order(&mut self, node: NodeId) {
-        if self.is_element(node, "dialog") && self.attr(node, "open").is_some() {
-            self.record_close_order(node);
+    fn note_created_disclosure(&mut self, node: NodeId) {
+        match self.tag(node) {
+            Some("dialog") if self.attr(node, "open").is_some() => self.record_close_order(node),
+            Some("details") => self.note_named_details(node),
+            _ => {}
         }
     }
 
@@ -1065,6 +1073,7 @@ impl Document {
                 if self.history.pending.is_some() { self.history_child(parent, child, prev, Some(r), true); }
                 self.record(Mutation::Children { parent, child });
                 self.select_options_inserted(parent, child);
+                self.details_inserted(child);
                 if matches!(self.autofocus, DocumentAutofocus::Candidates(_)) {
                     self.queue_autofocus_insertions(child);
                 }
@@ -1323,10 +1332,8 @@ impl Document {
             self.custom_element_is.insert(copy, is);
         }
         self.nodes[copy].data = std::mem::replace(&mut other.nodes[root].data, NodeData::Comment(String::new()));
-        self.record_initial_dialog_close_order(copy);
-        if self.element(copy).is_some_and(|e| e.ns == Namespace::Html && e.tag == "details" && e.attr("open").is_some()) {
-            self.pending_details_toggles.push((copy, true));
-        }
+        self.note_created_disclosure(copy);
+        self.copy_parsed_details_toggle(other, root, copy);
         if self.lookup.active() {
             self.lookup.mark_dirty(copy);
         }
@@ -1414,7 +1421,7 @@ impl Document {
         !self.pending_details_toggles.is_empty()
     }
 
-    pub fn take_details_toggles(&mut self) -> Vec<(NodeId, bool)> {
+    pub fn take_details_toggles(&mut self) -> Vec<DetailsToggle> {
         std::mem::take(&mut self.pending_details_toggles)
     }
 
@@ -1430,7 +1437,8 @@ impl Document {
         let is_html = self.is_html;
         let NodeData::Element(el) = &mut self.nodes[id].data else { return };
         let name = if is_html && el.ns == Namespace::Html { name.to_ascii_lowercase() } else { name.to_string() };
-        let details_open = name == "open" && el.ns == Namespace::Html && el.tag == "details";
+        let details_attribute = matches!(name.as_str(), "open" | "name")
+            && el.ns == Namespace::Html && el.tag == "details";
         if name == "src" && el.tag == "iframe" && el.ns == Namespace::Html
             && el.attr("srcdoc").is_none() && (value.is_some() || el.attr("src").is_some())
         {
@@ -1476,8 +1484,10 @@ impl Document {
         if let Some(entry) = &mut self.history.pending {
             entry.attribute(id, &name, old.as_deref(), value, false);
         }
-        if details_open && old.is_some() != value.is_some() {
-            self.pending_details_toggles.push((id, value.is_some()));
+        let presence_changed = old.is_some() != value.is_some();
+        let details_open_changed = details_attribute && name == "open" && presence_changed;
+        if details_open_changed {
+            self.note_details_toggle(id, value.is_some());
         }
         if name == "open" && self.is_element(id, "dialog") {
             if old.is_none() && value.is_some() {
@@ -1493,7 +1503,16 @@ impl Document {
         if self.lookup.active() {
             self.lookup.attr_changed(id, &name, old.as_deref(), value);
         }
+        let details_name_changed = details_attribute && name == "name";
         self.record(Mutation::Attr { node: id, name, old });
+        if details_name_changed {
+            self.note_named_details(id);
+            self.close_inserted_details_if_needed(id);
+        } else if details_open_changed && value.is_some() {
+            if let Some(other) = self.open_details_peer(id) {
+                self.close_details_group_member(other);
+            }
+        }
     }
 
     pub fn has_autofocus_attribute(&self, node: NodeId) -> bool {

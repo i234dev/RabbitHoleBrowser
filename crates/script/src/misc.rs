@@ -348,6 +348,9 @@ fn contextual_fragment(realm: &mut Realm, doc: u32, start: Option<NodeId>, args:
         f
     });
     let fragment = NodeRef { doc, node: frag };
+    if with_doc(doc, |doc| doc.has_pending_details_toggles()) {
+        crate::element::queue_pending_details_toggles(realm, doc);
+    }
     crate::shadow::queue_upgrades(fragment);
     crate::shadow::flush(realm);
     Ok(wrap(realm, fragment))
