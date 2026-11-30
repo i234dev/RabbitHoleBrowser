@@ -943,7 +943,7 @@ impl LayoutBox {
 
     /// The baseline synthesized from an item's border box: its bottom
     /// edge, or its middle in a vertical container (central baseline).
-    fn synthesized_baseline_of(&self, c: &LayoutBox) -> f32 {
+    pub(crate) fn synthesized_baseline_of(&self, c: &LayoutBox) -> f32 {
         if self.style.central_baseline() {
             c.rect.y + c.rect.h / 2.0
         } else {

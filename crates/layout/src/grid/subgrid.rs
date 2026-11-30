@@ -221,7 +221,7 @@ pub(super) fn shared(b: &LayoutBox, rows: bool) -> Option<Arc<SharedTracks>> {
     }
 }
 
-pub(crate) fn inherits_stacking(b: &LayoutBox) -> bool {
+pub(super) fn inherits_stacking(b: &LayoutBox) -> bool {
     matches!(b.grid_columns.as_ref(),Some(AxisInheritance::Stacking)) || matches!(b.grid_rows.as_ref(),Some(AxisInheritance::Stacking))
 }
 
