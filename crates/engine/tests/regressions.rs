@@ -620,6 +620,28 @@ fn keyboard_edits_the_selection_only_after_uncanceled_beforeinput() {
 }
 
 #[test]
+fn keyboard_edits_a_text_control_with_delegated_shadow_focus() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=host></div>");
+    eval(&e, &mut page, r#"
+        var host = document.getElementById('host');
+        var root = host.attachShadow({mode: 'closed', delegatesFocus: true});
+        root.innerHTML = '<input value="abc">';
+        var field = root.firstChild, inputTargets = [];
+        host.focus();
+        field.setSelectionRange(1, 2);
+        field.addEventListener('beforeinput', event => {
+            if (event.data === '!') event.preventDefault();
+        });
+        document.addEventListener('input', event => inputTargets.push(event.target === host));
+    "#);
+    assert_eq!(eval(&e, &mut page, "document.activeElement === host && root.activeElement === field"), "true");
+    e.key_input(&mut page, "!", "Digit1", true, Modifiers::default());
+    e.key_input(&mut page, "X", "KeyX", true, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "[field.value, field.selectionStart, ...inputTargets].join('|')"), "aXc|2|true");
+}
+
+#[test]
 fn keyboard_target_ranges_snapshot_the_edit_and_clear_after_dispatch() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<section contenteditable>xyz</section>");
