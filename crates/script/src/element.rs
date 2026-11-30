@@ -120,7 +120,7 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
     if n.doc == 0 {
         mark_dirty();
         if name == "inert" && value.is_some() {
-            let focused = state().borrow().focused;
+            let focused = current_script_focus();
             if focused.is_some_and(|node| with_doc(n.doc, |doc| doc.is_inert(node))) {
                 set_script_focus(realm, None);
             }
@@ -1858,7 +1858,7 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     // HTML focusing steps: a host that delegates focus passes it to its
     // focus delegate (unless focus already is inside it); other elements
     // must be focusable areas.
-    let focused = state().borrow().focused;
+    let focused = current_script_focus();
     let target = if inert {
         None
     } else {
@@ -1891,21 +1891,49 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         }
         return Ok(Value::Undefined);
     };
-    set_script_focus(realm, Some(target));
-    if !prevent_scroll && focused != Some(target) && state().borrow().focused == Some(target) {
+    let applied = set_script_focus(realm, Some(target));
+    if applied && !prevent_scroll && current_script_focus() == Some(target) {
         scroll_into_view(NodeRef::main(target), "center", "center", true);
     }
     Ok(Value::Undefined)
 }
 
-fn set_script_focus(realm: &mut Realm, target: Option<NodeId>) {
-    let prev = state().borrow().focused;
-    if prev == target {
-        return;
-    }
+fn current_script_focus() -> Option<NodeId> {
+    with_env(|env| env.focused_node(None)).unwrap_or_else(|| state().borrow().focused)
+}
+
+fn commit_script_focus(target: Option<NodeId>) {
     state().borrow_mut().focused = target;
     with_env(|env| env.focus_node(target));
-    crate::events::dispatch_focus_change(realm, prev, target);
+}
+
+fn set_script_focus(realm: &mut Realm, target: Option<NodeId>) -> bool {
+    let previous = current_script_focus();
+    if previous == target {
+        return false;
+    }
+
+    if let Some(previous) = previous {
+        commit_script_focus(None);
+        crate::events::dispatch_focus_event(realm, previous, target, "blur");
+        let redirected = current_script_focus().is_some();
+        let related = if redirected { None } else { target };
+        crate::events::dispatch_focus_event(realm, previous, related, "focusout");
+        // A listener can complete another focus change before returning.
+        if redirected || current_script_focus().is_some() {
+            return false;
+        }
+    }
+
+    let Some(target) = target.filter(|&target| with_doc(0, |doc| doc.is_connected(target) && !doc.is_inert(target))) else {
+        return false;
+    };
+    commit_script_focus(Some(target));
+    crate::events::dispatch_focus_event(realm, target, previous, "focus");
+    if current_script_focus() == Some(target) {
+        crate::events::dispatch_focus_event(realm, target, previous, "focusin");
+    }
+    true
 }
 
 fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1913,7 +1941,7 @@ fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     if forward_to_frame(n, |node| crate::FrameCall::Method { node, name: "blur".into() }) {
         return Ok(Value::Undefined);
     }
-    let focused = state().borrow().focused;
+    let focused = current_script_focus();
     // (A host that delegates focus blurs the focused element inside it.)
     if n.doc == 0 && focused.is_some_and(|f| f == n.node || with_doc(0, |doc| {
         delegating_root(doc, n.node).is_some_and(|root| shadow_including_ancestor(doc, root, f))
@@ -3881,8 +3909,9 @@ fn show_dialog(realm: &mut Realm, this: Value, modal: bool, source: Option<NodeR
     }
     set_attribute(realm, n, "open", Some(""));
     if n.doc == 0 {
+        let focused = current_script_focus();
         let mut state = host.borrow_mut();
-        if let Some(focused) = state.focused {
+        if let Some(focused) = focused {
             state.dialog_previous_focus.insert(n, focused);
         } else {
             state.dialog_previous_focus.remove(&n);
@@ -3946,7 +3975,7 @@ fn focus_open_top_layer_element(realm: &mut Realm, element: NodeRef) {
     if let Some(target) = target.filter(|&node| visible(node) && with_doc(element.doc, |doc| !doc.is_inert(node))) {
         set_script_focus(realm, Some(target));
     } else if with_doc(element.doc, |doc| doc.is_modal(element.node)) {
-        let focused = state().borrow().focused;
+        let focused = current_script_focus();
         if focused.is_some_and(|node| with_doc(element.doc, |doc| doc.is_inert(node))) {
             set_script_focus(realm, None);
         }
@@ -3967,7 +3996,7 @@ pub(crate) fn update_popover_focus(realm: &mut Realm, _: Value, args: &[Value]) 
         if realm.to_boolean(&arg(args, 1)) {
             focus_open_top_layer_element(realm, element);
         } else {
-            let focused = state().borrow().focused;
+            let focused = current_script_focus();
             if focused.is_some_and(|focus| with_doc(element.doc, |doc| focus_inside_top_layer(doc, element.node, focus))) {
                 let previous = node_of(realm, &arg(args, 2)).filter(|n| n.doc == element.doc)
                     .map(|n| n.node).filter(|&node| with_doc(element.doc, |doc| {
@@ -3982,7 +4011,7 @@ pub(crate) fn update_popover_focus(realm: &mut Realm, _: Value, args: &[Value]) 
 
 pub(crate) fn top_layer_focused_element(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let element = this_node(realm, &arg(args, 0), "popover focus")?;
-    let focused = (element.doc == 0).then(|| state().borrow().focused).flatten();
+    let focused = (element.doc == 0).then(current_script_focus).flatten();
     Ok(wrap_opt(realm, element.doc, focused))
 }
 
@@ -4044,7 +4073,7 @@ pub(crate) fn close_dialog(realm: &mut Realm, n: NodeRef, value: Option<String>,
         }
     }
     let previous = host.borrow_mut().dialog_previous_focus.remove(&n);
-    let focused = host.borrow().focused;
+    let focused = current_script_focus();
     if n.doc == 0 && (was_modal || focused.is_some_and(|focus| with_doc(n.doc, |doc| focus_inside_top_layer(doc, n.node, focus)))) {
         let previous = previous.filter(|&node| with_doc(n.doc, |doc| doc.is_connected(node) && !doc.is_inert(node)));
         set_script_focus(realm, previous);

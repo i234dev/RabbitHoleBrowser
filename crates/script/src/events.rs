@@ -1356,28 +1356,19 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
     dispatch_object(realm, key, eid, None)
 }
 
-/// Notify listeners about a programmatic focus change within one document.
-pub(crate) fn dispatch_focus_change(realm: &mut Realm, previous: Option<NodeId>, next: Option<NodeId>) {
-    let mut dispatch = |node: NodeId, related: Option<NodeId>, types: [&str; 2]| {
-        let target = TargetKey::Node(NodeRef::main(node));
-        for (index, event_type) in types.into_iter().enumerate() {
-            if !any_listener_on_path(realm, target, event_type) {
-                continue;
-            }
-            let event = create_event(realm, "FocusEvent", event_type, &EventInit::simple(index == 1, false), true);
-            let _event_root = realm.root_object(event);
-            let related = wrap_opt(realm, 0, related);
-            realm.define_property(event, "relatedTarget", related, ACC);
-            realm.host_data_mut::<EventData>(event).expect("focus event data").composed = true;
-            dispatch_object(realm, target, event, None);
-        }
-    };
-    if let Some(node) = previous {
-        dispatch(node, next, ["blur", "focusout"]);
+/// Dispatch one event in a focus transition within this document.
+pub(crate) fn dispatch_focus_event(realm: &mut Realm, node: NodeId, related: Option<NodeId>, event_type: &str) {
+    let target = TargetKey::Node(NodeRef::main(node));
+    if !any_listener_on_path(realm, target, event_type) {
+        return;
     }
-    if let Some(node) = next {
-        dispatch(node, previous, ["focus", "focusin"]);
-    }
+    let bubbles = matches!(event_type, "focusin" | "focusout");
+    let event = create_event(realm, "FocusEvent", event_type, &EventInit::simple(bubbles, false), true);
+    let _event_root = realm.root_object(event);
+    let related = wrap_opt(realm, 0, related);
+    realm.define_property(event, "relatedTarget", related, ACC);
+    realm.host_data_mut::<EventData>(event).expect("focus event data").composed = true;
+    dispatch_object(realm, target, event, None);
 }
 
 /// `offsetX`/`offsetY` of a mouse event: the pointer relative to the

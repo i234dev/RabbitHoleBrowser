@@ -1655,6 +1655,42 @@ fn programmatic_focus_retargets_events_within_a_same_origin_frames_shadow_root()
 }
 
 #[test]
+fn shared_frame_focus_reentry_resumes_the_original_listener_without_stale_focusin() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let inner = escape_attr(r#"
+        <button id=a>A</button><button id=b>B</button>
+        <script>
+            window.trace = [];
+            const active = () => document.activeElement.id || document.activeElement.localName;
+            a.addEventListener("focus", () => trace.push("child-first:" + active()));
+            a.addEventListener("blur", e => trace.push("blur:" + active() + ":" + e.relatedTarget.id));
+            a.addEventListener("focusin", () => trace.push("stale"));
+            b.addEventListener("focusin", () => trace.push("b:" + active()));
+            function attachTail() {
+                a.addEventListener("focus", e => trace.push("child-tail:" + e.target.id + ":" + active()));
+            }
+        </script>
+    "#);
+    let mut page = load(&mut e, &format!(r#"<iframe srcdoc="{inner}"></iframe>"#));
+    let trace = eval(&e, &mut page, r#"(() => {
+        const w = document.querySelector('iframe').contentWindow;
+        const a = w.document.getElementById('a'), b = w.document.getElementById('b');
+        a.addEventListener('focus', e => {
+            w.trace.push('parent:' + e.target.id);
+            b.focus();
+            w.trace.push('parent-return:' + w.document.activeElement.id);
+        }, {once: true});
+        w.attachTail();
+        a.focus();
+        return w.trace.join('|');
+    })()"#);
+    assert_eq!(trace, concat!(
+        "child-first:a|parent:a|blur:body:b|b:b|parent-return:b|child-tail:a:b"
+    ));
+}
+
+#[test]
 fn a_same_origin_frames_range_keeps_its_identity_and_tracks_both_realms_edits() {
     let mut e = engine();
     let inner = "<p id=text>alphabet</p><script>var live=document.createRange();live.setStart(text.firstChild,1);live.setEnd(text.firstChild,5);function contents(){return live.toString()} function move(){live.setStart(text.firstChild,2)}</script>";
