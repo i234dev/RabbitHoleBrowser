@@ -318,7 +318,7 @@ fn d_create_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     });
     // Defined custom elements are created by running their constructor.
     if let Some(def) = (d == 0).then(|| crate::shadow::definition_for(NodeRef { doc: d, node })).flatten() {
-        let el = crate::host::upgrade_custom_element(realm, NodeRef { doc: d, node }, &def.ctor);
+        let el = crate::host::upgrade_custom_element(realm, NodeRef { doc: d, node }, &def, true);
         crate::shadow::flush(realm);
         return Ok(el);
     }

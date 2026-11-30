@@ -24,6 +24,15 @@ pub enum CeReaction {
     Attr(NodeRef, String, Option<String>, Option<String>),
 }
 
+impl CeReaction {
+    fn target_mut(&mut self) -> &mut NodeRef {
+        match self {
+            Self::Upgrade(node) | Self::Connected(node) | Self::Disconnected(node)
+            | Self::Adopted(node, ..) | Self::Attr(node, ..) => node,
+        }
+    }
+}
+
 /// A custom element definition.
 #[derive(Clone)]
 pub struct CeDefinition {
@@ -145,6 +154,7 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
         }
         if !q.is_empty() {
             sstate(|s| s.ce_queue.extend(q));
+            rabbithole_js::request_post_native();
         }
     }
     if has_shadow {
@@ -265,16 +275,24 @@ pub(crate) fn on_attribute(n: NodeRef, name: &str, old: Option<String>, new: Opt
     }
 }
 
-/// Queue upgrade reactions for defined custom elements in a fresh clone
-/// (`cloneNode` / `importNode` create elements that upgrade right away).
+/// Move pending reactions to the adopted wrappers and queue adoption.
 pub(crate) fn queue_adopted(moves: &[(NodeRef, NodeRef)]) {
-    let q: Vec<CeReaction> = {
-        let st = state();
-        let st = st.borrow();
-        moves.iter().filter(|(_, to)| st.ce_upgraded.contains(to)).map(|(from, to)| CeReaction::Adopted(*to, from.doc, to.doc)).collect()
-    };
-    if !q.is_empty() {
-        sstate(|s| s.ce_queue.extend(q));
+    let st = state();
+    let mut st = st.borrow_mut();
+    if !st.shadow.ce_queue.is_empty() {
+        let identities: HashMap<_, _> = moves.iter().copied().collect();
+        for reaction in &mut st.shadow.ce_queue {
+            let target = reaction.target_mut();
+            if let Some(&repointed) = identities.get(target) {
+                *target = repointed;
+            }
+        }
+    }
+    for (from, to) in moves {
+        if st.ce_upgraded.contains(to) {
+            st.shadow.ce_queue.push(CeReaction::Adopted(*to, from.doc, to.doc));
+            rabbithole_js::request_post_native();
+        }
     }
 }
 
@@ -297,8 +315,9 @@ pub(crate) fn parser_created_elements(realm: &mut Realm, nodes: Vec<NodeId>) {
             }
             kids
         });
-        let el = crate::host::upgrade_custom_element(realm, n, &def.ctor);
-        if state().borrow().ce_upgraded.contains(&n) && is_connected(n) {
+        let el = crate::host::upgrade_custom_element(realm, n, &def, true);
+        let live_node = node_of(realm, &el).unwrap_or(n);
+        if state().borrow().ce_upgraded.contains(&live_node) && is_connected(live_node) {
             call_callback(realm, &el, "connectedCallback", &[]);
         }
         with_doc(0, |doc| {
@@ -335,10 +354,29 @@ fn mark_slots_dirty(root: NodeRef) {
 
 // ------------------------------------------------------- reactions
 
+fn ready_ce_reactions(realm: &Realm) -> Vec<CeReaction> {
+    let state = state();
+    let mut st = state.borrow_mut();
+    let pending = std::mem::take(&mut st.shadow.ce_queue);
+    if st.ce_constructing.is_empty() || pending.is_empty() {
+        return pending;
+    }
+    let constructing: Vec<_> = st.ce_constructing.iter().filter_map(|entry| realm.host_data::<NodeRef>(entry.wrapper).copied()).collect();
+    let mut ready = Vec::new();
+    for mut reaction in pending {
+        if constructing.contains(reaction.target_mut()) {
+            st.shadow.ce_queue.push(reaction);
+        } else {
+            ready.push(reaction);
+        }
+    }
+    ready
+}
+
 /// Run queued custom element reactions (upgrades and callbacks).
 pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
     for _ in 0..64 {
-        let q = sstate(|s| std::mem::take(&mut s.ce_queue));
+        let q = ready_ce_reactions(realm);
         if q.is_empty() {
             break;
         }
@@ -346,16 +384,14 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
             match r {
                 CeReaction::Upgrade(n) => {
                     if let Some(def) = definition_for(n) {
-                        crate::host::upgrade_custom_element(realm, n, &def.ctor);
+                        crate::host::upgrade_custom_element(realm, n, &def, false);
                     }
                 }
                 CeReaction::Connected(n) => {
-                    if !is_connected(n) {
-                        continue;
-                    }
                     let Some(def) = definition_for(n) else { continue };
-                    let el = if n.doc == 0 { crate::host::upgrade_custom_element(realm, n, &def.ctor) } else { wrap(realm, n) };
-                    if !state().borrow().ce_upgraded.contains(&n) {
+                    let el = if n.doc == 0 { crate::host::upgrade_custom_element(realm, n, &def, false) } else { wrap(realm, n) };
+                    let live_node = node_of(realm, &el).unwrap_or(n);
+                    if !state().borrow().ce_upgraded.contains(&live_node) {
                         continue;
                     }
                     call_callback(realm, &el, "connectedCallback", &[]);
@@ -377,6 +413,9 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                     call_callback(realm, &el, "adoptedCallback", &[old_doc, new_doc]);
                 }
                 CeReaction::Attr(n, name, old, new) => {
+                    if !state().borrow().ce_upgraded.contains(&n) {
+                        continue;
+                    }
                     let Some(def) = definition_for(n) else { continue };
                     if !def.observed.iter().any(|o| o.as_str() == name || o.eq_ignore_ascii_case(&name)) {
                         continue;
@@ -390,7 +429,7 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
     }
 }
 
-fn call_callback(realm: &mut Realm, el: &Value, name: &str, args: &[Value]) {
+pub(crate) fn call_callback(realm: &mut Realm, el: &Value, name: &str, args: &[Value]) {
     match realm.get_str(el.clone(), name) {
         Ok(cb) if realm.is_callable(&cb) => {
             call_logged(realm, &cb, el.clone(), args, name);

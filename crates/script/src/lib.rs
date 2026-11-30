@@ -379,7 +379,7 @@ impl ScriptHost {
             mutation_job: None,
             mutation_job_queued: false,
             custom_elements: HashMap::default(),
-            ce_constructing: None,
+            ce_constructing: Vec::new(),
             ce_upgraded: std::collections::HashSet::default(),
             ce_failed: std::collections::HashSet::default(),
             location_override: None,

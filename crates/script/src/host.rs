@@ -154,9 +154,8 @@ pub struct HostState {
     pub mutation_job_queued: bool,
     pub observer_links: Option<rabbithole_js::SymbolId>,
     pub custom_elements: HashMap<String, Value>,
-    /// Element an `HTMLElement` super constructor must return (set while a
-    /// custom element is being created or upgraded).
-    pub ce_constructing: Option<NodeRef>,
+    /// Active entries in the custom element definitions' construction stacks.
+    pub ce_constructing: Vec<CustomElementConstruction>,
     /// Custom elements whose constructor already ran.
     pub ce_upgraded: HashSet<NodeRef>,
     /// Elements whose upgrade constructor threw ("failed" custom element
@@ -214,6 +213,12 @@ pub struct HostState {
     /// The "throw-on-dynamic-markup-insertion counter" (raised while the
     /// parser runs custom element constructors).
     pub throw_on_dynamic_markup: u32,
+}
+
+pub(crate) struct CustomElementConstruction {
+    constructor: ObjectId,
+    pub(crate) wrapper: ObjectId,
+    consumed: bool,
 }
 
 thread_local! {
@@ -646,9 +651,20 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
     let Some((name, extends)) = def else {
         return Err(realm.throw_type_error("Illegal constructor"));
     };
-    let pending = state().borrow_mut().ce_constructing.take();
-    let n = match pending {
-        Some(n) => n,
+    let interface = extends.as_deref().map_or("HTMLElement", |tag| element_class(tag, false).0);
+    let called_interface = realm.current_native().and_then(|id| realm.native_data::<ClassCtor>(id)).map(|data| data.name);
+    if called_interface != Some(interface) {
+        return Err(realm.throw_type_error("Illegal constructor"));
+    }
+    let prototype = realm.get_str(nt, "prototype")?.as_object().unwrap_or_else(|| proto(interface));
+    let pending = state().borrow_mut().ce_constructing.iter_mut().rev().find(|entry| entry.constructor == nt_id)
+        .map(|entry| (!std::mem::replace(&mut entry.consumed, true)).then_some(entry.wrapper));
+    let (n, el) = match pending {
+        Some(Some(wrapper)) => {
+            let el = Value::Object(wrapper);
+            (node_of(realm, &el).expect("custom element wrapper"), el)
+        }
+        Some(None) => return Err(realm.throw_type_error("This custom element has already been constructed")),
         None => {
             // `new MyElement()`: a customized built-in is the extended
             // element with an `is` attribute.
@@ -656,42 +672,51 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
                 Some(ext) => doc.create_element(ext, vec![("is".to_string(), name.clone())]),
                 None => doc.create_element(&name, vec![]),
             });
-            NodeRef::main(node)
+            let n = NodeRef::main(node);
+            (n, wrap(realm, n))
         }
     };
     state().borrow_mut().ce_upgraded.insert(n);
     with_doc(n.doc, |doc| doc.defined_custom.insert(n.node));
-    let el = wrap(realm, n);
-    if let (Some(e), Ok(Some(p))) = (el.as_object(), realm.get_str(nt, "prototype").map(|p| p.as_object())) {
-        realm.obj_mut(e).set_proto(Some(p));
-    }
+    realm.obj_mut(el.as_object().unwrap()).set_proto(Some(prototype));
     Ok(el)
 }
 
 /// Run a custom element's constructor for an existing node (upgrade) if it
 /// has not run yet. Returns the element wrapper.
-pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, ctor: &Value) -> Value {
+pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &crate::shadow::CeDefinition, synchronous_creation: bool) -> Value {
+    let el = wrap(realm, n);
     if state().borrow().ce_upgraded.contains(&n) || state().borrow().ce_failed.contains(&n) {
-        return wrap(realm, n);
+        return el;
     }
-    state().borrow_mut().ce_constructing = Some(n);
-    let result = realm.construct(ctor.clone(), &[], ctor.clone());
-    state().borrow_mut().ce_constructing = None;
-    let mut el = wrap(realm, n);
-    // The constructor must produce this very element (HTML "upgrade" /
-    // "create an element"): another object is a TypeError. (Its wrapper
-    // follows the element when the constructor adopted it elsewhere.)
-    let mut n = n;
+    let wrapper = el.as_object().expect("custom element wrapper");
+    if state().borrow().ce_constructing.iter().any(|entry| entry.wrapper == wrapper) {
+        return el;
+    }
+    let initial_attributes: Vec<_> = if def.observed.is_empty() {
+        Vec::new()
+    } else {
+        with_doc(n.doc, |doc| doc.element(n.node).into_iter().flat_map(|element| &element.attrs)
+            .filter_map(|(qualified, value)| {
+                let namespace = doc.attr_namespace(n.node, qualified);
+                let name = match namespace {
+                    Some(_) => qualified.rsplit(':').next().unwrap_or(qualified),
+                    None => qualified,
+                };
+                def.observed.iter().any(|attribute| attribute == name)
+                    .then(|| (name.to_owned(), value.clone(), namespace.map(str::to_owned)))
+            }).collect())
+    };
+    let constructor = def.ctor.as_object().expect("custom element constructor");
+    state().borrow_mut().ce_constructing.push(CustomElementConstruction { constructor, wrapper, consumed: false });
+    let result = realm.construct(def.ctor.clone(), &[], def.ctor.clone());
+    let construction = state().borrow_mut().ce_constructing.pop().expect("active construction entry");
+    // The same element can be adopted in its constructor; its wrapper
+    // follows that element and remains the identity to compare.
+    let n = node_of(realm, &el).expect("custom element wrapper after construction");
     let result = match result {
-        Ok(v) if realm.same_value(&v, &el) => Ok(v),
-        Ok(v) => match node_of(realm, &v) {
-            Some(moved) if moved != n && state().borrow().ce_upgraded.contains(&moved) => {
-                n = moved;
-                el = v.clone();
-                Ok(v)
-            }
-            _ => Err(realm.throw_type_error("Failed to construct custom element: the constructor did not return the element.")),
-        },
+        Ok(v) if construction.consumed && realm.same_value(&v, &el) => Ok(v),
+        Ok(_) => Err(realm.throw_type_error("Failed to construct custom element: the constructor did not return the element.")),
         r => r,
     };
     match result {
@@ -701,33 +726,9 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, ctor: &Value
             if n.doc == 0 {
                 mark_dirty();
             }
-            // attributeChangedCallback for observed attributes already present.
-            if let Ok(obs) = realm.get_str(ctor.clone(), "observedAttributes") {
-                if let Ok(cb) = realm.get_str(el.clone(), "attributeChangedCallback") {
-                    if realm.is_callable(&cb) {
-                        let names: Vec<String> = match obs.v() {
-                            V::Object(arr) => {
-                                let len = realm.get_str(Value::Object(arr), "length").ok().and_then(|v| realm.to_number(v).ok()).unwrap_or(0.0) as usize;
-                                let mut names = Vec::new();
-                                for i in 0..len.min(64) {
-                                    if let Ok(v) = realm.get_str(Value::Object(arr), &i.to_string()) {
-                                        if let Ok(s) = realm.to_rust_string(v) {
-                                            names.push(s);
-                                        }
-                                    }
-                                }
-                                names
-                            }
-                            _ => Vec::new(),
-                        };
-                        for name in names {
-                            let val = with_doc(n.doc, |doc| doc.attr(n.node, &name.to_ascii_lowercase()).map(|s| s.to_string()));
-                            if let Some(v) = val {
-                                let _ = realm.call(cb.clone(), el.clone(), &[Value::str(&name), Value::Null, Value::str(&v)]);
-                            }
-                        }
-                    }
-                }
+            for (name, value, namespace) in initial_attributes {
+                let namespace = namespace.as_deref().map(Value::str).unwrap_or(Value::Null);
+                crate::shadow::call_callback(realm, &el, "attributeChangedCallback", &[Value::str(&name), Value::Null, Value::str(&value), namespace]);
             }
         }
         Err(e) => {
@@ -739,11 +740,9 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, ctor: &Value
                 let mut st = st.borrow_mut();
                 st.ce_upgraded.remove(&n);
                 st.ce_failed.insert(n);
-                st.ce_constructing = None;
             }
             with_doc(n.doc, |doc| doc.defined_custom.remove(&n.node));
-            // A failed autonomous custom element is an HTMLUnknownElement.
-            if with_doc(n.doc, |doc| doc.attr(n.node, "is").is_none()) {
+            if synchronous_creation && def.extends.is_none() {
                 if let V::Object(o) = el.v() {
                     let p = proto("HTMLUnknownElement");
                     realm.obj_mut(o).set_proto(Some(p));
