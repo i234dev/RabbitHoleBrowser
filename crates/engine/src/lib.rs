@@ -1891,12 +1891,7 @@ impl Engine {
         // `<meta http-equiv="refresh" content="N; url=...">` (N <= 5 s is
         // followed right away; longer delays are left to the user).
         if page.script.pending_navigation.is_none() {
-            if let Some(target) = meta_refresh_target(page, self.scripting) {
-                page.script.pending_navigation = Some(PendingNavigation {
-                    request: Request::get(target).with_referer(page.url.clone()).with_referrer_policy(page.referrer_policy),
-                    replace: true,
-                });
-            }
+            page.script.pending_navigation = page.take_meta_refresh(self.scripting, false);
         }
         true
     }
@@ -2688,12 +2683,79 @@ pub(crate) fn in_noscript(doc: &rabbithole_dom::Document, mut n: NodeId) -> bool
     false
 }
 
-fn meta_refresh_target(page: &Page, scripting: bool) -> Option<Url> {
+impl Page {
+    fn declarative_refresh_started(&self) -> bool {
+        self.script.declarative_refresh_document.as_ref().is_some_and(|doc| doc.is_for(&self.doc))
+    }
+
+    fn note_meta_refresh_mutations(&mut self) {
+        use rabbithole_dom::Mutation;
+
+        if self.script.meta_refresh_dirty || self.frame_scripts_disabled || self.declarative_refresh_started() {
+            return;
+        }
+        let doc = &self.doc;
+        let log = doc.mutations();
+        let head = std::cell::OnceCell::new();
+        let in_head = |node| {
+            head.get_or_init(|| doc.head()).is_some_and(|head| node == head || doc.is_ancestor(head, node))
+        };
+        self.script.meta_refresh_dirty = log.overflow || log.entries.iter().any(|mutation| match mutation {
+            Mutation::Attr { node, name, .. } => {
+                matches!(name.as_str(), "content" | "http-equiv") && is_meta_refresh(doc, *node) && in_head(*node)
+            }
+            Mutation::Children { parent, child } => {
+                if doc.parent(*child) != Some(*parent) {
+                    return false;
+                }
+                if is_meta_refresh(doc, *child) {
+                    return in_head(*child);
+                }
+                if doc.is_element(*child, "head") || doc.is_element(*child, "html") {
+                    return head.get_or_init(|| doc.head()).is_some_and(|head| {
+                        (*child == head || doc.is_ancestor(*child, head)) && doc.descendants(head).any(|node| is_meta_refresh(doc, node))
+                    });
+                }
+                in_head(*parent) && doc.descendants(*child).any(|node| is_meta_refresh(doc, node))
+            }
+            Mutation::Node { node } => is_meta_refresh(doc, *node) && in_head(*node),
+            Mutation::Text { .. } => false,
+        });
+    }
+
+    pub(crate) fn take_mutated_meta_refresh(&mut self, scripting: bool, initial_blank: bool) -> Option<PendingNavigation> {
+        if !self.script.meta_refresh_dirty || !(self.script.load_complete || initial_blank) {
+            return None;
+        }
+        self.take_meta_refresh(scripting, true)
+    }
+
+    fn take_meta_refresh(&mut self, scripting: bool, immediate_only: bool) -> Option<PendingNavigation> {
+        self.script.meta_refresh_dirty = false;
+        if self.frame_scripts_disabled || self.declarative_refresh_started() || self.script.pending_navigation.is_some() {
+            return None;
+        }
+        let target = meta_refresh_target(self, scripting, immediate_only)?;
+        self.script.declarative_refresh_document = Some(self.doc.weak_identity());
+        Some(PendingNavigation {
+            request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy),
+            replace: true,
+        })
+    }
+}
+
+fn is_meta_refresh(doc: &Document, node: NodeId) -> bool {
+    doc.element(node).is_some_and(|element| {
+        element.ns == rabbithole_dom::Namespace::Html && element.tag == "meta"
+            && element.attr("http-equiv").is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
+    })
+}
+
+fn meta_refresh_target(page: &Page, scripting: bool, immediate_only: bool) -> Option<Url> {
     let doc = &page.doc;
     let head = doc.head()?;
     for n in doc.descendants(head) {
-        let Some(el) = doc.element(n) else { continue };
-        if el.tag != "meta" || !el.attr("http-equiv").map(|h| h.eq_ignore_ascii_case("refresh")).unwrap_or(false) {
+        if !is_meta_refresh(doc, n) {
             continue;
         }
         // With scripting on, `<noscript>` content is inert (the HTML parser
@@ -2701,23 +2763,34 @@ fn meta_refresh_target(page: &Page, scripting: bool) -> Option<Url> {
         if scripting && in_noscript(doc, n) {
             continue;
         }
-        let content = el.attr("content")?.trim();
+        let Some(content) = doc.attr(n, "content").map(str::trim) else { continue };
         let (delay, rest) = match content.find(|c: char| c == ';' || c == ',') {
             Some(i) => (&content[..i], content[i + 1..].trim()),
             None => (content, ""),
         };
-        let delay: f32 = delay.trim().parse().unwrap_or(0.0);
-        if delay > 5.0 || rest.is_empty() {
-            return None;
+        let Ok(delay) = delay.trim().parse::<f32>() else { continue };
+        let max_delay = if immediate_only { 0.0 } else { 5.0 };
+        if !(0.0..=max_delay).contains(&delay) || rest.is_empty() {
+            continue;
         }
         let url = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let url = if url.len() >= 4 && url[..4].eq_ignore_ascii_case("url=") { &url[4..] } else { url };
+        let url = if url.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("url=")) { &url[4..] } else { url };
         let url = url.trim().trim_matches(|c| c == '\'' || c == '"');
         if url.is_empty() {
-            return None;
+            continue;
         }
-        let target = page.resolve(url)?;
-        return (target.without_fragment() != page.url.without_fragment()).then_some(target);
+        let resolved = if immediate_only {
+            let base = frames::frame_explicit_base(page).unwrap_or_else(|| {
+                if page.url.scheme == "about" { page.base_url.clone() } else { page.location_url() }
+            });
+            base.join(url)
+        } else {
+            page.resolve(url)
+        };
+        let Some(target) = resolved else { continue };
+        if target.scheme != "javascript" && target.without_fragment() != page.url.without_fragment() {
+            return Some(target);
+        }
     }
     None
 }

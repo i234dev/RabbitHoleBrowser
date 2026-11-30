@@ -403,6 +403,7 @@ impl Engine {
             page.incr.layout_dirty = true;
         }
         let log = if page.doc.is_tracking_mutations() {
+            page.note_meta_refresh_mutations();
             page.doc.take_mutations()
         } else {
             page.doc.track_mutations(true);

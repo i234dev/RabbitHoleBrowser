@@ -235,6 +235,70 @@ fn nested_beforeunload_message_can_remove_its_receiving_frame() {
 }
 
 #[test]
+fn dynamic_meta_refresh_survives_a_layout_flush_and_runs_once() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let url = Url::parse(&format!("{}/folder/page.html", recorder.origin)).unwrap();
+    let mut page = e.load_html("<!doctype html><title>refresh</title>", url, Viewport { width: 800.0, height: 600.0 });
+    let (_, outcome) = e.eval_with_outcome(&mut page, r#"
+        var refresh = document.createElement('meta');
+        refresh.httpEquiv = 'Refresh';
+        document.head.append(refresh);
+        refresh.content = '0; url=next.html';
+        document.body.offsetWidth;
+    "#);
+    let nav = outcome.navigation.expect("dynamic meta refresh");
+    assert!(nav.replace);
+    assert_eq!(nav.request.url.to_string(), format!("{}/folder/next.html", recorder.origin));
+
+    let (_, again) = e.eval_with_outcome(&mut page, r#"
+        refresh.content = '0; url=ignored.html';
+        document.head.append(document.createElement('meta'));
+    "#);
+    assert!(again.navigation.is_none());
+    assert!(e.tick(&mut page).navigation.is_none());
+}
+
+#[test]
+fn dynamic_meta_refresh_supersedes_a_revealed_lazy_source_and_obeys_sandbox() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let url = Url::parse(&format!("{}/folder/page.html", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <iframe id=refresh loading=lazy hidden src="/original"></iframe>
+        <iframe id=sandboxed loading=lazy hidden sandbox=allow-same-origin src="/sandboxed"></iframe>
+        <iframe id=replaced loading=lazy hidden src="/superseded"></iframe>
+        <script>
+        function addRefresh(frame, target) {
+            const doc = frame.contentDocument;
+            const meta = doc.createElement('meta');
+            meta.httpEquiv = 'Refresh';
+            meta.content = '0; url=' + target;
+            doc.head.append(meta);
+        }
+        const refreshedFrame = document.getElementById('refresh');
+        const sandboxedFrame = document.getElementById('sandboxed');
+        const replacedFrame = document.getElementById('replaced');
+        var loads = 0;
+        refreshedFrame.onload = () => loads++;
+        addRefresh(refreshedFrame, 'refresh-target');
+        refreshedFrame.hidden = false;
+        addRefresh(sandboxedFrame, '/forbidden');
+        sandboxedFrame.hidden = false;
+        addRefresh(replacedFrame, '/discarded');
+        replacedFrame.src = '/new-src';
+        replacedFrame.hidden = false;
+        </script>
+    "#, url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    let mut paths = recorder.paths();
+    paths.sort();
+    assert_eq!(paths, ["/folder/refresh-target", "/new-src", "/sandboxed"]);
+    assert_eq!(eval(&e, &mut page, "String(loads)"), "1");
+    assert_eq!(eval(&e, &mut page, "refreshedFrame.contentWindow.location.pathname"), "/folder/refresh-target");
+}
+
+#[test]
 fn async_scripts_allow_parsing_and_nearby_frames_to_finish_before_window_load() {
     let (release_slow, slow_gate) = mpsc::channel();
     let (release_child, child_gate) = mpsc::channel();

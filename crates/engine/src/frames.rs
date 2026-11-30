@@ -252,6 +252,11 @@ impl ChildFrame {
         });
     }
 
+    fn take_mutated_meta_refresh(&mut self, scripting: bool) -> Option<crate::PendingNavigation> {
+        let page = self.page.as_mut()?;
+        page.take_mutated_meta_refresh(scripting, self.initial_document)
+    }
+
     fn needs_load(&self) -> bool {
         (self.page.is_none() || self.stale) && self.pending.is_none()
     }
@@ -921,6 +926,16 @@ impl Engine {
                     }
                 }
             }
+            if let Some(refresh) = c.take_mutated_meta_refresh(self.scripting) {
+                // Process a child document's refresh before revealing its
+                // deferred source. An owner that replaced src in this sync
+                // already supplied the navigation for this browsing context.
+                if !changed_src.contains(&node) && !repeated_srcdoc.contains(&node) {
+                    self.preserve_replaced_frame_source(page, i);
+                    self.navigate_frame_request(page, node, refresh.request);
+                    continue;
+                }
+            }
             if c.needs_load() {
                 c.lazy_load |= lazy;
                 let referrer_policy = page.doc.attr(node, "referrerpolicy").and_then(ReferrerPolicy::parse).unwrap_or(page.referrer_policy);
@@ -1057,7 +1072,8 @@ impl Engine {
     /// frame changed.
     pub(crate) fn sync_dirty_frames(&self, page: &mut Page) -> bool {
         let mut any = false;
-        for c in page.frames.children.iter_mut() {
+        for i in 0..page.frames.children.len() {
+            let c = &mut page.frames.children[i];
             let Some(p) = c.page.as_mut() else { continue };
             let mut changed = self.sync_dirty_frames(p);
             if p.script.dom_dirty {
@@ -1072,6 +1088,13 @@ impl Engine {
             if changed {
                 c.dirty = true;
                 any = true;
+            }
+            if let Some(refresh) = c.take_mutated_meta_refresh(self.scripting) {
+                let node = c.node;
+                if !page.doc.pending_iframe_src.contains(&node) && !page.doc.pending_srcdoc.contains(&node) {
+                    self.preserve_replaced_frame_source(page, i);
+                    self.navigate_frame_request(page, node, refresh.request);
+                }
             }
         }
         if any {
@@ -1447,7 +1470,7 @@ impl Engine {
         }
         page.frames.children[i].dirty = true;
         if let Some(nav) = nav {
-            self.navigate_frame_node(page, node, nav.request.url);
+            self.navigate_frame_request(page, node, nav.request);
         }
         // Nested eager frames may still delay this document's window load.
         // (A script-only document's owner fires `load` for its image.)
@@ -1476,7 +1499,7 @@ impl Engine {
         out.new_windows.extend(o.new_windows);
         out.dialogs.extend(o.dialogs);
         if let Some(nav) = o.navigation {
-            self.navigate_frame_node(page, node, nav.request.url);
+            self.navigate_frame_request(page, node, nav.request);
         }
     }
 
@@ -1493,6 +1516,14 @@ impl Engine {
                 return false;
             }
         }
+        self.preserve_replaced_frame_source(page, i);
+        self.navigate_frame_node(page, node, url.clone());
+        true
+    }
+
+    fn preserve_replaced_frame_source(&self, page: &mut Page, i: usize) {
+        let c = &page.frames.children[i];
+        let node = c.node;
         if c.lazy_load && c.stale && c.lazy_navigation.is_none() {
             // An explicit navigation can reach a placeholder while the
             // parser is still before its source. Preserve that source's
@@ -1506,12 +1537,19 @@ impl Engine {
             });
         }
         page.frames.children[i].replaced_load = true;
-        self.navigate_frame_node(page, node, url.clone());
-        true
     }
 
     /// Load `url` in the frame hosted by `node`.
     pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
+        let mut request = Request::get(url);
+        if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
+            request = request.with_referer(child.url.clone());
+        }
+        self.navigate_frame_request(page, node, request);
+    }
+
+    fn navigate_frame_request(&self, page: &mut Page, node: NodeId, request: Request) {
+        let url = &request.url;
         if url.scheme == "javascript" {
             return;
         }
@@ -1549,11 +1587,7 @@ impl Engine {
         let Some(c) = page.frame_mut(node) else { return };
         // Keep the iframe's `src` as the author set it; the frame shows
         // the new document.
-        let mut req = Request::get(url);
-        if let Some(child) = c.page.as_ref() {
-            req = req.with_referer(child.url.clone());
-        }
-        self.start_frame_request(c, req);
+        self.start_frame_request(c, request);
     }
 
     /// Deliver queued `postMessage`s and frame navigations anywhere in the
@@ -1874,7 +1908,7 @@ fn frame_document_base(page: &Page) -> Url {
     frame_explicit_base(page).unwrap_or_else(|| frame_fallback_base(page).clone())
 }
 
-fn frame_explicit_base(page: &Page) -> Option<Url> {
+pub(crate) fn frame_explicit_base(page: &Page) -> Option<Url> {
     let fallback = frame_fallback_base(page);
     let base = page.doc.head().and_then(|head| {
         page.doc.children(head).find(|&node| page.doc.is_element(node, "base") && page.doc.attr(node, "href").is_some())
