@@ -260,19 +260,32 @@
   class LockManager {
     constructor() { ILLEGAL(); }
     request(name, options, callback) {
-      if (typeof options === 'function') { callback = options; options = {}; }
+      if (arguments.length < 3) { callback = options; options = undefined; }
       if (typeof callback !== 'function') return Promise.reject(new TypeError("Failed to execute 'request' on 'LockManager': The callback provided as parameter 2 is not a function."));
-      name = String(name);
+      let ifAvailable, mode, signal, steal;
+      try {
+        name = String(name);
+        options = options ?? {};
+        if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError('LockOptions must be an object.');
+        ifAvailable = Boolean(options.ifAvailable);
+        const requestedMode = options.mode;
+        mode = requestedMode === undefined ? 'exclusive' : String(requestedMode);
+        if (mode !== 'exclusive' && mode !== 'shared') throw new TypeError('Lock mode must be exclusive or shared.');
+        signal = options.signal;
+        if (signal !== undefined && !(signal instanceof g.AbortSignal)) throw new TypeError('LockOptions.signal must be an AbortSignal.');
+        steal = Boolean(options.steal);
+      } catch (error) { return Promise.reject(error); }
       if (name.startsWith('-')) return Promise.reject(domError("Failed to execute 'request' on 'LockManager': Names cannot start with '-'.", 'NotSupportedError'));
-      const mode = options.mode || 'exclusive';
+      if (steal && (ifAvailable || mode !== 'exclusive')) return Promise.reject(domError('Stealing requires exclusive mode and cannot be combined with ifAvailable.', 'NotSupportedError'));
+      if (signal && (steal || ifAvailable)) return Promise.reject(domError('An abort signal cannot be combined with steal or ifAvailable.', 'NotSupportedError'));
       return new Promise((resolve, reject) => {
         const r = { name, mode, callback, resolve, reject };
-        if (options.signal && options.signal.aborted) { reject(options.signal.reason); return; }
-        if (options.steal) { held.splice(0, held.length, ...held.filter((l) => l.name !== name)); grant(r); return; }
+        if (signal && signal.aborted) { reject(signal.reason); return; }
+        if (steal) { held.splice(0, held.length, ...held.filter((l) => l.name !== name)); grant(r); return; }
         if (!grantable(name, mode) || pending.some((p) => p.name === name)) {
-          if (options.ifAvailable) { Promise.resolve(callback(null)).then(resolve, reject); return; }
+          if (ifAvailable) { Promise.resolve(callback(null)).then(resolve, reject); return; }
           pending.push(r);
-          if (options.signal) options.signal.addEventListener('abort', () => { const i = pending.indexOf(r); if (i >= 0) { pending.splice(i, 1); reject(options.signal.reason); } });
+          if (signal) signal.addEventListener('abort', () => { const i = pending.indexOf(r); if (i >= 0) { pending.splice(i, 1); reject(signal.reason); } });
           return;
         }
         grant(r);

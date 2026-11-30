@@ -862,6 +862,34 @@ fn platform_apis() {
 }
 
 #[test]
+fn web_locks_reject_conflicting_options_before_touching_queue() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        (async () => {
+          const locks = navigator.locks;
+          let enter, release;
+          const entered = new Promise(resolve => { enter = resolve; });
+          const held = locks.request('resource', () => new Promise(resolve => {
+            release = resolve;
+            enter();
+          }));
+          await entered;
+          const queued = locks.request('resource', lock => console.log('granted', lock.mode));
+          try {
+            await locks.request('resource', {steal: true, ifAvailable: true}, () => console.log('invalid grant'));
+          } catch (error) { console.log('rejected', error.name); }
+          const state = await locks.query();
+          console.log('queue', state.held.length, state.pending.length);
+          release();
+          await Promise.all([held, queued]);
+        })();
+        "#,
+    );
+    assert_eq!(out, ["rejected NotSupportedError", "queue 1 1", "granted exclusive"]);
+}
+
+#[test]
 fn indexeddb_in_memory() {
     let out = logs_of(
         "<html><body></body></html>",
