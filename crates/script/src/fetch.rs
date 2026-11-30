@@ -5,6 +5,7 @@
 use crate::env::with_env;
 use rabbithole_js::V;
 use crate::host::*;
+use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN};
 use rabbithole_net::{Body, Request, Url};
 
