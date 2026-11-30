@@ -1128,6 +1128,17 @@ fn revert_and_revert_layer_roll_back_the_cascade() {
 }
 
 #[test]
+fn revert_rule_rolls_back_only_the_current_nested_declaration_run() {
+    let (doc, tree) = styled(
+        "<p></p>",
+        ":root { p { color: green; margin-left: 7px; .unused {} color: red; color: revert-rule; margin-left: 8px; margin-left: revert-rule; } }",
+    );
+    let p = style_of(&doc, &tree, "p");
+    assert_eq!(p.color, rabbithole_gfx::Color::rgb(0, 128, 0));
+    assert_eq!(p.margin.left, Length::Px(7.0));
+}
+
+#[test]
 fn container_queries_and_units() {
     let css = ".c { container: card / inline-size; --theme: dark } \
                @container card (min-width: 300px) { p { width: 10cqw } } \

@@ -8,7 +8,7 @@ use crate::values::{self, ColorValue, LengthContext};
 use crate::{FontFace, FontSource, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{Compound, Pseudo, Selector, SelectorMatcher, Specificity};
 use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted};
-use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rule, StyleRule, Token};
+use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rollback, Rule, StyleRule, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1137,16 +1137,26 @@ fn set_current_color_dependency(style: &mut ComputedStyle, prop: &'static str, d
     }
 }
 
-/// Resolve winning `revert` / `revert-layer` declarations in a sorted
-/// declaration list (CSS Cascade 5 §7.3): drop the property's
-/// declarations of the same cascade layer (`revert-layer`) or origin
-/// (`revert`), so the value rolls back to the earlier layers / origins.
+/// Resolve winning rollback declarations in a sorted declaration list.
+/// `revert-rule` drops the declarations of the winning rule, including
+/// one ordered run of declarations in a nested style block.
 fn roll_back(local: &mut Vec<Matched>) {
     let origin = |r: Rank| match r {
         Rank::UaNormal | Rank::UaImportant => 0,
         Rank::ShadowNormal | Rank::ShadowImportant => 1,
         Rank::AuthorNormal | Rank::AuthorImportant => 2,
         Rank::PartNormal | Rank::PartImportant => 3,
+    };
+    let removes = |winner: &Matched, other: &Matched, kind| {
+        if origin(other.rank) != origin(winner.rank) {
+            return false;
+        }
+        match kind {
+            Rollback::Origin => true,
+            // !important reverses layer precedence but not the rollback boundary.
+            Rollback::Layer => layer_index(other) >= layer_index(winner),
+            Rollback::Rule => other.order == winner.order && other.tree == winner.tree,
+        }
     };
     let mut removed = vec![false; local.len()];
     // `all: revert[-layer]` rolls back every property it wins for: the
@@ -1155,15 +1165,14 @@ fn roll_back(local: &mut Vec<Matched>) {
         if removed[i] || local[i].decl.name != "all" {
             continue;
         }
-        let Some(layer) = rollback_keyword(local[i].decl) else { continue };
-        let (o, l) = (origin(local[i].rank), layer_index(&local[i]));
+        let Some(kind) = rollback_keyword(local[i].decl) else { continue };
         removed[i] = true;
         for j in 0..i {
             let n = local[j].decl.name.as_str();
             if n.starts_with("--") || n == "direction" || n == "unicode-bidi" {
                 continue;
             }
-            if origin(local[j].rank) == o && (!layer || layer_index(&local[j]) >= l) {
+            if removes(&local[i], &local[j], kind) {
                 removed[j] = true;
             }
         }
@@ -1177,17 +1186,12 @@ fn roll_back(local: &mut Vec<Matched>) {
         // The winning declaration of `name` (the last one not removed).
         loop {
             let Some(w) = (0..local.len()).rev().find(|&j| !removed[j] && local[j].decl.name == name) else { break };
-            let Some(layer) = rollback_keyword(local[w].decl) else { break };
-            let (o, l) = (origin(local[w].rank), layer_index(&local[w]));
+            let Some(kind) = rollback_keyword(local[w].decl) else { break };
             for j in 0..local.len() {
                 if local[j].decl.name != name {
                     continue;
                 }
-                // `revert-layer` keeps the declarations of earlier layers,
-                // normal or important (`!important` reverses the layer
-                // order, not the layers rolled back to).
-                let same = origin(local[j].rank) == o && (!layer || layer_index(&local[j]) >= l);
-                if same {
+                if removes(&local[w], &local[j], kind) {
                     removed[j] = true;
                 }
             }
@@ -2408,7 +2412,7 @@ fn wide_keyword(value: &[Token]) -> Option<Wide> {
         [Token::Ident(s)] => match s.to_ascii_lowercase().as_str() {
             "inherit" => Some(Wide::Inherit),
             "initial" => Some(Wide::Initial),
-            "unset" | "revert" | "revert-layer" => Some(Wide::Unset),
+            "unset" | "revert" | "revert-layer" | "revert-rule" => Some(Wide::Unset),
             _ => None,
         },
         _ => None,

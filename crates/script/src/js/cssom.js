@@ -101,7 +101,7 @@
     ['position-try',['position-try-order','position-try-fallbacks']],
     ['place-content',['align-content','justify-content']]
   ]);
-  const cssWide = new Set(['initial','inherit','unset','revert','revert-layer']);
+  const cssWide = new Set(['initial','inherit','unset','revert','revert-layer','revert-rule']);
   function appendDeclaration(list, name, value, important) {
     const pair = pairedLonghands.has(name) && N.cssomExpandPlace(name,value);
     if (pair) list.push([pair[0],pair[1],important],[pair[2],pair[3],important]);
