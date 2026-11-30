@@ -151,6 +151,7 @@ pub(crate) fn navigate_fragment(realm: &mut Realm, old_url: &str, new_url: &str,
             st.history_state = Value::Null;
         }
     }
+    with_env(|env| env.history_url_changed(new_url));
     if traversal {
         let id = crate::events::create_event(realm, "PopStateEvent", "popstate", &crate::EventInit::simple(false, false), true);
         let event_root = realm.native_root(Value::Object(id));
@@ -190,6 +191,7 @@ fn navigate_fragment_in_script(realm: &mut Realm, current: &Url, u: Url, replace
     let replace = replace || old == new;
     record_url_change(realm, &new, replace, Value::Null);
     state().borrow_mut().location_override = Some(new.clone());
+    with_env(|env| env.history_url_changed(&new));
     if let Some(frag) = &u.fragment {
         scroll_to_fragment(frag);
     }
@@ -360,7 +362,9 @@ pub(crate) fn history_traverse_native(realm: &mut Realm, _this: Value, args: &[V
     }
     st.history_state = value;
     st.location_override = Some(href.clone());
-    push_session_change(&mut st.session_changes, SessionChange::Traversed { delta, url: href });
+    push_session_change(&mut st.session_changes, SessionChange::Traversed { delta, url: href.clone() });
+    drop(st);
+    with_env(|env| env.history_url_changed(&href));
     Ok(Value::Undefined)
 }
 
