@@ -957,16 +957,6 @@ fn et_dispatch_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 /// `dispatchEvent` at a node of a same-origin child frame's document.
 fn dispatch_into_frame(realm: &mut Realm, n: NodeRef, eid: ObjectId, ev: &Value) -> JsResult<Value> {
     let frame = (n.doc & !crate::host::FRAME_DOC) as u64;
-    if !with_env(|env| env.frame_exists(frame)) {
-        // A saved node still supplies the dispatch target after its
-        // browsing context is discarded, but has no active listeners.
-        let target = wrap(realm, n);
-        let event = realm.host_data_mut::<EventData>(eid).expect("event data");
-        event.target = target;
-        event.propagation_stopped = false;
-        event.immediate_stopped = false;
-        return Ok(Value::Bool(!event.default_prevented));
-    }
     let api = state().borrow().protos.get("__frames_api").copied();
     let (iface, init) = match api {
         Some(api) => {

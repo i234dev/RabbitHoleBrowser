@@ -163,7 +163,6 @@ pub struct ChildFrame {
 #[derive(Default)]
 pub struct Frames {
     pub children: Vec<ChildFrame>,
-    retired_documents: HashMap<u64, (String, Document)>,
     /// The frame elements of the document and their sources, as last
     /// found by [`Engine::sync_frames`] (see [`FrameScan`]).
     scan: Option<FrameScan>,
@@ -185,23 +184,6 @@ struct FrameScan {
 impl Frames {
     pub fn get(&self, node: NodeId) -> Option<&ChildFrame> {
         self.children.iter().find(|f| f.node == node)
-    }
-
-    fn retire_document(&mut self, page: Page) {
-        let origin = page_origin(&page);
-        self.retired_documents.insert(page.frame_id, (origin, page.doc));
-        self.retired_documents.extend(page.frames.retired_documents);
-        for child in page.frames.children.into_iter().filter_map(|frame| frame.page) {
-            self.retire_document(*child);
-        }
-    }
-
-    pub(crate) fn retired_document(&mut self, id: u64, origin: &str) -> Option<&mut Document> {
-        if let Some((owner, doc)) = self.retired_documents.get_mut(&id) {
-            return (owner == origin).then_some(doc);
-        }
-        self.children.iter_mut().filter_map(|c| c.page.as_mut())
-            .find_map(|p| p.frames.retired_document(id, origin))
     }
 }
 
@@ -331,56 +313,10 @@ fn find_box(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
 }
 
 impl Engine {
-    pub(crate) fn discard_disconnected_frames(&self, page: &mut Page) {
-        if page.frames.children.is_empty() {
-            return;
-        }
-        let mut registry = self.frames.borrow_mut();
-        let mut retired = Vec::new();
-        for frame in &mut page.frames.children {
-            if !registry.exists(frame.id) || page.doc.is_connected(frame.node) {
-                continue;
-            }
-            registry.remove_tree(frame.id);
-            if let Some(owner) = registry.entries.get_mut(&page.frame_id) {
-                owner.children.retain(|&id| id != frame.id);
-            }
-            retired.extend(frame.page.take());
-            // An executing script can disconnect its own frame. Keep the
-            // slot until regular frame sync, but never let reattachment
-            // reuse the previous browsing context or its pending resource.
-            *frame = ChildFrame {
-                node: frame.node,
-                id: new_frame_id(),
-                source: FrameSource::Blank,
-                page: None,
-                pending: None,
-                replaced_load: false,
-                pending_since: None,
-                stale: false,
-                size: frame.size,
-                script_only: frame.script_only,
-                dirty: true,
-                unpainted: false,
-                image: None,
-                canvas: None,
-            };
-        }
-        drop(registry);
-        for child in retired {
-            page.frames.retire_document(*child);
-        }
-    }
-
     /// Run `f` on the page of child frame `i`, detached from `page` and
     /// with `page` on the ancestor stack (so scripts in the child can reach
-    /// their parent's document). Callers can apply the result only if the
-    /// original child still occupies the slot.
+    /// their parent's document). The child is put back afterwards.
     pub(crate) fn with_child<R>(&self, page: &mut Page, i: usize, f: impl FnOnce(&mut Page) -> R) -> Option<R> {
-        self.run_in_child(page, i, false, f)
-    }
-
-    fn run_in_child<R>(&self, page: &mut Page, i: usize, return_after_removal: bool, f: impl FnOnce(&mut Page) -> R) -> Option<R> {
         let id = page.frames.children.get(i)?.id;
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         let r = {
@@ -391,16 +327,13 @@ impl Engine {
             if c.page.is_none() {
                 c.page = Some(child);
             }
-        } else {
-            page.frames.retire_document(*child);
         }
         // The child's scripts may have changed this document.
         if page.script.dom_dirty && page.script.host.is_some() {
             page.script.dom_dirty = false;
             self.restyle(page);
         }
-        let same_slot = page.frames.children.get(i).is_some_and(|c| c.id == id);
-        (return_after_removal || same_slot).then_some(r)
+        Some(r)
     }
 
     /// Run an embedder operation in the existing browsing context, retaining
@@ -438,13 +371,11 @@ impl Engine {
     /// like [`Engine::with_child`], every page between them on the
     /// ancestor stack).
     pub(crate) fn with_frame<R>(&self, page: &mut Page, id: u64, f: &mut dyn FnMut(&mut Page) -> R) -> Option<R> {
-        // Synchronous calls return their value even when the called script
-        // removed its own frame. Subsequent frame work still uses its ID.
         if let Some(i) = page.frames.children.iter().position(|c| c.id == id) {
-            return self.run_in_child(page, i, true, |c| f(c));
+            return self.with_child(page, i, |c| f(c));
         }
         let i = page.frames.children.iter().position(|c| c.page.as_ref().map(|p| find_frame_page(p, id)).unwrap_or(false))?;
-        self.run_in_child(page, i, true, |c| self.with_frame(c, id, f)).flatten()
+        self.with_child(page, i, |c| self.with_frame(c, id, f)).flatten()
     }
 
     /// Run a same-origin request in the realm of frame `id` (see
@@ -643,10 +574,6 @@ impl Engine {
     }
 
     pub(crate) fn sync_frames(&self, page: &mut Page) {
-        // Saved node wrappers can still refer to the detached tree while
-        // the removing script runs. The inactive document's arena needs no
-        // script host, timers, frame bindings, or resources.
-        page.frames.retired_documents.clear();
         let epoch = page.doc.epoch();
         let fresh = page.frames.scan.as_ref().is_some_and(|s| s.epoch == epoch && s.scripting == self.scripting && s.doc.is_for(&page.doc) && s.base == page.base_url);
         if !fresh {
