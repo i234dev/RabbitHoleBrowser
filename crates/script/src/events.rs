@@ -1423,8 +1423,8 @@ fn any_listener_on_path(realm: &mut Realm, key: TargetKey, ty: &str) -> bool {
             }
             // IDL `onX` handlers stored on wrappers.
             for &c in &chain {
-                if let Some(w) = st.wrappers.get(&NodeRef { doc: n.doc, node: c }) {
-                    if realm.obj(*w).props.get(&PropertyKey::str(&handler_key)).map(|p| p.value.is_object()).unwrap_or(false) {
+                if let Some(w) = st.wrappers.get(&NodeRef { doc: n.doc, node: c }).and_then(|id| realm.heap.try_get(*id)) {
+                    if w.props.get(&PropertyKey::str(&handler_key)).map(|p| p.value.is_object()).unwrap_or(false) {
                         return true;
                     }
                 }

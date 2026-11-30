@@ -324,8 +324,12 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
         crate::agent::repoint_shared(realm, moves);
         return;
     }
+    let mut moved_roots = Vec::new();
     for &(from, to) in moves {
-        if let Some(obj) = st.wrappers.remove(&from) {
+        let move_roots = is_bridged_doc(from.doc) || is_bridged_doc(to.doc);
+        let mut moved_handlers = Vec::new();
+        let wrapper = st.wrappers.remove(&from);
+        if let Some(obj) = wrapper {
             let target = host_obj(realm, &Value::Object(obj)).unwrap_or(obj);
             if let Some(h) = realm.host_data_mut::<crate::host::HeldNode>(target) {
                 *h = crate::host::HeldNode::in_owner(to, h.serial);
@@ -334,6 +338,9 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
             st.wrappers.insert(to, obj);
         }
         if let Some(l) = st.listeners.remove(&TargetKey::Node(from)) {
+            if move_roots {
+                moved_handlers.extend(l.iter().filter(|l| l.callback.is_object()).map(|l| l.callback.clone()));
+            }
             st.listeners.insert(TargetKey::Node(to), l);
         }
         let counts: Vec<(TargetKey, String)> = st.listener_counts.keys().filter(|(k, _)| *k == TargetKey::Node(from)).cloned().collect();
@@ -345,9 +352,19 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
         let handlers: Vec<(NodeRef, String)> = st.inline_handlers.keys().filter(|(k, _)| *k == from).cloned().collect();
         for key in handlers {
             if let Some(h) = st.inline_handlers.remove(&key) {
+                if move_roots && h.is_object() {
+                    moved_handlers.push(h.clone());
+                }
                 st.inline_handlers.insert((to, key.1), h);
             }
         }
+        if move_roots {
+            moved_roots.push((from, to, wrapper, moved_handlers));
+        }
+    }
+    drop(st);
+    for (from, to, wrapper, handlers) in moved_roots {
+        move_frame_roots(realm, from, to, wrapper, &handlers);
     }
 }
 
