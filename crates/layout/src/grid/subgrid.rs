@@ -86,6 +86,9 @@ pub(crate) struct SharedTracks {
     /// Parent and local sizing axes differ after an odd number of WM
     /// wrappers. Preserve provenance separately from placement geometry.
     pub(super) crossed_axes: bool,
+    /// The exporting Grid has a perpendicular row sizing input for fitting
+    /// the receiving orthogonal subgrid's independent inline tracks.
+    pub(super) orthogonal_inline_fit: bool,
     /// Accumulated ancestor edge layers at internal track boundaries. A
     /// nested subgrid must retain its parent's own gap adjustments as well.
     edge_before: Vec<f32>,
@@ -117,6 +120,15 @@ pub(crate) enum AxisInheritance {
     /// A request along a lanes parent's stacking axis makes that child
     /// axis a stacking axis as well (Grid3 §3.2).
     Stacking,
+}
+
+impl AxisInheritance {
+    pub(super) fn with_orthogonal_inline_fit(mut self) -> Self {
+        if let Self::Tracks(tracks) = &mut self {
+            Arc::make_mut(tracks).orthogonal_inline_fit = true;
+        }
+        self
+    }
 }
 
 impl SharedTracks {
@@ -312,6 +324,7 @@ pub(super) fn section(list:&TrackList, positions:&[f32], start:usize, end:usize,
         gap,
         definite:list.inherited.as_ref().is_none_or(|parent|parent.definite),
         crossed_axes:list.inherited.as_ref().is_some_and(|parent|parent.crossed_axes),
+        orthogonal_inline_fit:false,
         edge_before:(start..end).map(|i|if i==start {0.} else {before(i)}).collect(),
         edge_after:(start..end).map(|i|if i+1==end {0.} else {after(i)}).collect(),
         inset_start:if start<end {before(start)} else {0.},
