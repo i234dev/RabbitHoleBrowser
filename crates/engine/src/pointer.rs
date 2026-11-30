@@ -55,8 +55,6 @@ pub struct PointerState {
     summary_space_press: Option<NodeId>,
     /// A physical mouse press can remain active after its hit node is removed.
     pub(crate) pressed: bool,
-    /// The requested capture takes effect at the next pointer event.
-    pub(crate) pending_capture: Option<NodeId>,
     capture: Option<NodeId>,
     /// The open popover related to the initial press (None for an outside press).
     popover_press: Option<NodeId>,
@@ -79,15 +77,8 @@ pub struct PointerState {
 }
 
 impl PointerState {
-    pub(crate) fn tracks_capture(&self) -> bool {
-        self.pending_capture.is_some() || self.capture.is_some()
-    }
-
-    pub(crate) fn update_capture_connection(&mut self, doc: &Document) {
-        self.pending_capture = self.pending_capture.filter(|&target| doc.is_connected(target));
-        if self.capture.is_some_and(|target| !doc.is_connected(target)) {
-            self.capture = Some(Document::ROOT);
-        }
+    pub(crate) fn tracks_capture(&self, doc: &Document) -> bool {
+        self.capture.is_some() || doc.pending_pointer_capture().is_some()
     }
 }
 
@@ -683,24 +674,23 @@ impl Engine {
     /// Apply capture changes before the next trusted pointer event, or
     /// after releasing the last button. Dispatch each transition once.
     fn update_pointer_capture(&self, page: &mut Page, out: &mut ScriptOutcome, at: (f32, f32), button: u8, m: Modifiers) {
-        if !page.pointer.tracks_capture() {
+        if !page.pointer.tracks_capture(&page.doc) {
             return;
         }
         let (x, y) = at;
         let document = page.doc.weak_identity();
-        page.pointer.update_capture_connection(&page.doc);
         let previous = page.pointer.capture;
-        if previous == page.pointer.pending_capture {
+        if previous == page.doc.pending_pointer_capture() {
             return;
         }
         if let Some(target) = previous {
+            let target = if page.doc.is_connected(target) { target } else { Document::ROOT };
             self.dispatch_into(page, out, target, "lostpointercapture", mouse(x, y, button, m, true, false));
             if !document.is_for(&page.doc) {
                 return;
             }
         }
-        page.pointer.update_capture_connection(&page.doc);
-        let pending = page.pointer.pending_capture;
+        let pending = page.doc.pending_pointer_capture();
         // Mark this transition before calling script: that callback can
         // remove, release or change the requested target for the next event.
         page.pointer.capture = pending;
@@ -710,9 +700,6 @@ impl Engine {
                 return;
             }
             self.dispatch_into(page, out, target, "gotpointercapture", mouse(x, y, button, m, true, false));
-            if document.is_for(&page.doc) {
-                page.pointer.update_capture_connection(&page.doc);
-            }
         }
     }
 
@@ -759,7 +746,7 @@ impl Engine {
         if !document.is_for(&page.doc) {
             return out;
         }
-        let target = if let Some(target) = page.pointer.capture.filter(|&target| target != Document::ROOT) {
+        let target = if let Some(target) = page.pointer.capture.filter(|&target| page.doc.is_connected(target)) {
             Some(target)
         } else {
             let captured_frame = page.captured_pointer_frame();
@@ -999,12 +986,12 @@ impl Engine {
         let document = page.doc.weak_identity();
         let summary_press = std::mem::take(&mut page.pointer.details_summary_press);
         page.pointer.pressed = false;
-        let had_capture = page.pointer.tracks_capture();
+        let had_capture = page.pointer.tracks_capture(&page.doc);
         self.update_pointer_capture(page, &mut out, (x, y), button, m);
         if !document.is_for(&page.doc) {
             return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
         }
-        let captured = page.pointer.capture.filter(|&target| target != Document::ROOT);
+        let captured = page.pointer.capture.filter(|&target| page.doc.is_connected(target));
         let target = captured.or_else(|| pointer_target(page, x, y));
         if had_capture {
             self.update_pointer_hover(page, &mut out, target, x, y, m);
@@ -1117,7 +1104,7 @@ impl Engine {
     }
 
     fn finish_pointer_capture(&self, page: &mut Page, out: &mut ScriptOutcome, at: (f32, f32), button: u8, m: Modifiers) {
-        page.pointer.pending_capture = None;
+        page.doc.set_pending_pointer_capture(None);
         self.update_pointer_capture(page, out, at, button, m);
     }
 

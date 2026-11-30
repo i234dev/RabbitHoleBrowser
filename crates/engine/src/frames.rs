@@ -690,7 +690,7 @@ impl Page {
     pub(crate) fn captured_pointer_frame(&self) -> Option<NodeId> {
         let node = self.pointer.frame_press?;
         let child = self.frames.get(node)?.page.as_deref()?;
-        (child.pointer.tracks_capture() || child.captured_pointer_frame().is_some()).then_some(node)
+        (child.pointer.tracks_capture(&child.doc) || child.captured_pointer_frame().is_some()).then_some(node)
     }
 
     /// Content box (document coordinates) of the iframe hosting `frame`.

@@ -418,8 +418,7 @@ impl HostEnv for EngineEnv<'_> {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id)?,
             _ => &mut *self.page,
         };
-        page.pointer.update_capture_connection(&page.doc);
-        page.pointer.pending_capture
+        page.doc.pending_pointer_capture()
     }
 
     fn set_pointer_capture(&mut self, frame: Option<u64>, node: NodeId) {
@@ -427,8 +426,8 @@ impl HostEnv for EngineEnv<'_> {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
             _ => Some(&mut *self.page),
         };
-        if let Some(page) = page.filter(|page| page.pointer.pressed && page.doc.is_connected(node)) {
-            page.pointer.pending_capture = Some(node);
+        if let Some(page) = page.filter(|page| page.pointer.pressed) {
+            page.doc.set_pending_pointer_capture(Some(node));
         }
     }
 
@@ -437,8 +436,8 @@ impl HostEnv for EngineEnv<'_> {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
             _ => Some(&mut *self.page),
         };
-        if let Some(page) = page.filter(|page| page.pointer.pending_capture == Some(node)) {
-            page.pointer.pending_capture = None;
+        if let Some(page) = page.filter(|page| page.doc.pending_pointer_capture() == Some(node)) {
+            page.doc.set_pending_pointer_capture(None);
         }
     }
 
