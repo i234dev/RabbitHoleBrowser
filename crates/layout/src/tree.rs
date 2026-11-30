@@ -250,9 +250,8 @@ pub(crate) const FLEX_BASELINE_UNSET: u32 = u32::MAX;
 /// child is ever at this index).
 pub(crate) const FLEX_BASELINE_NONE: u32 = u32::MAX - 1;
 
-/// The outer half of an edge cell's collapsed border (CSS 2.1 §17.6.2):
-/// the cell at `path` (table child, row group child, cell index) on `side`
-/// (0 top, 1 right, 2 bottom, 3 left).
+/// A half-border outside the cell at `path` (table child, row group
+/// child, cell index) on `side` (0 top, 1 right, 2 bottom, 3 left).
 #[derive(Debug, Clone)]
 pub(crate) struct CollapsedEdge {
     pub path: (usize, Option<usize>, usize),
@@ -261,6 +260,8 @@ pub(crate) struct CollapsedEdge {
     /// Extensions along the side at its start and end, to meet adjoining
     /// borders at a break along the outer table edge.
     pub join: (f32, f32),
+    /// Far row of a gap, whose edge bounds the spill from the cell.
+    pub gap_boundary: Option<(usize, Option<usize>)>,
     pub style: rabbithole_style::BorderStyle,
     pub color: Color,
 }

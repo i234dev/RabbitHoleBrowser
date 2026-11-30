@@ -1393,8 +1393,45 @@ impl<'a> Layouter<'a> {
                     let before = if start > 0 { half_lo(joins(start - 1, cross[0])) } else { 0.0 };
                     let after = if end < limit { half_hi(joins(end, cross[1])) } else { 0.0 };
                     edges.push(crate::tree::CollapsedEdge {
-                        path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8, width: w, join: (before, after), style: cand.1, color: cand.2,
+                        path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8, width: w, join: (before, after), gap_boundary: None, style: cand.1, color: cand.2,
                     });
+                }
+            }
+        }
+        // An empty row has no cell to paint the other half of the border.
+        // Find contiguous vacant tracks once, including rows with no
+        // originating cells only if no earlier cell spans them.
+        let empty_row = |r: usize| row_ref(table, g.rows[r]).children.is_empty() && g.slots[r].iter().all(Option::is_none);
+        let mut gaps = Vec::new();
+        let mut r = 0;
+        while r < nrows {
+            if !empty_row(r) {
+                r += 1;
+                continue;
+            }
+            let start = r;
+            while r < nrows && empty_row(r) {
+                r += 1;
+            }
+            if gaps.is_empty() {
+                gaps.resize(nrows, None);
+            }
+            gaps[start..r].fill(Some((g.rows[start], g.rows[r - 1])));
+        }
+        if !gaps.is_empty() {
+            for (i, c) in g.cells.iter().enumerate() {
+                let above = c.row.checked_sub(1).and_then(|r| gaps[r]).map(|(first, _)| first);
+                let below = gaps.get(c.row + c.rowspan).copied().flatten().map(|(_, last)| last);
+                for (side, boundary) in [(0, above), (2, below)] {
+                    let Some(RowPath(group, row)) = boundary else { continue };
+                    let cand = new_cells[i][side];
+                    let width = if side == 0 { half_lo(cand.0) } else { half_hi(cand.0) };
+                    if width > 0.0 && cand.1.is_visible() {
+                        edges.push(crate::tree::CollapsedEdge {
+                            path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8,
+                            width, join: (0.0, 0.0), gap_boundary: Some((group, row)), style: cand.1, color: cand.2,
+                        });
+                    }
                 }
             }
         }

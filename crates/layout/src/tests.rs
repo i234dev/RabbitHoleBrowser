@@ -1821,6 +1821,28 @@ fn table_column_and_group_backgrounds_leave_separated_border_spacing_clear() {
 }
 
 #[test]
+fn collapsed_borders_extend_into_empty_rows_without_changing_their_size() {
+    let fx = Fixture::new(
+        "<table><tr><td></td><td></td></tr><tr class=gap></tr>\
+         <tr><td></td><td></td></tr></table>",
+        "body { margin: 0 } table { border-collapse: collapse } \
+         td { width: 10px; height: 10px; padding: 0; background: green; border: 10px solid black } \
+         .gap { height: 8px }",
+    );
+    let tree = fx.layout();
+    let gap = fx.find(&tree, "tr")[1].rect;
+    assert_eq!(gap.h, 8.0);
+    let mut canvas = Canvas::new(100, 100);
+    paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
+    let x = gap.x as usize + 8;
+    let gap_start = gap.y as usize;
+    let pixel = |y: usize| canvas.data[y * 100 + x];
+    assert_eq!(pixel(gap_start - 6), 0x008000);
+    assert!((gap_start..gap_start + 8).all(|y| pixel(y) == 0));
+    assert_eq!(pixel(gap_start + 13), 0x008000);
+}
+
+#[test]
 fn collapsed_outer_border_is_painted_per_edge_cell() {
     let fx = Fixture::new(
         "<table><tr><td id=a>x</td><td>y</td></tr></table>",
