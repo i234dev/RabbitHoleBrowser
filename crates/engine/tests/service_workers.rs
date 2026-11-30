@@ -203,6 +203,37 @@ fn indexeddb_profile_reopens_committed_data_and_isolates_origins() {
 }
 
 #[test]
+fn indexeddb_clear_origin_closes_connections_without_touching_other_origins() {
+    let html = "<!doctype html><body>IndexedDB clear test";
+    let origin = Server::new(&[("/", "text/html", html, &[])]);
+    let other = Server::new(&[("/", "text/html", html, &[])]);
+    let mut engine = engine();
+    let viewport = Viewport { width: 640.0, height: 480.0 };
+    let mut first = engine.load(&origin.origin, viewport).unwrap();
+    let mut second = engine.load(&other.origin, viewport).unwrap();
+    for page in [&mut first, &mut second] {
+        engine.eval_in_page(page, r#"
+          var ready = false, closed = false, db;
+          const request = indexedDB.open('keep', 1);
+          request.onupgradeneeded = () => request.result.createObjectStore('records');
+          request.onsuccess = () => {
+            db = request.result;
+            db.onclose = () => { closed = true; };
+            ready = true;
+          };
+        "#);
+        wait(&engine, page, "ready === true");
+    }
+    assert_eq!(engine.indexed_db.origins().len(), 2);
+    engine.indexed_db.clear_origins(std::slice::from_ref(&origin.origin)).unwrap();
+    wait(&engine, &mut first, "closed === true");
+    assert_eq!(engine.indexed_db.origins(), [other.origin.clone()]);
+    assert_eq!(engine.eval_in_page(&mut second, "!closed && db.version === 1"), "true");
+    engine.eval_in_page(&mut first, "var count; indexedDB.databases().then(dbs => count = dbs.length)");
+    wait(&engine, &mut first, "count === 0");
+}
+
+#[test]
 fn real_service_worker_script_activates_and_survives_document_navigation() {
     let first = r#"<!doctype html><script>
       var installed = false, states = [];

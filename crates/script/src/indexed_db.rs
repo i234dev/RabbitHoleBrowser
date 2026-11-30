@@ -178,12 +178,9 @@ struct OpenRequest {
 }
 
 #[derive(Debug)]
-struct Notice {
-    name: String,
-    request: Ticket,
-    connection: Ticket,
-    old_version: u64,
-    new_version: Option<u64>,
+enum Notice {
+    VersionChange { name: String, request: Ticket, connection: Ticket, old_version: u64, new_version: Option<u64> },
+    ForcedClose(Ticket),
 }
 
 pub(crate) struct Binding {
@@ -221,6 +218,33 @@ impl IndexedDbRegistry {
     }
 
     pub fn quota(&self) -> usize { MAX_ORIGIN_BYTES }
+
+    pub fn origins(&self) -> Vec<String> {
+        let registry = self.0.lock().unwrap();
+        registry.databases.iter().filter(|(_, db)| {
+            db.committed.version != 0 || !db.connections.is_empty() || !db.opens.is_empty()
+        }).map(|((origin, _), _)| origin.clone()).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Delete selected origins without disturbing any other origin. A durable
+    /// tombstone becomes visible before its live connections are invalidated.
+    pub fn clear_origins(&self, origins: &[String]) -> io::Result<()> {
+        let origins: BTreeSet<_> = origins.iter().map(String::as_str).collect();
+        let mut registry = self.0.lock().unwrap();
+        let keys: Vec<_> = registry.databases.keys().filter(|(origin, _)| origins.contains(origin.as_str())).cloned().collect();
+        for key in keys {
+            if let Some(disk) = &registry.disk {
+                disk.save(&key, &Committed::default())?;
+            }
+            let db = registry.databases.remove(&key).expect("selected database");
+            for (connection, owner) in db.connections {
+                let notices = registry.notices.entry(owner).or_default();
+                notices.retain(|notice| !matches!(notice, Notice::VersionChange { connection: pending, .. } if *pending == connection));
+                notices.push(Notice::ForcedClose(connection));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Binding {
@@ -283,20 +307,22 @@ pub(crate) fn deliver_notices(realm: &mut Realm) -> bool {
     let Some(notices) = registry.0.lock().unwrap().notices.remove(&owner) else { return false; };
     for notice in notices {
         realm.begin_task();
-        let args = [
-            number(notice.connection),
-            number(notice.old_version),
-            notice.new_version.map(number).unwrap_or(Value::Null),
-        ];
+        let args = match &notice {
+            Notice::VersionChange { connection, old_version, new_version, .. } => [
+                number(*connection), number(*old_version), new_version.map(number).unwrap_or(Value::Null),
+            ],
+            Notice::ForcedClose(connection) => [number(*connection), Value::Null, Value::Null],
+        };
         call_logged(realm, &callback, Value::Undefined, &args, "IndexedDB versionchange");
         realm.begin_task();
         realm.run_jobs();
+        let Notice::VersionChange { name, request, connection, .. } = notice else { continue; };
         let mut registry = registry.0.lock().unwrap();
-        if let Some(request) = registry.databases.get_mut(&(origin.clone(), notice.name))
-            .and_then(|db| db.opens.front_mut()).filter(|request| request.id == notice.request)
+        if let Some(request) = registry.databases.get_mut(&(origin.clone(), name))
+            .and_then(|db| db.opens.front_mut()).filter(|op| op.id == request)
         {
             if let Some(awaiting) = &mut request.awaiting {
-                awaiting.remove(&notice.connection);
+                awaiting.remove(&connection);
             }
         }
     }
@@ -350,14 +376,16 @@ enum ConnectionState {
     Upgrading(Ticket, Committed, u64),
     Deleted(u64),
     StorageError(io::Error),
+    Cancelled,
 }
 
 fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticket, id: Ticket) -> ConnectionState {
     let connection = registry.ticket();
-    let Some(db) = registry.databases.get_mut(key) else { return ConnectionState::Wait; };
-    let Some(op) = db.opens.front_mut().filter(|op| op.owner == owner && op.id == id) else {
-        return ConnectionState::Wait;
-    };
+    let Some(db) = registry.databases.get_mut(key) else { return ConnectionState::Cancelled; };
+    if !db.opens.front().is_some_and(|op| op.owner == owner && op.id == id) {
+        return if db.opens.iter().any(|op| op.owner == owner && op.id == id) { ConnectionState::Wait } else { ConnectionState::Cancelled };
+    }
+    let op = db.opens.front_mut().expect("validated connection ticket");
     if op.upgrade_connection.is_some() { return ConnectionState::Wait; }
     let old = db.committed.version;
     let version = op.version.unwrap_or(old.max(1));
@@ -376,7 +404,7 @@ fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticke
         if op.awaiting.is_none() {
             op.awaiting = Some(db.connections.keys().copied().collect());
             for (&connection, &target) in &db.connections {
-                registry.notices.entry(target).or_default().push(Notice {
+                registry.notices.entry(target).or_default().push(Notice::VersionChange {
                     name: key.1.clone(), request: id, connection, old_version: old, new_version,
                 });
             }
@@ -413,6 +441,7 @@ fn connection_reply(realm: &mut Realm, reply: ConnectionState) -> Value {
         ConnectionState::WrongVersion(old) => realm.new_array_value(vec![Value::str("version"), number(old)]),
         ConnectionState::Deleted(old) => realm.new_array_value(vec![Value::str("deleted"), number(old)]),
         ConnectionState::StorageError(error) => realm.new_array_value(vec![Value::str("storageError"), Value::str(&error.to_string())]),
+        ConnectionState::Cancelled => realm.new_array_value(vec![Value::str("cancelled")]),
         ConnectionState::Opened(connection, committed) => {
             let entries = snapshot(realm, &committed);
             realm.new_array_value(vec![Value::str("opened"), number(connection), number(committed.version), entries])
@@ -511,7 +540,9 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             Ok(Value::Null)
         }
         "startTx" => {
-            let Some(committed) = state.databases.get_mut(&key).and_then(|db| start_transaction(db, owner, ticket))
+            let Some(db) = state.databases.get_mut(&key) else { return Ok(Value::Undefined); };
+            if !db.transactions.iter().any(|tx| tx.id == ticket && tx.owner == owner) { return Ok(Value::Undefined); }
+            let Some(committed) = start_transaction(db, owner, ticket)
                 else { return Ok(Value::Null); };
             Ok(snapshot(realm, &committed))
         }
