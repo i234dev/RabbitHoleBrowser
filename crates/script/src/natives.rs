@@ -538,6 +538,12 @@ fn realm_global_of(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     Ok(Value::Object(realm.realm_global(r)))
 }
 
+fn callback_inactive(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let callback = arg(args, 0);
+    let inactive = crate::agent::multi_realm(realm) && crate::agent::callback_inactive(realm, &callback);
+    Ok(Value::Bool(inactive))
+}
+
 /// `__rhNative.fullyActive()`: is the running realm's document fully active
 /// (always, unless it is a removed frame's realm sharing an agent)?
 fn fully_active(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -836,6 +842,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "nodeKind", 1, node_kind);
     realm.define_method(o, "fullyActive", 0, fully_active);
     realm.define_method(o, "realmGlobalOf", 1, realm_global_of);
+    realm.define_method(o, "callbackInactive", 1, callback_inactive);
     realm.define_method(o, "postFromIncumbent", 3, post_from_incumbent);
     let dedicated_or_shared = {
         let state = state();
