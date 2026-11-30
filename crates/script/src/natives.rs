@@ -678,9 +678,19 @@ fn buffer_source_detached(realm: &mut Realm, _: Value, args: &[Value]) -> JsResu
 
 fn file_read_completion(realm: &mut Realm, _: Value, callbacks: &[Value]) -> JsResult<Value> {
     realm.call(arg(callbacks, 0), Value::Undefined, &[])?;
-    // `load` and conditional `loadend` belong to the same task. Drain the
-    // listener's jobs before checking whether it started another read.
-    realm.run_jobs();
+    // `load` and conditional `loadend` belong to the same task. Schedule
+    // slotchange and reactions as at a host checkpoint, including changes
+    // made by jobs queued by the load listener.
+    for _ in 0..16 {
+        if realm.timed_out() {
+            break;
+        }
+        crate::shadow::flush(realm);
+        realm.run_jobs();
+        if !crate::shadow::has_pending_reactions() && !crate::shadow::has_pending_slot_checks() {
+            break;
+        }
+    }
     realm.call(arg(callbacks, 1), Value::Undefined, &[])?;
     Ok(Value::Undefined)
 }

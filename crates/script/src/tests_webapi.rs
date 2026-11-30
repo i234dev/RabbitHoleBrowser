@@ -2365,6 +2365,34 @@ fn restarting_a_file_read_from_load_microtasks_suppresses_stale_loadend() {
 }
 
 #[test]
+fn file_read_completion_processes_slotchanges_before_loadend() {
+    let out = logs_of("<div id=host><span id=child slot=absent></span></div>", r#"
+        const host = document.getElementById('host');
+        const child = document.getElementById('child');
+        const shadow = host.attachShadow({ mode: 'open' });
+        shadow.innerHTML = '<slot name=assigned></slot>';
+        const reader = new FileReader();
+        shadow.querySelector('slot').addEventListener('slotchange', event => {
+            console.log('slotchange', reader.result);
+            if (event.target.assignedNodes().length) {
+                reader.readAsText(new Blob(['second']));
+            }
+        });
+        reader.onload = () => {
+            console.log('load', reader.result);
+            if (reader.result === 'first') {
+                child.setAttribute('slot', 'assigned');
+            } else {
+                Promise.resolve().then(() => child.setAttribute('slot', 'absent'));
+            }
+        };
+        reader.onloadend = () => console.log('loadend', reader.result);
+        reader.readAsText(new Blob(['first']));
+    "#);
+    assert_eq!(out, ["load first", "slotchange first", "load second", "slotchange second", "loadend second"]);
+}
+
+#[test]
 fn xhr_validates_methods_and_headers_before_sending() {
     let (mut env, mut host) = setup("<body></body>");
     let out = run(&mut env, &mut host, r#"
