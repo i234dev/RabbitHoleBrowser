@@ -75,6 +75,7 @@ pub const UNSUPPORTED_FEATURES: &[&str] = &[
     "export-defer",
     "import-text",
     "import-bytes",
+    #[cfg(not(feature = "experimental-private-extensibility"))]
     "nonextensible-applies-to-private",
     "await-dictionary",
     "error-stack-accessor",
