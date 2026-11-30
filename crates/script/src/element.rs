@@ -710,7 +710,7 @@ fn e_dataset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
         return Ok(cached);
     }
     let target = realm.new_object();
-    realm.set_host_data(target, Box::new(n));
+    crate::host::hold_node(realm, target, n);
     realm.set_class_name(target, "DOMStringMap");
     let p = make_proxy(realm, target, &[("get", dataset_get), ("set", dataset_set), ("has", dataset_has), ("deleteProperty", dataset_delete), ("ownKeys", dataset_own_keys), ("getOwnPropertyDescriptor", dataset_gopd)]);
     set_hidden(realm, w, "__dataset", p.clone());

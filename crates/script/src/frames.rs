@@ -7,7 +7,55 @@
 
 use crate::env::with_env;
 use crate::host::{arg, root_value, state};
-use rabbithole_js::{JsResult, Realm, Value};
+use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+pub(crate) type FrameProxyCache = Rc<RefCell<HashMap<u64, CachedFrameProxy>>>;
+
+pub(crate) struct CachedFrameProxy {
+    proxy: ObjectId,
+    lifetime: Weak<FrameProxyLifetime>,
+}
+
+/// A private object on the Proxy's target owns this token. The cache and
+/// its entries do not root either the Proxy or its backing realm.
+struct FrameProxyLifetime {
+    id: u64,
+    cache: Weak<RefCell<HashMap<u64, CachedFrameProxy>>>,
+}
+
+impl Drop for FrameProxyLifetime {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.upgrade() {
+            let mut cache = cache.borrow_mut();
+            if cache.get(&self.id).is_some_and(|entry| std::ptr::eq(entry.lifetime.as_ptr(), self)) {
+                cache.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
+    let proxy = state().borrow().frame_proxies.as_ref()?.borrow().get(&id)
+        .and_then(|entry| entry.lifetime.upgrade().map(|_| entry.proxy))?;
+    realm.heap.upgrade_weak(proxy)
+}
+
+fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId) {
+    let st = state();
+    let (cache, key) = {
+        let mut st = st.borrow_mut();
+        let key = PropertyKey::Symbol(st.frame_proxy_lifetime);
+        (st.frame_proxies.get_or_insert_with(Default::default).clone(), key)
+    };
+    let lifetime = Rc::new(FrameProxyLifetime { id, cache: Rc::downgrade(&cache) });
+    let marker = realm.new_object();
+    cache.borrow_mut().insert(id, CachedFrameProxy { proxy, lifetime: Rc::downgrade(&lifetime) });
+    realm.set_host_data(marker, Box::new(lifetime));
+    realm.define_property(target, key, Value::Object(marker), 0);
+}
 
 // A FrameId survives navigation, but transferred-port capabilities must not
 // reconnect to a new realm whose local bridge counter starts at zero.
@@ -59,9 +107,24 @@ pub(crate) fn install(realm: &mut Realm) {
     }
 }
 
+/// The realm (index in this agent) of the document of frame `id`, when
+/// that document shares this agent (see [`crate::agent`]).
+pub(crate) fn shared_realm(realm: &mut Realm, id: u64) -> Option<u16> {
+    if crate::agent::table(realm).is_none() || id == crate::agent::active().frame {
+        return None;
+    }
+    let serial = with_env(|env| env.frame_realm(id))?;
+    let index = crate::agent::entry_index(realm, serial)?;
+    crate::agent::realm_attached(realm, serial).then_some(index)
+}
+
 /// The document of frame `id` as a node of this realm (same-origin
-/// frames), or null.
+/// frames), or null. A frame sharing this agent: its realm's own wrapper
+/// of its document.
 pub(crate) fn frame_document_value(realm: &mut Realm, id: u64) -> Value {
+    if let Some(index) = shared_realm(realm, id) {
+        return realm.in_realm(index, |r| crate::host::wrap(r, crate::host::NodeRef::main(rabbithole_dom::Document::ROOT)));
+    }
     if id >= crate::host::FRAME_DOC as u64 || with_env(|env| env.frame_document(id).is_none()) {
         return Value::Null;
     }
@@ -90,6 +153,12 @@ pub(crate) fn named_child_target(name: &str) -> Option<u64> {
         return None;
     }
     with_env(|env| env.frame_named_child(env.frame_id(), name))
+}
+
+/// `postMessage` from the running realm to frame `args[0]` (message,
+/// targetOrigin, transfer follow).
+pub(crate) fn post_to_frame(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
+    api_call(realm, "postToFrame", args)
 }
 
 /// Deliver a message posted by another frame: a `MessageEvent` on window.
@@ -211,6 +280,19 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let what = realm.to_rust_string(arg(args, 1))?;
     Ok(match what.as_str() {
         "self" => Value::Number(id as f64),
+        "sharedEnabled" => Value::Bool(with_env(|env| env.shared_frame_agents())),
+        "cachedProxy" => cached_proxy(realm, id).unwrap_or(Value::Undefined),
+        "cacheProxy" => {
+            if let (Some(proxy), Some(target)) = (arg(args, 2).as_object(), arg(args, 3).as_object()) {
+                cache_proxy(realm, id, proxy, target);
+            }
+            Value::Undefined
+        }
+        // The current global backing a same-agent WindowProxy.
+        "shared" => match shared_realm(realm, id) {
+            Some(index) => Value::Object(realm.realm_global(index)),
+            None => Value::Null,
+        },
         "parent" => id_value(with_env(|env| env.frame_parent(id))),
         "top" => {
             let mut cur = id;

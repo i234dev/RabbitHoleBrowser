@@ -105,6 +105,8 @@
 
   // ------------------------------------------------------- window.postMessage
   hidden(g, 'postMessage', function postMessage(message, targetOrigin, transfer) {
+    // Called by another realm of this agent (a same-origin frame)?
+    const foreign = N.incumbentWindow() !== g;
     const options = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin : undefined;
     if (options) targetOrigin = options.targetOrigin;
     targetOrigin = targetOrigin === undefined ? '/' : String(targetOrigin);
@@ -112,7 +114,17 @@
     if (targetOrigin !== '*' && targetOrigin !== '/') {
       let u;
       try { u = new URL(targetOrigin); } catch (e) { throw domError(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${targetOrigin}' in a call to 'postMessage'.`, 'SyntaxError'); }
-      if (u.origin !== origin()) return;
+      if (!foreign && u.origin !== origin()) return;
+    }
+    if (foreign) {
+      // Posted from the calling realm, like through its WindowProxy of
+      // this window; a clone failure is this window's DOMException.
+      try {
+        return N.postFromIncumbent(message, targetOrigin, list);
+      } catch (e) {
+        if (e && e.name === 'DataCloneError' && !(e instanceof g.DOMException)) throw domError(e.message, 'DataCloneError');
+        throw e;
+      }
     }
     const { data, ports } = cloneWithPorts(message, list);
     task(() => g.dispatchEvent(new g.MessageEvent('message', { data, origin: origin(), source: g, ports })));

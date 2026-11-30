@@ -159,7 +159,7 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     if name.is_empty() { name = "_blank".to_string(); }
     let features = optional_string(realm, args, 2, "")?;
     let url = if raw.is_empty() { None } else {
-        Some(crate::host::resolve_url(&raw).ok_or_else(|| crate::misc::dom_exception(realm, "SyntaxError", "Invalid URL passed to window.open."))?)
+        Some(crate::host::in_entry_realm(realm, || crate::host::resolve_url(&raw)).ok_or_else(|| crate::misc::dom_exception(realm, "SyntaxError", "Invalid URL passed to window.open."))?)
     };
     let noreferrer = feature(&features, "noreferrer");
     let noopener = noreferrer || feature(&features, "noopener");

@@ -69,6 +69,10 @@ pub struct ShadowState {
     pub signal_slots: Vec<NodeRef>,
     /// DOM "element definition is running".
     pub defining: bool,
+    /// Custom elements defined in another realm's registry and adopted into
+    /// one of this realm's documents (same-origin frames): an element keeps
+    /// its definition.
+    pub foreign_defs: HashMap<NodeRef, std::rc::Rc<CeDefinition>>,
 }
 
 fn sstate<R>(f: impl FnOnce(&mut ShadowState) -> R) -> R {
@@ -93,36 +97,32 @@ pub(crate) fn definition_for(n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
     if let Some(def) = sstate(|s| s.instances.get(&n).cloned()) {
         return Some(def);
     }
-    with_doc(n.doc, |doc| definition_at(doc, n.node))
+    with_doc(n.doc, |doc| definition_at(doc, n))
 }
 
-fn definition_at(doc: &Document, n: NodeId) -> Option<std::rc::Rc<CeDefinition>> {
-    let element = doc.element(n).filter(|el| el.ns == rabbithole_dom::Namespace::Html)?;
-    let tag = &element.tag;
-    let is = doc.custom_element_is(n);
-    sstate(|s| {
-        if let Some(d) = s.definitions.get(tag) {
-            if d.extends.is_none() {
-                return Some(d.clone());
-            }
-        }
-        if let Some(is) = is {
-            if let Some(d) = s.definitions.get(is) {
-                if d.extends.as_deref() == Some(tag.as_str()) {
-                    return Some(d.clone());
-                }
-            }
-        }
-        None
-    })
+fn definition_at(doc: &Document, n: NodeRef) -> Option<std::rc::Rc<CeDefinition>> {
+    let element = doc.element(n.node).filter(|el| el.ns == rabbithole_dom::Namespace::Html)?;
+    sstate(|s| definition_in(s, n, &element.tag, doc.custom_element_is(n.node)))
 }
 
 pub(crate) fn any_definitions() -> bool {
-    sstate(|s| !s.definitions.is_empty())
+    sstate(|s| !s.definitions.is_empty() || !s.foreign_defs.is_empty())
+}
+
+/// The definition of custom element `n` in a realm's shadow state: its
+/// own (adopted from another realm), else its registry's by name.
+pub(crate) fn definition_in(s: &ShadowState, n: NodeRef, tag: &str, is: Option<&str>) -> Option<std::rc::Rc<CeDefinition>> {
+    if let Some(d) = s.foreign_defs.get(&n) {
+        return Some(d.clone());
+    }
+    match s.definitions.get(tag) {
+        Some(d) if d.extends.is_none() => Some(d.clone()),
+        _ => is.and_then(|is| s.definitions.get(is)).filter(|d| d.extends.as_deref() == Some(tag)).cloned(),
+    }
 }
 
 pub(crate) fn parser_constructs_element(doc: &Document, n: NodeId) -> bool {
-    doc.is_connected(n) && definition_at(doc, n).is_some()
+    doc.is_connected(n) && definition_at(doc, NodeRef::main(n)).is_some()
 }
 
 /// Connected to its document (the main one, a frame's, or one created by
@@ -474,7 +474,9 @@ fn ready_ce_reactions(realm: &Realm) -> Vec<CeReaction> {
     if st.ce_constructing.is_empty() || pending.is_empty() {
         return pending;
     }
-    let constructing: Vec<_> = st.ce_constructing.iter().filter_map(|entry| realm.host_data::<NodeRef>(entry.wrapper).copied()).collect();
+    let constructing: Vec<_> = st.ce_constructing.iter()
+        .filter_map(|entry| node_of(realm, &Value::Object(entry.wrapper)))
+        .collect();
     let mut ready = Vec::new();
     for mut reaction in pending {
         if constructing.contains(reaction.target_mut()) {

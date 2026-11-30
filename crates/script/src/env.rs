@@ -147,6 +147,8 @@ pub trait HostEnv {
         None
     }
     fn navigate(&mut self, url: Url, replace: bool);
+    fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
+    fn history_url_changed(&mut self, _url: &str) {}
     /// Decoded pixels of a loaded image element: (width, height, RGBA).
     fn image_pixels(&mut self, _node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
         None
@@ -237,6 +239,11 @@ pub trait HostEnv {
     /// Id of this document's frame.
     fn frame_id(&self) -> u64 {
         0
+    }
+    /// Does this document still have its browsing context? (False once
+    /// its frame element left the parent's document.)
+    fn has_browsing_context(&self) -> bool {
+        true
     }
     /// Parent frame of frame `id` (None for a top-level window).
     fn frame_parent(&self, _id: u64) -> Option<u64> {
@@ -351,6 +358,21 @@ pub trait HostEnv {
     /// [`HostEnv::frame_call`]: same-origin frames share the event loop, so
     /// their microtasks run when this realm's do.
     fn frame_checkpoint(&mut self) {}
+    /// Run `f` with the environment of frame `frame` when its document is
+    /// still the one of realm `serial` (a realm sharing this agent, see
+    /// [`crate::agent`]): a frame above or below this document. Returns
+    /// whether `f` ran (false: the frame is gone or holds another
+    /// document now).
+    fn with_frame_env(&mut self, _frame: u64, _serial: u64, _f: &mut dyn FnMut(&mut dyn HostEnv)) -> bool {
+        false
+    }
+    /// The realm (serial, see `ScriptHost::realm_serial`) of the document
+    /// of same-origin frame `id`, created if the document has none yet.
+    /// None for a cross-origin or missing frame.
+    fn frame_realm(&mut self, _id: u64) -> Option<u64> {
+        None
+    }
+    fn shared_frame_agents(&self) -> bool { false }
     /// This document finished loading again (a script-created parser of
     /// `document.open()` reached the end and the window fired `load`): a
     /// frame's container (`<iframe>`) fires `load` in the parent.
@@ -381,8 +403,9 @@ pub trait HostEnv {
 type EnvPtr = *mut (dyn HostEnv + 'static);
 
 thread_local! {
-    /// Stack of active environments (re-entrant entry points push/pop).
-    static ENV: RefCell<Vec<EnvPtr>> = const { RefCell::new(Vec::new()) };
+    /// Stack of active environments (re-entrant entry points push/pop),
+    /// each with the serial of the realm whose document it serves.
+    static ENV: RefCell<Vec<(EnvPtr, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// RAII guard that makes `env` reachable from native functions for the
@@ -390,14 +413,15 @@ thread_local! {
 pub(crate) struct EnvGuard;
 
 impl EnvGuard {
-    pub(crate) fn enter(env: &mut dyn HostEnv) -> EnvGuard {
+    /// `serial`: the realm (see [`crate::agent`]) whose document `env` is.
+    pub(crate) fn enter(env: &mut dyn HostEnv, serial: u64) -> EnvGuard {
         // SAFETY: the pointer is only dereferenced through `with_env` while
         // this guard is alive, i.e. while the `&mut dyn HostEnv` borrow that
         // produced it is still held by the calling entry point. The guard is
         // dropped before that borrow ends, and natives never store the
         // reference. The lifetime is erased only to put it in a thread-local.
         let ptr: EnvPtr = unsafe { std::mem::transmute::<*mut (dyn HostEnv + '_), EnvPtr>(env as *mut dyn HostEnv) };
-        ENV.with(|e| e.borrow_mut().push(ptr));
+        ENV.with(|e| e.borrow_mut().push((ptr, serial)));
         EnvGuard
     }
 }
@@ -410,18 +434,78 @@ impl Drop for EnvGuard {
     }
 }
 
-/// Run `f` with the current environment. Panics when called outside an
-/// entry point (a bindings bug).
+/// Run `f` with the environment of the realm whose natives run now.
+/// Panics when called outside an entry point (a bindings bug).
+///
+/// That is the innermost environment, except when a function of another
+/// realm of a shared agent is running (see [`crate::agent`]): then the
+/// environment of that realm's frame, found on the stack (an entry point
+/// of that frame is suspended below) or asked from the engine; a realm
+/// whose document is gone gets an environment without a document.
+#[inline]
 pub(crate) fn with_env<R>(f: impl FnOnce(&mut dyn HostEnv) -> R) -> R {
-    let ptr = ENV.with(|e| e.borrow().last().copied()).expect("script host: no active environment");
+    let active = crate::agent::active().serial;
+    let (ptr, found) = ENV.with(|e| {
+        let e = e.borrow();
+        let top = *e.last().expect("script host: no active environment");
+        if top.1 == active {
+            return (top.0, true);
+        }
+        match e.iter().rev().find(|x| x.1 == active) {
+            Some(x) => (x.0, true),
+            None => (top.0, false),
+        }
+    });
     // SAFETY: see `EnvGuard::enter`; the pointer is valid while the guard
     // that pushed it is alive, and we are inside that guard's scope. The
-    // stack discipline (push on enter, pop on drop) guarantees the innermost
-    // pointer belongs to the innermost live entry point. Natives run on the
-    // same thread and never hold two `&mut` to the env at once because
-    // `with_env` closures are not nested across engine calls.
+    // stack discipline (push on enter, pop on drop) guarantees the pointers
+    // belong to live entry points. Natives run on the same thread and never
+    // hold two `&mut` to the env at once because `with_env` closures are
+    // not nested across engine calls.
     let env: &mut dyn HostEnv = unsafe { &mut *ptr };
-    f(env)
+    if found {
+        return f(env);
+    }
+    foreign_env(env, f)
+}
+
+/// Is an environment of realm `serial` on the stack?
+pub(crate) fn env_on_stack(serial: u64) -> bool {
+    ENV.with(|e| e.borrow().iter().rev().any(|x| x.1 == serial))
+}
+
+/// Run `f` with the innermost environment, if any.
+pub(crate) fn with_top_env<R>(f: impl FnOnce(&mut dyn HostEnv) -> R) -> Option<R> {
+    let ptr = ENV.with(|e| e.borrow().last().map(|x| x.0))?;
+    // SAFETY: as in `with_env`.
+    Some(f(unsafe { &mut *ptr }))
+}
+
+/// [`with_env`] for a realm of a shared agent whose environment is not on
+/// the stack.
+#[cold]
+#[inline(never)]
+fn foreign_env<R>(outer: &mut dyn HostEnv, f: impl FnOnce(&mut dyn HostEnv) -> R) -> R {
+    let active = crate::agent::active();
+    let mut f = Some(f);
+    let mut out = None;
+    let reached = outer.with_frame_env(active.frame, active.serial, &mut |env| {
+        let _g = EnvGuard::enter(env, active.serial);
+        if let Some(f) = f.take() {
+            out = Some(f(env));
+        }
+    });
+    if let (true, Some(out)) = (reached, out) {
+        return out;
+    }
+    let f = f.take().expect("environment callback already ran");
+    let retired = crate::agent::retired_document(active);
+    let doc = match &retired {
+        Some(d) => crate::agent::DetachedDoc::Retired(d.0.borrow_mut()),
+        None => crate::agent::DetachedDoc::Empty(Document::new()),
+    };
+    let mut detached = crate::agent::DetachedEnv { outer, doc };
+    f(&mut detached)
 }
 
 pub(crate) fn env_active() -> bool {

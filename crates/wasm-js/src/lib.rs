@@ -57,7 +57,10 @@ struct State {
     extern_sweep_at: usize,
     extern_sweep_pending: bool,
     protos: Protos,
-    errors: Vec<Root>,
+    /// CompileError, LinkError, RuntimeError (kept alive by the state
+    /// object's own properties, not as roots: a realm whose objects are
+    /// all unreachable must be collectable).
+    errors: Vec<Value>,
     /// Private keys: instance → exports object, memory → buffer.
     key_exports: SymbolId,
     key_buffer: SymbolId,
@@ -109,7 +112,7 @@ fn new_host_object(realm: &mut Realm, proto: ObjectId, data: Box<dyn std::any::A
 /// Throw one of `WebAssembly.CompileError` (0), `LinkError` (1),
 /// `RuntimeError` (2).
 fn wasm_error(realm: &mut Realm, kind: usize, msg: &str) -> Value {
-    let ctor = st(realm).errors.get(kind).map(|r| r.value());
+    let ctor = st(realm).errors.get(kind).cloned();
     if let Some(c) = ctor {
         let m = realm.new_string(msg);
         if let Ok(e) = realm.construct(c, &[m], Value::Undefined) {
@@ -1430,9 +1433,10 @@ pub fn install(realm: &mut Realm) {
         let _ = realm.call(f, Value::Undefined, &[Value::Object(ns)]);
     }
     let mut errors = Vec::new();
-    for n in ["CompileError", "LinkError", "RuntimeError"] {
+    for (i, n) in ["CompileError", "LinkError", "RuntimeError"].into_iter().enumerate() {
         if let Ok(c) = realm.get_str(Value::Object(ns), n) {
-            errors.push(realm.root(c));
+            realm.define_property(sid, format!("error{i}").as_str(), c.clone(), 0);
+            errors.push(c);
         }
     }
     st(realm).errors = errors;

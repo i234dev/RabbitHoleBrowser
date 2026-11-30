@@ -54,6 +54,33 @@ thread_local! {
     static ANCESTORS: std::cell::RefCell<Vec<*mut Page>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Child pages detached from their owner while they run (see
+    /// [`Engine::with_child`]), innermost last: a realm sharing the agent
+    /// of such a page reaches its document here.
+    static DETACHED: std::cell::RefCell<Vec<*mut Page>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A page detached while it runs (or a frame below one) with frame id `id`.
+///
+/// # Safety
+/// As for [`ancestor_page`]: the pointers are live while their page runs
+/// detached; the returned borrow is used within the current host call.
+pub(crate) fn detached_page(id: u64) -> Option<&'static mut Page> {
+    let pages: Vec<*mut Page> = DETACHED.with(|d| d.borrow().iter().rev().copied().collect());
+    for p in pages {
+        // SAFETY: see above.
+        let page = unsafe { &mut *p };
+        if page.frame_id == id {
+            return Some(page);
+        }
+        if let Some(found) = find_frame_page_mut(page, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Keeps a page on the ancestor stack while one of its child frames runs.
 pub(crate) struct AncestorGuard;
 
@@ -75,6 +102,17 @@ impl Drop for AncestorGuard {
 /// The ancestor pages of the running child, nearest first.
 pub(crate) fn ancestors() -> Vec<*mut Page> {
     ANCESTORS.with(|a| a.borrow().iter().rev().copied().collect())
+}
+
+/// A pending lazy navigation has not replaced the child's initial document.
+pub(crate) fn initial_lazy_navigation_pending(frame: u64) -> bool {
+    ancestors().into_iter().any(|parent| {
+        // SAFETY: ancestors are live for the duration of the child's call.
+        let parent = unsafe { &*parent };
+        parent.frames.children.iter().any(|child| {
+            child.id == frame && child.lazy_load && (child.stale || child.pending.is_some())
+        })
+    })
 }
 
 /// An ancestor page (or a frame below one, e.g. a sibling) with frame id
@@ -259,6 +297,12 @@ pub struct FrameRegistry {
 }
 
 impl FrameRegistry {
+    pub(crate) fn history_url_changed(&mut self, id: u64, url: &str) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.url = url.to_owned();
+        }
+    }
+
     pub fn parent(&self, id: u64) -> Option<u64> {
         self.entries.get(&id).and_then(|e| e.parent)
     }
@@ -302,6 +346,12 @@ fn origin_of(page: &Page) -> String {
 
 pub(crate) fn page_origin(page: &Page) -> String {
     origin_of(page)
+}
+
+/// A serialized opaque origin never grants access to a shared realm.
+pub(crate) fn frame_access_origin(page: &Page, shared: bool) -> Option<String> {
+    let origin = origin_of(page);
+    (!shared || (!page.frame_origin_sandboxed && !matches!(origin.as_str(), "null" | ""))).then_some(origin)
 }
 
 /// The page of frame `id` anywhere below `page`.
@@ -351,6 +401,16 @@ impl Engine {
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         let r = {
             let _g = AncestorGuard::push(page);
+            DETACHED.with(|d| d.borrow_mut().push(&mut *child as *mut Page));
+            struct Pop;
+            impl Drop for Pop {
+                fn drop(&mut self) {
+                    DETACHED.with(|d| {
+                        d.borrow_mut().pop();
+                    });
+                }
+            }
+            let _p = Pop;
             f(&mut child)
         };
         if let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) {
@@ -414,11 +474,10 @@ impl Engine {
     /// (`parent.f()` from a child). None when the frame is cross-origin,
     /// gone, or running script itself.
     pub(crate) fn call_in_frame(&self, page: &mut Page, id: u64, call: rabbithole_script::FrameCall) -> Option<rabbithole_script::FrameReply> {
-        let origin = page_origin(page);
-        let history = matches!(&call, rabbithole_script::FrameCall::History { .. });
+        let origin = frame_access_origin(page, self.shared_frame_agents)?;
         let mut call = Some(call);
         let mut run = |child: &mut Page| {
-            if page_origin(child) != origin {
+            if frame_access_origin(child, self.shared_frame_agents).as_ref() != Some(&origin) {
                 return None;
             }
             // A document without scripts of its own (the initial
@@ -431,13 +490,6 @@ impl Engine {
                 let mut env = EngineEnv { engine: self, page: child };
                 host.frame_call(&mut env, call.take()?)
             };
-            if history {
-                if let Some(href) = host.location_override() {
-                    if let Some(entry) = self.frames.borrow_mut().entries.get_mut(&id) {
-                        entry.url = href;
-                    }
-                }
-            }
             child.script.host = Some(host);
             // Restyled and repainted on the next sync (or layout query).
             child.script.dom_dirty = true;
@@ -850,7 +902,8 @@ impl Engine {
         let loaded = self.loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled }));
+        let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, origin_sandboxed }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -1207,10 +1260,14 @@ impl Engine {
         let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled };
+        let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, origin_sandboxed };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
+        if child.url.scheme == "about" && child.url.path == "blank" && child.base_url == child.url {
+            child.base_url = frame_document_base(page);
+        }
         if let Some(e) = self.frames.borrow_mut().entries.get_mut(&id) {
             e.url = child.url.to_string();
         }
@@ -1645,12 +1702,17 @@ pub(crate) struct FrameContext {
     pub name: Option<String>,
     pub origin: Option<String>,
     pub scripts_disabled: bool,
+    pub origin_sandboxed: bool,
 }
 
 fn frame_scripts_disabled(inherited: bool, doc: &Document, node: NodeId) -> bool {
-    inherited || (doc.is_element(node, "iframe") && doc.attr(node, "sandbox").is_some_and(|sandbox| {
-        !sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("allow-scripts"))
-    }))
+    inherited || lacks_frame_sandbox_permission(doc, node, "allow-scripts")
+}
+
+fn lacks_frame_sandbox_permission(doc: &Document, node: NodeId, permission: &str) -> bool {
+    doc.is_element(node, "iframe") && doc.attr(node, "sandbox").is_some_and(|sandbox| {
+        !sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission))
+    })
 }
 
 fn frame_fallback_base(page: &Page) -> &Url {

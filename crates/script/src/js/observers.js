@@ -15,7 +15,7 @@
   const ros = new Set();
   const now = () => g.performance.now();
   const rect = (x, y, w, h) => new g.DOMRectReadOnly(x, y, w, h);
-  const isElement = (v) => v instanceof g.Element;
+  const isElement = (v) => N.nodeKind(v) === 1 || v instanceof g.Element;
 
   function updateActive() { N.setRenderObservers(ios.size + ros.size > 0); }
 
@@ -67,7 +67,7 @@
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'Function'.");
       options = options || {};
       const root = options.root === undefined ? null : options.root;
-      if (root !== null && !isElement(root) && !(root instanceof g.Document)) throw new TypeError("Failed to construct 'IntersectionObserver': Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'.");
+      if (root !== null && !isElement(root) && !((N.nodeKind(root) === 9 || root instanceof g.Document))) throw new TypeError("Failed to construct 'IntersectionObserver': Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'.");
       let thr = options.threshold === undefined ? [0] : options.threshold;
       thr = (Array.isArray(thr) ? thr : [thr]).map(Number);
       for (const t of thr) if (!(t >= 0 && t <= 1)) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
@@ -103,7 +103,7 @@
   function rootBoundsOf(io) {
     const st = io[S];
     let b;
-    if (st.root === null || st.root instanceof g.Document) {
+    if (st.root === null || (N.nodeKind(st.root) === 9 || st.root instanceof g.Document)) {
       b = { x: 0, y: 0, w: g.innerWidth, h: g.innerHeight };
     } else {
       if (!st.root.isConnected) return null;
@@ -123,7 +123,7 @@
         let tr = { x: 0, y: 0, w: 0, h: 0 };
         let ir = { x: 0, y: 0, w: 0, h: 0 };
         let intersecting = false;
-        const inRoot = target.isConnected && (st.root === null || st.root instanceof g.Document ? true : st.root !== target && st.root.contains(target));
+        const inRoot = target.isConnected && (st.root === null || (N.nodeKind(st.root) === 9 || st.root instanceof g.Document) ? true : st.root !== target && st.root.contains(target));
         let rendered = false;
         if (inRoot) {
           const r = target.getBoundingClientRect();

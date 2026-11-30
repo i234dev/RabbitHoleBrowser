@@ -101,6 +101,8 @@ pub struct HostState {
     /// document changed: `el.childNodes === el.childNodes`).
     pub child_lists: HashMap<NodeRef, (ObjectId, u64)>,
     pub protos: HashMap<&'static str, ObjectId>,
+    pub(crate) frame_proxies: Option<crate::frames::FrameProxyCache>,
+    pub(crate) frame_proxy_lifetime: rabbithole_js::SymbolId,
     /// Parsed selector syntax. Matches are recomputed for the current tree and scope.
     pub parsed_selectors: HashMap<JsStr, Rc<Vec<rabbithole_css::Selector>>>,
     /// Private property keys for URL <-> query-list GC edges. The keys do
@@ -225,6 +227,10 @@ pub struct HostState {
     /// The "throw-on-dynamic-markup-insertion counter" (raised while the
     /// parser runs custom element constructors).
     pub throw_on_dynamic_markup: u32,
+    /// GC roots this realm's setup added to the agent (see
+    /// `ScriptHost::drop`: they live with the realm once its document is
+    /// gone).
+    pub own_roots: Vec<ObjectId>,
 }
 
 pub(crate) struct CustomElementConstruction {
@@ -252,6 +258,16 @@ impl Drop for StateGuard {
             s.borrow_mut().pop();
         });
     }
+}
+
+/// The running realm of a shared agent changed (see
+/// [`crate::agent`]): its host state replaces the innermost active one.
+pub(crate) fn replace_active_state(state: Rc<RefCell<HostState>>) {
+    STATE.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            *top = state;
+        }
+    });
 }
 
 /// The active host state (inside an entry point).
@@ -497,6 +513,13 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     if let Some(id) = state().borrow().wrappers.get(&n) {
         return Value::Object(*id);
     }
+    if n.doc & FRAME_DOC != 0 && crate::agent::table(realm).is_some() {
+        // A node of a frame whose realm shares this agent: that realm's
+        // wrapper (one wrapper per node in the agent).
+        if let Some(index) = crate::frames::shared_realm(realm, (n.doc & !FRAME_DOC) as u64) {
+            return realm.in_realm(index, |r| wrap(r, NodeRef::main(n.node)));
+        }
+    }
     let (proto_name, class_name) = with_doc(n.doc, |doc| match &doc.node(n.node).data {
         rabbithole_dom::NodeData::Document => ("Document", "HTMLDocument"),
         rabbithole_dom::NodeData::Text(_) if doc.is_cdata(n.node) => ("CDATASection", "CDATASection"),
@@ -514,7 +537,7 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     });
     let p = proto(proto_name);
     let id = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(id, Box::new(n));
+    hold_node(realm, id, n);
     realm.set_class_name(id, class_name);
     let wrapper = if proto_name == "HTMLFormElement" {
         let factory = state().borrow().factories.get("formWrapper").cloned();
@@ -554,8 +577,87 @@ pub(crate) fn host_obj(realm: &Realm, v: &Value) -> Option<ObjectId> {
 
 /// The node a wrapper refers to.
 pub(crate) fn node_of(realm: &Realm, v: &Value) -> Option<NodeRef> {
-    let id = host_obj(realm, v)?;
-    realm.host_data::<NodeRef>(id).copied()
+    node_data(realm, host_obj(realm, v)?)
+}
+
+/// The host data of a node wrapper (or of an object holding a node, like
+/// `dataset` or a `style` declaration): the node, relative to the realm
+/// that made the object.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldNode {
+    pub(crate) node: NodeRef,
+    /// The realm (serial, see [`crate::agent`]) whose documents `node` is
+    /// relative to.
+    pub(crate) serial: u64,
+}
+
+impl HeldNode {
+    pub(crate) fn new(node: NodeRef) -> Self {
+        Self { node, serial: crate::agent::active().serial }
+    }
+
+    pub(crate) fn resolve(self, realm: &Realm) -> Option<NodeRef> {
+        if self.serial == crate::agent::active().serial {
+            return Some(self.node);
+        }
+        foreign_node(realm, self.node, self.serial)
+    }
+}
+
+/// Attach a node of the running realm to an object.
+pub(crate) fn hold_node(realm: &mut Realm, obj: ObjectId, node: NodeRef) {
+    realm.set_host_data(obj, Box::new(HeldNode::new(node)));
+}
+
+/// The node of a wrapper (or node holder) `id`, as a node of the running
+/// realm's documents.
+///
+/// A `NodeRef` names a document relative to the realm that made the
+/// wrapper (`doc == 0`: that realm's own document). When several realms
+/// share the agent (same-origin frames), a wrapper of another realm is
+/// translated: its frame's document becomes a frame document of this
+/// realm; a node of a realm whose document is gone is no node at all
+/// (never a node of the document that replaced it).
+#[inline]
+pub(crate) fn node_data(realm: &Realm, id: ObjectId) -> Option<NodeRef> {
+    realm.host_data::<HeldNode>(id)?.resolve(realm)
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_node(realm: &Realm, n: NodeRef, owner: u64) -> Option<NodeRef> {
+    let active = crate::agent::active();
+    let table = crate::agent::table(realm)?;
+    let e = table.entries.iter().flatten().find(|e| e.serial == owner)?;
+    if !e.attached {
+        // Its frame dropped its document: the nodes of its own document
+        // are those of the retired document (never the frame's new one).
+        if n.doc == 0 {
+            let doc = e.retired.as_ref()?.clone();
+            return Some(NodeRef { doc: doc.local_id(), node: n.node });
+        }
+        if n.doc & FRAME_DOC != 0 {
+            return None;
+        }
+    }
+    let frame_doc = |frame: u64| -> Option<u32> {
+        if frame == active.frame {
+            Some(0)
+        } else if frame < FRAME_DOC as u64 {
+            Some(FRAME_DOC | frame as u32)
+        } else {
+            None
+        }
+    };
+    let doc = if n.doc == 0 {
+        frame_doc(e.frame)?
+    } else if n.doc & FRAME_DOC != 0 {
+        frame_doc((n.doc & !FRAME_DOC) as u64)?
+    } else {
+        let aux = e.state.try_borrow().ok()?.extra_docs.get((n.doc - 1) as usize)?.clone();
+        aux.local_id()
+    };
+    Some(NodeRef { doc, node: n.node })
 }
 
 pub(crate) fn this_node(realm: &mut Realm, this: &Value, what: &str) -> JsResult<NodeRef> {
@@ -915,6 +1017,17 @@ pub(crate) fn is_fragment(n: NodeRef) -> bool {
 /// Base URL for resolving relative URLs in the main document.
 pub(crate) fn base_url() -> rabbithole_net::Url {
     with_env(|env| env.base_url())
+}
+
+/// Run `f` (a URL lookup) in the entry realm: Location setters, `assign()`
+/// and `window.open()` parse relative to the script that called them, which
+/// may be another frame's sharing this agent.
+pub(crate) fn in_entry_realm<T>(realm: &mut Realm, f: impl FnOnce() -> T) -> T {
+    let entry = realm.entry_realm();
+    if entry != realm.current_realm && crate::agent::multi_realm(realm) {
+        return realm.in_realm(entry, |_| f());
+    }
+    f()
 }
 
 pub(crate) fn resolve_url(href: &str) -> Option<rabbithole_net::Url> {

@@ -49,6 +49,12 @@ pub struct ScriptState {
     pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
     pub host: Option<ScriptHost>,
     frame_task_scope: OnceCell<Rc<()>>,
+    /// The agent of `host`'s realm, also while the host runs (taken out of
+    /// `host`): same-origin frames created meanwhile join it.
+    pub(crate) agent: Option<rabbithole_script::Agent>,
+    /// `host`'s realm serial (see `ScriptHost::realm_serial`), also while
+    /// it runs.
+    pub(crate) realm_serial: Option<u64>,
     console_busy: bool,
     /// DOM changed by scripts since the last style/layout.
     pub dom_dirty: bool,
@@ -323,7 +329,11 @@ impl HostEnv for EngineEnv<'_> {
         let doc = &self.page.doc;
         if let Some(head) = doc.head() {
             if let Some(b) = doc.children(head).find(|&c| doc.is_element(c, "base") && doc.attr(c, "href").is_some()) {
-                if let Some(u) = doc.attr(b, "href").and_then(|h| self.page.url.join(h.trim())) {
+                // (An about:blank or srcdoc document resolves it against its
+                // fallback base URL, its creator's; data: and javascript:
+                // base URLs are ignored.)
+                let fallback = if self.page.url.scheme == "about" { &self.page.base_url } else { &self.page.url };
+                if let Some(u) = doc.attr(b, "href").and_then(|h| fallback.join(h.trim())).filter(|u| !matches!(u.scheme.as_str(), "data" | "javascript")) {
                     return u;
                 }
             }
@@ -637,6 +647,15 @@ impl HostEnv for EngineEnv<'_> {
             replace,
         });
     }
+    fn reload_document(&mut self, url: Url) {
+        if url.scheme == "about" && url.path == "blank" && crate::frames::initial_lazy_navigation_pending(self.page.frame_id) {
+            return;
+        }
+        self.navigate(url, true);
+    }
+    fn history_url_changed(&mut self, url: &str) {
+        self.engine.frames.borrow_mut().history_url_changed(self.page.frame_id, url);
+    }
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
         let request = self.page.submit_request(form, submitter, &|_| Vec::new());
         self.navigate_form_request(form, submitter, request);
@@ -767,6 +786,18 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_id(&self) -> u64 {
         self.page.frame_id
     }
+    fn has_browsing_context(&self) -> bool {
+        if self.page.frame_depth == 0 {
+            return true;
+        }
+        let Some(&parent) = crate::frames::ancestors().first() else { return true };
+        // SAFETY: see `frames::ancestor_page`; only read here.
+        let parent = unsafe { &*parent };
+        match parent.frames.children.iter().find(|c| c.id == self.page.frame_id) {
+            Some(c) => parent.doc.is_connected(c.node),
+            None => true,
+        }
+    }
     fn frame_parent(&self, id: u64) -> Option<u64> {
         self.engine.frames.borrow().parent(id)
     }
@@ -844,27 +875,36 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn ensure_frame_in(&mut self, owner: u64, node: NodeId) -> Option<u64> {
         if owner == self.page.frame_id { return self.ensure_frame(node); }
-        let origin = crate::frames::page_origin(self.page);
         let engine = self.engine;
+        let origin = crate::frames::frame_access_origin(self.page, engine.shared_frame_agents)?;
         let owner_page = if let Some(ancestor) = crate::frames::ancestor_page(owner) { ancestor }
             else { crate::frames::find_frame_page_mut(self.page, owner)? };
-        if crate::frames::page_origin(owner_page) != origin || !owner_page.doc.is_connected(node) { return None; }
+        if crate::frames::frame_access_origin(owner_page, engine.shared_frame_agents).as_ref() != Some(&origin)
+            || !owner_page.doc.is_connected(node) { return None; }
         if let Some(child) = owner_page.frames.get(node) { return Some(child.id); }
         engine.create_blank_frame(owner_page, node)
     }
     fn frame_document(&mut self, id: u64) -> Option<&mut Document> {
-        let origin = crate::frames::page_origin(self.page);
+        let shared = self.engine.shared_frame_agents;
+        let origin = crate::frames::frame_access_origin(self.page, shared)?;
         if let Some(anc) = crate::frames::ancestor_page(id) {
             // The parent / top document (or a sibling frame's), reached
             // while this frame runs detached from it.
-            if crate::frames::page_origin(anc) != origin {
+            if crate::frames::frame_access_origin(anc, shared).as_ref() != Some(&origin) {
                 return None;
             }
             anc.script.dom_dirty = true;
             return Some(&mut anc.doc);
         }
-        let child = crate::frames::find_frame_page_mut(self.page, id)?;
-        if crate::frames::page_origin(child) != origin {
+        let own = self.page.frame_id;
+        let child = if crate::frames::find_frame_page_mut(self.page, id).is_some() {
+            crate::frames::find_frame_page_mut(self.page, id)?
+        } else {
+            // A frame below this document running detached right now (its
+            // realm shares the agent of the script calling here).
+            crate::frames::detached_page(id).filter(|p| p.frame_id != own)?
+        };
+        if crate::frames::frame_access_origin(child, shared).as_ref() != Some(&origin) {
             return None;
         }
         // The caller may change it: restyle the frame on the next sync.
@@ -972,6 +1012,95 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn frame_checkpoint(&mut self) {
         self.engine.frame_microtasks(self.page);
+    }
+    fn shared_frame_agents(&self) -> bool {
+        self.engine.shared_frame_agents
+    }
+    fn frame_realm(&mut self, id: u64) -> Option<u64> {
+        if !self.shared_frame_agents() {
+            return None;
+        }
+        if id == self.page.frame_id {
+            return self.page.script.realm_serial;
+        }
+        let origin = crate::frames::frame_access_origin(self.page, true)?;
+        let engine = self.engine;
+        let mut get = |p: &mut Page| -> Option<u64> {
+            if crate::frames::frame_access_origin(p, true).as_ref() != Some(&origin) {
+                return None;
+            }
+            // A document without scripts of its own (the initial
+            // about:blank) gets its realm when another realm first
+            // reaches it.
+            if p.script.realm_serial.is_none() && !p.script.scripts_ran && engine.scripting {
+                engine.ensure_script_host(p);
+            }
+            p.script.realm_serial
+        };
+        if let Some(anc) = crate::frames::ancestor_page(id) {
+            return get(anc);
+        }
+        if let Some(detached) = crate::frames::detached_page(id) {
+            return get(detached);
+        }
+        engine.with_frame(self.page, id, &mut get).flatten()
+    }
+    fn with_frame_env(&mut self, frame: u64, serial: u64, f: &mut dyn FnMut(&mut dyn HostEnv)) -> bool {
+        let holds = |p: &Page| p.script.host.as_ref().is_some_and(|h| h.realm_serial() == serial);
+        if frame == self.page.frame_id {
+            return false;
+        }
+        // A navigation the frame's realm starts from another frame's script
+        // (`frame.contentWindow.location.href = ...`) is a navigation of
+        // that frame, as through `navigate_frame`.
+        fn own_navigation(page: &mut Page, before: bool) -> Option<Url> {
+            if before {
+                return None;
+            }
+            page.script.pending_navigation.take().map(|n| n.request.url)
+        }
+        let nav;
+        if let Some(anc) = crate::frames::ancestor_page(frame) {
+            if !holds(anc) {
+                return false;
+            }
+            let before = anc.script.pending_navigation.is_some();
+            {
+                let mut env = EngineEnv { engine: self.engine, page: anc };
+                f(&mut env);
+            }
+            nav = own_navigation(anc, before);
+        } else {
+            let mut ran = false;
+            let mut started = None;
+            let engine = self.engine;
+            engine.with_frame(self.page, frame, &mut |child| {
+                if holds(child) {
+                    let before = child.script.pending_navigation.is_some();
+                    {
+                        let mut env = EngineEnv { engine, page: child };
+                        f(&mut env);
+                    }
+                    child.script.dom_dirty = true;
+                    started = own_navigation(child, before);
+                    ran = true;
+                }
+            });
+            if !ran {
+                return false;
+            }
+            // Restyle the frame (and start the loads its script requested)
+            // on this document's next sync.
+            let _ = crate::frames::find_frame_page_mut(self.page, frame);
+            nav = started;
+        }
+        if let Some(url) = nav {
+            if !self.engine.replace_pending_frame_navigation(self.page, frame, &url) {
+                self.engine.frames.borrow_mut().navigations.push((frame, url));
+                crate::frames::set_mail_pending();
+            }
+        }
+        true
     }
     fn document_load_complete(&mut self) {
         self.ensure_layout();
@@ -1120,10 +1249,7 @@ impl Engine {
         page.script.load_complete = false;
         let scripts = std::mem::take(&mut page.scripts);
         let prepared = if page.script.service_worker_client.is_some() { page.script.host.take() } else { None };
-        let host = prepared.unwrap_or_else(|| {
-            let mut env = EngineEnv { engine: self, page };
-            ScriptHost::new(&mut env)
-        });
+        let host = prepared.unwrap_or_else(|| self.new_script_host(page));
         page.script.host = Some(host);
         let mut classic = Vec::new();
         let mut deferred = Vec::new();
@@ -1149,16 +1275,64 @@ impl Engine {
     /// Give a loaded page that had no scripts of its own a script host
     /// (its realm), as after a completed load.
     pub(crate) fn ensure_script_host(&self, page: &mut Page) {
-        if page.script.host.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
+        if page.script.host.is_some() || page.script.realm_serial.is_some() || page.script.scripts_ran || page.script.pending_scripts.is_some() {
             return;
         }
         page.script.scripts_ran = true;
         page.script.load_complete = !page.script.waiting_for_frame_load;
+        let host = self.new_script_host(page);
+        page.script.host = Some(host);
+    }
+
+    /// Create the script host (realm) of `page`'s document. A frame joins
+    /// the agent of its nearest ancestor of the same (non-opaque) origin:
+    /// same-origin documents of a page share objects directly (see
+    /// `rabbithole_script::Agent`); any other document gets its own agent.
+    pub(crate) fn new_script_host(&self, page: &mut Page) -> ScriptHost {
+        // An agent made for this document by a same-origin frame that ran
+        // first (its first realm is this document's), or an ancestor's.
+        let agent = page.script.agent.clone().filter(|_| page.script.realm_serial.is_none()).or_else(|| self.shared_agent_for(page));
         let host = {
             let mut env = EngineEnv { engine: self, page };
-            ScriptHost::new(&mut env)
+            match &agent {
+                Some(agent) => ScriptHost::new_in_agent(&mut env, agent),
+                None => ScriptHost::new(&mut env),
+            }
         };
-        page.script.host = Some(host);
+        page.script.agent = Some(host.agent());
+        page.script.realm_serial = Some(host.realm_serial());
+        host
+    }
+
+    fn shared_agent_for(&self, page: &Page) -> Option<rabbithole_script::Agent> {
+        if page.frame_depth == 0 || !self.shared_frame_agents {
+            return None;
+        }
+        let origin = crate::frames::frame_access_origin(page, true)?;
+        for p in crate::frames::ancestors() {
+            // SAFETY: live while this frame is processed (see
+            // `frames::ancestor_page`); only read here.
+            let p = unsafe { &*p };
+            if p.frame_id == page.frame_id || crate::frames::frame_access_origin(p, true).as_ref() != Some(&origin) {
+                continue;
+            }
+            if let Some(agent) = &p.script.agent {
+                return Some(agent.clone());
+            }
+        }
+        // No same-origin ancestor has scripts yet: make the agent of the
+        // nearest one now, its document's realm comes when it needs one.
+        for p in crate::frames::ancestors() {
+            // SAFETY: as above; the ancestor is only reachable here while
+            // this frame is processed detached from it.
+            let p = unsafe { &mut *p };
+            if p.frame_id != page.frame_id && crate::frames::frame_access_origin(p, true).as_ref() == Some(&origin) && p.script.realm_serial.is_none() {
+                let agent = rabbithole_script::Agent::new_for_page();
+                p.script.agent = Some(agent.clone());
+                return Some(agent);
+            }
+        }
+        None
     }
 
     /// Are load-time scripts still waiting to run?
@@ -1701,10 +1875,7 @@ impl Engine {
     pub fn eval_with_outcome(&self, page: &mut Page, src: &str) -> (String, ScriptOutcome) {
         let Some(mut host) = page.script.host.take() else {
             // No scripts ran: create a host on demand.
-            let h = {
-                let mut env = EngineEnv { engine: self, page };
-                ScriptHost::new(&mut env)
-            };
+            let h = self.new_script_host(page);
             page.script.host = Some(h);
             return self.eval_with_outcome(page, src);
         };
