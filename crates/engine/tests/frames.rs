@@ -106,6 +106,20 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
                 "/async/fast.js" => ("200 OK", "text/javascript", "mark('fast:' + document.currentScript.id); document.write('<p id=ignored>'); Promise.resolve().then(() => mark('fast job'))"),
                 "/async/child.js" => ("200 OK", "text/javascript", "parent.mark('child script')"),
                 "/async/missing.js" => ("404 Not Found", "text/javascript", "mark('unexpected')"),
+                "/leave/first" => ("200 OK", "text/html", "
+                    <script>
+                        window.onbeforeunload = () => {
+                            parent.postMessage('leaving:' + location.pathname, '*');
+                        };
+                    </script>"),
+                "/leave/reentrant" => ("200 OK", "text/html", "
+                    <script>
+                        window.onbeforeunload = () => {
+                            window.onbeforeunload = null;
+                            parent.replaceFrameSource();
+                            parent.postMessage('leaving:' + location.pathname, '*');
+                        };
+                    </script>"),
                 path if path.ends_with(".svg") => ("200 OK", "image/svg+xml", r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#),
                 _ => ("200 OK", "text/html", "<p>"),
             };
@@ -126,6 +140,98 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
         }
     });
     FrameRequestRecorder { origin, requests, _stop: stop }
+}
+
+#[test]
+fn lazy_frame_replacement_notifies_the_parent_before_request_and_load() {
+    let (release, gate) = mpsc::channel();
+    let recorder = record_frame_requests_with_gates(HashMap::from([("/leave/second", gate)]));
+    let mut e = engine();
+    let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <div style="height:6000px"></div>
+        <iframe id="subject" loading="lazy" src="/leave/first"
+                onload="log.push(this.contentWindow.location.pathname)"></iframe>
+        <script>
+            var log = [];
+            var subject = document.getElementById('subject');
+            addEventListener('message', e => {
+                log.push(e.data + ':' + (e.source === subject.contentWindow));
+            });
+        </script>
+    "#, url, Viewport { width: 800.0, height: 600.0 });
+
+    e.set_page_scroll(&mut page, 0.0, 6000.0);
+    settle(&e, &mut page);
+    assert_eq!(recorder.paths(), ["/leave/first"]);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "/leave/first");
+
+    e.set_page_scroll(&mut page, 0.0, 0.0);
+    eval(&e, &mut page, "subject.src = '/leave/second'");
+    settle(&e, &mut page);
+    assert!(recorder.paths().is_empty());
+    assert_eq!(eval(&e, &mut page, "log.join()"), "/leave/first");
+    assert_eq!(eval(&e, &mut page, "subject.contentWindow.location.pathname"), "/leave/first");
+
+    e.set_page_scroll(&mut page, 0.0, 6000.0);
+    assert!(recorder.paths().is_empty());
+    e.tick(&mut page);
+    assert_eq!(recorder.requests.recv_timeout(Duration::from_secs(2)).unwrap().0, "/leave/second");
+    assert_eq!(eval(&e, &mut page, "log.join()"), "/leave/first,leaving:/leave/first:true");
+    assert_eq!(eval(&e, &mut page, "subject.contentWindow.location.pathname"), "/leave/first");
+
+    release.send(()).unwrap();
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "/leave/first,leaving:/leave/first:true,/leave/second");
+}
+
+#[test]
+fn beforeunload_can_supersede_the_prepared_navigation() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <iframe id="subject" src="/leave/reentrant"
+                onload="log.push(this.contentWindow.location.pathname)"></iframe>
+        <script>
+            var log = [];
+            var subject = document.getElementById('subject');
+            function replaceFrameSource() { subject.src = '/leave/latest'; }
+            addEventListener('message', e => log.push(e.data));
+        </script>
+    "#, url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert_eq!(recorder.paths(), ["/leave/reentrant"]);
+
+    eval(&e, &mut page, "subject.src = '/leave/superseded'");
+    settle(&e, &mut page);
+    assert_eq!(recorder.paths(), ["/leave/latest"]);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "/leave/reentrant,leaving:/leave/reentrant,/leave/latest");
+}
+
+#[test]
+fn nested_beforeunload_message_can_remove_its_receiving_frame() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <iframe id="owner" srcdoc="
+            <iframe id='leaf' src='/leave/first'></iframe>
+            <script>
+                addEventListener('message', e => {
+                    if (e.data === 'leaving:/leave/first') frameElement.remove();
+                });
+            </script>
+        "></iframe>
+        <iframe id="sibling" srcdoc="<p id='preserved'>sibling</p>"></iframe>
+    "#, url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert_eq!(recorder.paths(), ["/leave/first"]);
+
+    eval(&e, &mut page, "document.getElementById('owner').contentDocument.getElementById('leaf').src = '/leave/replacement'");
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "document.getElementById('owner') === null"), "true");
+    assert_eq!(eval(&e, &mut page, "document.getElementById('sibling').contentDocument.getElementById('preserved').textContent"), "sibling");
 }
 
 #[test]
