@@ -2258,6 +2258,13 @@ mod tests {
     }
 
     #[test]
+    fn lang_matching_rejects_overlong_subtags() {
+        assert!(lang_range_matches("fr", "fr-standard"));
+        assert!(!lang_range_matches("fr", "fr-ninechars"));
+        assert!(!lang_range_matches("*-ch", "fr-ninechars-ch"));
+    }
+
+    #[test]
     fn parse_and_specificity() {
         let sels = parse("div#main > p.intro.big a[href^='http'], *:not(.x)");
         assert_eq!(sels.len(), 2);
@@ -2399,8 +2406,11 @@ pub fn lang_range_matches(range: &str, tag: &str) -> bool {
     if tag.is_empty() {
         return false;
     }
-    let r: Vec<&str> = range.split('-').collect();
     let t: Vec<&str> = tag.split('-').collect();
+    if t.iter().any(|subtag| subtag.len() > 8) {
+        return false;
+    }
+    let r: Vec<&str> = range.split('-').collect();
     if r[0] != "*" && r[0] != t[0] {
         return false;
     }
