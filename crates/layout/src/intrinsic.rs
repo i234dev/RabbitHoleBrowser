@@ -75,7 +75,10 @@ impl<'a> Layouter<'a> {
         let repeat_pct = b.formatting == Formatting::Grid
             && (pct(b.style.min_width) || pct(b.style.max_width) || pct(b.style.min_height) || pct(b.style.max_height))
             && b.style.grid_template_columns.iter().chain(b.style.grid_template_rows.iter()).any(|t| matches!(t, rabbithole_style::TrackListItem::Repeat { count: None, .. }));
-        if forced_h.is_none() && !repeat_pct {
+        let flex_limit_pct = b.formatting == Formatting::Flex
+            && crate::flex::wraps_columns(&b.style)
+            && (pct(b.style.min_height) || pct(b.style.max_height));
+        if forced_h.is_none() && !repeat_pct && !flex_limit_pct {
             if let Some(c) = b.intrinsic_cache {
                 return c;
             }
@@ -102,11 +105,10 @@ impl<'a> Layouter<'a> {
             _ => None,
         });
         // Whether this result depends on the containing block's height.
-        let mut reads_outer = forced_h.is_some();
+        let mut reads_outer = forced_h.is_some() || repeat_pct || flex_limit_pct;
         let saved_cb = std::mem::replace(&mut self.intrinsic_cb_h, own_h);
         let saved_used = std::mem::replace(&mut self.intrinsic_cb_used, false);
         let saved_repeat = repeat_pct.then(|| std::mem::replace(&mut self.repeat_cb, (cb_w, outer_h)));
-        reads_outer |= repeat_pct;
         let mut result = if b.formatting == Formatting::Table {
             // A table is never narrower than its columns.
             let (min, max) = self.table_intrinsic(b);
@@ -123,7 +125,7 @@ impl<'a> Layouter<'a> {
             // (`fit-content` as min-content / max-content).
             let kw_min = style.min_width.is_intrinsic() || rabbithole_style::is_fit_content_fn(style.min_width);
             if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
-                let (cmin, cmax) = self.intrinsic_contents(b);
+                let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
                 let (lo, hi) = match style.min_width {
                     Length::MinContent => (cmin, cmin),
                     Length::MaxContent => (cmax, cmax),
@@ -172,7 +174,7 @@ impl<'a> Layouter<'a> {
             let to_w = |h: f32| if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { ((h + pb_v) * ratio - pb).max(0.0) } else { h * ratio };
             let h_min = style.min_height.resolve_definite(outer_h).map(adj_v).unwrap_or(0.0);
             let h_max = style.max_height.resolve_definite(outer_h).map(adj_v).unwrap_or(f32::INFINITY).max(h_min);
-            let (cmin, cmax) = self.intrinsic_contents(b);
+            let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
             match own_h {
                 Some(h) => {
                     let w = to_w(h.clamp(h_min, h_max)).max(cmin);
@@ -184,7 +186,7 @@ impl<'a> Layouter<'a> {
                 }
             }
         } else {
-            self.intrinsic_contents(b)
+            self.intrinsic_contents(b, outer_h)
         };
         let children_read = self.intrinsic_cb_used;
         self.intrinsic_cb_h = saved_cb;
@@ -205,19 +207,19 @@ impl<'a> Layouter<'a> {
 
     /// (min, max) of a box's contents by formatting context.
     #[inline]
-    pub(crate) fn intrinsic_contents(&mut self, b: &mut LayoutBox) -> (f32, f32) {
+    pub(crate) fn intrinsic_contents(&mut self, b: &mut LayoutBox, outer_h: Option<f32>) -> (f32, f32) {
         if b.style.multicol && matches!(b.formatting, Formatting::Inline | Formatting::Block) {
             if let Some(r) = crate::multicol::spanner_intrinsic(self, b) {
                 return r;
             }
-            let r = self.intrinsic_flow(b);
+            let r = self.intrinsic_flow(b, outer_h);
             return crate::multicol::intrinsic(&b.style, r);
         }
-        self.intrinsic_flow(b)
+        self.intrinsic_flow(b, outer_h)
     }
 
     #[inline]
-    fn intrinsic_flow(&mut self, b: &mut LayoutBox) -> (f32, f32) {
+    fn intrinsic_flow(&mut self, b: &mut LayoutBox, outer_h: Option<f32>) -> (f32, f32) {
         {
             match b.formatting {
                 Formatting::Inline => self.inline_intrinsic(b),
@@ -263,7 +265,7 @@ impl<'a> Layouter<'a> {
                     }
                     (min, max.max(floats.max_width()))
                 }
-                Formatting::Flex => self.flex_intrinsic(b),
+                Formatting::Flex => self.flex_intrinsic(b, outer_h),
                 Formatting::Grid => self.grid_intrinsic(b),
                 Formatting::Table => self.table_intrinsic(b),
                 Formatting::TableWrapper => {

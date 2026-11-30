@@ -1153,7 +1153,7 @@ impl<'a> Layouter<'a> {
     }
 
     /// Intrinsic (min-content, max-content) widths of a flex container.
-    pub(crate) fn flex_intrinsic(&mut self, b: &mut LayoutBox) -> (f32, f32) {
+    pub(crate) fn flex_intrinsic(&mut self, b: &mut LayoutBox, outer_h: Option<f32>) -> (f32, f32) {
         let style = b.style.clone();
         let row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         let wraps = is_multi_line(&style);
@@ -1161,11 +1161,11 @@ impl<'a> Layouter<'a> {
             // Column wrap: the lines' widths depend on how the items break
             // at the container's (maximum) height.
             let pb_v = crate::block::vertical_extras(&style);
-            let max_h = match style.max_height {
-                Length::Px(v) => Some(if style.box_sizing == BoxSizing::BorderBox { (v - pb_v).max(0.0) } else { v }),
-                _ => None,
-            };
-            if let Some(limit) = self.intrinsic_cb_h.or(max_h) {
+            let (min_h, max_h) = self.height_limits(&style, outer_h, pb_v);
+            let limit = self.intrinsic_cb_h
+                .map(|h| h.clamp(min_h, max_h))
+                .or_else(|| max_h.is_finite().then_some(max_h));
+            if let Some(limit) = limit {
                 self.intrinsic_cb_used |= self.intrinsic_cb_h.is_some();
                 return self.column_wrap_intrinsic(b, limit);
             }
@@ -1206,7 +1206,11 @@ impl<'a> Layouter<'a> {
             if row {
                 if let Length::Px(basis) = c.style.flex_basis {
                     let pb = crate::block::horizontal_extras(&c.style, 0.0);
-                    let inner = if c.style.box_sizing == BoxSizing::BorderBox { (basis - pb).max(0.0) } else { basis };
+                    let border_box = c.style.box_sizing == BoxSizing::BorderBox;
+                    let min = resolve_size(c.style.min_width, None, border_box, pb).unwrap_or(0.0);
+                    let max = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(min);
+                    let inner = if border_box { (basis - pb).max(0.0) } else { basis };
+                    let inner = inner.clamp(min, max);
                     cmax = cmax.max(inner);
                     // An item that cannot shrink keeps its flex basis.
                     cmin = if c.style.flex_shrink == 0.0 { cmin.max(inner) } else { cmin.min(inner) };
@@ -1328,6 +1332,10 @@ impl<'a> Layouter<'a> {
 /// balance lines).
 fn is_multi_line(style: &ComputedStyle) -> bool {
     style.flex_wrap != FlexWrap::NoWrap && !(style.webkit_box && style.flex_wrap_balance)
+}
+
+pub(crate) fn wraps_columns(style: &ComputedStyle) -> bool {
+    matches!(style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse) && is_multi_line(style)
 }
 
 /// [`break_lines`] as ranges of item indices, into `out`.
