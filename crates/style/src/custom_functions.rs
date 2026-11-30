@@ -238,6 +238,16 @@ impl<'a> FunctionEvaluation<'a> {
         None
     }
 
+    pub(super) fn inherit(self, body: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
+        let frame = self.locals?;
+        let (name, fallback) = split_at_first(body, &Token::Comma)
+            .map_or((trim(body), None), |(name, fallback)| (name, Some(fallback)));
+        let [Token::Ident(name)] = name else { return None };
+        if !name.starts_with("--") { return None; }
+        let outside = Self { locals: frame.parent, defaults: None, ..self };
+        outside.variable(name, vars, depth).or_else(|| substitute_value(fallback?, vars, depth + 1, Some(self)))
+    }
+
     fn condition(self, condition: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
         if matches!(condition, [Token::Ident(word)] if word.eq_ignore_ascii_case("else")) {
             return Some(true);
@@ -321,6 +331,22 @@ fn compute_value(syntax: &Syntax, mut value: Vec<Token>) -> Option<Vec<Token>> {
         Some("number" | "integer") => {
             let n = number(tokens)?;
             value = vec![Token::Number(if kind == Some("integer") { (n + 0.5).floor() } else { n })];
+        }
+        Some("angle") => {
+            let degrees = crate::props::angle(tokens)?.to_degrees();
+            value = vec![Token::Dimension(degrees, "deg".into())];
+        }
+        Some("time") => {
+            let seconds = |token: &Token| match token {
+                Token::Dimension(time, unit) if unit.eq_ignore_ascii_case("ms") => Some(*time / 1000.0),
+                Token::Dimension(time, unit) if unit.eq_ignore_ascii_case("s") => Some(*time),
+                _ => None,
+            };
+            let seconds = match tokens {
+                [token] => seconds(token),
+                _ => crate::props::math_value(tokens, &seconds),
+            }?;
+            value = vec![Token::Dimension(seconds, "s".into())];
         }
         Some("length" | "length-percentage" | "percentage") if matches!(tokens.first(), Some(Token::Function(_))) => {
             let length = parse_length(tokens)?;
