@@ -189,12 +189,18 @@
   defaults(g.URL, { username: function () { const m = /^[a-z][a-z0-9+.-]*:\/\/([^@/?#]*)@/i.exec(this.href); return m ? decodeURIComponent(m[1].split(':')[0]) && m[1].split(':')[0] : ''; }, password: function () { const m = /^[a-z][a-z0-9+.-]*:\/\/([^@/?#]*)@/i.exec(this.href); return m && m[1].includes(':') ? m[1].slice(m[1].indexOf(':') + 1) : ''; } });
 
   // ------------------------------------------------------- Request/Response
-  const used = new WeakSet();
   const bodies = new WeakMap();
   // `new Response(readableStream)`: the stream is the body; reading the
   // response drains it (chunks: BufferSource or string).
   const streamBodies = new WeakMap();
+  const isDisturbed = g.__rhStreams.isDisturbed;
   const isStream = (b) => !!(b && typeof b === 'object' && g.ReadableStream && b instanceof g.ReadableStream);
+  const bodyStream = (value) => streamBodies.get(value) ?? bodies.get(value);
+  const bodyUsed = (value) => N.fetchBodyUsed(value) || isDisturbed(bodyStream(value));
+  function bodyUnusable(value) {
+    const stream = bodyStream(value);
+    return bodyUsed(value) || !!stream?.locked;
+  }
   async function drain(stream) {
     const reader = stream.getReader();
     const parts = [];
@@ -219,9 +225,10 @@
     const NativeResponse = g.Response;
     const Response = function Response(body, init) {
       if (!new.target) throw new TypeError("Failed to construct 'Response': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-      if (!isStream(body)) return arguments.length ? new NativeResponse(...arguments) : new NativeResponse();
-      if (body.locked) throw new TypeError("Failed to construct 'Response': Response body object should not be disturbed or locked");
-      const r = new NativeResponse(null, init);
+      if (!isStream(body)) return Reflect.construct(NativeResponse, arguments, new.target);
+      if (body.locked || isDisturbed(body)) throw new TypeError("Failed to construct 'Response': Response body object should not be disturbed or locked");
+      const r = Reflect.construct(NativeResponse, [null, init], new.target);
+      if ([204, 205, 304].includes(r.status)) throw new TypeError('Response status does not allow a body');
       streamBodies.set(r, body);
       return r;
     };
@@ -234,12 +241,12 @@
     const origClone = NativeResponse.prototype.clone;
     if (typeof origClone === 'function') {
       hidden(NativeResponse.prototype, 'clone', function clone() {
+        if (bodyUnusable(this)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used or locked");
         const sb = streamBodies.get(this);
         if (!sb) return origClone.call(this);
-        if (used.has(this)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+        const c = origClone.call(this);
         const [a, b] = sb.tee();
         streamBodies.set(this, a);
-        const c = origClone.call(this);
         streamBodies.set(c, b);
         return c;
       });
@@ -247,13 +254,17 @@
   }
   for (const C of [g.Request, g.Response]) {
     if (!C) continue;
+    const takeBytes = C.prototype.arrayBuffer;
     for (const m of ['text', 'json', 'arrayBuffer', 'blob', 'formData', 'bytes']) {
       const orig = C.prototype[m];
       if (typeof orig !== 'function') continue;
       hidden(C.prototype, m, function () {
-        if (used.has(this)) return Promise.reject(new TypeError(`Failed to execute '${m}' on '${C.name}': body stream already read`));
-        used.add(this);
-        const sb = streamBodies.get(this);
+        try {
+          if (bodyUnusable(this)) return Promise.reject(new TypeError(`Failed to execute '${m}' on '${C.name}': body stream already read or locked`));
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        const sb = bodyStream(this);
         if (sb) {
           const headers = this.headers;
           return drain(sb).then((bytes) => {
@@ -265,20 +276,25 @@
         return orig.apply(this, arguments);
       });
     }
-    Object.defineProperty(C.prototype, 'bodyUsed', { get() { return used.has(this); }, configurable: true, enumerable: true });
+    Object.defineProperty(C.prototype, 'bodyUsed', { get() { return bodyUsed(this); }, configurable: true, enumerable: true });
     Object.defineProperty(C.prototype, 'body', {
       get() {
-        if (streamBodies.has(this)) return streamBodies.get(this);
-        if (bodies.has(this)) return bodies.get(this);
+        const existing = bodyStream(this);
+        if (existing) return existing;
+        if (!N.hasFetchBody(this)) return null;
         const self = this;
-        if (C === g.Request && (this.method === 'GET' || this.method === 'HEAD')) return null;
-        const orig = C.prototype.arrayBuffer;
+        const consumed = N.fetchBodyUsed(this);
         const stream = new g.ReadableStream({
           type: 'bytes',
-          start(c) {
-            return Promise.resolve().then(() => self.clone()).then((cl) => Object.getPrototypeOf(C.prototype) && orig.call(cl)).then((b) => { used.add(self); if (b && b.byteLength) c.enqueue(new Uint8Array(b)); c.close(); }, (e) => c.error(e));
+          start(c) { if (consumed) c.close(); },
+          pull(c) {
+            return takeBytes.call(self).then((b) => {
+              if (b.byteLength) c.enqueue(new Uint8Array(b));
+              c.close();
+            }, (e) => c.error(e));
           },
         });
+        if (consumed) stream.getReader();
         bodies.set(this, stream);
         return stream;
       }, configurable: true, enumerable: true,
@@ -287,15 +303,6 @@
   }
   defaults(g.Response, { ok: function () { return this.status >= 200 && this.status < 300; }, status: 200, statusText: '', type: 'default', url: '', redirected: false, headers: () => new g.Headers() });
   defaults(g.Request, { method: 'GET', url: '', headers: () => new g.Headers(), destination: '', referrer: 'about:client', referrerPolicy: '', mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', integrity: '', keepalive: false, isReloadNavigation: false, isHistoryNavigation: false, signal: () => new AbortController().signal, duplex: 'half', targetAddressSpace: 'unknown' });
-  if (g.Response && !g.Response.redirect) {
-    g.Response.redirect = function redirect(url, status = 302) {
-      if (![301, 302, 303, 307, 308].includes(status)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
-      const base = typeof document !== 'undefined' ? document.baseURI : g.location.href;
-      const u = new URL(url, base).href;
-      return new g.Response(null, { status, headers: { Location: u } });
-    };
-  }
-
   // Abort rejects with the original reason. Transport cancellation remains an
   // environment concern; dropping the native SW receiver cancels interception.
   const fetchNative = g.fetch;

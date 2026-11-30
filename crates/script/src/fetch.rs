@@ -492,6 +492,14 @@ fn params_values(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
 pub(crate) struct HeadersData {
     pub list: Vec<(String, String)>,
     sorted: Option<Vec<(String, String)>>,
+    guard: HeaderGuard,
+}
+
+#[derive(Clone, Copy)]
+enum HeaderGuard {
+    None,
+    Response,
+    Immutable,
 }
 
 impl HeadersData {
@@ -523,7 +531,7 @@ fn headers_of(realm: &mut Realm, this: &Value) -> JsResult<ObjectId> {
 pub(crate) fn make_headers(realm: &mut Realm, list: Vec<(String, String)>) -> ObjectId {
     let p = proto("Headers");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(HeadersData { list, sorted: None }));
+    realm.set_host_data(o, Box::new(HeadersData { list, sorted: None, guard: HeaderGuard::None }));
     realm.set_class_name(o, "Headers");
     o
 }
@@ -617,6 +625,18 @@ fn header_pair_args(realm: &mut Realm, args: &[Value]) -> JsResult<(String, Stri
     header_pair(realm, name, value)
 }
 
+fn is_response_cookie(name: &str) -> bool {
+    matches!(name, "set-cookie" | "set-cookie2")
+}
+
+fn header_change_allowed(realm: &mut Realm, id: ObjectId, name: &str) -> JsResult<bool> {
+    match realm.host_data::<HeadersData>(id).unwrap().guard {
+        HeaderGuard::None => Ok(true),
+        HeaderGuard::Response => Ok(!is_response_cookie(name)),
+        HeaderGuard::Immutable => realm.type_error("Headers are immutable"),
+    }
+}
+
 fn headers_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if realm.new_target().is_undefined() {
         return realm.type_error("Headers requires new");
@@ -644,6 +664,9 @@ fn headers_has(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 fn headers_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
     let (k, v) = header_pair_args(realm, args)?;
+    if !header_change_allowed(realm, o, &k)? {
+        return Ok(Value::Undefined);
+    }
     let d = realm.host_data_mut::<HeadersData>(o).unwrap();
     d.list.retain(|(kk, _)| *kk != k);
     d.list.push((k, v));
@@ -654,6 +677,9 @@ fn headers_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 fn headers_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
     let (k, v) = header_pair_args(realm, args)?;
+    if !header_change_allowed(realm, o, &k)? {
+        return Ok(Value::Undefined);
+    }
     let fields = realm.host_data_mut::<HeadersData>(o).unwrap();
     fields.list.push((k, v));
     fields.sorted = None;
@@ -663,6 +689,9 @@ fn headers_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
 fn headers_delete(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
     let k = header_name_arg(realm, args)?;
+    if !header_change_allowed(realm, o, &k)? {
+        return Ok(Value::Undefined);
+    }
     let fields = realm.host_data_mut::<HeadersData>(o).unwrap();
     fields.list.retain(|(kk, _)| *kk != k);
     fields.sorted = None;
@@ -718,6 +747,7 @@ fn headers_values(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
 pub(crate) struct BodyData {
     pub bytes: Vec<u8>,
     pub used: bool,
+    present: bool,
     /// Privileged source navigation metadata; never derived from JS properties.
     pub navigation: Option<Request>,
 }
@@ -780,13 +810,15 @@ pub(crate) fn body_bytes_from_value(realm: &mut Realm, v: &Value) -> JsResult<(V
 }
 
 /// Build a Response object from bytes + metadata.
-pub(crate) fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, headers: Vec<(String, String)>, body: Vec<u8>, ty: &str) -> Value {
+fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>, ty: &str) -> Value {
     let p = proto("Response");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { bytes: body, used: false, navigation: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, navigation: None }));
     realm.set_class_name(o, "Response");
     realm.native_root(Value::Object(o));
+    headers.retain(|(name, _)| !is_response_cookie(name));
     let h = make_headers(realm, headers);
+    realm.host_data_mut::<HeadersData>(h).unwrap().guard = if ty == "default" { HeaderGuard::Response } else { HeaderGuard::Immutable };
     realm.define_property(o, "url", Value::str(url), ACC);
     realm.define_property(o, "status", Value::Number(status as f64), ACC);
     realm.define_property(o, "ok", Value::Bool((200..300).contains(&status)), ACC);
@@ -794,7 +826,6 @@ pub(crate) fn make_response(realm: &mut Realm, url: &str, status: u16, status_te
     realm.define_property(o, "headers", Value::Object(h), ACC);
     realm.define_property(o, "type", Value::str(ty), ACC);
     realm.define_property(o, "redirected", Value::Bool(false), ACC);
-    realm.define_property(o, "bodyUsed", Value::Bool(false), ACC);
     Value::Object(o)
 }
 
@@ -826,13 +857,29 @@ pub(crate) fn take_body(realm: &mut Realm, this: &Value) -> JsResult<Vec<u8>> {
     let Some(b) = realm.host_data_mut::<BodyData>(o) else {
         return Err(realm.throw_type_error("Illegal invocation"));
     };
+    if !b.present {
+        return Ok(Vec::new());
+    }
     if b.used {
         return Err(realm.throw_type_error("body stream already read"));
     }
     b.used = true;
-    let bytes = b.bytes.clone();
-    realm.define_property(o, "bodyUsed", Value::Bool(true), ACC);
-    Ok(bytes)
+    Ok(b.bytes.clone())
+}
+
+pub(crate) fn has_fetch_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    fetch_body_flag(realm, args, |body| body.present)
+}
+
+pub(crate) fn fetch_body_used(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    fetch_body_flag(realm, args, |body| body.used)
+}
+
+fn fetch_body_flag(realm: &mut Realm, args: &[Value], flag: impl FnOnce(&BodyData) -> bool) -> JsResult<Value> {
+    let Some(body) = arg(args, 0).as_object().and_then(|id| realm.host_data::<BodyData>(id)) else {
+        return realm.type_error("Illegal invocation");
+    };
+    Ok(Value::Bool(flag(body)))
 }
 
 fn resolved(realm: &mut Realm, v: Value) -> JsResult<Value> {
@@ -947,60 +994,133 @@ fn body_form_data(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
 }
 
 fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let V::Object(o) = this.v() else {
-        return Err(realm.throw_type_error("Illegal invocation"));
+    let Some(body) = this.as_object()
+        .filter(|id| realm.obj(*id).class_name() == Some("Response"))
+        .and_then(|id| realm.host_data::<BodyData>(id)) else {
+        return realm.type_error("Illegal invocation");
     };
-    let bytes = realm.host_data::<BodyData>(o).map(|b| b.bytes.clone()).unwrap_or_default();
+    if body.used {
+        return realm.type_error("Response body is already used");
+    }
+    let bytes = body.present.then(|| body.bytes.clone());
     let url = realm.get_str(this.clone(), "url")?;
     let status = realm.get_str(this.clone(), "status")?;
     let st = realm.get_str(this.clone(), "statusText")?;
     let headers = realm.get_str(this.clone(), "headers")?;
-    let list = headers.as_object().and_then(|h| realm.host_data::<HeadersData>(h).map(|d| d.list.clone())).unwrap_or_default();
+    let (list, guard) = headers.as_object().and_then(|h| realm.host_data::<HeadersData>(h))
+        .map(|d| (d.list.clone(), d.guard)).unwrap_or_else(|| (Vec::new(), HeaderGuard::Response));
+    let ty = realm.get_str(this.clone(), "type")?;
+    let redirected = realm.get_str(this, "redirected")?;
     let url = realm.to_rust_string(url)?;
     let status = realm.to_number(status)? as u16;
     let st = realm.to_rust_string(st)?;
-    Ok(make_response(realm, &url, status, &st, list, bytes, "basic"))
+    let ty = realm.to_rust_string(ty)?;
+    let clone = make_response(realm, &url, status, &st, list, bytes, &ty);
+    let id = clone.as_object().unwrap();
+    realm.define_property(id, "redirected", redirected, ACC);
+    set_response_header_guard(realm, &clone, guard)?;
+    Ok(clone)
 }
 
-fn response_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (bytes, ct) = body_bytes_from_value(realm, &arg(args, 0))?;
-    let init = arg(args, 1);
-    let status = dict_value(realm, &init, "status")?;
-    let status = if status.is_undefined() { 200 } else { realm.to_number(status)? as u16 };
-    let st = dict_str(realm, &init, "statusText")?.unwrap_or_else(|| status_text(status).to_string());
-    let hv = dict_value(realm, &init, "headers")?;
-    let mut headers = convert_headers_init(realm, &hv)?;
+fn set_response_header_guard(realm: &mut Realm, response: &Value, guard: HeaderGuard) -> JsResult<()> {
+    let headers = realm.get_str(response.clone(), "headers")?;
+    let id = headers_of(realm, &headers)?;
+    realm.host_data_mut::<HeadersData>(id).unwrap().guard = guard;
+    Ok(())
+}
+
+fn initialize_response(realm: &mut Realm, init: &Value, bytes: Option<Vec<u8>>, ct: Option<String>) -> JsResult<Value> {
+    if !init.is_nullish() && !init.is_object() {
+        return realm.type_error("Response init must be a dictionary");
+    }
+    let headers = dict_value(realm, init, "headers")?;
+    let mut headers = convert_headers_init(realm, &headers)?;
+    let status = dict_value(realm, init, "status")?;
+    let status = if status.is_undefined() { 200 } else { realm.to_uint32(status)? as u16 };
+    let status_text = dict_value(realm, init, "statusText")?;
+    let status_text = if status_text.is_undefined() { String::new() } else { to_byte_string(realm, status_text)? };
+    if !(200..=599).contains(&status) {
+        return realm.range_error("Response status must be between 200 and 599");
+    }
+    if status_text.chars().any(|c| c != '\t' && (c < ' ' || c == '\u{7f}')) {
+        return realm.type_error("Invalid Response status text");
+    }
+    if bytes.is_some() && response_status_has_no_body(status) {
+        return realm.type_error("Response status does not allow a body");
+    }
     if let Some(ct) = ct {
         if !headers.iter().any(|(k, _)| k == "content-type") {
             headers.push(("content-type".into(), ct));
         }
     }
-    Ok(make_response(realm, "", status, &st, headers, bytes, "default"))
+    Ok(make_response(realm, "", status, &status_text, headers, bytes, "default"))
+}
+
+fn response_status_has_no_body(status: u16) -> bool {
+    matches!(status, 101 | 103 | 204 | 205 | 304)
+}
+
+fn response_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if realm.new_target().is_undefined() {
+        return realm.type_error("Response requires new");
+    }
+    let value = arg(args, 0);
+    let (bytes, mime) = if value.is_nullish() {
+        (None, None)
+    } else {
+        let (bytes, mime) = body_bytes_from_value(realm, &value)?;
+        (Some(bytes), mime)
+    };
+    let response = initialize_response(realm, &arg(args, 1), bytes, mime)?;
+    let proto = realm.proto_from_new_target(proto("Response"));
+    realm.obj_mut(response.as_object().unwrap()).set_proto(Some(proto));
+    Ok(response)
 }
 
 fn response_error(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(make_response(realm, "", 0, "", vec![], vec![], "error"))
+    Ok(make_response(realm, "", 0, "", vec![], None, "error"))
 }
 
 fn response_json_static(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let json = realm.get_str(Value::Object(realm.global()), "JSON")?;
     let stringify = realm.get_str(json.clone(), "stringify")?;
     let s = realm.call(stringify, json, &[arg(args, 0)])?;
+    if s.is_undefined() {
+        return realm.type_error("Response data is not JSON serializable");
+    }
     let s = realm.to_rust_string(s)?;
-    Ok(make_response(realm, "", 200, "OK", vec![("content-type".into(), "application/json".into())], s.into_bytes(), "default"))
+    initialize_response(realm, &arg(args, 1), Some(s.into_bytes()), Some("application/json".into()))
+}
+
+fn response_redirect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return realm.type_error("A Response redirect URL is required");
+    }
+    let target = arg_str(realm, args, 0)?;
+    let status = arg(args, 1);
+    let status = if status.is_undefined() { 302 } else { realm.to_uint32(status)? as u16 };
+    let Some(url) = resolve_url(&target) else {
+        return realm.type_error("Invalid Response redirect URL");
+    };
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return realm.range_error("Invalid Response redirect status");
+    }
+    let response = make_response(realm, "", status, "", vec![("location".into(), url.to_string())], None, "default");
+    set_response_header_guard(realm, &response, HeaderGuard::Immutable)?;
+    Ok(response)
 }
 
 /// Request object: stores url/method/headers/body as properties + host body.
 pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> Value {
     let p = proto("Request");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { bytes: body, used: false, navigation: None }));
+    let present = !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD");
+    realm.set_host_data(o, Box::new(BodyData { bytes: body, used: false, present, navigation: None }));
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
     realm.define_property(o, "url", Value::str(url), ACC);
     realm.define_property(o, "method", Value::str(&method.to_ascii_uppercase()), ACC);
     realm.define_property(o, "headers", Value::Object(h), ACC);
-    realm.define_property(o, "bodyUsed", Value::Bool(false), ACC);
     realm.define_property(o, "credentials", Value::str("same-origin"), ACC);
     realm.define_property(o, "mode", Value::str("cors"), ACC);
     realm.define_property(o, "cache", Value::str("default"), ACC);
@@ -1200,7 +1320,8 @@ pub(crate) struct PendingFetch {
 fn reply_object(realm: &mut Realm, reply: FetchReply) -> Value {
     let r = reply.response;
     let url = if matches!(reply.response_type.as_str(), "opaque" | "opaqueredirect") { String::new() } else { r.url.to_string() };
-    let value = make_response(realm, &url, r.status, &reply.status_text, r.headers, r.body, &reply.response_type);
+    let body = (r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body);
+    let value = make_response(realm, &url, r.status, &reply.status_text, r.headers, body, &reply.response_type);
     if let Some(o) = value.as_object() { realm.define_property(o, "redirected", Value::Bool(reply.redirected), ACC); }
     value
 }
@@ -2560,6 +2681,7 @@ pub(crate) fn install(realm: &mut Realm) {
     if let V::Object(c) = resp_ctor.v() {
         realm.define_method(c, "error", 0, response_error);
         realm.define_method(c, "json", 1, response_json_static);
+        realm.define_method(c, "redirect", 1, response_redirect);
     }
     let req = define_class(realm, "Request", None, request_ctor);
     for (name, f) in [("text", body_text as rabbithole_js::NativeFn), ("json", body_json), ("arrayBuffer", body_array_buffer), ("blob", body_blob), ("formData", body_form_data)] {
