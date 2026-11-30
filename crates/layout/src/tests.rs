@@ -1746,7 +1746,7 @@ fn table_row_and_group_backgrounds_leave_separated_border_spacing_clear() {
     );
     let mut canvas = Canvas::new(100, 100);
     paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
-    let pixel = |x, y| canvas.data[y * 100 + x];
+    let pixel = |x: usize, y: usize| canvas.data[y * 100 + x];
     assert_eq!(pixel(15, 15), 0xff0000);
     assert_eq!(pixel(15, 45), 0x0000ff);
     assert_eq!(pixel(35, 15), 0xffffff);
@@ -1764,7 +1764,7 @@ fn table_column_and_group_backgrounds_leave_separated_border_spacing_clear() {
     );
     let mut canvas = Canvas::new(100, 100);
     paint(&fx.display_list(), &mut canvas, &fx.fonts, 0.0, 0.0);
-    let pixel = |x, y| canvas.data[y * 100 + x];
+    let pixel = |x: usize, y: usize| canvas.data[y * 100 + x];
     assert_eq!(pixel(15, 15), 0xff0000);
     assert_eq!(pixel(45, 15), 0x0000ff);
     assert_eq!(pixel(35, 15), 0xffffff);
