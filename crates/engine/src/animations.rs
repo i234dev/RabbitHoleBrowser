@@ -1948,13 +1948,13 @@ impl Engine {
 
     fn sync_animations(&self, page: &mut Page, node: NodeId, before: Option<&ComputedStyle>, after: &ComputedStyle, now: f64) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let old_names: Vec<&str> = before.map(|b| b.animations.iter().map(|a| a.name.as_str()).collect()).unwrap_or_default();
-        // Cancel animations whose name went away.
-        let names: Vec<String> = after.animations.iter().map(|a| a.name.clone()).collect();
+        let old_names: Vec<_> = before.map(|b| b.animations.iter().map(|a| (a.name.as_str(), a.name_scope)).collect()).unwrap_or_default();
+        // The name and its reference scope identify the CSS animation.
+        let names: Vec<_> = after.animations.iter().map(|a| (a.name.as_str(), a.name_scope)).collect();
         let mut i = 0;
         while i < page.anim.animations.len() {
             let a = &page.anim.animations[i];
-            if a.node == node && !names.contains(&a.name) {
+            if a.node == node && !names.contains(&(a.name.as_str(), a.name_scope)) {
                 let a = page.anim.animations.remove(i);
                 if !a.finished {
                     page.anim.events.push(QueuedEvent { node, ty: "animationcancel", name: a.name, elapsed: 0.0, transition: false });
@@ -1972,18 +1972,22 @@ impl Engine {
                 a.index = index;
             }
             let running = page.anim.animations.iter().any(|a| a.node == node && a.name == spec.name);
-            if running || (old_names.contains(&spec.name.as_str()) && before.is_some() && page.anim.base.contains_key(&node)) {
+            let name_scope = spec.name_scope;
+            if running || (old_names.contains(&(spec.name.as_str(), name_scope)) && before.is_some() && page.anim.base.contains_key(&node)) {
                 continue;
             }
-            let name_scope = page.doc.containing_shadow_root(node);
-            let Some((_definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
+            let Some((definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
             let parent = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
             let viewport = (page.viewport.width, page.viewport.height);
             let root_fs = page.styles.root_font_size;
             let mut frames: Vec<Keyframe> = Vec::new();
             let mut animates_transform = false;
             for (offsets, decls) in raw {
-                let styled = rabbithole_style::cascade::apply_over(after, &parent, decls, root_fs, viewport);
+                let decls = page.incr.style_engine().map_or_else(
+                    || std::borrow::Cow::Borrowed(decls.as_slice()),
+                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
+                );
+                let styled = rabbithole_style::cascade::apply_over(after, &parent, &decls, root_fs, viewport);
                 let declared: Vec<Prop> = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).collect();
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get(&styled, p))).collect();
@@ -2273,11 +2277,15 @@ impl Engine {
             let keyframes = page
                 .styles
                 .keyframes_for(&page.doc, a.name_scope, &a.name)
-                .map(|(_, raw)| {
+                .map(|(scope, raw)| {
                     let mut out: Vec<(f64, Vec<rabbithole_css::Declaration>)> = Vec::new();
                     for (offsets, decls) in raw {
+                        let decls = page.incr.style_engine().map_or_else(
+                            || std::borrow::Cow::Borrowed(decls.as_slice()),
+                            |style| style.resolve_keyframe_functions(&page.doc, &page.styles, a.node, scope, decls),
+                        );
                         for o in offsets {
-                            out.push((o.clamp(0.0, 1.0) as f64, decls.clone()));
+                            out.push((o.clamp(0.0, 1.0) as f64, decls.to_vec()));
                         }
                     }
                     out.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));

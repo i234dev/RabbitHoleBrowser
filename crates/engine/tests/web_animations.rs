@@ -33,6 +33,37 @@ fn rgb(e: &Engine, page: &Page, x: u32, y: u32) -> (u8, u8, u8) {
 const BOX: &str = "<!doctype html><style>body { margin: 0 } #t { width: 100px; height: 100px; background: green }</style><div id=t></div>";
 
 #[test]
+fn css_animation_resolves_shadow_keyframe_functions_for_the_target() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"
+        <!doctype html>
+        <style>
+            @function --start() { result: 400px; }
+            @keyframes scoped { from { width: 400px } to { width: 500px } }
+        </style>
+        <div id=host>
+            <template shadowrootmode=open>
+                <style>
+                    @function --start() returns <length> { result: var(--from, 0px); }
+                    @function --end() returns <length> { result: 100px; }
+                    @keyframes scoped { from { width: --start(); } to { width: --end(); } }
+                    :host { --from: 20px; animation: scoped 1s linear -0.5s paused; }
+                    #inside { animation: scoped 1s linear -0.5s paused; }
+                </style>
+                <div id=inside style="--from: 10px"></div>
+            </template>
+        </div>
+    "#);
+    let result = e.eval_in_page(&mut p, r#"
+        const host = document.getElementById('host');
+        const inside = host.shadowRoot.getElementById('inside');
+        [getComputedStyle(host).width, getComputedStyle(inside).width,
+          host.getAnimations()[0].effect.getKeyframes()[0].width].join(',');
+    "#);
+    assert_eq!(result, "'60px,55px,20px'");
+}
+
+#[test]
 fn css_animation_samples_and_exposes_keyframes_from_its_tree() {
     let mut e = engine();
     let mut p = load(&mut e, r#"
