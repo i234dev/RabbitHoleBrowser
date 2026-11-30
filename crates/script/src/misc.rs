@@ -1019,9 +1019,7 @@ pub(crate) fn forms_data_set(doc: &Document, form: NodeId) -> (Vec<(String, Stri
             "select" => {
                 for o in doc.select_options(n) {
                     if doc.is_option_selected(o) && !doc.option_disabled(o) {
-                        let value = doc.attr(o, "value").map(str::to_string)
-                            .unwrap_or_else(|| doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
-                        fields.push((name.clone(), value));
+                        fields.push((name.clone(), doc.option_value(o)));
                     }
                 }
             }

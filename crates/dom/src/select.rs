@@ -1,5 +1,5 @@
 //! HTML option selectedness/dirtiness. Attributes represent defaults only.
-use super::{Document, Mutation, NodeId};
+use super::{Document, Mutation, Namespace, NodeData, NodeId};
 
 #[derive(Clone, Copy)]
 pub(super) struct OptionState {
@@ -8,6 +8,36 @@ pub(super) struct OptionState {
 }
 
 impl Document {
+    /// The option's HTML-aware text, used by its IDL text and fallback value.
+    pub fn option_text(&self, option: NodeId) -> String {
+        let mut text = String::new();
+        let mut pending = vec![self.children(option)];
+        while let Some(children) = pending.last_mut() {
+            let Some(node) = children.next() else {
+                pending.pop();
+                continue;
+            };
+            match &self.node(node).data {
+                NodeData::Text(value) => text.push_str(value),
+                NodeData::Element(element)
+                    if (element.tag == "script" && matches!(element.ns, Namespace::Html | Namespace::Svg))
+                        || (element.tag == "img" && element.ns == Namespace::Html) => {}
+                _ if self.first_child(node).is_some() => pending.push(self.children(node)),
+                _ => {}
+            }
+        }
+        text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// An explicit value is used verbatim. Only an attribute in no namespace
+    /// supplies the value, even when a namespaced attribute has the same name.
+    pub fn option_value(&self, option: NodeId) -> String {
+        self.attr(option, "value")
+            .filter(|_| self.attr_namespace(option, "value").is_none())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.option_text(option))
+    }
+
     /// The HTML list of options excludes nested select/datalist/option subtrees.
     pub fn select_options(&self, select: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();

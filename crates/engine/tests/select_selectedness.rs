@@ -41,6 +41,27 @@ fn native_selection_and_script_selection_share_rendered_and_submitted_state() {
 }
 
 #[test]
+fn fallback_option_value_is_shared_by_selection_and_form_submission() {
+    let (engine, mut page) = setup(HTML);
+    assert_eq!(engine.eval_in_page(&mut page, r#"
+        const select = document.getElementById('s');
+        const option = document.createElement('option');
+        option.setAttributeNS('urn:example', 'value', 'foreign');
+        const script = document.createElement('script');
+        script.type = 'text/plain';
+        script.textContent = 'ignored';
+        option.append('  first ', script, '  second  ');
+        select.append(option);
+        select.value = 'first second';
+        const data = new FormData(document.getElementById('f'));
+        [option.text, option.label, option.value, select.value, data.get('choice')].join('|')
+    "#), "'first second|first second|first second|first second|first second'");
+    let form = page.doc.element_by_id("f").unwrap();
+    let (fields, _) = rabbithole_engine::forms::form_data_set(&page.doc, form, None, &|_| vec![]);
+    assert_eq!(fields, vec![("choice".to_owned(), "first second".to_owned())]);
+}
+
+#[test]
 fn multiple_duplicate_values_option_constructor_and_canceled_reset() {
     let (engine, mut p) = setup("<!doctype html><form id=f><select id=s name=x multiple><option value=x selected>A</option><option value=x>B</option><option value=y>C</option></select></form>");
     assert_eq!(engine.eval_in_page(&mut p, "var s=document.getElementById('s'),f=document.getElementById('f');s.options[1].selected=true;s.options[2].selected=true;s.selectedOptions.length"), "3");
