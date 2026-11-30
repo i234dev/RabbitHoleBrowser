@@ -72,7 +72,9 @@ pub struct CeDefinition {
 impl CeDefinition {
     pub(crate) fn call_callback(&self, realm: &mut Realm, element: &Value, callback: LifecycleCallback, args: &[Value]) {
         if let Some(function) = &self.callbacks[callback as usize] {
-            call_logged(realm, &function.value(), element.clone(), args, callback.name());
+            if let Err(error) = realm.call(function.value(), element.clone(), args) {
+                report_callback_exception(realm, function.object().expect("registered callback"), error, callback.name());
+            }
         }
     }
 }

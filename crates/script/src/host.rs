@@ -1317,18 +1317,7 @@ fn failed_custom_element(realm: &mut Realm, n: NodeRef, element: &Value, constru
             realm.set_class_name(id, "HTMLUnknownElement");
         }
     }
-    // Report the exception to the realm of the definition's constructor,
-    // even when another document owns the element.
-    let _error_root = error.as_object().map(|error| realm.root_object(error));
-    let definition_global = realm.function_realm(constructor).ok()
-        .map(|index| realm.realm_global(index)).unwrap_or_else(|| realm.global());
-    let report = realm.get_str(Value::Object(definition_global), "reportError").unwrap_or(Value::Undefined);
-    if realm.is_callable(&report) {
-        let _ = realm.call(report, Value::Undefined, &[error]);
-    } else {
-        let msg = realm.error_to_string(&error);
-        with_env(|env| env.log("error", &format!("Uncaught {msg} (custom element constructor)")));
-    }
+    report_callback_exception(realm, constructor, error, "custom element constructor");
 }
 
 pub(crate) fn is_later_parser_snapshot_node(n: NodeRef) -> bool {
@@ -1444,6 +1433,19 @@ pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
     let msg = realm.error_to_string(e);
     let text = if context.is_empty() { format!("Uncaught {msg}") } else { format!("Uncaught {msg} ({context})") };
     log("error", &text);
+}
+
+/// Report an exception to the realm of the function that was invoked.
+pub(crate) fn report_callback_exception(realm: &mut Realm, function: ObjectId, error: Value, context: &str) {
+    let _error_root = realm.root(error.clone());
+    let index = realm.function_realm(function).unwrap_or(realm.current_realm);
+    let report = realm.in_realm(index, |_| state().borrow().factories.get("reportException").cloned());
+    if let Some(report) = report {
+        if realm.call(report, Value::Undefined, &[error.clone()]).is_ok() {
+            return;
+        }
+    }
+    report_error(realm, &error, context);
 }
 
 /// Element tag of a node (lower-case) or None for non-elements.

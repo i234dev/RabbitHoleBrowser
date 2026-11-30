@@ -535,10 +535,14 @@
   replaceableWindowValue('external', external);
   Object.defineProperty(g, 'originAgentCluster', { get() { return false; }, configurable: true, enumerable: true });
   Object.defineProperty(g, 'crossOriginIsolated', { get() { return false; }, configurable: true, enumerable: true });
-  hidden(g, 'reportError', function reportError(e) {
-    const ev = new g.ErrorEvent('error', { message: e && e.message ? String(e.message) : String(e), error: e, cancelable: true });
-    if (g.dispatchEvent(ev)) console.error('Uncaught ' + (e && e.stack ? e.stack : e));
-  });
+  const RuntimeErrorEvent = g.ErrorEvent;
+  const dispatchRuntimeError = g.dispatchEvent.bind(g);
+  function reportError(e) {
+    const ev = new RuntimeErrorEvent('error', { message: e && e.message ? String(e.message) : String(e), error: e, cancelable: true });
+    if (dispatchRuntimeError(ev)) console.error('Uncaught ' + (e && e.stack ? e.stack : e));
+  }
+  hidden(g, 'reportError', reportError);
+  N.setFactory('reportException', reportError);
 
   // Plugins / MIME types (the PDF viewer entries every desktop browser has).
   class MimeType { constructor() { ILLEGAL(); } get type() { return this[S].type; } get description() { return 'Portable Document Format'; } get suffixes() { return 'pdf'; } get enabledPlugin() { return this[S].plugin; } }
