@@ -791,12 +791,23 @@ impl<'a> Layouter<'a> {
 
     /// `table-layout: fixed` column widths (CSS 2.1 §17.5.2.1).
     fn fixed_columns(&mut self, table: &mut LayoutBox, g: &Grid, w: f32) -> Vec<f32> {
-        let n = g.ncols;
         let mut widths: Vec<Option<f32>> = g.col_widths.iter().map(|l| l.resolve(w)).collect();
-        // Cells of the first row.
-        let first: Vec<CellInfo> = g.cells.iter().filter(|c| c.row == 0).copied().collect();
-        for info in first {
-            let cell = cell_ref(table, &info);
+        let mut border_floors = Vec::new();
+        let rtl = table.style.direction == rabbithole_style::Direction::Rtl;
+        // Only the first row participates in fixed column sizing.
+        for info in g.cells.iter().take_while(|c| c.row == 0) {
+            let cell = cell_ref(table, info);
+            if table.style.border_collapse {
+                let b = &cell.style.border_width;
+                if b.left > 0.0 || b.right > 0.0 {
+                    if border_floors.is_empty() {
+                        border_floors.resize(g.ncols, 0.0);
+                    }
+                    let (start, end) = if rtl { (b.right, b.left) } else { (b.left, b.right) };
+                    border_floors[info.col] += start;
+                    border_floors[info.col + info.colspan - 1] += end;
+                }
+            }
             let ex = cell_extras(&cell.style);
             let Some(cw) = cell.style.width.resolve(w) else { continue };
             let cw = if cell.style.box_sizing == BoxSizing::BorderBox { cw } else { cw + ex };
@@ -807,10 +818,13 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
-        let used: f32 = widths.iter().flatten().sum();
+        // The extra goes evenly to the unassigned columns after each
+        // has room for its own half of any collapsed cell border.
+        let floor = |c: usize| border_floors.get(c).copied().unwrap_or(0.0);
+        let used: f32 = widths.iter().enumerate().map(|(c, width)| width.unwrap_or_else(|| floor(c))).sum();
         let free = widths.iter().filter(|x| x.is_none()).count();
         let each = if free > 0 { ((w - used) / free as f32).max(0.0) } else { 0.0 };
-        let mut out: Vec<f32> = widths.iter().map(|x| x.unwrap_or(each)).collect();
+        let mut out: Vec<f32> = widths.iter().enumerate().map(|(c, width)| width.unwrap_or_else(|| floor(c) + each)).collect();
         let total: f32 = out.iter().sum();
         if free == 0 && total < w && total > 0.0 {
             // All columns sized: the extra goes to them proportionally.
@@ -819,7 +833,6 @@ impl<'a> Layouter<'a> {
                 *x *= k;
             }
         }
-        let _ = n;
         out
     }
 
