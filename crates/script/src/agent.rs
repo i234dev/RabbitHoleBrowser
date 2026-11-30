@@ -1,0 +1,605 @@
+//! Similar-origin window agents: browsing contexts of one origin in one
+//! page share an agent (one JS heap, one job queue, one execution context
+//! stack), each with its own realm (global object, intrinsics, bindings).
+//!
+//! The agent is a [`Realm`] with several ECMAScript realms (see
+//! `rabbithole_js::realms`). Each realm belongs to one [`crate::ScriptHost`]
+//! (one document): its [`HostState`] and the engine environment of its
+//! frame. Objects of one realm are used directly by the others; when a
+//! function of another realm runs, the interpreter switches the running
+//! realm and [`on_realm_switch`] makes that realm's host state the active
+//! one and records its frame, so the natives it calls reach its own
+//! document ([`crate::env::with_env`] asks the engine for that frame's
+//! environment when it is not on the stack, see `HostEnv::with_frame_env`).
+//!
+//! A realm whose document went away (frame removed or navigated) stays in
+//! the agent: its objects remain usable, but its natives get an
+//! environment without a document ([`DetachedEnv`]) and never the document
+//! that replaced it.
+//!
+//! Single-realm agents pay nothing: the interpreter never switches realms,
+//! and entry points only compare one serial number.
+
+use crate::env::HostEnv;
+use crate::host::HostState;
+use rabbithole_dom::{Document, NodeId};
+use rabbithole_gfx::Rect;
+use rabbithole_js::{Realm, Value};
+use rabbithole_net::{Request, Response, Url};
+use rabbithole_style::ComputedStyle;
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::rc::Rc;
+
+/// A shared JavaScript agent (see the module documentation). Cloning it
+/// shares the same agent.
+#[derive(Clone)]
+pub struct Agent(pub(crate) Rc<AgentCell>);
+
+pub(crate) struct AgentCell {
+    realm: UnsafeCell<Realm>,
+}
+
+impl Agent {
+    pub(crate) fn new(realm: Realm) -> Agent {
+        let agent = Agent(Rc::new(AgentCell { realm: UnsafeCell::new(realm) }));
+        let r = agent.realm_mut();
+        r.host_data = Some(Box::new(AgentTable::default()));
+        r.on_realm_switch = Some(on_realm_switch);
+        r.foreign_native = Some(around_foreign_native);
+        r.on_realm_collected = Some(on_realm_collected);
+        agent
+    }
+
+    /// A new agent for a page's documents. Its first realm is claimed by
+    /// the first host created in it (`ScriptHost::new_in_agent`), so the
+    /// agent of a document can exist before its realm (a same-origin frame
+    /// that runs scripts before its parent does joins it).
+    pub fn new_for_page() -> Agent {
+        let mut realm = Realm::new();
+        realm.set_task_budget(Some(crate::task_budget()));
+        Agent::new(realm)
+    }
+
+    /// The agent's interpreter.
+    ///
+    /// The agent runs on one thread and its entry points nest: an inner
+    /// entry (a frame's realm created or scripted while another realm of
+    /// the agent runs a native) uses the interpreter while the outer entry
+    /// is suspended inside that native, exactly like re-entrant calls
+    /// through the engine environment.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn realm_mut(&self) -> &mut Realm {
+        // SAFETY: single-threaded (the Rc is !Send); see above for nesting.
+        unsafe { &mut *self.0.realm.get() }
+    }
+
+    pub(crate) fn realm_ptr(&self) -> *const Realm {
+        self.0.realm.get() as *const Realm
+    }
+
+    /// Do two handles name the same agent?
+    pub fn same(&self, other: &Agent) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Number of realms ever created in this agent.
+    pub fn realm_count(&self) -> usize {
+        self.realm_mut().realm_count()
+    }
+}
+
+/// One realm of an agent.
+pub(crate) struct RealmEntry {
+    pub(crate) state: Rc<RefCell<HostState>>,
+    pub(crate) frame: u64,
+    pub(crate) serial: u64,
+    /// The document of this realm is still the one of its frame.
+    pub(crate) attached: bool,
+    /// The document this realm had when its frame dropped it (see
+    /// `ScriptHost::retire_document`): its nodes stay usable.
+    pub(crate) retired: Option<crate::host::AuxiliaryDocument>,
+}
+
+/// The realms of an agent, by realm index (kept in `Realm::host_data`).
+#[derive(Default)]
+pub(crate) struct AgentTable {
+    pub(crate) entries: Vec<Option<RealmEntry>>,
+}
+
+pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {
+    realm.host_data.as_ref()?.downcast_ref::<AgentTable>()
+}
+
+pub(crate) fn table_mut(realm: &mut Realm) -> Option<&mut AgentTable> {
+    realm.host_data.as_mut()?.downcast_mut::<AgentTable>()
+}
+
+/// Is more than one realm living in this agent?
+#[inline]
+pub(crate) fn multi_realm(realm: &Realm) -> bool {
+    realm.realm_count() > 1
+}
+
+static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A process-wide unique id for a new realm of a host.
+pub(crate) fn next_serial() -> u64 {
+    NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The realm whose natives run now: its serial and frame, and the agent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Active {
+    pub(crate) serial: u64,
+    pub(crate) frame: u64,
+    pub(crate) agent: *const Realm,
+}
+
+impl Active {
+    const NONE: Active = Active { serial: 0, frame: 0, agent: std::ptr::null() };
+}
+
+thread_local! {
+    static ACTIVE: Cell<Active> = const { Cell::new(Active::NONE) };
+}
+
+#[inline]
+pub(crate) fn active() -> Active {
+    ACTIVE.with(|a| a.get())
+}
+
+/// Makes a realm the active one for the duration of an entry point.
+pub(crate) struct ActiveGuard(Active);
+
+impl ActiveGuard {
+    pub(crate) fn enter(now: Active) -> ActiveGuard {
+        ActiveGuard(ACTIVE.with(|a| a.replace(now)))
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let saved = self.0;
+        ACTIVE.with(|a| a.set(saved));
+    }
+}
+
+/// `Realm::on_realm_switch`: the running realm changed inside an entry
+/// point of this agent; make its host state and frame the active ones.
+fn on_realm_switch(realm: &mut Realm) {
+    let me = realm as *const Realm;
+    if active().agent != me {
+        // Not inside an entry point of this agent (setup, embedder access).
+        return;
+    }
+    let Some(t) = table(realm) else { return };
+    let Some(Some(e)) = t.entries.get(realm.current_realm as usize) else { return };
+    let now = Active { serial: e.serial, frame: e.frame, agent: me };
+    crate::host::replace_active_state(e.state.clone());
+    ACTIVE.with(|a| a.set(now));
+}
+
+/// `Realm::foreign_native`: a native of another realm than its caller's
+/// runs (a parent script calling a frame document's methods, or the other
+/// way around). Its frame's environment is set up once around the whole
+/// call, so the natives it runs in turn (listeners dispatching into the
+/// frame's DOM) find it on the stack instead of asking the engine each
+/// time.
+fn around_foreign_native(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> rabbithole_js::JsResult<Value>) -> rabbithole_js::JsResult<Value> {
+    let now = active();
+    if now.agent != realm as *const Realm || crate::env::env_on_stack(now.serial) {
+        return call(realm);
+    }
+    let ptr = realm as *mut Realm;
+    let mut out = None;
+    crate::env::with_top_env(|outer| {
+        outer.with_frame_env(now.frame, now.serial, &mut |env| {
+            let _g = crate::env::EnvGuard::enter(env, now.serial);
+            // SAFETY: the interpreter that called this hook, suspended
+            // until `call` returns (no other borrow of it is used meanwhile).
+            out = Some(call(unsafe { &mut *ptr }));
+        })
+    });
+    match out {
+        Some(r) => r,
+        // The frame's document is gone (or not reachable): natives fall
+        // back to `with_env`'s own lookup.
+        None => call(realm),
+    }
+}
+
+/// The realm an object was created in, as far as it can be told: a
+/// function's own realm, else the realm whose `Object.prototype` or
+/// `Function.prototype` its prototype chain reaches (the running realm
+/// when neither tells).
+pub(crate) fn object_realm(realm: &mut Realm, mut o: rabbithole_js::ObjectId) -> u16 {
+    if realm.obj(o).is_callable() {
+        if let Ok(r) = realm.function_realm(o) {
+            return r;
+        }
+    }
+    for _ in 0..10_000 {
+        for r in 0..realm.realm_count() as u16 {
+            let i = realm.realm_intrinsics(r);
+            if i.object_proto == o || i.function_proto == o {
+                return r;
+            }
+        }
+        match realm.obj(o).proto {
+            Some(p) => o = p,
+            None => break,
+        }
+    }
+    realm.current_realm
+}
+
+/// Is the callback object `v` of a realm whose document is no longer fully
+/// active (WebIDL "call a user object's operation" / "invoke a callback
+/// function" do nothing then)? Only asked with several realms.
+pub(crate) fn callback_inactive(realm: &mut Realm, v: &Value) -> bool {
+    let rabbithole_js::V::Object(o) = v.v() else { return false };
+    let r = object_realm(realm, o);
+    r != realm.current_realm && !realm_fully_active(realm, r)
+}
+
+/// Is the document of realm `index` fully active (still the document of
+/// a frame whose element is in its parent's document)?
+pub(crate) fn realm_fully_active(realm: &Realm, index: u16) -> bool {
+    let Some(e) = table(realm).and_then(|t| t.entries.get(index as usize)).and_then(Option::as_ref) else { return true };
+    if !e.attached {
+        return false;
+    }
+    let frame = e.frame;
+    if frame == active().frame {
+        crate::env::with_env(|env| env.has_browsing_context())
+    } else {
+        crate::env::with_env(|env| env.frame_fully_active(frame))
+    }
+}
+
+/// Is `serial` the realm of an attached document in the running agent?
+pub(crate) fn realm_attached(realm: &Realm, serial: u64) -> bool {
+    table(realm).is_some_and(|t| t.entries.iter().flatten().any(|e| e.serial == serial && e.attached))
+}
+
+/// The entry of the realm with this serial.
+pub(crate) fn entry_index(realm: &Realm, serial: u64) -> Option<u16> {
+    table(realm)?.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.serial == serial)).map(|i| i as u16)
+}
+
+/// The environment of a realm whose document is gone: no document (an
+/// empty one), nothing reaches the frame's current document; time,
+/// randomness and logging come from the environment that is running.
+pub(crate) struct DetachedEnv<'a> {
+    pub(crate) outer: &'a mut dyn HostEnv,
+    pub(crate) doc: DetachedDoc<'a>,
+}
+
+/// The document of a detached realm: the one it had, or an empty one.
+pub(crate) enum DetachedDoc<'a> {
+    Retired(std::cell::RefMut<'a, Document>),
+    Empty(Document),
+}
+
+/// The retired document of the realm `active` names, if any.
+pub(crate) fn retired_document(active: Active) -> Option<crate::host::AuxiliaryDocument> {
+    if active.agent.is_null() {
+        return None;
+    }
+    // SAFETY: `active.agent` is the agent of the running entry point,
+    // alive (and only read here) while it runs.
+    let realm = unsafe { &*active.agent };
+    table(realm)?.entries.iter().flatten().find(|e| e.serial == active.serial)?.retired.clone()
+}
+
+impl HostEnv for DetachedEnv<'_> {
+    fn doc(&mut self) -> &mut Document {
+        match &mut self.doc {
+            DetachedDoc::Retired(d) => d,
+            DetachedDoc::Empty(d) => d,
+        }
+    }
+    fn document_url(&self) -> Url {
+        Url::parse_absolute("about:blank").expect("about:blank parses")
+    }
+    fn base_url(&self) -> Url {
+        self.document_url()
+    }
+    fn security_origin(&self) -> String {
+        "null".to_string()
+    }
+    fn frame_id(&self) -> u64 {
+        u64::MAX
+    }
+    fn has_browsing_context(&self) -> bool {
+        false
+    }
+    fn frame_exists(&self, _id: u64) -> bool {
+        false
+    }
+    fn mark_dom_dirty(&mut self) {}
+    fn ensure_layout(&mut self) {}
+    fn node_rect(&mut self, _node: NodeId) -> Option<Rect> {
+        None
+    }
+    fn computed_style(&mut self, _node: NodeId) -> Option<Rc<ComputedStyle>> {
+        None
+    }
+    fn viewport(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+    fn scroll(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+    fn set_scroll(&mut self, _x: f32, _y: f32) {}
+    fn fetch(&mut self, _req: Request) -> Result<Response, String> {
+        Err("the document of this realm is gone".to_string())
+    }
+    fn navigate(&mut self, _url: Url, _replace: bool) {}
+    fn cookies(&mut self) -> String {
+        String::new()
+    }
+    fn set_cookie(&mut self, _value: &str) {}
+    fn storage_get(&mut self, _local: bool, _key: &str) -> Option<String> {
+        None
+    }
+    fn storage_set(&mut self, _local: bool, _key: &str, _value: Option<&str>) {}
+    fn storage_keys(&mut self, _local: bool) -> Vec<String> {
+        Vec::new()
+    }
+    fn log(&mut self, level: &str, msg: &str) {
+        self.outer.log(level, msg)
+    }
+    fn alert(&mut self, _msg: &str) {}
+    fn confirm(&mut self, _msg: &str) -> bool {
+        false
+    }
+    fn prompt(&mut self, _msg: &str, _default: &str) -> Option<String> {
+        None
+    }
+    fn user_agent(&self) -> String {
+        self.outer.user_agent()
+    }
+    fn title_changed(&mut self, _title: &str) {}
+    fn now_ms(&self) -> f64 {
+        self.outer.now_ms()
+    }
+    fn random_bytes(&mut self, buf: &mut [u8]) {
+        self.outer.random_bytes(buf)
+    }
+    fn open_window(&mut self, _url: Url) {}
+    fn focus_node(&mut self, _node: Option<NodeId>) {}
+    fn submit_form(&mut self, _form: NodeId, _submitter: Option<NodeId>) {}
+}
+
+// ------------------------------------------------ nodes across realms
+
+use crate::host::{HeldNode, NodeRef, TargetKey, FRAME_DOC};
+
+/// `n` (a node relative to the running realm) relative to realm entry
+/// `e`'s documents, if `e` can name its document.
+fn relative_to(e: &RealmEntry, n: NodeRef) -> Option<NodeRef> {
+    let active = active();
+    let doc = if n.doc == 0 {
+        if active.frame >= FRAME_DOC as u64 {
+            return None;
+        }
+        if active.frame == e.frame { 0 } else { FRAME_DOC | active.frame as u32 }
+    } else if n.doc & FRAME_DOC != 0 {
+        if (n.doc & !FRAME_DOC) as u64 == e.frame { 0 } else { n.doc }
+    } else {
+        let aux = crate::host::AuxiliaryDocument::lookup(n.doc)?;
+        let mut st = e.state.try_borrow_mut().ok()?;
+        match st.extra_docs.iter().position(|d| *d == aux) {
+            Some(i) => i as u32 + 1,
+            None => {
+                st.extra_docs.push(aux);
+                st.extra_docs.len() as u32
+            }
+        }
+    };
+    Some(NodeRef { doc, node: n.node })
+}
+
+/// The realm whose state keeps the wrapper and listeners of node `n`
+/// (relative to the running realm): the realm of its frame document when
+/// that realm shares the agent, else the running one. Its index and `n`
+/// relative to it.
+fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
+    let t = table(realm)?;
+    if n.doc & FRAME_DOC != 0 {
+        let frame = (n.doc & !FRAME_DOC) as u64;
+        if let Some(i) = t.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.attached && e.frame == frame)) {
+            return Some((i, NodeRef::main(n.node)));
+        }
+    }
+    if n.doc != 0 && n.doc & FRAME_DOC == 0 {
+        // A document made by script (DOMParser, createHTMLDocument): its
+        // nodes belong to the realm whose wrapper of that document exists.
+        if let Some(aux) = crate::host::AuxiliaryDocument::lookup(n.doc) {
+            for (i, e) in t.entries.iter().enumerate() {
+                let Some(e) = e else { continue };
+                let Ok(st) = e.state.try_borrow() else { continue };
+                if let Some(pos) = st.extra_docs.iter().position(|d| *d == aux) {
+                    let doc = pos as u32 + 1;
+                    if st.wrappers.contains_key(&NodeRef { doc, node: rabbithole_dom::Document::ROOT }) {
+                        return Some((i, NodeRef { doc, node: n.node }));
+                    }
+                }
+            }
+        }
+    }
+    let me = active().serial;
+    let i = t.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.serial == me))?;
+    Some((i, n))
+}
+
+/// Nodes moved between documents' arenas while several realms share the
+/// agent: every realm's wrapper, listeners and inline handlers of each
+/// moved node follow it, into the state of the realm owning its new
+/// document (one wrapper per node in the agent; see `owner_of`).
+pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)]) {
+    let Some(count) = table(realm).map(|t| t.entries.len()) else { return };
+    // A node keeps the realm it was created in: one moving to a document of
+    // another realm before any script saw it gets its wrapper (from its
+    // creation realm) now.
+    for &(from, to) in moves {
+        let (Some((src, src_ref)), Some((dst, _))) = (owner_of(realm, from), owner_of(realm, to)) else { continue };
+        if src == dst {
+            continue;
+        }
+        let wrapped = table(realm).and_then(|t| t.entries[src].as_ref()).is_none_or(|e| e.state.try_borrow().map_or(true, |st| st.wrappers.contains_key(&src_ref)));
+        if !wrapped {
+            realm.in_realm(src as u16, |r| {
+                crate::host::wrap(r, src_ref);
+            });
+        }
+    }
+    for &(from, to) in moves {
+        let Some((dest, dest_ref)) = owner_of(realm, to) else { continue };
+        // Custom element state (upgraded, failed, its definition) follows.
+        let ce_names = crate::host::with_doc(to.doc, |doc| match doc.element(to.node) {
+            Some(e) if e.ns == rabbithole_dom::Namespace::Html => Some((e.tag.clone(), doc.attr(to.node, "is").map(|t| t.to_ascii_lowercase()))),
+            _ => None,
+        });
+        let mut upgraded = false;
+        let mut failed = false;
+        let mut definition = None;
+        let mut wrapper = None;
+        let mut listeners = Vec::new();
+        let mut counts = Vec::new();
+        let mut handlers = Vec::new();
+        for i in 0..count {
+            let Some(e) = table(realm).and_then(|t| t.entries[i].as_ref()) else { continue };
+            let Some(from_e) = relative_to(e, from) else { continue };
+            let state = e.state.clone();
+            let Ok(mut st) = state.try_borrow_mut() else { continue };
+            if let Some(obj) = st.wrappers.remove(&from_e) {
+                wrapper = Some(obj);
+            }
+            if st.ce_upgraded.remove(&from_e) {
+                upgraded = true;
+                if definition.is_none() {
+                    if let Some((tag, is)) = &ce_names {
+                        definition = crate::shadow::definition_in(&st.shadow, from_e, tag, is.as_deref());
+                    }
+                }
+            }
+            if let Some(d) = st.shadow.foreign_defs.remove(&from_e) {
+                definition = Some(d);
+            }
+            if st.ce_failed.remove(&from_e) {
+                failed = true;
+            }
+            let key = TargetKey::Node(from_e);
+            if let Some(l) = st.listeners.remove(&key) {
+                listeners.extend(l);
+            }
+            let ks: Vec<(TargetKey, String)> = st.listener_counts.keys().filter(|(k, _)| *k == key).cloned().collect();
+            for k in ks {
+                if let Some(c) = st.listener_counts.remove(&k) {
+                    counts.push((k.1, c));
+                }
+            }
+            let hs: Vec<(NodeRef, String)> = st.inline_handlers.keys().filter(|(k, _)| *k == from_e).cloned().collect();
+            for k in hs {
+                if let Some(h) = st.inline_handlers.remove(&k) {
+                    handlers.push((k.1, h));
+                }
+            }
+        }
+        let Some(e) = table(realm).and_then(|t| t.entries[dest].as_ref()) else { continue };
+        let (state, serial) = (e.state.clone(), e.serial);
+        let Ok(mut st) = state.try_borrow_mut() else { continue };
+        if let Some(obj) = wrapper {
+            if let Some(h) = realm.host_data_mut::<HeldNode>(obj) {
+                *h = HeldNode { node: dest_ref, serial };
+            }
+            st.wrappers.insert(dest_ref, obj);
+        }
+        if upgraded {
+            st.ce_upgraded.insert(dest_ref);
+            if let Some(d) = definition {
+                // (The destination realm's registry may define the same
+                // name differently: the element keeps its own definition.)
+                if !st.shadow.definitions.get(&d.name).is_some_and(|own| std::rc::Rc::ptr_eq(own, &d)) {
+                    st.shadow.foreign_defs.insert(dest_ref, d);
+                }
+            }
+        }
+        if failed {
+            st.ce_failed.insert(dest_ref);
+        }
+        let key = TargetKey::Node(dest_ref);
+        if !listeners.is_empty() {
+            st.listeners.entry(key).or_default().extend(listeners);
+        }
+        for (ty, c) in counts {
+            *st.listener_counts.entry((key, ty)).or_insert(0) += c;
+        }
+        for (ty, h) in handlers {
+            st.inline_handlers.insert((dest_ref, ty), h);
+        }
+    }
+}
+
+/// Run `native` for `this` in the realm of `this`'s node wrapper (whose
+/// state keeps the node's listeners, and whose documents the node belongs
+/// to) when that is not the running realm: `addEventListener` of another
+/// realm stores listeners with the node; Document factory methods create
+/// nodes in the node document's realm (DOM "create a node"), not in the
+/// realm of the method. None when the running realm is the wrapper's.
+pub(crate) fn in_node_realm(realm: &mut Realm, this: &Value, args: &[Value], native: fn(&mut Realm, Value, &[Value]) -> rabbithole_js::JsResult<Value>) -> Option<rabbithole_js::JsResult<Value>> {
+    let id = crate::host::host_obj(realm, this)?;
+    let held = *realm.host_data::<HeldNode>(id)?;
+    if held.serial == active().serial || !multi_realm(realm) {
+        return None;
+    }
+    let owner = table(realm)?.entries.iter().position(|e| e.as_ref().is_some_and(|e| e.serial == held.serial && (e.attached || e.retired.is_some())))?;
+    if owner == realm.current_realm as usize {
+        return None;
+    }
+    let this = this.clone();
+    Some(realm.in_realm(owner as u16, |r| native(r, this, args)))
+}
+
+/// The document of a realm sharing an agent went away (its host is
+/// dropped while other realms live on): its listeners and timers are
+/// released (their callbacks stay rooted with the realm's other
+/// internals). The realm's objects stay usable, its nodes are those of
+/// its retired document.
+pub(crate) fn release_document(state: &Rc<RefCell<HostState>>) {
+    let Ok(mut st) = state.try_borrow_mut() else { return };
+    st.listeners.clear();
+    st.listener_counts.clear();
+    st.inline_handlers.clear();
+    st.timers.clear();
+    st.rafs.clear();
+}
+
+/// The host of realm `index` is gone: the realm (and the host objects that
+/// live with it: its setup's roots, node wrappers, prototypes) lives on
+/// only while something can still run its code (see
+/// `Realm::set_realm_weak`).
+pub(crate) fn make_weak(realm: &mut Realm, index: u16, state: &Rc<RefCell<HostState>>) {
+    let Ok(st) = state.try_borrow() else { return };
+    let mut own: std::collections::HashSet<rabbithole_js::ObjectId> = st.own_roots.iter().copied().collect();
+    own.extend(st.wrappers.values().copied());
+    own.extend(st.protos.values().copied());
+    own.extend(st.child_lists.values().map(|(l, _)| *l));
+    own.insert(st.root_array);
+    own.insert(st.document_obj);
+    drop(st);
+    realm.extra_roots.retain(|v| !v.as_object().is_some_and(|o| own.contains(&o)));
+    realm.set_realm_weak(index, own.into_iter().collect());
+}
+
+/// `Realm::on_realm_collected`: nothing can run a realm's code any more;
+/// drop its host state.
+fn on_realm_collected(realm: &mut Realm, index: u16) {
+    if let Some(t) = table_mut(realm) {
+        if let Some(e) = t.entries.get_mut(index as usize) {
+            *e = None;
+        }
+    }
+}

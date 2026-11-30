@@ -282,7 +282,7 @@ fn error_message(message: &str, url: &str) -> String {
 impl ScriptHost {
     /// Create the realm of a worker whose script is at `url`.
     pub(crate) fn new_worker(env: &mut dyn HostEnv, name: &str, shared: bool, id: u32) -> ScriptHost {
-        ScriptHost::new_inner(env, Some((name.to_string(), shared, id)))
+        ScriptHost::new_inner(env, Some((name.to_string(), shared, id)), None)
     }
 
     /// Start requested workers, deliver messages in both directions and run

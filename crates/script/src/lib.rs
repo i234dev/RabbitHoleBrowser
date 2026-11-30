@@ -4,6 +4,8 @@
 //! The embedder implements [`HostEnv`] and drives a [`ScriptHost`]:
 //! run scripts, dispatch events, run timers and jobs.
 
+mod agent;
+pub use agent::Agent;
 mod cssom;
 mod docparser;
 mod document;
@@ -314,7 +316,15 @@ pub enum FrameReply {
 
 /// The scripting host of one page.
 pub struct ScriptHost {
-    realm: Realm,
+    /// The agent this realm lives in (shared with same-origin frames of
+    /// the page, see [`agent`]).
+    agent: Agent,
+    /// This host's realm in the agent.
+    index: u16,
+    /// Process-wide id of this realm (see [`agent::Active`]).
+    serial: u64,
+    /// Frame (engine id) of this host's document.
+    frame: u64,
     state: Rc<RefCell<HostState>>,
     /// Dedicated / shared workers this realm started (see [`workers`]).
     workers: Vec<workers::WorkerInstance>,
@@ -327,16 +337,68 @@ const WORKER_JS: &str = include_str!("js/worker.js");
 impl ScriptHost {
     /// Create the realm and install `window`, `document` and all globals.
     pub fn new(env: &mut dyn HostEnv) -> ScriptHost {
-        Self::new_inner(env, None)
+        Self::new_inner(env, None, None)
+    }
+
+    /// Create a new realm for `env`'s document in an existing agent (a
+    /// same-origin frame of the page that agent's documents belong to):
+    /// objects are shared directly between the realms of an agent.
+    pub fn new_in_agent(env: &mut dyn HostEnv, agent: &Agent) -> ScriptHost {
+        Self::new_inner(env, None, Some(agent))
+    }
+
+    /// The agent of this host's realm.
+    pub fn agent(&self) -> Agent {
+        self.agent.clone()
+    }
+
+    /// The engine drops this host's document (its frame navigated or went
+    /// away) while other realms of the agent may still hold its nodes:
+    /// keep it for them, outside any browsing context. No-op for a realm
+    /// alone in its agent.
+    pub fn retire_document(&mut self, doc: Document) {
+        if !self.shares_agent() {
+            return;
+        }
+        if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
+            e.attached = false;
+            e.retired = Some(AuxiliaryDocument::from(doc));
+        }
+    }
+
+    /// Is this host's realm sharing its agent with other realms?
+    pub fn shares_agent(&self) -> bool {
+        agent::multi_realm(self.agent.realm_mut())
+    }
+
+    /// Process-wide id of this host's realm.
+    pub fn realm_serial(&self) -> u64 {
+        self.serial
     }
 
     /// `worker`: (name, shared, id) for a worker realm.
-    pub(crate) fn new_inner(env: &mut dyn HostEnv, worker: Option<(String, bool, u32)>) -> ScriptHost {
+    pub(crate) fn new_inner(env: &mut dyn HostEnv, worker: Option<(String, bool, u32)>, shared: Option<&Agent>) -> ScriptHost {
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));
         let service_scope = service_worker::is_worker(&service_context);
-        let mut realm = Realm::new();
-        realm.set_task_budget(Some(task_budget()));
-        rabbithole_wasm_js::install(&mut realm);
+        let (agent, index) = match shared {
+            Some(agent) if worker.is_none() => {
+                // The first realm of an agent made ahead of its document
+                // (see `Agent::new_for_page`) is this document's.
+                let unclaimed = agent::table(agent.realm_mut()).is_some_and(|t| t.entries.first().is_none_or(Option::is_none));
+                let index = if unclaimed { 0 } else { agent.realm_mut().create_realm() };
+                (agent.clone(), index)
+            }
+            _ => (Agent::new_for_page(), 0),
+        };
+        let serial = agent::next_serial();
+        let frame = env.frame_id();
+        let realm = agent.realm_mut();
+        // Set up the new realm as the running one (the agent may be running
+        // another realm's native right now: restored at the end).
+        let outer_realm = realm.current_realm;
+        realm.switch_realm(index);
+        let roots_before = realm.extra_roots.len();
+        rabbithole_wasm_js::install(realm);
         let now = env.now_ms();
         let ready_state = if env.document_is_complete() { "complete" }
             else if env.document_is_interactive() { "interactive" }
@@ -350,6 +412,8 @@ impl ScriptHost {
             wrappers: HashMap::default(),
             child_lists: HashMap::default(),
             protos: HashMap::default(),
+            frame_proxies: None,
+            frame_proxy_lifetime: realm.new_private_symbol(rabbithole_js::JsStr::new("WindowProxy.lifetime")),
             parsed_selectors: HashMap::default(),
             url_links,
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
@@ -426,6 +490,7 @@ impl ScriptHost {
             live_freed: Default::default(),
             doc_parsers: HashMap::default(),
             throw_on_dynamic_markup: 0,
+            own_roots: Vec::new(),
         }));
         {
             let root_array = state.borrow().root_array;
@@ -439,11 +504,16 @@ impl ScriptHost {
                 eprintln!("[console.{level}] {text}");
             }
         }));
-        let mut host = ScriptHost { realm, state, workers: Vec::new(), service_workers: service_registry };
+        if let Some(t) = agent::table_mut(realm) {
+            if t.entries.len() <= index as usize {
+                t.entries.resize_with(index as usize + 1, || None);
+            }
+            t.entries[index as usize] = Some(agent::RealmEntry { state: state.clone(), frame, serial, attached: true, retired: None });
+        }
+        let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), service_workers: service_registry };
         {
-            let _g = EnvGuard::enter(env);
-            let _s = StateGuard::enter(host.state.clone());
-            let realm = &mut host.realm;
+            let _h = HostGuard::enter(env, &host);
+            let realm = host.agent.realm_mut();
             events::install(realm);
             node::install(realm);
             element::install(realm);
@@ -495,6 +565,12 @@ impl ScriptHost {
             }
             let _ = realm.eval("delete globalThis.__rhNative; delete globalThis.__rhClone; delete globalThis.__rhSW", "rabbithole:cleanup");
         }
+        {
+            let realm = host.agent.realm_mut();
+            let own: Vec<rabbithole_js::ObjectId> = realm.extra_roots.get(roots_before..).unwrap_or(&[]).iter().filter_map(|v| v.as_object()).collect();
+            host.state.borrow_mut().own_roots = own;
+            realm.switch_realm(outer_realm);
+        }
         host
     }
 
@@ -504,19 +580,39 @@ impl ScriptHost {
     /// the interpreter stacks are restored, the error is logged, and the
     /// entry point returns its "nothing happened" value.
     fn enter<R: PanicFallback>(&mut self, env: &mut dyn HostEnv, f: impl FnOnce(&mut Realm) -> R) -> R {
-        let _g = EnvGuard::enter(env);
-        let _s = StateGuard::enter(self.state.clone());
-        let mark = self.realm.stack_mark();
-        let realm = &mut self.realm;
-        match rabbithole_js::panics::catch(|| f(realm)) {
+        let _h = HostGuard::enter(env, self);
+        let realm = self.agent.realm_mut();
+        // Another realm of this agent may be running (a nested entry): it
+        // gets the agent back as it was.
+        let outer_realm = realm.current_realm;
+        if outer_realm != self.index {
+            realm.switch_realm(self.index);
+        }
+        let mark = realm.stack_mark();
+        let r = match rabbithole_js::panics::catch(|| f(&mut *realm)) {
             Ok(r) => r,
             Err((msg, loc)) => {
-                self.realm.unwind_to(&mark);
+                let realm = self.agent.realm_mut();
+                realm.unwind_to(&mark);
                 let at = if loc.is_empty() { String::new() } else { format!(" at {loc}") };
                 host::log("error", &format!("internal error: {msg}{at} (Rust panic caught; the page keeps running)"));
                 R::after_panic(&msg)
             }
+        };
+        let realm = self.agent.realm_mut();
+        if realm.current_realm != outer_realm {
+            realm.switch_realm(outer_realm);
         }
+        r
+    }
+
+    /// This host's realm, made the running one of its agent.
+    fn own_realm(&self) -> &mut Realm {
+        let realm = self.agent.realm_mut();
+        if realm.current_realm != self.index {
+            realm.switch_realm(self.index);
+        }
+        realm
     }
 
     /// Evaluate a classic script or module. Errors are logged and returned.
@@ -526,7 +622,7 @@ impl ScriptHost {
     /// resolved through the document's import maps) and evaluated; pending
     /// jobs are drained afterwards.
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
-        self.realm.begin_task_with(script_budget(source.len()));
+        self.own_realm().begin_task_with(script_budget(source.len()));
         if is_module {
             return self.enter(env, |realm| modules::run_module_script(realm, source, url));
         }
@@ -548,9 +644,10 @@ impl ScriptHost {
     /// Entries already defined by earlier maps win. Keys and addresses are
     /// resolved against the document base URL when used.
     pub fn set_import_map(&mut self, json: &str) -> Result<(), String> {
-        let map = match modules::parse_import_map(&mut self.realm, json) {
+        let realm = self.own_realm();
+        let map = match modules::parse_import_map(realm, json) {
             Ok(m) => m,
-            Err(e) => return Err(self.realm.error_to_string(&e)),
+            Err(e) => return Err(realm.error_to_string(&e)),
         };
         self.state.borrow_mut().modules.import_map.merge(map);
         Ok(())
@@ -1141,25 +1238,25 @@ impl ScriptHost {
 
     /// Force a garbage collection.
     pub fn gc(&mut self) {
-        self.realm.gc();
+        self.agent.realm_mut().gc();
     }
 
     /// Garbage collector work in idle time (no script running) until
     /// `deadline`; returns whether collector work remains (see
     /// `Realm::gc_idle`).
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
-        self.realm.gc_idle(deadline)
+        self.agent.realm_mut().gc_idle(deadline)
     }
 
     /// Direct access to the realm (advanced embedders).
     pub fn realm(&mut self) -> &mut Realm {
-        &mut self.realm
+        self.own_realm()
     }
 
     /// Watchdog aborts in this host, including scripts, jobs and handlers.
     /// The count survives per-task deadline resets.
     pub fn watchdog_abort_count(&self) -> u64 {
-        self.realm.watchdog_abort_count()
+        self.agent.realm_mut().watchdog_abort_count()
     }
 }
 
@@ -1169,8 +1266,33 @@ impl Default for DispatchResult {
     }
 }
 
+/// The active environment, host state and realm of an entry point.
+struct HostGuard {
+    _active: agent::ActiveGuard,
+    _state: StateGuard,
+    _env: EnvGuard,
+}
+
+impl HostGuard {
+    fn enter(env: &mut dyn HostEnv, host: &ScriptHost) -> HostGuard {
+        let env_guard = EnvGuard::enter(env, host.serial);
+        let state = StateGuard::enter(host.state.clone());
+        let active = agent::ActiveGuard::enter(agent::Active { serial: host.serial, frame: host.frame, agent: host.agent.realm_ptr() });
+        HostGuard { _active: active, _state: state, _env: env_guard }
+    }
+}
+
 impl Drop for ScriptHost {
     fn drop(&mut self) {
+        // The realm stays in a shared agent (other realms may hold its
+        // objects), without its document from now on.
+        if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
+            e.attached = false;
+        }
+        if self.shares_agent() {
+            agent::release_document(&self.state);
+            agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
+        }
         for pending in &self.state.borrow().pending_fetches { if let Some(token) = &pending.cancellation { token.set(true); } }
         drop(self.state.borrow_mut().indexed_db.take());
         service_worker::drop_context(&self.state.borrow().service_worker);

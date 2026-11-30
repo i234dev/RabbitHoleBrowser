@@ -263,7 +263,11 @@ impl Realm {
         // catchable JS error here instead of unwinding through the
         // interpreter and killing the thread.
         let mark = self.stack_mark();
-        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(self, this, args))) {
+        let foreign = if frealm != caller_realm { self.foreign_native } else { None };
+        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match foreign {
+            Some(hook) => hook(self, &mut |r| func(r, this.clone(), args)),
+            None => func(self, this, args),
+        })) {
             Ok(r) => r,
             Err(payload) => Err(self.recover_from_panic(&*payload, &mark, id)),
         };
@@ -4310,7 +4314,7 @@ impl Realm {
                 Op::TemplateObject(idx) => {
                     let key = (frame!().code.as_ptr() as usize, idx);
                     let v = match self.template_cache.get(&key) {
-                        Some(o) => Value::Object(*o),
+                        Some((o, _)) => Value::Object(*o),
                         None => {
                             let (cooked, raws) = frame!().code().templates[idx as usize].clone();
                             let raw_arr = self.new_array(raws.into_iter().map(Value::String).collect());
@@ -4318,7 +4322,8 @@ impl Realm {
                             let arr = self.new_array(cooked.into_iter().map(|c| c.map(Value::String).unwrap_or(Value::Undefined)).collect());
                             self.define_property(arr, "raw", Value::Object(raw_arr), 0);
                             crate::builtins::object::freeze(self, Value::Undefined, &[Value::Object(arr)])?;
-                            self.template_cache.insert(key, arr);
+                            let r = frame!().code().realm.get();
+                            self.template_cache.insert(key, (arr, r));
                             Value::Object(arr)
                         }
                     };

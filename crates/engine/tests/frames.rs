@@ -187,11 +187,13 @@ fn reloading_a_hidden_lazy_frame_preserves_its_deferred_navigation() {
     let reveal = eval(&e, &mut page, r#"
         var framesToReveal = document.querySelectorAll('iframe');
         framesToReveal[0].contentWindow.location.reload();
-        var result = framesToReveal[1].contentWindow.navigation.reload();
+        var target = framesToReveal[1].contentWindow;
+        var PromiseCtor = target.Promise;
+        var result = target.navigation.reload();
         var blank = Array.from(framesToReveal, f => f.contentWindow.location.href).join();
         framesToReveal[0].hidden = false;
         framesToReveal[1].hidden = false;
-        [blank, result.committed instanceof Promise, result.finished instanceof Promise].join();
+        [blank, result.committed instanceof PromiseCtor, result.finished instanceof PromiseCtor].join();
     "#);
     assert_eq!(reveal, "about:blank,about:blank,true,true");
     settle(&e, &mut page);
@@ -1064,7 +1066,7 @@ fn a_same_origin_frames_range_keeps_its_identity_and_tracks_both_realms_edits() 
     let mut page = load(&mut e,&format!(r#"<iframe id="child" srcdoc="{}"></iframe>"#,escape_attr(inner)));
     let result = eval(&e,&mut page,r#"(() => {
       const w=child.contentWindow, r=w.live, t=child.contentDocument.getElementById('text').firstChild;
-      const initial=[r instanceof Range,r===w.live,r.startContainer===t,r.toString()];
+      const initial=[r instanceof w.Range,r===w.live,r.startContainer===t,r.toString()];
       r.setEnd(t,6);
       const changed=w.contents();
       w.move();

@@ -1225,6 +1225,13 @@ pub struct Heap {
     pub last_freed: usize,
     /// Collections finished so far (object ids are only reused after one).
     pub collections: u32,
+    /// Roots of the realms that live only while one of their functions
+    /// does (see [`Heap::set_weak_realms`]), by realm index; taken (and
+    /// marked) when the marker reaches a function of that realm.
+    weak_realms: Vec<Option<Vec<ObjectId>>>,
+    /// Weak realms the last finished marking did not reach (see
+    /// [`Heap::take_dead_realms`]).
+    dead_realms: Vec<u16>,
 }
 
 impl Default for Heap {
@@ -1279,7 +1286,31 @@ impl Heap {
             allocated_total: 0,
             last_freed: 0,
             collections: 1,
+            weak_realms: Vec::new(),
+            dead_realms: Vec::new(),
         }
+    }
+
+    /// Realms (by index) whose roots are marked only if the cycle reaches
+    /// one of their functions (a frame's realm whose document is gone: it
+    /// lives while something can still run its code). Set before
+    /// [`Heap::start_cycle`]; realms left unreached are reported by
+    /// [`Heap::take_dead_realms`].
+    pub fn set_weak_realms(&mut self, realms: Vec<(u16, Vec<ObjectId>)>) {
+        self.weak_realms.clear();
+        for (r, roots) in realms {
+            let r = r as usize;
+            if self.weak_realms.len() <= r {
+                self.weak_realms.resize_with(r + 1, || None);
+            }
+            self.weak_realms[r] = Some(roots);
+        }
+    }
+
+    /// Weak realms the last finished marking did not reach: their roots
+    /// were not marked, so their records must never be traced again.
+    pub fn take_dead_realms(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.dead_realms)
     }
 
     pub fn alloc(&mut self, obj: Object) -> ObjectId {
@@ -1350,6 +1381,18 @@ impl Heap {
     #[inline]
     pub fn try_get(&self, id: ObjectId) -> Option<&Object> {
         self.objects.get(id.0 as usize).and_then(|o| o.as_ref())
+    }
+
+    /// Fetch a weakly cached object while it can still be recovered. The
+    /// caller must verify that the slot has not been reused first.
+    pub fn upgrade_weak(&mut self, id: ObjectId) -> Option<Value> {
+        self.try_get(id)?;
+        if self.phase == GcPhase::Sweeping && self.marks.get(id.0 as usize) == Some(&WHITE) {
+            return None;
+        }
+        let value = Value::Object(id);
+        self.shade_value(&value);
+        Some(value)
     }
 
     /// Write barrier: while marking, an object about to change is scanned
@@ -1449,7 +1492,7 @@ impl Heap {
         let mut queue = [0u32; QUEUE];
         loop {
             {
-                let Heap { objects, marks, grey, weak, ephemerons, .. } = self;
+                let Heap { objects, marks, grey, weak, ephemerons, weak_realms, .. } = self;
                 let (mut head, mut len) = (0usize, 0usize);
                 loop {
                     while len < QUEUE {
@@ -1493,6 +1536,18 @@ impl Heap {
                         n += 1;
                         shade(marks, grey, id)
                     });
+                    if !weak_realms.is_empty() {
+                        let r = match &obj.kind {
+                            ObjectKind::Function(c) => c.code.realm.get() as usize,
+                            ObjectKind::Native(nf) => nf.realm as usize,
+                            _ => usize::MAX,
+                        };
+                        if let Some(roots) = weak_realms.get_mut(r).and_then(Option::take) {
+                            for id in roots {
+                                shade(marks, grey, id);
+                            }
+                        }
+                    }
                     if is_weak_kind(&obj.kind) {
                         marks[i] = BLACK_WEAK;
                         weak.push(i as u32);
@@ -1535,6 +1590,13 @@ impl Heap {
         }
         self.marking = false;
         self.phase = GcPhase::Sweeping;
+        // Weak realms whose functions were not reached.
+        for (r, roots) in self.weak_realms.iter_mut().enumerate() {
+            if roots.take().is_some() {
+                self.dead_realms.push(r as u16);
+            }
+        }
+        self.weak_realms.clear();
         self.sweep_at = 0;
         self.sweep_end = self.objects.len();
         self.swept.clear();
