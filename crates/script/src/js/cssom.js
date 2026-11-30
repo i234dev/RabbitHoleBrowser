@@ -1015,6 +1015,18 @@
   // -------------------------------------------------- adoptedStyleSheets
 
   const adopted = new WeakMap();
+  const getAdopted = Function.call.bind(WeakMap.prototype.get);
+  const deleteAdopter = Function.call.bind(Set.prototype.delete);
+  const adoptedDescriptor = Object.getOwnPropertyDescriptor;
+  N.setFactory('clearAdoptedStyleSheets', target => {
+    const list = getAdopted(adopted, target);
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const sheet = adoptedDescriptor(list, i)?.value;
+      if (sheet) deleteAdopter(sheet[S].adopters, target);
+    }
+    list.length = 0;
+  });
   function syncAdopted(target) {
     const list = adopted.get(target) || [];
     N.setAdoptedStyles(target, list.filter((s) => !s[S].disabled).map(sheetText));

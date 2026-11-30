@@ -1458,6 +1458,26 @@ struct HeldComputedReference {
     pseudo: Option<PseudoElement>,
 }
 
+/// Clear the observable arrays when roots move to a different document.
+/// The backing objects stay with their wrappers, including wrappers used
+/// through a CSSOM accessor belonging to another realm of the agent.
+pub(crate) fn clear_adopted_style_sheets(realm: &mut Realm, roots: impl Iterator<Item = NodeRef>) {
+    let callbacks: Vec<_> = if let Some(agent) = crate::agent::table(realm) {
+        agent.entries.iter().flatten().filter_map(|entry| {
+            entry.state.borrow().factories.get("clearAdoptedStyleSheets").cloned()
+        }).collect()
+    } else {
+        state().borrow().factories.get("clearAdoptedStyleSheets").cloned().into_iter().collect()
+    };
+    for root in roots {
+        let target = wrap(realm, root);
+        let _target_root = realm.root(target.clone());
+        for callback in &callbacks {
+            call_logged(realm, callback, Value::Undefined, std::slice::from_ref(&target), "adopted stylesheets");
+        }
+    }
+}
+
 fn computed_reference(realm: &mut Realm, value: &Value) -> JsResult<ComputedReference> {
     host_obj(realm, value)
         .and_then(|id| realm.host_data::<HeldComputedReference>(id))

@@ -736,6 +736,36 @@ fn adopting_a_shadow_host_keeps_nested_roots_and_callback_order() {
 }
 
 #[test]
+fn shadow_adoption_clears_live_adopted_sheet_lists_on_document_change() {
+    let (mut env, mut host) = setup("<div></div>");
+    let out = run(&mut env, &mut host, r#"
+        const outer = document.body.appendChild(document.createElement('section'));
+        const firstHost = outer.appendChild(document.createElement('div'));
+        const first = firstHost.attachShadow({mode: 'open'});
+        const secondHost = first.appendChild(document.createElement('div'));
+        const second = secondHost.attachShadow({mode: 'open'});
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('div { color: red }');
+        const disabled = new CSSStyleSheet();
+        disabled.disabled = true;
+        document.adoptedStyleSheets = [sheet];
+        first.adoptedStyleSheets = [sheet];
+        second.adoptedStyleSheets = [disabled];
+        const firstList = first.adoptedStyleSheets;
+        const secondList = second.adoptedStyleSheets;
+        document.adoptNode(outer);
+        console.log(firstList[0] === sheet, secondList[0] === disabled);
+        const other = document.implementation.createHTMLDocument('');
+        other.adoptNode(outer);
+        console.log(firstHost.shadowRoot === first, secondHost.shadowRoot === second,
+            firstList.length, secondList.length, first.adoptedStyleSheets.length, second.adoptedStyleSheets.length);
+        sheet.replaceSync('div { color: blue }');
+        console.log(document.adoptedStyleSheets[0] === sheet, firstList.length, secondList.length);
+    "#);
+    assert_eq!(out, ["true true", "true true 0 0 0 0", "true 0 0"]);
+}
+
+#[test]
 fn parser_attribute_callbacks_see_only_anchors_that_have_arrived() {
     let (mut env, mut host) = setup(r#"<div id=target></div><script id=def></script><a is=x-named-anchor name=first></a><a is=x-named-anchor name=""></a>"#);
     host.set_current_script(env.doc.element_by_id("def"));
