@@ -629,6 +629,9 @@ impl ApiBodyStream {
 pub struct ApiStreamResponse {
     pub head: ApiResponse,
     pub body: Option<ApiBodyStream>,
+    /// Cancellation and completion for a filtered response. Reads signal
+    /// completion with EOF and carry no response bytes.
+    pub opaque_transport: Option<ApiBodyStream>,
 }
 
 /// Shared network state: connection pools, HTTP cache, CORS preflight
@@ -1649,7 +1652,14 @@ impl Fetcher {
                 }
             }
             let (status, headers, body, kind) = match tainting {
-                ResponseType::Opaque => (0, Vec::new(), Box::new(std::io::empty()) as Box<dyn Read + Send>, ResponseType::Opaque),
+                ResponseType::Opaque => {
+                    let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
+                        hop.body
+                    } else {
+                        Box::new(std::io::empty())
+                    };
+                    (0, Vec::new(), body, ResponseType::Opaque)
+                }
                 ResponseType::Cors => (hop.status, cors::filter_cors_headers(&hop.headers, req.credentials == CredentialsMode::Include), hop.body, ResponseType::Cors),
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
@@ -1776,6 +1786,21 @@ impl Fetcher {
                 redirected: url_list.len() > 1,
                 url_list,
             };
+            if kind == ResponseType::Opaque {
+                let state = Arc::new(BufferedBodyState::default());
+                let opaque_transport = body_abort.map(|abort| ApiBodyStream {
+                    source: ApiBodySource::Buffered(BufferedBodyReader { state: state.clone(), abort: Some(abort) }),
+                });
+                let draining = opaque_transport.is_some();
+                if heads.send(Ok(ApiStreamResponse { head, body: None, opaque_transport })).is_ok() && draining {
+                    // Finish the network transfer under the normal size and
+                    // socket limits without exposing its bytes or errors.
+                    let limit = (fetcher.max_body as u64).saturating_add(1);
+                    let _ = std::io::copy(&mut body.take(limit), &mut std::io::sink());
+                    state.body.lock().unwrap().finish(Ok(()));
+                }
+                return;
+            }
             let lookahead = match (has_body, h1_framing) {
                 (true, Some(Framing::Length(length))) => usize::try_from(length).ok()
                     .filter(|&length| (1..=FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body)).contains(&length))
@@ -1790,14 +1815,14 @@ impl Fetcher {
                 let state = Arc::new(BufferedBodyState::default());
                 let reader = BufferedBodyReader { state: state.clone(), abort: body_abort };
                 let stream = ApiBodyStream { source: ApiBodySource::Buffered(reader) };
-                if heads.send(Ok(ApiStreamResponse { head, body: Some(stream) })).is_ok() {
+                if heads.send(Ok(ApiStreamResponse { head, body: Some(stream), opaque_transport: None })).is_ok() {
                     pump_buffered_body(body, state, capacity, limit);
                 }
                 return;
             }
             let (commands, reads) = mpsc::channel::<BodyReply>();
             let source = ApiBodySource::Demand { commands, abort: body_abort };
-            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }) })).is_err() || !has_body {
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }), opaque_transport: None })).is_err() || !has_body {
                 return;
             }
             let mut remaining = fetcher.max_body;
