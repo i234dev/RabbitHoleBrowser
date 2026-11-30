@@ -92,6 +92,12 @@ pub struct ContainerQuery {
     pub condition: Condition,
 }
 
+impl ContainerQuery {
+    pub fn uses_size(&self) -> bool {
+        self.condition.uses().0
+    }
+}
+
 /// Parse an `@container` prelude; `None` when it is invalid (the rule is
 /// then dropped).
 pub fn parse(prelude: &[Token]) -> Option<ContainerQuery> {

@@ -1304,6 +1304,11 @@ const P_INH: u8 = 2;
 const P_DISP: u8 = 4;
 
 impl StyleEngine {
+    /// Custom function values can depend on measured query containers.
+    pub fn has_size_query_functions(&self) -> bool {
+        self.index.has_size_query_functions
+    }
+
     /// The computed value of custom property `name` on `node` (its tokens
     /// with `var()` / `env()` substituted), as of the last pass; None when
     /// it is not set or is invalid at computed-value time.

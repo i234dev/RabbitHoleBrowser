@@ -19,6 +19,14 @@ pub(super) enum DeclarationTree {
     Slotted,
 }
 
+pub(super) fn body_queries_size(body: &[FunctionStatement]) -> bool {
+    body.iter().any(|statement| match statement {
+        FunctionStatement::Descriptor(_) => false,
+        FunctionStatement::Media(_, nested) | FunctionStatement::Supports(nested) => body_queries_size(nested),
+        FunctionStatement::Container(query, nested) => query.uses_size() || body_queries_size(nested),
+    })
+}
+
 pub(super) struct FunctionSite<'a> {
     doc: &'a Document,
     node: NodeId,

@@ -1878,10 +1878,10 @@ impl Engine {
         self.sync_frames(page);
     }
 
-    /// Current computed style of one element: flushes pending style
-    /// changes only (layout stays dirty until a geometry query or paint).
+    /// Current computed style of one element, including any pending layout
+    /// on which a custom function can depend.
     pub fn computed_style_now(&self, page: &mut Page, node: NodeId) -> Option<Rc<rabbithole_style::ComputedStyle>> {
-        self.flush_style(page);
+        self.flush_computed_style(page);
         page.styles.get(node).cloned().or_else(|| self.unrendered_style(page, node))
     }
 

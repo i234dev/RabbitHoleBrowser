@@ -340,6 +340,7 @@ pub(crate) struct ScopeIndex {
     /// Shadow group (by source ids) -> index into `shadow`.
     groups: HashMap<Vec<u64>, usize>,
     has_functions: bool,
+    pub(crate) has_size_query_functions: bool,
 }
 
 impl ScopeIndex {
@@ -373,7 +374,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_sheet(&ua_rules, true, None, &layers, 0);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -439,7 +440,11 @@ impl ScopeIndex {
             self.by_root.insert(root, gi);
             self.root_sources.insert(root, key);
         }
-        self.has_functions = !self.doc.functions.is_empty() || self.by_root.values().any(|&i| !self.shadow[i].functions.is_empty());
+        let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
+        self.has_functions = scopes().any(|index| !index.functions.is_empty());
+        self.has_size_query_functions = self.has_functions && scopes().any(|index| {
+            index.functions.values().any(|(_, rule)| custom_functions::body_queries_size(&rule.body))
+        });
         added
     }
 

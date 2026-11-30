@@ -454,9 +454,8 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>> {
         let r = if self.page.script.dom_dirty {
-            // The DOM changed: compute just this element's chain instead of
-            // restyling and re-laying out the whole document (scripts often
-            // interleave style writes and reads).
+            // Scripts often interleave style writes and reads. Flush the
+            // pending styles and measure layout only when required.
             let t = std::time::Instant::now();
             let r = self.engine.computed_style_now(self.page, node);
             rabbithole_script::exclude_from_watchdog(t.elapsed());
@@ -479,12 +478,12 @@ impl HostEnv for EngineEnv<'_> {
         self.page.styles.get(node).cloned().or_else(|| self.engine.unrendered_style(self.page, node))
     }
     fn computed_custom_property(&mut self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>, name: &str) -> Option<Vec<rabbithole_css::Token>> {
-        self.engine.flush_style(self.page);
+        self.engine.flush_computed_style(self.page);
         Self::custom_property(self.page, node, pseudo, name)
     }
     fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
         use rabbithole_css::PseudoElement::*;
-        self.engine.flush_style(self.page);
+        self.engine.flush_computed_style(self.page);
         let styles = &self.page.styles;
         match pseudo {
             Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
