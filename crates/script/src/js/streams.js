@@ -60,7 +60,11 @@
       return cancelStream(this, reason);
     }
     getReader(options = {}) {
-      const mode = options && options.mode;
+      if (options != null && typeof options !== 'object' && typeof options !== 'function') {
+        throw new TypeError("Failed to execute 'getReader' on 'ReadableStream': parameter 1 is not a dictionary.");
+      }
+      const member = options?.mode;
+      const mode = member === undefined ? undefined : `${member}`;
       if (mode === 'byob') {
         if (!(this[S].controller instanceof ReadableByteStreamController)) throw new TypeError("Failed to execute 'getReader' on 'ReadableStream': Cannot get a BYOB reader for a stream that does not have a byte source.");
         return new ReadableStreamBYOBReader(this);
