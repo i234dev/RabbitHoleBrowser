@@ -190,6 +190,23 @@ fn custom_element_construction_errors_report_to_the_definition_global() {
 }
 
 #[test]
+fn window_event_targets_use_the_callers_window_identity() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<script>window.addEventListener('probe', e => { window.seen = e.target === window && e.currentTarget === window && e.composedPath()[0] === window; });</script>"));
+    let result = check(&e, &mut page, "f", r#"
+        const w = f.contentWindow;
+        let observed;
+        w.addEventListener('probe', e => {
+            observed = e.target === w && e.currentTarget === w && e.composedPath()[0] === w;
+        });
+        const event = new w.Event('probe');
+        w.dispatchEvent(event);
+        [observed, w.seen, event.target === w, event.currentTarget === null].join(',');
+    "#);
+    assert_eq!(result, "true,true,true,true");
+}
+
+#[test]
 fn a_frame_calls_into_its_parent_while_the_parent_runs() {
     let mut e = engine();
     let inner = "<script>function relay(n) { return parent.back(n) + 1; } function leaf(n) { return n * 2; }</script>";
