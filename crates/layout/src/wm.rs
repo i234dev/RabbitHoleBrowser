@@ -472,6 +472,22 @@ pub(crate) fn prepare(root: LayoutBox, body: Option<rabbithole_dom::NodeId>) -> 
 }
 
 impl<'a> Layouter<'a> {
+    pub(crate) fn orthogonal_inline_bound(&self, style: &ComputedStyle, block: Option<f32>) -> f32 {
+        block.unwrap_or_else(|| {
+            let viewport = icb_inline_size(self.ctx, style);
+            self.ortho_cb_max.or(self.ortho_scroller).map_or(viewport, |limit| limit.min(viewport))
+        })
+    }
+
+    fn fitted_grid_inline_mode(&mut self, inner: &mut LayoutBox, mode: WidthMode, available: f32) -> WidthMode {
+        if matches!(mode, WidthMode::ShrinkToFit) {
+            if let Some(size) = self.fit_wrapped_row_subgrid_inline(inner, available) {
+                return WidthMode::Fixed(size);
+            }
+        }
+        mode
+    }
+
     /// Lay out a vertical subtree's wrapper `w` (physical, in a horizontal
     /// parent) at `top`: the inner box in its logical space, then the
     /// wrapper sized and mapped onto the page.
@@ -496,8 +512,7 @@ impl<'a> Layouter<'a> {
         // block's max-height or the nearest scroll container's fixed size
         // stands in, when smaller than the initial containing block
         // (CSS Writing Modes 4 §7.3.1).
-        let indefinite = || self.ortho_cb_max.or(self.ortho_scroller).map_or(vp_h, |v| v.min(vp_h));
-        let avail = if is_root { cb.height.unwrap_or(vp_h) } else { (cb.height.unwrap_or_else(indefinite) - mt - mb).max(0.0) };
+        let avail = if is_root { cb.height.unwrap_or(vp_h) } else { (self.orthogonal_inline_bound(&r.style, cb.height) - mt - mb).max(0.0) };
         let inline_auto = r.style.width.is_auto();
         let pb_inline = r.style.padding.left.resolve_or_zero(cbw) + r.style.padding.right.resolve_or_zero(cbw) + r.style.border_width.left + r.style.border_width.right;
         let lmode = match mode {
@@ -536,6 +551,9 @@ impl<'a> Layouter<'a> {
             r.layout_cache = None;
             std::mem::replace(&mut r.style, Rc::new(st))
         });
+        // The outer space's constraints do not apply to the other axis.
+        let saved_ortho = (self.ortho_scroller.take(), self.ortho_cb_max.take());
+        let lmode = self.fitted_grid_inline_mode(r, lmode, avail);
         let mut table_style = None;
         if let Some(h) = forced_block {
             let pb = r.style.padding.top.resolve_or_zero(cbw) + r.style.padding.bottom.resolve_or_zero(cbw) + r.style.border_width.top + r.style.border_width.bottom;
@@ -552,8 +570,6 @@ impl<'a> Layouter<'a> {
         } else {
             self.forced_content_height = None;
         }
-        // The outer space's constraints do not apply to the other axis.
-        let saved_ortho = (self.ortho_scroller.take(), self.ortho_cb_max.take());
         self.layout_block(r, &lcb, 0.0, &mut bfc, lmode);
         (self.ortho_scroller, self.ortho_cb_max) = saved_ortho;
         self.forced_content_height = None;
@@ -656,6 +672,7 @@ impl<'a> Layouter<'a> {
         let mut bfc = Bfc::new();
         self.forced_content_height = None;
         let mode = if r.style.width.is_auto() { WidthMode::ShrinkToFit } else { WidthMode::Fill };
+        let mode = self.fitted_grid_inline_mode(r, mode, avail);
         self.layout_block(r, &lcb, 0.0, &mut bfc, mode);
         let h = r.rect.h;
         (h, h)

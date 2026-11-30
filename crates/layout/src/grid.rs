@@ -2050,18 +2050,24 @@ impl<'a> Layouter<'a> {
             if column_request {
                 // A column subgrid can have its own rows. A definite parent
                 // row area can constrain them without making them inherited.
-                let block = if !row_request && !child.wm_wrapper {
-                    let area = ItemBases::new(it, None, rows.map(|r| (r, row_gap))).row_basis;
-                    let style = &child.style;
-                    let padding_border = it.edges.pb_v;
-                    let height = resolve_size(style.height, area, style.box_sizing == BoxSizing::BorderBox, padding_border);
-                    let stretch = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
-                        && !it.edges.auto.top && !it.edges.auto.bottom && style.height.is_auto();
-                    height.or_else(|| area.filter(|_| stretch).map(|height| {
-                        (height - padding_border - it.edges.margin_sum(Axis::Column)).max(0.0)
-                    })).map(|height| self.clamp_height(style, height, area, padding_border))
-                } else {
+                let block = if row_request {
                     None
+                } else {
+                    let area = ItemBases::new(it, None, rows.map(|r| (r, row_gap))).row_basis;
+                    if child.wm_wrapper {
+                        // This bound is in the wrapper's axes. Its child
+                        // uses it to fit its independent inline axis.
+                        area.filter(|_| child.wm_kind != crate::tree::WmKind::Flip)
+                    } else {
+                        let style = &child.style;
+                        let padding_border = it.edges.pb_v;
+                        let height = resolve_size(style.height, area, style.box_sizing == BoxSizing::BorderBox, padding_border);
+                        let stretch = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
+                            && !it.edges.auto.top && !it.edges.auto.bottom && style.height.is_auto();
+                        height.or_else(|| area.filter(|_| stretch).map(|height| {
+                            (height - padding_border - it.edges.margin_sum(Axis::Column)).max(0.0)
+                        })).map(|height| self.clamp_height(style, height, area, padding_border))
+                    }
                 };
                 let columns=subgrid::physical_columns(column_geometry.unwrap(),mirror);
                 let columns=subgrid::item_layer_source(columns,it,&child.style,false,reference);
@@ -2409,8 +2415,31 @@ impl<'a> Layouter<'a> {
         child.style = orig;
     }
 
+    /// Fit a row subgrid's independent inline axis inside its orthogonal
+    /// wrapper. The wrapper supplies an available width, so this uses real
+    /// min/max-content probes before choosing the content width.
+    pub(crate) fn fit_wrapped_row_subgrid_inline(&mut self, b: &mut LayoutBox, available: f32) -> Option<f32> {
+        if b.formatting != crate::tree::Formatting::Grid || b.style.grid_lanes
+            || !b.style.width.is_auto() || b.style.aspect_ratio.is_some()
+            || subgrid::shared(b, false).is_some()
+            || !subgrid::shared(b, true).is_some_and(|axis| axis.crossed_axes)
+        {
+            return None;
+        }
+        let (min, max) = self.grid_intrinsic_with_max_space(b, Some(GridSpace::MaxContent));
+        let style = &b.style;
+        let padding_border = style.padding.left.resolve_or_zero(available) + style.padding.right.resolve_or_zero(available)
+            + style.border_width.left + style.border_width.right;
+        let content = crate::block::shrink_to_fit(min, max, (available - padding_border).max(0.0));
+        Some(self.clamp_width(style, content, available, padding_border))
+    }
+
     /// Intrinsic (min-content, max-content) widths of a grid container.
     pub(crate) fn grid_intrinsic(&mut self, b: &mut LayoutBox) -> (f32, f32) {
+        self.grid_intrinsic_with_max_space(b, None)
+    }
+
+    fn grid_intrinsic_with_max_space(&mut self, b: &mut LayoutBox, max_space: Option<GridSpace>) -> (f32, f32) {
         let _probe = self.grid_publication.probe_grid();
         if b.style.grid_lanes || subgrid::inherits_stacking(b) {
             return self.grid_lanes_intrinsic(b);
@@ -2444,7 +2473,7 @@ impl<'a> Layouter<'a> {
         let n_vis = min_tracks.iter().filter(|t| !t.collapsed).count();
         let gaps = col_gap * n_vis.saturating_sub(1) as f32;
         let min: f32 = min_tracks.iter().map(|t| t.base).sum::<f32>() + gaps;
-        let max_space=subgrid::standalone_space(b,false,None);
+        let max_space = max_space.unwrap_or_else(|| subgrid::standalone_space(b, false, None));
         size_tracks_with_space(&mut cols.tracks, &contribs, max_space, col_gap, false);
         let max: f32 = cols.tracks.iter().map(|t| t.base).sum::<f32>() + gaps;
         (min, max.max(min))

@@ -693,11 +693,16 @@ impl<'a> Layouter<'a> {
             let swaps_axes = b.wm_kind != WmKind::Flip;
             let reverse = wrapper_reverses_axis(rows, b.wm_kind);
             let count=shared(b,rows).map_or(0,|axis|axis.sizes.len());
+            let outer_inline = geometry.inline.unwrap_or(0.0);
+            let block_margins = b.style.margin.top.resolve_or_zero(outer_inline) + b.style.margin.bottom.resolve_or_zero(outer_inline);
             let Some(inner)=b.children.first_mut() else {return Vec::new();};
             let inner_inline = match shared(inner, false) {
                 Some(axis) => axis.definite.then(|| (axis.extent() - axis.inset_start - axis.inset_end).max(0.0)),
                 None if !swaps_axes => geometry.inline,
-                None => None,
+                None => {
+                    let available = (self.orthogonal_inline_bound(&inner.style, geometry.block) - block_margins).max(0.0);
+                    self.fit_wrapped_row_subgrid_inline(inner, available)
+                }
             };
             let inner_geometry = GridGeometry { inline: inner_inline, block: if swaps_axes { None } else { geometry.block } };
             let mut result=self.subgrid_axis_contributions(inner,rows ^ swaps_axes,inner_geometry,phase);
