@@ -115,6 +115,10 @@ fn column_width(style: &ComputedStyle, width: Length) -> Length {
     }
 }
 
+fn uses_fixed_layout(style: &ComputedStyle) -> bool {
+    style.table_layout_fixed && !matches!(style.width, Length::Auto | Length::MaxContent)
+}
+
 /// Build the slot grid of a table (HTML table model, simplified).
 fn build_grid(table: &LayoutBox, doc: &rabbithole_dom::Document) -> Grid {
     let mut g = Grid::default();
@@ -555,9 +559,15 @@ impl<'a> Layouter<'a> {
         if table.style.border_collapse {
             self.resolve_collapsed_borders(table);
         }
-        let cols = self.column_constraints(table, &g);
         let (hs, _) = self.spacing(table);
         let spacing = if g.ncols > 0 { (g.ncols + 1) as f32 * hs } else { 0.0 };
+        if uses_fixed_layout(&table.style) {
+            // Only column and first-row width declarations supply the
+            // intrinsic floor in fixed mode, not the contents of the cells.
+            let width = self.fixed_columns(table, &g, 0.0).iter().sum::<f32>() + spacing;
+            return (width, width);
+        }
+        let cols = self.column_constraints(table, &g);
         let min: f32 = cols.min.iter().sum::<f32>() + spacing;
         let mut max: f32 = cols.max.iter().sum::<f32>() + spacing;
         // Percentage columns ask for a table wide enough to honour them.
@@ -678,8 +688,7 @@ impl<'a> Layouter<'a> {
         let (hs, vs) = self.spacing(b);
         let n = g.ncols;
         let spacing = if n > 0 { (n + 1) as f32 * hs } else { 0.0 };
-        let fixed_layout = b.style.table_layout_fixed && !b.style.width.is_auto();
-        let widths = if fixed_layout {
+        let widths = if uses_fixed_layout(&b.style) {
             self.fixed_columns(b, &g, (cb.width - spacing).max(0.0))
         } else {
             let cols = self.column_constraints(b, &g);
