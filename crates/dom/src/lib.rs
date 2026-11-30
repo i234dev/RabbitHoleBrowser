@@ -767,6 +767,17 @@ impl Document {
         self.descendants(root).find(|&node| self.attr(node, "id") == Some(id))
     }
 
+    /// A click inside a popover nested in its invoker bubbles normally,
+    /// but must not run that invoker's popover target action.
+    pub fn popover_click_activates(&self, invoker: NodeId, clicked: NodeId) -> bool {
+        if self.attr(invoker, "popovertarget").is_none() { return false; }
+        if invoker == clicked { return true; }
+        !self.popover_target(invoker).is_some_and(|popover| {
+            popover != invoker && self.is_shadow_including_inclusive_ancestor(invoker, popover)
+                && self.is_shadow_including_inclusive_ancestor(popover, clicked)
+        })
+    }
+
     pub fn popover_open(&self, node: NodeId) -> bool {
         self.open_popovers.contains_key(&node)
     }

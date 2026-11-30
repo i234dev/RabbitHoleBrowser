@@ -2275,6 +2275,13 @@ pub(crate) fn popover_action(realm: &mut Realm, n: NodeRef, dismiss: bool, resto
     realm.to_boolean(&result)
 }
 
+fn activate_popover_from_click(realm: &mut Realm, invoker: NodeRef, target: Option<NodeRef>) {
+    let clicked = target.filter(|node| node.doc == invoker.doc).unwrap_or(invoker).node;
+    if with_doc(invoker.doc, |doc| doc.popover_click_activates(invoker.node, clicked)) {
+        popover_action(realm, invoker, false, true);
+    }
+}
+
 /// Activate a command button after its click has been allowed. A resolved
 /// command target takes precedence over the same button's popover target.
 pub(crate) fn activate_button_command(realm: &mut Realm, source: NodeRef) -> bool {
@@ -2363,7 +2370,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             }
             let form = with_doc(n.doc, |doc| doc.form_owner(n.node));
             let Some(f) = form else {
-                if with_doc(n.doc, |doc| doc.attr(n.node, "popovertarget").is_some()) { popover_action(realm, n, false, true); }
+                activate_popover_from_click(realm, n, target);
                 return;
             };
             let fw = wrap(realm, NodeRef { doc: n.doc, node: f });
@@ -2428,7 +2435,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             }
         }
         Activation::Button => {
-            if connected && with_doc(n.doc, |doc| doc.attr(n.node, "popovertarget").is_some()) { popover_action(realm, n, false, true); }
+            if connected { activate_popover_from_click(realm, n, target); }
         }
     }
 }

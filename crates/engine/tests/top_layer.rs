@@ -409,6 +409,45 @@ fn removing_a_popover_closes_its_external_stack_children_silently() {
 }
 
 #[test]
+fn clicking_inside_a_nested_popover_does_not_reactivate_its_outer_button() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><style>
+            #panel {inset:auto;top:100px;left:100px}
+            #content {display:block;width:70px;height:32px}
+        </style>
+        <button id=outer popovertarget=panel>Show
+          <div id=panel popover><span id=content>Popover</span></div>
+        </button>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        var invoker = document.querySelector('#outer'), nestedPanel = document.querySelector('#panel');
+        var contents = document.querySelector('#content'), seenClicks = [];
+        invoker.addEventListener('click', e => seenClicks.push(e.target.id));
+        invoker.click();
+        const opened = nestedPanel.matches(':popover-open');
+        nestedPanel.click();
+        const afterPanelClick = nestedPanel.matches(':popover-open');
+        contents.click();
+        [opened, afterPanelClick, nestedPanel.matches(':popover-open'), seenClicks.join(':')].join('|')
+    "#), "true|true|true|outer:panel:content");
+    render(&engine, &mut page);
+    let contents = page.doc.element_by_id("content").unwrap();
+    let rect = page.client_rect_of(contents).unwrap();
+    let click = engine.click_at(&mut page, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, Default::default());
+    assert_eq!(click.clicked, Some(contents));
+    assert_eq!(eval(&engine, &mut page, "[nestedPanel.matches(':popover-open'), seenClicks.at(-1)].join()"), "true,content");
+    assert_eq!(eval(&engine, &mut page, r#"
+        const inner = nestedPanel.appendChild(document.createElement('button'));
+        inner.popoverTargetElement = nestedPanel;
+        inner.click();
+        nestedPanel.matches(':popover-open')
+    "#), "false");
+}
+
+#[test]
 fn popover_backdrop_lets_pointer_releases_reach_a_disabled_invoker() {
     let mut engine = engine();
     let mut page = engine.load_html(
