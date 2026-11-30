@@ -466,9 +466,10 @@ reports agent-task results supplied by the project owner for v0.1.15 on
 
 ## Limitations (for now)
 
-- WebGL1/WebGL2 remain experimental: RGBA8 render-to-texture and WebGL2
-  divisor-based instancing work, but MRT, stencil, blits, multisampling, mipmaps,
-  and general shader control flow remain unsupported. Typed float/vector user
+- WebGL1/WebGL2 remain experimental. RGBA8 render-to-texture, WebGL2
+  divisor-based instancing and single-sample RGBA8 and D16 blits work. MRT,
+  stencil, multisampling, mipmaps, and general shader control flow remain
+  unsupported. Typed float/vector user
   helpers support input parameters, locals and a final return within bounded
   nonrecursive call graphs.
   Texture minification/magnification filters must both be `NEAREST` or both
