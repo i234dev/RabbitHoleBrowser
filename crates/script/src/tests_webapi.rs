@@ -399,6 +399,61 @@ fn failed_snapshot_construction_uses_a_fallback_after_the_defining_script() {
 }
 
 #[test]
+fn initial_html_custom_element_stages_attributes_connection_and_children() {
+    let (mut env, mut host) = setup("<div id=target></div><script id=def></script><x-first data-value=yes><i></i></x-first><div is=x-built class=parser></div><x-held data-value=held></x-held>");
+    host.set_current_script(env.doc.element_by_id("def"));
+    let out = run(&mut env, &mut host, r#"
+        const trace = [];
+        const target = document.getElementById('target');
+        const held = document.querySelector('x-held');
+        const classes = document.getElementsByClassName('parser');
+        const targetRecords = new MutationObserver(() => {});
+        targetRecords.observe(target, {subtree: true, attributes: true});
+        class XFirst extends HTMLElement {
+            static observedAttributes = ['data-value'];
+            constructor() {
+                super();
+                trace.push(`construct:${this.isConnected}:${this.attributes.length}:${this.childNodes.length}`);
+                this.observer = new MutationObserver(() => {});
+                this.observer.observe(this, {attributes: true, attributeOldValue: true, childList: true});
+            }
+            attributeChangedCallback(name, old, value) {
+                trace.push(`attribute:${this.isConnected}:${this.childNodes.length}:${name}:${old}:${value}`);
+                try { document.open(); } catch (e) { trace.push(e.name); }
+            }
+            connectedCallback() {
+                trace.push(`connected:${this.isConnected}:${this.childNodes.length}`);
+            }
+        }
+        customElements.define('x-first', XFirst);
+        const first = document.querySelector('x-first');
+        trace.push(first.observer.takeRecords().map(record => record.attributeName || record.type).join(','));
+        trace.push(first.firstChild.localName);
+        class XBuilt extends HTMLDivElement {
+            static observedAttributes = ['class'];
+            constructor() {
+                super();
+                target.append(this);
+                trace.push(`built:${this.attributes.length}:${classes.length}`);
+            }
+            attributeChangedCallback() {
+                trace.push(`class:${classes[0] === this}:${target.contains(this)}`);
+            }
+        }
+        customElements.define('x-built', XBuilt, {extends: 'div'});
+        const built = document.querySelector('[is=x-built]');
+        trace.push(targetRecords.takeRecords().map(record => record.attributeName).join(','));
+        trace.push(`restored:${built.parentNode === document.body}`);
+        class XHeld extends HTMLElement {
+            constructor() { super(); trace.push(`held:${this === held}:${this.dataset.value}:${this.isConnected}`); }
+        }
+        customElements.define('x-held', XHeld);
+        console.log(trace.join('|'));
+    "#);
+    assert_eq!(out, ["construct:false:0:0|attribute:false:0:data-value:null:yes|InvalidStateError|connected:true:0|data-value,childList|i|built:0:0|class:true:true|is,class|restored:true|held:true:held:true"]);
+}
+
+#[test]
 fn upgrades_keep_per_definition_construction_stacks_and_attribute_order() {
     let out = result_of(
         "<html><body><x-target b=old a=first></x-target></body></html>",

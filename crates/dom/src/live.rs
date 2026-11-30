@@ -82,7 +82,8 @@ impl Document {
         free(&mut self.live_iterators, id);
     }
 
-    pub(crate) fn has_live_positions(&self) -> bool {
+    /// Whether a live range, selection, or iterator tracks positions in this document.
+    pub fn has_live_positions(&self) -> bool {
         !self.live_points.is_empty() || !self.live_iterators.is_empty()
     }
 
