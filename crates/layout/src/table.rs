@@ -340,6 +340,22 @@ fn distribute_rowspan_height(heights: &mut [f32], fixed: &[bool], starts: &[bool
     }
 }
 
+/// A definite group or table height grows auto rows first.
+fn distribute_row_height(heights: &mut [f32], constrained: &[bool], extra: f32) {
+    let auto_nonempty = heights.iter().zip(constrained).any(|(&height, &fixed)| !fixed && height > 0.0);
+    let auto_empty = constrained.contains(&false);
+    let weights: Vec<f32> = heights.iter().zip(constrained).map(|(&height, &fixed)| {
+        if auto_nonempty {
+            if fixed { 0.0 } else { height }
+        } else if auto_empty {
+            if fixed { 0.0 } else { 1.0 }
+        } else {
+            height
+        }
+    }).collect();
+    spread(heights, &weights, extra);
+}
+
 /// Column constraints of the automatic table layout algorithm.
 #[derive(Debug, Clone, Default)]
 struct Columns {
@@ -677,32 +693,46 @@ impl<'a> Layouter<'a> {
                 }
             }
         }
-        // A taller specified table height is shared by the rows.
-        let rows_total: f32 = row_h.iter().sum::<f32>() + if nrows > 0 { (nrows + 1) as f32 * vs } else { 0.0 };
-        if let Some(target) = cb.height {
-            if target > rows_total + 0.01 && nrows > 0 {
-                let extra = target - rows_total;
-                // Rows without a specified height (theirs or a cell's) take
-                // it first, in proportion to their heights, or equally when
-                // all are empty; otherwise every row does (as Blink).
-                let mut constrained = vec![false; nrows];
-                for (r, p) in g.rows.iter().enumerate() {
-                    constrained[r] = !row_ref(b, *p).style.height.is_auto();
+        let outer_spacing = if nrows > 0 { (nrows + 1) as f32 * vs } else { 0.0 };
+        let rows_total = row_h.iter().sum::<f32>() + outer_spacing;
+        let has_group_height = b.children.iter().any(|child| {
+            is_row_group(child) && child.style.height.resolve_definite(cb.height).is_some()
+        });
+        if nrows > 0 && (has_group_height || cb.height.is_some_and(|target| target > rows_total + 0.01)) {
+            let mut constrained: Vec<_> = g.rows.iter().map(|&p| !row_ref(b, p).style.height.is_auto()).collect();
+            for info in &g.cells {
+                if info.rowspan == 1 && !cell_ref(b, info).style.height.is_auto() {
+                    constrained[info.row] = true;
                 }
-                for info in &g.cells {
-                    if info.rowspan == 1 && !cell_ref(b, info).style.height.is_auto() {
-                        constrained[info.row] = true;
+            }
+            // A row group's height acts as a minimum, with percentage rows
+            // sized against the group before distributing its remaining space.
+            if has_group_height {
+                let mut first = 0;
+                while first < nrows {
+                    let group = g.row_group[first];
+                    let end = first + g.row_group[first..].iter().take_while(|&&next| next == group).count();
+                    if let Some(height) = group.and_then(|i| b.children[i].style.height.resolve_definite(cb.height)) {
+                        let target = (height - (end - first - 1) as f32 * vs).max(0.0);
+                        for (row, &path) in row_h[first..end].iter_mut().zip(&g.rows[first..end]) {
+                            if let Some(size) = row_ref(b, path).style.height.resolve_definite(Some(target)) {
+                                *row = (*row).max(size);
+                            }
+                        }
+                        let extra = target - row_h[first..end].iter().sum::<f32>();
+                        if extra > 0.01 {
+                            distribute_row_height(&mut row_h[first..end], &constrained[first..end], extra);
+                        }
                     }
+                    first = end;
                 }
-                let free = |r: usize, nonempty: bool| !constrained[r] && (row_h[r] > 0.0) == nonempty;
-                let weights: Vec<f32> = if (0..nrows).any(|r| free(r, true)) {
-                    (0..nrows).map(|r| if free(r, true) { row_h[r] } else { 0.0 }).collect()
-                } else if (0..nrows).any(|r| free(r, false)) {
-                    (0..nrows).map(|r| if free(r, false) { 1.0 } else { 0.0 }).collect()
-                } else {
-                    row_h.clone()
-                };
-                spread(&mut row_h, &weights, extra);
+            }
+            if let Some(target) = cb.height {
+                let used = if has_group_height { row_h.iter().sum::<f32>() + outer_spacing } else { rows_total };
+                let extra = target - used;
+                if extra > 0.01 {
+                    distribute_row_height(&mut row_h, &constrained, extra);
+                }
             }
         }
 

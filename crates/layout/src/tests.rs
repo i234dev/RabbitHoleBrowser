@@ -1651,6 +1651,19 @@ fn table_rowspan_preserves_fixed_rows_when_auto_rows_can_grow() {
 }
 
 #[test]
+fn table_row_group_height_resolves_percentage_rows_before_distributing() {
+    let fx = Fixture::new(
+        "<table><tbody><tr style='height:25%'><td></td></tr>\
+         <tr style='height:50%'><td></td></tr><tr><td></td></tr></tbody></table>",
+        "table { border-collapse: collapse } tbody { height: 100px } td { padding: 0 }",
+    );
+    let tree = fx.layout();
+    let heights: Vec<_> = fx.find(&tree, "tr").iter().map(|row| row.rect.h).collect();
+    assert_eq!(heights, [25.0, 50.0, 25.0]);
+    assert_eq!(fx.find(&tree, "tbody")[0].rect.h, 100.0);
+}
+
+#[test]
 fn collapsed_outer_border_is_painted_per_edge_cell() {
     let fx = Fixture::new(
         "<table><tr><td id=a>x</td><td>y</td></tr></table>",
