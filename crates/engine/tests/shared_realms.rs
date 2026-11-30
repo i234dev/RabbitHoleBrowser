@@ -90,6 +90,28 @@ fn same_origin_frames_share_objects_with_per_realm_intrinsics() {
 }
 
 #[test]
+fn accessing_a_running_iframe_from_its_timer_callback_preserves_the_document() {
+    let mut e = engine();
+    let mut page = load(&mut e, &with_frame("<p id=marker>original</p>"));
+    eval(&e, &mut page, r#"
+        var observed;
+        const frame = document.getElementById('f');
+        const originalWindow = frame.contentWindow;
+        const originalDocument = frame.contentDocument;
+        originalWindow.setTimeout(() => {
+            observed = [
+                frame.contentWindow === originalWindow,
+                frame.contentDocument === originalDocument,
+                frame.contentDocument.getElementById('marker')?.textContent,
+                frame.contentWindow.location.href,
+            ].join(',');
+        }, 0);
+    "#);
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "observed"), "true,true,original,about:srcdoc");
+}
+
+#[test]
 fn response_body_buffers_use_the_receivers_realm() {
     let mut e = engine();
     let mut page = load(&mut e, &with_frame("<p>receiver</p>"));

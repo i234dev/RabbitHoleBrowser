@@ -1072,10 +1072,8 @@ impl HostEnv for EngineEnv<'_> {
         if !self.page.doc.is_connected(node) {
             return None;
         }
-        if let Some(c) = self.page.frames.get(node) {
-            if c.page.is_some() {
-                return Some(c.id);
-            }
+        if let Some(c) = self.page.frames.get(node).filter(|frame| frame.has_document()) {
+            return Some(c.id);
         }
         self.engine.create_blank_frame(self.page, node)
     }

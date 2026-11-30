@@ -58,7 +58,7 @@ thread_local! {
     /// Child pages detached from their owner while they run (see
     /// [`Engine::with_child`]), innermost last: a realm sharing the agent
     /// of such a page reaches its document here.
-    static DETACHED: std::cell::RefCell<Vec<*mut Page>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DETACHED: std::cell::RefCell<Vec<(u64, *mut Page)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A page detached while it runs (or a frame below one) with frame id `id`.
@@ -67,7 +67,7 @@ thread_local! {
 /// As for [`ancestor_page`]: the pointers are live while their page runs
 /// detached; the returned borrow is used within the current host call.
 pub(crate) fn detached_page(id: u64) -> Option<&'static mut Page> {
-    let pages: Vec<*mut Page> = DETACHED.with(|d| d.borrow().iter().rev().copied().collect());
+    let pages: Vec<*mut Page> = DETACHED.with(|d| d.borrow().iter().rev().map(|&(_, page)| page).collect());
     for p in pages {
         // SAFETY: see above.
         let page = unsafe { &mut *p };
@@ -267,6 +267,11 @@ pub struct ChildFrame {
 }
 
 impl ChildFrame {
+    /// The browsing context keeps its current document while its script runs.
+    pub(crate) fn has_document(&self) -> bool {
+        self.page.is_some() || DETACHED.with(|d| d.borrow().iter().any(|&(id, _)| id == self.id))
+    }
+
     fn start_load(&mut self, engine: &Engine, load: impl FnOnce(&Engine) -> FrameFetch + 'static) {
         // A running old child may be temporarily detached from this slot.
         let notify = !self.initial_document && self.page.as_ref().is_none_or(|page| page.has_scripts());
@@ -283,7 +288,7 @@ impl ChildFrame {
     }
 
     fn needs_load(&self) -> bool {
-        (self.page.is_none() || self.stale) && self.pending.is_none()
+        self.pending.is_none() && (self.stale || !self.has_document())
     }
 
     fn same_source(&self, source: &FrameSource, src: Option<&str>) -> bool {
@@ -517,7 +522,7 @@ impl Engine {
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         let r = {
             let _g = AncestorGuard::push(page);
-            DETACHED.with(|d| d.borrow_mut().push(&mut *child as *mut Page));
+            DETACHED.with(|d| d.borrow_mut().push((id, &mut *child as *mut Page)));
             struct Pop;
             impl Drop for Pop {
                 fn drop(&mut self) {
@@ -913,7 +918,7 @@ impl Engine {
         // about:blank document now (not through a later load, which would
         // replace a document scripts already wrote into and fire a stray
         // `load`).
-        let blank: Vec<NodeId> = page.frames.children.iter().filter(|c| c.page.is_none() && c.pending.is_none() && c.source == FrameSource::Blank).map(|c| c.node).collect();
+        let blank: Vec<NodeId> = page.frames.children.iter().filter(|c| c.pending.is_none() && c.source == FrameSource::Blank && !c.has_document()).map(|c| c.node).collect();
         for node in blank {
             self.create_blank_frame(page, node);
         }
@@ -975,7 +980,7 @@ impl Engine {
                 }
                 if defer {
                     c.stale = true;
-                    if c.page.is_none() {
+                    if !c.has_document() {
                         self.create_blank_frame(page, node);
                     }
                     continue;
@@ -1049,6 +1054,9 @@ impl Engine {
     /// the next sync.
     pub(crate) fn create_blank_frame(&self, page: &mut Page, node: NodeId) -> Option<u64> {
         let existing = page.frames.children.iter().position(|c| c.node == node);
+        if let Some(frame) = existing.map(|i| &page.frames.children[i]).filter(|frame| frame.has_document()) {
+            return Some(frame.id);
+        }
         if existing.is_none() && (!matches!(page.doc.tag(node), Some("iframe" | "frame")) || !page.doc.is_connected(node) || page.frame_depth >= MAX_DEPTH || page.frames.children.len() >= MAX_FRAMES_PER_PAGE) {
             return None;
         }
