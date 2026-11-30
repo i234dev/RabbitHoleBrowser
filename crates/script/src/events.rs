@@ -1991,7 +1991,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if !connected {
                 return;
             }
-            let form = with_doc(n.doc, |doc| form_owner(doc, n.node));
+            let form = with_doc(n.doc, |doc| doc.form_owner(n.node));
             let Some(f) = form else {
                 if with_doc(n.doc, |doc| doc.attr(n.node, "popovertarget").is_some()) { popover_action(realm, n, false); }
                 return;
@@ -2071,8 +2071,6 @@ fn dispatch_composed(realm: &mut Realm, key: TargetKey, ty: &str, init: EventIni
     dispatch_object(realm, key, eid, None);
 }
 
-/// The form owner of a form-associated element: its `form` attribute's
-/// target, else its nearest form ancestor.
 thread_local! {
     /// Forms firing submission events (`invalid`, `submit`): a submission
     /// started from their handlers does nothing (HTML "firing submission
@@ -2103,10 +2101,9 @@ pub(crate) fn end_submission_events(form: NodeRef) {
 /// submission when there are any. Returns whether to continue.
 pub(crate) fn prepare_submission(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) -> bool {
     let (controls, novalidate) = with_doc(form.doc, |doc| {
-        let root = doc.tree_root(form.node);
         let controls: Vec<NodeId> = doc
-            .descendants(root)
-            .filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea" | "button")) && form_owner(doc, d) == Some(form.node))
+            .form_controls(form.node)
+            .filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea" | "button")))
             .collect();
         let novalidate = doc.attr(form.node, "novalidate").is_some() || submitter.is_some_and(|s| doc.attr(s, "formnovalidate").is_some());
         (controls, novalidate)
@@ -2131,14 +2128,6 @@ pub(crate) fn prepare_submission(realm: &mut Realm, form: NodeRef, submitter: Op
         dispatch(realm, TargetKey::Node(NodeRef { doc: form.doc, node: c }), "invalid", EventInit::simple(false, true), true);
     }
     invalid.is_empty()
-}
-
-fn form_owner(doc: &Document, n: NodeId) -> Option<NodeId> {
-    if let Some(id) = doc.attr(n, "form") {
-        let root = doc.tree_root(n);
-        return doc.descendants(root).find(|&f| doc.is_element(f, "form") && doc.attr(f, "id") == Some(id));
-    }
-    doc.ancestor_or_self(n, |a| a != n && doc.is_element(a, "form"))
 }
 
 /// The labeled control of a label: its `for` target (a labelable

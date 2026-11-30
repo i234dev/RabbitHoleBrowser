@@ -344,11 +344,7 @@
     if (!formAssociated(el)) throw domError(`Failed to execute '${what}' on 'ElementInternals': The target element is not a form-associated custom element.`, 'NotSupportedError');
     return el;
   };
-  const formOwnerOf = (el) => {
-    const id = el.getAttribute('form');
-    if (id !== null) { const f = el.isConnected ? el.ownerDocument.getElementById(id) : null; return f && f.localName === 'form' ? f : null; }
-    return el.parentElement ? el.parentElement.closest('form') : null;
-  };
+  const formOwnerOf = N.formOwner;
   const disabledFACE = (el) => {
     if (el.hasAttribute('disabled')) return true;
     for (let p = el.parentElement; p; p = p.parentElement) {
@@ -602,6 +598,7 @@
   tag(HTMLOptionsCollection, 'HTMLOptionsCollection');
   define('HTMLOptionsCollection', HTMLOptionsCollection);
   function namedItemOf(list, name) {
+    if (name === '') return null;
     const hits = Array.from(list).filter((e) => e.id === name || e.getAttribute('name') === name);
     if (hits.length === 0) return null;
     if (hits.length === 1) return hits[0];
@@ -610,11 +607,54 @@
   }
   const elementsDesc = FormP && Object.getOwnPropertyDescriptor(FormP, 'elements');
   if (elementsDesc && elementsDesc.get) {
+    const formCollections = new WeakMap();
+    const formElementsStamp = N.formElementsStamp;
     Object.defineProperty(FormP, 'elements', {
       get() {
-        const list = elementsDesc.get.call(this);
-        Object.setPrototypeOf(list, HTMLFormControlsCollection.prototype);
-        hidden(list, 'namedItem', (name) => namedItemOf(list, String(name)));
+        const form = this;
+        const cached = formCollections.get(form);
+        if (cached) return cached;
+        let stamp = formElementsStamp(form);
+        let snapshot = elementsDesc.get.call(form);
+        const read = () => {
+          const current = formElementsStamp(form);
+          if (current !== stamp) {
+            snapshot = elementsDesc.get.call(form);
+            stamp = current;
+          }
+          return snapshot;
+        };
+        const value = (key) => {
+          if (typeof key !== 'string') return undefined;
+          if (key === 'length') return read().length;
+          const index = Number(key) >>> 0;
+          if (index !== 0xffffffff && String(index) === key) return read()[index];
+          return namedItemOf(read(), key) ?? undefined;
+        };
+        const target = Object.create(HTMLFormControlsCollection.prototype);
+        hidden(target, 'namedItem', (name) => namedItemOf(read(), String(name)));
+        const list = new Proxy(target, {
+          get(target, key, receiver) {
+            return key !== 'length' && Reflect.has(target, key)
+              ? Reflect.get(target, key, receiver) : value(key);
+          },
+          has(target, key) {
+            return Reflect.has(target, key) || value(key) !== undefined;
+          },
+          getOwnPropertyDescriptor(target, key) {
+            const own = Reflect.getOwnPropertyDescriptor(target, key);
+            if (own || Reflect.has(target, key)) return own;
+            const entry = value(key);
+            if (entry === undefined) return undefined;
+            return { value: entry, enumerable: String(Number(key) >>> 0) === key, configurable: true };
+          },
+          ownKeys(target) {
+            return Reflect.ownKeys(target).concat(
+              Reflect.ownKeys(read()).filter((key) => !Reflect.has(target, key))
+            );
+          },
+        });
+        formCollections.set(form, list);
         return list;
       }, configurable: true, enumerable: true,
     });
@@ -671,7 +711,7 @@
     acc(O, 'type', function () { return 'output'; });
     acc(O, 'defaultValue', function () { return this[SD] !== undefined ? this[SD] : this.textContent; }, function (v) { this[SD] = String(v); });
     acc(O, 'value', function () { return this.textContent; }, function (v) { this.textContent = v; });
-    acc(O, 'form', function () { return this.closest('form'); });
+    acc(O, 'form', function () { return formOwnerOf(this); });
     acc(O, 'labels', function () { return labelsFor(this); });
     acc(O, 'htmlFor', function () { return makeTokenList(this, 'for'); });
   }
@@ -683,10 +723,10 @@
   if (g.HTMLFieldSetElement) {
     const F = g.HTMLFieldSetElement;
     acc(F, 'type', function () { return 'fieldset'; });
-    acc(F, 'form', function () { return this.closest('form'); });
+    acc(F, 'form', function () { return formOwnerOf(this); });
     acc(F, 'elements', function () { const l = this.querySelectorAll('button, fieldset, input, object, output, select, textarea'); Object.setPrototypeOf(l, HTMLFormControlsCollection.prototype); return l; });
   }
-  for (const C of [g.HTMLObjectElement, g.HTMLOptionElement].filter(Boolean)) acc(C, 'form', function () { return this.closest('form'); });
+  acc(g.HTMLObjectElement, 'form', function () { return formOwnerOf(this); });
   // headingOffset / headingReset (HTML headingoffset): the attributes.
   acc(g.HTMLElement, 'headingOffset', function () {
     const v = parseInt(this.getAttribute('headingoffset'), 10);

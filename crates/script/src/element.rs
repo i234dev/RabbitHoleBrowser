@@ -2094,21 +2094,20 @@ fn input_type_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
     Ok(Value::Undefined)
 }
 
-fn control_form(n: NodeRef) -> Option<NodeId> {
-    with_doc(n.doc, |doc| {
-        if let Some(id) = doc.attr(n.node, "form") {
-            if let Some(f) = doc.element_by_id(id) {
-                return Some(f);
-            }
-        }
-        doc.ancestor_or_self(n.node, |a| doc.is_element(a, "form"))
-    })
-}
-
 fn input_form(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "form")?;
-    let f = control_form(n);
+    let f = with_doc(n.doc, |doc| {
+        if doc.is_element(n.node, "option") {
+            doc.option_select(n.node).and_then(|select| doc.form_owner(select))
+        } else {
+            doc.form_owner(n.node)
+        }
+    });
     Ok(wrap_opt(realm, n.doc, f))
+}
+
+pub(crate) fn form_owner_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    input_form(realm, arg(args, 0), &[])
 }
 
 fn input_labels(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -2498,18 +2497,25 @@ fn option_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
 fn form_elements(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "elements")?;
     let els: Vec<NodeRef> = with_doc(n.doc, |doc| {
-        doc.descendants(n.node)
-            .skip(1)
-            .filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea" | "button" | "fieldset" | "output" | "object")))
+        doc.form_controls(n.node)
+            .filter(|&d| !(doc.is_element(d, "input") && doc.attr(d, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))))
             .map(|d| NodeRef { doc: n.doc, node: d })
             .collect()
     });
     Ok(node::html_collection(realm, els))
 }
 
+pub(crate) fn form_elements_stamp(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let node = this_node(realm, &arg(args, 0), "elements")?;
+    let epoch = with_doc(node.doc, |doc| doc.epoch());
+    Ok(Value::str(&format!("{}:{epoch}", node.doc)))
+}
+
 fn form_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "length")?;
-    let c = with_doc(n.doc, |doc| doc.descendants(n.node).skip(1).filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea" | "button"))).count());
+    let c = with_doc(n.doc, |doc| doc.form_controls(n.node)
+        .filter(|&d| !(doc.is_element(d, "input") && doc.attr(d, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))))
+        .count());
     Ok(Value::Number(c as f64))
 }
 
@@ -2541,7 +2547,7 @@ fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     if r.default_prevented {
         return Ok(Value::Undefined);
     }
-    let controls: Vec<NodeId> = with_doc(n.doc, |doc| doc.descendants(n.node).skip(1).filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea"))).collect());
+    let controls: Vec<NodeId> = with_doc(n.doc, |doc| doc.form_controls(n.node).filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea"))).collect());
     for c in controls {
         let cr = NodeRef { doc: n.doc, node: c };
         let tag = tag_of(cr).unwrap_or_default();
@@ -3296,7 +3302,6 @@ pub(crate) fn install(realm: &mut Realm) {
     // --- HTMLLabelElement
     let label = define_class(realm, "HTMLLabelElement", Some("HTMLElement"), crate::host::html_element_ctor);
     realm.define_accessor(label, "control", Some(label_control), None, ACC);
-    realm.define_accessor(label, "form", Some(input_form), None, ACC);
     reflect(realm, label, "htmlFor", "for", Reflect::Str);
     // --- HTMLTemplateElement
     let template = define_class(realm, "HTMLTemplateElement", Some("HTMLElement"), crate::host::html_element_ctor);

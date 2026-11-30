@@ -57,7 +57,7 @@ impl Document {
         out
     }
 
-    fn option_select(&self, option: NodeId) -> Option<NodeId> {
+    pub fn option_select(&self, option: NodeId) -> Option<NodeId> {
         let mut p = self.parent(option);
         while let Some(n) = p {
             match self.tag(n) {

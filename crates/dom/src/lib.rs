@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+mod form;
 mod history;
 mod index;
 mod live;

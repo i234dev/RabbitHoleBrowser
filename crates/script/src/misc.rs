@@ -993,7 +993,7 @@ fn notification_request_permission(realm: &mut Realm, _this: Value, _: &[Value])
 /// Simplified form data set (name/value pairs) for `new FormData(form)`.
 pub(crate) fn forms_data_set(doc: &Document, form: NodeId) -> (Vec<(String, String)>, Vec<()>) {
     let mut fields = Vec::new();
-    for n in doc.descendants(form).skip(1) {
+    for n in doc.form_controls(form) {
         let Some(el) = doc.element(n) else { continue };
         if el.attr("disabled").is_some() {
             continue;
