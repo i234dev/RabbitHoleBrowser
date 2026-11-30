@@ -10,7 +10,7 @@ use rabbithole_dom::{Document, NodeId};
 use std::cell::Cell;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeclarationTree {
     Element,
     Host,

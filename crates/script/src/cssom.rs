@@ -133,7 +133,7 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
     }
 }
 
-fn css_wide(value: &str) -> bool { matches!(value,"inherit" | "initial" | "unset" | "revert" | "revert-layer") }
+fn css_wide(value: &str) -> bool { matches!(value,"inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule") }
 
 fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
     let [align,justify] = paired_longhands(name)?;
@@ -278,7 +278,7 @@ fn specified_color(name: &str, tokens: &[Token]) -> Option<String> {
     let parts = components(tokens);
     let [c] = parts.as_slice() else { return None };
     if let Some(k) = ident(c) {
-        if matches!(k.as_str(), "inherit" | "unset" | "initial" | "revert" | "revert-layer")
+        if css_wide(&k)
             || (k == "auto" && matches!(name, "caret-color" | "accent-color"))
             || (k == "invert" && name == "outline-color")
             || parse_color_component(c).is_some() {
@@ -377,7 +377,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if name == "opacity" {
         let parts = rabbithole_style::values::components(tokens);
         let [c] = parts.as_slice() else { return None };
-        if let Some(k) = rabbithole_style::values::ident(c).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer")) {
+        if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
             return Some(k);
         }
         // Functions resolved later (variables, tree counting, random
@@ -390,7 +390,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if matches!(name, "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::flex::alignment_property(name) {
         let parts = rabbithole_style::values::components(tokens);
         if let [value] = parts.as_slice() {
-            if let Some(k) = rabbithole_style::values::ident(value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer")) {
+            if let Some(k) = rabbithole_style::values::ident(value).filter(|k| css_wide(k)) {
                 return Some(k);
             }
         }
