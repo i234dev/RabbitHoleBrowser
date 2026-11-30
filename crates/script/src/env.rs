@@ -67,6 +67,12 @@ pub trait HostEnv {
         let (sx, sy) = self.scroll();
         Some((x + sx - rect.x - border.0, y + sy - rect.y - border.1))
     }
+    /// The mouse's requested capture target in this document or a bridged frame.
+    fn pending_pointer_capture(&mut self, _frame: Option<u64>) -> Option<NodeId> { None }
+    /// Set a capture target in the document receiving the active press.
+    fn set_pointer_capture(&mut self, _frame: Option<u64>, _node: NodeId) {}
+    /// Clear a capture request when the caller owns it.
+    fn release_pointer_capture(&mut self, _frame: Option<u64>, _node: NodeId) {}
     /// `getClientRects()` boxes of a node (document coordinates): by
     /// default its border box alone.
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {

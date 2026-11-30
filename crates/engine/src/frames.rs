@@ -686,6 +686,13 @@ impl Engine {
 }
 
 impl Page {
+    /// The child owning the press can hold capture outside its viewport.
+    pub(crate) fn captured_pointer_frame(&self) -> Option<NodeId> {
+        let node = self.pointer.frame_press?;
+        let child = self.frames.get(node)?.page.as_deref()?;
+        (child.pointer.tracks_capture() || child.captured_pointer_frame().is_some()).then_some(node)
+    }
+
     /// Content box (document coordinates) of the iframe hosting `frame`.
     pub fn frame_content_rect(&self, node: NodeId) -> Option<Rect> {
         find_box(&self.layout.root, node).map(|b| b.content_rect)
@@ -1751,8 +1758,11 @@ impl Engine {
     /// Route a pointer move into the frame under the point (and out of
     /// the one the pointer left). Returns true when the point is over a
     /// frame (the child handled it).
-    pub(crate) fn frame_pointer_move(&self, page: &mut Page, x: f32, y: f32, m: crate::Modifiers, out: &mut ScriptOutcome) -> bool {
-        let hit = page.frame_at_viewport(x, y);
+    pub(crate) fn frame_pointer_move(&self, page: &mut Page, x: f32, y: f32, m: crate::Modifiers, captured: Option<NodeId>, out: &mut ScriptOutcome) -> bool {
+        let hit = captured.and_then(|node| {
+            let rect = page.frame_content_rect(node)?;
+            Some((node, x + page.page_scroll.0 - rect.x, y + page.page_scroll.1 - rect.y))
+        }).or_else(|| page.frame_at_viewport(x, y));
         let prev = page.pointer.frame_hover;
         if prev.is_some() && prev != hit.map(|h| h.0) {
             if let Some(i) = prev.and_then(|n| Self::child_index(page, n)) {
@@ -1789,6 +1799,7 @@ impl Engine {
         }
         page.pointer.frame_press = Some(node);
         page.pointer.down = None;
+        page.pointer.pressed = false;
         let i = Self::child_index(page, node)?;
         let mut d = self.with_child(page, i, |child| self.pointer_down_counted(child, cx, cy, button, m, count))?;
         let o = std::mem::take(&mut d.outcome);

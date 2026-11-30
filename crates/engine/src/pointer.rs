@@ -53,6 +53,11 @@ pub struct PointerState {
     /// Presses on an anonymous summary, whose events target its details host.
     details_summary_press: bool,
     summary_space_press: Option<NodeId>,
+    /// A physical mouse press can remain active after its hit node is removed.
+    pub(crate) pressed: bool,
+    /// The requested capture takes effect at the next pointer event.
+    pub(crate) pending_capture: Option<NodeId>,
+    capture: Option<NodeId>,
     /// The open popover related to the initial press (None for an outside press).
     popover_press: Option<NodeId>,
     /// The open dialog related to the initial press.
@@ -71,6 +76,19 @@ pub struct PointerState {
     primary_press_at: Option<(f32, f32)>,
     selection_press: Option<SelectionPress>,
     dragged: bool,
+}
+
+impl PointerState {
+    pub(crate) fn tracks_capture(&self) -> bool {
+        self.pending_capture.is_some() || self.capture.is_some()
+    }
+
+    pub(crate) fn update_capture_connection(&mut self, doc: &Document) {
+        self.pending_capture = self.pending_capture.filter(|&target| doc.is_connected(target));
+        if self.capture.is_some_and(|target| !doc.is_connected(target)) {
+            self.capture = Some(Document::ROOT);
+        }
+    }
 }
 
 fn related_dialog(page: &Page, target: NodeId, x: f32, y: f32) -> Option<NodeId> {
@@ -662,6 +680,42 @@ impl Engine {
         prevented
     }
 
+    /// Apply capture changes before the next trusted pointer event, or
+    /// after releasing the last button. Dispatch each transition once.
+    fn update_pointer_capture(&self, page: &mut Page, out: &mut ScriptOutcome, at: (f32, f32), button: u8, m: Modifiers) {
+        if !page.pointer.tracks_capture() {
+            return;
+        }
+        let (x, y) = at;
+        let document = page.doc.weak_identity();
+        page.pointer.update_capture_connection(&page.doc);
+        let previous = page.pointer.capture;
+        if previous == page.pointer.pending_capture {
+            return;
+        }
+        if let Some(target) = previous {
+            self.dispatch_into(page, out, target, "lostpointercapture", mouse(x, y, button, m, true, false));
+            if !document.is_for(&page.doc) {
+                return;
+            }
+        }
+        page.pointer.update_capture_connection(&page.doc);
+        let pending = page.pointer.pending_capture;
+        // Mark this transition before calling script: that callback can
+        // remove, release or change the requested target for the next event.
+        page.pointer.capture = pending;
+        if let Some(target) = pending {
+            self.update_pointer_hover(page, out, Some(target), x, y, m);
+            if !document.is_for(&page.doc) {
+                return;
+            }
+            self.dispatch_into(page, out, target, "gotpointercapture", mouse(x, y, button, m, true, false));
+            if document.is_for(&page.doc) {
+                page.pointer.update_capture_connection(&page.doc);
+            }
+        }
+    }
+
     /// Move focus to `node` (None = blur), dispatching `blur`/`focusout`
     /// and `focus`/`focusin`. No-op when it already has focus.
     pub fn focus_element(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
@@ -700,18 +754,41 @@ impl Engine {
             page.pointer.dragged = true;
         }
         self.extend_pointer_selection(page, x, y, &mut out);
-        self.frame_pointer_move(page, x, y, m, &mut out);
-        let target = pointer_target(page, x, y);
+        let document = page.doc.weak_identity();
+        self.update_pointer_capture(page, &mut out, (x, y), BUTTON_PRIMARY, m);
+        if !document.is_for(&page.doc) {
+            return out;
+        }
+        let target = if let Some(target) = page.pointer.capture.filter(|&target| target != Document::ROOT) {
+            Some(target)
+        } else {
+            let captured_frame = page.captured_pointer_frame();
+            if self.frame_pointer_move(page, x, y, m, captured_frame, &mut out) && captured_frame.is_some() {
+                return out;
+            }
+            pointer_target(page, x, y)
+        };
+        self.update_pointer_hover(page, &mut out, target, x, y, m);
+        if let Some(t) = page.pointer.hover.filter(|_| document.is_for(&page.doc)) {
+            self.dispatch_into(page, &mut out, t, "pointermove", mouse(x, y, 0, m, true, true));
+            if !page.pointer.suppress_mouse && document.is_for(&page.doc) {
+                self.dispatch_into(page, &mut out, t, "mousemove", mouse(x, y, 0, m, true, true));
+            }
+        }
+        out
+    }
+
+    fn update_pointer_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>, x: f32, y: f32, m: Modifiers) {
         let old = page.pointer.hover.filter(|&o| page.doc.is_connected(o));
         if old != target {
             let old_chain = old.map(|o| chain(&page.doc, o)).unwrap_or_default();
             let new_chain = target.map(|t| chain(&page.doc, t)).unwrap_or_default();
             if let Some(o) = old {
-                self.dispatch_into(page, &mut out, o, "pointerout", mouse(x, y, 0, m, true, true));
-                self.dispatch_into(page, &mut out, o, "mouseout", mouse(x, y, 0, m, true, true));
+                self.dispatch_into(page, out, o, "pointerout", mouse(x, y, 0, m, true, true));
+                self.dispatch_into(page, out, o, "mouseout", mouse(x, y, 0, m, true, true));
                 for &n in old_chain.iter().filter(|n| !new_chain.contains(n)) {
-                    self.dispatch_into(page, &mut out, n, "pointerleave", mouse(x, y, 0, m, false, false));
-                    self.dispatch_into(page, &mut out, n, "mouseleave", mouse(x, y, 0, m, false, false));
+                    self.dispatch_into(page, out, n, "pointerleave", mouse(x, y, 0, m, false, false));
+                    self.dispatch_into(page, out, n, "mouseleave", mouse(x, y, 0, m, false, false));
                 }
             }
             page.pointer.hover = target;
@@ -719,19 +796,14 @@ impl Engine {
                 out.relayout = true;
             }
             if let Some(t) = target {
-                self.dispatch_into(page, &mut out, t, "pointerover", mouse(x, y, 0, m, true, true));
-                self.dispatch_into(page, &mut out, t, "mouseover", mouse(x, y, 0, m, true, true));
+                self.dispatch_into(page, out, t, "pointerover", mouse(x, y, 0, m, true, true));
+                self.dispatch_into(page, out, t, "mouseover", mouse(x, y, 0, m, true, true));
                 for &n in new_chain.iter().rev().filter(|n| !old_chain.contains(n)) {
-                    self.dispatch_into(page, &mut out, n, "pointerenter", mouse(x, y, 0, m, false, false));
-                    self.dispatch_into(page, &mut out, n, "mouseenter", mouse(x, y, 0, m, false, false));
+                    self.dispatch_into(page, out, n, "pointerenter", mouse(x, y, 0, m, false, false));
+                    self.dispatch_into(page, out, n, "mouseenter", mouse(x, y, 0, m, false, false));
                 }
             }
         }
-        if let Some(t) = page.pointer.hover {
-            self.dispatch_into(page, &mut out, t, "pointermove", mouse(x, y, 0, m, true, true));
-            self.dispatch_into(page, &mut out, t, "mousemove", mouse(x, y, 0, m, true, true));
-        }
-        out
     }
 
     /// A wheel turned (or a trackpad scrolled) by `(dx, dy)` CSS px over
@@ -836,6 +908,7 @@ impl Engine {
         let mut out = ScriptOutcome::default();
         let Some(target) = pointer_target(page, x, y) else {
             page.pointer.down = None;
+            page.pointer.pressed = false;
             return PointerDown::default();
         };
         let document = page.doc.weak_identity();
@@ -846,6 +919,7 @@ impl Engine {
         let disabled = chain(&page.doc, target).into_iter().any(|n| is_disabled_control(&page.doc, n));
         let mut prevented = false;
         page.pointer.pointer_modality = true;
+        page.pointer.pressed = true;
         page.pointer.suppress_mouse = false;
         if self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
             page.pointer.suppress_mouse = true;
@@ -905,9 +979,22 @@ impl Engine {
         }
         let mut out = ScriptOutcome::default();
         let document = page.doc.weak_identity();
-        let target = pointer_target(page, x, y);
-        let down = page.pointer.down.take().filter(|_| !dragged);
         let summary_press = std::mem::take(&mut page.pointer.details_summary_press);
+        page.pointer.pressed = false;
+        let had_capture = page.pointer.tracks_capture();
+        self.update_pointer_capture(page, &mut out, (x, y), button, m);
+        if !document.is_for(&page.doc) {
+            return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
+        }
+        let captured = page.pointer.capture.filter(|&target| target != Document::ROOT);
+        let target = captured.or_else(|| pointer_target(page, x, y));
+        if had_capture {
+            self.update_pointer_hover(page, &mut out, target, x, y, m);
+            if !document.is_for(&page.doc) {
+                return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
+            }
+        }
+        let down = page.pointer.down.take().filter(|_| !dragged || captured.is_some());
         let summary_release = summary_press && target.is_some_and(|node| page.hits_default_summary(node, x, y));
         if page.state.active.take().is_some() && page.has_dynamic_rules {
             self.restyle(page);
@@ -925,6 +1012,9 @@ impl Engine {
                     if page.doc.popover_open(p) { out.merge(self.popover_action(page, p, true, false)); }
                 }
                 if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
+                    if document.is_for(&page.doc) {
+                        self.finish_pointer_capture(page, &mut out, (x, y), button, m);
+                    }
                     return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
                 }
             }
@@ -935,6 +1025,9 @@ impl Engine {
                         if related != Some(dialog) && page.doc.dialog_closed_by(dialog) == "any" {
                             out.merge(self.request_dialog_close(page, dialog));
                             if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
+                                if document.is_for(&page.doc) {
+                                    self.finish_pointer_capture(page, &mut out, (x, y), button, m);
+                                }
                                 return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
                             }
                         }
@@ -943,6 +1036,9 @@ impl Engine {
             }
             let disabled = chain(&page.doc, t).into_iter().any(|n| is_disabled_control(&page.doc, n));
             self.dispatch_into(page, &mut out, t, "pointerup", mouse(x, y, button, m, true, true));
+            if document.is_for(&page.doc) {
+                self.finish_pointer_capture(page, &mut out, (x, y), button, m);
+            }
             if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
                 return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
             }
@@ -952,10 +1048,13 @@ impl Engine {
             if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
                 return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
             }
+        } else {
+            self.finish_pointer_capture(page, &mut out, (x, y), button, m);
         }
         // The click goes to the nearest common inclusive ancestor of the
-        // press and release targets.
+        // press and release targets, or to the captured pointerup target.
         let mut clicked = match (down, target) {
+            (Some((_, pressed)), Some(target)) if pressed == button && captured.is_some() => Some(target),
             (Some((d, b)), Some(t)) if b == button && page.doc.is_connected(d) => {
                 let dc = chain(&page.doc, d);
                 chain(&page.doc, t).into_iter().find(|n| dc.contains(n))
@@ -989,7 +1088,16 @@ impl Engine {
                 }
             }
         }
+        if captured.is_some() && document.is_for(&page.doc) {
+            let hover = pointer_target(page, x, y);
+            self.update_pointer_hover(page, &mut out, hover, x, y, m);
+        }
         PointerUp { target, clicked, action, outcome: out }
+    }
+
+    fn finish_pointer_capture(&self, page: &mut Page, out: &mut ScriptOutcome, at: (f32, f32), button: u8, m: Modifiers) {
+        page.pointer.pending_capture = None;
+        self.update_pointer_capture(page, out, at, button, m);
     }
 
     pub(crate) fn change_document_selection(&self, page: &mut Page, out: &mut ScriptOutcome, update: impl FnOnce(&mut Document)) {

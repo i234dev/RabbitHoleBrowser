@@ -237,6 +237,111 @@ fn mouse_event_sequence_and_coordinates() {
 }
 
 #[test]
+fn pointer_capture_retargets_events_and_click_until_implicit_release() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <div id=press style="position:absolute;inset:0 auto auto 0;width:90px;height:90px"></div>
+        <div id=held style="position:absolute;inset:0 auto auto 100px;width:90px;height:90px"></div>
+        <div id=outside style="position:absolute;inset:0 auto auto 200px;width:90px;height:90px"></div>
+        <script>
+        const press = document.getElementById('press'), held = document.getElementById('held');
+        const events = [];
+        let pointerId;
+        press.addEventListener('pointerdown', event => {
+            pointerId = event.pointerId;
+            held.setPointerCapture(pointerId);
+            events.push('down:' + held.hasPointerCapture(pointerId));
+        });
+        for (const type of ['gotpointercapture','pointermove','pointerup','lostpointercapture','click']) {
+            held.addEventListener(type, event => {
+                if (type.endsWith('pointercapture') &&
+                    (!(event instanceof PointerEvent) || !event.composed || event.cancelable ||
+                     event.pointerId !== pointerId || !event.isTrusted)) {
+                    events.push('invalid capture event');
+                }
+                events.push(type + ':' + held.hasPointerCapture(pointerId));
+            });
+        }
+        </script>
+    "#);
+    e.pointer_down(&mut page, 25.0, 25.0, 0, Modifiers::default());
+    e.pointer_move(&mut page, 225.0, 25.0, Modifiers::default());
+    let up = e.pointer_up(&mut page, 225.0, 25.0, 0, Modifiers::default());
+    let held = page.doc.element_by_id("held");
+    assert_eq!(up.target, held);
+    assert_eq!(up.clicked, held);
+    assert_eq!(page.pointer.hover, page.doc.element_by_id("outside"));
+    assert_eq!(eval(&e, &mut page, "events.join(',')"),
+        "down:true,gotpointercapture:true,pointermove:true,pointerup:true,lostpointercapture:false,click:false");
+}
+
+#[test]
+fn pointer_capture_release_and_disconnection_resume_hit_testing() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <div id=press style="position:absolute;inset:0 auto auto 0;width:90px;height:90px"></div>
+        <div id=held style="position:absolute;inset:0 auto auto 100px;width:90px;height:90px"></div>
+        <div id=outside style="position:absolute;inset:0 auto auto 200px;width:90px;height:90px"></div>
+        <script>
+        const press = document.getElementById('press'), held = document.getElementById('held');
+        const events = [];
+        let pointerId;
+        press.addEventListener('pointerdown', event => {
+            pointerId = event.pointerId;
+            held.setPointerCapture(pointerId);
+        });
+        for (const type of ['gotpointercapture','lostpointercapture']) {
+            document.addEventListener(type, event => {
+                events.push(type + ':' + (event.target === document ? 'document' : event.target.id));
+            });
+        }
+        </script>
+    "#);
+    let outside = page.doc.element_by_id("outside");
+    e.pointer_down(&mut page, 25.0, 25.0, 0, Modifiers::default());
+    e.pointer_move(&mut page, 225.0, 25.0, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "held.releasePointerCapture(pointerId); held.hasPointerCapture(pointerId)"), "false");
+    let up = e.pointer_up(&mut page, 225.0, 25.0, 0, Modifiers::default());
+    assert_eq!(up.target, outside);
+    e.pointer_down(&mut page, 25.0, 25.0, 0, Modifiers::default());
+    e.pointer_move(&mut page, 225.0, 25.0, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "held.remove(); held.hasPointerCapture(pointerId)"), "false");
+    let up = e.pointer_up(&mut page, 225.0, 25.0, 0, Modifiers::default());
+    assert_eq!(up.target, outside);
+    assert_eq!(eval(&e, &mut page, "events.join(',')"),
+        "gotpointercapture:held,lostpointercapture:held,gotpointercapture:held,lostpointercapture:document");
+    assert_eq!(eval(&e, &mut page, r#"
+        [() => press.setPointerCapture(-42),
+         () => press.releasePointerCapture(-42),
+         () => held.setPointerCapture(pointerId),
+         () => press.hasPointerCapture()].map(action => {
+            try { return action(); } catch (error) { return error.name; }
+        }).join(',')
+    "#), "NotFoundError,NotFoundError,InvalidStateError,TypeError");
+}
+
+#[test]
+fn pointer_capture_inside_a_frame_keeps_delivery_outside_its_bounds() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <iframe id=frame style="position:absolute;inset:0 auto auto 0;border:0;width:120px;height:120px"
+          srcdoc="<button id=inner>Capture</button><script>
+            const button = document.getElementById('inner');
+            button.addEventListener('pointerdown', event => button.setPointerCapture(event.pointerId));
+            for (const type of ['gotpointercapture','pointermove','pointerup','lostpointercapture']) {
+                button.addEventListener(type, () => { document.title += type + ','; });
+            }
+          </script>"></iframe>
+        <div style="position:absolute;inset:0 auto auto 200px;width:100px;height:100px"></div>
+    "#);
+    e.pointer_down(&mut page, 14.0, 14.0, 0, Modifiers::default());
+    e.pointer_move(&mut page, 230.0, 20.0, Modifiers::default());
+    e.pointer_up(&mut page, 230.0, 20.0, 0, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "document.getElementById('frame').contentDocument.title"),
+        "gotpointercapture,pointermove,pointerup,lostpointercapture,");
+}
+
+#[test]
 fn hover_enter_leave_bubbling_rules() {
     let mut e = engine(true);
     let mut page = load(
