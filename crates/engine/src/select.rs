@@ -342,7 +342,11 @@ impl Page {
     /// rectangle and text.
     fn selected_runs(&self, fonts: &FontContext) -> Vec<(Rect, TextRun, usize, usize)> {
         let Some(sel) = self.doc.selection().filter(|s| !s.is_collapsed()) else { return Vec::new() };
-        let texts: std::collections::HashMap<NodeId, (usize, usize)> = self.doc.text_in_range(sel.start, sel.end).into_iter().filter(|(t, _, _)| self.user_select_of(*t) != UserSelect::None).map(|(n, s, e)| (n, (s, e))).collect();
+        let texts: std::collections::HashMap<NodeId, (usize, usize)> = self.doc.text_in_range(sel.start, sel.end)
+            .into_iter()
+            .filter(|&(node, _, _)| !self.doc.is_inert(node) && self.user_select_of(node) != UserSelect::None)
+            .map(|(node, start, end)| (node, (start, end)))
+            .collect();
         if texts.is_empty() {
             return Vec::new();
         }
