@@ -832,6 +832,7 @@ pub(crate) struct BodyData {
 struct NetworkBody {
     reader: Option<rabbithole_net::fetch::ApiBodyStream>,
     keepalive: Option<KeepaliveReservation>,
+    opaque_completion: Option<rabbithole_js::Root>,
 }
 
 /// The upload counts against its client group until the fetch finishes,
@@ -1005,7 +1006,15 @@ pub(crate) fn fetch_body_used(realm: &mut Realm, _: Value, args: &[Value]) -> Js
 }
 
 pub(crate) fn has_network_fetch_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    fetch_body_flag(realm, args, |body| body.network.is_some())
+    fetch_body_flag(realm, args, |body| body.present && body.network.is_some())
+}
+
+pub(crate) fn take_opaque_fetch_completion(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let completion = arg(args, 0).as_object()
+        .and_then(|owner| realm.host_data_mut::<BodyData>(owner))
+        .and_then(|body| body.network.as_mut())
+        .and_then(|network| network.opaque_completion.take());
+    Ok(completion.map_or(Value::Undefined, |root| root.value()))
 }
 
 pub(crate) fn fetch_take_body_bytes(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -1024,13 +1033,21 @@ pub(crate) fn fetch_read_body(realm: &mut Realm, _: Value, args: &[Value]) -> Js
         return resolved(realm, Value::Null);
     };
     let result = reader.read();
+    Ok(Value::Object(queue_fetch_read(realm, owner, result)))
+}
+
+fn queue_fetch_read(
+    realm: &mut Realm,
+    owner: ObjectId,
+    result: std::sync::mpsc::Receiver<Result<Vec<u8>, rabbithole_net::fetch::FetchError>>,
+) -> ObjectId {
     let (promise, resolve, reject) = realm.new_promise();
     let (resolve, reject) = (Value::Object(resolve), Value::Object(reject));
     for value in [Value::Object(owner), resolve.clone(), reject.clone()] {
         crate::host::root_value(realm, &value);
     }
     state().borrow_mut().pending_fetch_reads.push(PendingFetchRead { owner, resolve, reject, result });
-    Ok(Value::Object(promise))
+    promise
 }
 
 pub(crate) fn fetch_cancel_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -1044,6 +1061,7 @@ pub(crate) fn fetch_cancel_body(realm: &mut Realm, _: Value, args: &[Value]) -> 
 fn take_network_body_reader(realm: &mut Realm, owner: ObjectId) -> Option<rabbithole_net::fetch::ApiBodyStream> {
     let body = realm.host_data_mut::<BodyData>(owner)?.network.as_mut()?;
     drop(body.keepalive.take());
+    drop(body.opaque_completion.take());
     body.reader.take()
 }
 
@@ -1803,6 +1821,7 @@ pub(crate) struct FetchReply {
 pub(crate) enum FetchReplyBody {
     Buffered,
     Network(Option<rabbithole_net::fetch::ApiBodyStream>),
+    Opaque(rabbithole_net::fetch::ApiBodyStream),
 }
 impl From<rabbithole_net::Response> for FetchReply {
     fn from(response: rabbithole_net::Response) -> Self {
@@ -1820,7 +1839,10 @@ impl From<rabbithole_net::fetch::ApiStreamResponse> for FetchReply {
             response_type: streamed.head.kind.as_str().to_string(),
             redirected: streamed.head.redirected,
             response,
-            body: FetchReplyBody::Network(streamed.body),
+            body: match streamed.opaque_transport {
+                Some(transport) => FetchReplyBody::Opaque(transport),
+                None => FetchReplyBody::Network(streamed.body),
+            },
         }
     }
 }
@@ -1851,17 +1873,31 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
     let r = reply.response;
     // An opaque redirect retains the URL of the redirect response.
     let url = if reply.response_type == "opaque" { String::new() } else { r.url.to_string() };
-    let (body, network) = match reply.body {
-        FetchReplyBody::Buffered => {
-            drop(keepalive);
-            ((r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body), None)
+    let (body, reader, completion) = match reply.body {
+        FetchReplyBody::Buffered => (
+            (r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body),
+            None,
+            None,
+        ),
+        FetchReplyBody::Network(reader) => (reader.as_ref().map(|_| Vec::new()), reader, None),
+        FetchReplyBody::Opaque(transport) => {
+            let completion = transport.read();
+            (None, Some(transport), Some(completion))
         }
-        FetchReplyBody::Network(reader) => (reader.as_ref().map(|_| Vec::new()), reader.map(|reader| NetworkBody { reader: Some(reader), keepalive })),
     };
     let value = make_response(realm, &url, r.status, &reply.status_text, r.headers, body, &reply.response_type);
     if let Some(o) = value.as_object() {
-        realm.define_property(o, "redirected", Value::Bool(reply.redirected), ACC);
-        realm.host_data_mut::<BodyData>(o).unwrap().network = network;
+        let redirected = reply.response_type != "opaque" && reply.redirected;
+        realm.define_property(o, "redirected", Value::Bool(redirected), ACC);
+        let opaque_completion = completion.map(|result| {
+            let promise = queue_fetch_read(realm, o, result);
+            realm.root_object(promise)
+        });
+        realm.host_data_mut::<BodyData>(o).unwrap().network = reader.map(|reader| NetworkBody {
+            reader: Some(reader),
+            keepalive,
+            opaque_completion,
+        });
     }
     value
 }

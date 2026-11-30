@@ -835,6 +835,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "hasFetchBody", 1, crate::fetch::has_fetch_body);
     realm.define_method(o, "fetchBodyUsed", 1, crate::fetch::fetch_body_used);
     realm.define_method(o, "hasNetworkFetchBody", 1, crate::fetch::has_network_fetch_body);
+    realm.define_method(o, "takeOpaqueFetchCompletion", 1, crate::fetch::take_opaque_fetch_completion);
     realm.define_method(o, "takeFetchBodyBytes", 1, crate::fetch::fetch_take_body_bytes);
     realm.define_method(o, "readFetchBody", 1, crate::fetch::fetch_read_body);
     realm.define_method(o, "cancelFetchBody", 1, crate::fetch::fetch_cancel_body);

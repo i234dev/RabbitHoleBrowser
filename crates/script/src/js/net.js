@@ -511,7 +511,18 @@
         if (done) return;
         done = true;
         signal.removeEventListener('abort', abort);
-        if (N.hasNetworkFetchBody(response)) followBodyAbort(response, signal);
+        if (N.hasNetworkFetchBody(response)) {
+          followBodyAbort(response, signal);
+        } else {
+          const completion = N.takeOpaqueFetchCompletion(response);
+          if (completion) {
+            const cancel = () => { if (signal.aborted) N.cancelFetchBody(response); };
+            const detach = () => signal.removeEventListener('abort', cancel);
+            signal.addEventListener('abort', cancel);
+            completion.then(detach);
+            cancel();
+          }
+        }
         resolve(response);
       }, error => {
         if (done) return;
