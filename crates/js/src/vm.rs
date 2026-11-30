@@ -4688,6 +4688,8 @@ impl Realm {
                             self.set_function_name(&v, &PropertyKey::Symbol(sym), "");
                         }
                     }
+                    #[cfg(feature = "experimental-private-extensibility")]
+                    self.check_private_extensible(&obj, &v)?;
                     self.private_define(&obj, &key, Property::data(v, WRITABLE))?;
                 }
                 Op::CopyPrivate => {
@@ -5480,10 +5482,34 @@ impl Realm {
         Ok(())
     }
 
+    /// The non-extensible-applies-to-private proposal checks each field
+    /// and checks the instance method/accessor group once before copying it.
+    #[cfg(feature = "experimental-private-extensibility")]
+    fn check_private_extensible(&mut self, obj: &Value, pending: &Value) -> JsResult<()> {
+        let Some(id) = obj.as_object() else { return self.type_error("Cannot install private elements on a non-object") };
+        let extensible = if matches!(self.obj(id).kind, ObjectKind::Proxy { .. }) {
+            // Running the isExtensible trap can enter JS after VM operands
+            // have been popped. Keep the pending field or method template alive.
+            let _receiver = self.root(obj.clone());
+            let _pending = self.root(pending.clone());
+            self.is_extensible_any(id)?
+        } else {
+            self.obj(id).extensible
+        };
+        if !extensible {
+            return self.type_error("Cannot install private elements on a non-extensible object");
+        }
+        Ok(())
+    }
+
     /// Install every private method/accessor of a class (kept on a
     /// template object) on a new instance.
     fn private_copy(&mut self, obj: &Value, template: &Value) -> JsResult<()> {
         let Some(t) = template.as_object() else { return Ok(()) };
+        #[cfg(feature = "experimental-private-extensibility")]
+        if !self.obj(t).props.is_empty() {
+            self.check_private_extensible(obj, template)?;
+        }
         let items: Vec<(PropertyKey, Property)> = self.obj(t).props.iter().map(|(k, p)| (k.clone(), p.clone())).collect();
         for (k, p) in items {
             if let PropertyKey::Symbol(s) = k {
