@@ -1749,6 +1749,35 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     // -------------------------------------------------------- backgrounds
 
+    /// Bounds of the visible cells a row or row group paints through when
+    /// borders are separate. Background positioning stays on the part box.
+    fn table_row_background_clip(b: &LayoutBox, rect: Rect) -> Option<Vec<PathSeg>> {
+        let rows = if b.kind == BoxKind::TableRow {
+            std::slice::from_ref(b)
+        } else if crate::table::is_row_group(b) {
+            b.children.as_slice()
+        } else {
+            return None;
+        };
+        let mut path = Vec::new();
+        for row in rows.iter().filter(|row| row.kind == BoxKind::TableRow) {
+            for cell in row.children.iter().filter(|cell| cell.kind == BoxKind::TableCell) {
+                if cell.style.empty_cells_hide && crate::table::cell_is_empty(cell) {
+                    continue;
+                }
+                let area = rect.intersect(&cell.rect);
+                if !area.is_empty() {
+                    path.push(PathSeg::MoveTo(Point::new(area.x, area.y)));
+                    path.push(PathSeg::LineTo(Point::new(area.right(), area.y)));
+                    path.push(PathSeg::LineTo(Point::new(area.right(), area.bottom())));
+                    path.push(PathSeg::LineTo(Point::new(area.x, area.bottom())));
+                    path.push(PathSeg::Close);
+                }
+            }
+        }
+        Some(path)
+    }
+
     /// Paint the backgrounds of `geom` (logical, in a vertical subtree)
     /// in the physical space of the subtree's horizontal ancestor.
     #[cold]
@@ -1882,6 +1911,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             return;
         }
+        let row_clip = if !skip_bg && !pieced && !style.border_collapse && style.border_spacing != (0.0, 0.0)
+            && (!style.background_color.is_transparent() || style.background_image.is_some() || !style.background_layers.is_empty())
+        {
+            Self::table_row_background_clip(b, rect)
+        } else {
+            None
+        };
+        let skip_bg = skip_bg || row_clip.as_ref().is_some_and(Vec::is_empty);
+        let clipped_row = row_clip.is_some() && !skip_bg;
+        if let Some(path) = row_clip.filter(|_| clipped_row) {
+            self.list.push(DisplayItem::PushClipPath { bounds: rect, path: Arc::new(path), evenodd: false, anchor: Point::new(rect.x, rect.y), rounded: None });
+        }
         if !skip_bg && style.background_layers.iter().any(|l| l.clip_text || l.clip_border_area) {
             // `background-clip: text` / `border-area`: those layers (and the
             // color when the last layer is one) show only through the glyphs
@@ -1921,6 +1962,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     }
                 }
             }
+        }
+        if clipped_row {
+            self.list.push(DisplayItem::PopClip);
         }
         if border_first {
             self.list.push(DisplayItem::PopClip);
