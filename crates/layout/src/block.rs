@@ -674,7 +674,7 @@ impl<'a> Layouter<'a> {
         let through_margins = || top.add(b.style.margin.bottom.resolve_or_zero(cbw));
         let mut through = self.can_collapse_through(b, cb_h);
         if b.formatting != Formatting::Block {
-            through &= b.formatting == Formatting::Inline && inline_content_is_empty(b);
+            let through = through && b.formatting == Formatting::Inline && inline_content_is_empty(b);
             return (if through { through_margins() } else { top }, through);
         }
         let trim = b.style.margin_trim;
