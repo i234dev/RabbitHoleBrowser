@@ -701,7 +701,18 @@ impl Engine {
             if !document.is_for(&page.doc) {
                 return;
             }
+            if !page.doc.is_connected(target) {
+                // A boundary event removed the target before it received capture.
+                page.pointer.capture = None;
+                return;
+            }
             self.dispatch_into(page, out, target, "gotpointercapture", mouse(x, y, button, m, true, false));
+            if document.is_for(&page.doc) && !page.doc.is_connected(target) {
+                // The got listener has returned. Resolve the disconnected
+                // override before dispatching this input's next pointer event.
+                page.pointer.capture = None;
+                self.dispatch_into(page, out, Document::ROOT, "lostpointercapture", mouse(x, y, button, m, true, false));
+            }
         }
     }
 
