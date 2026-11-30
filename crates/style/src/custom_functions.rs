@@ -301,6 +301,20 @@ impl<'a> FunctionEvaluation<'a> {
         outside.variable(name, vars, depth).or_else(|| substitute_value(fallback?, vars, depth + 1, Some(self)))
     }
 
+    fn binding_syntax(self, name: &str) -> Option<&'a Syntax> {
+        let mut current = self.locals;
+        while let Some(frame) = current {
+            let parameter = frame.rule.signature.parameters.iter().find(|p| p.name == name);
+            let local = self.defaults.is_none_or(|defaults| !std::ptr::eq(defaults, frame))
+                && frame.values.contains_key(name);
+            if parameter.is_some() || local {
+                return parameter.map(|parameter| &parameter.syntax);
+            }
+            current = frame.parent;
+        }
+        None
+    }
+
     fn condition(self, condition: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
         if matches!(condition, [Token::Ident(word)] if word.eq_ignore_ascii_case("else")) {
             return Some(true);
@@ -337,8 +351,20 @@ impl<'a> FunctionEvaluation<'a> {
         };
         Some(match (actual, expected) {
             (None, None) => true,
-            (Some(actual), Some(expected)) => actual.iter().filter(|t| **t != Token::Whitespace)
-                .eq(expected.iter().filter(|t| **t != Token::Whitespace)),
+            (Some(actual), Some(expected)) => {
+                let syntax = self.binding_syntax(name);
+                if syntax.and_then(Syntax::single_type) == Some("color") {
+                    let color = |value: &[Token]| crate::color_model::resolve_tokens(trim(value)).map(|(_, color)| color);
+                    color(&actual).zip(color(&expected)).is_some_and(|(actual, expected)| actual == expected)
+                } else {
+                    let expected = match syntax {
+                        Some(syntax) => compute_value(syntax, expected),
+                        None => Some(expected),
+                    };
+                    expected.is_some_and(|expected| actual.iter().filter(|t| **t != Token::Whitespace)
+                        .eq(expected.iter().filter(|t| **t != Token::Whitespace)))
+                }
+            }
             _ => false,
         })
     }
