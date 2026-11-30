@@ -817,29 +817,18 @@ fn e_dataset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// documents, well-formed XML serialization otherwise (InvalidStateError
 /// when the subtree cannot be serialized as XML).
 pub(crate) fn fragment_serialize(realm: &mut Realm, n: NodeRef, include_self: bool) -> JsResult<Value> {
-    let r = with_doc(n.doc, |doc| {
-        if doc.is_html {
-            Ok(doc.serialize(n.node, include_self))
-        } else if include_self {
-            doc.serialize_xml(n.node, true)
-        } else {
-            doc.serialize_xml_children(n.node, true)
-        }
-    });
-    match r {
-        Ok(s) => Ok(Value::str(&s)),
-        Err(msg) => Err(crate::misc::dom_exception(realm, "InvalidStateError", &format!("Failed to serialize the node: {msg}."))),
-    }
+    let markup = crate::serialization::fragment(realm, n, include_self, None);
+    crate::serialization::markup(realm, markup)
 }
 
 /// `getHTML({serializableShadowRoots, shadowRoots})` on an element or a
 /// shadow root: the HTML fragment serialization of its children with the
 /// chosen shadow roots as declarative `<template shadowrootmode>`.
 pub(crate) fn get_html(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = node_of(realm, &this) else { return Err(realm.throw_type_error("Illegal invocation")) };
+    let Some(mut n) = node_of(realm, &this) else { return Err(realm.throw_type_error("Illegal invocation")) };
     let opts = arg(args, 0);
     let mut serializable = false;
-    let mut listed: Vec<NodeRef> = Vec::new();
+    let mut listed = Vec::new();
     if opts.is_object() {
         let v = realm.get_str(opts.clone(), "serializableShadowRoots")?;
         serializable = realm.to_boolean(&v);
@@ -849,45 +838,46 @@ pub(crate) fn get_html(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
             let len = realm.to_number(len)? as usize;
             for i in 0..len {
                 let r = realm.get_str(roots.clone(), &i.to_string())?;
-                match node_of(realm, &r) {
-                    Some(rn) if crate::shadow::is_shadow_root(rn) => listed.push(rn),
-                    _ => return Err(realm.throw_type_error("Failed to execute 'getHTML': shadowRoots must contain ShadowRoot objects.")),
-                }
+                let listed_root = node_of(realm, &r).and_then(|root| with_doc(root.doc, |doc| {
+                    doc.is_shadow_root(root.node).then(|| doc.stable_node(root.node))
+                }));
+                let Some(root) = listed_root else {
+                    return Err(realm.throw_type_error("Failed to execute 'getHTML': shadowRoots must contain ShadowRoot objects."));
+                };
+                listed.push(root);
             }
         }
+        // Reading options can run script that adopts the receiver or roots.
+        n = node_of(realm, &this).ok_or_else(|| realm.throw_type_error("Illegal invocation"))?;
     }
-    if !with_doc(n.doc, |doc| doc.is_html) {
-        return fragment_serialize(realm, n, false);
-    }
-    let s = with_doc(n.doc, |doc| {
-        if !serializable && listed.is_empty() {
-            return doc.serialize_with_shadows(n.node, false, None);
+    let listed: Vec<_> = listed.iter().map(rabbithole_dom::StableNode::location).collect();
+    let choose = |doc: &Document, host: NodeRef| {
+        let root = doc.shadow_root(host.node)?;
+        let info = doc.shadow_info.get(&root)?;
+        if !(serializable && info.serializable)
+            && !listed.iter().any(|entry| entry.node == root && entry.document.is_for_live_points(doc))
+        {
+            return None;
         }
-        let choose = |host: NodeId| {
-            let root = doc.shadow_root(host)?;
-            let info = doc.shadow_info.get(&root)?;
-            if !(serializable && info.serializable) && !listed.contains(&NodeRef { doc: n.doc, node: root }) {
-                return None;
-            }
-            let mut open = format!("<template shadowrootmode=\"{}\"", if info.open { "open" } else { "closed" });
-            if info.delegates_focus {
-                open.push_str(" shadowrootdelegatesfocus=\"\"");
-            }
-            if info.serializable {
-                open.push_str(" shadowrootserializable=\"\"");
-            }
-            if info.manual {
-                open.push_str(" shadowrootslotassignment=\"manual\"");
-            }
-            if info.clonable {
-                open.push_str(" shadowrootclonable=\"\"");
-            }
-            open.push('>');
-            Some((root, open))
-        };
-        doc.serialize_with_shadows(n.node, false, Some(&choose))
-    });
-    Ok(Value::str(&s))
+        let mut open = format!("<template shadowrootmode=\"{}\"", if info.open { "open" } else { "closed" });
+        if info.delegates_focus {
+            open.push_str(" shadowrootdelegatesfocus=\"\"");
+        }
+        if info.serializable {
+            open.push_str(" shadowrootserializable=\"\"");
+        }
+        if info.manual {
+            open.push_str(" shadowrootslotassignment=\"manual\"");
+        }
+        if info.clonable {
+            open.push_str(" shadowrootclonable=\"\"");
+        }
+        open.push('>');
+        Some((root, open))
+    };
+    let shadows = (serializable || !listed.is_empty()).then_some(&choose as &dyn Fn(&Document, NodeRef) -> _);
+    let result = crate::serialization::fragment(realm, n, false, shadows);
+    crate::serialization::markup(realm, result)
 }
 
 /// A `[LegacyNullToEmptyString] DOMString` argument.
@@ -3336,8 +3326,8 @@ fn sheet_insert_rule(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
 
 fn template_content(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "content")?;
-    let frag = with_doc(n.doc, |doc| doc.template_content(n.node));
-    Ok(wrap(realm, NodeRef { doc: n.doc, node: frag }))
+    let fragment = crate::templates::content(realm, n)?;
+    Ok(wrap(realm, fragment))
 }
 
 /// `canvas.getContext()` returns null: there is no 2D canvas yet.

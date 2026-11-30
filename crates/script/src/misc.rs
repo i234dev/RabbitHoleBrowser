@@ -123,7 +123,8 @@ fn xml_serializer_serialize(realm: &mut Realm, _this: Value, args: &[Value]) -> 
         return Err(realm.throw_type_error("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."));
     };
     // XMLSerializer does not require well-formedness.
-    Ok(Value::str(&with_doc(n.doc, |doc| doc.serialize_xml(n.node, false)).unwrap_or_default()))
+    let result = crate::serialization::xml(realm, n, false);
+    crate::serialization::markup(realm, result)
 }
 
 // ------------------------------------------------------------------- Range
@@ -214,15 +215,31 @@ fn range_nodes(realm: &Realm, o: ObjectId) -> (u32, Vec<NodeId>) {
 fn range_clone_contents(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let o = range_data(realm, &this)?;
     let (doc, nodes) = range_nodes(realm, o);
-    let frag = with_doc(doc, |d| {
-        let f = d.create_element("#fragment", vec![]);
-        for n in nodes {
-            let c = d.clone_subtree(n, true);
-            d.append_child(f, c);
-        }
-        f
-    });
+    let frag = with_doc(doc, |d| d.create_element("#fragment", vec![]));
+    for node in nodes {
+        let copied = crate::templates::clone_node(realm, NodeRef { doc, node }, doc, true)?;
+        with_doc(doc, |d| d.append_child(frag, copied.node));
+    }
     Ok(wrap(realm, NodeRef { doc, node: frag }))
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_range_clone_follows_an_adopted_template_fragment() {
+    let (mut env, mut host) = crate::tests::setup("<div><template id=t><mark>content</mark></template></div>");
+    crate::tests::run(&mut env, &mut host, r#"
+        const target = document.implementation.createHTMLDocument('');
+        target.adoptNode(document.getElementById('t').content);
+    "#);
+    let node = env.doc.element_by_id("t").unwrap();
+    let markup = host.enter(&mut env, |realm| {
+        let template = wrap(realm, NodeRef::main(node));
+        let range = new_range(realm, 0).unwrap();
+        range_select_node(realm, range.clone(), &[template]).unwrap();
+        let copy = range_clone_contents(realm, range, &[]).unwrap();
+        crate::serialization::html(realm, node_of(realm, &copy).unwrap(), false)
+    }).unwrap();
+    assert_eq!(markup, "<template id=\"t\"><mark>content</mark></template>");
 }
 
 fn range_extract_contents(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

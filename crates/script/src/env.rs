@@ -551,7 +551,7 @@ fn foreign_env<R>(outer: &mut dyn HostEnv, f: impl FnOnce(&mut dyn HostEnv) -> R
     let f = f.take().expect("environment callback already ran");
     let retired = crate::agent::retired_document(active);
     let doc = match &retired {
-        Some(d) => crate::agent::DetachedDoc::Retired(d.0.borrow_mut()),
+        Some(d) => crate::agent::DetachedDoc::Retired(d.borrow_retired()),
         None => crate::agent::DetachedDoc::Empty(Document::new()),
     };
     let mut detached = crate::agent::DetachedEnv { outer, doc };

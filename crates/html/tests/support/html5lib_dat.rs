@@ -109,10 +109,18 @@ pub fn serialize(doc: &Document, root: NodeId) -> String {
                 }
                 if e.ns == Namespace::Html && e.tag == "template" {
                     lines.push(format!("|{inner}content"));
-                    if let Some(&c) = doc.template_contents.get(&n) {
+                    if let Some(c) = doc.template_content_fragment(n) {
                         for k in doc.children(c) {
                             walk(doc, k, depth + 2, lines);
                         }
+                    } else if let Some(rabbithole_dom::TemplateEndpoint::Remote(contents)) = doc.template_content_endpoint(n) {
+                        let location = contents.location();
+                        doc.associated_template_document().unwrap().read(|inert| {
+                            assert!(location.document.is_for_live_points(inert));
+                            for k in inert.children(location.node) {
+                                walk(inert, k, depth + 2, lines);
+                            }
+                        });
                     }
                 }
             }

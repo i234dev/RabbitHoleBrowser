@@ -277,55 +277,47 @@ fn adopt_with_removal(realm: &mut Realm, child: NodeRef, target_doc: u32, alread
         && (already_removed_from_connected_tree
             || with_doc(child.doc, |d| d.parent(child.node).is_some_and(|parent| d.is_connected(parent))));
     remove_node(realm, child);
-    // (Main document, script-created documents and same-origin frame
-    // documents all go through `with_doc`.)
-    let (snapshot, snapshot_root, old, sheet_roots) = with_doc(child.doc, |doc| {
-        let mut snapshot = Document::new();
-        let root = snapshot.import_adopted_subtree(doc, child.node);
-        let old = doc.shadow_including_descendants(child.node);
-        let mut sheet_roots = Vec::new();
-        if !doc.adopted_styles.is_empty() {
-            for (index, &node) in old.iter().enumerate() {
-                if doc.is_shadow_root(node) && doc.adopted_styles.contains_key(&node) {
-                    doc.adopted_styles.remove(&node);
-                    sheet_roots.push(index);
-                }
-            }
-        }
-        (snapshot, root, old, sheet_roots)
-    });
+    let snapshot = with_doc(child.doc, |doc| doc.snapshot_adoption(child.node));
+    let adopted = with_doc(target_doc, |doc| doc.receive_adoption(snapshot));
+    finish_adoption(realm, child, target_doc, adopted, removed_from_connected_tree)
+}
+
+pub(crate) fn finish_adoption(realm: &mut Realm, child: NodeRef, target_doc: u32, adopted: rabbithole_dom::AdoptedTree, removed_from_connected_tree: bool) -> NodeRef {
     let source_has_global = crate::shadow::document_registry_binding(realm, child.doc) == rabbithole_dom::CustomElementRegistry::Global;
     let destination_registry = crate::shadow::document_registry_binding(realm, target_doc);
-    let registries = snapshot.has_custom_element_registry_associations();
-    let (copied, new) = with_doc(target_doc, |doc| {
-        let root = doc.import_adopted_subtree(&snapshot, snapshot_root);
-        let nodes = doc.shadow_including_descendants(root);
-        if registries || !source_has_global || destination_registry != rabbithole_dom::CustomElementRegistry::Global {
-            doc.retarget_custom_element_registries(&nodes, source_has_global, destination_registry);
+    let scopes = with_doc(target_doc, |doc| {
+        if source_has_global && destination_registry == rabbithole_dom::CustomElementRegistry::Global
+            && !doc.has_custom_element_registry_associations() {
+            return std::collections::HashSet::new();
         }
-        (root, nodes)
+        let nodes: Vec<_> = adopted.nodes.iter().map(|&(_, new)| new).collect();
+        doc.retarget_custom_element_registries(&nodes, source_has_global, destination_registry);
+        nodes.into_iter().filter_map(|node| match doc.custom_element_registry(node) {
+            rabbithole_dom::CustomElementRegistry::Scoped(id) => Some(id),
+            _ => None,
+        }).collect::<std::collections::HashSet<_>>()
     });
-    if registries {
-        let scopes = with_doc(target_doc, |doc| {
-            new.iter().filter_map(|&node| match doc.custom_element_registry(node) {
-                rabbithole_dom::CustomElementRegistry::Scoped(id) => Some(id),
-                _ => None,
-            }).collect::<std::collections::HashSet<_>>()
-        });
-        for id in scopes {
-            crate::shadow::retain_registry_in_document(realm, target_doc, rabbithole_dom::CustomElementRegistry::Scoped(id));
-        }
+    for id in scopes {
+        crate::shadow::retain_registry_in_document(realm, target_doc, rabbithole_dom::CustomElementRegistry::Scoped(id));
     }
-    debug_assert_eq!(old.len(), new.len());
-    let moves: Vec<(NodeRef, NodeRef)> = old.into_iter().zip(new).map(|(o, n)| (NodeRef { doc: child.doc, node: o }, NodeRef { doc: target_doc, node: n })).collect();
+    let copied = adopted.root;
+    let moves: Vec<_> = adopted.nodes.into_iter().map(|(old, new)| (
+        NodeRef { doc: child.doc, node: old },
+        NodeRef { doc: target_doc, node: new },
+    )).collect();
     crate::live::adopt_live_points(&moves);
     repoint_wrappers(realm, &moves, removed_from_connected_tree);
-    crate::shadow::repoint_manual_slots(&moves);
-    if !sheet_roots.is_empty() {
-        crate::cssom::clear_adopted_style_sheets(realm, sheet_roots.into_iter().map(|index| moves[index].1));
+    if let Some(host) = &adopted.host {
+        let adopted = NodeRef { doc: target_doc, node: copied };
+        let fragment = with_doc(target_doc, |doc| doc.stable_node(copied));
+        crate::templates::retain_adopted_contents(realm, host, fragment, adopted);
     }
-    // Inserting a fragment from another document moves its children out:
-    // the source fragment is left empty.
+    crate::shadow::repoint_manual_slots(&moves);
+    if !adopted.sheet_roots.is_empty() {
+        crate::cssom::clear_adopted_style_sheets(realm, adopted.sheet_roots.into_iter().map(|node| NodeRef { doc: target_doc, node }));
+    }
+    // The old arena keeps the unused node slots, but only the new fragment
+    // retains the adopted children.
     if is_fragment(child) {
         with_doc(child.doc, |d| d.clear_children(child.node));
     }
@@ -346,6 +338,9 @@ fn adopt_with_removal(realm: &mut Realm, child: NodeRef, target_doc: u32, alread
     }
     // adoptedCallback runs before the insertion's connectedCallback.
     crate::shadow::queue_adopted(&moves);
+    for (node, contents) in adopted.templates {
+        crate::templates::adopt_contents(realm, NodeRef { doc: target_doc, node }, contents);
+    }
     NodeRef { doc: target_doc, node: copied }
 }
 
@@ -365,6 +360,7 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
         for rec in st.mutation_records.values_mut().flatten() {
             remap(&mut rec.target);
             rec.added.iter_mut().chain(&mut rec.removed).for_each(&remap);
+            rec.previous_sibling.iter_mut().chain(&mut rec.next_sibling).for_each(&remap);
         }
     }
     if shared {
@@ -451,13 +447,7 @@ fn insert_pre_checks(realm: &mut Realm, parent: NodeRef, node: NodeRef) -> JsRes
     if !matches!(parent_kind, Kind::Document | Kind::Fragment | Kind::Element) {
         return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "This node type does not support this method."));
     }
-    if node.doc == parent.doc && (node.node == parent.node || with_doc(parent.doc, |doc| {
-        if doc.shadow_hosts.is_empty() {
-            doc.is_ancestor(node.node, parent.node)
-        } else {
-            doc.is_shadow_including_inclusive_ancestor(node.node, parent.node)
-        }
-    })) {
+    if crate::templates::contains_for_insertion(realm, node, parent) {
         return Err(crate::misc::dom_exception(realm, "HierarchyRequestError", "The new child element contains the parent."));
     }
     Ok(parent_kind)
@@ -1154,7 +1144,7 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
         Ok(r) => r,
         Err(msg) => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to set the 'innerHTML' property on 'Element': The provided markup is invalid XML ({msg})."))),
     };
-    let n = if is_template { NodeRef { doc: n.doc, node: with_doc(n.doc, |doc| doc.template_content(n.node)) } } else { n };
+    let n = if is_template { crate::templates::content(realm, n)? } else { n };
     let old = children_of(n);
     let added = with_doc(n.doc, |doc| {
         doc.clear_children(n.node);
@@ -1847,7 +1837,7 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
             t.url = src.url.clone();
             if deep {
                 for c in src.children(Document::ROOT).collect::<Vec<_>>() {
-                    let copy = t.import_subtree(src, c);
+                    let copy = t.import_dom_tree(src, c, true);
                     t.append_child(Document::ROOT, copy);
                 }
             }
@@ -1864,11 +1854,14 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
         // (Its base URL is the source's, <base> included, until a <base> of
         // its own applies.)
         copy.fallback_base = Some(node_base_url(n).to_string());
-        return Ok(crate::document::new_aux_document_from(realm, copy));
+        let copy = crate::document::new_aux_document_from(realm, copy);
+        if deep && with_doc(n.doc, |doc| doc.has_template_contents()) {
+            let copy_ref = node_of(realm, &copy).expect("document clone");
+            crate::templates::clone_contents(realm, n, copy_ref, true)?;
+        }
+        return Ok(copy);
     }
-    let copy = with_doc(n.doc, |doc| doc.clone_subtree(n.node, deep));
-    let copy = NodeRef { doc: n.doc, node: copy };
-    copy_scripts_started(n, copy);
+    let copy = crate::templates::clone_node(realm, n, n.doc, deep)?;
     crate::shadow::queue_upgrades(copy);
     crate::shadow::drain_ce_reactions(realm);
     Ok(wrap(realm, copy))
@@ -1931,9 +1924,9 @@ fn n_compare_document_position(realm: &mut Realm, this: Value, args: &[Value]) -
 fn n_is_equal_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "isEqualNode")?;
     let Some(o) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
-    let a = with_doc(n.doc, |doc| doc.serialize(n.node, true));
-    let b = with_doc(o.doc, |doc| doc.serialize(o.node, true));
-    Ok(Value::Bool(a == b))
+    let a = crate::serialization::html(realm, n, true);
+    let b = crate::serialization::html(realm, o, true);
+    Ok(Value::Bool(matches!((a, b), (Ok(a), Ok(b)) if a == b)))
 }
 
 fn n_is_same_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {

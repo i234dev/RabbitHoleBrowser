@@ -4315,6 +4315,63 @@ fn declarative_shadow_document_parser_permission_survives_open_and_clone() {
 }
 
 #[test]
+fn template_serializers_follow_adopted_contents_without_losing_context() {
+    let (mut env, mut host) = setup("<!doctype html><body>");
+    let out = run(&mut env, &mut host, r#"
+        const outer = document.createElement('template');
+        const inner = document.createElement('template');
+        outer.content.appendChild(inner);
+        const fragment = inner.content;
+        document.adoptNode(fragment);
+        const shadowHost = document.createElement('div');
+        fragment.append(shadowHost, document.createTextNode('<light&>'));
+        const root = shadowHost.attachShadow({
+            mode: 'closed', serializable: true, delegatesFocus: true,
+            clonable: true, slotAssignment: 'manual'
+        });
+        root.append('secret');
+        console.log(inner.content === fragment, fragment.ownerDocument === document);
+        console.log(outer.outerHTML);
+        console.log(outer.innerHTML);
+        console.log(outer.getHTML({ shadowRoots: [root] }));
+        console.log(outer.getHTML({ serializableShadowRoots: true }));
+
+        const html = 'http://www.w3.org/1999/xhtml';
+        const xmlns = 'http://www.w3.org/2000/xmlns/';
+        const xml = document.implementation.createDocument(null, 'root');
+        const template = xml.createElementNS(html, 'h:template');
+        template.setAttributeNS(xmlns, 'xmlns:p', 'urn:child');
+        const child = xml.createElementNS('urn:child', 'p:child');
+        child.setAttributeNS('urn:first', 'attr', 'x');
+        template.content.appendChild(child);
+        document.adoptNode(template.content);
+        const sibling = xml.createElement('sibling');
+        sibling.setAttributeNS('urn:second', 'attr', 'y');
+        xml.documentElement.append(template, sibling);
+        console.log(new XMLSerializer().serializeToString(xml));
+        console.log(template.innerHTML);
+    "#);
+    let with_shadow = concat!(
+        "<template><div><template shadowrootmode=\"closed\" shadowrootdelegatesfocus=\"\" ",
+        "shadowrootserializable=\"\" shadowrootslotassignment=\"manual\" shadowrootclonable=\"\">",
+        "secret</template></div>&lt;light&amp;&gt;</template>",
+    );
+    assert_eq!(out, [
+        "true true",
+        "<template><template><div></div>&lt;light&amp;&gt;</template></template>",
+        "<template><div></div>&lt;light&amp;&gt;</template>",
+        with_shadow,
+        with_shadow,
+        concat!(
+            "<root><h:template xmlns:h=\"http://www.w3.org/1999/xhtml\" xmlns:p=\"urn:child\">",
+            "<p:child xmlns:ns1=\"urn:first\" ns1:attr=\"x\"/></h:template>",
+            "<sibling xmlns:ns2=\"urn:second\" ns2:attr=\"y\"/></root>",
+        ),
+        "<p:child xmlns:p=\"urn:child\" xmlns:ns1=\"urn:first\" ns1:attr=\"x\"/>",
+    ]);
+}
+
+#[test]
 fn declarative_shadow_clones_template_contents_and_clonable_roots() {
     let (mut env, mut host) = setup(
         "<!doctype html><body><template id=t><section><template><div>+         <template shadowrootmode=open shadowrootclonable><b>copied</b></template><i>light</i>+         </div><article><template shadowrootmode=open><b>original only</b></template></article>+         </template></section></template>",

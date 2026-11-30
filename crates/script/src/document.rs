@@ -580,25 +580,13 @@ fn d_import_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
     let fallback = fallback.unwrap_or(destination);
     let source = if n.doc == d { destination } else { crate::shadow::document_registry_binding(realm, n.doc) };
     let source_has_global = source == rabbithole_dom::CustomElementRegistry::Global;
-    let copy = if n.doc == d {
-        with_doc(d, |doc| doc.clone_subtree(n.node, deep))
-    } else {
-        // Cross-document copy.
-        let tmp = with_doc(n.doc, |src| {
-            let mut t = Document::new();
-            let c = t.import_node(src, n.node, deep);
-            t.append_child(Document::ROOT, c);
-            t
-        });
-        let root = tmp.first_child(Document::ROOT).unwrap();
-        with_doc(d, |doc| doc.import_subtree(&tmp, root))
-    };
-    let scopes = with_doc(d, |doc| doc.resolve_imported_custom_element_registries(copy, source_has_global, destination, fallback));
+    let copy = crate::templates::clone_node(realm, n, d, deep)?;
+    let scopes = with_doc(copy.doc, |doc| {
+        doc.resolve_imported_custom_element_registries(copy.node, source_has_global, destination, fallback)
+    });
     for id in scopes {
-        crate::shadow::retain_registry_in_document(realm, d, rabbithole_dom::CustomElementRegistry::Scoped(id));
+        crate::shadow::retain_registry_in_document(realm, copy.doc, rabbithole_dom::CustomElementRegistry::Scoped(id));
     }
-    let copy = NodeRef { doc: d, node: copy };
-    node::copy_scripts_started(n, copy);
     crate::shadow::queue_upgrades(copy);
     crate::shadow::drain_ce_reactions(realm);
     Ok(wrap(realm, copy))

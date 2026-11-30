@@ -40,7 +40,9 @@ pub use webanim::{CssAnimationInfo, WebAnimEffect, WebAnimKeyframe, WebAnimRegis
 mod sockets;
 mod rtc;
 mod observers;
+mod serialization;
 mod shadow;
+mod templates;
 mod window;
 mod windows;
 pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
@@ -374,13 +376,19 @@ impl ScriptHost {
     /// away) while other realms of the agent may still hold its nodes:
     /// keep it for them, outside any browsing context. No-op for a realm
     /// alone in its agent.
-    pub fn retire_document(&mut self, doc: Document) {
+    pub fn retire_document(&mut self, mut doc: Document) {
         if !self.shares_agent() {
             return;
         }
-        if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
+        let Some(table) = agent::table_mut(self.agent.realm_mut()) else { return };
+        let identity = doc.live_point_identity();
+        let document = AuxiliaryDocument::from(doc);
+        if let Some(e) = table.entries.get_mut(self.index as usize).and_then(Option::as_mut) {
             e.attached = false;
-            e.retired = Some(AuxiliaryDocument::from(doc));
+            e.retired = Some(document.clone());
+        }
+        for entry in table.entries.iter().flatten() {
+            entry.template_frames.borrow_mut().retire(&identity, &document);
         }
     }
 
@@ -534,7 +542,10 @@ impl ScriptHost {
             if t.entries.len() <= index as usize {
                 t.entries.resize_with(index as usize + 1, || None);
             }
-            t.entries[index as usize] = Some(agent::RealmEntry { state: state.clone(), frame, serial, attached: true, retired: None });
+            t.entries[index as usize] = Some(agent::RealmEntry {
+                state: state.clone(), frame, serial, attached: true, retired: None,
+                template_frames: RefCell::new(Default::default()),
+            });
         }
         let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), pending_workers: Vec::new(), service_workers: service_registry };
         {

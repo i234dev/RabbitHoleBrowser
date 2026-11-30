@@ -2084,6 +2084,53 @@ fn inserting_a_foreign_fragment_keeps_its_document_and_observer_identity() {
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
+#[test]
+fn template_content_keeps_its_fragment_through_explicit_and_host_adoption() {
+    let (mut env, mut host) = setup("<div></div>");
+    let out = run(&mut env, &mut host, r#"
+        const outer = document.createElement('template');
+        const inner = document.createElement('template');
+        const fragment = outer.content;
+        const originalOwner = fragment.ownerDocument;
+        const leaf = inner.content.appendChild(document.createElement('b'));
+        const innerFragment = inner.content;
+        fragment.appendChild(inner);
+        console.log(originalOwner !== document, originalOwner.defaultView === null,
+                    originalOwner.URL === 'about:blank', fragment.baseURI === 'about:blank',
+                    document.createElement('template').content.ownerDocument === originalOwner,
+                    inner.ownerDocument === originalOwner, inner.content === innerFragment,
+                    inner.content.ownerDocument === originalOwner, leaf.ownerDocument === originalOwner);
+
+        const other = document.implementation.createHTMLDocument();
+        console.log(other.adoptNode(fragment) === fragment, outer.content === fragment,
+                    fragment.ownerDocument === other, inner.ownerDocument === other);
+        try { leaf.appendChild(outer); console.log('cycle allowed'); } catch (error) { console.log(error.name); }
+
+        const third = document.implementation.createHTMLDocument();
+        third.adoptNode(outer);
+        const thirdOwner = third.createElement('template').content.ownerDocument;
+        console.log(outer.ownerDocument === third, outer.content === fragment,
+                    fragment.ownerDocument === thirdOwner, inner.ownerDocument === thirdOwner,
+                    inner.content === innerFragment, leaf.ownerDocument === thirdOwner);
+
+        const clone = outer.cloneNode(true);
+        const imported = other.importNode(outer, true);
+        const otherOwner = other.createElement('template').content.ownerDocument;
+        console.log(clone.content !== fragment, clone.content.ownerDocument === thirdOwner,
+                    clone.content.firstChild.content.firstChild.localName,
+                    imported.ownerDocument === other, imported.content.ownerDocument === otherOwner,
+                    imported.content.firstChild.content.firstChild.ownerDocument === otherOwner);
+    "#);
+    assert_eq!(out, [
+        "true true true true true true true true true",
+        "true true true true",
+        "HierarchyRequestError",
+        "true true true true true true",
+        "true true b true true true",
+    ]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
 /// Remove the last script reference without allocating more JS objects, so
 /// that a collected object's slot cannot be reused before the assertion.
 fn release_observer_global(host: &mut ScriptHost) -> rabbithole_js::ObjectId {
