@@ -498,6 +498,8 @@ pub(crate) struct HeadersData {
 #[derive(Clone, Copy)]
 enum HeaderGuard {
     None,
+    Request,
+    RequestNoCors,
     Response,
     Immutable,
 }
@@ -629,12 +631,69 @@ fn is_response_cookie(name: &str) -> bool {
     matches!(name, "set-cookie" | "set-cookie2")
 }
 
-fn header_change_allowed(realm: &mut Realm, id: ObjectId, name: &str) -> JsResult<bool> {
-    match realm.host_data::<HeadersData>(id).unwrap().guard {
+enum HeaderEdit<'a> {
+    Set(&'a str),
+    Append(&'a str),
+    Delete,
+}
+
+fn forbidden_request_header(name: &str, value: &str) -> bool {
+    rabbithole_net::cors::is_forbidden_request_header(name)
+        || (matches!(name, "x-http-method" | "x-http-method-override" | "x-method-override")
+            && value.split(',').any(|method| forbidden_method(method.trim())))
+}
+
+fn request_header_change_allowed(fields: &[(String, String)], name: &str, edit: HeaderEdit, no_cors: bool) -> bool {
+    let value = match edit { HeaderEdit::Set(value) | HeaderEdit::Append(value) => value, HeaderEdit::Delete => "" };
+    if forbidden_request_header(name, value) {
+        return false;
+    }
+    if !no_cors {
+        return true;
+    }
+    if !matches!(name, "accept" | "accept-language" | "content-language" | "content-type" | "range") {
+        return false;
+    }
+    match edit {
+        HeaderEdit::Delete => true,
+        HeaderEdit::Set(value) => name != "range" && rabbithole_net::cors::is_safelisted_request_header(name, value),
+        HeaderEdit::Append(value) => {
+            if name == "range" {
+                return false;
+            }
+            let joined = fields.iter().filter(|(key, _)| key == name).map(|(_, v)| v.as_str())
+                .chain(std::iter::once(value)).collect::<Vec<_>>().join(", ");
+            rabbithole_net::cors::is_safelisted_request_header(name, &joined)
+        }
+    }
+}
+
+fn header_change_allowed(realm: &mut Realm, id: ObjectId, name: &str, edit: HeaderEdit) -> JsResult<bool> {
+    let headers = realm.host_data::<HeadersData>(id).unwrap();
+    match headers.guard {
         HeaderGuard::None => Ok(true),
+        HeaderGuard::Request => Ok(request_header_change_allowed(&headers.list, name, edit, false)),
+        HeaderGuard::RequestNoCors => Ok(request_header_change_allowed(&headers.list, name, edit, true)),
         HeaderGuard::Response => Ok(!is_response_cookie(name)),
         HeaderGuard::Immutable => realm.type_error("Headers are immutable"),
     }
+}
+
+fn header_change_finished(headers: &mut HeadersData) {
+    if matches!(headers.guard, HeaderGuard::RequestNoCors) {
+        headers.list.retain(|(name, _)| name != "range");
+    }
+    headers.sorted = None;
+}
+
+fn request_headers(headers: Vec<(String, String)>, no_cors: bool) -> Vec<(String, String)> {
+    let mut list = Vec::new();
+    for (name, value) in headers {
+        if request_header_change_allowed(&list, &name, HeaderEdit::Append(&value), no_cors) {
+            list.push((name, value));
+        }
+    }
+    list
 }
 
 fn headers_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -664,37 +723,37 @@ fn headers_has(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 fn headers_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
     let (k, v) = header_pair_args(realm, args)?;
-    if !header_change_allowed(realm, o, &k)? {
+    if !header_change_allowed(realm, o, &k, HeaderEdit::Set(&v))? {
         return Ok(Value::Undefined);
     }
     let d = realm.host_data_mut::<HeadersData>(o).unwrap();
     d.list.retain(|(kk, _)| *kk != k);
     d.list.push((k, v));
-    d.sorted = None;
+    header_change_finished(d);
     Ok(Value::Undefined)
 }
 
 fn headers_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
     let (k, v) = header_pair_args(realm, args)?;
-    if !header_change_allowed(realm, o, &k)? {
+    if !header_change_allowed(realm, o, &k, HeaderEdit::Append(&v))? {
         return Ok(Value::Undefined);
     }
     let fields = realm.host_data_mut::<HeadersData>(o).unwrap();
     fields.list.push((k, v));
-    fields.sorted = None;
+    header_change_finished(fields);
     Ok(Value::Undefined)
 }
 
 fn headers_delete(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = headers_of(realm, &this)?;
     let k = header_name_arg(realm, args)?;
-    if !header_change_allowed(realm, o, &k)? {
+    if !header_change_allowed(realm, o, &k, HeaderEdit::Delete)? {
         return Ok(Value::Undefined);
     }
     let fields = realm.host_data_mut::<HeadersData>(o).unwrap();
     fields.list.retain(|(kk, _)| *kk != k);
-    fields.sorted = None;
+    header_change_finished(fields);
     Ok(Value::Undefined)
 }
 
@@ -1018,12 +1077,12 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let clone = make_response(realm, &url, status, &st, list, bytes, &ty);
     let id = clone.as_object().unwrap();
     realm.define_property(id, "redirected", redirected, ACC);
-    set_response_header_guard(realm, &clone, guard)?;
+    set_owner_header_guard(realm, &clone, guard)?;
     Ok(clone)
 }
 
-fn set_response_header_guard(realm: &mut Realm, response: &Value, guard: HeaderGuard) -> JsResult<()> {
-    let headers = realm.get_str(response.clone(), "headers")?;
+fn set_owner_header_guard(realm: &mut Realm, owner: &Value, guard: HeaderGuard) -> JsResult<()> {
+    let headers = realm.get_str(owner.clone(), "headers")?;
     let id = headers_of(realm, &headers)?;
     realm.host_data_mut::<HeadersData>(id).unwrap().guard = guard;
     Ok(())
@@ -1106,20 +1165,20 @@ fn response_redirect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
         return realm.range_error("Invalid Response redirect status");
     }
     let response = make_response(realm, "", status, "", vec![("location".into(), url.to_string())], None, "default");
-    set_response_header_guard(realm, &response, HeaderGuard::Immutable)?;
+    set_owner_header_guard(realm, &response, HeaderGuard::Immutable)?;
     Ok(response)
 }
 
 /// Request object: stores url/method/headers/body as properties + host body.
-pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> Value {
+pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Value {
     let p = proto("Request");
     let o = realm.new_object_with_proto(Some(p));
-    let present = !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD");
-    realm.set_host_data(o, Box::new(BodyData { bytes: body, used: false, present, navigation: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, navigation: None }));
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
+    realm.host_data_mut::<HeadersData>(h).unwrap().guard = HeaderGuard::Request;
     realm.define_property(o, "url", Value::str(url), ACC);
-    realm.define_property(o, "method", Value::str(&method.to_ascii_uppercase()), ACC);
+    realm.define_property(o, "method", Value::str(method), ACC);
     realm.define_property(o, "headers", Value::Object(h), ACC);
     realm.define_property(o, "credentials", Value::str("same-origin"), ACC);
     realm.define_property(o, "mode", Value::str("cors"), ACC);
@@ -1146,7 +1205,7 @@ fn redirect_name(value: rabbithole_net::RedirectMode) -> &'static str { match va
 /// Only host-created FetchEvents can create this slot. Clone preserves it;
 /// public RequestInit.mode='navigate' can never acquire it.
 pub(crate) fn make_navigation_request(realm: &mut Realm, source: &Request) -> Value {
-    let request = make_request(realm, &source.url.to_string(), &source.method, source.headers.clone(), source.body.as_ref().map(|b| b.data.clone()).unwrap_or_default());
+    let request = make_request(realm, &source.url.to_string(), &source.method, source.headers.clone(), source.body.as_ref().map(|b| b.data.clone()));
     realm.native_root(request.clone());
     let id = request.as_object().unwrap();
     realm.host_data_mut::<BodyData>(id).unwrap().navigation = Some(source.clone());
@@ -1170,28 +1229,54 @@ fn navigation_init(realm: &mut Realm, source: &Option<Request>, init: Value) -> 
     }
     Ok((Value::Object(snapshot), overridden))
 }
-/// Resolve (url, method, headers, body) from fetch/Request arguments.
-fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<(String, String, Vec<(String, String)>, Vec<u8>)> {
-    let (mut url, mut method, mut headers, mut body) = match input.v() {
-        V::Object(o) if realm.host_data::<BodyData>(o).is_some() && realm.get_str(input.clone(), "method").map(|m| !m.is_undefined()).unwrap_or(false) => {
+struct RequestParts {
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+}
+
+fn request_id(realm: &Realm, value: &Value) -> Option<ObjectId> {
+    value.as_object().filter(|id| realm.obj(*id).class_name() == Some("Request") && realm.host_data::<BodyData>(*id).is_some())
+}
+
+fn normalize_http_method(method: &str) -> String {
+    let upper = method.to_ascii_uppercase();
+    if matches!(upper.as_str(), "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT") { upper } else { method.to_string() }
+}
+
+/// Read the request payload and validate method, URL, and body presence.
+fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<RequestParts> {
+    if !init.is_nullish() && !init.is_object() {
+        return realm.type_error("Request init must be a dictionary");
+    }
+    let source = request_id(realm, input);
+    let (mut url, mut method, mut headers, mut body) = match source {
+        Some(o) => {
             let u = realm.get_str(input.clone(), "url")?;
             let m = realm.get_str(input.clone(), "method")?;
             let h = realm.get_str(input.clone(), "headers")?;
             let list = h.as_object().and_then(|h| realm.host_data::<HeadersData>(h).map(|d| d.list.clone())).unwrap_or_default();
-            let b = realm.host_data::<BodyData>(o).map(|b| b.bytes.clone()).unwrap_or_default();
+            let source_body = realm.host_data::<BodyData>(o).unwrap();
+            let b = source_body.present.then(|| source_body.bytes.clone());
             (realm.to_rust_string(u)?, realm.to_rust_string(m)?, list, b)
         }
-        _ => {
+        None => {
             let u = match realm_url_of(realm, input) {
                 Some(u) => u.to_string(),
                 None => realm.to_rust_string(input.clone())?,
             };
-            (u, "GET".to_string(), Vec::new(), Vec::new())
+            (u, "GET".to_string(), Vec::new(), None)
         }
     };
     if init.is_object() {
-        if let Some(m) = dict_str(realm, init, "method")? {
-            method = m.to_ascii_uppercase();
+        let m = dict_value(realm, init, "method")?;
+        if !m.is_undefined() {
+            let m = to_byte_string(realm, m)?;
+            if !rabbithole_net::mime::is_http_token(&m) || forbidden_method(&m) {
+                return realm.type_error("Invalid or forbidden Request method");
+            }
+            method = normalize_http_method(&m);
         }
         let hv = dict_value(realm, init, "headers")?;
         if !hv.is_undefined() {
@@ -1200,31 +1285,111 @@ fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<(St
         let bv = dict_value(realm, init, "body")?;
         if !bv.is_nullish() {
             let (b, ct) = body_bytes_from_value(realm, &bv)?;
-            body = b;
+            body = Some(b);
             if let Some(ct) = ct {
                 if !headers.iter().any(|(k, _)| k == "content-type") {
                     headers.push(("content-type".into(), ct));
                 }
             }
         }
+        if bv.is_nullish() && source.is_some_and(|id| realm.host_data::<BodyData>(id).unwrap().used) {
+            return realm.type_error("Request body is already used");
+        }
+    } else if source.is_some_and(|id| realm.host_data::<BodyData>(id).unwrap().used) {
+        return realm.type_error("Request body is already used");
     }
-    url = resolve_url(&url).map(|u| u.to_string()).unwrap_or(url);
-    Ok((url, method, headers, body))
+    if body.is_some() && matches!(method.as_str(), "GET" | "HEAD") {
+        return realm.type_error("GET and HEAD requests cannot have a body");
+    }
+    let Some(parsed) = resolve_url(&url) else {
+        return realm.type_error("Invalid Request URL");
+    };
+    if source.is_none() && (!parsed.username.is_empty() || !parsed.password.is_empty()) {
+        return realm.type_error("Request URLs cannot contain credentials");
+    }
+    url = parsed.to_string();
+    Ok(RequestParts { url, method, headers, body })
+}
+
+fn request_init_member(realm: &mut Realm, init: &Value, input: &Value, name: &str) -> JsResult<Value> {
+    let value = dict_value(realm, init, name)?;
+    if value.is_undefined() && request_id(realm, input).is_some() {
+        return realm.get_str(input.clone(), name);
+    }
+    Ok(value)
+}
+
+fn request_cache_mode(mode: &str) -> Option<rabbithole_net::cache::CacheMode> {
+    use rabbithole_net::cache::CacheMode::*;
+    Some(match mode {
+        "default" => Default,
+        "no-store" => NoStore,
+        "reload" => Reload,
+        "no-cache" => NoCache,
+        "force-cache" => ForceCache,
+        "only-if-cached" => OnlyIfCached,
+        _ => return None,
+    })
+}
+
+fn validate_request_priority(realm: &mut Realm, init: &Value) -> JsResult<Option<rabbithole_net::Priority>> {
+    let priority = dict_value(realm, init, "priority")?;
+    if priority.is_undefined() {
+        return Ok(None);
+    }
+    let priority = realm.to_rust_string(priority)?;
+    match priority.as_str() {
+        "auto" => Ok(None),
+        "low" => Ok(Some(rabbithole_net::Priority::Low)),
+        "high" => Ok(Some(rabbithole_net::Priority::High)),
+        _ => realm.type_error("Invalid Request priority"),
+    }
+}
+
+fn request_referrer_value(realm: &mut Realm, value: Value) -> JsResult<String> {
+    let text = realm.to_rust_string(value)?;
+    if text.is_empty() || text == "about:client" {
+        return Ok(text);
+    }
+    let Some(url) = resolve_url(&text) else {
+        return realm.type_error("Invalid Request referrer URL");
+    };
+    let document = with_env(|env| env.document_url());
+    if url.origin() != document.origin() || url.origin() == "null" {
+        return Ok("about:client".into());
+    }
+    Ok(url.to_string())
 }
 
 fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if realm.new_target().is_undefined() || args.is_empty() {
+        return realm.type_error("Request requires new and a URL");
+    }
     let input = arg(args, 0);
     let navigation = navigation_of(realm, &input)?;
     let (init, overridden) = navigation_init(realm, &navigation, arg(args, 1))?;
     let parts_input = navigation.as_ref().map(|request| make_navigation_request(realm, request)).unwrap_or_else(|| input.clone());
     realm.native_root(parts_input.clone());
-    let (url, method, headers, body) = request_parts(realm, &parts_input, &init)?;
+    let RequestParts { url, method, headers, body } = request_parts(realm, &parts_input, &init)?;
+    let window = dict_value(realm, &init, "window")?;
+    if !window.is_nullish() {
+        return realm.type_error("Request init window must be null");
+    }
+    validate_request_priority(realm, &init)?;
     let request = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { make_navigation_request(realm, source) } else { make_request(realm, &url, &method, headers, body) };
     realm.native_root(request.clone());
     let id = request.as_object().unwrap();
+    let prototype = realm.proto_from_new_target(proto("Request"));
+    realm.obj_mut(id).set_proto(Some(prototype));
     let mut signal = if init.as_object().is_some() { realm.get_str(init.clone(), "signal")? } else { Value::Undefined };
-    if signal.is_nullish() && input.as_object().is_some_and(|o| realm.obj(o).class_name() == Some("Request")) { signal = realm.get_str(input.clone(), "signal")?; }
-    if signal.as_object().is_some() { realm.define_property(id, "signal", signal, ACC); }
+    if signal.is_undefined() && request_id(realm, &input).is_some() { signal = realm.get_str(input.clone(), "signal")?; }
+    if !signal.is_nullish() {
+        let Some(source) = signal.as_object().filter(|id| realm.obj(*id).class_name() == Some("AbortSignal")) else {
+            return realm.type_error("Request init signal must be an AbortSignal");
+        };
+        let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
+        realm.define_property(id, "signal", Value::Object(signal), ACC);
+    }
     for name in ["mode", "credentials", "redirect"] {
         let mut value = if init.as_object().is_some() { realm.get_str(init.clone(), name)? } else { Value::Undefined };
         let explicit = !value.is_undefined();
@@ -1241,7 +1406,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
                 _ => rabbithole_net::RedirectMode::parse(&text).is_some(),
             };
             if !valid { return Err(realm.throw_type_error("Invalid Request policy")); }
-            realm.define_property(id, name, value, ACC);
+            realm.define_property(id, name, Value::str(&text), ACC);
         }
     }
     let mut policy = if init.is_object() { realm.get_str(init.clone(), "referrerPolicy")? } else { Value::Undefined };
@@ -1255,23 +1420,68 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         if !text.is_empty() && rabbithole_net::cors::ReferrerPolicy::parse(&text).filter(|policy| policy.as_str() == text).is_none() { return Err(realm.throw_type_error("Invalid Request referrer policy")); }
         realm.define_property(id, "referrerPolicy", Value::str(&text), ACC);
     }
+    let mode = realm.get_str(request.clone(), "mode")?;
+    let mode = realm.to_rust_string(mode)?;
+    let no_cors = mode == "no-cors";
+    if no_cors && !rabbithole_net::cors::is_simple_method(&method) {
+        return realm.type_error("Non-safelisted Request method in no-cors mode");
+    }
+    let cache = request_init_member(realm, &init, &input, "cache")?;
+    if !cache.is_undefined() {
+        let text = realm.to_rust_string(cache)?;
+        if request_cache_mode(&text).is_none() || (text == "only-if-cached" && mode != "same-origin") {
+            return realm.type_error("Invalid Request cache mode");
+        }
+        realm.define_property(id, "cache", Value::str(&text), ACC);
+    }
+    let keepalive = request_init_member(realm, &init, &input, "keepalive")?;
+    realm.define_property(id, "keepalive", Value::Bool(realm.to_boolean(&keepalive)), ACC);
+    let integrity = request_init_member(realm, &init, &input, "integrity")?;
+    let integrity = if integrity.is_undefined() { String::new() } else { realm.to_rust_string(integrity)? };
+    realm.define_property(id, "integrity", Value::str(&integrity), ACC);
+    let referrer = request_init_member(realm, &init, &input, "referrer")?;
+    if !referrer.is_undefined() && (navigation.is_none() || overridden) {
+        let referrer = request_referrer_value(realm, referrer)?;
+        realm.define_property(id, "referrer", Value::str(&referrer), ACC);
+    }
+    if navigation.is_none() || overridden {
+        let headers = realm.get_str(request.clone(), "headers")?;
+        let headers = realm.host_data_mut::<HeadersData>(headers.as_object().unwrap()).unwrap();
+        headers.list = request_headers(std::mem::take(&mut headers.list), no_cors);
+        headers.guard = if no_cors { HeaderGuard::RequestNoCors } else { HeaderGuard::Request };
+    }
     Ok(request)
 }
 
 fn request_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    if request_id(realm, &this).is_none() {
+        return realm.type_error("Illegal invocation");
+    }
     if let Some(source) = navigation_of(realm, &this)? {
         let request = make_navigation_request(realm, &source);
         let signal = realm.get_str(this, "signal")?;
-        if !signal.is_undefined() { realm.define_property(request.as_object().unwrap(), "signal", signal, ACC); }
+        if let Some(source) = signal.as_object() {
+            let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
+            realm.define_property(request.as_object().unwrap(), "signal", Value::Object(signal), ACC);
+        }
         return Ok(request);
     }
-    let (url, method, headers, body) = request_parts(realm, &this, &Value::Undefined)?;
+    let RequestParts { url, method, headers, body } = request_parts(realm, &this, &Value::Undefined)?;
     let request = make_request(realm, &url, &method, headers, body);
     realm.native_root(request.clone());
     if let Some(o) = request.as_object() {
-        for name in ["mode", "credentials", "redirect", "signal", "referrerPolicy"] {
+        for name in ["mode", "credentials", "redirect", "referrer", "referrerPolicy", "cache", "keepalive", "integrity"] {
             let value = realm.get_str(this.clone(), name)?;
             if !value.is_undefined() { realm.define_property(o, name, value, ACC); }
+        }
+        let signal = realm.get_str(this.clone(), "signal")?;
+        if let Some(source) = signal.as_object() {
+            let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
+            realm.define_property(o, "signal", Value::Object(signal), ACC);
+        }
+        let old_headers = realm.get_str(this, "headers")?;
+        if let Some(guard) = old_headers.as_object().and_then(|id| realm.host_data::<HeadersData>(id)).map(|d| d.guard) {
+            set_owner_header_guard(realm, &request, guard)?;
         }
     }
     Ok(request)
@@ -1345,23 +1555,17 @@ pub(crate) fn cancel_fetch(realm: &mut Realm, _: Value, args: &[Value]) -> JsRes
 }
 
 /// Build the network request for a script-initiated fetch.
-fn build_request(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<Request, String> {
+fn build_request(url: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<Request, String> {
     let Some(u) = Url::parse_absolute(url) else {
         return Err(format!("Failed to fetch: invalid URL {url}"));
     };
-    let mut req = if body.is_empty() && method == "GET" {
-        Request::get(u)
-    } else {
-        let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_else(|| "application/octet-stream".into());
-        let mut r = Request::post(u, Body { content_type: ct, data: body.to_vec() });
-        r.method = method.to_string();
-        if body.is_empty() {
-            r.body = None;
-        }
-        r
-    };
+    let mut req = Request::new(method, u);
+    if let Some(body) = body {
+        let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
+        req.body = Some(Body { content_type, data: body.to_vec() });
+    }
     for (k, v) in headers {
-        if k != "content-type" {
+        if k != "content-type" || body.is_none() {
             req = req.with_header(k, v);
         }
     }
@@ -1375,7 +1579,7 @@ fn start_background(url: &str, method: &str, headers: &[(String, String)], body:
     if url.starts_with("blob:") {
         return None;
     }
-    let req = build_request(url, method, headers, body).ok()?;
+    let req = build_request(url, method, headers, (!body.is_empty()).then_some(body)).ok()?;
     if !req.url.is_http() {
         return None;
     }
@@ -1445,11 +1649,14 @@ pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], bo
     }
     // Fetch-standard semantics (CORS, credentials, opaque responses) are
     // applied by the network layer for requests with a mode.
-    let req = build_request(url, method, headers, body)?;
+    let req = build_request(url, method, headers, (!body.is_empty()).then_some(body))?;
     with_env(|env| env.fetch(req))
 }
 
 fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return rejected(realm, "TypeError", "fetch requires a URL");
+    }
     let input = arg(args, 0);
     let navigation = match navigation_of(realm, &input) {
         Ok(source) => source,
@@ -1461,7 +1668,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     let parts_input = navigation.as_ref().map(|request| make_navigation_request(realm, request)).unwrap_or_else(|| input.clone());
     realm.native_root(parts_input.clone());
-    let (url, method, headers, body) = match request_parts(realm, &parts_input, &init) {
+    let RequestParts { url, method, headers, body } = match request_parts(realm, &parts_input, &init) {
         Ok(p) => p,
         Err(e) => {
             realm.native_root(e.clone());
@@ -1473,7 +1680,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     let (p, resolve, reject) = realm.new_promise();
     for id in [p, resolve, reject] { realm.native_root(Value::Object(id)); }
     let request = (|| -> JsResult<Request> {
-        let mut req = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { source.clone() } else { build_request(&url, &method, &headers, &body).map_err(|e| realm.throw_type_error(&e))? };
+        let mut req = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { source.clone() } else { build_request(&url, &method, &headers, body.as_deref()).map_err(|e| realm.throw_type_error(&e))? };
         // Dangling markup mitigation: a network error.
         if let V::String(s) = input.v() {
             if req.url.is_http() && rabbithole_net::Url::potentially_dangling_markup(&s.to_rust_string()) {
@@ -1494,31 +1701,52 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         }
         if let Some((v, _)) = option(realm, "credentials")? { req.credentials = rabbithole_net::CredentialsMode::parse(&v).ok_or_else(|| realm.throw_type_error("Invalid fetch credentials"))?; }
         if let Some((v, _)) = option(realm, "redirect")? { req.redirect = rabbithole_net::RedirectMode::parse(&v).ok_or_else(|| realm.throw_type_error("Invalid fetch redirect"))?; }
+        let cache = request_init_member(realm, &init, &input, "cache")?;
+        if !cache.is_undefined() {
+            let value = realm.to_rust_string(cache)?;
+            req.cache = request_cache_mode(&value).ok_or_else(|| realm.throw_type_error("Invalid fetch cache mode"))?;
+            if value == "only-if-cached" && req.mode != Some(rabbithole_net::RequestMode::SameOrigin) {
+                return realm.type_error("only-if-cached requires same-origin mode");
+            }
+        }
+        if !dict_value(realm, &init, "window")?.is_nullish() {
+            return realm.type_error("fetch init window must be null");
+        }
+        if let Some(priority) = validate_request_priority(realm, &init)? {
+            req.priority = Some(priority);
+        }
         let mut policy = if init.is_object() { realm.get_str(init.clone(), "referrerPolicy")? } else { Value::Undefined };
         if policy.is_undefined() && input.as_object().is_some_and(|o| realm.obj(o).class_name() == Some("Request")) { policy = realm.get_str(input.clone(), "referrerPolicy")?; }
         if !policy.is_undefined() {
             let text = realm.to_rust_string(policy)?;
             if !text.is_empty() { req.referrer_policy = rabbithole_net::cors::ReferrerPolicy::parse(&text).filter(|policy| policy.as_str() == text).ok_or_else(|| realm.throw_type_error("Invalid fetch referrer policy"))?; }
         }
-        if let Some((_, content_type)) = headers.iter().find(|(name, _)| name == "content-type") {
-            if !req.headers.iter().any(|(name, _)| name == "content-type") { req.headers.push(("content-type".into(), content_type.clone())); }
-        }
-        if req.mode == Some(rabbithole_net::RequestMode::SameOrigin) && req.referer.as_ref().is_some_and(|client| client.origin() != req.url.origin()) {
+        if req.mode == Some(rabbithole_net::RequestMode::SameOrigin) && req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|client| client.origin() != req.url.origin()) {
             return Err(realm.throw_type_error("Cross-origin fetch is forbidden in same-origin mode"));
         }
-        if req.mode == Some(rabbithole_net::RequestMode::NoCors) {
+        let no_cors = req.mode == Some(rabbithole_net::RequestMode::NoCors);
+        if no_cors {
             // Fetch §5.4 (Request constructor): a no-cors request needs a
             // CORS-safelisted method; its headers have the "request-no-cors"
             // guard, which silently drops the ones that are not safelisted.
             if !matches!(req.method.as_str(), "GET" | "HEAD" | "POST") {
                 return Err(realm.throw_type_error("Unsafe request method is unsupported in no-cors mode"));
             }
-            let dropped = rabbithole_net::cors::unsafe_request_header_names(&req.headers);
-            if !dropped.is_empty() {
-                req.headers.retain(|(name, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(name)));
+            if let Some(b) = req.body.as_mut().filter(|b| !rabbithole_net::cors::is_safelisted_request_header("content-type", &b.content_type)) {
+                b.content_type.clear();
             }
-            if let Some(b) = req.body.as_mut().filter(|b| !rabbithole_net::cors::unsafe_request_header_names(&[("content-type".into(), b.content_type.clone())]).is_empty()) {
-                b.content_type = "text/plain;charset=UTF-8".into();
+        }
+        if navigation.is_none() || overridden {
+            req.headers = request_headers(std::mem::take(&mut req.headers), no_cors);
+            let referrer = request_init_member(realm, &init, &input, "referrer")?;
+            if !referrer.is_undefined() {
+                let referrer = request_referrer_value(realm, referrer)?;
+                if referrer != "about:client" {
+                    if req.initiator.is_none() {
+                        req.initiator = req.referer.clone();
+                    }
+                    req.referer = Url::parse_absolute(&referrer);
+                }
             }
         }
         Ok(req)
@@ -1551,7 +1779,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             return Ok(Value::Object(p));
         }
     }
-    let result = if url.starts_with("blob:") { do_fetch(&url, &method, &headers, &body) } else { with_env(|env| env.fetch(request)) };
+    let result = if url.starts_with("blob:") { do_fetch(&url, &method, &headers, body.as_deref().unwrap_or_default()) } else { with_env(|env| env.fetch(request)) };
     match result {
         Ok(resp) => {
             let value = reply_object(realm, resp.into());
@@ -2380,8 +2608,7 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     if forbidden_method(&method) {
         return Err(crate::misc::dom_exception(realm, "SecurityError", "Forbidden HTTP method"));
     }
-    let upper = method.to_ascii_uppercase();
-    let method = if matches!(upper.as_str(), "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT") { upper } else { method };
+    let method = normalize_http_method(&method);
     let url = match resolve_url(&url) {
         Some(u) => u.to_string(),
         None => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL '{url}'"))),
@@ -2413,8 +2640,7 @@ fn xhr_set_request_header(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
     if !rabbithole_net::mime::is_http_token(&name) || value.contains(['\0', '\r', '\n']) {
         return Err(crate::misc::dom_exception(realm, "SyntaxError", "Invalid HTTP header"));
     }
-    let method_override = matches!(name.as_str(), "x-http-method" | "x-http-method-override" | "x-method-override");
-    if rabbithole_net::cors::is_forbidden_request_header(&name) || (method_override && value.split(',').any(|m| forbidden_method(m.trim()))) {
+    if forbidden_request_header(&name, value) {
         return Ok(Value::Undefined);
     }
     if let Some((_, current)) = d.headers.iter_mut().find(|(key, _)| *key == name) {
@@ -2710,7 +2936,7 @@ pub(crate) fn install(realm: &mut Realm) {
         realm.define_method(c, "redirect", 1, response_redirect);
     }
     let req = define_class(realm, "Request", None, request_ctor);
-    for (name, f) in [("text", body_text as rabbithole_js::NativeFn), ("json", body_json), ("arrayBuffer", body_array_buffer), ("blob", body_blob), ("formData", body_form_data)] {
+    for (name, f) in [("text", body_text as rabbithole_js::NativeFn), ("json", body_json), ("arrayBuffer", body_array_buffer), ("blob", body_blob), ("formData", body_form_data), ("bytes", body_array_buffer)] {
         realm.define_method(req, name, 0, f);
     }
     realm.define_method(req, "clone", 0, request_clone);

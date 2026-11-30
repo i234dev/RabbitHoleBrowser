@@ -301,12 +301,20 @@
     });
     method(C, 'textStream', function () { const b = this.body; return b ? b.pipeThrough(new g.TextDecoderStream()) : null; });
   }
+  if (g.Request) {
+    const requestClone = g.Request.prototype.clone;
+    hidden(g.Request.prototype, 'clone', function clone() {
+      if (bodyUnusable(this)) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used or locked");
+      return requestClone.call(this);
+    });
+  }
   defaults(g.Response, { ok: function () { return this.status >= 200 && this.status < 300; }, status: 200, statusText: '', type: 'default', url: '', redirected: false, headers: () => new g.Headers() });
   defaults(g.Request, { method: 'GET', url: '', headers: () => new g.Headers(), destination: '', referrer: 'about:client', referrerPolicy: '', mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', integrity: '', keepalive: false, isReloadNavigation: false, isHistoryNavigation: false, signal: () => new AbortController().signal, duplex: 'half', targetAddressSpace: 'unknown' });
   // Abort rejects with the original reason. Transport cancellation remains an
   // environment concern; dropping the native SW receiver cancels interception.
   const fetchNative = g.fetch;
   hidden(g, 'fetch', function fetch(input, init) {
+    if (!arguments.length) return Promise.reject(new TypeError('fetch requires a URL'));
     let signal;
     try {
       const fromInit = init ? init.signal : undefined;
