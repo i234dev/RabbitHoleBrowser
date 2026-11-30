@@ -1084,6 +1084,27 @@ fn rich_editing_removes_a_standalone_break_without_joining_its_blocks() {
 }
 
 #[test]
+fn rich_editing_splits_the_flex_or_grid_item_without_splitting_its_parent() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection(), outputs = [];
+        editor.focus();
+        for (const display of ['flex', 'inline-flex', 'grid', 'inline-grid']) {
+            editor.innerHTML = `<div style="display:${display}"><span class="item">abc</span></div>`;
+            const parent = editor.firstChild;
+            selection.collapse(parent.firstChild.firstChild, 1);
+            document.execCommand('insertParagraph');
+            outputs.push(editor.childNodes.length === 1 && editor.firstChild === parent,
+              parent.children.length, parent.children[0].textContent, parent.children[1]?.textContent,
+              parent.children[1]?.className);
+        }
+        return outputs.join('|');
+    })()"#);
+    assert_eq!(result, ["true|2|a|bc|item"; 4].join("|"));
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);
