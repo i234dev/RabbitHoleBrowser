@@ -925,6 +925,23 @@ impl Document {
         self.record(Mutation::Node { node });
     }
 
+    fn hide_popover_without_events(&mut self, node: NodeId) {
+        let Some(mode) = self.popover_open_mode(node) else { return };
+        if mode == "manual" {
+            self.set_popover_open(node, false);
+            return;
+        }
+        // Stack children can live outside the removed DOM subtree when
+        // their trigger was inside a showing popover.
+        let stack: Vec<_> = self.popover_stack(mode).rev().take_while(|&open| open != node)
+            .chain(std::iter::once(node)).collect();
+        if mode == "auto" && self.popover_hint_parent().is_some_and(|parent| stack.contains(&parent)) {
+            let hints: Vec<_> = self.popover_stack("hint").rev().collect();
+            for hint in hints { self.set_popover_open(hint, false); }
+        }
+        for popover in stack { self.set_popover_open(popover, false); }
+    }
+
     /// Raw mutable access; recorded as an unknown change of the node.
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
         self.record(Mutation::Node { node: id });
@@ -945,9 +962,10 @@ impl Document {
     fn detach_inner(&mut self, child: NodeId, moving: bool) {
         let Some(parent) = self.nodes[child].parent else { return };
         if !moving && !self.open_popovers.is_empty() {
-            let removed: Vec<_> = self.open_popovers.keys().copied()
-                .filter(|&n| self.is_shadow_including_inclusive_ancestor(child, n)).collect();
-            for node in removed { self.set_popover_open(node, false); }
+            let removed: Vec<_> = self.top_layer.iter().rev().copied().filter(|&node| {
+                self.popover_open(node) && self.is_shadow_including_inclusive_ancestor(child, node)
+            }).collect();
+            for node in removed { self.hide_popover_without_events(node); }
         }
         if self.has_live_positions() {
             self.live_before_remove(parent, child, moving);

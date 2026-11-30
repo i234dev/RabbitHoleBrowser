@@ -365,6 +365,50 @@ fn popover_hidden_during_autofocus_keeps_both_toggle_events() {
 }
 
 #[test]
+fn removing_a_popover_closes_its_external_stack_children_silently() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        r#"<!doctype html><div id=holder><div id=outer popover><button id=trigger>Open</button></div></div>
+        <div id=child popover><button id=hintTrigger>Show hint</button></div>
+        <div id=hint popover=hint></div><div id=manual popover=manual></div>"#,
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    assert_eq!(eval(&engine, &mut page, r#"
+        var holder = document.querySelector('#holder'), outerPanel = document.querySelector('#outer');
+        var childPanel = document.querySelector('#child'), hintPanel = document.querySelector('#hint');
+        var manualPanel = document.querySelector('#manual'), removalEvents = [];
+        var popovers = [outerPanel, childPanel, hintPanel, manualPanel];
+        var states = () => popovers.map(p => p.matches(':popover-open')).join();
+        outerPanel.showPopover();
+        childPanel.showPopover({source: document.querySelector('#trigger')});
+        hintPanel.showPopover({source: document.querySelector('#hintTrigger')});
+        manualPanel.showPopover();
+        document.body.moveBefore(holder, null);
+        states()
+    "#), "true,true,true,true");
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, r#"
+        for (const panel of popovers) {
+            for (const name of ['beforetoggle', 'toggle']) {
+                panel.addEventListener(name, e => removalEvents.push(e.newState));
+            }
+        }
+        holder.remove();
+        states()
+    "#), "false,false,false,true");
+    engine.tick(&mut page);
+    assert_eq!(eval(&engine, &mut page, "removalEvents.length"), "0");
+    assert_eq!(eval(&engine, &mut page, r#"
+        document.body.append(holder);
+        outerPanel.showPopover();
+        hintPanel.showPopover();
+        outerPanel.remove();
+        states()
+    "#), "false,false,true,true");
+}
+
+#[test]
 fn popover_backdrop_lets_pointer_releases_reach_a_disabled_invoker() {
     let mut engine = engine();
     let mut page = engine.load_html(
