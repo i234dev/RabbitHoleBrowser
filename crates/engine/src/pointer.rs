@@ -1013,7 +1013,10 @@ impl Engine {
             }
         }
         let down = page.pointer.down.take().filter(|_| !dragged || captured.is_some());
-        let summary_release = summary_press && target.is_some_and(|node| page.hits_default_summary(node, x, y));
+        // A captured up targets the capturing element itself, even when
+        // its coordinates land on that element's anonymous summary.
+        let summary_release = captured.is_none() && summary_press
+            && target.is_some_and(|node| page.hits_default_summary(node, x, y));
         if page.state.active.take().is_some() && page.has_dynamic_rules {
             self.restyle(page);
             out.relayout = true;
