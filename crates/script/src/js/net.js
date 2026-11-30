@@ -191,12 +191,12 @@
   // ------------------------------------------------------- Request/Response
   const bodies = new WeakMap();
   // `new Response(readableStream)`: the stream is the body; reading the
-  // response drains it (chunks: BufferSource or string).
+  // response drains its Uint8Array chunks.
   const streamBodies = new WeakMap();
   const transferredBodies = new WeakSet();
   const liveBodies = new WeakMap();
   const bodyFinalizers = new FinalizationRegistry(detach => detach());
-  const isDisturbed = g.__rhStreams.isDisturbed;
+  const { cloneBody, isDisturbed } = g.__rhStreams;
   const isStream = (b) => !!(b && typeof b === 'object' && g.ReadableStream && b instanceof g.ReadableStream);
   const bodyStream = (value) => streamBodies.get(value) ?? bodies.get(value);
   const bodyUsed = (value) => N.fetchBodyUsed(value) || transferredBodies.has(value) || isDisturbed(bodyStream(value));
@@ -383,7 +383,7 @@
         const sb = streamBodies.get(this) ?? (N.hasNetworkFetchBody(this) ? this.body : undefined);
         if (!sb) return origClone.call(this);
         const c = origClone.call(this);
-        const [a, b] = sb.tee();
+        const [a, b] = cloneBody(sb);
         streamBodies.set(this, a);
         streamBodies.set(c, b);
         return c;
@@ -451,7 +451,7 @@
       const clone = requestClone.call(this);
       const stream = streamBodies.get(this);
       if (stream) {
-        const [left, right] = stream.tee();
+        const [left, right] = cloneBody(stream);
         streamBodies.set(this, left);
         streamBodies.set(clone, right);
       }
