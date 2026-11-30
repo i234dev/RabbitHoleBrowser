@@ -1016,6 +1016,22 @@ fn rich_editing_preserves_paragraph_styles_typing_formats_and_preformatted_newli
 }
 
 #[test]
+fn rich_editing_inserts_break_markup_into_nested_preformatted_elements() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable><pre>ab</pre><listing>cd</listing><xmp>ef</xmp></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const selection = getSelection();
+        editor.focus();
+        for (const [tag, command] of [['pre', 'insertLineBreak'], ['listing', 'insertParagraph'], ['xmp', 'insertLineBreak']]) {
+            selection.collapse(editor.querySelector(tag).firstChild, 1);
+            document.execCommand(command);
+        }
+        return editor.innerHTML;
+    })()"#);
+    assert_eq!(result, "<pre>a<br>b</pre><listing>c<br>d</listing><xmp>ef</xmp>");
+}
+
+#[test]
 fn stylesheet_namespaces_limit_type_and_attribute_selectors_in_nested_rules() {
     let mut e = engine(true);
     let mut page = load(&mut e, r#"<style id=sheet>@namespace H url(http://www.w3.org/1999/xhtml);

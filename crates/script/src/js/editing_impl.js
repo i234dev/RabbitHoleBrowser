@@ -1855,7 +1855,16 @@
     // The specification assumes block editing hosts: an inline host gets
     // line breaks instead of paragraphs, as in other browsers.
     if (getComputedStyle(t.host).display.startsWith('inline')) return false;
-    if ((cmd === 'insertparagraph' || cmd === 'insertlinebreak') && textOnlyContainer(t.range)) return false;
+    const el = n => n.nodeType === 1 ? n : n.parentElement;
+    const insertingBreak = cmd === 'insertparagraph' || cmd === 'insertlinebreak';
+    const insertingLines = insertingBreak || (cmd === 'inserttext' && /[\r\n]/.test(value));
+    const startElement = insertingLines ? el(t.range.startContainer) : null;
+    const preformatted = insertingBreak && startElement?.closest('pre,listing,xmp');
+    // The rich editing algorithm supplies the markup rules of these nested
+    // elements. Explicit author whitespace uses the literal-text path.
+    const usePreformattedRules = preformatted && preformatted !== t.host && t.host.contains(preformatted) &&
+      !N.editingAuthorWhiteSpace(startElement);
+    if (insertingBreak && !usePreformattedRules && textOnlyContainer(t.range)) return false;
     // A CSS display override does not change the host's HTML content model.
     if (inlineContents.has(t.host.localName) &&
         (cmd === 'insertparagraph' || cmd === 'insertlinebreak' || (cmd === 'inserttext' && /[\r\n]/.test(value)))) return false;
@@ -1863,7 +1872,6 @@
     // their boundaries and items moved to another kind of list keep their
     // sublists: the implementation above does these as browsers do.
     if (cmd === 'createlink' && t.range.collapsed) return false;
-    const el = n => n.nodeType === 1 ? n : n.parentElement;
     // Removing formatting around part of a link splits the formatting, not
     // the link structure, as in other browsers.
     if (cmd === 'removeformat' && (el(t.range.startContainer)?.closest('a[href]') || el(t.range.endContainer)?.closest('a[href]'))) return false;
@@ -1899,10 +1907,7 @@
     if ((cmd === 'delete' || cmd === 'forwarddelete' || cmd === 'inserttext') && endsInChildBlock(t)) return false;
     // Where white-space is not normal, line breaks follow it (newlines where
     // it preserves them) as in other browsers.
-    if (cmd === 'insertparagraph' || cmd === 'insertlinebreak' || (cmd === 'inserttext' && /[\r\n]/.test(value))) {
-      const node = t.range.startContainer, el = node.nodeType === 1 ? node : node.parentElement;
-      if (el && getComputedStyle(el).whiteSpace !== 'normal') return false;
-    }
+    if (startElement && !usePreformattedRules && getComputedStyle(startElement).whiteSpace !== 'normal') return false;
     return true;
   }
   // The typing style moves between the two implementations when the caret
