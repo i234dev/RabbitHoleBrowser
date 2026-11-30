@@ -80,6 +80,48 @@ fn current_color_uses_the_final_color() {
 }
 
 #[test]
+fn element_color_scheme_resolves_system_colors_and_light_dark() {
+    let (doc, t) = styled(
+        "<dialog open id=dark><p id=inherited></p><p id=light></p></dialog><dialog open id=default></dialog>",
+        r#"
+        dialog { color: CanvasText; background-color: Canvas; }
+        #dark { color-scheme: dark; }
+        #inherited { background-color: light-dark(Bisque, Field); }
+        #light { color-scheme: light; background-color: light-dark(Bisque, Field); }
+        "#,
+    );
+    let style = |id| t.get(doc.element_by_id(id).unwrap()).unwrap();
+    assert_eq!(style("dark").color, Color::rgb(255, 255, 255));
+    assert_eq!(style("dark").background_color, Color::rgb(18, 18, 18));
+    assert_eq!(style("inherited").background_color, Color::rgb(59, 59, 59));
+    assert_eq!(style("light").background_color, Color::rgb(255, 228, 196));
+    assert_eq!(style("light").color, Color::rgb(255, 255, 255));
+    assert_eq!(style("default").color, Color::rgb(0, 0, 0));
+    assert_eq!(style("default").background_color, Color::rgb(255, 255, 255));
+    assert!(!crate::values::scheme_dark());
+}
+
+#[test]
+fn color_scheme_cascades_before_color_and_respects_all() {
+    let (doc, t) = styled(
+        "<div><p id=reset></p><p id=override></p><p id=adapted></p></div>",
+        r#"
+        div { color: green; color-scheme: dark; }
+        #reset { color-scheme: dark; all: initial; color: CanvasText; }
+        #override { all: initial; color: CanvasText; color-scheme: dark; }
+        #adapted { color: light-dark(red, currentColor); background-color: light-dark(blue, currentColor); }
+        "#,
+    );
+    let style = |id| t.get(doc.element_by_id(id).unwrap()).unwrap();
+    assert_eq!(style("reset").color, Color::rgb(0, 0, 0));
+    assert!(!style("reset").color_scheme_dark);
+    assert_eq!(style("override").color, Color::rgb(255, 255, 255));
+    assert!(style("override").color_scheme_dark);
+    assert_eq!(style("adapted").color, Color::rgb(0, 128, 0));
+    assert_eq!(style("adapted").background_color, Color::rgb(0, 128, 0));
+}
+
+#[test]
 fn malformed_rules_and_at_rules_recover() {
     let css = "@media screen { div { color: red } p } div { width: 7px } @bogus foo { div { width: 1px } } div { height: 3px } div { ; width: 8px } [class=second two] { height: 9px }";
     let s = div(css);
