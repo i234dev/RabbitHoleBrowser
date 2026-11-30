@@ -1,6 +1,6 @@
 //! Element-valued ARIA attributes and their ID-reference fallback.
 
-use crate::host::{arg, host_obj, native_captures, native_data, state, with_doc, wrap, NodeRef};
+use crate::host::{arg, host_obj, native_captures, native_data, node_of, state, with_doc, wrap, NodeRef};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_js::{JsResult, JsStr, ObjectId, ObjectKind, PropertyKey, Realm, Value, CONFIGURABLE, ENUMERABLE};
 use std::collections::HashMap;
@@ -30,11 +30,10 @@ pub(crate) fn attribute_changed(target: NodeRef, name: &str) {
 }
 
 fn element(realm: &mut Realm, value: &Value) -> JsResult<(ObjectId, NodeRef)> {
-    if let Some(id) = host_obj(realm, value) {
-        if let Some(node) = realm.host_data::<NodeRef>(id).copied() {
-            if with_doc(node.doc, |doc| node.node < doc.node_count() && doc.tag(node.node).is_some_and(|tag| !tag.starts_with('#'))) {
-                return Ok((id, node));
-            }
+    if let Some(node) = node_of(realm, value) {
+        if with_doc(node.doc, |doc| node.node < doc.node_count() && doc.tag(node.node).is_some_and(|tag| !tag.starts_with('#'))) {
+            let id = state().borrow().wrappers.get(&node).copied().or_else(|| host_obj(realm, value)).expect("element wrapper");
+            return Ok((id, node));
         }
     }
     realm.type_error("ARIA element references require an Element")
@@ -66,7 +65,7 @@ fn get_reference(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     let related = if let Some(explicit) = explicit {
         let visible = with_doc(source.doc, |doc| {
             explicit.into_iter().filter(|&id| {
-                realm.host_data::<NodeRef>(id).is_some_and(|node| {
+                node_of(realm, &Value::Object(id)).is_some_and(|node| {
                     node.doc == source.doc && is_reference_in_scope(doc, source.node, node.node)
                 })
             }).map(Value::Object).collect::<Vec<_>>()
