@@ -795,9 +795,18 @@ impl<'a> Layouter<'a> {
         // Row heights.
         let mut row_h = vec![0.0f32; nrows];
         let mut row_base = vec![0.0f32; nrows];
+        let separate = !b.style.border_collapse;
+        let mut collapsed_rows = Vec::new();
         for (r, p) in g.rows.iter().enumerate() {
-            if let Length::Px(h) = row_ref(b, *p).style.height {
+            let row = row_ref(b, *p);
+            if let Length::Px(h) = row.style.height {
                 row_h[r] = h.max(0.0);
+            }
+            if separate && (row.style.visibility_collapse || g.row_group[r].is_some_and(|group| b.children[group].style.visibility_collapse)) {
+                if collapsed_rows.is_empty() {
+                    collapsed_rows.resize(nrows, false);
+                }
+                collapsed_rows[r] = true;
             }
         }
         let baseline_aligned = |s: &ComputedStyle| !matches!(s.vertical_align, VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom);
@@ -884,20 +893,30 @@ impl<'a> Layouter<'a> {
             }
         }
 
-        // Pass 2: position rows and cells.
+        // Pass 2: project visible rows without changing the sizing of the
+        // original grid. Only visible tracks keep their share of spacing.
+        let keep_row = |r: usize| !collapsed_rows.get(r).copied().unwrap_or(false);
+        let first = (0..nrows).find(|&r| keep_row(r));
+        let last = (0..nrows).rfind(|&r| keep_row(r));
+        let keep_group = |b: &LayoutBox, group: usize| !separate || !b.children[group].style.visibility_collapse;
+        b.table_tracks_collapsed = !collapsed_rows.is_empty() || g.empty_groups.iter().any(|&(group, _)| !keep_group(b, group));
         let mut row_y = vec![0.0f32; nrows];
-        let mut y = content_y + if nrows > 0 { vs } else { 0.0 };
+        let grid_top = content_y + if first.is_some() { vs } else { 0.0 };
+        let mut y = grid_top;
         let mut empty = g.empty_groups.iter().zip(empty_heights.iter()).peekable();
         let mut empty_y = Vec::new();
         for r in 0..=nrows {
             while empty.peek().is_some_and(|((_, first), _)| *first == r) {
-                let (&(group, _), height) = empty.next().unwrap();
-                empty_y.push((group, y, *height));
-                y += *height;
+                let (&(group, _), &height) = empty.next().unwrap();
+                let height = if keep_group(b, group) { height } else { 0.0 };
+                empty_y.push((group, y, height));
+                y += height;
             }
             if r < nrows {
                 row_y[r] = y;
-                y += row_h[r] + vs;
+                if keep_row(r) {
+                    y += row_h[r] + vs;
+                }
             }
         }
         let content_h = y - content_y;
@@ -924,27 +943,40 @@ impl<'a> Layouter<'a> {
             if shift.abs() > 0.001 {
                 translate_contents(cell, 0.0, shift);
             }
-            let extra = total_h - cell.rect.h;
-            cell.rect.h = total_h;
+            let (used_h, visible_rows) = if collapsed_rows.is_empty() {
+                (total_h, info.rowspan)
+            } else {
+                let (height, count) = (info.row..end).filter(|&r| keep_row(r))
+                    .fold((0.0, 0usize), |(height, count), r| (height + row_h[r], count + 1));
+                (height + count.saturating_sub(1) as f32 * vs, count)
+            };
+            cell.table_tracks_collapsed = visible_rows != info.rowspan;
+            let extra = used_h - cell.rect.h;
+            cell.rect.h = used_h;
             cell.content_rect.h = (cell.content_rect.h + extra).max(0.0);
         }
         for (r, p) in g.rows.iter().enumerate() {
             let row = row_mut(b, *p);
-            row.rect = Rect::new(grid_x, row_y[r], grid_w, row_h[r]);
+            let height = if keep_row(r) { row_h[r] } else { 0.0 };
+            row.rect = Rect::new(grid_x, row_y[r], grid_w, height);
             row.content_rect = row.rect;
             row.margin = Edges::all(0.0);
             row.rel_applied = (0.0, 0.0);
         }
         // Row groups span their rows.
-        let mut cursor = content_y + if nrows > 0 { vs } else { 0.0 };
+        let mut cursor = grid_top;
         let mut i = 0;
         while i < b.children.len() {
             if is_row_group(&b.children[i]) {
                 let rows: Vec<usize> = (0..nrows).filter(|&r| g.row_group[r] == Some(i)).collect();
-                let (top, bottom) = match (rows.first(), rows.last()) {
-                    (Some(&f), Some(&l)) => (row_y[f], row_y[l] + row_h[l]),
-                    _ => empty_y.iter().find(|&&(group, _, _)| group == i)
-                        .map_or((cursor, cursor), |&(_, top, height)| (top, top + height)),
+                let (top, bottom) = if let Some(&first) = rows.iter().find(|&&r| keep_row(r)) {
+                    let last = rows.iter().copied().rfind(|&r| keep_row(r)).unwrap_or(first);
+                    (row_y[first], row_y[last] + row_h[last])
+                } else if let Some(&first) = rows.first() {
+                    (row_y[first], row_y[first])
+                } else {
+                    empty_y.iter().find(|&&(group, _, _)| group == i)
+                        .map_or((cursor, cursor), |&(_, top, height)| (top, top + height))
                 };
                 cursor = bottom;
                 let grp = &mut b.children[i];
@@ -977,7 +1009,10 @@ impl<'a> Layouter<'a> {
             }
         }
         // Columns (painted beneath rows and cells).
-        let (gy, gh) = if nrows > 0 { (row_y[0], row_y[nrows - 1] + row_h[nrows - 1] - row_y[0]) } else { (content_y, 0.0) };
+        let (gy, gh) = match (first, last) {
+            (Some(f), Some(l)) => (row_y[f], row_y[l] + row_h[l] - row_y[f]),
+            _ => (content_y, 0.0),
+        };
         for cbx in &g.col_boxes {
             if cbx.first >= n {
                 continue;

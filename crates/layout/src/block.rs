@@ -1045,6 +1045,7 @@ impl<'a> Layouter<'a> {
 
         // A table's (or cell's) height is a minimum: content may exceed it.
         let mut h = match explicit_h {
+            Some(_) if b.formatting == Formatting::Table && b.table_tracks_collapsed => content_h,
             Some(e) if matches!(b.formatting, Formatting::Table) || b.kind == BoxKind::TableCell => e.max(content_h),
             Some(e) => e,
             // Size containment: laid out as if empty.
@@ -2786,7 +2787,7 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
             }
             add(u, &c.rect, dx, dy);
             let clamp_cut = c.style.line_clamp.is_some() && c.children.iter().any(|x| x.clamped);
-            if !c.clips && !clamp_cut {
+            if !c.clips_painted_contents() && !clamp_cut {
                 walk(c, u, dx, dy, columns || c.style.multicol, abs_in, fixed_in);
             }
         }

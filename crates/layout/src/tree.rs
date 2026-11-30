@@ -350,6 +350,8 @@ pub struct LayoutBox {
     pub bfc_root: bool,
     /// Whether the box clips its overflow (paint pushes a clip).
     pub clips: bool,
+    /// A table with collapsed rows, or a cell intersecting such a row.
+    pub(crate) table_tracks_collapsed: bool,
     /// `overflow: auto | scroll` — user scrollable.
     pub scroll_container: bool,
     /// Scrollable content size (padding-box relative) of clipping boxes.
@@ -495,6 +497,7 @@ impl LayoutBox {
             colspan: 1,
             bfc_root: false,
             clips: false,
+            table_tracks_collapsed: false,
             scroll_container: false,
             scroll_width: 0.0,
             scroll_height: 0.0,
@@ -569,12 +572,12 @@ impl LayoutBox {
                     u.2 = u.2.max(flow.right());
                     u.3 = u.3.max(flow.bottom());
                 }
-                if !c.clips && c.col_pieces.is_none() {
+                if !c.clips_painted_contents() && c.col_pieces.is_none() {
                     walk(c, pieces, u);
                 }
             }
         }
-        if !self.clips {
+        if !self.clips_painted_contents() {
             walk(self, p, &mut u);
         }
         let s = &self.style;
@@ -643,7 +646,9 @@ impl LayoutBox {
     /// overflow, `clip` can leave the other axis visibly overflowing.
     pub(crate) fn overflow_clip_axes(&self) -> (bool, bool) {
         use rabbithole_style::Overflow::{Clip, Visible};
-        if !self.clips {
+        if self.clips_collapsed_table_cell() {
+            (true, true)
+        } else if !self.clips {
             (false, false)
         } else if self.style.contain_paint {
             (true, true)
@@ -654,6 +659,14 @@ impl LayoutBox {
                 _ => (true, true),
             }
         }
+    }
+
+    pub(crate) fn clips_collapsed_table_cell(&self) -> bool {
+        self.table_tracks_collapsed && self.kind == BoxKind::TableCell
+    }
+
+    pub(crate) fn clips_painted_contents(&self) -> bool {
+        self.clips || self.clips_collapsed_table_cell()
     }
 
     /// `r` (document coordinates of this box's subtree) as seen through the
@@ -1356,8 +1369,8 @@ impl LayoutTree {
             if ancestor.clamped {
                 return false;
             }
-            if !fixed && ancestor.clips {
-                let padding = ancestor.padding_rect();
+            if !fixed && ancestor.clips_painted_contents() {
+                let padding = if ancestor.clips_collapsed_table_cell() { ancestor.rect } else { ancestor.padding_rect() };
                 let distance = if ancestor.scroll_container { margin } else { 0.0 };
                 let (clip_x, clip_y) = ancestor.overflow_clip_axes();
                 let left = if clip_x { bounds.x.max(padding.x - distance) } else { bounds.x };
