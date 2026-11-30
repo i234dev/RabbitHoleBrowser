@@ -507,16 +507,33 @@ fn selection_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     Ok(Value::Number(generation as f64))
 }
 
-/// `selectionText()`: the selection as rendered text, or `null` when the
-/// embedder has no layout.
+/// `selectionText(document)`: rendered text when available. With no
+/// layout in this realm, filter inert text in the selection's document.
 fn selection_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if node_arg(realm, &arg(args, 0))?.doc != 0 {
-        return Ok(Value::Null);
+    let doc = node_arg(realm, &arg(args, 0))?.doc;
+    if doc == 0 {
+        if let Some(text) = crate::env::with_env(|env| env.selection_text()) {
+            return Ok(Value::str(&text));
+        }
     }
-    match crate::env::with_env(|env| env.selection_text()) {
-        Some(t) => Ok(Value::str(&t)),
-        None => Ok(Value::Null),
-    }
+
+    Ok(with_doc(doc, |doc| {
+        let Some(sel) = doc.selection() else { return Value::Null };
+        let mut ranges = doc.text_in_range(sel.start, sel.end);
+        let unfiltered_len = ranges.len();
+        ranges.retain(|&(node, _, _)| !doc.is_inert(node));
+        if ranges.len() == unfiltered_len {
+            return Value::Null; // Use the ordinary Range stringifier in JavaScript.
+        }
+
+        let mut units = Vec::new();
+        for (node, start, end) in ranges {
+            if let Some(text) = doc.text(node) {
+                units.extend(text.encode_utf16().skip(start).take(end - start));
+            }
+        }
+        Value::String(rabbithole_js::JsStr::from_units(units))
+    }))
 }
 
 fn textarea_selection_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {

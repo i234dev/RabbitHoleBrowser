@@ -91,6 +91,49 @@ fn selection_api_semantics() {
 }
 
 #[test]
+fn selection_text_excludes_inert_nodes_in_its_own_document() {
+    use std::time::{Duration, Instant};
+
+    let body = r#"<div id="wrapper">outside<dialog style="display:block">inside<span inert>blocked</span></dialog></div>"#;
+    for shared in [false, true] {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, &format!("<!doctype html>{body}<iframe srcdoc='{body}'></iframe>"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while page.frames_loading() && Instant::now() < deadline {
+            engine.tick(&mut page);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!page.frames_loading(), "iframe is still loading");
+
+        check(&engine, &mut page, r#"
+            const inner = document.querySelector('iframe').contentDocument;
+            const outerDialog = document.querySelector('dialog');
+            const innerDialog = inner.querySelector('dialog');
+            function select(doc) {
+                const selection = doc.getSelection();
+                selection.selectAllChildren(doc.getElementById('wrapper'));
+                return selection.toString().replace(/\s/g, '');
+            }
+            eq(select(document), 'outsideinside', 'explicit inert text in parent');
+            eq(select(inner), 'outsideinside', 'explicit inert text in child');
+            outerDialog.showModal();
+            eq(select(document), 'inside', 'parent modal excludes the rest of its document');
+            eq(select(inner), 'outsideinside', 'parent modal leaves the child document selectable');
+            outerDialog.close();
+
+            innerDialog.showModal();
+            eq(select(document), 'outsideinside', 'child modal leaves the parent document selectable');
+            eq(select(inner), 'inside', 'child modal excludes the rest of its document');
+            const selection = inner.getSelection();
+            eq(selection.getRangeAt(0).toString(), 'outsideinsideblocked', 'Range still reports all DOM text');
+            innerDialog.close();
+            eq(selection.toString().replace(/\s/g, ''), 'outsideinside', 'closing the modal restores selectable text');
+        "#);
+    }
+}
+
+#[test]
 fn selection_text_reads_only_the_focused_textarea() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = load(&mut engine, "<p id=p>Document</p><textarea id=area>a😀\nb</textarea><input id=password type=password value=secret>");
