@@ -799,7 +799,18 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
     if called_interface != Some(interface) {
         return Err(realm.throw_type_error("Illegal constructor"));
     }
-    let prototype = realm.get_str(nt, "prototype")?.as_object().unwrap_or_else(|| proto(interface));
+    let prototype = match realm.get_str(nt, "prototype")?.as_object() {
+        Some(prototype) => prototype,
+        None => {
+            let target_realm = realm.function_realm(nt_id)?;
+            crate::agent::table(realm)
+                .and_then(|table| table.entries.get(target_realm as usize))
+                .and_then(Option::as_ref)
+                .and_then(|entry| entry.state.borrow().protos.get(interface).copied())
+                .unwrap_or_else(|| proto(interface))
+        }
+    };
+    let _prototype_root = realm.root_object(prototype);
     let pending = state().borrow_mut().ce_constructing.iter_mut().rev().find(|entry| entry.constructor == nt_id)
         .map(|entry| (!std::mem::replace(&mut entry.consumed, true)).then_some(entry.wrapper));
     let (n, el) = match pending {
