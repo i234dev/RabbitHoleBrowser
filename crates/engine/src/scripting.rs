@@ -760,7 +760,7 @@ impl HostEnv for EngineEnv<'_> {
         let engine = self.engine;
         let owner_page = if let Some(ancestor) = crate::frames::ancestor_page(owner) { ancestor }
             else { crate::frames::find_frame_page_mut(self.page, owner)? };
-        if crate::frames::page_origin(owner_page) != origin { return None; }
+        if crate::frames::page_origin(owner_page) != origin || !owner_page.doc.is_connected(node) { return None; }
         if let Some(child) = owner_page.frames.get(node) { return Some(child.id); }
         engine.create_blank_frame(owner_page, node)
     }
@@ -829,6 +829,11 @@ impl HostEnv for EngineEnv<'_> {
         self.with_frame_layout(Some(id), |page| page.layout.used_grid_tracks(&page.doc,node,rows))
     }
     fn ensure_frame(&mut self, node: NodeId) -> Option<u64> {
+        // The frame record is kept until sync_frames, but a disconnected
+        // element stops exposing its browsing context during removal.
+        if !self.page.doc.is_connected(node) {
+            return None;
+        }
         if let Some(c) = self.page.frames.get(node) {
             if c.page.is_some() {
                 return Some(c.id);

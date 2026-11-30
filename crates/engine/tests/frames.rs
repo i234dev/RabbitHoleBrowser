@@ -69,6 +69,26 @@ fn initial_blank_frames_fire_load_once_without_replacing_the_document() {
     assert_eq!(eval(&e, &mut page, "loads.length"), "3");
 }
 
+#[test]
+fn removed_iframes_stop_exposing_their_browsing_context_synchronously() {
+    let mut e = engine();
+    let mut page = load(&mut e, "<iframe></iframe>");
+    let result = eval(&e, &mut page, r#"
+        (() => {
+            const outer = document.querySelector('iframe');
+            const childDocument = outer.contentDocument;
+            const inner = childDocument.createElement('iframe');
+            childDocument.body.appendChild(inner);
+            if (!inner.contentWindow || !inner.contentDocument || !outer.contentWindow) return false;
+            inner.remove();
+            if (inner.contentWindow !== null || inner.contentDocument !== null) return false;
+            outer.remove();
+            return outer.contentWindow === null && outer.contentDocument === null;
+        })()
+    "#);
+    assert_eq!(result, "true");
+}
+
 /// A frame inside a shadow tree keeps its browsing context: frames were
 /// only looked for in the document tree, so the shadow tree's frame lost
 /// its document on the next sync, and nodes scripts had appended to it
