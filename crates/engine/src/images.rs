@@ -566,6 +566,8 @@ pub struct ImageState {
     pub(crate) script_nodes: Vec<NodeId>,
     /// `load` / `error` events waiting to be fired.
     pub(crate) events: Vec<(NodeId, &'static str)>,
+    /// Loads completed by prefetch before the document had a script host.
+    initial_loads: Vec<(NodeId, String)>,
     /// While fetches are in flight, the poll deadline stays fixed until
     /// the next poll. A parent frame compares it with the current time.
     next_poll: Option<Instant>,
@@ -595,6 +597,7 @@ impl Default for ImageState {
             script_nodes: Vec::new(),
             image_nodes: None,
             events: Vec::new(),
+            initial_loads: Vec::new(),
             next_poll: None,
             next_frame: None,
             clock: None,
@@ -772,8 +775,12 @@ impl Engine {
                 if r.url == key && r.status != Status::Deferred {
                     continue;
                 }
-            } else if page.images.contains_key(&n) && !script_nodes.contains(&n) {
-                // Loaded by the page loader before the first layout.
+            } else if let Some(image) = page.images.get(&n).filter(|_| !script_nodes.contains(&n)) {
+                // Preloading supplies pixels, but does not dispatch the
+                // element's load event.
+                if scripting && !page.frame_scripts_disabled && !image.broken && matches!(page.doc.tag(n), Some("img" | "input")) {
+                    page.image_state.initial_loads.push((n, key.clone()));
+                }
                 page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Loaded });
                 continue;
             }
@@ -1020,13 +1027,28 @@ impl Engine {
     }
 
     /// Fire queued `load`/`error` events on image elements.
-    pub(crate) fn fire_image_events(&self, page: &mut Page) -> crate::ScriptOutcome {
-        let events = std::mem::take(&mut page.image_state.events);
+    pub(crate) fn fire_image_events(&self, page: &mut Page, initial: bool) -> crate::ScriptOutcome {
+        let (initial_loads, events) = if initial {
+            (std::mem::take(&mut page.image_state.initial_loads), Vec::new())
+        } else {
+            (Vec::new(), std::mem::take(&mut page.image_state.events))
+        };
         let mut out = crate::ScriptOutcome::default();
         if page.script.host.is_none() {
             return out;
         }
-        for (n, ev) in events {
+        let initial = initial_loads.into_iter().map(|(node, url)| (node, "load", Some(url)));
+        let later = events.into_iter().map(|(node, event)| (node, event, None));
+        for (n, ev, prefetched_url) in initial.chain(later) {
+            if let Some(url) = prefetched_url {
+                // A parser script or an earlier event handler can have
+                // replaced the resource before this load was delivered.
+                if page.image_state.script_nodes.contains(&n)
+                    || !page.image_state.reqs.get(&n).is_some_and(|req| req.url == url && req.status == Status::Loaded)
+                {
+                    continue;
+                }
+            }
             let o = self.dispatch_event(page, n, ev, rabbithole_script::EventInit { bubbles: false, cancelable: false, detail: None });
             out.relayout |= o.relayout;
             if o.navigation.is_some() {

@@ -94,8 +94,13 @@ fn record_frame_requests() -> FrameRequestRecorder {
                     }
                 }
             }
+            let (content_type, body) = if path.ends_with(".svg") {
+                ("image/svg+xml", r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#)
+            } else {
+                ("text/html", "<p>")
+            };
             if path != "/favicon.ico" && tx.send((path, referrer)).is_err() { break; }
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\nConnection: close\r\n\r\n<p>");
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
     });
     FrameRequestRecorder { origin, requests, _stop: stop }
@@ -284,6 +289,39 @@ fn assigning_lazy_src_after_location_replace_wins_before_the_next_tick() {
     let requests = recorder.paths();
     assert_eq!(requests.iter().filter(|url| url.as_str() == "/new-source").count(), 1);
     assert!(requests.iter().all(|url| matches!(url.as_str(), "/superseded" | "/new-source")));
+}
+
+#[test]
+fn promoted_srcdoc_iframes_report_prefetched_image_load_before_frame_load() {
+    let recorder = record_frame_requests();
+    let mut e = engine();
+    let page_url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = e.load_html(r#"
+        <script>
+            var events = [[], []];
+            function mark(index, name) { events[index].push(name); }
+        </script>
+        <iframe loading=lazy hidden onload="mark(0, 'iframe')"
+            srcdoc="<body onload='parent.mark(0, &quot;window&quot;)'>
+                <img src='/first.svg' onload='parent.mark(0, &quot;image&quot;)'>"></iframe>
+        <iframe loading=lazy hidden onload="mark(1, 'iframe')"
+            srcdoc="<body onload='parent.mark(1, &quot;window&quot;)'>
+                <img src='/second.svg' onload='parent.mark(1, &quot;image&quot;)'>"></iframe>
+    "#, page_url, Viewport { width: 800.0, height: 600.0 });
+    settle(&e, &mut page);
+    assert!(recorder.paths().is_empty());
+    assert_eq!(eval(&e, &mut page, "events.map(e => e.length).join()"), "0,0");
+
+    eval(&e, &mut page, r#"
+        const frames = document.querySelectorAll('iframe');
+        frames[0].loading = 'eager';
+        frames[1].removeAttribute('loading');
+    "#);
+    settle(&e, &mut page);
+    let mut paths = recorder.paths();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/first.svg", "/second.svg"]);
+    assert_eq!(eval(&e, &mut page, "events.map(e => e.join()).join(';')"), "image,window,iframe;image,window,iframe");
 }
 
 #[test]

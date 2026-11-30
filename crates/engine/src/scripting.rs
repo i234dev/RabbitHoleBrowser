@@ -1246,11 +1246,16 @@ impl Engine {
         // The initial layout discovered parser-inserted frames. Include
         // children added or removed by scripts and DOMContentLoaded listeners.
         self.sync_frames(page);
+        // Prefetched images are already available, but their listeners
+        // must run before the window and owning iframe report completion.
+        let mut out = self.fire_image_events(page, true);
         if page.has_load_delaying_frame() {
             page.script.waiting_for_frame_load = true;
-            return self.settle(page, false);
+            out.merge(self.settle(page, false));
+        } else {
+            out.merge(self.finish_window_load(page));
         }
-        self.finish_window_load(page)
+        out
     }
 
     fn finish_window_load(&self, page: &mut Page) -> ScriptOutcome {
@@ -1319,7 +1324,7 @@ impl Engine {
         // Events queued by fetches finished now, or by sources installed
         // straight from the cache during an earlier restyle.
         if images_changed || !page.image_state.events.is_empty() {
-            img_out = self.fire_image_events(page);
+            img_out = self.fire_image_events(page, false);
         }
         if self.advance_animations(page) {
             page.invalidate_video_foreground();
