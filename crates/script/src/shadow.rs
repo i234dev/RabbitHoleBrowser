@@ -380,9 +380,9 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &CeDefinition)
     let host = state();
     let snapshot = {
         let host = host.borrow();
-        // A script may already have obtained this element from the snapshot.
-        // Preserve that element's visible state when upgrading it.
-        if host.wrappers.contains_key(&n) {
+        // Lookup and collection code can create a wrapper for a pre-parsed
+        // token. Wrapper identity is independent from construction state.
+        if host.ce_upgraded.contains(&n) || host.ce_failed.contains(&n) {
             return false;
         }
         with_doc(n.doc, |doc| {

@@ -463,7 +463,7 @@ fn initial_html_custom_element_stages_attributes_connection_and_children() {
         const trace = [];
         const target = document.getElementById('target');
         const held = document.querySelector('x-held');
-        const classes = document.getElementsByClassName('parser');
+        const initialClasses = document.getElementsByClassName('parser');
         const targetRecords = new MutationObserver(() => {});
         targetRecords.observe(target, {subtree: true, attributes: true});
         class XFirst extends HTMLElement {
@@ -491,23 +491,24 @@ fn initial_html_custom_element_stages_attributes_connection_and_children() {
             constructor() {
                 super();
                 target.append(this);
-                trace.push(`built:${this.attributes.length}:${classes.length}`);
+                trace.push(`built:${this.attributes.length}:${document.getElementsByClassName('parser').length}`);
             }
             attributeChangedCallback() {
-                trace.push(`class:${classes[0] === this}:${target.contains(this)}`);
+                trace.push(`class:${document.getElementsByClassName('parser')[0] === this}:${target.contains(this)}`);
             }
         }
         customElements.define('x-built', XBuilt, {extends: 'div'});
         const built = document.querySelector('[is=x-built]');
         trace.push(targetRecords.takeRecords().map(record => record.attributeName).join(','));
-        trace.push(`restored:${built.parentNode === document.body}`);
+        trace.push(`restored:${built.parentNode === document.body}:${built === initialClasses[0]}`);
         class XHeld extends HTMLElement {
             constructor() { super(); trace.push(`held:${this === held}:${this.dataset.value}:${this.isConnected}`); }
         }
         customElements.define('x-held', XHeld);
+        trace.push(held.getAttribute('data-value'));
         console.log(trace.join('|'));
     "#);
-    assert_eq!(out, ["construct:false:0:0|attribute:false:0:data-value:null:yes|InvalidStateError|connected:true:0|data-value,childList|i|built:0:0|class:true:true|is,class|restored:true|held:true:held:true"]);
+    assert_eq!(out, ["construct:false:0:0|attribute:false:0:data-value:null:yes|InvalidStateError|connected:true:0|data-value,childList|i|built:0:0|class:true:true|is,class|restored:true:true|held:true:undefined:false|held"]);
 }
 
 #[test]
