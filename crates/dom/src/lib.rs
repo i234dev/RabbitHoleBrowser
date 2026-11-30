@@ -387,6 +387,8 @@ pub struct Document {
     pub fallback_base: Option<String>,
     /// Elements painted above the document, in opening order.
     pub top_layer: Vec<NodeId>,
+    close_order: HashMap<NodeId, u64>,
+    next_close_sequence: u64,
     open_popovers: HashMap<NodeId, Option<NodeId>>,
     pub explicit_popover_targets: HashMap<NodeId, NodeId>,
     /// Elements by attribute value and class, for queries.
@@ -488,6 +490,8 @@ impl Document {
             url: None,
             fallback_base: None,
             top_layer: Vec::new(),
+            close_order: HashMap::new(),
+            next_close_sequence: 0,
             open_popovers: HashMap::new(),
             explicit_popover_targets: HashMap::new(),
             lookup: index::LookupIndex::default(),
@@ -582,6 +586,7 @@ impl Document {
                 self.lookup.add_element(id, el, false);
             }
         }
+        self.record_initial_dialog_close_order(id);
         id
     }
 
@@ -741,6 +746,37 @@ impl Document {
             .unwrap_or_else(|| if self.is_modal(node) { "closerequest" } else { "none" })
     }
 
+    pub fn next_close_sequence(&mut self) -> u64 {
+        self.next_close_sequence += 1;
+        self.next_close_sequence
+    }
+
+    fn record_close_order(&mut self, node: NodeId) {
+        let sequence = self.next_close_sequence();
+        self.close_order.insert(node, sequence);
+    }
+
+    fn record_initial_dialog_close_order(&mut self, node: NodeId) {
+        if self.is_element(node, "dialog") && self.attr(node, "open").is_some() {
+            self.record_close_order(node);
+        }
+    }
+
+    pub fn last_open_dialog(&self) -> Option<(NodeId, u64)> {
+        self.close_order.iter().filter(|(&node, _)| {
+            self.is_element(node, "dialog") && self.attr(node, "open").is_some()
+                && self.is_connected(node) && !self.is_inert(node)
+        })
+            .map(|(&node, &sequence)| (node, sequence))
+            .max_by_key(|&(_, sequence)| sequence)
+    }
+
+    pub fn last_close_request_target(&self) -> Option<(NodeId, u64)> {
+        let popover = self.light_dismiss_popovers().rev().find(|&node| !self.is_inert(node))
+            .map(|node| (node, self.close_order.get(&node).copied().unwrap_or_default()));
+        self.last_open_dialog().into_iter().chain(popover).max_by_key(|&(_, sequence)| sequence)
+    }
+
     /// Inertness follows the flat tree. The top modal makes the rest of the
     /// document inert and escapes inertness inherited above the dialog.
     pub fn is_inert(&self, node: NodeId) -> bool {
@@ -769,9 +805,11 @@ impl Document {
             if self.popover_open(node) { return; }
             self.open_popovers.insert(node, source);
             self.top_layer.push(node);
+            self.record_close_order(node);
         } else {
             if self.open_popovers.remove(&node).is_none() { return; }
             self.top_layer.retain(|&id| id != node);
+            self.close_order.remove(&node);
         }
         self.record(Mutation::Node { node });
     }
@@ -1116,6 +1154,7 @@ impl Document {
             self.custom_element_is.insert(copy, is);
         }
         self.nodes[copy].data = std::mem::replace(&mut other.nodes[root].data, NodeData::Comment(String::new()));
+        self.record_initial_dialog_close_order(copy);
         if self.lookup.active() {
             self.lookup.mark_dirty(copy);
         }
@@ -1243,6 +1282,13 @@ impl Document {
         }
         if let Some(entry) = &mut self.history.pending {
             entry.attribute(id, &name, old.as_deref(), value, false);
+        }
+        if name == "open" && self.is_element(id, "dialog") {
+            if old.is_none() && value.is_some() {
+                self.record_close_order(id);
+            } else if value.is_none() {
+                self.close_order.remove(&id);
+            }
         }
         self.select_attribute_changed(id, &name, old.is_some(), value.is_some());
         if self.lookup.active() {

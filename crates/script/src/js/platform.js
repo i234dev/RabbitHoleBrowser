@@ -604,7 +604,7 @@
     constructor(options = {}) {
       super();
       if (options.signal && options.signal.aborted) { hidden(this, S, { active: false }); return; }
-      hidden(this, S, { active: true, canceling: false });
+      hidden(this, S, { active: true, canceling: false, order: N.nextCloseSequence() });
       watchers.push(this);
       if (options.signal) options.signal.addEventListener('abort', () => this.destroy());
     }
@@ -625,9 +625,9 @@
   N.installHandlers(CloseWatcher.prototype, ['cancel', 'close']);
   define('CloseWatcher', CloseWatcher);
   const requestCloseWatcher = CloseWatcher.prototype.requestClose;
-  N.setFactory('closeWatcherRequest', () => {
+  N.setFactory('closeWatcherRequest', (after) => {
     const watcher = watchers[watchers.length - 1];
-    if (!watcher) return false;
+    if (!watcher || watcher[S].order <= after) return false;
     requestCloseWatcher.call(watcher);
     return true;
   });

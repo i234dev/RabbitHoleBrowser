@@ -49,6 +49,8 @@ pub struct PointerState {
     pub down: Option<(NodeId, u8)>,
     /// The open popover related to the initial press (None for an outside press).
     popover_press: Option<NodeId>,
+    /// The open dialog related to the initial press.
+    dialog_press: Option<NodeId>,
     /// `pointerdown` was cancelled: compatibility mouse events
     /// (`mousedown`/`mouseup`) are suppressed until release.
     pub suppress_mouse: bool,
@@ -63,6 +65,23 @@ pub struct PointerState {
     primary_press_at: Option<(f32, f32)>,
     selection_press: Option<SelectionPress>,
     dragged: bool,
+}
+
+fn related_dialog(page: &Page, target: NodeId, x: f32, y: f32) -> Option<NodeId> {
+    let mut node = Some(target);
+    while let Some(candidate) = node {
+        if page.doc.is_element(candidate, "dialog") && page.doc.attr(candidate, "open").is_some() {
+            if candidate != target || !page.doc.is_modal(candidate)
+                || page.layout_rect_of(candidate).is_some_and(|rect| rect.contains(x + page.page_scroll.0, y + page.page_scroll.1)) {
+                return Some(candidate);
+            }
+            // A modal's backdrop is hit-tested as the dialog, even though
+            // a click on it is outside for the dismissal algorithm.
+            return None;
+        }
+        node = page.doc.flat_parent(candidate);
+    }
+    None
 }
 
 /// What the embedder should do after a click.
@@ -448,24 +467,26 @@ impl Engine {
 
     /// Escape requests closure of the top layer or a script close watcher.
     pub fn cancel_modal(&self, page: &mut Page) -> Option<ScriptOutcome> {
-        let top = page.doc.top_layer.iter().rev().copied().find(|&n| page.doc.is_connected(n) &&
-            (page.doc.is_modal(n) || page.doc.attr(n, "popover").is_some_and(|v| Document::popover_mode(v) != "manual")));
-        if let Some(popover) = top.filter(|&n| page.doc.popover_open(n)) {
-            return Some(self.popover_action(page, popover, true));
-        }
-        if let Some(dialog) = top {
-            if page.doc.dialog_closed_by(dialog) == "none" || page.doc.attr(dialog, "open").is_none() {
-                return Some(ScriptOutcome::default());
-            }
-        }
-        if let Some(outcome) = self.close_request(page, top) {
+        let target = page.doc.last_close_request_target();
+        if let Some(outcome) = self.close_request(page, None, target.map_or(0, |(_, sequence)| sequence)) {
             return Some(outcome);
         }
-        let dialog = top?;
-        page.doc.top_layer.retain(|&node| node != dialog);
-        set_attr(&mut page.doc, dialog, "open", None);
+        let (target, _) = target?;
+        if page.doc.popover_open(target) {
+            return Some(self.popover_action(page, target, true));
+        }
+        if page.doc.dialog_closed_by(target) == "none" {
+            return Some(ScriptOutcome::default());
+        }
+        Some(self.request_dialog_close(page, target))
+    }
+
+    fn request_dialog_close(&self, page: &mut Page, target: NodeId) -> ScriptOutcome {
+        if let Some(outcome) = self.close_request(page, Some(target), 0) { return outcome; }
+        page.doc.top_layer.retain(|&node| node != target);
+        set_attr(&mut page.doc, target, "open", None);
         self.restyle(page);
-        Some(ScriptOutcome { relayout: true, ..ScriptOutcome::default() })
+        ScriptOutcome { relayout: true, ..ScriptOutcome::default() }
     }
 
     /// Do scripts listen for `wheel` (any listener; `blocking`: one that
@@ -501,6 +522,7 @@ impl Engine {
         let document = page.doc.weak_identity();
         page.pointer.scroll_target = Some(target);
         page.pointer.popover_press = page.doc.related_open_popover(target);
+        page.pointer.dialog_press = related_dialog(page, target, x, y);
         let disabled = chain(&page.doc, target).into_iter().any(|n| is_disabled_control(&page.doc, n));
         let mut prevented = false;
         page.pointer.pointer_modality = true;
@@ -565,8 +587,9 @@ impl Engine {
         }
         let suppress = std::mem::take(&mut page.pointer.suppress_mouse);
         let press_popover = page.pointer.popover_press.take();
+        let press_dialog = page.pointer.dialog_press.take();
         if let Some(t) = target {
-            if down.is_some_and(|(_, pressed)| pressed == button) && !page.doc.top_layer.is_empty() &&
+            if button == BUTTON_PRIMARY && down.is_some_and(|(_, pressed)| pressed == button) && !page.doc.top_layer.is_empty() &&
                 page.doc.related_open_popover(t) == press_popover {
                 let dismiss: Vec<_> = page.doc.light_dismiss_popovers().rev().take_while(|&p| Some(p) != press_popover).collect();
                 for p in dismiss {
@@ -575,6 +598,19 @@ impl Engine {
                 }
                 if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
                     return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
+                }
+            }
+            if button == BUTTON_PRIMARY && down.is_some_and(|(_, pressed)| pressed == button) {
+                let related = related_dialog(page, t, x, y);
+                if press_dialog == related {
+                    if let Some((dialog, _)) = page.doc.last_open_dialog() {
+                        if related != Some(dialog) && page.doc.dialog_closed_by(dialog) == "any" {
+                            out.merge(self.request_dialog_close(page, dialog));
+                            if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
+                                return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
+                            }
+                        }
+                    }
                 }
             }
             let disabled = chain(&page.doc, t).into_iter().any(|n| is_disabled_control(&page.doc, n));

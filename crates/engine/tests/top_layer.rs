@@ -106,7 +106,9 @@ fn dialog_cancel_is_non_reentrant_and_close_is_queued() {
 fn modal_focus_stays_inside_and_returns_after_closing() {
     let mut engine = engine();
     let mut page = engine.load_html(
-        "<!doctype html><button id=invoker>Open</button><button id=background>Other</button>+         <div inert><dialog id=modal><input autofocus disabled><button id=first autofocus>First</button>+         <button id=second>Second</button></dialog></div>",
+        "<!doctype html><button id=invoker>Open</button><button id=background>Other</button>\
+         <div inert><dialog id=modal><input autofocus disabled><button id=first autofocus>First</button>\
+         <button id=second>Second</button></dialog></div>",
         Url::parse("https://example.test/").unwrap(),
         Viewport { width: 800.0, height: 600.0 },
     );
@@ -124,6 +126,44 @@ fn modal_focus_stays_inside_and_returns_after_closing() {
     assert_eq!(eval(&engine, &mut page, "document.activeElement.id"), "first");
     assert_eq!(eval(&engine, &mut page, "modal.close(); document.activeElement.id"), "invoker");
     assert_eq!(eval(&engine, &mut page, "invoker.inert = true; document.activeElement.localName"), "body");
+}
+
+#[test]
+fn close_watchers_and_modeless_dialogs_are_ordered_for_escape() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=modeless closedby=closerequest></dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    eval(&engine, &mut page, r#"
+        var closedWatchers = 0;
+        modeless.show();
+        var watcher = new CloseWatcher();
+        watcher.onclose = () => { closedWatchers++; };
+    "#);
+    engine.key_input(&mut page, "Escape", "Escape", true, Default::default());
+    assert_eq!(eval(&engine, &mut page, "[modeless.open, closedWatchers].join('|')"), "true|1");
+    engine.key_input(&mut page, "Escape", "Escape", true, Default::default());
+    assert_eq!(eval(&engine, &mut page, "[modeless.open, closedWatchers].join('|')"), "false|1");
+}
+
+#[test]
+fn modal_light_dismiss_requires_press_and_release_outside() {
+    let mut engine = engine();
+    let mut page = engine.load_html(
+        "<!doctype html><dialog id=modal closedby=any style='width:200px;height:100px'>Dialog</dialog>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    eval(&engine, &mut page, "modal.showModal()");
+    render(&engine, &mut page);
+    engine.pointer_down(&mut page, 400.0, 300.0, 0, Default::default());
+    engine.pointer_up(&mut page, 4.0, 6.0, 0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "modal.open"), "true");
+
+    engine.click_at(&mut page, 4.0, 6.0, Default::default());
+    assert_eq!(eval(&engine, &mut page, "modal.open"), "false");
 }
 
 #[test]
