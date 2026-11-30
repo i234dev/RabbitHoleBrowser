@@ -174,6 +174,36 @@ struct LazyFrameNavigation {
     referrer_policy: ReferrerPolicy,
 }
 
+type FrameResponse = Result<Loaded, String>;
+type FrameLoad = Box<dyn FnOnce() -> Receiver<FrameResponse>>;
+
+enum PendingFrameDocument {
+    BeforeUnload(FrameLoad),
+    /// Retained while the callback can start a different navigation.
+    DispatchingBeforeUnload,
+    Fetching { response: Receiver<FrameResponse>, since: std::time::Instant },
+}
+
+impl PendingFrameDocument {
+    fn fetching(response: Receiver<FrameResponse>) -> Self {
+        Self::Fetching { response, since: std::time::Instant::now() }
+    }
+}
+
+fn fetch_frame_document(load: impl FnOnce() -> FrameResponse + Send + 'static) -> Receiver<FrameResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(load());
+    });
+    rx
+}
+
+fn loaded_frame_document(result: FrameResponse) -> Receiver<FrameResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(result);
+    rx
+}
+
 /// One `<iframe>` of a page and the document inside it.
 pub struct ChildFrame {
     /// The iframe element in the owner's document.
@@ -182,14 +212,14 @@ pub struct ChildFrame {
     pub id: u64,
     pub source: FrameSource,
     pub page: Option<Box<Page>>,
-    pending: Option<Receiver<Result<Loaded, String>>>,
+    pending: Option<PendingFrameDocument>,
     /// A location navigation superseded the child resource that delayed
     /// the owner. Its replacement has its own navigation lifecycle.
     replaced_load: bool,
-    /// When the pending load started (young loads are polled more often).
-    pending_since: Option<std::time::Instant>,
     /// The page shows a previous source; the current one must be loaded.
     stale: bool,
+    /// No navigation has replaced the initial about:blank document.
+    initial_document: bool,
     /// The initial about:blank load event was deferred with a nonblank source.
     deferred_initial_load: bool,
     /// This navigation was initiated with `loading=lazy` and does not delay its owner.
@@ -212,6 +242,16 @@ pub struct ChildFrame {
 }
 
 impl ChildFrame {
+    fn start_load(&mut self, load: impl FnOnce() -> Receiver<FrameResponse> + 'static) {
+        // A running old child may be temporarily detached from this slot.
+        let notify = !self.initial_document && self.page.as_ref().is_none_or(|page| page.has_scripts());
+        self.pending = Some(if notify {
+            PendingFrameDocument::BeforeUnload(Box::new(load))
+        } else {
+            PendingFrameDocument::fetching(load())
+        });
+    }
+
     fn needs_load(&self) -> bool {
         (self.page.is_none() || self.stale) && self.pending.is_none()
     }
@@ -665,13 +705,17 @@ impl Page {
         // their first second (a nearby or cached document arrives within a
         // few milliseconds; waiting for a slow poll would dominate).
         let now = std::time::Instant::now();
-        let poll = |since: Option<std::time::Instant>| {
-            let young = since.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(1));
+        let poll = |since| {
+            let young = now.saturating_duration_since(since) < std::time::Duration::from_secs(1);
             let interval = std::time::Duration::from_millis(if young { 4 } else { 25 });
             self.image_state.clock.map(|origin| (now + interval).saturating_duration_since(origin).as_secs_f64() * 1000.0).unwrap_or(0.0)
         };
         for c in &self.frames.children {
-            let d = if c.pending.is_some() { Some(poll(c.pending_since)) } else { c.page.as_ref().and_then(|p| if p.script.frame_load_pending || p.script.frame_initial_load_pending { Some(0.0) } else { p.next_script_due() }) };
+            let d = match &c.pending {
+                Some(PendingFrameDocument::Fetching { since, .. }) => Some(poll(*since)),
+                Some(_) => Some(0.0),
+                None => c.page.as_ref().and_then(|p| if p.script.frame_load_pending || p.script.frame_initial_load_pending { Some(0.0) } else { p.next_script_due() }),
+            };
             if let Some(d) = d {
                 due = Some(due.map(|x: f64| x.min(d)).unwrap_or(d));
             }
@@ -797,7 +841,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, pending_since: None, stale: false, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
                     changed = true;
                 }
             }
@@ -896,19 +940,20 @@ impl Engine {
                 if frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node) {
                     loader.load_scripts = false;
                 }
-                let (tx, rx) = std::sync::mpsc::channel();
                 match c.source.clone() {
                     FrameSource::Blank => {
                         let url = Url::parse("about:blank").expect("about:blank");
                         let fallback_base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
-                        let _ = tx.send(Ok(Loaded::Page(loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", url, fallback_base, vp))));
+                        c.start_load(move || {
+                            let blank = "<!doctype html><html><head></head><body></body></html>";
+                            loaded_frame_document(Ok(Loaded::Page(loader.load_srcdoc(blank, url, fallback_base, vp))))
+                        });
                     }
                     FrameSource::Srcdoc(html) => {
                         let url = Url::parse("about:srcdoc").unwrap_or_else(|| page.url.clone());
                         let base = c.lazy_navigation.as_ref().map(|nav| &nav.base).unwrap_or(&base).clone();
-                        std::thread::spawn(move || {
-                            let l = loader.load_srcdoc(&html, url, base, vp);
-                            let _ = tx.send(Ok(Loaded::Page(l)));
+                        c.start_load(move || {
+                            fetch_frame_document(move || Ok(Loaded::Page(loader.load_srcdoc(&html, url, base, vp))))
                         });
                     }
                     FrameSource::Url(url) if url.scheme == "blob" => {
@@ -926,21 +971,19 @@ impl Engine {
                                 }
                             }
                         }
-                        let _ = tx.send(match resp {
-                            Some(r) => Ok(Loaded::Page(loader.load_response(r, vp))),
-                            None => Err("blob URL not found".to_string()),
+                        c.start_load(move || {
+                            loaded_frame_document(match resp {
+                                Some(r) => Ok(Loaded::Page(loader.load_response(r, vp))),
+                                None => Err("blob URL not found".to_string()),
+                            })
                         });
                     }
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
                         let req = Request::get(url).with_referer(page.url.clone()).with_referrer_policy(policy);
-                        std::thread::spawn(move || {
-                            let _ = tx.send(loader.load_request(&req, vp).map_err(|e| e.to_string()));
-                        });
+                        c.start_load(move || fetch_frame_document(move || loader.load_request(&req, vp).map_err(|e| e.to_string())));
                     }
                 }
-                c.pending = Some(rx);
-                c.pending_since = Some(std::time::Instant::now());
             }
         }
         if first_waiting.is_none() {
@@ -991,13 +1034,14 @@ impl Engine {
         if let Some(i) = existing {
             // Its document is still loading: show about:blank meanwhile.
             page.frames.children[i].page = Some(Box::new(child));
+            page.frames.children[i].initial_document = true;
             page.frames.children[i].deferred_initial_load = deferred_initial_load;
             page.frames.children[i].dirty = true;
             return Some(id);
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, pending_since: None, stale: false, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
         Some(id)
     }
 
@@ -1226,39 +1270,32 @@ impl Engine {
         if page.frames.children.is_empty() && page.frame_depth > 0 {
             return out;
         }
-        // Build at most one arrived document per tick (each runs its
-        // scripts on this thread), so input is handled in between.
-        let mut installed = false;
+        // Advance at most one navigation per tick. The old document can
+        // post messages while leaving, and the root delivers them before
+        // the next tick can install the new one.
+        let mut advanced_navigation = false;
         // Scripts run while installing or ticking a frame can add or remove
         // frames: re-check the bound on every step.
         let mut i = 0;
-        while i < page.frames.children.len() {
-            let arrived = match page.frames.children[i].pending.as_ref().filter(|_| !installed).map(|rx| rx.try_recv()) {
-                Some(Ok(r)) => Some(r),
-                Some(Err(TryRecvError::Disconnected)) => Some(Err("load failed".to_string())),
-                _ => None,
-            };
-            if let Some(result) = arrived {
-                page.frames.children[i].pending = None;
-                installed = true;
-                self.install_frame(page, i, result, &mut out);
-                if i >= page.frames.children.len() {
-                    break;
-                }
+        while let Some(frame) = page.frames.children.get(i) {
+            let id = frame.id;
+            if !advanced_navigation && self.advance_frame_navigation(page, i, &mut out) {
+                advanced_navigation = true;
+                let Some(index) = page.frames.children.iter().position(|f| f.id == id) else { continue };
+                i = index;
             }
             let now = self.start.elapsed().as_secs_f64() * 1000.0 + 0.5;
             let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()).unwrap_or(false);
             if run {
                 if let Some(o) = self.with_child(page, i, |child| self.tick(child)) {
-                    let node = page.frames.children.get_mut(i).map(|c| {
-                        if o.relayout {
-                            c.dirty = true;
-                        }
-                        c.node
-                    });
-                    if let Some(node) = node {
-                        self.frame_side_effects(page, node, o, &mut out);
-                    }
+                    let Some(index) = page.frames.children.iter().position(|f| f.id == id) else { continue };
+                    i = index;
+                    let frame = &mut page.frames.children[i];
+                    frame.dirty |= o.relayout;
+                    let node = frame.node;
+                    self.frame_side_effects(page, node, o, &mut out);
+                    let Some(index) = page.frames.children.iter().position(|f| f.id == id) else { continue };
+                    i = index;
                 }
             }
             // The frame's document finished loading again (document.open /
@@ -1296,6 +1333,47 @@ impl Engine {
             out.relayout = true;
         }
         out
+    }
+
+    fn advance_frame_navigation(&self, page: &mut Page, i: usize, out: &mut ScriptOutcome) -> bool {
+        let frame = &mut page.frames.children[i];
+        match frame.pending.as_ref() {
+            Some(PendingFrameDocument::BeforeUnload(_)) => {
+                let Some(PendingFrameDocument::BeforeUnload(load)) =
+                    frame.pending.replace(PendingFrameDocument::DispatchingBeforeUnload)
+                else {
+                    unreachable!();
+                };
+                let id = frame.id;
+                let node = frame.node;
+                if let Some(outcome) = self.with_child(page, i, |old| {
+                    self.dispatch_window_event(old, "beforeunload")
+                }) {
+                    // A location change by the leaving document itself
+                    // cannot navigate the frame during its beforeunload.
+                    out.new_windows.extend(outcome.new_windows);
+                    out.dialogs.extend(outcome.dialogs);
+                    out.relayout = true;
+                }
+                if let Some(frame) = page.frames.children.iter_mut().find(|f| f.id == id) {
+                    if matches!(frame.pending, Some(PendingFrameDocument::DispatchingBeforeUnload)) {
+                        frame.pending = page.doc.is_connected(node).then(|| PendingFrameDocument::fetching(load()));
+                    }
+                }
+                true
+            }
+            Some(PendingFrameDocument::Fetching { response, .. }) => {
+                let result = match response.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Disconnected) => Err("load failed".to_string()),
+                    Err(TryRecvError::Empty) => return false,
+                };
+                frame.pending = None;
+                self.install_frame(page, i, result, out);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A child document arrived: build it (running its scripts) and fire
@@ -1345,6 +1423,7 @@ impl Engine {
         // A child's load script can remove its own container via parent.
         // Never publish it into a shifted sibling slot after that callback.
         let Some(i) = page.frames.children.iter().position(|frame| frame.id == id) else { return };
+        page.frames.children[i].initial_document = false;
         page.frames.children[i].deferred_initial_load = false;
         if let Some(old) = page.frames.children[i].page.replace(Box::new(child)) {
             let mut reg = self.frames.borrow_mut();
@@ -1463,23 +1542,11 @@ impl Engine {
         let Some(c) = page.frame_mut(node) else { return };
         // Keep the iframe's `src` as the author set it; the frame shows
         // the new document.
-        let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
-        let mut loader = self.loader.clone();
-        loader.defer_scripts = false;
-        loader.xml_documents = true;
-        // The current document stays until the new one arrives.
-        let referer = c.page.as_ref().map(|p| p.url.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
         let mut req = Request::get(url);
-        if let Some(r) = referer {
-            req = req.with_referer(r);
+        if let Some(child) = c.page.as_ref() {
+            req = req.with_referer(child.url.clone());
         }
-        std::thread::spawn(move || {
-            let _ = tx.send(loader.load_request(&req, vp).map_err(|e| e.to_string()));
-        });
-        c.stale = false;
-        c.pending = Some(rx);
-                c.pending_since = Some(std::time::Instant::now());
+        self.start_frame_request(c, req);
     }
 
     /// Deliver queued `postMessage`s and frame navigations anywhere in the
@@ -1597,18 +1664,18 @@ impl Engine {
     }
 
     pub(crate) fn load_frame_request(&self, page: &mut Page, node: NodeId, req: Request) {
-        let Some(c) = page.frame_mut(node) else { return };
-        let vp = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
+        if let Some(frame) = page.frame_mut(node) {
+            self.start_frame_request(frame, req);
+        }
+    }
+
+    fn start_frame_request(&self, frame: &mut ChildFrame, req: Request) {
+        let vp = Viewport { width: frame.size.0.max(1.0), height: frame.size.1.max(1.0) };
         let mut loader = self.loader.clone();
         loader.defer_scripts = false;
         loader.xml_documents = true;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(loader.load_request(&req, vp).map_err(|e| e.to_string()));
-        });
-        c.stale = false;
-        c.pending = Some(rx);
-                c.pending_since = Some(std::time::Instant::now());
+        frame.stale = false;
+        frame.start_load(move || fetch_frame_document(move || loader.load_request(&req, vp).map_err(|e| e.to_string())));
     }
 
     /// Wheel scrolling over a frame (document point of the owner):
@@ -1898,21 +1965,20 @@ fn deliver_in_tree(engine: &Engine, page: &mut Page, m: &FrameMessage) -> Option
         return Some(engine.settle(page, false));
     }
     for i in 0..page.frames.children.len() {
-        let node = page.frames.children[i].node;
-        if page.frames.children[i].page.is_none() {
+        let frame = &page.frames.children[i];
+        if frame.page.is_none() {
             continue;
         }
-        let r = engine.with_child(page, i, |child| deliver_in_tree(engine, child, m)).flatten();
-        if let Some(o) = &r {
-            if o.relayout {
-                page.frames.children[i].dirty = true;
-            }
-        }
-        if let Some(mut o) = r {
-            let nav = o.navigation.take();
-            if let Some(nav) = nav {
-                if page.frames.children[i].page.as_ref().map(|p| p.frame_id == m.to).unwrap_or(false) {
-                    engine.navigate_frame_node(page, node, nav.request.url);
+        let id = frame.id;
+        if let Some(mut o) = engine.with_child(page, i, |child| deliver_in_tree(engine, child, m)).flatten() {
+            let navigation = o.navigation.take();
+            if let Some(frame) = page.frames.children.iter_mut().find(|f| f.id == id) {
+                frame.dirty |= o.relayout;
+                if id == m.to {
+                    if let Some(nav) = navigation {
+                        let node = frame.node;
+                        engine.navigate_frame_node(page, node, nav.request.url);
+                    }
                 }
             }
             engine.paint_frames(page);
