@@ -85,7 +85,7 @@ pub(crate) struct SharedTracks {
     pub(super) definite: bool,
     /// Parent and local sizing axes differ after an odd number of WM
     /// wrappers. Preserve provenance separately from placement geometry.
-    crossed_axes: bool,
+    pub(super) crossed_axes: bool,
     /// Accumulated ancestor edge layers at internal track boundaries. A
     /// nested subgrid must retain its parent's own gap adjustments as well.
     edge_before: Vec<f32>,
@@ -97,17 +97,18 @@ pub(crate) struct SharedTracks {
     pub(super) flipped: bool,
 }
 
-/// A baseline-aligned item of a row subgrid: its path of child indices from
-/// the subgrid, its group (first track of a first-baseline group, last
-/// track of a last-baseline one, in the subgrid's lines), its ascent from
-/// the group's aligned edge, and the shim it is currently placed with.
+/// A baseline-aligned descendant of a subgrid: the group is in the
+/// exporting box's axes, and movement stays in the item's local axes.
 #[derive(Clone, Debug)]
 pub(crate) struct SharedBaseline {
     pub(super) path: Vec<u32>,
     pub(super) track: usize,
     pub(super) end: bool,
+    pub(super) rows: bool,
     pub(super) ascent: f32,
     pub(super) shim: f32,
+    pub(super) item_rows: bool,
+    pub(super) item_end: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -161,7 +162,35 @@ pub(super) fn reverse_contributions(contributions: &mut [Contribution], count: u
         let start = contribution.start;
         contribution.start = count.saturating_sub(contribution.end);
         contribution.end = count.saturating_sub(start);
+        if let Some(tag) = &mut contribution.baseline {
+            *tag = tag.reversed(count);
+        }
     }
+}
+
+fn wrapper_reverses_axis(rows: bool, kind: WmKind) -> bool {
+    matches!((rows, kind), (true, WmKind::Ccw | WmKind::Flip) | (false, WmKind::Cw))
+}
+
+/// Translate the inner grid's baseline groups to the wrapper's shared
+/// lines. The shim still moves the descendant in its original local axis.
+pub(crate) fn project_wrapper_baselines(b: &mut LayoutBox) {
+    let mut exported = Vec::new();
+    if let Some(list) = b.children.first().and_then(|inner| inner.subgrid_baselines.as_deref()) {
+        for baseline in list {
+            let rows = baseline.rows ^ (b.wm_kind != WmKind::Flip);
+            let Some(tracks) = shared(b, rows) else { continue };
+            let mut baseline = baseline.clone();
+            baseline.rows = rows;
+            if wrapper_reverses_axis(rows, b.wm_kind) {
+                baseline.track = tracks.sizes.len().saturating_sub(baseline.track.saturating_add(1));
+                baseline.end = !baseline.end;
+            }
+            baseline.path.insert(0, 0);
+            exported.push(baseline);
+        }
+    }
+    b.subgrid_baselines = (!exported.is_empty()).then(|| Box::new(exported));
 }
 
 /// Express parent-space sources in a writing-mode wrapper's inner space.
@@ -662,7 +691,7 @@ impl<'a> Layouter<'a> {
         let _depth=self.grid_work.enter(b.children.len().saturating_add(1));
         if b.wm_wrapper {
             let swaps_axes = b.wm_kind != WmKind::Flip;
-            let reverse = matches!((rows, b.wm_kind), (true, WmKind::Ccw | WmKind::Flip) | (false, WmKind::Cw));
+            let reverse = wrapper_reverses_axis(rows, b.wm_kind);
             let count=shared(b,rows).map_or(0,|axis|axis.sizes.len());
             let Some(inner)=b.children.first_mut() else {return Vec::new();};
             let inner_inline = match shared(inner, false) {
@@ -672,8 +701,6 @@ impl<'a> Layouter<'a> {
             };
             let inner_geometry = GridGeometry { inline: inner_inline, block: if swaps_axes { None } else { geometry.block } };
             let mut result=self.subgrid_axis_contributions(inner,rows ^ swaps_axes,inner_geometry,phase);
-            // A wrapper changes the baseline axis or direction.
-            for c in &mut result {c.baseline=None;}
             if reverse {reverse_contributions(&mut result, count);}
             return result;
         }

@@ -10,6 +10,7 @@
 //! Items without a baseline in an axis synthesize one from the line-under
 //! edge of their border box.
 use super::{fixed_span, span_size, GridItem, Contribution, Track, TrackList};
+use super::subgrid::SharedBaseline;
 use crate::block::{Cb, Layouter, WidthMode};
 use crate::float::Bfc;
 use crate::tree::{FragmentKind, LayoutBox};
@@ -158,6 +159,12 @@ impl BaselineTag {
         self.group.track += by;
         self
     }
+
+    pub(super) fn reversed(mut self, tracks: usize) -> Self {
+        self.group.track = tracks.saturating_sub(self.group.track.saturating_add(1));
+        self.group.end = !self.group.end;
+        self
+    }
 }
 
 /// The largest ascent of each group, by (track, end).
@@ -276,25 +283,29 @@ impl<'a> Layouter<'a> {
                 continue;
             }
             let tracks = if axis_rows { rows.0 } else { cols.0 };
-            // Items of row subgrids share this grid's row groups (Grid2 §9);
-            // the subgrids themselves are stretched in that axis.
-            let share = axis_rows;
-            let row_subgrid = |c: &LayoutBox| share && !c.wm_wrapper && super::subgrid::requests(c).1;
-            let members: Vec<&GridItem> = items.iter().filter(|it| eligible(&b.children[it.idx], it, tracks, axis_rows) && b.children[it.idx].flow != crate::tree::Flow::Absolute && !row_subgrid(&b.children[it.idx])).collect();
-            let mut nested: Vec<(Vec<u32>, ItemBaseline, f32)> = Vec::new();
+            // Share row groups through subgrids and retain them along columns
+            // that an orthogonal wrapper maps back to an ancestor's rows.
+            let shared = super::subgrid::shared(b, axis_rows);
+            let share = axis_rows || shared.as_ref().is_some_and(|axis| axis.crossed_axes);
+            let axis_subgrid = |c: &LayoutBox| {
+                let (columns, rows) = super::subgrid::requests(c);
+                share && if axis_rows { rows } else { columns }
+            };
+            let members: Vec<&GridItem> = items.iter().filter(|it| eligible(&b.children[it.idx], it, tracks, axis_rows) && b.children[it.idx].flow != crate::tree::Flow::Absolute && !axis_subgrid(&b.children[it.idx])).collect();
+            let mut nested: Vec<SharedBaseline> = Vec::new();
             if share {
                 for it in items {
                     let child = &b.children[it.idx];
-                    if !row_subgrid(child) {
+                    if !axis_subgrid(child) {
                         continue;
                     }
                     let Some(list) = child.subgrid_baselines.as_deref() else { continue };
-                    for m in list {
-                        let mut path = Vec::with_capacity(m.path.len() + 1);
-                        path.push(it.idx as u32);
-                        path.extend_from_slice(&m.path);
-                        let group = ItemBaseline { track: m.track + it.area.row.0.max(0) as usize, end: m.end, ascent: m.ascent };
-                        nested.push((path, group, m.shim));
+                    let start = if axis_rows { it.area.row.0 } else { it.area.col.0 }.max(0) as usize;
+                    for m in list.iter().filter(|m| m.rows == axis_rows) {
+                        let mut baseline = m.clone();
+                        baseline.path.insert(0, it.idx as u32);
+                        baseline.track += start;
+                        nested.push(baseline);
                     }
                 }
             }
@@ -302,7 +313,7 @@ impl<'a> Layouter<'a> {
                 continue;
             }
             let mut list: Vec<ItemBaseline> = members.iter().map(|it| measure(&style, &b.children[it.idx], it, axis_rows)).collect();
-            list.extend(nested.iter().map(|n| n.1));
+            list.extend(nested.iter().map(|m| ItemBaseline { track: m.track, end: m.end, ascent: m.ascent }));
             let shim = shims(&list);
             for ((it, bl), shim) in members.iter().zip(&list).zip(&shim) {
                 let shim = *shim;
@@ -316,20 +327,25 @@ impl<'a> Layouter<'a> {
                 if axis_rows { child.translate(0.0, d) } else { child.translate(d, 0.0) }
             }
             let nested_shims = &shim[members.len()..];
-            for ((path, group, old), new) in nested.iter().zip(nested_shims) {
-                let d = new - old;
+            for (m, new) in nested.iter_mut().zip(nested_shims) {
+                let new = *new;
+                let d = if m.item_end { m.shim - new } else { new - m.shim };
                 if d != 0.0 {
                     let mut node = &mut *b;
-                    for &k in path {
+                    for &k in &m.path {
                         node = &mut node.children[k as usize];
                     }
-                    node.translate(0.0, if group.end { -d } else { d });
+                    if m.item_rows { node.translate(0.0, d); } else { node.translate(d, 0.0); }
                 }
+                m.shim = new;
             }
-            if axis_rows && super::subgrid::shared(b, true).is_some() {
-                let mut export: Vec<super::subgrid::SharedBaseline> = members.iter().zip(&list).zip(&shim).map(|((it, bl), s)| super::subgrid::SharedBaseline { path: vec![it.idx as u32], track: bl.track, end: bl.end, ascent: bl.ascent, shim: *s }).collect();
-                export.extend(nested.into_iter().zip(nested_shims).map(|((path, group, _), s)| super::subgrid::SharedBaseline { path, track: group.track, end: group.end, ascent: group.ascent, shim: *s }));
-                b.subgrid_baselines = Some(Box::new(export));
+            if share && shared.is_some() {
+                let export = b.subgrid_baselines.get_or_insert_with(Default::default);
+                export.extend(members.iter().zip(&list).zip(&shim).map(|((it, bl), s)| SharedBaseline {
+                    path: vec![it.idx as u32], track: bl.track, end: bl.end, rows: axis_rows,
+                    ascent: bl.ascent, shim: *s, item_rows: axis_rows, item_end: bl.end,
+                }));
+                export.extend(nested);
             }
         }
     }

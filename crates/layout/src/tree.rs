@@ -380,9 +380,8 @@ pub struct LayoutBox {
     /// Used per-axis subgrid inputs. Computed styles retain the CSS request.
     pub(crate) grid_columns: Option<crate::grid::subgrid::AxisInheritance>,
     pub(crate) grid_rows: Option<crate::grid::subgrid::AxisInheritance>,
-    /// The row baseline-sharing group members of a row subgrid, its own
-    /// items' and its nested row subgrids', for its parent to share its
-    /// groups with them (Grid2 §9). Set by the subgrid's layout.
+    /// Baseline-sharing descendants which participate in the parent grid's
+    /// groups along a shared axis (Grid2 §9). Set by the subgrid's layout.
     pub(crate) subgrid_baselines: Option<Box<Vec<crate::grid::subgrid::SharedBaseline>>>,
     /// Per-cell clips or edge borders for the table's border model.
     pub(crate) table_paint: Option<Box<TablePaint>>,
