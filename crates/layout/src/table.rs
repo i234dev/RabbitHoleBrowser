@@ -1121,7 +1121,29 @@ impl<'a> Layouter<'a> {
                 let cand = new_cells[i][side];
                 let w = outer(&cand);
                 if w > 0.0 && cand.1.is_visible() {
-                    edges.push(crate::tree::CollapsedEdge { path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8, width: w, style: cand.1, color: cand.2 });
+                    // At a break in the outer border, extend its band
+                    // across the full width of a matching perpendicular
+                    // border. The other half crosses into the next cell.
+                    let (start, end, limit, fixed, cross) = match side {
+                        0 => (c.col, c.col + c.colspan, ncols, 0, [3, 1]),
+                        1 => (c.row, c.row + c.rowspan, nrows, ncols - 1, [0, 2]),
+                        2 => (c.col, c.col + c.colspan, ncols, nrows - 1, [3, 1]),
+                        _ => (c.row, c.row + c.rowspan, nrows, 0, [0, 2]),
+                    };
+                    let joins = |slot: usize, cross_side: usize| {
+                        let neighbor = if side == 0 || side == 2 { g.slots[fixed][slot] } else { g.slots[slot][fixed] };
+                        let cross = new_cells[i][cross_side];
+                        if cross.1 == cand.1 && cross.2 == cand.2 && neighbor.is_none_or(|j| outer(&new_cells[j][side]) <= 0.0) {
+                            cross.0
+                        } else {
+                            0.0
+                        }
+                    };
+                    let before = if start > 0 { half_lo(joins(start - 1, cross[0])) } else { 0.0 };
+                    let after = if end < limit { half_hi(joins(end, cross[1])) } else { 0.0 };
+                    edges.push(crate::tree::CollapsedEdge {
+                        path: (c.row_path.0, c.row_path.1, c.idx), side: side as u8, width: w, join: (before, after), style: cand.1, color: cand.2,
+                    });
                 }
             }
         }

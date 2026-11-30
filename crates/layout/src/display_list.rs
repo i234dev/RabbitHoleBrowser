@@ -1970,11 +1970,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             let (c, t, w) = (cell.rect, table, e.width);
             let x0 = if (c.x - t.content_rect.x).abs() < 0.5 { t.rect.x } else { c.x };
             let x1 = if (c.right() - t.content_rect.right()).abs() < 0.5 { t.rect.right() } else { c.right() };
+            let (before, after) = e.join;
             let (rect, widths) = match e.side {
-                0 => (Rect::new(x0, c.y - w, x1 - x0, w), [w, 0.0, 0.0, 0.0]),
-                1 => (Rect::new(c.right(), c.y, w, c.h), [0.0, w, 0.0, 0.0]),
-                2 => (Rect::new(x0, c.bottom(), x1 - x0, w), [0.0, 0.0, w, 0.0]),
-                _ => (Rect::new(c.x - w, c.y, w, c.h), [0.0, 0.0, 0.0, w]),
+                0 => (Rect::new(x0 - before, c.y - w, x1 - x0 + before + after, w), [w, 0.0, 0.0, 0.0]),
+                1 => (Rect::new(c.right(), c.y - before, w, c.h + before + after), [0.0, w, 0.0, 0.0]),
+                2 => (Rect::new(x0 - before, c.bottom(), x1 - x0 + before + after, w), [0.0, 0.0, w, 0.0]),
+                _ => (Rect::new(c.x - w, c.y - before, w, c.h + before + after), [0.0, 0.0, 0.0, w]),
             };
             if !self.visible(&rect) {
                 continue;

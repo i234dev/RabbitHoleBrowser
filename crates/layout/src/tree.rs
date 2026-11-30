@@ -258,6 +258,9 @@ pub(crate) struct CollapsedEdge {
     pub path: (usize, Option<usize>, usize),
     pub side: u8,
     pub width: f32,
+    /// Extensions along the side at its start and end, to meet adjoining
+    /// borders at a break along the outer table edge.
+    pub join: (f32, f32),
     pub style: rabbithole_style::BorderStyle,
     pub color: Color,
 }
