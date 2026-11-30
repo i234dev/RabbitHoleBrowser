@@ -1246,6 +1246,8 @@ fn border_style_css(b: rabbithole_style::BorderStyle) -> &'static str {
         rabbithole_style::BorderStyle::Dashed => "dashed",
         rabbithole_style::BorderStyle::Dotted => "dotted",
         rabbithole_style::BorderStyle::Double => "double",
+        rabbithole_style::BorderStyle::Groove => "groove",
+        rabbithole_style::BorderStyle::Ridge => "ridge",
     }
 }
 
