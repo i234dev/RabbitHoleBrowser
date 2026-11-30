@@ -10,6 +10,7 @@
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const S = Symbol('stream');
+  const transferBuffer = ArrayBuffer.prototype.transfer;
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const queueTask = (f) => Promise.resolve().then(f);
   const isAbort = (signal) => signal && signal.aborted;
@@ -133,7 +134,7 @@
   tag(ReadableStream, 'ReadableStream');
 
   function tee(stream, cloneChunk) {
-    const reader = new ReadableStreamDefaultReader(stream);
+    let reader = new ReadableStreamDefaultReader(stream);
     const bytes = stream[S].controller[S].bytes;
     let canceled = [false, false], reasons = [], resolveCancel;
     const cancelPromise = new Promise((r) => { resolveCancel = r; });
@@ -147,10 +148,34 @@
       errorBranches(error);
       resolveCancel();
     };
-    const pull = () => {
+    const cancelSource = (error) => {
+      errorBranches(error);
+      resolveCancel(reader.cancel(error));
+    };
+    const watch = (sourceReader) => {
+      sourceReader.closed.catch(error => { if (reader === sourceReader) fail(error); });
+    };
+    const pull = (controller) => {
       if (reading) return;
       reading = true;
-      reader.read().then(({ value, done }) => {
+      const branchReader = controller[S].stream[S].reader;
+      const view = bytes ? branchReader?.[S].requests[0]?.view : undefined;
+      let chunk;
+      try {
+        if (!!view !== (reader instanceof ReadableStreamBYOBReader)) {
+          reader.releaseLock();
+          reader = view ? new ReadableStreamBYOBReader(stream) : new ReadableStreamDefaultReader(stream);
+          watch(reader);
+        }
+        // A branch can be canceled while the source fills this view.
+        const sourceView = view ? new Uint8Array(view.buffer.slice(0), view.byteOffset, view.byteLength) : undefined;
+        chunk = sourceView ? reader.read(sourceView) : reader.read();
+      } catch (error) {
+        cancelSource(error);
+        return;
+      }
+      const copyIndex = view && controller === branches[1][S].controller ? 0 : 1;
+      chunk.then(({ value, done }) => {
         if (done) {
           for (const branch of branches) {
             if (branch[S].state === 'readable') closeController(branch[S].controller);
@@ -160,24 +185,24 @@
         }
         if (branches.every(branch => branch[S].state !== 'readable')) return;
         let duplicate = value;
-        if (!canceled[1]) {
+        if (!canceled[copyIndex]) {
           try {
             if (bytes) duplicate = new Uint8Array(value);
             else if (cloneChunk) duplicate = cloneChunk(value);
           } catch (error) {
-            errorBranches(error);
-            resolveCancel(reader.cancel(error));
+            cancelSource(error);
             return;
           }
         }
         for (let i = 0; i < 2; i++) {
           const branch = branches[i];
           if (branch[S].state !== 'readable') continue;
-          branch[S].controller.enqueue(i === 0 ? value : duplicate);
+          branch[S].controller.enqueue(i === copyIndex ? duplicate : value);
         }
         reading = false;
         // Replenish the emptiest branch once both have received the chunk.
-        if (branches.some(branch => shouldPull(branch[S].controller))) pull();
+        const next = branches.find(branch => shouldPull(branch[S].controller));
+        if (next) pull(next[S].controller);
       }).catch(fail);
     };
     for (let i = 0; i < 2; i++) {
@@ -191,7 +216,7 @@
         },
       }));
     }
-    reader.closed.catch(fail);
+    watch(reader);
     return branches;
   }
 
@@ -275,11 +300,18 @@
     s.closeRequested = true;
     if (s.queue.length === 0) closeStream(s.stream);
   }
-  function closeStream(stream) {
+  function closedView(view) {
+    return new view.constructor(view.buffer, view.byteOffset, 0);
+  }
+  function closeStream(stream, canceled = false) {
     stream[S].state = 'closed';
     const r = stream[S].reader;
     if (!r) return;
-    for (const req of r[S].requests) req.resolve({ value: undefined, done: true });
+    for (const req of r[S].requests) {
+      const view = !canceled && req.view;
+      req.closed = !!view;
+      req.resolve({ value: view ? closedView(view) : undefined, done: true });
+    }
     r[S].requests = [];
     r[S].resolveClosed();
   }
@@ -299,7 +331,7 @@
     stream[S].disturbed = true;
     if (stream[S].state === 'closed') return Promise.resolve();
     if (stream[S].state === 'errored') return Promise.reject(stream[S].storedError);
-    closeStream(stream);
+    closeStream(stream, true);
     const c = stream[S].controller;
     c[S].queue = []; c[S].queueSize = 0;
     let p;
@@ -330,7 +362,11 @@
     close() { closeController(this); }
     enqueue(chunk) {
       if (!ArrayBuffer.isView(chunk)) throw new TypeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': parameter 1 is not of type 'ArrayBufferView'.");
-      enqueue(this, new Uint8Array(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength)));
+      const { buffer, byteOffset, byteLength } = chunk;
+      if (!byteLength) throw new TypeError('Cannot enqueue an empty byte stream chunk');
+      const state = this[S];
+      if (state.closeRequested || state.stream[S].state !== 'readable') throw new TypeError('Cannot enqueue a chunk into a closed or errored stream');
+      enqueue(this, new Uint8Array(transferBuffer.call(buffer), byteOffset, byteLength));
     }
     error(e) { errorStream(this[S].stream, e); }
   }
@@ -340,7 +376,12 @@
     get view() { return this[S].req.view; }
     respond(bytesWritten) {
       const { req, ctrl } = this[S];
+      if (req.closed && bytesWritten === 0) {
+        req.closed = false;
+        return;
+      }
       const r = ctrl[S].stream[S].reader;
+      if (r?.[S].requests[0] !== req) throw new TypeError('BYOB request is no longer active');
       r[S].requests.shift();
       const v = req.view;
       const Ctor = v.constructor;
@@ -384,7 +425,7 @@
     if (!st.stream) return Promise.reject(new TypeError('This readable stream reader has been released and cannot be used to read from its previous owner stream'));
     const stream = st.stream;
     stream[S].disturbed = true;
-    if (stream[S].state === 'closed') return Promise.resolve({ value: view ? new view.constructor(view.buffer, view.byteOffset, 0) : undefined, done: true });
+    if (stream[S].state === 'closed') return Promise.resolve({ value: view ? closedView(view) : undefined, done: true });
     if (stream[S].state === 'errored') return Promise.reject(stream[S].storedError);
     const c = stream[S].controller;
     if (c[S].queue.length > 0) {
