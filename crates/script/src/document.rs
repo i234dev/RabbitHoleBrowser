@@ -377,8 +377,23 @@ fn d_create_element_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
         Err((name, msg)) => return Err(crate::misc::dom_exception(realm, name, &msg)),
     };
     let svg = ns == Namespace::Svg;
-    let node = with_doc(d, |doc| doc.create_element_ns(ns, prefix, &local, vec![]));
-    let v = wrap(realm, NodeRef { doc: d, node });
+    let html = ns == Namespace::Html;
+    let mut attrs = Vec::new();
+    if html {
+        if let Some(is) = dict_str(realm, &arg(args, 2), "is")? {
+            attrs.push(("is".to_string(), is));
+        }
+    }
+    let node_id = with_doc(d, |doc| doc.create_element_ns(ns, prefix, &local, attrs));
+    let node = NodeRef { doc: d, node: node_id };
+    if html && d == 0 {
+        if let Some(def) = crate::shadow::definition_for(node) {
+            let el = crate::host::upgrade_custom_element(realm, node, &def, true);
+            crate::shadow::flush(realm);
+            return Ok(el);
+        }
+    }
+    let v = wrap(realm, node);
     if svg {
         if let V::Object(id) = v.v() {
             let class = crate::host::svg_class(&local);
