@@ -1196,14 +1196,10 @@ impl<'a> Layouter<'a> {
             // A ruby pair aligns by its base.
             b.children.iter().find(|c| c.ruby == 2).and_then(|c| c.last_baseline()).map(|bl| bl - b.rect.y)
         } else {
-            // Inline-level flex containers and tables align by their first
-            // baseline (a table's is its first row's). A grid container
-            // exports its items' baselines; without one it falls back to
-            // its margin box here (the synthesized item baseline only
-            // serves enclosing block containers).
+            // Inline-level flex and grid containers and tables align by
+            // their first baseline set.
             match b.formatting {
-                Formatting::Flex | Formatting::Table | Formatting::TableWrapper => b.first_baseline(),
-                Formatting::Grid => b.children.iter().rev().filter(|c| c.is_in_flow()).find_map(|c| c.last_baseline()),
+                Formatting::Flex | Formatting::Grid | Formatting::Table | Formatting::TableWrapper => b.first_baseline(),
                 _ => b.last_baseline(),
             }
             .map(|bl| bl - b.rect.y)
