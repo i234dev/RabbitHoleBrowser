@@ -105,11 +105,11 @@ impl Document {
 
     /// Removing steps for live ranges and the NodeIterator pre-removing
     /// steps; `child` is still attached to `parent`.
-    pub(crate) fn live_before_remove(&mut self, parent: NodeId, child: NodeId) {
+    pub(crate) fn live_before_remove(&mut self, parent: NodeId, child: NodeId, moving: bool) {
         let index = self.index_of(child);
         for i in 0..self.live_points.len() {
             let Some(mut p) = self.live_points[i] else { continue };
-            if self.is_inclusive_ancestor(child, p.node) {
+            if !moving && self.is_inclusive_ancestor(child, p.node) {
                 p = BoundaryPoint { node: parent, offset: index };
             } else if p.node == parent && p.offset > index {
                 p.offset -= 1;

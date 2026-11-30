@@ -454,6 +454,39 @@ fn reparented_custom_element_reactions_follow_the_adopted_wrapper() {
 }
 
 #[test]
+fn move_before_keeps_custom_elements_connected_and_ranges_inside_the_move() {
+    let out = result_of(
+        "<html><body><main></main></body></html>",
+        r#"
+        const log = [];
+        class XOuter extends HTMLElement {
+            connectedCallback() { log.push(`connect:${this.isConnected}`); }
+            disconnectedCallback() { log.push(`disconnect:${this.isConnected}`); }
+        }
+        class XInner extends HTMLElement {
+            connectedMoveCallback() { log.push(`move:${this.isConnected}`); }
+            connectedCallback() { log.push('inner connect'); }
+            disconnectedCallback() { log.push('inner disconnect'); }
+        }
+        customElements.define('x-outer', XOuter);
+        customElements.define('x-inner', XInner);
+        const outer = document.createElement('x-outer');
+        const inner = document.createElement('x-inner');
+        inner.textContent = 'preserved';
+        outer.appendChild(inner);
+        document.body.appendChild(outer);
+        const range = document.createRange();
+        range.selectNodeContents(inner.firstChild);
+        log.length = 0;
+        document.querySelector('main').moveBefore(outer, null);
+        log.push(range.toString());
+        window.result = log.join('|');
+        "#,
+    );
+    assert_eq!(out, "'disconnect:true|connect:true|move:true|preserved'");
+}
+
+#[test]
 fn lit_like_component_renders_into_shadow_root() {
     let (mut env, mut host) = setup("<html><head></head><body><my-greeting name=World><em>slotted</em></my-greeting></body></html>");
     run(
