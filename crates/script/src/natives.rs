@@ -237,6 +237,25 @@ fn editing_impl(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     }
 }
 
+/// A same-origin iframe's Document wrapper can address a new DOM arena
+/// after navigation. Editing state belongs to the actual document.
+fn editing_document_identity(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let target = arg(args, 0);
+    let Some(node) = node_of(realm, &target) else {
+        return Err(realm.throw_type_error("Expected Document"));
+    };
+    let previous = arg(args, 1);
+    if let Some(identity) = previous.as_object().and_then(|object| realm.host_data::<rabbithole_dom::DocumentWeak>(object)) {
+        if with_doc(node.doc, |doc| identity.is_for_live_points(doc)) {
+            return Ok(previous);
+        }
+    }
+    let identity = with_doc(node.doc, |doc| doc.live_point_identity());
+    let token = realm.new_object();
+    realm.set_host_data(token, Box::new(identity));
+    Ok(Value::Object(token))
+}
+
 fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
@@ -696,6 +715,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "editingInput", 3, editing_input);
     realm.mark_gc_safe(o, "editingInput");
     realm.define_method(o, "editingImpl", 1, editing_impl);
+    realm.define_method(o, "editingDocumentIdentity", 2, editing_document_identity);
     realm.define_method(o, "computedValue", 2, crate::cssom::computed_value_native);
     realm.define_method(o, "exSize", 1, crate::cssom::ex_size_native);
     realm.define_method(o, "domEpoch", 1, crate::cssom::dom_epoch_native);

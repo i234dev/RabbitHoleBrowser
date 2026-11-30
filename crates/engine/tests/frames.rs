@@ -690,6 +690,35 @@ fn a_same_origin_frames_range_keeps_its_identity_and_tracks_both_realms_edits() 
 }
 
 #[test]
+fn editing_commands_use_the_current_frame_document_after_navigation() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, r#"
+        <iframe srcdoc="<div contenteditable><p>abcdef</p></div>"></iframe>
+        <script>
+        const editorFrame = document.querySelector('iframe');
+        function editAndUndo() {
+            const doc = editorFrame.contentDocument;
+            const host = doc.querySelector('div');
+            const range = document.createRange();
+            range.setStart(host.firstChild.firstChild, 3);
+            range.collapse(true);
+            const selection = doc.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+            return [doc.queryCommandState('styleWithCSS'),
+                doc.queryCommandValue('defaultParagraphSeparator'),
+                doc.execCommand('insertParagraph'), host.innerHTML,
+                doc.execCommand('undo'), host.innerHTML].join('|');
+        }
+        </script>"#);
+    eval(&engine, &mut page, "editorFrame.contentDocument.execCommand('styleWithCSS', false, 'true'); editorFrame.contentDocument.execCommand('defaultParagraphSeparator', false, 'p')");
+    assert_eq!(eval(&engine, &mut page, "editAndUndo()"), "true|p|true|<p>abc</p><p>def</p>|true|<p>abcdef</p>");
+    eval(&engine, &mut page, "editorFrame.srcdoc = editorFrame.srcdoc");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "editAndUndo()"), "false|div|true|<p>abc</p><p>def</p>|true|<p>abcdef</p>");
+}
+
+#[test]
 fn same_origin_frames_share_detached_documents_and_their_live_ranges() {
     let mut e = engine();
     let inner = r#"<script>
