@@ -306,6 +306,13 @@ impl Frames {
         self.children.iter().find(|f| f.node == node)
     }
 
+    fn index_after_callback(&self, index: usize, id: u64) -> Option<usize> {
+        if self.children.get(index).is_some_and(|frame| frame.id == id) {
+            return Some(index);
+        }
+        self.children.iter().position(|frame| frame.id == id)
+    }
+
     pub(crate) fn begin_parser_lazy_frames(&mut self, doc: &Document, next_script: NodeId) {
         self.parser_frontier = Some(Box::new(ParserFrameFrontier {
             doc: doc.weak_identity(),
@@ -1281,20 +1288,20 @@ impl Engine {
             let id = frame.id;
             if !advanced_navigation && self.advance_frame_navigation(page, i, &mut out) {
                 advanced_navigation = true;
-                let Some(index) = page.frames.children.iter().position(|f| f.id == id) else { continue };
+                let Some(index) = page.frames.index_after_callback(i, id) else { continue };
                 i = index;
             }
             let now = self.start.elapsed().as_secs_f64() * 1000.0 + 0.5;
             let run = page.frames.children[i].page.as_ref().map(|child| child.next_script_due().map(|d| d <= now).unwrap_or(false) || !child.frames.children.is_empty()).unwrap_or(false);
             if run {
                 if let Some(o) = self.with_child(page, i, |child| self.tick(child)) {
-                    let Some(index) = page.frames.children.iter().position(|f| f.id == id) else { continue };
+                    let Some(index) = page.frames.index_after_callback(i, id) else { continue };
                     i = index;
                     let frame = &mut page.frames.children[i];
                     frame.dirty |= o.relayout;
                     let node = frame.node;
                     self.frame_side_effects(page, node, o, &mut out);
-                    let Some(index) = page.frames.children.iter().position(|f| f.id == id) else { continue };
+                    let Some(index) = page.frames.index_after_callback(i, id) else { continue };
                     i = index;
                 }
             }
@@ -1972,7 +1979,8 @@ fn deliver_in_tree(engine: &Engine, page: &mut Page, m: &FrameMessage) -> Option
         let id = frame.id;
         if let Some(mut o) = engine.with_child(page, i, |child| deliver_in_tree(engine, child, m)).flatten() {
             let navigation = o.navigation.take();
-            if let Some(frame) = page.frames.children.iter_mut().find(|f| f.id == id) {
+            if let Some(index) = page.frames.index_after_callback(i, id) {
+                let frame = &mut page.frames.children[index];
                 frame.dirty |= o.relayout;
                 if id == m.to {
                     if let Some(nav) = navigation {
