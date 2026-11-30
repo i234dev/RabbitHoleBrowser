@@ -81,6 +81,24 @@ pub(crate) fn detached_page(id: u64) -> Option<&'static mut Page> {
     None
 }
 
+/// Exposes the current child while its Page is out of the owner's slot.
+struct DetachedFrameGuard;
+
+impl DetachedFrameGuard {
+    fn push(page: &mut Page) -> Self {
+        DETACHED.with(|d| d.borrow_mut().push((page.frame_id, page as *mut Page)));
+        Self
+    }
+}
+
+impl Drop for DetachedFrameGuard {
+    fn drop(&mut self) {
+        DETACHED.with(|d| {
+            d.borrow_mut().pop();
+        });
+    }
+}
+
 /// Keeps a page on the ancestor stack while one of its child frames runs.
 pub(crate) struct AncestorGuard;
 
@@ -522,16 +540,7 @@ impl Engine {
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
         let r = {
             let _g = AncestorGuard::push(page);
-            DETACHED.with(|d| d.borrow_mut().push((id, &mut *child as *mut Page)));
-            struct Pop;
-            impl Drop for Pop {
-                fn drop(&mut self) {
-                    DETACHED.with(|d| {
-                        d.borrow_mut().pop();
-                    });
-                }
-            }
-            let _p = Pop;
+            let _detached = DetachedFrameGuard::push(&mut child);
             f(&mut child)
         };
         if let Some(c) = page.frames.children.iter_mut().find(|c| c.id == id) {
@@ -1504,35 +1513,41 @@ impl Engine {
         if child.url.scheme == "about" && child.url.path == "blank" && child.base_url == child.url {
             child.base_url = frame_document_base(page);
         }
-        if let Some(e) = self.frames.borrow_mut().entries.get_mut(&id) {
-            e.url = child.url.to_string();
+        // A mature response commits the document before its first parser
+        // script. While that script calls back into its parent, lookups
+        // reach this Page through DETACHED instead of the previous Page.
+        if let Some(old) = page.frames.children[i].page.take() {
+            let mut reg = self.frames.borrow_mut();
+            for descendant in &old.frames.children {
+                reg.remove_tree(descendant.id);
+            }
+            drop(reg);
+            if let Some(host) = page.script.host.as_mut() {
+                host.forget_frame_document(id);
+            }
+        }
+        if let Some(entry) = self.frames.borrow_mut().entries.get_mut(&id) {
+            entry.url = child.url.to_string();
         }
         {
-            let _g = AncestorGuard::push(page);
+            let _ancestor = AncestorGuard::push(page);
+            let _detached = DetachedFrameGuard::push(&mut child);
             if let Some(client) = client.filter(|_| !origin_sandboxed) {
                 self.bind_service_worker_navigation_client(&mut child, client);
             }
             self.finish_page_load(&mut child);
         }
         let nav = child.script.pending_navigation.take();
-        // A child's load script can remove its own container via parent.
-        // Never publish it into a shifted sibling slot after that callback.
+        // Scripts can remove this container, or install a newer Page.
+        // The committed document can only return to its own vacant slot.
         let Some(i) = page.frames.children.iter().position(|frame| frame.id == id) else { return };
-        page.frames.children[i].initial_document = false;
-        page.frames.children[i].deferred_initial_load = false;
-        if let Some(old) = page.frames.children[i].page.replace(Box::new(child)) {
-            let mut reg = self.frames.borrow_mut();
-            for g in &old.frames.children {
-                reg.remove_tree(g.id);
-            }
-            drop(reg);
-            // Node wrappers this realm made for the replaced document are
-            // keyed by (frame, node id): they must not resolve to nodes of
-            // the new document.
-            if let Some(host) = page.script.host.as_mut() {
-                host.forget_frame_document(id);
-            }
+        let frame = &mut page.frames.children[i];
+        if frame.page.is_some() || !page.doc.is_connected(node) {
+            return;
         }
+        frame.initial_document = false;
+        frame.deferred_initial_load = false;
+        frame.page = Some(Box::new(child));
         page.frames.children[i].dirty = true;
         if let Some(nav) = nav {
             self.navigate_frame_request(page, node, nav.request);

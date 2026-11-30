@@ -1085,6 +1085,34 @@ fn message_ports_can_be_transferred_between_frames() {
 }
 
 #[test]
+fn parent_reads_the_committed_frame_document_during_parser_script() {
+    for shared in [false, true] {
+        let mut e = engine();
+        e.shared_frame_agents = shared;
+        let mut page = load(&mut e, r#"<iframe id="frame" srcdoc="<p id=previous>old</p>"></iframe>"#);
+        assert_eq!(eval(&e, &mut page, r#"
+            const frame = document.getElementById('frame');
+            const previous = frame.contentDocument;
+            let duringParser, observations;
+            window.inspectFrameDocument = () => {
+                duringParser = frame.contentDocument;
+                observations = [
+                    duringParser !== previous,
+                    duringParser.getElementById('incoming')?.textContent,
+                    previous.getElementById('previous')?.textContent,
+                ];
+            };
+            frame.srcdoc = '<p id=incoming>new</p><script>parent.inspectFrameDocument()</script>';
+            String(frame.contentDocument === previous);
+        "#), "true", "shared realms {shared}");
+        settle(&e, &mut page);
+        assert_eq!(eval(&e, &mut page, r#"
+            observations.concat(duringParser === frame.contentDocument).join('|')
+        "#), "true|new|old|true", "shared realms {shared}");
+    }
+}
+
+#[test]
 fn same_origin_content_document_is_scriptable() {
     let mut e = engine();
     let mut page = load(&mut e, r#"<iframe id="f" srcdoc="<p id=p>child</p>"></iframe>"#);
