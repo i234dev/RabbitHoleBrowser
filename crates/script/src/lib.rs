@@ -405,6 +405,7 @@ impl ScriptHost {
             pending_script_events: Vec::new(),
             pending_script_fetches: Vec::new(),
             pending_fetches: Vec::new(),
+            pending_fetch_reads: Vec::new(),
             deferred_natives: Vec::new(),
             modules: Default::default(),
             shadow: Default::default(),
@@ -1026,7 +1027,7 @@ impl ScriptHost {
         if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_notice) {
             due = Some(due.map(|time| time.min(st.last_tick)).unwrap_or(st.last_tick));
         }
-        if !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() {
+        if !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() {
             // Poll background script downloads every ~10 ms.
             let soon = st.last_tick + 10.0;
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));

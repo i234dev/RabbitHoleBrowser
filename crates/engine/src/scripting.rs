@@ -555,6 +555,9 @@ impl HostEnv for EngineEnv<'_> {
         });
         Some(rx)
     }
+    fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        req.url.is_http().then(|| self.engine.loader.fetcher.fetch_api_stream_async(req))
+    }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         Some(self.engine.loader.fetcher.clone())
     }

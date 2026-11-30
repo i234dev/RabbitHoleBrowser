@@ -193,6 +193,8 @@
   // `new Response(readableStream)`: the stream is the body; reading the
   // response drains it (chunks: BufferSource or string).
   const streamBodies = new WeakMap();
+  const liveBodies = new WeakMap();
+  const bodyFinalizers = new FinalizationRegistry(detach => detach());
   const isDisturbed = g.__rhStreams.isDisturbed;
   const isStream = (b) => !!(b && typeof b === 'object' && g.ReadableStream && b instanceof g.ReadableStream);
   const bodyStream = (value) => streamBodies.get(value) ?? bodies.get(value);
@@ -200,6 +202,69 @@
   function bodyUnusable(value) {
     const stream = bodyStream(value);
     return bodyUsed(value) || !!stream?.locked;
+  }
+  function liveBodyState(response) {
+    let state = liveBodies.get(response);
+    if (!state) {
+      state = { controller: null, closed: false, aborted: false, reason: undefined, detach: null };
+      liveBodies.set(response, state);
+    }
+    return state;
+  }
+  function endLiveBody(response, state) {
+    state.closed = true;
+    state.detach?.();
+    state.detach = null;
+    bodyFinalizers.unregister(state);
+    N.cancelFetchBody(response);
+  }
+  function bodyAbortCallbacks(weak, signal) {
+    const abort = () => {
+      const owner = weak.deref();
+      if (!owner) return;
+      const state = liveBodyState(owner);
+      if (state.closed) return;
+      state.aborted = true;
+      state.reason = signal.reason;
+      endLiveBody(owner, state);
+      state.controller?.error(state.reason);
+    };
+    const detach = () => signal.removeEventListener('abort', abort);
+    return { abort, detach };
+  }
+  function followBodyAbort(response, signal) {
+    const state = liveBodyState(response);
+    const { abort, detach } = bodyAbortCallbacks(new WeakRef(response), signal);
+    state.detach = detach;
+    bodyFinalizers.register(response, detach, state);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  }
+  function makeLiveBody(response) {
+    const state = liveBodyState(response);
+    return new g.ReadableStream({
+      type: 'bytes',
+      start(controller) {
+        state.controller = controller;
+        if (state.aborted) controller.error(state.reason);
+      },
+      pull(controller) {
+        return N.readFetchBody(response).then(chunk => {
+          if (state.closed) return;
+          if (chunk === null) {
+            endLiveBody(response, state);
+            controller.close();
+          } else {
+            controller.enqueue(new Uint8Array(chunk));
+          }
+        }, error => {
+          if (state.closed) return;
+          endLiveBody(response, state);
+          controller.error(error);
+        });
+      },
+      cancel() { endLiveBody(response, state); },
+    });
   }
   async function drain(stream) {
     const reader = stream.getReader();
@@ -242,7 +307,7 @@
     if (typeof origClone === 'function') {
       hidden(NativeResponse.prototype, 'clone', function clone() {
         if (bodyUnusable(this)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used or locked");
-        const sb = streamBodies.get(this);
+        const sb = streamBodies.get(this) ?? (N.hasNetworkFetchBody(this) ? this.body : undefined);
         if (!sb) return origClone.call(this);
         const c = origClone.call(this);
         const [a, b] = sb.tee();
@@ -264,7 +329,7 @@
         } catch (error) {
           return Promise.reject(error);
         }
-        const sb = bodyStream(this);
+        const sb = bodyStream(this) ?? (C === g.Response && N.hasNetworkFetchBody(this) ? this.body : undefined);
         if (sb) {
           const headers = this.headers;
           return drain(sb).then((bytes) => {
@@ -282,6 +347,11 @@
         const existing = bodyStream(this);
         if (existing) return existing;
         if (!N.hasFetchBody(this)) return null;
+        if (C === g.Response && N.hasNetworkFetchBody(this)) {
+          const stream = makeLiveBody(this);
+          bodies.set(this, stream);
+          return stream;
+        }
         const self = this;
         const consumed = N.fetchBodyUsed(this);
         const stream = new g.ReadableStream({
@@ -343,7 +413,10 @@
       if (done) { N.cancelFetch(nativePromise, serializedReason); nativePromise.catch(() => {}); return; }
       nativePromise.then(response => {
         if (done) return;
-        done = true; signal.removeEventListener('abort', abort); resolve(response);
+        done = true;
+        signal.removeEventListener('abort', abort);
+        if (N.hasNetworkFetchBody(response)) followBodyAbort(response, signal);
+        resolve(response);
       }, error => {
         if (done) return;
         done = true; signal.removeEventListener('abort', abort); reject(error);

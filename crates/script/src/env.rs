@@ -115,6 +115,10 @@ pub trait HostEnv {
     fn fetch_background(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
         None
     }
+    /// Fetch API request yielding response metadata before its body.
+    fn fetch_background_stream(&mut self, _req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        None
+    }
     /// Open a WebSocket (`new WebSocket(url, protocols)`); the bindings
     /// poll it from the event loop. `None` (default) = unsupported.
     fn open_websocket(&mut self, _url: Url, _protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {

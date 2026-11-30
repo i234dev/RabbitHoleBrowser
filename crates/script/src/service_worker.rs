@@ -535,7 +535,7 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let body = crate::fetch::take_body(realm, &Value::Object(o))?;
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
-    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, status: status as u16, content_type, charset, headers, body }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected };
+    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, status: status as u16, content_type, charset, headers, body }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, body: crate::fetch::FetchReplyBody::Buffered };
     if let Some(f) = store.borrow_mut().fetches.get_mut(&id) { f.result = Some(Ok(reply)); }
     Ok(Value::Undefined)
 }

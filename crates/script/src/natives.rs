@@ -777,6 +777,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.mark_gc_safe(o, "fileReadCompletion");
     realm.define_method(o, "hasFetchBody", 1, crate::fetch::has_fetch_body);
     realm.define_method(o, "fetchBodyUsed", 1, crate::fetch::fetch_body_used);
+    realm.define_method(o, "hasNetworkFetchBody", 1, crate::fetch::has_network_fetch_body);
+    realm.define_method(o, "readFetchBody", 1, crate::fetch::fetch_read_body);
+    realm.define_method(o, "cancelFetchBody", 1, crate::fetch::fetch_cancel_body);
     realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
     realm.define_method(o, "documentNode", 0, document_root);
     let dedicated_or_shared = {

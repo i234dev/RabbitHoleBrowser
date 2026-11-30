@@ -810,8 +810,20 @@ pub(crate) struct BodyData {
     pub bytes: Vec<u8>,
     pub used: bool,
     present: bool,
+    network: Option<NetworkBody>,
     /// Privileged source navigation metadata; never derived from JS properties.
     pub navigation: Option<Request>,
+}
+
+struct NetworkBody {
+    reader: Option<rabbithole_net::fetch::ApiBodyStream>,
+}
+
+pub(crate) struct PendingFetchRead {
+    owner: ObjectId,
+    resolve: Value,
+    reject: Value,
+    result: std::sync::mpsc::Receiver<Result<Vec<u8>, rabbithole_net::fetch::FetchError>>,
 }
 
 #[derive(Clone)]
@@ -875,7 +887,7 @@ pub(crate) fn body_bytes_from_value(realm: &mut Realm, v: &Value) -> JsResult<(V
 fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>, ty: &str) -> Value {
     let p = proto("Response");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, navigation: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None }));
     realm.set_class_name(o, "Response");
     realm.native_root(Value::Object(o));
     headers.retain(|(name, _)| !is_response_cookie(name));
@@ -922,6 +934,9 @@ pub(crate) fn take_body(realm: &mut Realm, this: &Value) -> JsResult<Vec<u8>> {
     if !b.present {
         return Ok(Vec::new());
     }
+    if b.network.is_some() {
+        return realm.type_error("A streamed body must be consumed through its reader");
+    }
     if b.used {
         return Err(realm.throw_type_error("body stream already read"));
     }
@@ -935,6 +950,85 @@ pub(crate) fn has_fetch_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
 
 pub(crate) fn fetch_body_used(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     fetch_body_flag(realm, args, |body| body.used)
+}
+
+pub(crate) fn has_network_fetch_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    fetch_body_flag(realm, args, |body| body.network.is_some())
+}
+
+pub(crate) fn fetch_read_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(owner) = arg(args, 0).as_object() else {
+        return rejected(realm, "TypeError", "Illegal invocation");
+    };
+    let Some(network) = realm.host_data::<BodyData>(owner).and_then(|body| body.network.as_ref()) else {
+        return rejected(realm, "TypeError", "Response has no network body");
+    };
+    let Some(reader) = &network.reader else {
+        return resolved(realm, Value::Null);
+    };
+    let result = reader.read();
+    let (promise, resolve, reject) = realm.new_promise();
+    let (resolve, reject) = (Value::Object(resolve), Value::Object(reject));
+    for value in [Value::Object(owner), resolve.clone(), reject.clone()] {
+        crate::host::root_value(realm, &value);
+    }
+    state().borrow_mut().pending_fetch_reads.push(PendingFetchRead { owner, resolve, reject, result });
+    Ok(Value::Object(promise))
+}
+
+pub(crate) fn fetch_cancel_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(owner) = arg(args, 0).as_object() else { return realm.type_error("Illegal invocation") };
+    close_network_body(realm, owner);
+    Ok(Value::Undefined)
+}
+
+fn close_network_body(realm: &mut Realm, owner: ObjectId) {
+    if let Some(network) = realm.host_data_mut::<BodyData>(owner).and_then(|body| body.network.as_mut()) {
+        drop(network.reader.take());
+    }
+}
+
+fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
+    use std::sync::mpsc::TryRecvError;
+    let ready = {
+        let st = state();
+        let mut st = st.borrow_mut();
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < st.pending_fetch_reads.len() {
+            let result = match st.pending_fetch_reads[i].result.try_recv() {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(TryRecvError::Disconnected) => Err("Connection closed while reading Fetch body".into()),
+                Err(TryRecvError::Empty) => { i += 1; continue; }
+            };
+            ready.push((st.pending_fetch_reads.remove(i), result));
+        }
+        ready
+    };
+    let ran = !ready.is_empty();
+    for (pending, outcome) in ready {
+        match outcome {
+            Ok(bytes) => {
+                let chunk = if bytes.is_empty() {
+                    close_network_body(realm, pending.owner);
+                    Value::Null
+                } else {
+                    make_array_buffer(realm, bytes)
+                };
+                let _ = realm.call(pending.resolve.clone(), Value::Undefined, &[chunk]);
+            }
+            Err(message) => {
+                close_network_body(realm, pending.owner);
+                let error = realm.throw_type_error(&message);
+                let _ = realm.call(pending.reject.clone(), Value::Undefined, &[error]);
+            }
+        }
+        for value in [Value::Object(pending.owner), pending.resolve, pending.reject] {
+            crate::host::unroot_value(realm, &value);
+        }
+        realm.run_jobs();
+    }
+    ran
 }
 
 fn fetch_body_flag(realm: &mut Realm, args: &[Value], flag: impl FnOnce(&BodyData) -> bool) -> JsResult<Value> {
@@ -1176,7 +1270,7 @@ fn response_redirect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
 pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Value {
     let p = proto("Request");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, navigation: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None }));
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
     realm.host_data_mut::<HeadersData>(h).unwrap().guard = HeaderGuard::Request;
@@ -1504,22 +1598,43 @@ pub(crate) struct FetchReply {
     pub status_text: String,
     pub response_type: String,
     pub redirected: bool,
+    pub body: FetchReplyBody,
+}
+
+pub(crate) enum FetchReplyBody {
+    Buffered,
+    Network(Option<rabbithole_net::fetch::ApiBodyStream>),
 }
 impl From<rabbithole_net::Response> for FetchReply {
     fn from(response: rabbithole_net::Response) -> Self {
         let status_text = status_text(response.status).to_string();
         let response_type = if response.status == 0 { "opaque" } else { "basic" }.into();
-        Self { response, status_text, response_type, redirected: false }
+        Self { response, status_text, response_type, redirected: false, body: FetchReplyBody::Buffered }
+    }
+}
+
+impl From<rabbithole_net::fetch::ApiStreamResponse> for FetchReply {
+    fn from(streamed: rabbithole_net::fetch::ApiStreamResponse) -> Self {
+        let response = streamed.head.response;
+        Self {
+            status_text: status_text(response.status).to_string(),
+            response_type: streamed.head.kind.as_str().to_string(),
+            redirected: streamed.head.redirected,
+            response,
+            body: FetchReplyBody::Network(streamed.body),
+        }
     }
 }
 pub(crate) enum FetchReceiver {
     Network(std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>),
+    Stream(std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>),
     Worker(std::sync::mpsc::Receiver<Result<FetchReply, String>>),
 }
 impl FetchReceiver {
     fn try_recv(&self) -> Result<Result<FetchReply, String>, std::sync::mpsc::TryRecvError> {
         match self {
             Self::Network(rx) => rx.try_recv().map(|r| r.map(FetchReply::from)),
+            Self::Stream(rx) => rx.try_recv().map(|r| r.map(FetchReply::from).map_err(|error| error.to_string())),
             Self::Worker(rx) => rx.try_recv(),
         }
     }
@@ -1533,9 +1648,15 @@ pub(crate) struct PendingFetch {
 fn reply_object(realm: &mut Realm, reply: FetchReply) -> Value {
     let r = reply.response;
     let url = if matches!(reply.response_type.as_str(), "opaque" | "opaqueredirect") { String::new() } else { r.url.to_string() };
-    let body = (r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body);
+    let (body, network) = match reply.body {
+        FetchReplyBody::Buffered => ((r.status != 0 && !response_status_has_no_body(r.status)).then_some(r.body), None),
+        FetchReplyBody::Network(reader) => (reader.as_ref().map(|_| Vec::new()), reader.map(|reader| NetworkBody { reader: Some(reader) })),
+    };
     let value = make_response(realm, &url, r.status, &reply.status_text, r.headers, body, &reply.response_type);
-    if let Some(o) = value.as_object() { realm.define_property(o, "redirected", Value::Bool(reply.redirected), ACC); }
+    if let Some(o) = value.as_object() {
+        realm.define_property(o, "redirected", Value::Bool(reply.redirected), ACC);
+        realm.host_data_mut::<BodyData>(o).unwrap().network = network;
+    }
     value
 }
 /// Called only in the owning realm by the AbortSignal wrapper.
@@ -1635,7 +1756,7 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
         }
         realm.run_jobs();
     }
-    any
+    run_fetch_read_jobs(realm) || any
 }
 
 /// Perform a request through the environment synchronously.
@@ -1769,7 +1890,14 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         let interception = crate::service_worker::intercept_fetch(&request);
         let (rx, cancellation) = if let Some((rx, token)) = interception {
             (Some(FetchReceiver::Worker(rx)), Some(token))
-        } else { (with_env(|env| env.fetch_background(request.clone())).map(FetchReceiver::Network), None) };
+        } else {
+            let buffered = crate::service_worker::is_worker(&state().borrow().service_worker);
+            let rx = with_env(|env| {
+                (!buffered).then(|| env.fetch_background_stream(request.clone())).flatten().map(FetchReceiver::Stream)
+                    .or_else(|| env.fetch_background(request.clone()).map(FetchReceiver::Network))
+            });
+            (rx, None)
+        };
         if let Some(rx) = rx {
             let (resolve, reject) = (Value::Object(resolve), Value::Object(reject));
             crate::host::root_value(realm, &resolve);
