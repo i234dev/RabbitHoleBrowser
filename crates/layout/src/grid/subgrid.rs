@@ -522,7 +522,13 @@ pub(super) fn invalidate(b:&mut LayoutBox) {
 }
 fn inset(source:Option<AxisInheritance>,before:f32,after:f32)->Option<AxisInheritance> {
     source.map(|source|match source {
-        AxisInheritance::Tracks(tracks)=>{let mut tracks=(*tracks).clone();tracks.inset_start+=before;tracks.inset_end+=after;AxisInheritance::Tracks(Arc::new(tracks))},
+        AxisInheritance::Tracks(tracks) => {
+            let mut tracks = (*tracks).clone();
+            let (start, end) = if tracks.flipped { (after, before) } else { (before, after) };
+            tracks.inset_start += start;
+            tracks.inset_end += end;
+            AxisInheritance::Tracks(Arc::new(tracks))
+        }
         AxisInheritance::Stacking=>AxisInheritance::Stacking,
     })
 }

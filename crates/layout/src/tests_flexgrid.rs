@@ -864,6 +864,32 @@ fn grid_items_share_a_baseline() {
 }
 
 #[test]
+fn subgrid_abspos_outer_lines_follow_content_edges_in_both_directions() {
+    let html = "<div id=grid><div id=sub><div id=end></div><div id=start></div></div></div>";
+    for (direction, end_x, end_width, start_x, start_width) in [
+        ("ltr", 60.0, 144.0, 3.0, 10.0),
+        ("rtl", 13.0, 167.0, 204.0, 33.0),
+    ] {
+        let css = format!(
+            "body {{ margin: 0 }} #grid {{ display: grid; width: 240px; grid-template-columns: repeat(8, 30px) }} \
+             #sub {{ display: grid; position: relative; direction: {direction}; grid-template-columns: subgrid; \
+             grid-column: 1 / -1; height: 40px; padding: 0 33px 0 10px; border: 3px solid }} \
+             #sub > div {{ position: absolute; inset: 0 }} \
+             #end {{ grid-column: 3 / -1 }} #start {{ grid-column: auto / 1 }}"
+        );
+        let fx = Fx::new(html, &css);
+        let t = fx.layout();
+        let sub = fx.by_id(&t, "sub");
+        let end = fx.by_id(&t, "end");
+        let start = fx.by_id(&t, "start");
+        assert_near!(end.rect.x - sub.rect.x, end_x);
+        assert_near!(end.rect.w, end_width);
+        assert_near!(start.rect.x - sub.rect.x, start_x);
+        assert_near!(start.rect.w, start_width);
+    }
+}
+
+#[test]
 fn grid_last_baseline_groups_align_at_the_row_end() {
     let html = "<div id=g><div id=a style='font-size: 10px'>a</div><div id=b style='font-size: 30px'>b</div></div>";
     let css = "#g { display: grid; grid-template-columns: 100px 100px; grid-template-rows: 100px; align-items: last baseline }";
