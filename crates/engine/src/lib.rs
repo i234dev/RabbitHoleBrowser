@@ -427,7 +427,7 @@ impl Loader {
             .find_element("base")
             .and_then(|b| doc.attr(b, "href"))
             .and_then(|h| fallback.join(h))
-            .unwrap_or(fallback);
+            .unwrap_or_else(|| fallback.clone());
 
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t = std::time::Instant::now();
@@ -491,9 +491,9 @@ impl Loader {
         let scripts = if !self.load_scripts {
             Vec::new()
         } else if self.defer_scripts {
-            self.plan_scripts(&doc, &base_url)
+            self.plan_scripts(&doc, &fallback)
         } else {
-            self.collect_scripts(&doc, &base_url)
+            self.collect_scripts(&doc, &fallback)
         };
         if debug {
             eprintln!("[load] scripts {:?}", t.elapsed());
@@ -1187,9 +1187,9 @@ impl Loader {
 
     // ----------------------------------------------------------- scripts
 
-    fn collect_scripts(&self, doc: &Document, base: &Url) -> Vec<ScriptSource> {
-        let mut out = self.plan_scripts(doc, base);
-        let initiator = self.initiator.clone().unwrap_or_else(|| base.clone());
+    fn collect_scripts(&self, doc: &Document, fallback_base: &Url) -> Vec<ScriptSource> {
+        let mut out = self.plan_scripts(doc, fallback_base);
+        let initiator = self.initiator.clone().unwrap_or_else(|| fallback_base.clone());
         self.fetch_script_sources(&initiator, &mut out);
         out
     }
@@ -1237,10 +1237,21 @@ impl Loader {
 
     /// The document's scripts in order; inline ones with their source,
     /// external ones with only their URL.
-    fn plan_scripts(&self, doc: &Document, base: &Url) -> Vec<ScriptSource> {
+    fn plan_scripts(&self, doc: &Document, fallback_base: &Url) -> Vec<ScriptSource> {
         let mut out = Vec::new();
+        let mut document_base = None;
+        let mut saw_base_href = false;
         for n in doc.descendants(Document::ROOT) {
             let Some(el) = doc.element(n) else { continue };
+            // A script starts fetching when its element is encountered. A
+            // later base element cannot change an earlier script request.
+            if !saw_base_href && el.tag == "base" && el.ns == rabbithole_dom::Namespace::Html {
+                if let Some(href) = el.attr("href") {
+                    saw_base_href = true;
+                    document_base = fallback_base.join(href.trim())
+                        .filter(|url| !matches!(url.scheme.as_str(), "data" | "javascript"));
+                }
+            }
             // (Only HTML and SVG script elements are scripts.)
             if el.tag != "script" || !matches!(el.ns, rabbithole_dom::Namespace::Html | rabbithole_dom::Namespace::Svg) {
                 continue;
@@ -1267,7 +1278,7 @@ impl Loader {
                 failed: false,
             });
             match el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
-                Some(src) => match base.join(src) {
+                Some(src) => match document_base.as_ref().unwrap_or(fallback_base).join(src) {
                     Some(u) => out[idx].url = Some(u),
                     None => {
                         out.pop();

@@ -252,6 +252,25 @@ fn deferred_iframe_navigation_snapshots_url_and_referrer_policy() {
 }
 
 #[test]
+fn parser_scripts_resolve_against_the_base_seen_at_their_element() {
+    let mut loader = rabbithole_engine::Loader::new();
+    loader.defer_scripts = true;
+    let loaded = loader.load_html(r#"
+        <script src="first.js"></script>
+        <base href="/resources/">
+        <script src="second.js"></script>
+        <base href="/unused/">
+        <script src="third.js"></script>
+    "#, Url::parse("https://example.test/initial/page").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    let urls = loaded.scripts.iter().map(|script| script.url.as_ref().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(urls, [
+        "https://example.test/initial/first.js",
+        "https://example.test/resources/second.js",
+        "https://example.test/resources/third.js",
+    ]);
+}
+
+#[test]
 fn initial_blank_frames_fire_load_once_without_replacing_the_document() {
     let mut e = engine();
     let mut page = load(&mut e, r#"<script>
