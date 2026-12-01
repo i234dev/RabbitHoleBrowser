@@ -795,7 +795,9 @@ impl Engine {
                 continue;
             }
             if scripting && is_lazy(&page.doc, n) && !script_nodes.contains(&n) && page.doc.is_connected(n) {
-                let near = rects.get(&n).map(|r| !r.intersect(&view).is_empty() || r.is_empty() && r.y >= view.y && r.y <= view.bottom()).unwrap_or(false);
+                let near = !page.frame_hidden && rects.get(&n).is_some_and(|r| {
+                    !r.intersect(&view).is_empty() || r.is_empty() && r.y >= view.y && r.y <= view.bottom()
+                });
                 if !near {
                     page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred });
                     continue;

@@ -1460,6 +1460,8 @@ pub struct Page {
     pub(crate) frame_scripts_disabled: bool,
     /// The hosting sandbox prevents sharing the creator's origin.
     pub(crate) frame_origin_sandboxed: bool,
+    /// An owner in the frame chain has no rendered box.
+    pub(crate) frame_hidden: bool,
     /// Documents of this page's `<iframe>` elements.
     pub frames: frames::Frames,
     /// Running CSS transitions and animations.
@@ -1852,6 +1854,7 @@ impl Engine {
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
             frame_origin: frame.and_then(|f| f.origin),
             frames: frames::Frames::default(),
             anim: animations::AnimationState::default(),

@@ -1288,25 +1288,26 @@ impl Engine {
                 });
             let defer = lazy && (waits_for_parser || !page.lazy_frame_near_viewport(node));
             let c = &mut page.frames.children[i];
-            // Scripts of this document changed the frame's document.
-            if let Some(p) = c.page.as_mut() {
-                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) {
-                    p.script.dom_dirty = false;
-                    self.restyle(p);
-                    c.dirty = true;
-                }
+            let hidden = page.frame_hidden || size.is_none();
+            if let Some(s) = size.filter(|s| (s.0 - c.size.0).abs() > 0.01 || (s.1 - c.size.1).abs() > 0.01) {
+                c.size = s;
+                c.dirty = true;
             }
-            if let Some(s) = size {
-                if (s.0 - c.size.0).abs() > 0.01 || (s.1 - c.size.1).abs() > 0.01 {
-                    c.size = s;
-                    c.dirty = true;
-                    if let Some(p) = c.page.as_mut() {
-                        let vp = Viewport { width: s.0.max(1.0), height: s.1.max(1.0) };
-                        if p.viewport != vp {
-                            p.viewport = vp;
-                            self.restyle(p);
-                        }
+            if let Some(p) = c.page.as_mut() {
+                let viewport = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
+                let visibility_changed = p.frame_hidden != hidden;
+                let resized = size.is_some() && p.viewport != viewport;
+                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed {
+                    p.script.dom_dirty = false;
+                    if resized {
+                        p.viewport = viewport;
                     }
+                    p.frame_hidden = hidden;
+                    self.restyle(p);
+                    if visibility_changed && !hidden && self.sync_images(p) {
+                        self.relayout_only(p);
+                    }
+                    c.dirty = true;
                 }
             }
             if let Some(refresh) = c.take_mutated_meta_refresh(self.scripting) {
@@ -1418,7 +1419,8 @@ impl Engine {
             return None;
         }
         let id = existing.map(|i| page.frames.children[i].id).unwrap_or_else(new_frame_id);
-        let size = page.frame_content_rect(node).map(|r| (r.w, r.h)).unwrap_or_else(|| attr_size(&page.doc, node));
+        let rect = page.frame_content_rect(node);
+        let size = rect.map(|r| (r.w, r.h)).unwrap_or_else(|| attr_size(&page.doc, node));
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
         let fallback_base = frame_document_base(page);
         let blank = Url::parse("about:blank").expect("about:blank");
@@ -1426,7 +1428,8 @@ impl Engine {
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, origin_sandboxed }));
+        let hidden = page.frame_hidden || rect.is_none();
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, origin_sandboxed, hidden }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -1858,7 +1861,8 @@ impl Engine {
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, origin_sandboxed };
+        let hidden = page.frame_hidden || page.frame_content_rect(node).is_none();
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, origin_sandboxed, hidden };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -2413,6 +2417,7 @@ pub(crate) struct FrameContext {
     pub origin: Option<String>,
     pub scripts_disabled: bool,
     pub origin_sandboxed: bool,
+    pub hidden: bool,
 }
 
 fn frame_scripts_disabled(inherited: bool, doc: &Document, node: NodeId) -> bool {
