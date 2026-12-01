@@ -442,7 +442,7 @@ struct FrameEntry {
     /// `name` attribute of the hosting iframe (named frame access).
     name: Option<String>,
     /// Only live JavaScript WindowProxies own this binding.
-    proxy_document: Weak<rabbithole_script::FrameProxyDocument>,
+    proxy_documents: HashMap<Option<String>, Weak<rabbithole_script::FrameProxyDocument>>,
 }
 
 #[derive(Clone)]
@@ -489,13 +489,14 @@ pub struct FrameRegistry {
 }
 
 impl FrameRegistry {
-    pub(crate) fn observe_frame_document(&mut self, frame: u64) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
+    pub(crate) fn observe_frame_document(&mut self, frame: u64, origin: Option<String>) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
         let entry = self.entries.get_mut(&frame)?;
-        if let Some(binding) = entry.proxy_document.upgrade() {
+        entry.proxy_documents.retain(|_, binding| binding.strong_count() != 0);
+        if let Some(binding) = entry.proxy_documents.get(&origin).and_then(Weak::upgrade) {
             return Some(binding);
         }
-        let binding = Rc::new(rabbithole_script::FrameProxyDocument::new(frame));
-        entry.proxy_document = Rc::downgrade(&binding);
+        let binding = Rc::new(rabbithole_script::FrameProxyDocument::new(frame, origin.clone()));
+        entry.proxy_documents.insert(origin, Rc::downgrade(&binding));
         Some(binding)
     }
 
@@ -664,6 +665,9 @@ impl FrameRegistry {
             }
         }
         if let Some(e) = self.entries.remove(&id) {
+            for binding in e.proxy_documents.values().filter_map(Weak::upgrade) {
+                binding.detach();
+            }
             for c in e.children {
                 self.remove_tree(c);
             }
@@ -742,12 +746,25 @@ impl Page {
 
 impl Engine {
     pub(crate) fn publish_frame_proxy_document(&self, page: &mut Page) {
-        let binding = self.frames.borrow().entries.get(&page.frame_id)
-            .and_then(|entry| entry.proxy_document.upgrade());
-        if let Some(binding) = binding {
-            let document = frame_access_origin(page, true)
-                .and_then(|origin| page.bridged_frame_document().map(|document| (origin, document)));
-            binding.commit(document);
+        let bindings: Vec<_> = {
+            let registry = self.frames.borrow();
+            let Some(entry) = registry.entries.get(&page.frame_id) else { return };
+            entry.proxy_documents.values().filter_map(Weak::upgrade).collect()
+        };
+        if bindings.is_empty() {
+            return;
+        }
+        let origin = frame_access_origin(page, true);
+        let eligible = |binding: &rabbithole_script::FrameProxyDocument| {
+            origin.as_deref().is_some_and(|origin| binding.observes(origin))
+        };
+        let document = if bindings.iter().any(|binding| eligible(binding)) {
+            page.bridged_frame_document()
+        } else {
+            None
+        };
+        for binding in bindings {
+            binding.commit(if eligible(&binding) { document.clone() } else { None });
         }
     }
 

@@ -368,7 +368,7 @@
       },
     });
     ids.set(p, id);
-    info(id, 'cacheProxy', p, target);
+    info(id, 'cacheProxy', p, target, documentBinding);
     return p;
   }
 

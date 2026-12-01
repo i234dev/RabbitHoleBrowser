@@ -1100,11 +1100,11 @@ impl HostEnv for EngineEnv<'_> {
         page.bridged_frame_document()
     }
     fn frame_proxy_document(&mut self, id: u64) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
-        if self.engine.shared_frame_agents || self.frame_proxy_access_origin().is_none() {
+        if self.engine.shared_frame_agents {
             return None;
         }
         let engine = self.engine;
-        let binding = engine.frames.borrow_mut().observe_frame_document(id)?;
+        let binding = engine.frames.borrow_mut().observe_frame_document(id, self.frame_proxy_access_origin())?;
         if binding.awaiting_document() {
             if let Some(page) = self.scriptable_frame_page(id) {
                 engine.publish_frame_proxy_document(page);
