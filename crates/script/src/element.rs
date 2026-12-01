@@ -3159,15 +3159,6 @@ fn form_check_validity(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<
     Ok(Value::Bool(ok))
 }
 
-fn form_action_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "action")?;
-    let a = get_attribute(n, "action").unwrap_or_default();
-    if a.trim().is_empty() {
-        return Ok(Value::str(&with_env(|env| env.document_url().to_string())));
-    }
-    Ok(Value::str(&resolve_url(&a).map(|u| u.to_string()).unwrap_or(a)))
-}
-
 // image ---------------------------------------------------------------------
 
 fn img_engine_state(n: NodeRef) -> Option<(u32, u32, bool, String)> {
@@ -3782,7 +3773,6 @@ pub(crate) fn install(realm: &mut Realm) {
     let form = define_class(realm, "HTMLFormElement", Some("HTMLElement"), crate::host::html_element_ctor);
     realm.define_accessor(form, "elements", Some(form_elements), None, ACC);
     realm.define_accessor(form, "length", Some(form_length), None, ACC);
-    realm.define_accessor(form, "action", Some(form_action_get), Some(form_action_set), ACC);
     realm.define_method(form, "submit", 0, form_submit);
     realm.define_method(form, "requestSubmit", 1, form_request_submit);
     realm.define_method(form, "reset", 0, form_reset);
@@ -4608,13 +4598,6 @@ fn ta_text_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let v = input_value_get(realm, this, &[])?;
     let s = realm.to_rust_string(v)?;
     Ok(Value::Number(s.encode_utf16().count() as f64))
-}
-
-fn form_action_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "action")?;
-    let v = arg_str(realm, args, 0)?;
-    set_attribute(realm, n, "action", Some(&v));
-    Ok(Value::Undefined)
 }
 
 fn img_width_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {

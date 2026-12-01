@@ -73,7 +73,7 @@ pub(crate) enum Reflect {
     DialogClosedBy,
     /// A URL resolved against the document base.
     Url,
-    /// Like `Url`, but the document URL when absent or empty (`formAction`).
+    /// Like `Url`, but the document URL when absent or empty (`action` and `formAction`).
     UrlOrDocument,
     Enum(Rc<EnumSpec>),
 }
@@ -558,6 +558,7 @@ pub(crate) fn install(realm: &mut Realm) {
     def("HTMLFormElement", "enctype", "enctype", enumerated(FORM_ENCTYPES, Some(FORM_ENCTYPES[0]), Some(FORM_ENCTYPES[0])));
     def("HTMLFormElement", "encoding", "enctype", enumerated(FORM_ENCTYPES, Some(FORM_ENCTYPES[0]), Some(FORM_ENCTYPES[0])));
     def("HTMLFormElement", "method", "method", enumerated(&["get", "post", "dialog"], Some("get"), Some("get")));
+    def("HTMLFormElement", "action", "action", Reflect::UrlOrDocument);
     for iface in ["HTMLInputElement", "HTMLButtonElement"] {
         def(iface, "formEnctype", "formenctype", enumerated(FORM_ENCTYPES, None, Some(FORM_ENCTYPES[0])));
         def(iface, "formAction", "formaction", Reflect::UrlOrDocument);
