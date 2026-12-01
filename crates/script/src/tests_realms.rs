@@ -4,7 +4,7 @@
 //! documents), so no state keyed by them may be shared between realms.
 //! And a Rust panic in a binding is a JS exception, not the end of the tab.
 
-use crate::tests::{run, setup};
+use crate::tests::{run, setup, MockEnv};
 
 /// Ranges of a realm that goes away (an iframe removed, the previous page
 /// of the tab) released their live slots through a thread-wide list: the
@@ -63,6 +63,49 @@ fn open_documents_are_per_realm() {
     // The first realm's open document still collects its own writes.
     let out = run(&mut env_a, &mut host_a, "const e = document.implementation.createHTMLDocument('u'); e.write('<b>e</b>'); console.log(e.body.innerHTML);");
     assert_eq!(out, vec!["<b>e</b>".to_string()]);
+}
+
+#[test]
+fn shared_realms_reuse_auxiliary_document_and_node_wrappers() {
+    use crate::host::{node_of, state, with_doc, wrap, AuxiliaryDocument, NodeRef};
+    use crate::ScriptHost;
+    use rabbithole_dom::Document;
+
+    let (mut env_a, mut host_a) = setup("<template id=t>payload</template>");
+    run(&mut env_a, &mut host_a, "globalThis.contents = document.getElementById('t').content;");
+    let (contents, fragment, document, owner) = host_a.enter(&mut env_a, |realm| {
+        let contents = realm.eval("contents", "t.js").map_err(|error| realm.error_to_string(&error))?;
+        let fragment = node_of(realm, &contents).unwrap();
+        let root = NodeRef { doc: fragment.doc, node: Document::ROOT };
+        assert!(!state().borrow().wrappers.contains_key(&root));
+        let document = AuxiliaryDocument::lookup(fragment.doc).unwrap();
+        Ok((contents, fragment, document, realm.current_realm))
+    }).unwrap();
+
+    let mut env_b = MockEnv::new("");
+    let mut host_b = ScriptHost::new_in_agent(&mut env_b, &host_a.agent());
+    run(&mut env_b, &mut host_b, "globalThis.other = document.implementation.createHTMLDocument('unrelated');");
+    let (root_wrapper, child_wrapper, child) = host_b.enter(&mut env_b, |realm| {
+        let doc = document.local_id();
+        assert_ne!(doc, fragment.doc);
+        let wrapped = wrap(realm, NodeRef { doc, node: fragment.node });
+        assert_eq!(wrapped.as_object(), contents.as_object());
+
+        let root_wrapper = wrap(realm, NodeRef { doc, node: Document::ROOT });
+        assert_eq!(crate::agent::object_realm(realm, root_wrapper.as_object().unwrap()), owner);
+        let child = with_doc(doc, |document| document.first_child(fragment.node)).unwrap();
+        let child_wrapper = wrap(realm, NodeRef { doc, node: child });
+        assert_eq!(crate::agent::object_realm(realm, child_wrapper.as_object().unwrap()), owner);
+        Ok((root_wrapper, child_wrapper, child))
+    }).unwrap();
+
+    host_a.enter(&mut env_a, |realm| {
+        let root = wrap(realm, NodeRef { doc: fragment.doc, node: Document::ROOT });
+        let child = wrap(realm, NodeRef { doc: fragment.doc, node: child });
+        assert_eq!(root.as_object(), root_wrapper.as_object());
+        assert_eq!(child.as_object(), child_wrapper.as_object());
+        Ok(())
+    }).unwrap();
 }
 
 fn panic_native(_: &mut rabbithole_js::Realm, _: rabbithole_js::Value, args: &[rabbithole_js::Value]) -> rabbithole_js::JsResult<rabbithole_js::Value> {

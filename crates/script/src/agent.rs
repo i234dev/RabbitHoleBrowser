@@ -428,10 +428,34 @@ fn relative_to(e: &RealmEntry, n: NodeRef) -> Option<NodeRef> {
     Some(NodeRef { doc, node: n.node })
 }
 
+/// A shared auxiliary document may be known by a different number in
+/// each realm. Prefer the realm with its document wrapper, or the realm
+/// already wrapping its nodes if the document has not been exposed yet.
+pub(crate) fn auxiliary_owner(
+    realm: &Realm,
+    auxiliary: &crate::host::AuxiliaryDocument,
+    node: NodeId,
+) -> Option<(usize, NodeRef)> {
+    let mut known_owner = None;
+    for (index, entry) in table(realm)?.entries.iter().enumerate() {
+        let Some(entry) = entry else { continue };
+        let Ok(state) = entry.state.try_borrow() else { continue };
+        let Some(doc) = state.extra_docs.iter().position(|doc| doc == auxiliary) else { continue };
+        let doc = doc as u32 + 1;
+        let owner = (index, NodeRef { doc, node });
+        if state.wrappers.contains_key(&NodeRef { doc, node: Document::ROOT }) {
+            return Some(owner);
+        }
+        if known_owner.is_none() && entry.attached && state.wrappers.keys().any(|node| node.doc == doc) {
+            known_owner = Some(owner);
+        }
+    }
+    known_owner
+}
+
 /// The realm whose state keeps the wrapper and listeners of node `n`
-/// (relative to the running realm): the realm of its frame document when
-/// that realm shares the agent, else the running one. Its index and `n`
-/// relative to it.
+/// (relative to the running realm): the realm of its document when known
+/// in this agent, else the running one. Its index and `n` relative to it.
 fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
     let t = table(realm)?;
     if let Some(frame) = frame_id_of(n.doc) {
@@ -439,20 +463,9 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
             return Some((i, NodeRef::main(n.node)));
         }
     }
-    if n.doc != 0 && n.doc & FRAME_DOC == 0 {
-        // A document made by script (DOMParser, createHTMLDocument): its
-        // nodes belong to the realm whose wrapper of that document exists.
-        if let Some(aux) = crate::host::AuxiliaryDocument::lookup(n.doc) {
-            for (i, e) in t.entries.iter().enumerate() {
-                let Some(e) = e else { continue };
-                let Ok(st) = e.state.try_borrow() else { continue };
-                if let Some(pos) = st.extra_docs.iter().position(|d| *d == aux) {
-                    let doc = pos as u32 + 1;
-                    if st.wrappers.contains_key(&NodeRef { doc, node: rabbithole_dom::Document::ROOT }) {
-                        return Some((i, NodeRef { doc, node: n.node }));
-                    }
-                }
-            }
+    if let Some(auxiliary) = crate::host::AuxiliaryDocument::lookup(n.doc) {
+        if let Some(owner) = auxiliary_owner(realm, &auxiliary, n.node) {
+            return Some(owner);
         }
     }
     let me = active().serial;
