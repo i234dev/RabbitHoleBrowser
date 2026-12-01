@@ -1104,7 +1104,8 @@ impl HostEnv for EngineEnv<'_> {
             return None;
         }
         let engine = self.engine;
-        let binding = engine.frames.borrow_mut().observe_frame_document(id, self.frame_proxy_access_origin())?;
+        let origin = self.frame_proxy_access_origin();
+        let binding = engine.frames.borrow_mut().observe_frame_document(id, origin)?;
         if binding.awaiting_document() {
             if let Some(page) = self.scriptable_frame_page(id) {
                 engine.publish_frame_proxy_document(page);
