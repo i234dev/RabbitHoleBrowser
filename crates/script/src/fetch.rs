@@ -2204,10 +2204,82 @@ fn make_form_data_fields(realm: &mut Realm, fields: Vec<(String, FormValue)>) ->
     realm.set_host_data(o, Box::new(FormDataData { fields }));
     realm.set_class_name(o, "FormData");
     if has_file {
+        let _root = realm.root_object(o);
         fd_file_roots(realm, o);
         fd_refresh_roots(realm, o);
     }
     o
+}
+
+/// Snapshot a FormData entry list while preserving its immutable File objects.
+fn snapshot_form_value(realm: &mut Realm, value: Value) -> JsResult<Value> {
+    if value.is_nullish() {
+        return Ok(Value::Null);
+    }
+    if let Some(id) = value.as_object() {
+        if let Some(data) = realm.host_data::<FormDataData>(id) {
+            let fields = data.fields.clone();
+            return Ok(Value::Object(make_form_data_fields(realm, fields)));
+        }
+        if realm.host_data::<BlobData>(id).is_some_and(|blob| blob.file.is_some()) {
+            return Ok(value);
+        }
+    }
+    Ok(Value::str(&realm.to_rust_string(value)?))
+}
+
+pub(crate) fn set_form_submission_value(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(object) = host_obj(realm, &arg(args, 0)) else {
+        return realm.type_error("Illegal invocation");
+    };
+    if !crate::shadow::instance_is_form_associated(realm, object) {
+        return Err(crate::misc::dom_exception(realm, "NotSupportedError",
+            "The target element is not a form-associated custom element."));
+    }
+    let value = snapshot_form_value(realm, arg(args, 1))?;
+    let _value_root = realm.root(value.clone());
+    let state = arg(args, 2);
+    let state = if state.is_undefined() { value.clone() } else { snapshot_form_value(realm, state)? };
+
+    // An adopted element keeps its wrapper. This edge traces the snapshot and
+    // its File objects in that wrapper's agent for as long as it is needed.
+    let key = crate::agent::table(realm).and_then(|table| table.form_submission_value_key);
+    if value.is_nullish() && key.is_none() {
+        return Ok(state);
+    }
+    let key = key.unwrap_or_else(|| {
+        let key = realm.new_private_symbol(rabbithole_js::JsStr::new("CustomElement.submissionValue"));
+        crate::agent::table_mut(realm).expect("script agent").form_submission_value_key = Some(key);
+        key
+    });
+    realm.define_property(object, key, value, 0);
+    Ok(state)
+}
+
+fn custom_form_value(realm: &mut Realm, element: NodeRef, key: rabbithole_js::SymbolId) -> Option<Value> {
+    let wrapper = wrap(realm, element);
+    let object = host_obj(realm, &wrapper)?;
+    realm.get_own_property(object, &PropertyKey::Symbol(key)).map(|property| property.value)
+        .filter(|value| !value.is_nullish())
+}
+
+pub(crate) fn has_custom_form_entries(realm: &mut Realm, form: NodeRef) -> bool {
+    let Some(key) = crate::agent::table(realm).and_then(|table| table.form_submission_value_key) else {
+        return false;
+    };
+    let controls: Vec<_> = with_doc(form.doc, |doc| {
+        crate::misc::form_entry_controls(doc, form.node, true)
+            .filter(|&node| crate::misc::custom_form_control(doc, node))
+            .map(|node| (node, doc.attr(node, "name").is_some_and(|name| !name.is_empty())))
+            .collect()
+    });
+    controls.into_iter().any(|(node, named)| {
+        let Some(value) = custom_form_value(realm, NodeRef { doc: form.doc, node }, key) else { return false };
+        match value.as_object().and_then(|id| realm.host_data::<FormDataData>(id)) {
+            Some(data) => !data.fields.is_empty(),
+            None => named,
+        }
+    })
 }
 
 fn form_data_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -2225,14 +2297,7 @@ fn form_data_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     // The listener's changes apply to the constructor result, which has its
     // own entry list. The event's FormData can be retained by script.
     let fields = realm.host_data::<FormDataData>(data).unwrap().fields.clone();
-    let result = make_form_data(realm, Vec::new());
-    let _result_root = realm.root_object(result);
-    if fields.iter().any(|(_, value)| matches!(value, FormValue::File(_))) {
-        fd_file_roots(realm, result);
-    }
-    realm.host_data_mut::<FormDataData>(result).unwrap().fields = fields;
-    fd_refresh_roots(realm, result);
-    Ok(Value::Object(result))
+    Ok(Value::Object(make_form_data_fields(realm, fields)))
 }
 
 fn construct_form_data(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>, encoding: &str) -> JsResult<ObjectId> {
@@ -2240,26 +2305,47 @@ fn construct_form_data(realm: &mut Realm, form: NodeRef, submitter: Option<NodeI
     if !host.borrow_mut().constructing_form_data.insert(form) {
         return Err(crate::misc::dom_exception(realm, "InvalidStateError", "The form is already constructing its entry list."));
     }
-    let fields = with_doc(form.doc, |doc| crate::misc::forms_data_set(doc, form.node, submitter, encoding));
-    let data = make_form_data(realm, Vec::new());
-    let _data_root = realm.root_object(data);
-    for (name, entry) in fields {
+    use crate::misc::FormEntry;
+    use crate::FormSubmissionValue::{File, Text};
+
+    let key = crate::agent::table(realm).and_then(|table| table.form_submission_value_key);
+    let entries = with_doc(form.doc, |doc| crate::misc::forms_data_set(doc, form.node, submitter, encoding, key.is_some()));
+    let mut fields = Vec::new();
+    let mut file_roots = Vec::new();
+    for (name, entry) in entries {
         let value = match entry {
-            crate::FormSubmissionValue::Text(text) => FormValue::Text(text),
-            crate::FormSubmissionValue::File { filename, mime, bytes } => {
+            FormEntry::Native(Text(text)) => FormValue::Text(text),
+            FormEntry::Native(File { filename, mime, bytes }) => {
                 let info = FileInfo { name: filename, last_modified: rabbithole_js::builtins::date::now_ms() as i64 };
                 let file = make_blob_object(realm, BlobData { bytes, mime, file: Some(info) }, proto("File"));
                 let id = file.as_object().unwrap();
-                let _file_root = realm.root_object(id);
-                fd_file_roots(realm, data);
-                let fields = &mut realm.host_data_mut::<FormDataData>(data).unwrap().fields;
-                fields.push((name, FormValue::File(id)));
-                fd_refresh_roots(realm, data);
-                continue;
+                file_roots.push(realm.root_object(id));
+                FormValue::File(id)
+            }
+            FormEntry::Custom(node) => {
+                let element = NodeRef { doc: form.doc, node };
+                let Some(value) = key.and_then(|key| custom_form_value(realm, element, key)) else { continue };
+                match value.v() {
+                    V::Object(id) => {
+                        if let Some(data) = realm.host_data::<FormDataData>(id) {
+                            fields.extend(data.fields.iter().cloned());
+                            file_roots.push(realm.root_object(id));
+                            continue;
+                        }
+                        if name.is_empty() { continue; }
+                        file_roots.push(realm.root_object(id));
+                        FormValue::File(id)
+                    }
+                    V::String(text) if !name.is_empty() => FormValue::Text(text.to_rust_string()),
+                    _ => continue,
+                }
             }
         };
-        realm.host_data_mut::<FormDataData>(data).unwrap().fields.push((name, value));
+        fields.push((name, value));
     }
+    let data = make_form_data_fields(realm, fields);
+    let _data_root = realm.root_object(data);
+    drop(file_roots);
     let event = crate::events::create_event(realm, "FormDataEvent", "formdata", &crate::EventInit::simple(true, false), true);
     let _event_root = realm.root_object(event);
     realm.define_property(event, "formData", Value::Object(data), ACC);

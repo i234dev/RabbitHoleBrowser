@@ -2513,7 +2513,9 @@ pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitt
     }
     let document = with_doc(form.doc, |doc| doc.is_connected(form.node).then(|| doc.weak_identity()));
     let Some(document) = document else { return };
-    let entries = if any_listener_on_path(realm, TargetKey::Node(form), "formdata") {
+    let entries = if any_listener_on_path(realm, TargetKey::Node(form), "formdata")
+        || crate::fetch::has_custom_form_entries(realm, form)
+    {
         let Ok(entries) = crate::fetch::submission_entries(realm, form, submitter) else { return };
         Some(entries)
     } else {

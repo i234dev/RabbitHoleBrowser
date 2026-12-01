@@ -112,6 +112,7 @@ pub(crate) struct AgentTable {
     // The heap's symbol table lasts as long as the agent.
     custom_element_definition_key: Option<SymbolId>,
     custom_element_registry_key: Option<SymbolId>,
+    pub(crate) form_submission_value_key: Option<SymbolId>,
     template_fragment_document: Option<SymbolId>,
 }
 

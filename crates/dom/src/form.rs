@@ -162,6 +162,14 @@ impl Document {
     /// Built-in listed controls of the form in tree order, including controls
     /// outside the form explicitly associated by ID.
     pub fn form_controls(&self, form: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.form_controls_with(form, |_| false)
+    }
+
+    /// The matching controls also include caller-supplied custom controls.
+    pub fn form_controls_with<'a>(
+        &'a self, form: NodeId, custom_control: impl Fn(NodeId) -> bool + Copy + 'a,
+    ) -> impl Iterator<Item = NodeId> + 'a {
+        let listed = move |node| self.is_listed_form_control(node) || custom_control(node);
         let root = self.tree_root(form);
         let connected = self.is_connected(form);
         let referenced = connected && self.shadow_host(root).is_some_and(|host| self.follow_shadow_reference(host) == Some(form));
@@ -169,14 +177,14 @@ impl Document {
             .filter(|id| connected && self.first_id_match(root, id) == Some(form));
         let start = if explicit.is_some() { root } else { form };
         let in_tree = (!referenced).then(|| self.descendants(start)).into_iter().flatten().filter(move |&node| {
-            self.is_listed_form_control(node)
+            listed(node)
                 && match self.form_attribute(node, "form").filter(|_| connected) {
                     Some(id) => explicit == Some(id),
                     None => self.nearest_form_ancestor(node) == Some(form),
                 }
         });
         let cross_tree = referenced.then(|| self.shadow_including_descendants(Self::ROOT)).into_iter().flatten()
-            .filter(move |&node| self.is_listed_form_control(node) && self.form_owner(node) == Some(form));
+            .filter(move |&node| listed(node) && self.form_owner(node) == Some(form));
         in_tree.chain(cross_tree)
     }
 }

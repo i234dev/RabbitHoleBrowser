@@ -160,7 +160,11 @@ pub enum MultipartValue<'a> {
     File { filename: &'a str, mime: &'a str, bytes: &'a [u8] },
 }
 
-fn form_line_endings(value: &str) -> String {
+/// Normalize line breaks for HTML form submission.
+pub fn form_line_endings(value: &str) -> String {
+    if !value.contains(['\r', '\n']) {
+        return value.to_owned();
+    }
     value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
 }
 

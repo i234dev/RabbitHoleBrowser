@@ -226,6 +226,7 @@ pub(crate) fn submit_request_with_entries(
     files: &dyn Fn(NodeId) -> Vec<ChosenFile>,
     entries: Option<&[(String, rabbithole_script::FormSubmissionValue)]>,
 ) -> Option<Request> {
+    use rabbithole_net::fetch::form_line_endings;
     use rabbithole_script::FormSubmissionValue;
     let doc = &page.doc;
     if !doc.is_connected(form) || doc.submission_uses_dialog(form, submitter) {
@@ -247,7 +248,7 @@ pub(crate) fn submit_request_with_entries(
                 FormSubmissionValue::Text(text) => text,
                 FormSubmissionValue::File { filename, .. } => filename,
             };
-            (name.clone(), value.clone())
+            (form_line_endings(name), form_line_endings(value))
         }).collect();
         (fields, Vec::new())
     } else {
