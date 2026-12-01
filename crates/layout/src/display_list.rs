@@ -1298,7 +1298,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// (wrappers already pushed).
     fn paint_stacking_context_inner(&mut self, root: &'t LayoutBox) {
         let (inner, escaped) = self.split_clips.take().unwrap_or_default();
-        let escapes_root = !(root.is_positioned() || root.transform_matrix().is_some());
+        let escapes_root = !Self::contains_absolute_descendants(root);
 
         // Collect deferred descendants. The root's own overflow clip
         // applies to them, except to absolutely positioned ones whose
@@ -1307,7 +1307,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let mut order = 0usize;
         let (flow_clips, abs_clips) = if root.clips_painted_contents() && !std::ptr::eq(root, self.root) {
             let pr = self.overflow_clip_rect(root);
-            let abs = if root.clips_collapsed_table_cell() || root.is_positioned() || root.transform_matrix().is_some() {
+            let abs = if root.clips_collapsed_table_cell() || !escapes_root {
                 vec![pr]
             } else {
                 Vec::new()
@@ -1409,10 +1409,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Has `b` absolutely positioned descendants whose containing block is
     /// outside it?
     fn has_escaping_abs(b: &LayoutBox) -> bool {
-        if b.is_positioned() || b.transform_matrix().is_some() || !b.style.filters.is_empty() {
+        if Self::contains_absolute_descendants(b) {
             return false;
         }
         b.children.iter().any(|c| (c.flow == Flow::Absolute && !c.fixed) || (c.flow != Flow::Absolute && Self::has_escaping_abs(c)))
+    }
+
+    fn contains_absolute_descendants(b: &LayoutBox) -> bool {
+        b.is_positioned() || b.style.establishes_fixed_containing_block() || b.transform_matrix().is_some()
     }
 
     /// Push `clips` (with their hit scopes) for `f`.

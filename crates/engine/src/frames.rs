@@ -1481,10 +1481,10 @@ impl Engine {
             if self.sync_selection(p) {
                 changed = true;
             }
-            if changed {
-                c.dirty = true;
-                any = true;
-            }
+            c.dirty |= changed;
+            // A foreign native may already have updated the frame's scroll
+            // or layout. Its cached image still needs to be repainted.
+            any |= c.dirty && !c.script_only;
             if let Some(refresh) = c.take_mutated_meta_refresh(self.scripting) {
                 let node = c.node;
                 if !page.doc.pending_iframe_src.contains(&node) && !page.doc.pending_srcdoc.contains(&node) {

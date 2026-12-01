@@ -9,6 +9,7 @@
   const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
   const g = globalThis;
   if (typeof g.Observable === 'function') return;
+  const fullyActive = g.__rhNative.fullyActive;
   const S = Symbol('rhObservable');
   const reportException = (e) => {
     try {
@@ -28,25 +29,27 @@
     next(value) {
       const s = state(this, 'next');
       if (arguments.length < 1) throw new TypeError("Failed to execute 'next' on 'Subscriber': 1 argument required, but only 0 present.");
-      if (!s.active) return;
+      if (!s.active || !fullyActive()) return;
       s.observer.next(value);
     }
     error(error) {
       const s = state(this, 'error');
       if (arguments.length < 1) throw new TypeError("Failed to execute 'error' on 'Subscriber': 1 argument required, but only 0 present.");
+      if (!fullyActive()) return;
       if (!s.active) { reportException(error); return; }
       closeSubscription(this, error);
       s.observer.error(error);
     }
     complete() {
       const s = state(this, 'complete');
-      if (!s.active) return;
+      if (!s.active || !fullyActive()) return;
       closeSubscription(this, undefined);
       s.observer.complete();
     }
     addTeardown(teardown) {
       const s = state(this, 'addTeardown');
       if (typeof teardown !== 'function') throw new TypeError("Failed to execute 'addTeardown' on 'Subscriber': parameter 1 is not of type 'Function'.");
+      if (!fullyActive()) return;
       if (s.active) s.teardowns.push(teardown);
       else { try { teardown.call(undefined); } catch (e) { reportException(e); } }
     }
