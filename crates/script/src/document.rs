@@ -307,6 +307,10 @@ fn d_create_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     if !valid_element_local_name(&tag) {
         return Err(crate::misc::dom_exception(realm, "InvalidCharacterError", &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{tag}') is not a valid name.")));
     }
+    crate::agent::around_foreign_native(realm, &mut |realm| create_element_in_document(realm, d, &tag, args))
+}
+
+fn create_element_in_document(realm: &mut Realm, d: u32, tag: &str, args: &[Value]) -> JsResult<Value> {
     // XML documents keep the name as given (null namespace, or HTML for
     // application/xhtml+xml documents).
     let xml = with_doc(d, |doc| (!doc.is_html).then(|| doc.content_type == "application/xhtml+xml"));
@@ -314,7 +318,7 @@ fn d_create_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
         let ns = if xhtml { Namespace::Html } else { Namespace::None };
         let registry = crate::shadow::registry_creation_option(realm, d, &arg(args, 1), false)?;
         let node = with_doc(d, |doc| {
-            let node = doc.create_element_ns(ns, None, &tag, vec![]);
+            let node = doc.create_element_ns(ns, None, tag, vec![]);
             doc.set_custom_element_registry(node, registry);
             node
         });
