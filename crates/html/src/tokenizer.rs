@@ -209,6 +209,10 @@ fn restartable(s: State) -> bool {
 /// belongs to it).
 fn preprocess(input: &str, out: &mut Vec<char>) -> bool {
     out.reserve(input.len());
+    if !input.as_bytes().contains(&b'\r') {
+        out.extend(input.chars());
+        return false;
+    }
     let mut it = input.chars().peekable();
     let mut trailing_cr = false;
     while let Some(c) = it.next() {

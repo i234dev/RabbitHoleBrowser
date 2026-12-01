@@ -387,7 +387,14 @@ impl JsStr {
     }
     /// Lossy conversion (lone surrogates become U+FFFD).
     pub fn to_rust_string(&self) -> String {
-        String::from_utf16_lossy(self.as_units())
+        let units = self.as_units();
+        if units.iter().all(|&unit| unit <= 0x7f) {
+            let bytes = units.iter().map(|&unit| unit as u8).collect();
+            // SAFETY: every byte was checked to be ASCII.
+            unsafe { String::from_utf8_unchecked(bytes) }
+        } else {
+            String::from_utf16_lossy(units)
+        }
     }
     pub fn concat(&self, other: &JsStr) -> JsStr {
         if other.is_empty() {
