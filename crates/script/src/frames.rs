@@ -21,6 +21,7 @@ pub struct FrameProxyDocument {
     document: RefCell<FrameProxyDocumentState>,
     attached: Cell<bool>,
     live_proxy_roots: RefCell<Vec<Weak<RefCell<Option<Root>>>>>,
+    shared_observers: RefCell<Vec<Weak<SharedProxyDocumentObserver>>>,
 }
 
 #[derive(Debug)]
@@ -28,6 +29,54 @@ enum FrameProxyDocumentState {
     AwaitingDocument,
     Inaccessible,
     Committed(crate::FrameDocument),
+    Shared { identity: rabbithole_dom::DocumentWeak, serial: Option<u64> },
+}
+
+struct FrameProxyDocumentToken {
+    binding: Rc<FrameProxyDocument>,
+    shared: Option<Rc<SharedProxyDocumentObserver>>,
+}
+
+/// Updates the JS edge owned by an observing proxy's private token.
+/// The frame's binding keeps this observer weak, and the observer keeps
+/// its agent weak. Only the reachable proxy retains the document.
+struct SharedProxyDocumentObserver {
+    agent: Weak<crate::agent::AgentCell>,
+    token: ObjectId,
+    slot: PropertyKey,
+    realm_slot: PropertyKey,
+}
+
+#[derive(Clone, Copy)]
+struct SharedDocumentObjects {
+    document: ObjectId,
+    realm_anchor: ObjectId,
+}
+
+impl SharedProxyDocumentObserver {
+    fn update(&self, document: Option<(*const Realm, SharedDocumentObjects)>) {
+        let Some(agent) = self.agent.upgrade().map(crate::agent::Agent) else { return };
+        let agent_ptr = agent.realm_ptr();
+        let realm = agent.realm_mut();
+        if realm.heap.try_get(self.token).is_none() {
+            return;
+        }
+        let Some(token) = realm.host_data::<FrameProxyDocumentToken>(self.token) else { return };
+        if !token.shared.as_ref().is_some_and(|observer| std::ptr::eq(observer.as_ref(), self)) {
+            return;
+        }
+        self.store(realm, document.filter(|(owner, _)| *owner == agent_ptr).map(|(_, objects)| objects));
+    }
+
+    fn store(&self, realm: &mut Realm, objects: Option<SharedDocumentObjects>) {
+        let (document, anchor) = objects.map_or((Value::Null, Value::Null), |objects| {
+            (Value::Object(objects.document), Value::Object(objects.realm_anchor))
+        });
+        realm.define_property(self.token, self.slot.clone(), document, 0);
+        // A retained document can have a user-modified prototype. An
+        // intrinsic native keeps its weak realm alive independently.
+        realm.define_property(self.token, self.realm_slot.clone(), anchor, 0);
+    }
 }
 
 impl FrameProxyDocument {
@@ -38,6 +87,7 @@ impl FrameProxyDocument {
             document: RefCell::new(FrameProxyDocumentState::AwaitingDocument),
             attached: Cell::new(true),
             live_proxy_roots: RefCell::new(Vec::new()),
+            shared_observers: RefCell::new(Vec::new()),
         }
     }
 
@@ -54,6 +104,46 @@ impl FrameProxyDocument {
             Some(document) => FrameProxyDocumentState::Committed(document),
             None => FrameProxyDocumentState::Inaccessible,
         };
+    }
+
+    /// Publish the new arena before parser scripts can run. Its JS realm
+    /// can be installed later, when the engine creates the document host.
+    pub fn commit_shared(&self, identity: Option<rabbithole_dom::DocumentWeak>) {
+        *self.document.borrow_mut() = match identity {
+            Some(identity) => FrameProxyDocumentState::Shared { identity, serial: None },
+            None => FrameProxyDocumentState::Inaccessible,
+        };
+        self.update_shared_observers(None);
+    }
+
+    pub fn bind_shared_document(&self, identity: &rabbithole_dom::DocumentWeak, serial: u64, agent: &crate::Agent) {
+        let Some(object) = shared_document_object(agent.realm_mut(), serial, false) else { return };
+        {
+            let mut document = self.document.borrow_mut();
+            let FrameProxyDocumentState::Shared { identity: committed, serial: owner } = &mut *document else {
+                return;
+            };
+            if *committed != *identity {
+                return;
+            }
+            *owner = Some(serial);
+        }
+        self.update_shared_observers(Some((agent.realm_ptr(), object)));
+    }
+
+    fn update_shared_observers(&self, document: Option<(*const Realm, SharedDocumentObjects)>) {
+        self.shared_observers.borrow_mut().retain(|observer| {
+            let Some(observer) = observer.upgrade() else { return false };
+            observer.update(document);
+            true
+        });
+    }
+
+    fn shared_serial(&self) -> Option<u64> {
+        match &*self.document.borrow() {
+            FrameProxyDocumentState::Shared { serial, .. } => *serial,
+            _ => None,
+        }
     }
 
     pub fn detach(&self) {
@@ -156,7 +246,9 @@ fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId, bi
         (st.frame_proxies.get_or_insert_with(Default::default).clone(), key)
     };
     cache_bridge_object(realm, &cache, key, id, proxy, target);
-    if let Some(binding) = binding.as_object().and_then(|object| realm.host_data::<Rc<FrameProxyDocument>>(object)).cloned() {
+    if let Some(binding) = binding.as_object().and_then(|object| realm.host_data::<FrameProxyDocumentToken>(object))
+        .filter(|binding| binding.shared.is_none()).map(|binding| binding.binding.clone())
+    {
         let root = binding.keep_proxy_live(realm.root_object(proxy));
         if let Some(entry) = cache.borrow_mut().get_mut(&id) {
             entry.live_root = root;
@@ -255,17 +347,68 @@ fn proxy_document_value(realm: &mut Realm, id: u64, binding: &Value) -> Value {
     if !live.is_null() || with_env(|env| env.frame_exists(id)) {
         return live;
     }
-    let Some(binding) = binding.as_object().and_then(|object| realm.host_data::<Rc<FrameProxyDocument>>(object)) else {
+    let Some(token) = binding.as_object().and_then(|object| realm.host_data::<FrameProxyDocumentToken>(object)) else {
         return Value::Null;
     };
     let Some(origin) = with_env(|env| env.frame_proxy_access_origin()) else {
         return Value::Null;
     };
-    let Some(document) = binding.retired_document(id, &origin) else { return Value::Null };
+    if token.binding.attached.get() || token.binding.frame != id || !token.binding.observes(&origin) {
+        return Value::Null;
+    }
+    if let Some(observer) = token.shared.as_ref() {
+        let Some(serial) = token.binding.shared_serial() else { return Value::Null };
+        let Some(document) = shared_document_object(realm, serial, true) else { return Value::Null };
+        return realm.get_own_property(observer.token, &observer.slot)
+            .filter(|property| property.value.as_object() == Some(document.document))
+            .map_or(Value::Null, |property| property.value.clone());
+    }
+    let Some(document) = token.binding.retired_document(id, &origin) else { return Value::Null };
     crate::host::wrap(realm, crate::host::NodeRef {
         doc: document.local_doc(),
         node: rabbithole_dom::Document::ROOT,
     })
+}
+
+fn shared_document_object(realm: &Realm, serial: u64, retired: bool) -> Option<SharedDocumentObjects> {
+    let owner = crate::agent::entry_index(realm, serial)?;
+    let entry = crate::agent::table(realm)?.entries.get(owner as usize)?.as_ref()?;
+    if retired && (entry.attached || entry.retired.is_none()) {
+        return None;
+    }
+    let document = entry.state.try_borrow().ok()?.document_obj;
+    Some(SharedDocumentObjects { document, realm_anchor: realm.realm_intrinsics(owner).function_proto })
+}
+
+fn frame_proxy_realm_slot(realm: &mut Realm) -> Option<PropertyKey> {
+    if let Some(slot) = crate::agent::table(realm)?.frame_proxy_realm_slot {
+        return Some(PropertyKey::Symbol(slot));
+    }
+    let slot = realm.new_private_symbol(rabbithole_js::JsStr::new("WindowProxy.documentRealm"));
+    crate::agent::table_mut(realm)?.frame_proxy_realm_slot = Some(slot);
+    Some(PropertyKey::Symbol(slot))
+}
+
+fn watch_proxy_document(realm: &mut Realm, frame: u64) -> Value {
+    let Some(binding) = with_env(|env| env.frame_proxy_document(frame)) else { return Value::Null };
+    let object = realm.new_object();
+    let _root = realm.root_object(object);
+    let shared = if with_env(|env| env.shared_frame_agents()) {
+        let owner = crate::agent::table(realm).map(|table| table.agent.clone()).unwrap_or_default();
+        let slot = PropertyKey::Symbol(state().borrow().frame_proxy_lifetime);
+        let Some(realm_slot) = frame_proxy_realm_slot(realm) else { return Value::Null };
+        let observer = Rc::new(SharedProxyDocumentObserver { agent: owner, token: object, slot, realm_slot });
+        let document = binding.shared_serial().and_then(|serial| shared_document_object(realm, serial, false));
+        observer.store(realm, document);
+        let mut observers = binding.shared_observers.borrow_mut();
+        observers.retain(|observer| observer.strong_count() != 0);
+        observers.push(Rc::downgrade(&observer));
+        Some(observer)
+    } else {
+        None
+    };
+    realm.set_host_data(object, Box::new(FrameProxyDocumentToken { binding, shared }));
+    Value::Object(object)
 }
 
 /// WindowProxy of the frame with engine id `id` (the global for this
@@ -507,15 +650,7 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "closed" => Value::Bool(!with_env(|env| env.frame_exists(id))),
         "href" => Value::str(&with_env(|env| env.frame_url(id)).unwrap_or_default()),
         "document" => frame_document_value(realm, id),
-        "watchProxyDocument" => {
-            if let Some(binding) = with_env(|env| env.frame_proxy_document(id)) {
-                let object = realm.new_object();
-                realm.set_host_data(object, Box::new(binding));
-                Value::Object(object)
-            } else {
-                Value::Null
-            }
-        }
+        "watchProxyDocument" => watch_proxy_document(realm, id),
         "proxyDocument" => proxy_document_value(realm, id, &arg(args, 2)),
         "frameElement" => match call_frame(id, crate::FrameCall::FrameElement) {
             Some(reply @ crate::FrameReply::FrameElement { .. }) => reply_value(realm, id, Some(reply))?,

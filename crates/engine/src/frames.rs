@@ -745,26 +745,56 @@ impl Page {
 }
 
 impl Engine {
-    pub(crate) fn publish_frame_proxy_document(&self, page: &mut Page) {
-        let bindings: Vec<_> = {
-            let registry = self.frames.borrow();
-            let Some(entry) = registry.entries.get(&page.frame_id) else { return };
+    fn frame_proxy_documents(&self, frame: u64) -> Vec<Rc<rabbithole_script::FrameProxyDocument>> {
+        self.frames.borrow().entries.get(&frame).map_or_else(Vec::new, |entry| {
             entry.proxy_documents.values().filter_map(Weak::upgrade).collect()
-        };
+        })
+    }
+
+    fn publish_frame_proxy_document(&self, page: &mut Page) -> bool {
+        let bindings = self.frame_proxy_documents(page.frame_id);
+        if bindings.is_empty() {
+            return false;
+        }
+        let origin = frame_access_origin(page, true);
+        let mut observed = false;
+        for binding in bindings {
+            if origin.as_deref().is_some_and(|origin| binding.observes(origin)) {
+                self.initialize_frame_proxy_document(page, &binding);
+                observed = true;
+            } else if self.shared_frame_agents {
+                binding.commit_shared(None);
+            } else {
+                binding.commit(None);
+            }
+        }
+        observed
+    }
+
+    pub(crate) fn initialize_frame_proxy_document(&self, page: &mut Page, binding: &rabbithole_script::FrameProxyDocument) {
+        if self.shared_frame_agents {
+            let identity = page.doc.live_point_identity();
+            binding.commit_shared(Some(identity.clone()));
+            if let (Some(serial), Some(agent)) = (page.script.realm_serial, page.script.agent.as_ref()) {
+                binding.bind_shared_document(&identity, serial, agent);
+            }
+        } else {
+            binding.commit(page.bridged_frame_document());
+        }
+    }
+
+    pub(crate) fn bind_shared_frame_proxy_documents(&self, page: &mut Page) {
+        if !self.shared_frame_agents {
+            return;
+        }
+        let bindings = self.frame_proxy_documents(page.frame_id);
         if bindings.is_empty() {
             return;
         }
-        let origin = frame_access_origin(page, true);
-        let eligible = |binding: &rabbithole_script::FrameProxyDocument| {
-            origin.as_deref().is_some_and(|origin| binding.observes(origin))
-        };
-        let document = if bindings.iter().any(|binding| eligible(binding)) {
-            page.bridged_frame_document()
-        } else {
-            None
-        };
+        let (Some(serial), Some(agent)) = (page.script.realm_serial, page.script.agent.as_ref()) else { return };
+        let identity = page.doc.live_point_identity();
         for binding in bindings {
-            binding.commit(if eligible(&binding) { document.clone() } else { None });
+            binding.bind_shared_document(&identity, serial, agent);
         }
     }
 
@@ -1856,7 +1886,7 @@ impl Engine {
                 entry.url = child.url.to_string();
             }
         }
-        self.publish_frame_proxy_document(&mut child);
+        let observed_document = self.publish_frame_proxy_document(&mut child);
         {
             let _ancestor = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);
@@ -1864,6 +1894,11 @@ impl Engine {
                 self.bind_service_worker_navigation_client(&mut child, client);
             }
             self.finish_page_load(&mut child);
+            if observed_document && self.shared_frame_agents && self.scripting && self.frame_page_is_active(&child) {
+                // A scriptless document still needs the realm that an
+                // already exposed WindowProxy will retain after removal.
+                self.ensure_script_host(&mut child);
+            }
         }
         let nav = child.script.pending_navigation.take();
         // Scripts can remove this container, or install a newer Page.

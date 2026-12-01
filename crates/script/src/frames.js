@@ -194,7 +194,7 @@
     if (id === SELF) return globalThis;
     let p = info(id, 'cachedProxy', 0);
     if (p) return p;
-    const documentBinding = shareWindows ? null : info(id, 'watchProxyDocument', 0);
+    const documentBinding = info(id, 'watchProxyDocument', 0);
     // Keep the proxy stable as the active document changes. The currently
     // shared window is available only while its origin is accessible.
     let lastShared = shareWindows ? info(id, 'shared', 0) || undefined : undefined;
