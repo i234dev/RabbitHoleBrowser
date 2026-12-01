@@ -1361,7 +1361,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             let vp = Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height);
             self.list.fixed_bounds.push(d.b.subtree_bounds());
             self.next3d = d.p3d;
-            self.paint_stacking_context(d.b, vp);
+            self.paint_fixed_context(d.b, vp);
             self.list.push(DisplayItem::PopFixed);
             self.scope = saved;
             return;
@@ -1398,6 +1398,15 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.list.push(DisplayItem::PopClip);
         }
         self.scope = saved;
+    }
+
+    fn paint_fixed_context(&mut self, root: &'t LayoutBox, viewport: Rect) {
+        // The fixed subtree and its sticky descendants are both in
+        // viewport coordinates. Page scroll cannot patch their offsets.
+        let saved_port = (self.sticky_scrollport, self.nested_port);
+        (self.sticky_scrollport, self.nested_port) = (viewport, true);
+        self.paint_stacking_context(root, viewport);
+        (self.sticky_scrollport, self.nested_port) = saved_port;
     }
 
     /// Does `b` paint as one composited group of its own (where clips
@@ -1457,7 +1466,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if backdrop_hit { self.record_hit(vp, Some(node)); }
         self.list.fixed_bounds.push(vp);
         if b.fixed && b.flow == Flow::Absolute {
-            self.paint_stacking_context(b, vp);
+            self.paint_fixed_context(b, vp);
         } else {
             // Not fixed (author styles): painted where it is, still on top.
             self.list.push(DisplayItem::PopFixed);
