@@ -1212,8 +1212,9 @@
     // decode(): settles with the element's load / error.
     method(g.HTMLImageElement, 'decode', function decode() {
       const img = this;
+      const DecodeException = N.incumbentWindow().DOMException;
       return new Promise((resolve, reject) => {
-        const encodingError = () => reject(domError('The source image cannot be decoded.', 'EncodingError'));
+        const encodingError = () => reject(new DecodeException('The source image cannot be decoded.', 'EncodingError'));
         // Image requests can change or lose their document during this task.
         queueMicrotask(() => {
           if (!img.ownerDocument.defaultView) { encodingError(); return; }
