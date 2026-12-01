@@ -817,25 +817,28 @@ fn iframe_reinsertion_restarts_only_the_removed_context() {
             <section id=second></section><iframe id=sibling></iframe>
         "#);
         let result = eval(&engine, &mut page, r#"
-            var oldWindow = child.contentWindow, oldDocument = child.contentDocument;
+            const iframe = document.getElementById('child');
+            const frameOwner = document.getElementById('owner');
+            var oldWindow = iframe.contentWindow, oldDocument = iframe.contentDocument;
             var oldNode = oldDocument.getElementById('original'), siblingWindow = sibling.contentWindow;
-            second.moveBefore(owner, null);
-            const preserved = oldWindow === child.contentWindow && oldDocument === child.contentDocument;
-            owner.remove();
-            const removed = child.contentWindow === null && child.contentDocument === null && window.length === 1;
-            child.srcdoc = '<p id=fresh>new</p>';
+            second.moveBefore(frameOwner, null);
+            const preserved = oldWindow === iframe.contentWindow && oldDocument === iframe.contentDocument;
+            frameOwner.remove();
+            const removed = iframe.contentWindow === null && iframe.contentDocument === null && window.length === 1;
+            iframe.srcdoc = '<p id=fresh>new</p>';
             var loads = 0;
-            child.onload = () => loads++;
-            first.appendChild(owner);
-            var newWindow = child.contentWindow;
-            [preserved, removed, newWindow !== oldWindow, child.contentDocument !== oldDocument,
+            iframe.onload = () => loads++;
+            first.appendChild(frameOwner);
+            var newWindow = iframe.contentWindow;
+            [preserved, removed, newWindow !== oldWindow, iframe.contentDocument !== oldDocument,
              oldDocument.getElementById('original') === oldNode && oldNode.isConnected,
              oldDocument.defaultView === null, oldWindow.closed, sibling.contentWindow === siblingWindow].join();
         "#);
         assert_eq!(result, "true,true,true,true,true,true,true,true", "shared={shared}");
         settle(&engine, &mut page);
         assert_eq!(eval(&engine, &mut page, r#"
-            [child.contentWindow === newWindow, child.contentDocument.getElementById('fresh').textContent,
+            const current = document.getElementById('child');
+            [current.contentWindow === newWindow, current.contentDocument.getElementById('fresh').textContent,
              oldNode.textContent, loads, window.length].join();
         "#), "true,new,old,1,2", "shared={shared}");
     }
@@ -855,10 +858,11 @@ fn a_pointer_callback_can_reinsert_its_own_frame() {
             <script>
                 var previousWindow, reinserted = false;
                 function reinsert() {{
-                    previousWindow = child.contentWindow;
-                    child.remove();
-                    document.body.appendChild(child);
-                    reinserted = child.contentWindow !== previousWindow;
+                    const iframe = document.getElementById('child');
+                    previousWindow = iframe.contentWindow;
+                    iframe.remove();
+                    document.body.appendChild(iframe);
+                    reinserted = iframe.contentWindow !== previousWindow;
                 }}
             </script>
         "#));
