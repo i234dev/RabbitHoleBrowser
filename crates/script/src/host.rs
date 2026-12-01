@@ -385,6 +385,10 @@ impl FrameDocument {
     pub(crate) fn retired(&self) -> Option<AuxiliaryDocument> {
         self.0.retired.borrow().clone()
     }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.0.retired.borrow().is_some()
+    }
 }
 
 pub(crate) fn is_bridged_doc(doc: u32) -> bool {

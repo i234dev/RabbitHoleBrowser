@@ -12,6 +12,46 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
+/// The last committed document of an observed browsing context. The
+/// observing WindowProxy owns this binding; the frame tree only updates it.
+#[derive(Debug)]
+pub struct FrameProxyDocument {
+    frame: u64,
+    document: RefCell<FrameProxyDocumentState>,
+}
+
+#[derive(Debug)]
+enum FrameProxyDocumentState {
+    AwaitingDocument,
+    Inaccessible,
+    Committed { origin: String, document: crate::FrameDocument },
+}
+
+impl FrameProxyDocument {
+    pub fn new(frame: u64) -> Self {
+        Self { frame, document: RefCell::new(FrameProxyDocumentState::AwaitingDocument) }
+    }
+
+    pub fn awaiting_document(&self) -> bool {
+        matches!(*self.document.borrow(), FrameProxyDocumentState::AwaitingDocument)
+    }
+
+    pub fn commit(&self, document: Option<(String, crate::FrameDocument)>) {
+        *self.document.borrow_mut() = match document {
+            Some((origin, document)) => FrameProxyDocumentState::Committed { origin, document },
+            None => FrameProxyDocumentState::Inaccessible,
+        };
+    }
+
+    fn retired_document(&self, frame: u64, origin: &str) -> Option<crate::FrameDocument> {
+        let binding = self.document.borrow();
+        let FrameProxyDocumentState::Committed { origin: committed_origin, document } = &*binding else {
+            return None;
+        };
+        (self.frame == frame && committed_origin == origin && document.is_retired()).then(|| document.clone())
+    }
+}
+
 pub(crate) type BridgeObjectCache = Rc<RefCell<HashMap<u64, CachedBridgeObject>>>;
 
 pub(crate) struct CachedBridgeObject {
@@ -161,6 +201,24 @@ fn api_call(realm: &mut Realm, method: &str, args: &[Value]) -> JsResult<Value> 
     };
     let f = realm.get_str(Value::Object(api), method)?;
     realm.call(f, Value::Object(api), args)
+}
+
+fn proxy_document_value(realm: &mut Realm, id: u64, binding: &Value) -> Value {
+    let live = frame_document_value(realm, id);
+    if !live.is_null() || with_env(|env| env.frame_exists(id)) {
+        return live;
+    }
+    let Some(binding) = binding.as_object().and_then(|object| realm.host_data::<Rc<FrameProxyDocument>>(object)) else {
+        return Value::Null;
+    };
+    let Some(origin) = with_env(|env| env.frame_proxy_access_origin()) else {
+        return Value::Null;
+    };
+    let Some(document) = binding.retired_document(id, &origin) else { return Value::Null };
+    crate::host::wrap(realm, crate::host::NodeRef {
+        doc: document.local_doc(),
+        node: rabbithole_dom::Document::ROOT,
+    })
 }
 
 /// WindowProxy of the frame with engine id `id` (the global for this
@@ -402,6 +460,16 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "closed" => Value::Bool(!with_env(|env| env.frame_exists(id))),
         "href" => Value::str(&with_env(|env| env.frame_url(id)).unwrap_or_default()),
         "document" => frame_document_value(realm, id),
+        "watchProxyDocument" => {
+            if let Some(binding) = with_env(|env| env.frame_proxy_document(id)) {
+                let object = realm.new_object();
+                realm.set_host_data(object, Box::new(binding));
+                Value::Object(object)
+            } else {
+                Value::Null
+            }
+        }
+        "proxyDocument" => proxy_document_value(realm, id, &arg(args, 2)),
         "frameElement" => match call_frame(id, crate::FrameCall::FrameElement) {
             Some(reply @ crate::FrameReply::FrameElement { .. }) => reply_value(realm, id, Some(reply))?,
             _ => Value::Null,

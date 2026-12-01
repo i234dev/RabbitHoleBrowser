@@ -20,6 +20,7 @@ use rabbithole_layout::LayoutBox;
 use rabbithole_net::{Destination, ReferrerPolicy, Request, Url};
 use rabbithole_script::EventInit;
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -440,6 +441,8 @@ struct FrameEntry {
     url: String,
     /// `name` attribute of the hosting iframe (named frame access).
     name: Option<String>,
+    /// Only live JavaScript WindowProxies own this binding.
+    proxy_document: Weak<rabbithole_script::FrameProxyDocument>,
 }
 
 #[derive(Clone)]
@@ -486,6 +489,16 @@ pub struct FrameRegistry {
 }
 
 impl FrameRegistry {
+    pub(crate) fn observe_frame_document(&mut self, frame: u64) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
+        let entry = self.entries.get_mut(&frame)?;
+        if let Some(binding) = entry.proxy_document.upgrade() {
+            return Some(binding);
+        }
+        let binding = Rc::new(rabbithole_script::FrameProxyDocument::new(frame));
+        entry.proxy_document = Rc::downgrade(&binding);
+        Some(binding)
+    }
+
     fn focus_root(&self, mut frame: u64) -> u64 {
         while let Some(parent) = self.parent(frame) {
             frame = parent;
@@ -718,7 +731,26 @@ fn find_box(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
     b.children.iter().find_map(|c| find_box(c, node))
 }
 
+impl Page {
+    pub(crate) fn bridged_frame_document(&mut self) -> Option<rabbithole_script::FrameDocument> {
+        if self.frame_document_handle.is_none() {
+            self.frame_document_handle = rabbithole_script::FrameDocument::new(self.frame_id, &mut self.doc);
+        }
+        self.frame_document_handle.clone()
+    }
+}
+
 impl Engine {
+    pub(crate) fn publish_frame_proxy_document(&self, page: &mut Page) {
+        let binding = self.frames.borrow().entries.get(&page.frame_id)
+            .and_then(|entry| entry.proxy_document.upgrade());
+        if let Some(binding) = binding {
+            let document = frame_access_origin(page, true)
+                .and_then(|origin| page.bridged_frame_document().map(|document| (origin, document)));
+            binding.commit(document);
+        }
+    }
+
     fn frame_page_is_active(&self, page: &Page) -> bool {
         page.frame_depth == 0 || self.frames.borrow().exists(page.frame_id)
     }
@@ -1367,6 +1399,7 @@ impl Engine {
                 parent.children.push(id);
             }
         }
+        self.publish_frame_proxy_document(&mut child);
         if let Some(i) = existing {
             // Its document is still loading: show about:blank meanwhile.
             page.frames.children[i].page = Some(Box::new(child));
@@ -1806,6 +1839,7 @@ impl Engine {
                 entry.url = child.url.to_string();
             }
         }
+        self.publish_frame_proxy_document(&mut child);
         {
             let _ancestor = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);

@@ -9,7 +9,6 @@
   const SELF = info(-1, 'self', 0);
   const shareWindows = info(SELF, 'sharedEnabled', 0);
   const ids = new WeakMap();
-  const proxies = new Map();
   // Structured cloning creates own data properties; its internal buffers
   // and destination objects must not invoke inherited setters.
   const defineData = Object.defineProperty;
@@ -193,8 +192,9 @@
   function windowFor(id) {
     if (id === undefined || id === null || id < 0) return null;
     if (id === SELF) return globalThis;
-    let p = shareWindows ? info(id, 'cachedProxy', 0) : proxies.get(id);
+    let p = info(id, 'cachedProxy', 0);
     if (p) return p;
+    const documentBinding = shareWindows ? null : info(id, 'watchProxyDocument', 0);
     // Keep the proxy stable as the active document changes. The currently
     // shared window is available only while its origin is accessible.
     let lastShared = shareWindows ? info(id, 'shared', 0) || undefined : undefined;
@@ -274,7 +274,9 @@
       get length() { return info(id, 'length', 0); },
       get closed() { return info(id, 'closed', 0); },
       get location() { return sharedWindow()?.location ?? location; },
-      get document() { return info(id, 'document', 0); },
+      get document() {
+        return documentBinding ? info(id, 'proxyDocument', documentBinding) : info(id, 'document', 0);
+      },
       // Same-origin frames: style queries of the frame's document.
       getComputedStyle(el, pseudo) { return (sharedWindow() || g).getComputedStyle(el, pseudo); },
       // Same-origin frames: the frame document's selection.
@@ -366,8 +368,7 @@
       },
     });
     ids.set(p, id);
-    if (shareWindows) info(id, 'cacheProxy', p, target);
-    else proxies.set(id, p);
+    info(id, 'cacheProxy', p, target);
     return p;
   }
 

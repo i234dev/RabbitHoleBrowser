@@ -205,6 +205,8 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
                 "/async/child.js" => ("200 OK", "text/javascript", "parent.mark('child script')"),
                 "/async/missing.js" => ("404 Not Found", "text/javascript", "mark('unexpected')"),
                 "/attachment" => ("200 OK", "application/octet-stream", "download"),
+                "/proxy-document/first" => ("200 OK", "text/html", "<p id=first>First</p>"),
+                "/proxy-document/second" => ("200 OK", "text/html", "<p id=second>Second</p>"),
                 "/leave/first" => ("200 OK", "text/html", "
                     <script>
                         window.onbeforeunload = () => {
@@ -240,6 +242,86 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
         }
     });
     FrameRequestRecorder { origin, requests, _stop: stop }
+}
+
+#[test]
+fn retained_window_proxy_exposes_the_last_committed_document() {
+    for read_second_before_removal in [false, true] {
+        let recorder = record_frame_requests();
+        let mut engine = engine();
+        engine.shared_frame_agents = false;
+        let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+        let mut page = engine.load_html(
+            r#"<!doctype html><iframe id=subject src="/proxy-document/first"></iframe>"#,
+            url,
+            Viewport { width: 800.0, height: 600.0 },
+        );
+        settle(&engine, &mut page);
+        assert_eq!(recorder.paths(), ["/proxy-document/first"]);
+        assert_eq!(eval(&engine, &mut page, r#"
+            const subjectFrame = document.getElementById('subject');
+            const proxy = subjectFrame.contentWindow, firstDocument = proxy.document;
+            let secondLoaded = false, secondDocument;
+            subjectFrame.addEventListener('load', () => secondLoaded = true, {once: true});
+            subjectFrame.src = '/proxy-document/second';
+            !!firstDocument.getElementById('first')
+        "#), "true");
+        settle(&engine, &mut page);
+        assert_eq!(recorder.paths(), ["/proxy-document/second"]);
+        assert_eq!(eval(&engine, &mut page, "secondLoaded"), "true");
+        if read_second_before_removal {
+            eval(&engine, &mut page, "secondDocument = proxy.document");
+        }
+        assert_eq!(eval(&engine, &mut page, r#"
+            subjectFrame.remove();
+            const retained = proxy.document;
+            [
+                proxy.closed, subjectFrame.contentDocument === null,
+                !!retained.getElementById('second'), retained.URL.endsWith('/proxy-document/second'),
+                retained.defaultView === null, retained === proxy.document,
+                retained !== firstDocument, !!firstDocument.getElementById('first'),
+                secondDocument === undefined || retained === secondDocument
+            ].join(',')
+        "#), "true,true,true,true,true,true,true,true,true", "second read before removal {read_second_before_removal}");
+    }
+}
+
+#[test]
+fn retained_window_proxy_ignores_a_pending_uncommitted_navigation() {
+    let (release, gate) = mpsc::channel();
+    let recorder = record_frame_requests_with_gates(HashMap::from([("/proxy-document/second", gate)]));
+    let mut engine = engine();
+    engine.shared_frame_agents = false;
+    let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let mut page = engine.load_html(
+        r#"<!doctype html><iframe id=subject src="/proxy-document/first"></iframe>"#,
+        url,
+        Viewport { width: 800.0, height: 600.0 },
+    );
+    settle(&engine, &mut page);
+    assert_eq!(recorder.paths(), ["/proxy-document/first"]);
+    eval(&engine, &mut page, r#"
+        const subjectFrame = document.getElementById('subject');
+        const proxy = subjectFrame.contentWindow, firstDocument = proxy.document;
+        subjectFrame.src = '/proxy-document/second';
+    "#);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let pending = loop {
+        engine.tick(&mut page);
+        if let Ok((path, _)) = recorder.requests.try_recv() {
+            break path;
+        }
+        assert!(std::time::Instant::now() < deadline, "second request did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(pending, "/proxy-document/second");
+    assert_eq!(eval(&engine, &mut page, r#"
+        subjectFrame.remove();
+        [proxy.document === firstDocument, !!proxy.document.getElementById('first')].join(',')
+    "#), "true,true");
+    release.send(()).unwrap();
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "proxy.document === firstDocument"), "true");
 }
 
 #[test]
