@@ -1829,6 +1829,9 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
 }
 
 pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_node_realm(realm, &this, args, e_focus) {
+        return result;
+    }
     let n = this_node(realm, &this, "focus")?;
     let prevent_scroll = dict_bool(realm, &arg(args, 0), "preventScroll")?.unwrap_or(false);
     if forward_to_frame(n, |node| crate::FrameCall::Focus { node, prevent_scroll }) {
@@ -2115,7 +2118,10 @@ fn shared_script_focus(realm: &mut Realm, target: Option<NodeId>) -> Option<bool
     }).unwrap_or(false))
 }
 
-fn e_blur(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn e_blur(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_node_realm(realm, &this, args, e_blur) {
+        return result;
+    }
     let n = this_node(realm, &this, "blur")?;
     if forward_to_frame(n, |node| crate::FrameCall::Method { node, name: "blur".into() }) {
         return Ok(Value::Undefined);
