@@ -268,7 +268,7 @@
       get window() { return p; },
       get self() { return p; },
       get frames() { return p; },
-      get parent() { const i = info(id, 'parent', 0); return i < 0 ? p : windowFor(i); },
+      get parent() { return windowFor(info(id, 'parent', 0)); },
       get top() { return windowFor(info(id, 'top', 0)); },
       get opener() { return null; },
       get length() { return info(id, 'length', 0); },
@@ -447,8 +447,8 @@
   // ---- this window's frame accessors
   const g = globalThis;
   const own = {
-    parent: () => { const i = info(SELF, 'parent', 0); return i < 0 ? g : windowFor(i); },
-    top: () => windowFor(info(SELF, 'top', 0)) || g,
+    parent: () => windowFor(info(SELF, 'parent', 0)),
+    top: () => windowFor(info(SELF, 'top', 0)),
     length: () => info(SELF, 'length', 0),
   };
   const replaceableOwn = (name, get) => defineData(g, name, {
