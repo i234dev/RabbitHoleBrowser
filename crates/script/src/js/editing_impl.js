@@ -9,7 +9,7 @@
   const checkVisibility = Element.prototype.checkVisibility;
   const contexts = new WeakMap();
   function context(doc) {
-    if (!(doc instanceof Document)) throw new TypeError('Expected Document');
+    if (N.nodeKind(doc) !== 9) throw new TypeError('Expected Document');
     if (doc.contentType !== 'text/html' && doc.contentType !== 'application/xhtml+xml')
       throw new DOMException('Editing commands require an HTML document', 'InvalidStateError');
     let state = contexts.get(doc);
