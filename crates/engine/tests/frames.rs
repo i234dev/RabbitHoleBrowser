@@ -1328,6 +1328,29 @@ fn window_proxies_expose_builtins_and_named_frames() {
 }
 
 #[test]
+fn window_parent_and_top_follow_live_frame_relationships() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, r#"<!doctype html>
+            <iframe id="outer" srcdoc="&lt;iframe id=inner&gt;&lt;/iframe&gt;"></iframe>
+        "#);
+        let result = eval(&engine, &mut page, r#"
+            const outerFrame = document.getElementById('outer');
+            const outerWindow = outerFrame.contentWindow;
+            const innerFrame = outerFrame.contentDocument.getElementById('inner');
+            const innerWindow = innerFrame.contentWindow;
+            const active = [parent === window, top === window, outerWindow.parent === window,
+                            innerWindow.parent === outerWindow, innerWindow.top === window];
+            innerFrame.remove();
+            active.concat([innerWindow.closed, innerWindow.parent === null,
+                           innerWindow.top === null, outerWindow.parent === window]).join();
+        "#);
+        assert_eq!(result, "true,true,true,true,true,true,true,true,true", "shared={shared}");
+    }
+}
+
+#[test]
 fn abort_timeouts_follow_the_iframe_that_supplied_the_interface() {
     let mut engine = engine();
     let mut page = load(&mut engine, r#"<iframe id="live"></iframe>

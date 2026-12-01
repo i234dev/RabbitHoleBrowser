@@ -370,19 +370,20 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             Some(index) => Value::Object(realm.realm_global(index)),
             None => Value::Null,
         },
-        "parent" => id_value(with_env(|env| env.frame_parent(id))),
-        "top" => {
-            let mut cur = id;
-            let mut guard = 0;
-            while let Some(p) = with_env(|env| env.frame_parent(cur)) {
-                cur = p;
-                guard += 1;
-                if guard > 32 {
-                    break;
-                }
+        "parent" => id_value(with_env(|env| {
+            env.frame_exists(id).then(|| env.frame_parent(id).unwrap_or(id))
+        })),
+        "top" => id_value(with_env(|env| {
+            if !env.frame_exists(id) {
+                return None;
             }
-            Value::Number(cur as f64)
-        }
+            let mut cur = id;
+            for _ in 0..32 {
+                let Some(parent) = env.frame_parent(cur) else { break };
+                cur = parent;
+            }
+            Some(cur)
+        })),
         "length" => Value::Number(with_env(|env| env.frame_children(id)).len() as f64),
         "child" => {
             let i = realm.to_number(arg(args, 2))?;
