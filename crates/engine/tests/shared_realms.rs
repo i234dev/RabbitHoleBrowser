@@ -90,6 +90,22 @@ fn same_origin_frames_share_objects_with_per_realm_intrinsics() {
 }
 
 #[test]
+fn adopted_controls_focus_and_blur_in_their_new_document() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, &with_frame("<p>child</p>"));
+    let result = check(&engine, &mut page, "f", r#"
+        const doc = f.contentDocument;
+        const input = document.createElement('input');
+        doc.body.append(input);
+        input.focus();
+        const focused = doc.activeElement === input && document.activeElement === f;
+        input.blur();
+        focused && doc.activeElement === doc.body;
+    "#);
+    assert_eq!(result, "true");
+}
+
+#[test]
 fn a_range_created_in_the_parent_drives_editing_in_the_frame() {
     let mut engine = engine();
     let mut page = load(&mut engine, &with_frame("<div id=editor contenteditable>abc</div>"));
