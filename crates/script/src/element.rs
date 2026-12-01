@@ -1909,7 +1909,7 @@ impl crate::focus::FocusContext for Realm {
     }
 
     fn focused_context(&mut self) -> Option<u64> {
-        with_env(|env| env.focused_context())
+        with_env(|env| env.focused_context(None))
     }
 
     fn focus_is_in_descendant(&mut self) -> bool {
@@ -2059,7 +2059,7 @@ fn shared_script_focus(realm: &mut Realm, target: Option<NodeId>) -> Option<bool
         while let Some(parent) = env.frame_parent(root) {
             root = parent;
         }
-        (root, env.focused_context())
+        (root, env.focused_context(None))
     });
     if WindowFocusPhase::active(root) {
         let Some(document) = FocusDocument::current(realm) else { return Some(false) };
@@ -2092,8 +2092,9 @@ fn shared_script_focus(realm: &mut Realm, target: Option<NodeId>) -> Option<bool
     }
 
     // Element listeners may have selected a different browsing context.
-    // Use the resulting selection for the Window events.
-    let selected = with_env(|env| env.focused_context());
+    // The destination may be gone. Read the selection from the original
+    // frame tree to finish the outgoing events in the surviving context.
+    let selected = with_env(|env| env.focused_context(Some(root)));
     if selected != Some(frame) {
         let leaving = selected.and_then(|selected| FocusDocument::for_frame(realm, selected));
         let entered = incoming.run(realm, |_| with_env(|env| env.select_focus_context(true))).is_some();
@@ -2110,14 +2111,14 @@ fn shared_script_focus(realm: &mut Realm, target: Option<NodeId>) -> Option<bool
             return Some(false);
         }
         incoming.run(realm, |realm| {
-            if with_env(|env| env.focused_context()) == Some(frame) {
+            if with_env(|env| env.focused_context(None)) == Some(frame) {
                 dispatch_window_focus(realm, "focus");
             }
         });
     }
 
     Some(incoming.run(realm, |realm| {
-        if with_env(|env| env.focused_context()) != Some(frame) {
+        if with_env(|env| env.focused_context(None)) != Some(frame) {
             return false;
         }
         crate::focus::transition(&mut DocumentFocus { realm, document: &incoming }, Some(target))
