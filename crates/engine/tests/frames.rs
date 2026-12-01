@@ -48,6 +48,40 @@ fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
     engine.eval_in_page(page, js).trim_matches(|c| c == '\'' || c == '"').to_string()
 }
 
+#[test]
+fn pending_custom_element_connection_follows_the_adopted_wrapper() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, "<!doctype html><iframe></iframe>");
+    let out = eval(&engine, &mut page, r#"
+        const frame = document.querySelector('iframe').contentWindow;
+        const log = [];
+        let child;
+        let constructors = 0;
+        class Parent extends frame.HTMLElement {
+            connectedCallback() {
+                log.push('begin');
+                document.adoptNode(this.firstChild);
+                log.push('end');
+            }
+        }
+        class Child extends frame.HTMLElement {
+            constructor() { super(); constructors++; }
+            connectedCallback() {
+                log.push('connected:' + (this === child) + ':' + (this.ownerDocument === document));
+            }
+        }
+        frame.customElements.define('x-parent', Parent);
+        frame.customElements.define('x-child', Child);
+        const parentElement = new Parent;
+        child = new Child;
+        parentElement.appendChild(child);
+        frame.document.body.appendChild(parentElement);
+        log.join(',') + '|' + constructors;
+    "#);
+    assert_eq!(out, "begin,end,connected:true:true|1");
+}
+
 fn escape_attr(s: &str) -> String {
     s.replace('&', "&amp;").replace('"', "&quot;")
 }

@@ -616,6 +616,20 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
         if q.is_empty() {
             break;
         }
+        // Earlier callbacks in this batch can adopt a later element. Keep
+        // its original wrapper and definition while delivering the batch.
+        let connections: HashMap<_, _> = q.iter().filter_map(|reaction| {
+            let CeReaction::Connected(node) = reaction else { return None };
+            if !state().borrow().ce_upgraded.contains(node) {
+                return None;
+            }
+            let definition = definition_for(*node)?;
+            if definition.callbacks[LifecycleCallback::Connected as usize].is_none() {
+                return None;
+            }
+            let wrapper = wrap(realm, *node);
+            Some((*node, (realm.root(wrapper), definition)))
+        }).collect();
         for r in q {
             match r {
                 CeReaction::Upgrade(n) => {
@@ -646,12 +660,9 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
                     }
                 }
                 CeReaction::Connected(n) => {
-                    if !state().borrow().ce_upgraded.contains(&n) {
-                        continue;
+                    if let Some((element, def)) = connections.get(&n) {
+                        def.call_callback(realm, &element.value(), LifecycleCallback::Connected, &[]);
                     }
-                    let Some(def) = definition_for(n) else { continue };
-                    let el = wrap(realm, n);
-                    def.call_callback(realm, &el, LifecycleCallback::Connected, &[]);
                 }
                 CeReaction::Disconnected(n) => {
                     if !state().borrow().ce_upgraded.contains(&n) {
