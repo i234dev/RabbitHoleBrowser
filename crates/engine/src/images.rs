@@ -671,6 +671,14 @@ fn collect_rects(b: &LayoutBox, want: &HashSet<NodeId>, out: &mut HashMap<NodeId
 }
 
 impl Page {
+    /// Eager image requests and their queued events finish before `load`.
+    pub(crate) fn has_load_delaying_image(&self) -> bool {
+        let state = &self.image_state;
+        let eager = |node| self.doc.is_connected(node) && self.doc.is_element(node, "img") && !is_lazy(&self.doc, node);
+        (!state.in_flight.is_empty() && state.reqs.iter().any(|(&node, request)| request.status == Status::Loading && eager(node)))
+            || state.events.iter().any(|&(node, _)| eager(node))
+    }
+
     /// Script-visible state of an `<img>` (naturalWidth, complete, ...).
     pub fn image_info(&self, n: NodeId) -> ImageInfo {
         let img = self.images.get(&n).filter(|i| !i.broken);

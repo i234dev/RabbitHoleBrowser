@@ -52,6 +52,20 @@ fn script_set_src_loads_and_fires_load() {
 }
 
 #[test]
+fn window_load_follows_eager_image_load_without_prefetch() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.loader.prefetch_images = false;
+    let html = r#"<img id=image src="red_20x10.png"><script>
+        const order = [];
+        document.getElementById('image').onload = () => order.push('image');
+        window.onload = () => { document.title = order.join(',') + ',window'; };
+        </script>"#;
+    let mut page = engine.load_html(html, base(), VP);
+    settle(&engine, &mut page);
+    assert_eq!(page.title, "image,window");
+}
+
+#[test]
 fn closed_dialog_image_button_loads_before_its_first_activation() {
     let mut engine = Engine::new_bundled_fonts_only();
     let html = r#"<dialog id=panel><form method=dialog><input id=button type=image src="red_20x10.png">
