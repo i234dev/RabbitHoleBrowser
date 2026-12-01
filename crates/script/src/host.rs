@@ -244,6 +244,7 @@ pub(crate) struct CustomElementConstruction {
     constructor: ObjectId,
     pub(crate) wrapper: ObjectId,
     definition: Rc<crate::shadow::CeDefinition>,
+    registry: Option<crate::shadow::ConstructionRegistry>,
     consumed: bool,
 }
 
@@ -1332,14 +1333,18 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
     let V::Object(nt_id) = nt.clone().v() else {
         return Err(realm.throw_type_error("Illegal constructor"));
     };
-    let active_definition = crate::agent::table(realm).and_then(|agent| {
-        agent.ce_constructing.iter().rev().find(|entry| entry.constructor == nt_id)
-            .map(|entry| entry.definition.clone())
+    let active = crate::agent::table(realm).and_then(|agent| {
+        let entry = agent.ce_constructing.iter().rev().find(|entry| entry.constructor == nt_id)?;
+        Some((entry.registry.as_ref()?, &entry.definition))
     });
-    let def = active_definition.or_else(|| {
-        state().borrow().shadow.global_registry.borrow().definitions.values()
-            .find(|definition| definition.ctor.as_object() == Some(nt_id)).cloned()
-    });
+    let (def, binding) = match active {
+        Some((registry, queued)) => (registry.definition(queued, nt_id), registry.binding),
+        None => {
+            let def = state().borrow().shadow.global_registry.borrow().definitions.values()
+                .find(|definition| definition.ctor.as_object() == Some(nt_id)).cloned();
+            (def, rabbithole_dom::CustomElementRegistry::Global)
+        }
+    };
     let Some(def) = def else {
         return Err(realm.throw_type_error("Illegal constructor"));
     };
@@ -1361,7 +1366,7 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
     };
     let _prototype_root = realm.root_object(prototype);
     let pending = crate::agent::table_mut(realm).expect("script agent").ce_constructing
-        .iter_mut().rev().find(|entry| entry.constructor == nt_id)
+        .iter_mut().rev().find(|entry| Rc::ptr_eq(&entry.definition, &def))
         .map(|entry| (!std::mem::replace(&mut entry.consumed, true)).then_some(entry.wrapper));
     let (n, el) = match pending {
         Some(Some(wrapper)) => {
@@ -1372,9 +1377,15 @@ pub(crate) fn html_element_ctor(realm: &mut Realm, _this: Value, _args: &[Value]
         None => {
             // `new MyElement()`: a customized built-in is the extended
             // element with an `is` attribute.
-            let node = with_doc(0, |doc| match &def.extends {
-                Some(ext) => doc.create_element(ext, vec![("is".to_string(), def.name.clone())]),
-                None => doc.create_element(&def.name, vec![]),
+            let node = with_doc(0, |doc| {
+                let element = match &def.extends {
+                    Some(ext) => doc.create_element(ext, vec![("is".to_string(), def.name.clone())]),
+                    None => doc.create_element(&def.name, vec![]),
+                };
+                if matches!(binding, rabbithole_dom::CustomElementRegistry::Scoped(_)) {
+                    doc.set_custom_element_registry(element, binding);
+                }
+                element
             });
             let n = NodeRef::main(node);
             (n, wrap(realm, n))
@@ -1453,8 +1464,9 @@ pub(crate) fn upgrade_custom_element(realm: &mut Realm, n: NodeRef, def: &Rc<cra
     };
     let parser_creates = synchronous_creation || is_later_parser_snapshot_node(n);
     let constructor = def.ctor.as_object().expect("custom element constructor");
+    let registry = crate::shadow::construction_registry(realm, n);
     crate::agent::table_mut(realm).expect("script agent").ce_constructing.push(CustomElementConstruction {
-        constructor, wrapper, definition: def.clone(), consumed: false,
+        constructor, wrapper, definition: def.clone(), registry, consumed: false,
     });
     let result = realm.construct(def.ctor.clone(), &[], def.ctor.clone());
     let construction = crate::agent::table_mut(realm).expect("script agent").ce_constructing.pop()

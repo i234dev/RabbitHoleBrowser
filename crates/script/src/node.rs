@@ -599,7 +599,7 @@ fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeR
             with_env(|env| env.retire_detached_frames(owner_frame));
         }
     }
-    if crate::shadow::on_child_list(parent, &added, &removed, change) {
+    if crate::shadow::on_child_list(realm, parent, &added, &removed, change) {
         crate::shadow::schedule_microtask_work(realm);
     }
     crate::media::note_child_list(parent, &added, &removed);
@@ -1181,7 +1181,7 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
     }
     if !is_template && n.doc == 0 && !is_connected(n) {
         for child in &added {
-            crate::shadow::queue_upgrades(*child);
+            crate::shadow::queue_upgrades(realm, *child);
         }
     }
     record_child_list(realm, n, added, old);
@@ -1898,7 +1898,7 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
         return Ok(copy);
     }
     let copy = crate::templates::clone_node(realm, n, n.doc, deep)?;
-    crate::shadow::queue_upgrades(copy);
+    crate::shadow::queue_upgrades(realm, copy);
     crate::shadow::drain_ce_reactions(realm);
     Ok(wrap(realm, copy))
 }
