@@ -3410,7 +3410,7 @@ fn iframe_content_window(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
     let id = with_env(|env| if n.doc == 0 { env.ensure_frame(n.node) }
         else if let Some(frame) = frame_id_of(n.doc) { env.ensure_frame_in(frame, n.node) }
         else { None });
-    crate::frames::window_for(realm, id)
+    crate::frames::window_for_observer(realm, id)
 }
 
 /// The frame's document, when it is same-origin (null otherwise).
