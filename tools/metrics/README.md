@@ -24,9 +24,11 @@ changing the page or its generator.
 The build uses Rust's standard library and embeds only the resulting table,
 not the complete baseline files. It requires no Python or network requests.
 
-The Dell Speedometer and selector cache rows use the [0.2.57 measurements](../../docs/benchmarks/speedometer-2026-11-30-v0.2.57.md).
-The Mac M5 row retains the [0.2.56 full-corpus comparison](../../docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
-on source `792259a7`. The [0.1.28 record](../../docs/benchmarks/speedometer-2026-11-18-v0.1.28.md)
+The Dell and Mac M5 Speedometer rows use the [0.2.58 measurements](../../docs/benchmarks/speedometer-2026-12-01-v0.2.58.md)
+of engine `e3eb5a79` against 0.2.57; both platforms record two runs. The
+selector cache row uses the [0.2.57 measurements](../../docs/benchmarks/speedometer-2026-11-30-v0.2.57.md).
+The [0.2.56 full-corpus comparison](../../docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
+on source `792259a7` remains a historical record. The [0.1.28 record](../../docs/benchmarks/speedometer-2026-11-18-v0.1.28.md)
 still records its eight runs per JIT mode from 2026-11-18, with mean scores
 3.141 with the JIT and 3.103 without. The earlier [0.1.18 record](../../docs/benchmarks/performance-2026-11-15-v0.1.18.md)
 (2.102 / 2.082) stays as measured. The microbenchmark row keeps its 0.1.18
