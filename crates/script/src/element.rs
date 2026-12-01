@@ -377,7 +377,7 @@ fn e_class_name_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 fn e_class_name_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "className")?;
     let v = arg_str(realm, args, 0)?;
-    set_attribute(realm, n, "class", Some(&v));
+    crate::agent::around_foreign_native(realm, &mut |realm| set_attribute(realm, n, "class", Some(&v)));
     Ok(Value::Undefined)
 }
 
@@ -986,21 +986,23 @@ fn rendered_text_fragment(doc: u32, text: &str) -> Vec<NodeRef> {
 fn e_inner_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "innerText")?;
     let text = arg_null_to_empty(realm, args, 0)?;
-    let old = children_of(n);
-    let added = rendered_text_fragment(n.doc, &text);
-    with_doc(n.doc, |doc| {
-        doc.clear_children(n.node);
-        for a in &added {
-            doc.append_child(n.node, a.node);
+    crate::agent::around_foreign_native(realm, &mut |realm| {
+        let old = children_of(n);
+        let added = rendered_text_fragment(n.doc, &text);
+        with_doc(n.doc, |doc| {
+            doc.clear_children(n.node);
+            for a in &added {
+                doc.append_child(n.node, a.node);
+            }
+        });
+        node::record_child_list(realm, n, added, old);
+        if n.doc == 0 {
+            mark_dirty();
+        }
+        if crate::shadow::has_pending_reactions() {
+            rabbithole_js::request_post_native();
         }
     });
-    node::record_child_list(realm, n, added, old);
-    if n.doc == 0 {
-        mark_dirty();
-    }
-    if crate::shadow::has_pending_reactions() {
-        rabbithole_js::request_post_native();
-    }
     Ok(Value::Undefined)
 }
 
