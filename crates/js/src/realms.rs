@@ -257,6 +257,7 @@ impl Realm {
             self.weak_realms.resize_with(r + 1, || None);
         }
         self.weak_realms[r] = Some(roots);
+        self.gc_wanted = true;
     }
 
     /// Move a cached host object between its document realms' root sets.
