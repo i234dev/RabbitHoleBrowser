@@ -558,6 +558,10 @@ struct Req {
 /// Per-page image bookkeeping (lives in [`Page`]).
 pub struct ImageState {
     reqs: HashMap<NodeId, Req>,
+    /// Responsive candidates chosen for a new viewport or pixel density.
+    /// A failed candidate leaves the current request and image intact.
+    environment_reqs: HashMap<NodeId, Req>,
+    environment: Option<(Viewport, f32)>,
     in_flight: HashSet<String>,
     tx: Sender<Vec<String>>,
     rx: Receiver<Vec<String>>,
@@ -591,6 +595,8 @@ impl Default for ImageState {
         let (tx, rx) = channel();
         ImageState {
             reqs: HashMap::new(),
+            environment_reqs: HashMap::new(),
+            environment: None,
             in_flight: HashSet::new(),
             tx,
             rx,
@@ -670,7 +676,7 @@ impl Page {
         let img = self.images.get(&n).filter(|i| !i.broken);
         let req = self.image_state.reqs.get(&n);
         let has_src = self.doc.attr(n, "src").map(|s| !s.trim().is_empty()).unwrap_or(false) || self.doc.attr(n, "srcset").is_some();
-        let complete = match req.map(|r| r.status) {
+        let complete = !self.image_state.environment_reqs.get(&n).is_some_and(|r| r.status == Status::Loading) && match req.map(|r| r.status) {
             Some(Status::Loaded) | Some(Status::Failed) => true,
             Some(Status::Loading) | Some(Status::Deferred) => false,
             None => img.is_some() || !has_src,
@@ -724,10 +730,13 @@ impl Engine {
         let vp = page.viewport;
         let dpr = self.device_pixel_ratio;
         let scripting = self.scripting;
+        let environment = (vp, dpr);
+        let environment_changed = page.image_state.environment.replace(environment).is_some_and(|previous| previous != environment);
         // Image elements of the document: walked again only when the DOM
         // changed (scrolls and restyles see the same elements).
         let epoch = page.doc.epoch();
-        if !matches!(&page.image_state.image_nodes, Some((e, _)) if *e == epoch) {
+        let dom_changed = !matches!(&page.image_state.image_nodes, Some((e, _)) if *e == epoch);
+        if dom_changed {
             let v: Vec<NodeId> = page.doc.shadow_including_descendants(Document::ROOT).into_iter().filter(|&n| is_image_element(&page.doc, n)).collect();
             page.image_state.image_nodes = Some((epoch, v));
         }
@@ -739,6 +748,9 @@ impl Engine {
             None => Vec::new(),
         };
         let attached: HashSet<NodeId> = nodes.iter().copied().collect();
+        if dom_changed {
+            page.image_state.environment_reqs.retain(|node, _| attached.contains(node));
+        }
         let script_nodes = std::mem::take(&mut page.image_state.script_nodes);
         for &n in &script_nodes {
             if !attached.contains(&n) && page.doc.element(n).is_some() && !page.doc.is_connected(n) {
@@ -765,6 +777,7 @@ impl Engine {
                 .filter(|c| !is_dangling_fetch(&c.url))
                 .and_then(|c| page.base_url.join(&c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
             let Some((url, density)) = choice else {
+                page.image_state.environment_reqs.remove(&n);
                 if page.image_state.reqs.remove(&n).is_some() || page.images.contains_key(&n) {
                     if page.images.remove(&n).is_some() {
                         changed = true;
@@ -773,9 +786,10 @@ impl Engine {
                 continue;
             };
             let key = url.to_string();
-            let existing = page.image_state.reqs.get(&n).cloned();
-            if let Some(r) = &existing {
+            let existing = page.image_state.reqs.get(&n);
+            if let Some(r) = existing {
                 if r.url == key && r.status != Status::Deferred {
+                    page.image_state.environment_reqs.remove(&n);
                     continue;
                 }
             } else if let Some(image) = page.images.get(&n).filter(|_| !script_nodes.contains(&n)) {
@@ -787,6 +801,15 @@ impl Engine {
                 page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Loaded });
                 continue;
             }
+            if !dom_changed && !script_nodes.contains(&n)
+                && page.image_state.environment_reqs.get(&n).is_some_and(|r| r.url == key && r.density == density) {
+                continue;
+            }
+            page.image_state.environment_reqs.remove(&n);
+            let environment_update = environment_changed && !dom_changed && !script_nodes.contains(&n)
+                && existing.is_some_and(|r| matches!(r.status, Status::Loaded | Status::Failed))
+                && page.doc.is_element(n, "img")
+                && (page.doc.attr(n, "srcset").is_some() || page.doc.parent(n).is_some_and(|p| page.doc.is_element(p, "picture")));
             if !self.loader.load_images {
                 if !page.images.get(&n).map(|i| i.broken).unwrap_or(false) {
                     page.images.insert(n, Arc::new(Image::broken()));
@@ -804,12 +827,16 @@ impl Engine {
                 }
             }
             match self.loader.cached_image(&key) {
+                Some(None) if environment_update => {
+                    page.image_state.environment_reqs.insert(n, Req { url: key, density, status: Status::Failed });
+                }
                 Some(result) => {
                     let document = self.loader.is_document_resource(&key);
                     changed |= install(page, n, Some(result), density, &key, document);
                 }
                 None => {
-                    page.image_state.reqs.insert(n, Req { url: key.clone(), density, status: Status::Loading });
+                    let requests = if environment_update { &mut page.image_state.environment_reqs } else { &mut page.image_state.reqs };
+                    requests.insert(n, Req { url: key.clone(), density, status: Status::Loading });
                     if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|u| u.to_string() == key) {
                         to_fetch.push(url);
                     }
@@ -936,6 +963,18 @@ impl Engine {
         for (n, key, density) in ready {
             let document = self.loader.is_document_resource(&key);
             changed |= install(page, n, self.loader.cached_image(&key), density, &key, document);
+        }
+        let ready: Vec<_> = page.image_state.environment_reqs.iter()
+            .filter(|(_, req)| req.status == Status::Loading && done.contains(&req.url))
+            .map(|(&node, req)| (node, req.url.clone(), req.density))
+            .collect();
+        for (node, key, density) in ready {
+            if let Some(Some(image)) = self.loader.cached_image(&key) {
+                page.image_state.environment_reqs.remove(&node);
+                changed |= install(page, node, Some(Some(image)), density, &key, false);
+            } else if let Some(req) = page.image_state.environment_reqs.get_mut(&node) {
+                req.status = Status::Failed;
+            }
         }
         changed
     }
