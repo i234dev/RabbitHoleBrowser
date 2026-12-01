@@ -24,7 +24,7 @@ use crate::env::HostEnv;
 use crate::host::HostState;
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
-use rabbithole_js::{JsStr, Realm, SymbolId, Value};
+use rabbithole_js::{JsStr, PropertyKey, Realm, SymbolId, Value};
 use rabbithole_net::{Request, Response, Url};
 use rabbithole_style::ComputedStyle;
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -105,7 +105,7 @@ pub(crate) struct RealmEntry {
 #[derive(Default)]
 pub(crate) struct AgentTable {
     pub(crate) agent: std::rc::Weak<AgentCell>,
-    pub(crate) frame_proxy_realm_slot: Option<SymbolId>,
+    document_realm_anchor: Option<SymbolId>,
     pub(crate) entries: Vec<Option<RealmEntry>>,
     pub(crate) ce_constructing: Vec<crate::host::CustomElementConstruction>,
     pub(crate) ce_active_batches: crate::shadow::ActiveCeBatches,
@@ -122,6 +122,15 @@ pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {
 
 pub(crate) fn table_mut(realm: &mut Realm) -> Option<&mut AgentTable> {
     realm.host_data.as_mut()?.downcast_mut::<AgentTable>()
+}
+
+pub(crate) fn document_realm_anchor_key(realm: &mut Realm) -> PropertyKey {
+    if let Some(key) = table(realm).and_then(|table| table.document_realm_anchor) {
+        return PropertyKey::Symbol(key);
+    }
+    let key = realm.new_private_symbol(JsStr::new("Document.ownerRealm"));
+    table_mut(realm).expect("script agent").document_realm_anchor = Some(key);
+    PropertyKey::Symbol(key)
 }
 
 pub(crate) fn custom_element_definition_key(realm: &mut Realm) -> SymbolId {
@@ -635,8 +644,17 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
         let (state, serial) = (e.state.clone(), e.serial);
         let Ok(mut st) = state.try_borrow_mut() else { continue };
         if let Some(obj) = wrapper {
-            if let Some(h) = realm.host_data_mut::<HeldNode>(obj) {
+            let target = crate::host::host_obj(realm, &Value::Object(obj)).unwrap_or(obj);
+            if let Some(h) = realm.host_data_mut::<HeldNode>(target) {
+                let changed_owner = h.serial != serial;
                 *h = HeldNode::in_owner(dest_ref, serial);
+                if changed_owner {
+                    // The creation realm's prototype stays on an adopted node.
+                    // Trace its current owner separately, replacing any old edge.
+                    let key = document_realm_anchor_key(realm);
+                    let anchor = realm.realm_intrinsics(dest as u16).function_proto;
+                    realm.define_property(target, key, Value::Object(anchor), 0);
+                }
             }
             st.wrappers.insert(dest_ref, obj);
         }

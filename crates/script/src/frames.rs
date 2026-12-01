@@ -380,15 +380,6 @@ fn shared_document_object(realm: &Realm, serial: u64, retired: bool) -> Option<S
     Some(SharedDocumentObjects { document, realm_anchor: realm.realm_intrinsics(owner).function_proto })
 }
 
-fn frame_proxy_realm_slot(realm: &mut Realm) -> Option<PropertyKey> {
-    if let Some(slot) = crate::agent::table(realm)?.frame_proxy_realm_slot {
-        return Some(PropertyKey::Symbol(slot));
-    }
-    let slot = realm.new_private_symbol(rabbithole_js::JsStr::new("WindowProxy.documentRealm"));
-    crate::agent::table_mut(realm)?.frame_proxy_realm_slot = Some(slot);
-    Some(PropertyKey::Symbol(slot))
-}
-
 fn watch_proxy_document(realm: &mut Realm, frame: u64) -> Value {
     let Some(binding) = with_env(|env| env.frame_proxy_document(frame)) else { return Value::Null };
     let object = realm.new_object();
@@ -396,7 +387,7 @@ fn watch_proxy_document(realm: &mut Realm, frame: u64) -> Value {
     let shared = if with_env(|env| env.shared_frame_agents()) {
         let owner = crate::agent::table(realm).map(|table| table.agent.clone()).unwrap_or_default();
         let slot = PropertyKey::Symbol(state().borrow().frame_proxy_lifetime);
-        let Some(realm_slot) = frame_proxy_realm_slot(realm) else { return Value::Null };
+        let realm_slot = crate::agent::document_realm_anchor_key(realm);
         let observer = Rc::new(SharedProxyDocumentObserver { agent: owner, token: object, slot, realm_slot });
         let document = binding.shared_serial().and_then(|serial| shared_document_object(realm, serial, false));
         observer.store(realm, document);
