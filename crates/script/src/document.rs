@@ -98,17 +98,21 @@ fn d_title_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 
 fn d_url(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
+    Ok(Value::str(&document_url(d)))
+}
+
+pub(crate) fn document_url(d: u32) -> String {
     if let Some(id) = frame_id_of(d) {
         // A same-origin frame's document: the frame's URL.
         if let Some(u) = with_env(|env| env.frame_url(id)) {
-            return Ok(Value::str(&u));
+            return u;
         }
     }
     if d != 0 {
         let own = with_doc(d, |doc| doc.url.clone());
-        return Ok(Value::str(&own.unwrap_or_else(|| "about:blank".into())));
+        return own.unwrap_or_else(|| "about:blank".into());
     }
-    Ok(Value::str(&crate::window::current_href()))
+    crate::window::current_href()
 }
 
 fn d_referrer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

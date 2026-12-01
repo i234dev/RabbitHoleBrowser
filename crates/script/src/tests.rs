@@ -2131,6 +2131,26 @@ fn template_content_keeps_its_fragment_through_explicit_and_host_adoption() {
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
+#[test]
+fn template_content_reflects_urls_against_its_actual_document() {
+    let (mut env, mut host) = setup("<base href='https://example.test/own/'><body></body>");
+    let out = run(&mut env, &mut host, r#"
+        const template = document.createElement('template');
+        template.innerHTML = '<a href="relative.html"></a><img src="pic.png"><link href="theme.css"><form></form>';
+        const [anchor, image, link, form] = template.content.children;
+        anchor.hash = '#ignored';
+        console.log(template.content.baseURI, anchor.href, image.src, link.href, form.action);
+        document.body.appendChild(template.content);
+        anchor.hash = '#live';
+        console.log(anchor.href, image.src, link.href, form.action === document.URL);
+    "#);
+    assert_eq!(out, [
+        "about:blank relative.html pic.png theme.css about:blank",
+        "https://example.test/own/relative.html#live https://example.test/own/pic.png https://example.test/own/theme.css true",
+    ]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
 /// Remove the last script reference without allocating more JS objects, so
 /// that a collected object's slot cannot be reused before the assertion.
 fn release_observer_global(host: &mut ScriptHost) -> rabbithole_js::ObjectId {

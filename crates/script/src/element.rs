@@ -2260,7 +2260,7 @@ fn e_style_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 fn anchor_url(n: NodeRef) -> Option<rabbithole_net::Url> {
     let href = get_attribute(n, "href")?;
     let enc = with_doc(n.doc, |doc| rabbithole_net::encoding::Encoding::for_label(&doc.character_set)).unwrap_or(rabbithole_net::encoding::Encoding::UTF_8);
-    rabbithole_net::url::parse_with_encoding(href.trim(), Some(&base_url()), enc)
+    rabbithole_net::url::parse_with_encoding(href.trim(), Some(&crate::node::node_base_url(n)), enc)
 }
 
 fn a_href_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -3278,7 +3278,7 @@ fn img_src_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     // A reflected URL: absent is "", anything else parses against the base
     // ("" being the document's base URL itself).
     let Some(raw) = get_attribute(n, "src") else { return Ok(Value::str("")) };
-    Ok(Value::str(&base_url().join(raw.trim_matches(|c: char| c <= ' ')).map(|u| u.to_string()).unwrap_or(raw)))
+    Ok(Value::str(&crate::node::node_base_url(n).join(raw.trim_matches(|c: char| c <= ' ')).map(|u| u.to_string()).unwrap_or(raw)))
 }
 
 // script / style / link / template / canvas / media ---------------------------------

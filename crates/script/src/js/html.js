@@ -27,7 +27,7 @@
     if (!C || (!force && Object.prototype.hasOwnProperty.call(C.prototype, name))) return;
     Object.defineProperty(C.prototype, name, { value: named(fn, name), writable: true, configurable: true });
   };
-  const resolveURL = (v) => { try { return new URL(v, document.baseURI).href; } catch (e) { return String(v); } };
+  const resolveURL = (v, base) => { try { return new URL(v, base).href; } catch (e) { return String(v); } };
 
   // ---------------------------------------------------------- reflection
 
@@ -44,7 +44,7 @@
   function reflector(attr, kind, dflt) {
     switch (kind) {
       case 'b': return [function () { return this.hasAttribute(attr); }, function (v) { this.toggleAttribute(attr, !!v); }];
-      case 'u': return [function () { const v = this.getAttribute(attr); return v === null ? '' : resolveURL(v); }, function (v) { this.setAttribute(attr, v); }];
+      case 'u': return [function () { const v = this.getAttribute(attr); return v === null ? '' : resolveURL(v, this.baseURI); }, function (v) { this.setAttribute(attr, v); }];
       case 'l': case 'nn': return [function () {
         const v = this.getAttribute(attr);
         const n = v === null ? NaN : parseInt(v, 10);
@@ -1228,7 +1228,7 @@
   const hyperlinkURL = (el) => {
     const h = el.getAttribute('href');
     if (h === null) return null;
-    try { return new URL(h, document.baseURI); } catch (e) { return null; }
+    try { return new URL(h, el.baseURI); } catch (e) { return null; }
   };
   for (const C of [g.HTMLAnchorElement, g.HTMLAreaElement, g.MathMLAnchorElement]) {
     if (!C) continue;

@@ -241,11 +241,11 @@ fn autocomplete_value(raw: &str, hidden: bool) -> String {
     }
 }
 
-fn url_value(raw: Option<String>) -> Value {
+fn url_value(node: NodeRef, raw: Option<String>) -> Value {
     match raw {
         Some(r) => {
             let trimmed = r.trim_matches(|c: char| c <= ' ');
-            Value::str(&base_url().join(trimmed).map(|u| u.to_string()).unwrap_or(r))
+            Value::str(&crate::node::node_base_url(node).join(trimmed).map(|u| u.to_string()).unwrap_or(r))
         }
         None => Value::str(""),
     }
@@ -319,10 +319,10 @@ fn reflect_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
             Value::str(&autocomplete_value(raw.as_deref().unwrap_or_default(), hidden))
         }
         Reflect::DialogClosedBy => Value::str(with_doc(n.doc, |doc| doc.dialog_closed_by(n.node))),
-        Reflect::Url => url_value(raw),
+        Reflect::Url => url_value(n, raw),
         Reflect::UrlOrDocument => match raw {
-            Some(r) if !r.is_empty() => url_value(Some(r)),
-            _ => Value::str(&crate::env::with_env(|env| env.document_url()).to_string()),
+            Some(r) if !r.is_empty() => url_value(n, Some(r)),
+            _ => Value::str(&crate::document::document_url(n.doc)),
         },
         Reflect::Enum(e) => match e.state(raw.as_deref()) {
             Some(k) => Value::str(k),
