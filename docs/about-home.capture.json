@@ -1,17 +1,17 @@
 {
-  "browser_version": "0.2.57",
-  "source_revision_before_documentation_commit": "e0e2290c89adf3ffcb2c176e067450cfee60a7a9",
-  "binary": "Dell WSL2 x86-64 cargo build --release --locked -p rabbithole",
+  "browser_version": "0.2.58",
+  "source_revision_before_documentation_commit": "5251fa7ed17e5d5a51572bcdea4182705a991785",
+  "binary": "CI artifact browser-ubuntu-latest-5251fa7ed17e5d5a51572bcdea4182705a991785 (run 46741706713) on Dell WSL2 x86-64",
   "profile": "release",
   "jit": "on (default)",
-  "binary_sha256": "26dd68cb3be96662995b8d3f39a6cdc767f15d9e05922960f1e8d59d8c0e15d3",
+  "binary_sha256": "971c57d5b437b82750cfae29bc5931fc07fb418d2d57456d37526950cf6ad08b",
   "performance_measurement": false,
   "scope": "Internal about:home screenshot. Metrics retain their recorded revisions, dates and test conditions.",
-  "visual_review": "The 0.2.57 badge and the test262, CSS, DOM and historical full WPT rows are readable. Test262 shows 99.99% and the DOM scope shows one page count.",
+  "visual_review": "The 0.2.58 badge and the test262, CSS, DOM and historical full WPT rows are readable.",
   "viewport_css_px": [
     1100,
     780
   ],
-  "captured_utc": "2026-11-30T06:07:10+00:00",
-  "png_sha256": "840fe5025df3e897bf8991a34a42010b57e90447e6458ade5f208f297bbe7320"
+  "captured_utc": "2026-12-01T21:19:21+00:00",
+  "png_sha256": "8b086a742ce01664bbd1907f7af992c6c5486b7c43d9c2db9fd96b3b8d0a7efe"
 }
