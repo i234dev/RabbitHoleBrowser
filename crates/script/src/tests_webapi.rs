@@ -1396,7 +1396,7 @@ fn reparented_custom_element_reactions_follow_the_adopted_wrapper() {
 }
 
 #[test]
-fn move_before_keeps_custom_elements_connected_and_ranges_inside_the_move() {
+fn move_before_keeps_custom_elements_connected_and_retargets_live_ranges() {
     let out = result_of(
         "<html><body><main></main></body></html>",
         r#"
@@ -1421,11 +1421,11 @@ fn move_before_keeps_custom_elements_connected_and_ranges_inside_the_move() {
         range.selectNodeContents(inner.firstChild);
         log.length = 0;
         document.querySelector('main').moveBefore(outer, null);
-        log.push(range.toString());
+        log.push(range.collapsed, range.startContainer === document.body, range.startOffset);
         window.result = log.join('|');
         "#,
     );
-    assert_eq!(out, "'disconnect:true|connect:true|move:true|preserved'");
+    assert_eq!(out, "'disconnect:true|connect:true|move:true|true|true|1'");
 }
 
 #[test]
