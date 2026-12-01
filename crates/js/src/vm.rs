@@ -263,14 +263,7 @@ impl Realm {
         // catchable JS error here instead of unwinding through the
         // interpreter and killing the thread.
         let mark = self.stack_mark();
-        // A foreign JavaScript function can already have switched realms
-        // before it calls one of its own natives. The host still needs to
-        // enter that realm's environment for the full native operation.
-        let foreign = if frealm != caller_realm || frealm != self.entry_realm {
-            self.foreign_native
-        } else {
-            None
-        };
+        let foreign = if frealm != caller_realm { self.foreign_native } else { None };
         let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match foreign {
             Some(hook) => hook(self, &mut |r| func(r, this.clone(), args)),
             None => func(self, this, args),
