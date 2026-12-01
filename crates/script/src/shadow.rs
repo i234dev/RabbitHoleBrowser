@@ -18,6 +18,7 @@ const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 #[derive(Debug)]
 pub enum CeReaction {
     Upgrade(NodeRef),
+    /// Connection of an element that was already custom when inserted.
     Connected(NodeRef),
     Disconnected(NodeRef),
     Moved(NodeRef),
@@ -258,10 +259,9 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
             for e in subtree_elements(*a) {
                 // (Elements of documents without a browsing context are not
                 // upgraded there; those already upgraded get callbacks.)
-                let can_upgrade = e.doc == 0 && definition_for(e).is_some();
-                if connected && (can_upgrade || state().borrow().ce_upgraded.contains(&e)) {
+                if connected && state().borrow().ce_upgraded.contains(&e) {
                     q.push(CeReaction::Connected(e));
-                } else if cloned && can_upgrade {
+                } else if e.doc == 0 && definition_for(e).is_some() {
                     q.push(CeReaction::Upgrade(e));
                 }
             }
@@ -619,21 +619,38 @@ pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
         for r in q {
             match r {
                 CeReaction::Upgrade(n) => {
-                    if let Some(def) = definition_for(n) {
-                        crate::host::upgrade_custom_element(realm, n, &def, false);
+                    // A descendant can already have been upgraded by a
+                    // mutation inside an earlier constructor or callback.
+                    let already_processed = {
+                        let host = state();
+                        let host = host.borrow();
+                        host.ce_upgraded.contains(&n) || host.ce_failed.contains(&n)
+                    };
+                    if already_processed {
+                        continue;
+                    }
+                    let Some(def) = definition_for(n) else { continue };
+                    let connected = is_connected(n);
+                    if connected && construct_snapshot_element(realm, n, &def) {
+                        continue;
+                    }
+                    if connected && n.doc != 0 && !with_doc(n.doc, |doc| matches!(doc.custom_element_registry(n.node), RegistryBinding::Scoped(_))) {
+                        continue;
+                    }
+                    let el = crate::host::upgrade_custom_element(realm, n, &def, false);
+                    if connected {
+                        let live_node = node_of(realm, &el).unwrap_or(n);
+                        if state().borrow().ce_upgraded.contains(&live_node) {
+                            def.call_callback(realm, &el, LifecycleCallback::Connected, &[]);
+                        }
                     }
                 }
                 CeReaction::Connected(n) => {
+                    if !state().borrow().ce_upgraded.contains(&n) {
+                        continue;
+                    }
                     let Some(def) = definition_for(n) else { continue };
-                    if construct_snapshot_element(realm, n, &def) {
-                        continue;
-                    }
-                    let scoped = with_doc(n.doc, |doc| matches!(doc.custom_element_registry(n.node), RegistryBinding::Scoped(_)));
-                    let el = if n.doc == 0 || scoped { crate::host::upgrade_custom_element(realm, n, &def, false) } else { wrap(realm, n) };
-                    let live_node = node_of(realm, &el).unwrap_or(n);
-                    if !state().borrow().ce_upgraded.contains(&live_node) {
-                        continue;
-                    }
+                    let el = wrap(realm, n);
                     def.call_callback(realm, &el, LifecycleCallback::Connected, &[]);
                 }
                 CeReaction::Disconnected(n) => {
@@ -1388,7 +1405,7 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
                 })
                 .map(|node| NodeRef { doc: document.doc, node }).collect()
         });
-        sstate(|s| s.ce_queue.extend(candidates.into_iter().map(CeReaction::Connected)));
+        sstate(|s| s.ce_queue.extend(candidates.into_iter().map(CeReaction::Upgrade)));
     }
     drain_ce_reactions(realm);
     // Resolve whenDefined promises.
@@ -1526,7 +1543,7 @@ fn upgrade_registry_candidates(realm: &mut Realm, candidates: Vec<NodeRef>) {
             host.ce_upgraded.contains(&node) || host.ce_failed.contains(&node)
         };
         if !registered && definition_for(node).is_some() {
-            reactions.push(if is_connected(node) { CeReaction::Connected(node) } else { CeReaction::Upgrade(node) });
+            reactions.push(CeReaction::Upgrade(node));
         }
     }
     sstate(|state| state.ce_queue.extend(reactions));

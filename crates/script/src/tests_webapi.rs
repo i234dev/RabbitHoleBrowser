@@ -548,6 +548,42 @@ fn imported_nodes_use_the_requested_registry_only_for_eligible_copies() {
 }
 
 #[test]
+fn fragment_reactions_upgrade_reinserted_children_once() {
+    let out = result_of("<!doctype html><body><div id=target></div>", r#"
+        const target = document.querySelector('#target');
+        const log = [];
+        class Child extends HTMLElement {
+            constructor() { super(); log.push('constructor:' + this.isConnected); }
+            connectedCallback() { log.push('connected'); }
+            disconnectedCallback() { log.push('disconnected'); }
+        }
+        customElements.define('x-child', Child);
+        customElements.define('x-reinsert', class extends HTMLElement {
+            connectedCallback() {
+                const child = this.firstChild;
+                child.remove();
+                this.appendChild(child);
+            }
+        });
+        customElements.define('x-detach', class extends HTMLElement {
+            connectedCallback() { this.firstChild.remove(); }
+        });
+
+        target.innerHTML = '<x-reinsert><x-child></x-child></x-reinsert>';
+        const parsed = log.splice(0).join(',');
+        const child = target.querySelector('x-child');
+        child.remove();
+        target.appendChild(child);
+        const reconnected = log.splice(0).join(',');
+        child.remove();
+        log.length = 0;
+        target.innerHTML = '<x-detach><x-child></x-child></x-detach>';
+        window.result = [parsed, reconnected, log.join(',')].join('|');
+    "#);
+    assert_eq!(out, "'constructor:true,connected|disconnected,connected|constructor:false'");
+}
+
+#[test]
 fn custom_element_reaction_order() {
     let (mut env, mut host) = setup("<html><body><x-pre a=1></x-pre></body></html>");
     run(
