@@ -1859,15 +1859,7 @@ fn n_replace_with(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
 fn n_replace_children(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "replaceChildren")?;
     // "Convert nodes into a node": one node, or a fragment of them all.
-    let node = match args.len() {
-        0 => None,
-        1 => Some(node_or_text(realm, n.doc, &args[0])?),
-        _ => {
-            let frag = NodeRef { doc: n.doc, node: with_doc(n.doc, |doc| doc.create_element("#fragment", vec![])) };
-            insert_many(realm, frag, args, None)?;
-            Some(frag)
-        }
-    };
+    let node = convert_nodes(realm, n.doc, args)?;
     if let Some(node) = node {
         ensure_replace_all_validity(realm, n, node)?;
     }

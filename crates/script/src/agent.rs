@@ -435,14 +435,10 @@ fn relative_to(e: &RealmEntry, n: NodeRef, current_retired: Option<&crate::host:
             // Retirement preserves the original document's wrapper keys.
             0
         } else {
-            let mut st = e.state.try_borrow_mut().ok()?;
-            match st.extra_docs.iter().position(|d| *d == aux) {
-                Some(i) => i as u32 + 1,
-                None => {
-                    st.extra_docs.push(aux);
-                    st.extra_docs.len() as u32
-                }
-            }
+            // A realm that never named this document has no wrappers or
+            // listeners to move. Do not retain the arena in that realm.
+            let st = e.state.try_borrow().ok()?;
+            st.extra_docs.iter().position(|d| *d == aux)? as u32 + 1
         }
     };
     Some(NodeRef { doc, node: n.node })
@@ -567,27 +563,36 @@ pub(crate) fn update_template_fragment_document(realm: &mut Realm, node: NodeRef
 /// moved node follow it, into the state of the realm owning its new
 /// document (one wrapper per node in the agent; see `owner_of`).
 pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_from_connected_tree: bool) {
-    let Some(count) = table(realm).map(|t| t.entries.len()) else { return };
+    let Some(&(first_from, first_to)) = moves.first() else { return };
+    let Some((dest, dest_sample)) = owner_of(realm, first_to) else { return };
+    let source = owner_of(realm, first_from);
     let current_retired = table(realm).and_then(|t| t.entries.get(realm.current_realm as usize)?.as_ref()?.retired.clone());
     // A node keeps the realm it was created in: one moving to a document of
     // another realm before any script saw it gets its wrapper (from its
     // creation realm) now.
-    for &(from, to) in moves {
-        let (Some((src, src_ref)), Some((dst, _))) = (owner_of(realm, from), owner_of(realm, to)) else { continue };
-        if src == dst {
-            continue;
-        }
-        let wrapped = table(realm).and_then(|t| t.entries[src].as_ref()).is_none_or(|e| e.state.try_borrow().map_or(true, |st| st.wrappers.contains_key(&src_ref)));
-        if !wrapped {
-            realm.in_realm(src as u16, |r| {
-                crate::host::wrap(r, src_ref);
-            });
+    if let Some((src, src_sample)) = source.filter(|(src, _)| *src != dest) {
+        for &(from, _) in moves {
+            let src_ref = NodeRef { doc: src_sample.doc, node: from.node };
+            let wrapped = table(realm).and_then(|t| t.entries[src].as_ref()).is_none_or(|e| e.state.try_borrow().map_or(true, |st| st.wrappers.contains_key(&src_ref)));
+            if !wrapped {
+                realm.in_realm(src as u16, |r| {
+                    crate::host::wrap(r, src_ref);
+                });
+            }
         }
     }
+    // Every move in this adoption has the same source and destination
+    // documents. Resolve document ownership and aliases once per subtree.
+    let Some(t) = table(realm) else { return };
+    let source_realms: Vec<_> = t.entries.iter().enumerate().filter_map(|(index, entry)| {
+        let entry = entry.as_ref()?;
+        let alias = relative_to(entry, first_from, current_retired.as_ref())?;
+        Some((index, alias.doc, entry.state.clone()))
+    }).collect();
+    let removed_in_foreign_realm = removed_from_connected_tree
+        && source.is_some_and(|(source, _)| source != realm.current_realm as usize);
     for &(from, to) in moves {
-        let Some((dest, dest_ref)) = owner_of(realm, to) else { continue };
-        let removed_in_foreign_realm = removed_from_connected_tree
-            && owner_of(realm, from).is_some_and(|(source, _)| source != realm.current_realm as usize);
+        let dest_ref = NodeRef { doc: dest_sample.doc, node: to.node };
         // Custom element state (upgraded, failed, its definition) follows.
         let ce_names = crate::host::with_doc(to.doc, |doc| match doc.element(to.node) {
             Some(e) if e.ns == rabbithole_dom::Namespace::Html => Some((e.tag.clone(), doc.custom_element_is(to.node).map(str::to_owned))),
@@ -600,13 +605,11 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
         let mut listeners = Vec::new();
         let mut counts = Vec::new();
         let mut handlers = Vec::new();
-        for i in 0..count {
-            let Some(e) = table(realm).and_then(|t| t.entries[i].as_ref()) else { continue };
-            let Some(from_e) = relative_to(e, from, current_retired.as_ref()) else { continue };
-            let state = e.state.clone();
+        for (index, doc, state) in &source_realms {
+            let from_e = NodeRef { doc: *doc, node: from.node };
             let Ok(mut st) = state.try_borrow_mut() else { continue };
             if let Some(obj) = st.wrappers.remove(&from_e) {
-                wrapper = Some((i, obj));
+                wrapper = Some((*index, obj));
             }
             if st.ce_upgraded.remove(&from_e) {
                 upgraded = true;
