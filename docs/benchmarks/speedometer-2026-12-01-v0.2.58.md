@@ -93,8 +93,10 @@ the harness; one of those failures was in a 0.2.57 invocation.
 
 ## Summary
 
-Across the three platforms the delivered engine measured between 0.6% and
-1.3% below 0.2.57 in median, with run-to-run differences of the same size on
-WSL2 and the M5. The candidate's results on WSL2 depended on never collecting
+Across the three platforms the medians of the delivered engine ranged from
+0.35% to 1.74% below 0.2.57: 1.31% lower score and 0.58% lower geometric-mean
+speed on native Windows, 0.35% and 1.26% on WSL2, and 0.88% and 1.74% on the
+M5. Repeated runs of the same engine differed by about 0.9% on both WSL2 and
+the M5. The candidate's results on WSL2 depended on never collecting
 closed frames, which grows memory without bound with every same-origin frame
 a page closes.

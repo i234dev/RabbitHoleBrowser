@@ -46,7 +46,7 @@ native code are released with it.
 
 On 1 December, full Speedometer 3.1 measured the 0.2.58 engine against 0.2.57
 in median: 1.31% lower score on native Windows (9 of 10 pairs slower), 0.35%
-and 1.26% below in two Dell WSL2 runs, and 0.87% and 1.74% below in two
+and 1.26% below in two Dell WSL2 runs, and 0.88% and 1.74% below in two
 MacBook Air M5 runs. [Measurements](docs/benchmarks/speedometer-2026-12-01-v0.2.58.md)
 
 Version 0.2.57 displays images that finish loading in idle same-origin frames
