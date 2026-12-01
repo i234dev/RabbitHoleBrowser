@@ -387,13 +387,12 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
             if move_roots {
                 moved_handlers.extend(l.iter().filter(|l| l.callback.is_object()).map(|l| l.callback.clone()));
             }
-            st.listeners.insert(TargetKey::Node(to), l);
-        }
-        let counts: Vec<(TargetKey, String)> = st.listener_counts.keys().filter(|(k, _)| *k == TargetKey::Node(from)).cloned().collect();
-        for key in counts {
-            if let Some(c) = st.listener_counts.remove(&key) {
-                st.listener_counts.insert((TargetKey::Node(to), key.1), c);
+            for listener in &l {
+                if let Some(((_, ty), count)) = st.listener_counts.remove_entry(&(TargetKey::Node(from), listener.ty.clone())) {
+                    st.listener_counts.insert((TargetKey::Node(to), ty), count);
+                }
             }
+            st.listeners.insert(TargetKey::Node(to), l);
         }
         let handlers: Vec<(NodeRef, String)> = st.inline_handlers.keys().filter(|(k, _)| *k == from).cloned().collect();
         for key in handlers {

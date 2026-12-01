@@ -1073,8 +1073,12 @@ pub(crate) fn remove_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: &
             Some(p) => {
                 let l = list.remove(p);
                 l.removed.set(true);
-                if let Some(c) = st.listener_counts.get_mut(&(key, ty.to_string())) {
-                    *c = c.saturating_sub(1);
+                if let std::collections::hash_map::Entry::Occupied(mut count) = st.listener_counts.entry((key, ty.to_string())) {
+                    if *count.get() <= 1 {
+                        count.remove();
+                    } else {
+                        *count.get_mut() -= 1;
+                    }
                 }
                 Some(l.callback)
             }
