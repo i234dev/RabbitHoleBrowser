@@ -962,6 +962,39 @@ fn initial_blank_frames_fire_load_once_without_replacing_the_document() {
 }
 
 #[test]
+fn fragment_replacement_delivers_blank_frame_loads_during_insertion() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, "<div id=host></div><div id=shadow-host></div>");
+        assert_eq!(eval(&engine, &mut page, r#"
+            const loads = [];
+            window.recordFrameLoad = (frame, event) => {
+                const valid = event.constructor === Event && event.isTrusted && !event.bubbles && !event.cancelable;
+                loads.push(frame.id + ':' + frame.contentDocument.body.textContent + ':' + valid);
+            };
+            document.getElementById('host').innerHTML = `
+                <section>
+                    <iframe id="first" onload="recordFrameLoad(this, event); document.getElementById('removed').remove()"></iframe>
+                    <iframe id="removed" onload="recordFrameLoad(this, event)"></iframe>
+                    <iframe id="source" src="about:blank" onload="recordFrameLoad(this, event)"></iframe>
+                    <iframe id="srcdoc" srcdoc="<p>ready</p>" onload="recordFrameLoad(this, event)"></iframe>
+                    <script>loads.push('element script ran');</script>
+                </section>`;
+            loads.push('element setter returned');
+            const shadow = document.getElementById('shadow-host').attachShadow({mode:'open'});
+            shadow.innerHTML = `
+                <iframe id="shadow" onload="recordFrameLoad(this, event)"></iframe>
+                <script>loads.push('shadow script ran');</script>`;
+            loads.push('shadow setter returned');
+            loads.join('|');
+        "#), "first::true|element setter returned|shadow::true|shadow setter returned");
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "loads.slice(4).sort().join('|')"), "source::true|srcdoc:ready:true");
+    }
+}
+
+#[test]
 fn removed_iframes_stop_exposing_their_browsing_context_synchronously() {
     let mut e = engine();
     let mut page = load(&mut e, "<iframe></iframe>");
