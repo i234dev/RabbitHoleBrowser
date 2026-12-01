@@ -303,6 +303,7 @@ impl Realm {
             let mut roots = extra.clone();
             rec.trace(&mut roots);
             roots.extend(self.template_cache.values().filter(|(_, tr)| *tr as usize == r).map(|(o, _)| *o));
+            self.modules.trace_realm(r as u16, &mut roots);
             list.push((r as u16, roots));
         }
         self.heap.set_weak_realms(list);
@@ -323,6 +324,7 @@ impl Realm {
                 *w = None;
             }
             self.template_cache.retain(|_, (_, tr)| *tr != r);
+            self.modules.release_realm(r);
             self.free_realms.push(r);
             if let Some(hook) = self.on_realm_collected {
                 hook(self, r);
@@ -347,6 +349,42 @@ impl Realm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_realm_modules_do_not_keep_it_alive() {
+        let mut realm = Realm::new();
+        let frame = realm.create_realm();
+        realm.in_realm(frame, |r| {
+            r.run_module("export function f() { return 1; } globalThis.g = () => f();", "https://example.test/frame.js").unwrap();
+            r.run_jobs();
+        });
+        assert_eq!(realm.modules.len(), 1);
+        realm.set_realm_weak(frame, Vec::new());
+        realm.gc();
+        realm.gc();
+        assert!(realm.realm_collected(frame), "the frame's module records keep its realm alive");
+        // The records are released with the realm: they hold no code.
+        assert!(!realm.modules.holds_anything());
+    }
+
+    #[test]
+    fn module_of_a_live_weak_realm_survives_collection() {
+        let mut realm = Realm::new();
+        let frame = realm.create_realm();
+        let g = realm.in_realm(frame, |r| {
+            r.run_module("let n = 41; export function f() { return ++n; } globalThis.g = f;", "https://example.test/frame.js").unwrap();
+            r.run_jobs();
+            let global = Value::Object(r.global);
+            r.get(global, PropertyKey::from("g")).unwrap()
+        });
+        realm.extra_roots.push(g.clone());
+        realm.set_realm_weak(frame, Vec::new());
+        realm.gc();
+        realm.gc();
+        assert!(!realm.realm_collected(frame));
+        let out = realm.call(g, Value::Undefined, &[]).unwrap();
+        assert_eq!(out.as_number(), Some(42.0));
+    }
 
     #[test]
     fn host_root_follows_its_document_realm() {
