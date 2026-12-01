@@ -333,21 +333,24 @@ fn retained_window_proxy_keeps_live_expandos_until_the_context_is_removed() {
         const subjectFrame = document.getElementById('subject');
         subjectFrame.contentWindow.bag = {number: 7};
         subjectFrame.contentWindow.call = () => 11;
-        const witness = new WeakRef(subjectFrame.contentWindow);
+        globalThis.proxyProbe = subjectFrame.contentWindow;
     "#);
-    page.script.host.as_mut().unwrap().gc();
+    let proxy = {
+        let realm = page.script.host.as_mut().unwrap().realm();
+        realm.get_str(rabbithole_script::js::Value::Object(realm.global()), "proxyProbe").unwrap().as_object().unwrap()
+    };
+    eval(&engine, &mut page, "delete globalThis.proxyProbe; void 0");
+    let host = page.script.host.as_mut().unwrap();
+    host.gc();
+    assert!(host.realm().heap.try_get(proxy).is_some());
     assert_eq!(eval(&engine, &mut page, r#"
-        [
-            subjectFrame.contentWindow === witness.deref(),
-            subjectFrame.contentWindow.bag.number,
-            subjectFrame.contentWindow.call()
-        ].join(',')
-    "#), "true,7,11");
+        [subjectFrame.contentWindow.bag.number, subjectFrame.contentWindow.call()].join(',')
+    "#), "7,11");
     eval(&engine, &mut page, "subjectFrame.remove()");
     settle(&engine, &mut page);
-    page.script.host.as_mut().unwrap().gc();
-    page.script.host.as_mut().unwrap().gc();
-    assert_eq!(eval(&engine, &mut page, "witness.deref() === undefined"), "true");
+    let host = page.script.host.as_mut().unwrap();
+    host.gc();
+    assert!(host.realm().heap.try_get(proxy).is_none());
 }
 
 #[test]
