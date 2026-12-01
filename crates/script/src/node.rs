@@ -5,7 +5,7 @@ use crate::env::with_env;
 use rabbithole_js::V;
 use crate::host::*;
 use rabbithole_css::{selector::{SelectorMatcher, SelectorParser}, Selector, Tokenizer};
-use rabbithole_dom::{Document, Namespace, NodeData, NodeId};
+use rabbithole_dom::{CustomElementRegistry, Document, Namespace, NodeData, NodeId};
 use rabbithole_js::{JsResult, JsStr, ObjectId, Realm, Value, ENUMERABLE, HIDDEN};
 use std::rc::Rc;
 
@@ -1139,7 +1139,9 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
     let context = tag_of(n).unwrap_or_else(|| "div".into());
     // A template's markup is its content's (the template stays the
     // context element).
-    let is_template = with_doc(n.doc, |doc| doc.element(n.node).map(|e| e.tag == "template" && e.ns == rabbithole_dom::Namespace::Html).unwrap_or(false));
+    let (is_template, registry) = with_doc(n.doc, |doc| {
+        (is_html_template(doc, n.node), fragment_registry(doc, n.node))
+    });
     let (mut frag, frag_body) = match parse_fragment_for(n, &context, html) {
         Ok(r) => r,
         Err(msg) => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to set the 'innerHTML' property on 'Element': The provided markup is invalid XML ({msg})."))),
@@ -1149,7 +1151,6 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
     let added = with_doc(n.doc, |doc| {
         doc.clear_children(n.node);
         let mut added = Vec::new();
-        let registry = doc.custom_element_registry(n.node);
         let associate = registry != rabbithole_dom::CustomElementRegistry::Global || frag.has_custom_element_registry_associations();
         let kids: Vec<rabbithole_dom::NodeId> = frag.children(frag_body).collect();
         for c in kids {
@@ -1188,6 +1189,18 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
         mark_dirty();
     }
     Ok(())
+}
+
+fn is_html_template(doc: &Document, node: NodeId) -> bool {
+    doc.element(node).is_some_and(|element| element.tag == "template" && element.ns == Namespace::Html)
+}
+
+pub(crate) fn fragment_registry(doc: &Document, context: NodeId) -> CustomElementRegistry {
+    if is_html_template(doc, context) {
+        CustomElementRegistry::Null { keep: false }
+    } else {
+        doc.custom_element_registry(context)
+    }
 }
 
 /// The HTML fragment parsing algorithm with `ctx` (local name `context`)
@@ -1269,7 +1282,7 @@ pub(crate) fn try_parse_html_into(ctx: NodeRef, html: &str) -> Result<Vec<NodeRe
     let children: Vec<_> = frag.children(frag_body).collect();
     Ok(with_doc(ctx.doc, |doc| {
         let mut out = Vec::new();
-        let registry = doc.custom_element_registry(ctx.node);
+        let registry = fragment_registry(doc, ctx.node);
         let associate = registry != rabbithole_dom::CustomElementRegistry::Global || frag.has_custom_element_registry_associations();
         for c in children {
             let copy = doc.import_subtree_taking(&mut frag, c);
