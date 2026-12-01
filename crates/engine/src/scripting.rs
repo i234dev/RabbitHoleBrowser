@@ -491,7 +491,7 @@ impl HostEnv for EngineEnv<'_> {
     fn mark_dom_dirty(&mut self) {
         self.page.script.dom_dirty = true;
         self.engine.retire_detached_frames(self.page);
-        if self.engine.shared_frame_agents {
+        if self.engine.shared_frame_agents && !self.page.frames.children.is_empty() {
             self.engine.frames.borrow_mut().forget_disconnected_focus(self.page.frame_id, &self.page.doc);
         }
     }

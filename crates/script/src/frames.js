@@ -197,10 +197,10 @@
     const documentBinding = info(id, 'watchProxyDocument', 0);
     // Keep the proxy stable as the active document changes. The currently
     // shared window is available only while its origin is accessible.
-    let lastShared = shareWindows ? info(id, 'shared', 0) || undefined : undefined;
+    let lastShared = shareWindows ? info(id, 'shared', documentBinding) || undefined : undefined;
     function sharedWindow() {
       if (!shareWindows) return undefined;
-      const current = info(id, 'shared', 0);
+      const current = info(id, 'shared', documentBinding);
       if (current) lastShared = current;
       else if (!info(id, 'closed', 0)) lastShared = undefined;
       return lastShared;
