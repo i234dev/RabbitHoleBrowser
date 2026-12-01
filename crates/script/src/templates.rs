@@ -1,6 +1,6 @@
 use crate::env::with_env;
 use crate::host::{frame_id_of, resolve_node_location, with_doc, AuxiliaryDocument, FrameDocument, NodeRef};
-use rabbithole_dom::{Document, DocumentWeak, StableNode, TemplateEndpoint, WeakStableNode};
+use rabbithole_dom::{CustomElementRegistry, Document, DocumentWeak, StableNode, TemplateEndpoint, WeakStableNode};
 use rabbithole_js::{JsResult, Realm};
 
 /// Native frame arenas needed by template attachments of this realm.
@@ -158,6 +158,22 @@ pub(crate) fn clone_node(realm: &mut Realm, source: NodeRef, owner: u32, deep: b
         with_doc(owner, |doc| doc.import_dom_tree(&snapshot, root, deep))
     };
     let copy = NodeRef { doc: owner, node };
+    if source.doc != owner {
+        // A cloned template's contents can belong to a different inert
+        // document than its host. Keep copied scoped bindings in that arena.
+        let scopes = with_doc(owner, |doc| {
+            if !doc.has_custom_element_registry_associations() {
+                return std::collections::HashSet::new();
+            }
+            doc.shadow_including_descendants(node).into_iter().filter_map(|node| match doc.custom_element_registry(node) {
+                CustomElementRegistry::Scoped(id) => Some(id),
+                _ => None,
+            }).collect::<std::collections::HashSet<_>>()
+        });
+        for id in scopes {
+            crate::shadow::retain_registry_in_document(realm, owner, CustomElementRegistry::Scoped(id));
+        }
+    }
     if with_doc(source.doc, |doc| doc.has_template_contents()) {
         clone_contents(realm, source, copy, deep)?;
     }

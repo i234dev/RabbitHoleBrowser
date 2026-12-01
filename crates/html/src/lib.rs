@@ -1926,9 +1926,12 @@ impl TreeBuilder {
             delegates_focus: flag("shadowrootdelegatesfocus"),
             keep_registry_null: flag("shadowrootcustomelementregistry"),
         });
-        if flag("shadowrootcustomelementregistry") {
-            self.doc.set_custom_element_registry(root, rabbithole_dom::CustomElementRegistry::Null { keep: true });
-        }
+        let registry = if flag("shadowrootcustomelementregistry") {
+            rabbithole_dom::CustomElementRegistry::Null { keep: true }
+        } else {
+            doc.custom_element_registry(Document::ROOT)
+        };
+        doc.set_custom_element_registry(root, registry);
         let reference = t.attrs.iter().find(|(name, _)| name == "shadowrootreferencetarget").map(|(_, value)| value.clone());
         doc.set_shadow_reference_target(root, reference);
         self.dsd_contents.insert(template, self.parser_node_from_scope(host, root));

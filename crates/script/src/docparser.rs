@@ -618,12 +618,12 @@ pub(crate) fn set_fragment_html(realm: &mut Realm, _: Value, args: &[Value]) -> 
     let html = arg_str(realm, args, 1)?;
     let run_scripts = realm.to_boolean(&arg(args, 2));
     let sanitize = arg(args, 3);
-    let (context, tag, ns, attrs, form, template) = with_doc(target.doc, |doc| {
+    let (context, tag, ns, attrs, form, template, registry) = with_doc(target.doc, |doc| {
         let ctx = doc.shadow_host(target.node).unwrap_or(target.node);
         let el = doc.element(ctx).expect("fragment context element");
         let form = doc.ancestor_or_self(ctx, |node| doc.is_element(node, "form"));
         let template = target.node == ctx && el.tag == "template" && el.ns == rabbithole_dom::Namespace::Html;
-        (ctx, el.tag.clone(), el.ns.clone(), el.attrs.clone(), form, template)
+        (ctx, el.tag.clone(), el.ns.clone(), el.attrs.clone(), form, template, crate::node::fragment_registry(doc, target.node))
     });
     let parent = if template { crate::templates::content(realm, target)? } else { target };
     let d = parent.doc;
@@ -638,6 +638,7 @@ pub(crate) fn set_fragment_html(realm: &mut Realm, _: Value, args: &[Value]) -> 
             Some(id) => doc.copy_single_node(id),
             None => doc.create_element_ns(ns.clone(), None, &tag, attrs),
         };
+        doc.set_custom_element_registry(staging, registry);
         let existing_shadow = context.and_then(|id| doc.shadow_root(id)).is_some();
         if existing_shadow {
             doc.attach_shadow(staging);

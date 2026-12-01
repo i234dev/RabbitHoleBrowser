@@ -2019,9 +2019,12 @@ impl Document {
                         keep_registry_null: self.attr(t, "shadowrootcustomelementregistry").is_some(),
                     };
                     self.shadow_info.insert(r, info);
-                    if info.keep_registry_null {
-                        self.set_custom_element_registry(r, CustomElementRegistry::Null { keep: true });
-                    }
+                    let registry = if info.keep_registry_null {
+                        CustomElementRegistry::Null { keep: true }
+                    } else {
+                        self.custom_element_registry(Self::ROOT)
+                    };
+                    self.set_custom_element_registry(r, registry);
                     let reference = self.attr(t, "shadowrootreferencetarget").map(str::to_owned);
                     self.set_shadow_reference_target(r, reference);
                     r
