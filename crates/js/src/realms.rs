@@ -259,6 +259,33 @@ impl Realm {
         self.weak_realms[r] = Some(roots);
     }
 
+    /// Move a cached host object between its document realms' root sets.
+    /// Live realms share `extra_roots`; a retired realm has its own weak set.
+    pub fn move_host_root(&mut self, object: ObjectId, source: u16, destination: u16) {
+        if source == destination {
+            return;
+        }
+        let source_was_weak = if let Some(roots) = self.weak_realms.get_mut(source as usize).and_then(Option::as_mut) {
+            roots.retain(|&root| root != object);
+            true
+        } else {
+            false
+        };
+        let value = Value::Object(object);
+        if let Some(roots) = self.weak_realms.get_mut(destination as usize).and_then(Option::as_mut) {
+            self.extra_roots.retain(|root| root.as_object() != Some(object));
+            roots.push(object);
+        } else if source_was_weak {
+            if !self.extra_roots.iter().any(|root| root.as_object() == Some(object)) {
+                self.extra_roots.push(value.clone());
+            }
+        } else {
+            return;
+        }
+        // An incremental mark may already have copied the previous root sets.
+        self.heap.shade_value(&value);
+    }
+
     /// Hand the weak realms (but the running one) and their roots to the
     /// collector, before a cycle starts.
     pub(crate) fn prepare_weak_realms(&mut self) {
@@ -314,5 +341,35 @@ impl Realm {
     /// Is realm `r` collected (or never made)?
     pub fn realm_collected(&self, r: u16) -> bool {
         r != self.current_realm && !self.realms.is_empty() && self.realms.get(r as usize).is_none_or(Option::is_none)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_root_follows_its_document_realm() {
+        let mut realm = Realm::new();
+        let first = realm.create_realm();
+        let second = realm.create_realm();
+        realm.set_realm_weak(first, Vec::new());
+        realm.set_realm_weak(second, Vec::new());
+        let object = realm.new_object();
+        realm.extra_roots.push(Value::Object(object));
+        let is_strong = |realm: &Realm| realm.extra_roots.iter().any(|root| root.as_object() == Some(object));
+
+        realm.move_host_root(object, 0, first);
+        assert!(!is_strong(&realm));
+        assert_eq!(realm.weak_realms[first as usize].as_deref(), Some(&[object][..]));
+
+        realm.move_host_root(object, first, second);
+        assert!(!is_strong(&realm));
+        assert_eq!(realm.weak_realms[first as usize].as_deref(), Some(&[][..]));
+        assert_eq!(realm.weak_realms[second as usize].as_deref(), Some(&[object][..]));
+
+        realm.move_host_root(object, second, 0);
+        assert!(is_strong(&realm));
+        assert_eq!(realm.weak_realms[second as usize].as_deref(), Some(&[][..]));
     }
 }
