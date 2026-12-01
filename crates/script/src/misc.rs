@@ -1018,28 +1018,46 @@ fn notification_request_permission(realm: &mut Realm, _this: Value, _: &[Value])
 
 // ------------------------------------------------------------ form data set
 
-/// Entry list for FormData and scripted submission, in tree order.
-pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<NodeId>, encoding: &str) -> Vec<(String, crate::FormSubmissionValue)> {
+pub(crate) enum FormEntry {
+    Native(crate::FormSubmissionValue),
+    Custom(NodeId),
+}
+
+pub(crate) fn custom_form_control(doc: &Document, node: NodeId) -> bool {
+    doc.defined_custom.contains(&node) && doc.element(node).is_some_and(|el| el.tag.contains('-'))
+}
+
+pub(crate) fn form_entry_controls(doc: &Document, form: NodeId, include_custom: bool) -> impl Iterator<Item = NodeId> + '_ {
+    doc.form_controls_with(form, move |node| include_custom && custom_form_control(doc, node))
+        .filter(move |&node| !doc.form_control_disabled(node)
+            && doc.ancestor_or_self(node, |p| doc.is_element(p, "datalist")).is_none())
+}
+
+/// Entry list for FormData and scripted submission, in tree order. Custom
+/// control values are read from their JS wrappers after the DOM borrow ends.
+pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<NodeId>, encoding: &str, include_custom: bool) -> Vec<(String, FormEntry)> {
     use crate::FormSubmissionValue::{File, Text};
+    use FormEntry::Native;
     let mut fields = Vec::new();
-    for n in doc.form_controls(form) {
+    for n in form_entry_controls(doc, form, include_custom) {
         let Some(el) = doc.element(n) else { continue };
-        if doc.form_control_disabled(n) || doc.ancestor_or_self(n, |p| doc.is_element(p, "datalist")).is_some() {
+        let name = el.attr("name").unwrap_or("").to_string();
+        if include_custom && custom_form_control(doc, n) {
+            fields.push((name, FormEntry::Custom(n)));
             continue;
         }
-        let name = el.attr("name").unwrap_or("").to_string();
         if Some(n) == submitter && doc.is_image_submit_button(n) {
             let prefix = if name.is_empty() { String::new() } else { format!("{name}.") };
             let (x, y) = doc.image_submit_coordinates(n);
-            fields.push((format!("{prefix}x"), Text(x.to_string())));
-            fields.push((format!("{prefix}y"), Text(y.to_string())));
+            fields.push((format!("{prefix}x"), Native(Text(x.to_string()))));
+            fields.push((format!("{prefix}y"), Native(Text(y.to_string()))));
             continue;
         }
         if name.is_empty() {
             continue;
         }
         if Some(n) == submitter {
-            fields.push((name, Text(el.attr("value").unwrap_or("").to_string())));
+            fields.push((name, Native(Text(el.attr("value").unwrap_or("").to_string()))));
             continue;
         }
         match el.tag.as_str() {
@@ -1048,20 +1066,20 @@ pub(crate) fn forms_data_set(doc: &Document, form: NodeId, submitter: Option<Nod
                 match ty.as_str() {
                     "checkbox" | "radio" => {
                         if doc.is_checked(n) {
-                            fields.push((name, Text(el.attr("value").unwrap_or("on").to_string())));
+                            fields.push((name, Native(Text(el.attr("value").unwrap_or("on").to_string()))));
                         }
                     }
                     "submit" | "button" | "reset" | "image" => {}
-                    "file" => fields.push((name, File { filename: String::new(), mime: "application/octet-stream".into(), bytes: Vec::new() })),
-                    "hidden" if name.eq_ignore_ascii_case("_charset_") => fields.push((name, Text(encoding.into()))),
-                    _ => fields.push((name, Text(doc.control_value(n).unwrap_or("").to_string()))),
+                    "file" => fields.push((name, Native(File { filename: String::new(), mime: "application/octet-stream".into(), bytes: Vec::new() }))),
+                    "hidden" if name.eq_ignore_ascii_case("_charset_") => fields.push((name, Native(Text(encoding.into())))),
+                    _ => fields.push((name, Native(Text(doc.control_value(n).unwrap_or("").to_string())))),
                 }
             }
-            "textarea" => fields.push((name, Text(doc.control_value(n).map(str::to_owned).unwrap_or_else(|| doc.text_content(n))))),
+            "textarea" => fields.push((name, Native(Text(doc.control_value(n).map(str::to_owned).unwrap_or_else(|| doc.text_content(n)))))),
             "select" => {
                 for o in doc.select_options(n) {
                     if doc.is_option_selected(o) && !doc.option_disabled(o) {
-                        fields.push((name.clone(), Text(doc.option_value(o))));
+                        fields.push((name.clone(), Native(Text(doc.option_value(o)))));
                     }
                 }
             }

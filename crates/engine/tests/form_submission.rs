@@ -195,3 +195,99 @@ fn named_property_form_wrappers_keep_node_and_event_identity_after_adoption() {
         "'true,false|true|true|true|default|1'",
     );
 }
+
+#[test]
+fn custom_element_form_values_keep_a_snapshot_in_owned_control_order() {
+    let (engine, mut page) = setup(
+        "<!doctype html><face-field id=external form=f name=external></face-field>\
+         <form id=f><input name=before value=1><face-field id=list></face-field>\
+         <fieldset disabled><legend><face-field id=legend name=legend></face-field></legend>\
+         <face-field id=blocked name=blocked></face-field></fieldset>\
+         <face-field id=disabled name=disabled disabled></face-field>\
+         <datalist><face-field id=suggestion name=suggestion></face-field></datalist>\
+         <face-field id=other form=separate name=other></face-field>\
+         <face-field id=upload name=upload></face-field><input name=after value=2></form>\
+         <form id=separate></form>",
+    );
+    assert_eq!(
+        engine.eval_in_page(&mut page, r#"
+            class Field extends HTMLElement {
+                static formAssociated = true;
+                constructor() { super(); this.internals = this.attachInternals(); }
+            }
+            customElements.define('face-field', Field);
+            Field.formAssociated = false;
+            const element = id => document.getElementById(id);
+            const set = (id, value) => element(id).internals.setFormValue(value);
+            for (const id of ['legend', 'blocked', 'disabled', 'suggestion', 'other']) set(id, id);
+            set('external', '\uD800');
+            const file = new File(['content'], 'file.txt', {type: 'text/plain'});
+            set('upload', file);
+            const source = new FormData();
+            source.append('repeated', 'one');
+            source.append('repeated', file);
+            source.append('retained', new File(['copied'], 'owned.txt'));
+            set('list', source);
+            source.delete('repeated');
+            source.delete('retained');
+            source.append('late', 'omitted');
+            const form = element('f'), first = new FormData(form);
+            set('external', null);
+            set('list', undefined);
+            set('upload', new FormData());
+            [
+                Array.from(first.keys()).join(','),
+                first.get('external') === '\uFFFD',
+                first.getAll('repeated')[0],
+                first.getAll('repeated')[1] === file,
+                first.get('retained').name,
+                first.get('upload') === file,
+                new FormData(element('separate')).get('other'),
+                Array.from(new FormData(form).keys()).join(',')
+            ].join('|')
+        "#),
+        "'external,before,repeated,repeated,retained,legend,upload,after|true|one|true|owned.txt|true|other|before,legend,after'",
+    );
+}
+
+#[test]
+fn custom_element_form_values_reach_get_and_multipart_requests() {
+    let (engine, mut page) = setup(
+        "<!doctype html><form id=f action=/next><input name=before value=1>\
+         <face-field id=text></face-field><face-field id=upload name=upload></face-field>\
+         <input name=after value=2></form>",
+    );
+    let (_, outcome) = engine.eval_with_outcome(&mut page, r#"
+        customElements.define('face-field', class extends HTMLElement {
+            static formAssociated = true;
+            constructor() { super(); this.internals = this.attachInternals(); }
+        });
+        const form = document.getElementById('f'), text = document.getElementById('text');
+        const upload = document.getElementById('upload');
+        text.setAttribute('name', 'a\nb');
+        text.internals.setFormValue('line\rend');
+        upload.internals.setFormValue(new File(['file payload'], 'data\rfile.txt', {type:'text/plain'}));
+        form.submit();
+    "#);
+    let request = outcome.navigation.unwrap().request;
+    assert_eq!(
+        request.url.query.as_deref(),
+        Some("before=1&a%0D%0Ab=line%0D%0Aend&upload=data%0D%0Afile.txt&after=2"),
+    );
+
+    let (_, outcome) = engine.eval_with_outcome(&mut page, r#"
+        form.method = 'post';
+        form.enctype = 'multipart/form-data';
+        form.addEventListener('formdata', ({formData}) => formData.append('last', 'tail'));
+        form.submit();
+    "#);
+    let body = outcome.navigation.unwrap().request.body.unwrap();
+    assert!(body.content_type.starts_with("multipart/form-data; boundary="));
+    let multipart = String::from_utf8(body.data).unwrap();
+    let before = multipart.find("name=\"before\"").unwrap();
+    let text = multipart.find("name=\"a%0D%0Ab\"\r\n\r\nline\r\nend").unwrap();
+    let upload = multipart.find("name=\"upload\"; filename=\"data%0Dfile.txt\"\r\nContent-Type: text/plain\r\n\r\nfile payload").unwrap();
+    let after = multipart.find("name=\"after\"").unwrap();
+    let last = multipart.find("name=\"last\"\r\n\r\ntail").unwrap();
+    assert!(before < text && text < upload && upload < after && after < last);
+}

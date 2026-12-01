@@ -98,6 +98,17 @@ impl CeDefinition {
     }
 }
 
+/// Read the definition retained by this instance. Its original realm may
+/// outlive its document and the instance may now belong to another document.
+pub(crate) fn instance_is_form_associated(realm: &mut Realm, instance: ObjectId) -> bool {
+    let key = PropertyKey::Symbol(crate::agent::custom_element_definition_key(realm));
+    realm.get_own_property(instance, &key)
+        .and_then(|property| property.value.as_object())
+        .is_some_and(|definition| {
+            realm.get_own_property(definition, &PropertyKey::str("formAssociated")).is_some()
+        })
+}
+
 #[derive(Default)]
 pub(crate) struct RegistryDefinitions {
     pub definitions: HashMap<String, std::rc::Rc<CeDefinition>>,
@@ -1439,7 +1450,8 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
             }
         }
         let fa = realm.get_str(ctor.clone(), "formAssociated")?;
-        if realm.to_boolean(&fa) {
+        let form_associated = realm.to_boolean(&fa);
+        if form_associated {
             for cb in ["formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"] {
                 let v = realm.get_str(prototype.clone(), cb)?;
                 if !v.is_undefined() && !realm.is_callable(&v) {
@@ -1447,15 +1459,18 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
                 }
             }
         }
-        Ok((observed, disable_shadow, callbacks))
+        Ok((observed, disable_shadow, form_associated, callbacks))
     })();
     registry.definitions.borrow_mut().defining = false;
-    let (observed, disable_shadow, pending_callbacks) = read?;
+    let (observed, disable_shadow, form_associated, pending_callbacks) = read?;
     let callbacks = pending_callbacks.each_ref().map(|callback| callback.as_ref().map(|root| root.value()));
     // The RAII roots protect reads through user-defined getters. Transfer
     // them to the registry's traced JS roots before dropping them.
     let values = std::iter::once(ctor.clone()).chain(callbacks.iter().flatten().cloned()).collect();
     let keepalive = realm.new_array(values);
+    if form_associated {
+        realm.define_property(keepalive, "formAssociated", Value::Bool(true), 0);
+    }
     add_root(realm, registry.references, &Value::Object(keepalive));
     drop(pending_callbacks);
     let instance_key = PropertyKey::Symbol(crate::agent::custom_element_definition_key(realm));

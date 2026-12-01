@@ -1018,6 +1018,31 @@ fn shared_node_adoption_preserves_creation_realm_after_frame_removal() {
 }
 
 #[test]
+fn shared_adopted_custom_element_can_update_form_value_after_its_frame_is_retired() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, "<!doctype html><iframe></iframe><form></form>");
+    assert_eq!(eval(&engine, &mut page, r#"
+        const frame = document.querySelector('iframe');
+        const source = frame.contentWindow;
+        class Field extends source.HTMLElement {
+            static formAssociated = true;
+            constructor() { super(); this.internals = this.attachInternals(); }
+        }
+        source.customElements.define('face-field', Field);
+        const control = new Field;
+        control.setAttribute('name', 'field');
+        control.internals.setFormValue('initial');
+        const form = document.querySelector('form');
+        form.appendChild(control);
+        frame.remove();
+        const initial = new FormData(form).get('field');
+        control.internals.setFormValue('updated');
+        [control.ownerDocument === document, initial, new FormData(form).get('field')].join('|');
+    "#), "true|initial|updated");
+}
+
+#[test]
 fn shared_adopted_node_remove_still_works_after_its_creation_frame_is_retired() {
     let mut engine = engine();
     engine.shared_frame_agents = true;

@@ -363,7 +363,9 @@
       if (getInternals(el) !== this) throw new TypeError('Illegal invocation');
       return N.internalsShadowRoot(el);
     }
-    setFormValue(value, state) { faceOnly(this, 'setFormValue'); this[S].value = value; this[S].state = state === undefined ? value : state; }
+    setFormValue(value, state) {
+      this[S].state = N.setFormSubmissionValue(this[S].el, value, state);
+    }
     get form() { return formOwnerOf(faceOnly(this, 'form')); }
     setValidity(flags = {}, message, anchor) {
       faceOnly(this, 'setValidity');
@@ -417,7 +419,7 @@
     const states = Object.create(CustomStateSet.prototype);
     hidden(states, S, new Set());
     const i = Object.create(ElementInternals.prototype);
-    hidden(i, S, { el: this, value: null, state: null, flags: {}, message: '', anchor: null, aria: {}, states });
+    hidden(i, S, { el: this, state: null, flags: {}, message: '', anchor: null, aria: {}, states });
     setInternals(this, i);
     const behaviors = options && options.behaviors;
     if (behaviors && Array.from(behaviors).some((b) => b instanceof g.HTMLSubmitButtonBehavior)) N.markFocusable(this);
