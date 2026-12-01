@@ -1250,7 +1250,7 @@ impl HostEnv for EngineEnv<'_> {
                 // A suspended document can have lost its slot in a
                 // callback. Its ancestor guards still keep the surviving
                 // owners alive while that entry point unwinds.
-                None if !registry.exists(self.page.frame_id) => {
+                None if !registry.exists(self.page.frame_id) && registry.exists(frame) => {
                     std::iter::successors(Some(frame), |&id| registry.parent(id))
                         .find_map(crate::frames::active_frame_ancestor)
                 }
