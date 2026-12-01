@@ -1286,33 +1286,38 @@ impl HostEnv for EngineEnv<'_> {
                 return None;
             }
             let before = page.script.pending_navigation.is_some();
+            let epoch = page.doc.epoch();
+            let generation = page.incr.generation();
+            let scroll = page.page_scroll;
             {
                 let mut env = EngineEnv { engine, page };
                 f(&mut env);
             }
-            if detached {
+            if detached && page.doc.epoch() != epoch {
                 page.script.dom_dirty = true;
             }
+            let repaint = page.script.dom_dirty || page.incr.dirty() || page.incr.generation() != generation
+                || page.page_scroll != scroll || page.incr.canvas_drawn || page.incr.video_frame_pending;
             let navigation = if before {
                 None
             } else {
                 page.script.pending_navigation.take().map(|nav| (nav, page.doc.live_point_identity()))
             };
-            Some(navigation)
+            Some((navigation, repaint))
         };
-        let navigation = if detached {
+        let result = if detached {
             // `with_frame` keeps the resident Page alive outside its slot
             // while a callback can remove or replace that slot.
             let result = engine.with_frame(branch, frame, &mut run).flatten();
-            if result.is_some() {
-                // Mark the current page dirty if this context still has a slot.
+            if result.as_ref().is_some_and(|(_, repaint)| *repaint) {
+                // Invalidate the raster only for work that changed the frame.
                 let _ = crate::frames::find_frame_page_mut(branch, frame);
             }
             result
         } else {
             run(branch)
         };
-        let Some(navigation) = navigation else { return false };
+        let Some((navigation, _)) = result else { return false };
         if let Some((nav, document)) = navigation {
             if document.is_active_frame_document() {
                 self.queue_frame_navigation(frame, nav.into());

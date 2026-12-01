@@ -49,6 +49,23 @@ fn eval(engine: &Engine, page: &mut Page, js: &str) -> String {
 }
 
 #[test]
+fn shared_frame_native_reads_do_not_invalidate_the_frame() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, r#"<iframe srcdoc="<p id=target data-state=ready>Text</p>"></iframe>"#);
+    eval(&engine, &mut page, "const target = document.querySelector('iframe').contentDocument.getElementById('target')");
+    settle(&engine, &mut page);
+
+    let (value, read) = engine.eval_with_outcome(&mut page, "target.getAttribute('data-state')");
+    assert_eq!(value.trim_matches(['\'', '"']), "ready");
+    assert!(!read.relayout);
+
+    let (_, write) = engine.eval_with_outcome(&mut page, "target.textContent = 'Updated'");
+    assert!(write.relayout);
+    assert_eq!(eval(&engine, &mut page, "target.textContent"), "Updated");
+}
+
+#[test]
 fn pending_custom_element_connection_follows_the_adopted_wrapper() {
     let mut engine = engine();
     engine.shared_frame_agents = true;
