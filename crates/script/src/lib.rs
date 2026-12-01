@@ -782,11 +782,12 @@ impl ScriptHost {
         })
     }
 
-    pub fn submit_form_from_user(&mut self, env: &mut dyn HostEnv, form: NodeId, submitter: Option<NodeId>) {
+    pub fn submit_form_from_user(&mut self, env: &mut dyn HostEnv, form: NodeId, submitter: Option<NodeId>) -> bool {
         self.enter(env, |realm| {
-            events::submit_from_activation(realm, NodeRef::main(form), submitter);
+            let cancelled = events::submit_from_activation(realm, NodeRef::main(form), submitter);
             shadow::flush(realm);
-        });
+            cancelled
+        })
     }
 
     pub fn close_request(&mut self, env: &mut dyn HostEnv, dialog: Option<NodeId>, after: u64) -> bool {

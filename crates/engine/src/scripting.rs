@@ -229,31 +229,54 @@ impl LocalStorage {
     pub fn load(path: std::path::PathBuf) -> LocalStorage {
         let mut ls = LocalStorage { path: Some(path.clone()), ..Default::default() };
         if let Ok(text) = std::fs::read_to_string(&path) {
-            for line in text.lines() {
-                let mut parts = line.splitn(3, '\t');
-                if let (Some(o), Some(k), Some(v)) = (parts.next(), parts.next(), parts.next()) {
-                    ls.data.entry(o.to_string()).or_default().insert(unescape(k), unescape(v));
-                }
-            }
+            ls.read_contents(&text);
         }
         ls
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
-        use std::io::Write;
-
         let Some(path) = &self.path else { return Ok(()) };
         if !self.dirty {
             return Ok(());
         }
+        self.write_snapshot(path)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn read_contents(&mut self, text: &str) {
+        for line in text.lines() {
+            let mut parts = line.splitn(3, '\t');
+            if let (Some(origin), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) {
+                self.data.entry(origin.to_string()).or_default().insert(unescape(key), unescape(value));
+            }
+        }
+    }
+
+    /// Export the current data, including storage that normally lives in memory.
+    pub fn write_snapshot(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+
         let mut out = String::new();
         for (o, m) in &self.data {
             for (k, v) in m {
                 out.push_str(&format!("{}\t{}\t{}\n", o, escape(k), escape(v)));
             }
         }
-        rabbithole_net::storage_io::atomic_write(path, |file| file.write_all(out.as_bytes()))?;
-        self.dirty = false;
+        rabbithole_net::storage_io::atomic_write(path, |file| file.write_all(out.as_bytes()))
+    }
+
+    /// Restore a saved session while retaining this storage area's persistence.
+    pub fn restore_snapshot(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut restored = LocalStorage { path: self.path.clone(), dirty: true, ..Default::default() };
+        restored.read_contents(&text);
+        restored.save()?;
+        *self = restored;
         Ok(())
     }
 
@@ -2116,15 +2139,17 @@ impl Engine {
 
     /// Run form validation, events and navigation for an actual user activation.
     pub fn submit_form_from_user(&self, page: &mut Page, form: NodeId, submitter: Option<NodeId>) -> ScriptOutcome {
-        if let Some(mut host) = page.script.host.take() {
-            {
+        let cancelled = if let Some(mut host) = page.script.host.take() {
+            let cancelled = {
                 let mut env = EngineEnv { engine: self, page };
                 host.realm().begin_task();
-                host.submit_form_from_user(&mut env, form, submitter);
+                let cancelled = host.submit_form_from_user(&mut env, form, submitter);
                 host.run_jobs(&mut env);
                 host.realm().set_deadline(None);
-            }
+                cancelled
+            };
             page.script.host = Some(host);
+            cancelled
         } else {
             let doc = &page.doc;
             let no_validate = doc.attr(form, "novalidate").is_some()
@@ -2140,8 +2165,9 @@ impl Engine {
                     EngineEnv { engine: self, page }.submit_form(form, submitter);
                 }
             }
-        }
-        self.settle(page, false)
+            false
+        };
+        self.settle(page, cancelled)
     }
 
     pub(crate) fn close_request(&self, page: &mut Page, dialog: Option<NodeId>, after: u64) -> Option<ScriptOutcome> {

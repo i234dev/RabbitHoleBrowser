@@ -438,7 +438,7 @@ pub fn double_click_at(engine: &Engine, page: &mut Page, requested: NodeId, x: f
         if disabled_pointer_target(page, hit.unwrap()) {
             result.stopped = Some("the target became disabled during the press"); break;
         }
-        let up = engine.pointer_up_counted(page, x, y, 0, mods, count);
+        let up = engine.pointer_up_before_double_click(page, x, y, count);
         if up.clicked == hit { result.clicks += 1; }
         merge(&mut result.outcome, up.outcome);
         result.request = click_request(engine, page, up.action, &mut result.outcome);

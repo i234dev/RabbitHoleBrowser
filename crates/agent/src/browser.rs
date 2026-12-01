@@ -1261,13 +1261,10 @@ impl Agent {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let ci = self.active.map(|t| self.tabs[t].ctx).unwrap_or(0);
         self.activate_ctx(ci);
-        if let Ok(mut ls) = self.contexts[ci].storage.lock() {
-            let _ = ls.save();
-        }
+        self.contexts[ci].storage.lock().map_err(|_| "localStorage poisoned")?
+            .write_snapshot(&dir.join("localstorage.txt")).map_err(|e| e.to_string())?;
         let jar = self.contexts[ci].cookies.lock().map_err(|_| "cookie jar poisoned")?.to_netscape_with_session();
         std::fs::write(dir.join("cookies.txt"), jar).map_err(|e| e.to_string())?;
-        let ls = self.contexts[ci].dir.join("localstorage.txt");
-        let _ = std::fs::copy(&ls, dir.join("localstorage.txt"));
         let urls: Vec<String> = self.tabs.iter().filter(|t| t.ctx == ci).filter_map(|t| t.page().map(|p| p.url.to_string())).collect();
         std::fs::write(dir.join("tabs.txt"), urls.join("\n")).map_err(|e| e.to_string())?;
         Ok(format!("Session of context \"{}\" saved to {} ({} cookies, {} tabs).", self.contexts[ci].name, dir.display(), self.contexts[ci].cookies.lock().map(|j| j.len()).unwrap_or(0), urls.len()))
@@ -1277,10 +1274,9 @@ impl Agent {
     pub fn load_session(&mut self, dir: &Path, ctx_name: &str) -> Result<(usize, Vec<String>), String> {
         let jar = CookieJar::load(&dir.join("cookies.txt")).map_err(|e| format!("cannot read {}: {e}", dir.join("cookies.txt").display()))?;
         let ci = self.context_index(ctx_name);
-        *self.contexts[ci].cookies.lock().map_err(|_| "poisoned")? = jar;
-        let target = self.contexts[ci].dir.join("localstorage.txt");
-        let _ = std::fs::copy(dir.join("localstorage.txt"), &target);
-        *self.contexts[ci].storage.lock().map_err(|_| "poisoned")? = LocalStorage::load(target);
+        self.contexts[ci].storage.lock().map_err(|_| "localStorage poisoned")?
+            .restore_snapshot(&dir.join("localstorage.txt")).map_err(|e| e.to_string())?;
+        *self.contexts[ci].cookies.lock().map_err(|_| "cookie jar poisoned")? = jar;
         let urls = std::fs::read_to_string(dir.join("tabs.txt")).unwrap_or_default().lines().map(|s| s.to_string()).filter(|s| !s.is_empty()).collect();
         Ok((ci, urls))
     }

@@ -5,6 +5,7 @@
 //! wait for pending requests.
 
 use std::collections::VecDeque;
+use std::io::{self, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,6 +122,11 @@ impl NetLog {
         }
     }
 
+    /// Save a bounded copy of an API stream as it is consumed.
+    pub(crate) fn retain_stream(self: &Arc<Self>, id: u64, reader: Box<dyn Read + Send>) -> Box<dyn Read + Send> {
+        Box::new(LoggedBody { reader, log: self.clone(), id, bytes: Some(Vec::new()) })
+    }
+
     /// Record a failed request.
     pub fn fail(&self, id: u64, error: &str) {
         let mut q = self.entries.lock().unwrap();
@@ -156,5 +162,38 @@ impl NetLog {
 
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
+    }
+}
+
+struct LoggedBody {
+    reader: Box<dyn Read + Send>,
+    log: Arc<NetLog>,
+    id: u64,
+    bytes: Option<Vec<u8>>,
+}
+
+impl Read for LoggedBody {
+    fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(destination)?;
+        if destination.is_empty() {
+            return Ok(count);
+        }
+        if count == 0 {
+            if let Some(bytes) = self.bytes.take() {
+                let mut entries = self.log.entries.lock().unwrap();
+                if let Some(entry) = entries.iter_mut().rev().find(|entry| entry.id == self.id) {
+                    entry.size = Some(bytes.len() as u64);
+                    entry.body = Some(Arc::new(bytes));
+                    entry.duration = Some(entry.started.elapsed());
+                }
+            }
+        } else if let Some(bytes) = &mut self.bytes {
+            if count <= MAX_KEPT_BODY - bytes.len() {
+                bytes.extend_from_slice(&destination[..count]);
+            } else {
+                self.bytes = None;
+            }
+        }
+        Ok(count)
     }
 }

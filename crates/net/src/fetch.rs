@@ -1805,6 +1805,11 @@ impl Fetcher {
                 }
                 return;
             }
+            if has_body && content_length.is_none_or(|length| length <= crate::netlog::MAX_KEPT_BODY as u64) {
+                if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
+                    body = log.retain_stream(id, body);
+                }
+            }
             let lookahead = match (has_body, h1_framing) {
                 (true, Some(Framing::Length(length))) => usize::try_from(length).ok()
                     .filter(|&length| (1..=FETCH_BODY_CHUNK_BYTES.min(fetcher.max_body)).contains(&length))

@@ -2484,27 +2484,31 @@ fn end_submission_events(form: NodeRef) {
 }
 
 /// Run the activation/requestSubmit path once for all interactive submissions.
-pub(crate) fn submit_from_activation(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) {
-    if form.doc != 0 || state().borrow().constructing_form_data.contains(&form)
-        || !with_doc(form.doc, |doc| doc.is_connected(form.node)) || !begin_submission_events(form) {
-        return;
+pub(crate) fn submit_from_activation(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) -> bool {
+    if form.doc != 0 || state().borrow().constructing_form_data.contains(&form) {
+        return false;
     }
-    let may_submit = prepare_submission(realm, form, submitter) && {
+    let document = with_doc(form.doc, |doc| doc.is_connected(form.node).then(|| doc.weak_identity()));
+    let Some(document) = document.filter(|_| begin_submission_events(form)) else { return false };
+    let still_active = || with_doc(form.doc, |doc| document.is_for(doc) && doc.is_connected(form.node));
+    let ready = prepare_submission(realm, form, submitter) && still_active();
+    let cancelled = ready && {
         let target = TargetKey::Node(form);
         if !any_listener_on_path(realm, target, "submit") {
-            true
+            false
         } else {
             let event = create_event(realm, "SubmitEvent", "submit", &EventInit::simple(true, true), true);
             let _event_root = realm.root_object(event);
             let source = wrap_opt(realm, form.doc, submitter);
             realm.define_property(event, "submitter", source, ACC);
-            !dispatch_object(realm, target, event, None).default_prevented
+            dispatch_object(realm, target, event, None).default_prevented
         }
     };
     end_submission_events(form);
-    if may_submit {
+    if ready && !cancelled && still_active() {
         complete_form_submission(realm, form, submitter);
     }
+    cancelled
 }
 
 pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitter: Option<NodeId>) {

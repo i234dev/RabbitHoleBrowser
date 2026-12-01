@@ -1057,10 +1057,20 @@ impl Engine {
 
     /// A pointer release belonging to the supplied consecutive-click count.
     pub fn pointer_up_counted(&self, page: &mut Page, x: f32, y: f32, button: u8, m: Modifiers, count: u8) -> PointerUp {
+        self.finish_pointer_up(page, x, y, button, m, count, true)
+    }
+
+    /// Release with the supplied click count, leaving double-click dispatch
+    /// to the embedder after it has resolved the click's default action.
+    pub fn pointer_up_before_double_click(&self, page: &mut Page, x: f32, y: f32, count: u8) -> PointerUp {
+        self.finish_pointer_up(page, x, y, BUTTON_PRIMARY, Modifiers::default(), count, false)
+    }
+
+    pub(crate) fn finish_pointer_up(&self, page: &mut Page, x: f32, y: f32, button: u8, m: Modifiers, count: u8, dispatch_double_click: bool) -> PointerUp {
         page.pointer.primary_press_at = None;
         page.pointer.selection_press = None;
         let dragged = std::mem::take(&mut page.pointer.dragged);
-        if let Some(up) = self.frame_pointer_up(page, x, y, button, m, count) {
+        if let Some(up) = self.frame_pointer_up(page, x, y, button, m, count, dispatch_double_click) {
             return up;
         }
         let mut out = ScriptOutcome::default();
@@ -1165,7 +1175,10 @@ impl Engine {
                 if !dispatched { clicked = None; }
                 action = a;
                 out.merge(o);
-                if count == 2 && dispatched && out.navigation.is_none() && document.is_for(&page.doc) && page.doc.is_connected(c) {
+                if dispatch_double_click && count == 2 && dispatched && out.navigation.is_none()
+                    && document.is_for(&page.doc) && page.doc.is_connected(c)
+                    && !chain(&page.doc, c).into_iter().any(|n| is_disabled_control(&page.doc, n))
+                {
                     self.dispatch_into(page, &mut out, c, "dblclick", counted_mouse(x, y, button, m, count));
                 }
             } else if button == BUTTON_AUXILIARY {
@@ -1382,6 +1395,7 @@ impl Engine {
         }
         *dispatched = true;
         let prevented = self.dispatch_into(page, &mut out, target, "click", counted_mouse(x, y, BUTTON_PRIMARY, m, count));
+        out.default_prevented = prevented;
         // Do not apply old activation nodes or roll back their checked state
         // into a replacement document with recycled NodeIds.
         if !document.is_for(&page.doc) { return (ClickAction::None, out); }
@@ -1482,7 +1496,9 @@ impl Engine {
                         if let Some(coordinates) = image_coordinates.filter(|_| page.doc.is_image_submit_button(a)) {
                             page.doc.set_image_submit_coordinates(a, coordinates);
                         }
-                        out.merge(self.submit_form_from_user(page, form, Some(a)));
+                        let submission = self.submit_form_from_user(page, form, Some(a));
+                        out.default_prevented = submission.default_prevented;
+                        out.merge(submission);
                         ClickAction::Changed
                     }
                     _ => ClickAction::None,

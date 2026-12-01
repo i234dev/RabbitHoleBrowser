@@ -296,7 +296,10 @@
         const shared = sharedWindow();
         if (shared) {
           if (key === 'globalThis') return p;
-          return Reflect.get(shared, key, shared);
+          const value = Reflect.get(shared, key, shared);
+          // A named child can come from the foreign Window's own lookup.
+          // Return the same WindowProxy as indexed access in this realm.
+          return value !== null && typeof value === 'object' ? info(id, 'observeWindow', value) : value;
         }
         // A same-origin frame's window is a Window: this realm's interface
         // stands in for the frame's (see below), so code that checks
