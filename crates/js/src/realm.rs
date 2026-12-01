@@ -258,6 +258,10 @@ pub struct Realm {
     /// `new.target` for the innermost native constructor call.
     pub new_target_stack: Vec<Value>,
     pub gc_threshold: usize,
+    /// A realm became weak (a frame's document is gone) since the last
+    /// cycle started: idle time runs a cycle to collect it, as a frame's
+    /// own agent used to be dropped between tasks.
+    pub(crate) gc_wanted: bool,
     /// [`crate::alloc::thread_bytes_in_use`] after the last collection, and
     /// how much it may grow before the next one.
     gc_bytes_base: isize,
@@ -560,6 +564,7 @@ impl Realm {
             closure_shapes: None,
             new_target_stack: Vec::new(),
             gc_threshold: 200_000,
+            gc_wanted: false,
             gc_bytes_base: 0,
             gc_bytes_budget: GC_MIN_BYTES,
             gcx: GcPacing::from_env(),
@@ -1077,6 +1082,7 @@ impl Realm {
         self.reap_realms();
         let roots = self.gc_roots();
         self.prepare_weak_realms();
+        self.gc_wanted = false;
         if crate::gcstats::enabled() {
             crate::gcstats::record_phase(0, t0.elapsed());
         }
@@ -1137,6 +1143,7 @@ impl Realm {
             self.reap_realms();
             let roots = self.gc_roots();
             self.prepare_weak_realms();
+            self.gc_wanted = false;
             self.heap.start_cycle(&roots);
             self.gcx.cycle_start = t0;
             self.gcx.cycle_alloc = self.heap.allocated_total;
@@ -1269,7 +1276,7 @@ impl Realm {
             if deadline <= now + GC_IDLE_MIN {
                 return self.heap.phase() != crate::heap::GcPhase::Idle;
             }
-            if self.heap.phase() == crate::heap::GcPhase::Idle && !self.gc_due(1, 2) {
+            if self.heap.phase() == crate::heap::GcPhase::Idle && !self.gc_wanted && !self.gc_due(1, 2) {
                 return false;
             }
             if self.gc_slice(crate::heap::GcBudget::until(deadline), true) {
