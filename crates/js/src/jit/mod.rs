@@ -339,17 +339,23 @@ impl Drop for JitCode {
 /// without one). Returns whether some is left.
 pub fn release_deferred_code(deadline: Option<std::time::Instant>) -> bool {
     loop {
-        let batch: Vec<CodeMem> = DEFERRED.with(|d| {
-            let mut d = d.borrow_mut();
-            let n = d.len().saturating_sub(64);
-            d.split_off(n)
-        });
+        // (Also reached from a realm dropped by another thread-local's
+        // destructor: the queue may be gone or in use then.)
+        let batch: Vec<CodeMem> = DEFERRED
+            .try_with(|d| match d.try_borrow_mut() {
+                Ok(mut d) => {
+                    let n = d.len().saturating_sub(64);
+                    d.split_off(n)
+                }
+                Err(_) => Vec::new(),
+            })
+            .unwrap_or_default();
         if batch.is_empty() {
             return false;
         }
         drop(batch);
         if deadline.is_some_and(|t| std::time::Instant::now() >= t) {
-            return DEFERRED.with(|d| !d.borrow().is_empty());
+            return deferred_code() > 0;
         }
     }
 }
@@ -363,7 +369,7 @@ impl Drop for Realm {
 }
 
 fn deferred_code() -> usize {
-    DEFERRED.with(|d| d.borrow().len())
+    DEFERRED.try_with(|d| d.try_borrow().map_or(0, |d| d.len())).unwrap_or(0)
 }
 
 fn matches(pats: &[String], code: &FunctionCode) -> bool {
