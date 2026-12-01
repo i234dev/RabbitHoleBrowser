@@ -1767,12 +1767,25 @@ fn call_event_function(realm: &mut Realm, entry: &EventPathEntry, function: Valu
     realm.call(function, current, arguments)
 }
 
+fn listener_target_fully_active(realm: &Realm, entry: &EventPathEntry) -> bool {
+    match entry.key {
+        TargetKey::Node(_) => crate::agent::node_document_fully_active(realm, &entry.invocation_target),
+        _ => crate::agent::realm_fully_active(realm, realm.current_realm),
+    }
+}
+
+fn listener_callback_fully_active(realm: &mut Realm, callback: &Value) -> bool {
+    let Some(object) = callback.as_object() else { return true };
+    let owner = crate::agent::object_realm(realm, object);
+    crate::agent::realm_fully_active(realm, owner)
+}
+
 fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, checkpoint: bool) -> bool {
     let key = entry.key;
     let current = &entry.invocation_target;
     let ev = Value::Object(eid);
     let Some(h) = inline_handler(realm, key, current, ty) else { return false };
-    if crate::agent::multi_realm(realm) && crate::agent::callback_inactive(realm, &h) {
+    if crate::agent::multi_realm(realm) && !listener_callback_fully_active(realm, &h) {
         return false;
     }
     // Each listener of a top-level dispatch is a watchdog task of its own.
@@ -1820,15 +1833,14 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
             None => Vec::new(),
         }
     };
-    // Several realms (same-origin frames): listeners of a document that is
-    // no longer fully active, and callbacks of such a realm, do not run.
+    // A previous listener can move the current target to another document.
+    // Resolve its owner each time while keeping the original listener list.
     let shared = (!snapshot.is_empty() || !capture) && crate::agent::multi_realm(realm);
-    if shared && !crate::agent::realm_fully_active(realm, realm.current_realm) {
-        return false;
-    }
     // Content-attribute handlers (`onclick="..."`) come first when no IDL
     // handler marker has been registered yet.
-    if !capture && !snapshot.iter().any(|l| l.is_handler) {
+    if !capture && !snapshot.iter().any(|l| l.is_handler)
+        && (!shared || listener_target_fully_active(realm, entry))
+    {
         ran |= run_inline_handler(realm, entry, eid, ty, checkpoint);
     }
     for l in snapshot {
@@ -1838,11 +1850,14 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
         if immediate_stopped(realm, eid) {
             break;
         }
+        if shared && !listener_target_fully_active(realm, entry) {
+            continue;
+        }
         if l.is_handler {
             ran |= run_inline_handler(realm, entry, eid, ty, checkpoint);
             continue;
         }
-        if shared && crate::agent::callback_inactive(realm, &l.callback) {
+        if shared && !listener_callback_fully_active(realm, &l.callback) {
             continue;
         }
         if l.once {

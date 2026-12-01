@@ -486,6 +486,22 @@ fn owner_of(realm: &Realm, n: NodeRef) -> Option<(usize, NodeRef)> {
     Some((i, n))
 }
 
+/// Read a node's current document from its wrapper, which is repointed
+/// during adoption even when the wrapper itself is already on an event path.
+pub(crate) fn node_document_fully_active(realm: &Realm, node: &Value) -> bool {
+    let Some(held) = crate::host::host_obj(realm, node).and_then(|id| realm.host_data::<HeldNode>(id)) else {
+        return false;
+    };
+    let owner = if held.node.doc == 0 {
+        // The binding already names its exact document by realm serial.
+        // No auxiliary document alias is needed to check an old owner.
+        entry_index(realm, held.serial)
+    } else {
+        held.resolve(realm).and_then(|node| owner_of(realm, node)).map(|(index, _)| index as u16)
+    };
+    owner.is_some_and(|owner| realm_fully_active(realm, owner))
+}
+
 pub(crate) fn template_attachment_owner(realm: &Realm, host: NodeRef) -> Option<&RealmEntry> {
     let table = table(realm)?;
     if let Some(auxiliary) = crate::host::AuxiliaryDocument::lookup(host.doc) {
