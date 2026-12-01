@@ -276,7 +276,7 @@ mod tests {
                 Ok((AuxiliaryDocument::lookup(fragment.doc).unwrap(), fragment.node))
             }).unwrap();
 
-            let mut frame_env = MockEnv::new("<p>old frame</p>");
+            let mut frame_env = MockEnv::new("<head><base href='../assets/'></head><body><p>old frame</p>");
             let mut frame = crate::ScriptHost::new_in_agent(&mut frame_env, &parent.agent());
             let frame_realm = frame.index;
             let wrappers = frame.enter(&mut frame_env, |realm| {
@@ -289,6 +289,7 @@ mod tests {
                 });
             }
 
+            frame_env.doc.url = Some("https://example.test/loaded/old.html".into());
             frame_env.doc.retire_frame_document();
             frame.retire_document(std::mem::replace(&mut frame_env.doc, Document::new()));
             drop(frame);
@@ -302,8 +303,10 @@ mod tests {
                 console.log(keep.content.textContent, keep.outerHTML,
                             keep.content.ownerDocument.defaultView === null,
                             keep.content.ownerDocument.body.textContent);
+                console.log(keep.content.ownerDocument.URL, keep.content.baseURI);
             "#);
-            assert_eq!(out, ["payload <template>payload</template> true old frame"]);
+            assert_eq!(out, ["payload <template>payload</template> true old frame",
+                             "https://example.test/loaded/old.html https://example.test/assets/"]);
             if keep_wrappers {
                 let out = run(&mut env, &mut parent, r#"
                     console.log(keep.content === savedFragment,

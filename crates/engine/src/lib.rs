@@ -1474,6 +1474,10 @@ impl Drop for Page {
         // Same-origin frames share an agent: other realms may still hold
         // this document's nodes. Its realm keeps the document for them.
         if let Some(host) = self.script.host.as_mut().filter(|h| h.shares_agent()) {
+            self.doc.url = Some(host.location_override().unwrap_or_else(|| self.url.to_string()));
+            if self.doc.fallback_base.is_none() && self.url.scheme == "about" {
+                self.doc.fallback_base = Some(self.base_url.to_string());
+            }
             host.retire_document(std::mem::replace(&mut self.doc, Document::new()));
         }
     }
