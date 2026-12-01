@@ -550,13 +550,36 @@ fn d_create_attribute(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
 
 fn d_import_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    let Some(n) = node_of(realm, &arg(args, 0)) else {
+    let node = arg(args, 0);
+    let Some(mut n) = node_of(realm, &node) else {
         return Err(realm.throw_type_error("parameter 1 is not of type 'Node'"));
+    };
+    let options = arg(args, 1);
+    let registry_option = if options.is_object() || options.is_null() {
+        let value = dict_value(realm, &options, "customElementRegistry")?;
+        Some(realm.root(value))
+    } else {
+        None
+    };
+    let fallback = match registry_option.as_ref().map(|root| root.value()) {
+        Some(value) if !value.is_undefined() => Some(crate::shadow::registry_binding_from_value(realm, d, &value)?),
+        _ => None,
+    };
+    let deep = if registry_option.is_some() {
+        let self_only = dict_bool(realm, &options, "selfOnly")?.unwrap_or(false);
+        // Dictionary getters can adopt the source node while converting options.
+        n = node_of(realm, &node).ok_or_else(|| realm.throw_type_error("parameter 1 is not of type 'Node'"))?;
+        !self_only
+    } else {
+        realm.to_boolean(&options)
     };
     if n.node == Document::ROOT || with_doc(n.doc, |doc| doc.shadow_host(n.node).is_some()) {
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", "Failed to execute 'importNode' on 'Document': The node provided is a document or a shadow root, which may not be imported."));
     }
-    let deep = realm.to_boolean(&arg(args, 1));
+    let destination = crate::shadow::document_registry_binding(realm, d);
+    let fallback = fallback.unwrap_or(destination);
+    let source = if n.doc == d { destination } else { crate::shadow::document_registry_binding(realm, n.doc) };
+    let source_has_global = source == rabbithole_dom::CustomElementRegistry::Global;
     let copy = if n.doc == d {
         with_doc(d, |doc| doc.clone_subtree(n.node, deep))
     } else {
@@ -570,6 +593,10 @@ fn d_import_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
         let root = tmp.first_child(Document::ROOT).unwrap();
         with_doc(d, |doc| doc.import_subtree(&tmp, root))
     };
+    let scopes = with_doc(d, |doc| doc.resolve_imported_custom_element_registries(copy, source_has_global, destination, fallback));
+    for id in scopes {
+        crate::shadow::retain_registry_in_document(realm, d, rabbithole_dom::CustomElementRegistry::Scoped(id));
+    }
     let copy = NodeRef { doc: d, node: copy };
     node::copy_scripts_started(n, copy);
     crate::shadow::queue_upgrades(copy);

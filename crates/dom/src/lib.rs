@@ -3,7 +3,7 @@
 //! Nodes live in a `Vec` and reference each other by index (`NodeId`), which
 //! keeps the tree cheap to build and trivially `Send`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod details;
@@ -789,6 +789,46 @@ impl Document {
                 self.set_custom_element_registry(node, next);
             }
         }
+    }
+
+    /// Resolve registry associations on a copy produced by `importNode`.
+    pub fn resolve_imported_custom_element_registries(
+        &mut self, root: NodeId, source_has_global: bool, destination: CustomElementRegistry,
+        fallback: CustomElementRegistry,
+    ) -> HashSet<u64> {
+        let no_registry = CustomElementRegistry::Null { keep: false };
+        let global = destination.effective_global();
+        let mut scoped = HashSet::default();
+        if source_has_global && global == CustomElementRegistry::Global && !self.has_custom_element_registry_associations() {
+            return scoped;
+        }
+        let mut pending = vec![(root, fallback)];
+        while let Some((node, mut child_fallback)) = pending.pop() {
+            let shadow = self.is_shadow_root(node);
+            if shadow || self.tag(node).is_some_and(|tag| !tag.starts_with('#')) {
+                let old = self.custom_element_registry(node);
+                let next = match old {
+                    CustomElementRegistry::Global if source_has_global => global,
+                    CustomElementRegistry::Global | CustomElementRegistry::Null { keep: false } if !shadow => child_fallback,
+                    CustomElementRegistry::Global => no_registry,
+                    _ => old,
+                };
+                if next != old {
+                    self.set_custom_element_registry(node, next);
+                }
+                if let CustomElementRegistry::Scoped(id) = next {
+                    scoped.insert(id);
+                }
+                if matches!(old, CustomElementRegistry::Null { keep: true }) {
+                    child_fallback = no_registry;
+                }
+            }
+            pending.extend(self.children(node).map(|child| (child, child_fallback)));
+            if let Some(shadow) = self.shadow_root(node) {
+                pending.push((shadow, no_registry));
+            }
+        }
+        scoped
     }
 
     /// The DOCTYPE child of the document, if any.
