@@ -2133,20 +2133,25 @@ fn template_content_keeps_its_fragment_through_explicit_and_host_adoption() {
 
 #[test]
 fn template_content_reflects_urls_against_its_actual_document() {
-    let (mut env, mut host) = setup("<base href='https://example.test/own/'><body></body>");
+    let (mut env, mut host) = setup("<body></body>");
     let out = run(&mut env, &mut host, r#"
         const template = document.createElement('template');
         template.innerHTML = '<a href="relative.html"></a><img src="pic.png"><link href="theme.css"><form></form>';
         const [anchor, image, link, form] = template.content.children;
         anchor.hash = '#ignored';
-        console.log(template.content.baseURI, anchor.href, image.src, link.href, form.action);
+        const missingAction = form.action;
+        form.action = 'submit.html';
+        console.log(template.content.baseURI, anchor.href, image.src, link.href, missingAction, form.action);
         document.body.appendChild(template.content);
         anchor.hash = '#live';
-        console.log(anchor.href, image.src, link.href, form.action === document.URL);
+        console.log(anchor.href, image.src, link.href, form.action);
+        form.action = '';
+        console.log(form.action === document.URL);
     "#);
     assert_eq!(out, [
-        "about:blank relative.html pic.png theme.css about:blank",
-        "https://example.test/own/relative.html#live https://example.test/own/pic.png https://example.test/own/theme.css true",
+        "about:blank relative.html pic.png theme.css about:blank submit.html",
+        "https://example.test/dir/relative.html#live https://example.test/dir/pic.png https://example.test/dir/theme.css https://example.test/dir/submit.html",
+        "true",
     ]);
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
