@@ -1782,8 +1782,9 @@ impl Engine {
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
-        if child.url.scheme == "about" && child.url.path == "blank" && child.base_url == child.url {
-            child.base_url = frame_document_base(page);
+        if child.url.scheme == "about" && child.url.path == "blank"
+            && child.base_url == child.url && child.doc.fallback_base.is_none() {
+            child.inherit_about_base(frame_document_base(page));
         }
         // A mature response commits the document before its first parser
         // script. While that script calls back into its parent, lookups

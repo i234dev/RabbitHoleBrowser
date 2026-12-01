@@ -170,6 +170,7 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
                 "/async/fast.js" => ("200 OK", "text/javascript", "mark('fast:' + document.currentScript.id); document.write('<p id=ignored>'); Promise.resolve().then(() => mark('fast job'))"),
                 "/async/child.js" => ("200 OK", "text/javascript", "parent.mark('child script')"),
                 "/async/missing.js" => ("404 Not Found", "text/javascript", "mark('unexpected')"),
+                "/attachment" => ("200 OK", "application/octet-stream", "download"),
                 "/leave/first" => ("200 OK", "text/html", "
                     <script>
                         window.onbeforeunload = () => {
@@ -187,10 +188,11 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
                 path if path.ends_with(".svg") => ("200 OK", "image/svg+xml", r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>"#),
                 _ => ("200 OK", "text/html", "<p>"),
             };
+            let disposition = if path == "/attachment" { "Content-Disposition: attachment; filename=download.bin\r\n" } else { "" };
             let gate = gates.remove(path.as_str());
             if path != "/favicon.ico" && tx.send((path, referrer)).is_err() { break; }
             let mut respond = move || {
-                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{disposition}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             };
             if let Some(gate) = gate {
                 std::thread::spawn(move || {
@@ -204,6 +206,24 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
         }
     });
     FrameRequestRecorder { origin, requests, _stop: stop }
+}
+
+#[test]
+fn download_fallback_document_inherits_its_owners_base_url() {
+    for shared in [false, true] {
+        let recorder = record_frame_requests();
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+        let mut page = engine.load_html(r#"
+            <!doctype html><base href="/assets/">
+            <script>var loaded = '';</script>
+            <iframe src="/attachment" onload="loaded = [this.contentDocument.URL, this.contentDocument.baseURI].join(',')"></iframe>
+        "#, url, Viewport { width: 800.0, height: 600.0 });
+        settle(&engine, &mut page);
+        assert_eq!(recorder.paths(), ["/attachment"]);
+        assert_eq!(eval(&engine, &mut page, "loaded"), format!("about:blank,{}/assets/", recorder.origin));
+    }
 }
 
 #[test]

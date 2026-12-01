@@ -466,7 +466,7 @@ impl Loader {
             return bound.load_document_with_base(doc, url, fallback_base, viewport);
         }
         let title = doc.title().unwrap_or_default();
-        let fallback = fallback_base.unwrap_or_else(|| url.clone());
+        let fallback = fallback_base.as_ref().unwrap_or(&url);
         let base_url = doc
             .find_element("base")
             .and_then(|b| doc.attr(b, "href"))
@@ -535,9 +535,9 @@ impl Loader {
         let scripts = if !self.load_scripts {
             Vec::new()
         } else if self.defer_scripts {
-            self.plan_scripts(&doc, &fallback)
+            self.plan_scripts(&doc, fallback)
         } else {
-            self.collect_scripts(&doc, &fallback)
+            self.collect_scripts(&doc, fallback)
         };
         if debug {
             eprintln!("[load] scripts {:?}", t.elapsed());
@@ -545,8 +545,8 @@ impl Loader {
         let css_font_faces = css_font_faces(&styles.font_faces, &fonts, &HashSet::new());
         drop(styles);
         let mut doc = doc;
-        if url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc") {
-            doc.fallback_base = Some(fallback.to_string());
+        if let Some(inherited) = fallback_base.filter(|_| url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc")) {
+            doc.fallback_base = Some(inherited.to_string());
         }
         doc.css_font_faces = css_font_faces;
 
@@ -1860,7 +1860,7 @@ impl Engine {
                 if page.url.scheme == "about" && page.url.path == "blank" {
                     if let Some(info) = context.host.info(context.id) {
                         page.frame_origin = Some(info.origin);
-                        page.base_url = info.base_url;
+                        page.inherit_about_base(info.base_url);
                     }
                 }
                 context.host.document_changed(context.id, page.url.clone(), frames::page_origin(&page));
@@ -2732,6 +2732,11 @@ pub(crate) fn in_noscript(doc: &rabbithole_dom::Document, mut n: NodeId) -> bool
 }
 
 impl Page {
+    fn inherit_about_base(&mut self, inherited: Url) {
+        self.doc.fallback_base = Some(inherited.to_string());
+        self.base_url = inherited;
+    }
+
     fn declarative_refresh_started(&self) -> bool {
         self.script.declarative_refresh_document.as_ref().is_some_and(|doc| doc.is_for(&self.doc))
     }
