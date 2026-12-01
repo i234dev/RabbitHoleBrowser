@@ -590,7 +590,7 @@ fn d_import_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
     for id in scopes {
         crate::shadow::retain_registry_in_document(realm, copy.doc, rabbithole_dom::CustomElementRegistry::Scoped(id));
     }
-    crate::shadow::queue_upgrades(copy);
+    crate::shadow::queue_upgrades(realm, copy);
     crate::shadow::drain_ce_reactions(realm);
     Ok(wrap(realm, copy))
 }

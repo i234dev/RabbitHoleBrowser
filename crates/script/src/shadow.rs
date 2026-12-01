@@ -7,7 +7,7 @@
 
 use crate::host::*;
 use crate::node::{self, ChildListChange};
-use rabbithole_dom::{valid_custom_element_name, CustomElementRegistry as RegistryBinding, Document, DocumentWeak, NodeId, ShadowInfo};
+use rabbithole_dom::{valid_custom_element_name, CustomElementRegistry as RegistryBinding, Document, DocumentWeak, NodeId, ShadowInfo, StableNode};
 use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Root, Value, CONFIGURABLE, ENUMERABLE};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -18,7 +18,12 @@ const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 /// A queued custom element reaction (run by [`drain_ce_reactions`]).
 #[derive(Debug)]
 pub enum CeReaction {
-    Upgrade(NodeRef),
+    Upgrade {
+        node: NodeRef,
+        target: StableNode,
+        definition: Rc<CeDefinition>,
+        keepalive: Root,
+    },
     /// Connection of an element that was already custom when inserted.
     Connected(NodeRef),
     Disconnected(NodeRef),
@@ -29,9 +34,15 @@ pub enum CeReaction {
 }
 
 impl CeReaction {
+    fn upgrade(realm: &mut Realm, node: NodeRef, definition: Rc<CeDefinition>) -> Self {
+        let target = with_doc(node.doc, |doc| doc.stable_node(node.node));
+        let keepalive = realm.root_object(definition.keepalive);
+        Self::Upgrade { node, target, definition, keepalive }
+    }
+
     fn target_mut(&mut self) -> &mut NodeRef {
         match self {
-            Self::Upgrade(node) | Self::Connected(node) | Self::Disconnected(node) | Self::Moved(node)
+            Self::Upgrade { node, .. } | Self::Connected(node) | Self::Disconnected(node) | Self::Moved(node)
             | Self::Adopted(node, ..) | Self::Attr(node, ..) => node,
         }
     }
@@ -62,6 +73,7 @@ impl LifecycleCallback {
 
 /// A custom element definition. It retains the lifecycle callbacks read
 /// at definition time, even if the prototype changes later.
+#[derive(Debug)]
 pub struct CeDefinition {
     pub name: String,
     pub ctor: Value,
@@ -124,6 +136,23 @@ struct Registry {
     agent: *const Realm,
     /// Arena identity prevents navigation from replacing an associated document.
     documents: RefCell<Vec<(DocumentWeak, HeldNode)>>,
+}
+
+/// Registry selected by the element when an upgrade starts. A registry in
+/// another heap cannot contain a constructor of this heap.
+pub(crate) struct ConstructionRegistry {
+    pub(crate) binding: RegistryBinding,
+    registry: Option<Rc<Registry>>,
+    _root: Option<Root>,
+}
+
+impl ConstructionRegistry {
+    pub(crate) fn definition(&self, queued: &CeDefinition, constructor: ObjectId) -> Option<Rc<CeDefinition>> {
+        let registry = self.registry.as_ref()?.definitions.borrow();
+        let matches = |definition: &&Rc<CeDefinition>| definition.ctor.as_object() == Some(constructor);
+        registry.definitions.get(&queued.name).filter(matches)
+            .or_else(|| registry.definitions.values().find(matches)).cloned()
+    }
 }
 
 thread_local! {
@@ -246,7 +275,7 @@ fn subtree_elements(n: NodeRef) -> Vec<NodeRef> {
 
 /// Called for every child-list mutation (from `node::record_child_list`):
 /// queue custom element reactions and slot re-assignment checks.
-pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeRef], change: ChildListChange) -> bool {
+pub(crate) fn on_child_list(realm: &mut Realm, parent: NodeRef, added: &[NodeRef], removed: &[NodeRef], change: ChildListChange) -> bool {
     let moving = change == ChildListChange::Move;
     let cloned = change == ChildListChange::ClonedReplacement;
     let defs = !moving && any_definitions();
@@ -273,8 +302,10 @@ pub(crate) fn on_child_list(parent: NodeRef, added: &[NodeRef], removed: &[NodeR
                 // upgraded there; those already upgraded get callbacks.)
                 if connected && state().borrow().ce_upgraded.contains(&e) {
                     q.push(CeReaction::Connected(e));
-                } else if e.doc == 0 && definition_for(e).is_some() {
-                    q.push(CeReaction::Upgrade(e));
+                } else if e.doc == 0 {
+                    if let Some(definition) = definition_for(e) {
+                        q.push(CeReaction::upgrade(realm, e, definition));
+                    }
                 }
             }
         }
@@ -575,15 +606,17 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefiniti
     true
 }
 
-pub(crate) fn queue_upgrades(n: NodeRef) {
+pub(crate) fn queue_upgrades(realm: &mut Realm, n: NodeRef) {
     if !any_definitions() || (n.doc != 0 && !with_doc(n.doc, |doc| doc.has_custom_element_registry_associations())) {
         return;
     }
     let mut q = Vec::new();
     for e in subtree_elements(n) {
         let eligible = e.doc == 0 || with_doc(e.doc, |doc| matches!(doc.custom_element_registry(e.node), RegistryBinding::Scoped(_)));
-        if eligible && definition_for(e).is_some() {
-            q.push(CeReaction::Upgrade(e));
+        if eligible {
+            if let Some(definition) = definition_for(e) {
+                q.push(CeReaction::upgrade(realm, e, definition));
+            }
         }
     }
     sstate(|s| s.ce_queue.extend(q));
@@ -628,7 +661,11 @@ enum CallbackArguments {
 }
 
 enum ReadyReaction {
-    Upgrade(NodeRef),
+    Upgrade {
+        target: StableNode,
+        definition: Rc<CeDefinition>,
+        keepalive: Root,
+    },
     Callback {
         element: Root,
         definition: Rc<CeDefinition>,
@@ -639,13 +676,15 @@ enum ReadyReaction {
 
 impl ReadyReaction {
     fn prepare(realm: &mut Realm, reaction: CeReaction) -> Option<Self> {
-        let (node, name) = match &reaction {
-            CeReaction::Upgrade(node) => return Some(Self::Upgrade(*node)),
-            CeReaction::Connected(node) => (*node, LifecycleCallback::Connected),
-            CeReaction::Disconnected(node) => (*node, LifecycleCallback::Disconnected),
-            CeReaction::Moved(node) => (*node, LifecycleCallback::ConnectedMove),
-            CeReaction::Adopted(node, ..) => (*node, LifecycleCallback::Adopted),
-            CeReaction::Attr(node, ..) => (*node, LifecycleCallback::AttributeChanged),
+        let (node, name) = match reaction {
+            CeReaction::Upgrade { target, definition, keepalive, .. } => {
+                return Some(Self::Upgrade { target, definition, keepalive });
+            }
+            CeReaction::Connected(node) => (node, LifecycleCallback::Connected),
+            CeReaction::Disconnected(node) => (node, LifecycleCallback::Disconnected),
+            CeReaction::Moved(node) => (node, LifecycleCallback::ConnectedMove),
+            CeReaction::Adopted(node, ..) => (node, LifecycleCallback::Adopted),
+            CeReaction::Attr(node, ..) => (node, LifecycleCallback::AttributeChanged),
         };
         if !state().borrow().ce_upgraded.contains(&node) {
             return None;
@@ -680,14 +719,19 @@ impl ReadyReaction {
 
     fn receiver(&self) -> Option<ObjectId> {
         match self {
-            Self::Upgrade(_) => None,
+            Self::Upgrade { .. } => None,
             Self::Callback { element, .. } => element.object(),
         }
     }
 
     fn invoke(self, realm: &mut Realm) {
         let (element, definition, name, arguments) = match self {
-            Self::Upgrade(node) => return invoke_upgrade(realm, node),
+            Self::Upgrade { target, definition, keepalive: _keepalive } => {
+                if let Some(node) = resolve_node_location(realm, &target.location()) {
+                    invoke_upgrade(realm, node, &definition);
+                }
+                return;
+            }
             Self::Callback { element, definition, name, arguments } => (element, definition, name, arguments),
         };
         let callback = |realm: &mut Realm, name, args: &[Value]| definition.call_callback(realm, &element.value(), name, args);
@@ -709,7 +753,7 @@ impl ReadyReaction {
     }
 }
 
-fn invoke_upgrade(realm: &mut Realm, node: NodeRef) {
+fn invoke_upgrade(realm: &mut Realm, node: NodeRef, definition: &Rc<CeDefinition>) {
     // A descendant can have been upgraded by an earlier reaction.
     let already_processed = {
         let host = state();
@@ -719,15 +763,11 @@ fn invoke_upgrade(realm: &mut Realm, node: NodeRef) {
     if already_processed {
         return;
     }
-    let Some(definition) = definition_for(node) else { return };
     let connected = is_connected(node);
-    if connected && construct_snapshot_element(realm, node, &definition) {
+    if connected && construct_snapshot_element(realm, node, definition) {
         return;
     }
-    if connected && node.doc != 0 && !with_doc(node.doc, |doc| matches!(doc.custom_element_registry(node.node), RegistryBinding::Scoped(_))) {
-        return;
-    }
-    let element = crate::host::upgrade_custom_element(realm, node, &definition, false);
+    let element = crate::host::upgrade_custom_element(realm, node, definition, false);
     if connected {
         let live_node = node_of(realm, &element).unwrap_or(node);
         if state().borrow().ce_upgraded.contains(&live_node) {
@@ -1144,17 +1184,40 @@ fn global_registry_owner(realm: &mut Realm, doc: u32) -> Option<Rc<RefCell<HostS
     if doc == 0 {
         Some(state())
     } else if let Some(frame) = frame_id_of(doc) {
-        let frame_owner = crate::frames::shared_realm(realm, frame)
-            .and_then(|index| crate::agent::table(realm)?.entries.get(index as usize)?.as_ref())
-            .map(|entry| entry.state.clone());
         // The separate-agent document bridge exposes its wrapper's registry.
-        Some(frame_owner.unwrap_or_else(state))
+        Some(shared_frame_registry_owner(realm, frame).unwrap_or_else(state))
     } else {
         AuxiliaryDocument::lookup(doc).or_else(|| FrameDocument::lookup(doc)?.retired())
             .and_then(|document| crate::agent::table(realm)?.entries.iter().flatten()
                 .find(|entry| entry.retired.as_ref() == Some(&document))
                 .map(|entry| entry.state.clone()))
     }
+}
+
+fn shared_frame_registry_owner(realm: &mut Realm, frame: u64) -> Option<Rc<RefCell<HostState>>> {
+    let index = crate::frames::shared_realm(realm, frame)?;
+    let entry = crate::agent::table(realm)?.entries.get(index as usize)?.as_ref()?;
+    Some(entry.state.clone())
+}
+
+pub(crate) fn construction_registry(realm: &mut Realm, node: NodeRef) -> Option<ConstructionRegistry> {
+    let binding = with_doc(node.doc, |doc| doc.custom_element_registry(node.node));
+    let registry = match binding {
+        RegistryBinding::Scoped(id) => scoped_registry(id),
+        RegistryBinding::Null { .. } => return None,
+        RegistryBinding::Global => {
+            let owner = match frame_id_of(node.doc) {
+                Some(frame) => shared_frame_registry_owner(realm, frame),
+                None => global_registry_owner(realm, node.doc),
+            };
+            owner.and_then(|owner| {
+                let object = *owner.borrow().protos.get("__customElements")?;
+                realm.host_data::<Rc<Registry>>(object).cloned()
+            })
+        }
+    };
+    let root = registry.as_ref().map(|registry| realm.root_object(registry.object));
+    Some(ConstructionRegistry { binding, registry, _root: root })
 }
 
 pub(crate) fn custom_element_registry_value(realm: &mut Realm, node: NodeRef) -> Value {
@@ -1484,7 +1547,7 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
         instance_key,
         disable_shadow,
     };
-    registry.definitions.borrow_mut().definitions.insert(name.clone(), std::rc::Rc::new(def));
+    registry.definitions.borrow_mut().definitions.insert(name.clone(), Rc::new(def));
     // Upgrade connected candidates in shadow-including tree order.
     let documents: Vec<NodeRef> = if registry.scoped.is_some() {
         registry.documents.borrow().iter().filter_map(|(identity, doc)| {
@@ -1504,7 +1567,11 @@ fn ce_define(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> 
                 })
                 .map(|node| NodeRef { doc: document.doc, node }).collect()
         });
-        sstate(|s| s.ce_queue.extend(candidates.into_iter().map(CeReaction::Upgrade)));
+        let upgrades: Vec<_> = candidates.into_iter().filter_map(|candidate| {
+            let definition = definition_for(candidate)?;
+            Some(CeReaction::upgrade(realm, candidate, definition))
+        }).collect();
+        sstate(|s| s.ce_queue.extend(upgrades));
     }
     drain_ce_reactions(realm);
     // Resolve whenDefined promises.
@@ -1641,8 +1708,12 @@ fn upgrade_registry_candidates(realm: &mut Realm, candidates: Vec<NodeRef>) {
             let host = host.borrow();
             host.ce_upgraded.contains(&node) || host.ce_failed.contains(&node)
         };
-        if !registered && definition_for(node).is_some() {
-            reactions.push(CeReaction::Upgrade(node));
+        if registered || node.doc != 0 && is_connected(node)
+            && !with_doc(node.doc, |doc| matches!(doc.custom_element_registry(node.node), RegistryBinding::Scoped(_))) {
+            continue;
+        }
+        if let Some(definition) = definition_for(node) {
+            reactions.push(CeReaction::upgrade(realm, node, definition));
         }
     }
     sstate(|state| state.ce_queue.extend(reactions));
