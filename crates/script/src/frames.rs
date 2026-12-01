@@ -238,8 +238,6 @@ pub(crate) fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
     cached_bridge_object(realm, st.frame_proxies.as_ref()?, &key, id)
 }
 
-struct FrameProxyTarget(u64);
-
 fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId, binding: &Value) {
     let st = state();
     let (cache, key) = {
@@ -248,7 +246,15 @@ fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId, bi
         (st.frame_proxies.get_or_insert_with(Default::default).clone(), key)
     };
     cache_bridge_object(realm, &cache, key, id, proxy, target);
-    realm.set_host_data(proxy, Box::new(FrameProxyTarget(id)));
+    if with_env(|env| env.shared_frame_agents()) {
+        let context = crate::agent::table(realm).and_then(|table| table.window_proxy_context)
+            .unwrap_or_else(|| {
+                let context = realm.new_private_symbol(rabbithole_js::JsStr::new("WindowProxy.context"));
+                crate::agent::table_mut(realm).expect("script agent").window_proxy_context = Some(context);
+                context
+            });
+        realm.define_property(target, PropertyKey::Symbol(context), Value::Number(id as f64), 0);
+    }
     if let Some(binding) = binding.as_object().and_then(|object| realm.host_data::<FrameProxyDocumentToken>(object))
         .filter(|binding| binding.shared.is_none()).map(|binding| binding.binding.clone())
     {
@@ -256,6 +262,17 @@ fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId, bi
         if let Some(entry) = cache.borrow_mut().get_mut(&id) {
             entry.live_root = root;
         }
+    }
+}
+
+fn proxy_frame(realm: &Realm, value: &Value) -> Option<u64> {
+    let proxy = realm.heap.try_get(value.as_object()?)?;
+    let rabbithole_js::ObjectKind::Proxy { target, .. } = proxy.kind else { return None };
+    let context = crate::agent::table(realm)?.window_proxy_context?;
+    let marker = realm.heap.try_get(target)?.props.get(&PropertyKey::Symbol(context))?;
+    match marker.value.v() {
+        rabbithole_js::V::Number(frame) => Some(frame as u64),
+        _ => None,
     }
 }
 
@@ -641,8 +658,8 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             .map_or(Value::Null, |index| Value::Object(realm.realm_global(index))),
         "observeWindow" => {
             let value = arg(args, 2);
-            if let Some(FrameProxyTarget(frame)) = value.as_object().and_then(|object| realm.host_data::<FrameProxyTarget>(object)) {
-                return window_for(realm, Some(*frame));
+            if let Some(frame) = proxy_frame(realm, &value) {
+                return window_for(realm, Some(frame));
             }
             value
         }
