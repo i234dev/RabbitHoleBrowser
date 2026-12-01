@@ -1949,12 +1949,14 @@ impl Engine {
     fn sync_animations(&self, page: &mut Page, node: NodeId, before: Option<&ComputedStyle>, after: &ComputedStyle, now: f64) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let old_names: Vec<_> = before.map(|b| b.animations.iter().map(|a| (a.name.as_str(), a.name_scope)).collect()).unwrap_or_default();
-        // The name and its reference scope identify the CSS animation.
-        let names: Vec<_> = after.animations.iter().map(|a| (a.name.as_str(), a.name_scope)).collect();
         let mut i = 0;
         while i < page.anim.animations.len() {
             let a = &page.anim.animations[i];
-            if a.node == node && !names.contains(&(a.name.as_str(), a.name_scope)) {
+            let present = a.node != node || after.animations.iter().any(|spec| {
+                spec.name == a.name && (spec.name_scope == a.name_scope
+                    || page.styles.keyframes_for(&page.doc, spec.name_scope, &spec.name).is_some())
+            });
+            if !present {
                 let a = page.anim.animations.remove(i);
                 if !a.finished {
                     page.anim.events.push(QueuedEvent { node, ty: "animationcancel", name: a.name, elapsed: 0.0, transition: false });
@@ -1967,13 +1969,14 @@ impl Engine {
             if spec.name.is_empty() || spec.name == "none" {
                 continue;
             }
-            if let Some(a) = page.anim.animations.iter_mut().find(|a| a.node == node && a.name == spec.name) {
+            let existing = page.anim.animations.iter().position(|a| a.node == node && a.name == spec.name);
+            let name_scope = spec.name_scope;
+            if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
+                continue;
             }
-            let running = page.anim.animations.iter().any(|a| a.node == node && a.name == spec.name);
-            let name_scope = spec.name_scope;
-            if running || (old_names.contains(&(spec.name.as_str(), name_scope)) && before.is_some() && page.anim.base.contains_key(&node)) {
+            if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
                 continue;
             }
             let Some((definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
@@ -1999,13 +2002,22 @@ impl Engine {
                 }
             }
             frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
-            page.anim.next_id += 1;
-            let mut clock = Clock::pending();
-            if spec.paused {
-                clock.pending = false;
-            }
-            page.anim.animations.push(Animation {
-                id: page.anim.next_id,
+            // A move into a shadow tree can change the matching keyframes
+            // while the same animation name keeps its identity and time.
+            let (id, clock, started, iteration, finished) = if let Some(i) = existing {
+                let a = &mut page.anim.animations[i];
+                a.set_paused(spec.paused, now);
+                (a.id, a.clock.clone(), a.started, a.iteration, a.finished)
+            } else {
+                page.anim.next_id += 1;
+                let mut clock = Clock::pending();
+                if spec.paused {
+                    clock.pending = false;
+                }
+                (page.anim.next_id, clock, false, 0, false)
+            };
+            let animation = Animation {
+                id,
                 node,
                 name: spec.name.clone(),
                 name_scope,
@@ -2020,10 +2032,15 @@ impl Engine {
                 direction: spec.direction.clone(),
                 fill: spec.fill_mode.clone(),
                 easing: parse_easing(&spec.timing),
-                started: false,
-                iteration: 0,
-                finished: false,
-            });
+                started,
+                iteration,
+                finished,
+            };
+            if let Some(i) = existing {
+                page.anim.animations[i] = animation;
+            } else {
+                page.anim.animations.push(animation);
+            }
         }
     }
 
