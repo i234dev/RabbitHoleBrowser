@@ -277,8 +277,15 @@ fn adopt_with_removal(realm: &mut Realm, child: NodeRef, target_doc: u32, alread
         && (already_removed_from_connected_tree
             || with_doc(child.doc, |d| d.parent(child.node).is_some_and(|parent| d.is_connected(parent))));
     remove_node(realm, child);
-    let snapshot = with_doc(child.doc, |doc| doc.snapshot_adoption(child.node));
-    let adopted = with_doc(target_doc, |doc| doc.receive_adoption(snapshot));
+    let auxiliary = if target_doc == 0 { AuxiliaryDocument::lookup(child.doc) } else { None };
+    let adopted = auxiliary.and_then(|source| {
+        // A DOMParser or template arena is independent of the browsing
+        // document. Borrow both once and copy directly into the destination.
+        source.try_write(|source| with_doc(0, |target| target.adopt_detached_from(source, child.node)))
+    }).unwrap_or_else(|| {
+        let snapshot = with_doc(child.doc, |doc| doc.snapshot_adoption(child.node));
+        with_doc(target_doc, |doc| doc.receive_adoption(snapshot))
+    });
     finish_adoption(realm, child, target_doc, adopted, removed_from_connected_tree)
 }
 

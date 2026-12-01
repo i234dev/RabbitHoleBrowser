@@ -5,6 +5,10 @@ use crate::{Document, NodeId, StableNode, TemplateEndpoint};
 pub struct AdoptionSnapshot {
     snapshot: Document,
     root: NodeId,
+    associations: AdoptionAssociations,
+}
+
+struct AdoptionAssociations {
     original: Vec<NodeId>,
     locations: Vec<(usize, StableNode)>,
     templates: Vec<(usize, StableNode)>,
@@ -23,6 +27,20 @@ pub struct AdoptedTree {
 impl Document {
     /// Capture the structure and associations of an already detached node.
     pub fn snapshot_adoption(&mut self, root: NodeId) -> AdoptionSnapshot {
+        let mut snapshot = Document::new();
+        let copied = snapshot.import_adopted_subtree(self, root);
+        let associations = self.take_adoption_associations(root);
+        AdoptionSnapshot { snapshot, root: copied, associations }
+    }
+
+    /// Adopt between two document arenas that are already available together.
+    pub fn adopt_detached_from(&mut self, source: &mut Document, root: NodeId) -> AdoptedTree {
+        let copied = self.import_adopted_subtree(source, root);
+        let associations = source.take_adoption_associations(root);
+        self.finish_adopted_subtree(copied, associations)
+    }
+
+    fn take_adoption_associations(&mut self, root: NodeId) -> AdoptionAssociations {
         let host = match self.take_template_host(root) {
             Some(TemplateEndpoint::Remote(host)) => Some(host),
             Some(TemplateEndpoint::Local(template)) => {
@@ -32,8 +50,6 @@ impl Document {
             }
             None => None,
         };
-        let mut snapshot = Document::new();
-        let copied = snapshot.import_adopted_subtree(self, root);
         let original = self.shadow_including_descendants(root);
         let mut templates = Vec::new();
         let mut locations = Vec::new();
@@ -59,11 +75,15 @@ impl Document {
                 locations.push((index, location));
             }
         }
-        AdoptionSnapshot { snapshot, root: copied, original, locations, templates, host, sheet_roots }
+        AdoptionAssociations { original, locations, templates, host, sheet_roots }
     }
 
     pub fn receive_adoption(&mut self, adoption: AdoptionSnapshot) -> AdoptedTree {
         let root = self.import_adopted_subtree(&adoption.snapshot, adoption.root);
+        self.finish_adopted_subtree(root, adoption.associations)
+    }
+
+    fn finish_adopted_subtree(&mut self, root: NodeId, adoption: AdoptionAssociations) -> AdoptedTree {
         let mapped = self.shadow_including_descendants(root);
         assert_eq!(adoption.original.len(), mapped.len(), "adoption changed the node correspondence");
         for (index, location) in adoption.locations {
