@@ -1492,6 +1492,10 @@ impl Default for Engine {
     }
 }
 
+fn shared_frame_agents_enabled() -> bool {
+    std::env::var_os("RABBITHOLE_SHARED_REALMS").is_none_or(|value| value == "1")
+}
+
 impl Engine {
     pub fn new() -> Engine {
         rabbithole_style::install_supports_validator();
@@ -1503,7 +1507,7 @@ impl Engine {
             fonts,
             loader: Loader::new(),
             scripting: true,
-            shared_frame_agents: std::env::var("RABBITHOLE_SHARED_REALMS").as_deref() == Ok("1"),
+            shared_frame_agents: shared_frame_agents_enabled(),
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
@@ -1527,7 +1531,7 @@ impl Engine {
             fonts,
             loader: Loader::new(),
             scripting: true,
-            shared_frame_agents: std::env::var("RABBITHOLE_SHARED_REALMS").as_deref() == Ok("1"),
+            shared_frame_agents: shared_frame_agents_enabled(),
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
