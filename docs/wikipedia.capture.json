@@ -1,19 +1,19 @@
 {
-  "browser_version": "0.2.57",
-  "source_revision_before_documentation_commit": "e0e2290c89adf3ffcb2c176e067450cfee60a7a9",
-  "binary": "Dell WSL2 x86-64 cargo build --release --locked -p rabbithole",
+  "browser_version": "0.2.58",
+  "source_revision_before_documentation_commit": "5251fa7ed17e5d5a51572bcdea4182705a991785",
+  "binary": "CI artifact browser-ubuntu-latest-5251fa7ed17e5d5a51572bcdea4182705a991785 (run 46741706713) on Dell WSL2 x86-64",
   "profile": "release",
   "jit": "on (default)",
-  "binary_sha256": "26dd68cb3be96662995b8d3f39a6cdc767f15d9e05922960f1e8d59d8c0e15d3",
+  "binary_sha256": "971c57d5b437b82750cfae29bc5931fc07fb418d2d57456d37526950cf6ad08b",
   "performance_measurement": false,
   "url": "https://en.wikipedia.org/wiki/Web_browser",
   "title": "Web browser - Wikipedia",
   "scope": "Live public Wikipedia article captured with the RabbitHole CLI. The page and its assets can change.",
-  "visual_review": "Article heading, text, thumbnail and video poster are visible. This fresh capture matched the previous screenshot byte for byte.",
+  "visual_review": "Article heading, text, thumbnail and video poster are visible.",
   "viewport_css_px": [
     1100,
     800
   ],
-  "captured_utc": "2026-11-30T06:07:10+00:00",
-  "png_sha256": "a232e4e51bbdda12840f9ce0d819451e9cf855ac5d0ffb2998538698a26085b6"
+  "captured_utc": "2026-12-01T21:19:21+00:00",
+  "png_sha256": "78a1be10cddf8d4c58e1f544d9b580c5e3dd6184a351b18885198f5d05554bb1"
 }
