@@ -1134,6 +1134,9 @@ const GREY: u8 = 1;
 const BLACK_WEAK: u8 = 2;
 /// Scanned (or allocated during the cycle): nothing left to do.
 pub(crate) const BLACK: u8 = 3;
+/// An empty slot (on the free list when the cycle started): the sweep
+/// skips it without reading the slot.
+const FREE: u8 = 4;
 
 /// Where the incremental collector is (see [`Heap::start_cycle`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1463,6 +1466,9 @@ impl Heap {
         }
         self.marks.clear();
         self.marks.resize(self.objects.len(), WHITE);
+        for &f in &self.free {
+            self.marks[f as usize] = FREE;
+        }
         self.grey.clear();
         self.weak.clear();
         self.ephemerons.clear();
@@ -1620,9 +1626,26 @@ impl Heap {
         while self.sweep_at < self.sweep_end {
             let i = self.sweep_at;
             self.sweep_at += 1;
+            // Only dead objects and scanned weak collections need their
+            // slot: the marks of live objects (allocated during the cycle
+            // included: they hold no unmarked keys) and of empty slots are
+            // enough. A heap that grew for documents now gone has many
+            // empty slots; reading them all would cost a cache miss each.
+            match self.marks[i] {
+                FREE => continue,
+                BLACK => {
+                    if budget.spend(1) {
+                        return false;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             // The slots themselves, further ahead (the look-ahead above
             // reads them).
-            crate::alloc::prefetch(self.objects.as_ptr().wrapping_add(i + 2 * AHEAD));
+            if self.marks.get(i + 2 * AHEAD).is_some_and(|&m| m == WHITE || m == BLACK_WEAK) {
+                crate::alloc::prefetch(self.objects.as_ptr().wrapping_add(i + 2 * AHEAD));
+            }
             if i + AHEAD < self.sweep_end && self.marks[i + AHEAD] == WHITE {
                 if let Some(o) = &self.objects[i + AHEAD] {
                     o.prefetch_parts();
