@@ -985,12 +985,25 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
             return realm.in_realm(index, |r| wrap(r, NodeRef::main(n.node)));
         }
     }
-    if let Some(value) = retired_wrapper(realm, n) {
-        return value;
+    if crate::agent::multi_realm(realm) {
+        if let Some(document) = AuxiliaryDocument::lookup(n.doc) {
+            if let Some(value) = shared_auxiliary_wrapper(realm, n, &document) {
+                return value;
+            }
+            if let Some((index, owned)) = crate::agent::auxiliary_owner(realm, &document, n.node) {
+                if index != realm.current_realm as usize {
+                    return realm.in_realm(index as u16, |r| create_wrapper(r, owned));
+                }
+            }
+        }
     }
     if is_bridged_doc(n.doc) && FrameDocument::lookup(n.doc).is_none() {
         return Value::Null;
     }
+    create_wrapper(realm, n)
+}
+
+fn create_wrapper(realm: &mut Realm, n: NodeRef) -> Value {
     let (proto_name, class_name) = with_doc(n.doc, |doc| match &doc.node(n.node).data {
         rabbithole_dom::NodeData::Document => ("Document", "HTMLDocument"),
         rabbithole_dom::NodeData::Text(_) if doc.is_cdata(n.node) => ("CDATASection", "CDATASection"),
@@ -1030,21 +1043,36 @@ pub(crate) fn wrap(realm: &mut Realm, n: NodeRef) -> Value {
     Value::Object(wrapper)
 }
 
-/// A retired realm's own document has an auxiliary alias in surviving
-/// realms. Reuse its live wrapper when following a native attachment.
-fn retired_wrapper(realm: &mut Realm, node: NodeRef) -> Option<Value> {
-    if !crate::agent::multi_realm(realm) {
-        return None;
-    }
-    let document = AuxiliaryDocument::lookup(node.doc)?;
-    let wrapper = crate::agent::table(realm)?.entries.iter().flatten().find_map(|entry| {
-        if entry.retired.as_ref() != Some(&document) {
+/// An existing wrapper wins over the current document owner's realm.
+/// Retired realms also know their original document by number zero.
+fn shared_auxiliary_wrapper(realm: &mut Realm, node: NodeRef, document: &AuxiliaryDocument) -> Option<Value> {
+    let retired = crate::agent::table(realm)?.entries.iter().flatten().find_map(|entry| {
+        if entry.retired.as_ref() != Some(document) {
             return None;
         }
         entry.state.try_borrow().ok()?.wrappers.get(&NodeRef::main(node.node)).copied()
-    })?;
-    let value = realm.heap.upgrade_weak(wrapper)?;
-    (node_of(realm, &value) == Some(node)).then_some(value)
+    });
+    if let Some(value) = retired.and_then(|id| realm.heap.upgrade_weak(id)) {
+        if node_of(realm, &value) == Some(node) {
+            return Some(value);
+        }
+    }
+
+    let count = crate::agent::table(realm)?.entries.len();
+    for index in 0..count {
+        let wrapper = {
+            let Some(entry) = &crate::agent::table(realm)?.entries[index] else { continue };
+            let Ok(state) = entry.state.try_borrow() else { continue };
+            let Some(doc) = state.extra_docs.iter().position(|doc| doc == document) else { continue };
+            state.wrappers.get(&NodeRef { doc: doc as u32 + 1, node: node.node }).copied()
+        };
+        if let Some(value) = wrapper.and_then(|id| realm.heap.upgrade_weak(id)) {
+            if node_of(realm, &value) == Some(node) {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn wrap_main(realm: &mut Realm, node: NodeId) -> Value {
