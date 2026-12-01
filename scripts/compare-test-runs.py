@@ -28,7 +28,7 @@ def outcomes(path):
             status, passed, failed, ignored = summary.groups()
             if status != "ok" or int(failed):
                 raise ValueError(f"{path}: missing or failed test summaries")
-            expected = Counter({"ok": int(passed), "ignored": int(ignored)})
+            expected = Counter({kind: count for kind, count in (("ok", int(passed)), ("ignored", int(ignored))) if count})
             if pending != expected:
                 raise ValueError(f"{path}: test outcomes do not match summary totals: {dict(pending)} != {dict(expected)}")
             pending.clear()

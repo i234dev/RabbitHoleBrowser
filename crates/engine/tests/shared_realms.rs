@@ -90,6 +90,27 @@ fn same_origin_frames_share_objects_with_per_realm_intrinsics() {
 }
 
 #[test]
+fn a_range_created_in_the_parent_drives_editing_in_the_frame() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, &with_frame("<div id=editor contenteditable>abc</div>"));
+    let selected = check(&engine, &mut page, "f", r#"
+        const doc = f.contentDocument;
+        const editor = doc.getElementById('editor');
+        editor.focus();
+        const range = document.createRange();
+        range.setStart(editor.firstChild, 3);
+        range.collapse(true);
+        const selection = doc.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        selection.getRangeAt(0) === range;
+    "#);
+    assert_eq!(selected, "true");
+    engine.key_input(&mut page, "x", "KeyX", true, Default::default());
+    assert_eq!(check(&engine, &mut page, "f", "f.contentDocument.getElementById('editor').textContent"), "abcx");
+}
+
+#[test]
 fn accessing_a_running_iframe_from_its_timer_callback_preserves_the_document() {
     let mut e = engine();
     let mut page = load(&mut e, &with_frame("<p id=marker>original</p>"));
