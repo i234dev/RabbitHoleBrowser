@@ -584,6 +584,49 @@ fn fragment_reactions_upgrade_reinserted_children_once() {
 }
 
 #[test]
+fn nested_custom_element_reactions_keep_fifo_without_draining_siblings() {
+    let out = result_of("<!doctype html><body>", r#"
+        const log = [];
+        customElements.define('x-parent', class extends HTMLElement {
+            connectedCallback() {
+                log.push('begin');
+                this.firstChild.remove();
+                log.push('end');
+            }
+        });
+        customElements.define('x-child', class extends HTMLElement {
+            static observedAttributes = ['data-step'];
+            connectedCallback() {
+                log.push(this.id + ':connected');
+                if (this.id === 'first') {
+                    this.setAttribute('data-step', '1');
+                    log.push('first:connected-end');
+                }
+            }
+            disconnectedCallback() { log.push(this.id + ':disconnected'); }
+            attributeChangedCallback() { log.push(this.id + ':attribute'); }
+        });
+        customElements.define('x-silent', class extends HTMLElement {
+            connectedCallback() { log.push('silent:connected'); }
+        });
+        function appendParent(firstTag, firstId) {
+            const parent = document.createElement('x-parent');
+            const first = document.createElement(firstTag);
+            first.id = firstId;
+            const sibling = document.createElement('x-child');
+            sibling.id = 'sibling';
+            parent.append(first, sibling);
+            document.body.append(parent);
+        }
+        appendParent('x-child', 'first');
+        const nested = log.splice(0).join(',');
+        appendParent('x-silent', 'silent');
+        window.result = nested + '|' + log.join(',');
+    "#);
+    assert_eq!(out, "'begin,first:connected,first:disconnected,first:attribute,first:connected-end,end,sibling:connected|begin,end,silent:connected,sibling:connected'");
+}
+
+#[test]
 fn custom_element_reaction_order() {
     let (mut env, mut host) = setup("<html><body><x-pre a=1></x-pre></body></html>");
     run(
