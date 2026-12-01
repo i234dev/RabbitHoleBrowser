@@ -545,6 +545,9 @@ impl Loader {
         let css_font_faces = css_font_faces(&styles.font_faces, &fonts, &HashSet::new());
         drop(styles);
         let mut doc = doc;
+        if url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc") {
+            doc.fallback_base = Some(fallback.to_string());
+        }
         doc.css_font_faces = css_font_faces;
 
         LoadedPage {

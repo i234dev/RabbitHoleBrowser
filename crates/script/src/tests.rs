@@ -2156,6 +2156,33 @@ fn template_content_reflects_urls_against_its_actual_document() {
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
+#[test]
+fn document_clone_separates_inherited_and_effective_base_urls() {
+    let (mut env, mut host) = setup("<body></body>");
+    let mut source = rabbithole_html::parse("<base href='sub/'>");
+    source.url = Some("about:blank".into());
+    source.fallback_base = Some("https://example.test/creator/".into());
+    host.enter(&mut env, |realm| {
+        let value = crate::document::new_aux_document_from(realm, source);
+        realm.define_global("source", value);
+    });
+    let out = run(&mut env, &mut host, r#"
+        const deep = source.cloneNode(true);
+        const shallow = source.cloneNode(false);
+        console.log(source.baseURI, deep.baseURI, shallow.baseURI);
+        deep.querySelector('base').href = 'data:text/plain,ignored';
+        const base = shallow.createElement('base');
+        base.href = 'other/';
+        shallow.appendChild(base);
+        console.log(deep.baseURI, shallow.baseURI);
+    "#);
+    assert_eq!(out, [
+        "https://example.test/creator/sub/ https://example.test/creator/sub/ https://example.test/creator/sub/",
+        "https://example.test/creator/ https://example.test/creator/other/",
+    ]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
 /// Remove the last script reference without allocating more JS objects, so
 /// that a collected object's slot cannot be reused before the assertion.
 fn release_observer_global(host: &mut ScriptHost) -> rabbithole_js::ObjectId {

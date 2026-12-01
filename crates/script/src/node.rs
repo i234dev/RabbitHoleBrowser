@@ -1544,19 +1544,21 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
             return url;
         }
     }
-    let doc_url = if let Some(frame) = frame_id_of(n.doc) {
-        with_env(|env| env.frame_url(frame))
-    } else {
-        with_doc(n.doc, |doc| doc.url.clone())
-    };
-    let href = with_doc(n.doc, |doc| doc.descendants(Document::ROOT).find(|&e| doc.element(e).map(|el| el.tag == "base" && el.ns == rabbithole_dom::Namespace::Html && el.attr("href").is_some()).unwrap_or(false)).and_then(|e| doc.attr(e, "href").map(|s| s.to_string())));
-    let fallback = with_doc(n.doc, |doc| doc.fallback_base.clone()).and_then(|u| rabbithole_net::Url::parse_absolute(&u));
-    let url = doc_url.and_then(|u| rabbithole_net::Url::parse_absolute(&u));
-    let base = url.filter(|url| url.scheme != "about").or_else(|| fallback.clone()).unwrap_or_else(base_url);
-    match href.and_then(|h| base.join(h.trim())).filter(|url| !matches!(url.scheme.as_str(), "data" | "javascript")) {
-        Some(b) => b,
-        None => fallback.unwrap_or(base),
-    }
+    let url = rabbithole_net::Url::parse_absolute(&crate::document::document_url(n.doc)).unwrap_or_else(base_url);
+    with_doc(n.doc, |doc| {
+        let fallback = if url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc") {
+            doc.fallback_base.as_deref().and_then(rabbithole_net::Url::parse_absolute).unwrap_or(url)
+        } else {
+            url
+        };
+        let href = doc.descendants(Document::ROOT).filter_map(|node| doc.element(node))
+            .filter(|el| el.tag == "base" && el.ns == rabbithole_dom::Namespace::Html)
+            .find_map(|el| el.attr("href"));
+        if let Some(href) = href {
+            return fallback.join(href.trim()).filter(|url| !matches!(url.scheme.as_str(), "data" | "javascript")).unwrap_or(fallback);
+        }
+        doc.base_url_override.as_deref().and_then(rabbithole_net::Url::parse_absolute).unwrap_or(fallback)
+    })
 }
 
 fn n_append_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1841,14 +1843,14 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
     if n.node == Document::ROOT {
         // A document clones into a new document (without a browsing
         // context) of the same type.
-        let copy = with_doc(n.doc, |src| {
+        let mut copy = with_doc(n.doc, |src| {
             let mut t = Document::new();
             t.is_html = src.is_html;
             t.content_type = src.content_type.clone();
             t.character_set = src.character_set.clone();
             t.quirks_mode = src.quirks_mode;
             t.allow_declarative_shadow_roots = src.allow_declarative_shadow_roots;
-            t.url = src.url.clone();
+            t.fallback_base = src.fallback_base.clone();
             if deep {
                 for c in src.children(Document::ROOT).collect::<Vec<_>>() {
                     let copy = t.import_dom_tree(src, c, true);
@@ -1857,17 +1859,10 @@ fn n_clone_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Valu
             }
             t
         });
-        let mut copy = copy;
-        if copy.url.is_none() {
-            if n.doc == 0 {
-                copy.url = Some(with_env(|env| env.document_url().to_string()));
-            } else if let Some(frame) = frame_id_of(n.doc) {
-                copy.url = with_env(|env| env.frame_url(frame));
-            }
-        }
+        copy.url = Some(crate::document::document_url(n.doc));
         // (Its base URL is the source's, <base> included, until a <base> of
         // its own applies.)
-        copy.fallback_base = Some(node_base_url(n).to_string());
+        copy.base_url_override = Some(node_base_url(n).to_string());
         let copy = crate::document::new_aux_document_from(realm, copy);
         if deep && with_doc(n.doc, |doc| doc.has_template_contents()) {
             let copy_ref = node_of(realm, &copy).expect("document clone");
