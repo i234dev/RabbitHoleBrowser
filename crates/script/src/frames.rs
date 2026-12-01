@@ -172,6 +172,15 @@ pub(crate) fn window_for(realm: &mut Realm, id: Option<u64>) -> JsResult<Value> 
     }
 }
 
+/// Return a shared frame's WindowProxy in the observing script's realm.
+pub(crate) fn window_for_observer(realm: &mut Realm, id: Option<u64>) -> JsResult<Value> {
+    let observer = realm.frame_realm(0).unwrap_or(realm.current_realm);
+    if observer != realm.current_realm && id.is_some_and(|id| shared_realm(realm, id).is_some()) {
+        return realm.in_realm(observer, |realm| window_for(realm, id));
+    }
+    window_for(realm, id)
+}
+
 /// A Window observed from another realm is its stable WindowProxy.
 pub(crate) fn expose_window(realm: &mut Realm, value: Value, observer: Option<u16>) -> JsResult<Value> {
     let Some(id) = value.as_object() else { return Ok(value) };
