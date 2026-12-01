@@ -828,6 +828,75 @@ fn removed_iframes_stop_exposing_their_browsing_context_synchronously() {
 }
 
 #[test]
+fn shared_node_adoption_preserves_creation_realm_after_frame_removal() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, "<body></body>");
+    assert_eq!(eval(&engine, &mut page, r#"
+        (() => {
+            const results = [];
+            for (const detachFirst of [true, false]) {
+                const frame = document.createElement('iframe');
+                document.body.appendChild(frame);
+                const w = frame.contentWindow, source = frame.contentDocument;
+                const InnerParagraph = w.HTMLParagraphElement, InnerElement = w.HTMLElement;
+                const container = source.createElement('div');
+                container.innerHTML = '<p id=p><b id=b>text</b></p>';
+                source.body.appendChild(container);
+                if (detachFirst) container.remove();
+                frame.remove();
+                document.body.appendChild(container);
+
+                // Access the never-wrapped descendants from the adopting
+                // document before reaching them via the retained wrapper.
+                const p = document.getElementById('p'), b = document.getElementById('b');
+                results.push(
+                    container.ownerDocument === document,
+                    !!p && p.ownerDocument === document && p instanceof InnerParagraph,
+                    !!b && b.ownerDocument === document && b instanceof InnerElement,
+                    container.querySelector('p') === p && container.querySelector('b') === b
+                );
+                container.remove();
+            }
+            return results.join(',');
+        })()
+    "#), "true,true,true,true,true,true,true,true");
+}
+
+#[test]
+fn shared_adopted_node_remove_still_works_after_its_creation_frame_is_retired() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, "<body></body>");
+    assert_eq!(eval(&engine, &mut page, r#"
+        (() => {
+            const frame = document.createElement('iframe');
+            document.body.appendChild(frame);
+            const childDocument = frame.contentDocument;
+            const child = childDocument.createElement('div');
+            child.id = 'adopted';
+            document.body.appendChild(child);
+            let calls = 0;
+            child.addEventListener('ping', () => calls++);
+            child.dispatchEvent(new Event('ping'));
+            frame.remove();
+            child.dispatchEvent(new Event('ping'));
+            const adopted = child.ownerDocument === document && child.parentNode === document.body && child.isConnected;
+            const descendant = document.createElement('span');
+            child.appendChild(descendant);
+            const inserted = child.querySelector('span') === descendant;
+            child.remove();
+            const removed = document.getElementById('adopted') === null && !child.isConnected;
+
+            const fromLive = document.createElement('p');
+            childDocument.body.appendChild(fromLive);
+            const movedBack = fromLive.ownerDocument === childDocument && fromLive.parentNode === childDocument.body;
+            return [calls, adopted, inserted, removed, movedBack].join(',');
+        })()
+    "#), "2,true,true,true,true");
+}
+
+#[test]
 fn iframe_reinsertion_restarts_only_the_removed_context() {
     for shared in [false, true] {
         let mut engine = engine();

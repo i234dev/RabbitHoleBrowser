@@ -405,23 +405,30 @@ use crate::host::{frame_id_of, HeldNode, NodeRef, TargetKey, FRAME_DOC};
 
 /// `n` (a node relative to the running realm) relative to realm entry
 /// `e`'s documents, if `e` can name its document.
-fn relative_to(e: &RealmEntry, n: NodeRef) -> Option<NodeRef> {
+fn relative_to(e: &RealmEntry, n: NodeRef, current_retired: Option<&crate::host::AuxiliaryDocument>) -> Option<NodeRef> {
     let active = active();
-    let doc = if n.doc == 0 {
+    let doc = if n.doc == 0 && active.serial == e.serial {
+        0
+    } else if n.doc == 0 && current_retired.is_none() {
         if active.frame >= FRAME_DOC as u64 {
             return None;
         }
-        if active.frame == e.frame { 0 } else { FRAME_DOC | active.frame as u32 }
+        FRAME_DOC | active.frame as u32
     } else if n.doc & FRAME_DOC != 0 {
-        if frame_id_of(n.doc) == Some(e.frame) { 0 } else { n.doc }
+        if e.attached && frame_id_of(n.doc) == Some(e.frame) { 0 } else { n.doc }
     } else {
-        let aux = crate::host::AuxiliaryDocument::lookup(n.doc)?;
-        let mut st = e.state.try_borrow_mut().ok()?;
-        match st.extra_docs.iter().position(|d| *d == aux) {
-            Some(i) => i as u32 + 1,
-            None => {
-                st.extra_docs.push(aux);
-                st.extra_docs.len() as u32
+        let aux = if n.doc == 0 { current_retired.cloned() } else { crate::host::AuxiliaryDocument::lookup(n.doc) }?;
+        if e.retired.as_ref() == Some(&aux) {
+            // Retirement preserves the original document's wrapper keys.
+            0
+        } else {
+            let mut st = e.state.try_borrow_mut().ok()?;
+            match st.extra_docs.iter().position(|d| *d == aux) {
+                Some(i) => i as u32 + 1,
+                None => {
+                    st.extra_docs.push(aux);
+                    st.extra_docs.len() as u32
+                }
             }
         }
     };
@@ -436,8 +443,14 @@ pub(crate) fn auxiliary_owner(
     auxiliary: &crate::host::AuxiliaryDocument,
     node: NodeId,
 ) -> Option<(usize, NodeRef)> {
+    let entries = &table(realm)?.entries;
+    if let Some(owner) = entries.iter().position(|entry| {
+        entry.as_ref().and_then(|entry| entry.retired.as_ref()) == Some(auxiliary)
+    }) {
+        return Some((owner, NodeRef::main(node)));
+    }
     let mut known_owner = None;
-    for (index, entry) in table(realm)?.entries.iter().enumerate() {
+    for (index, entry) in entries.iter().enumerate() {
         let Some(entry) = entry else { continue };
         let Ok(state) = entry.state.try_borrow() else { continue };
         let Some(doc) = state.extra_docs.iter().position(|doc| doc == auxiliary) else { continue };
@@ -526,6 +539,7 @@ pub(crate) fn update_template_fragment_document(realm: &mut Realm, node: NodeRef
 /// document (one wrapper per node in the agent; see `owner_of`).
 pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_from_connected_tree: bool) {
     let Some(count) = table(realm).map(|t| t.entries.len()) else { return };
+    let current_retired = table(realm).and_then(|t| t.entries.get(realm.current_realm as usize)?.as_ref()?.retired.clone());
     // A node keeps the realm it was created in: one moving to a document of
     // another realm before any script saw it gets its wrapper (from its
     // creation realm) now.
@@ -559,7 +573,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
         let mut handlers = Vec::new();
         for i in 0..count {
             let Some(e) = table(realm).and_then(|t| t.entries[i].as_ref()) else { continue };
-            let Some(from_e) = relative_to(e, from) else { continue };
+            let Some(from_e) = relative_to(e, from, current_retired.as_ref()) else { continue };
             let state = e.state.clone();
             let Ok(mut st) = state.try_borrow_mut() else { continue };
             if let Some(obj) = st.wrappers.remove(&from_e) {
@@ -657,6 +671,31 @@ pub(crate) fn in_node_realm(realm: &mut Realm, this: &Value, args: &[Value], nat
     }
     let this = this.clone();
     Some(realm.in_realm(owner as u16, |r| native(r, this, args)))
+}
+
+/// A callable from a retired prototype can still operate on a node in a
+/// live document. Use a live node's exact owner, so the retired arena is
+/// named as an auxiliary document and the live arena remains accessible.
+pub(crate) fn in_adopted_node_realm(
+    realm: &mut Realm,
+    this: &Value,
+    args: &[Value],
+    node_arguments: &[Value],
+    native: fn(&mut Realm, Value, &[Value]) -> rabbithole_js::JsResult<Value>,
+) -> Option<rabbithole_js::JsResult<Value>> {
+    if !multi_realm(realm) {
+        return None;
+    }
+    let entries = &table(realm)?.entries;
+    entries.get(realm.current_realm as usize)?.as_ref()?.retired.as_ref()?;
+    let live_owner = |node: &Value| {
+        let held = realm.host_data::<HeldNode>(crate::host::host_obj(realm, node)?)?;
+        entries.iter().position(|entry| {
+            entry.as_ref().is_some_and(|entry| entry.attached && entry.serial == held.serial)
+        })
+    };
+    let owner = live_owner(this).or_else(|| node_arguments.iter().find_map(live_owner))?;
+    Some(realm.in_realm(owner as u16, |r| native(r, this.clone(), args)))
 }
 
 /// The document of a realm sharing an agent went away (its host is
