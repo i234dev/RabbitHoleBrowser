@@ -43,7 +43,7 @@ impl Agent {
     pub(crate) fn new(realm: Realm) -> Agent {
         let agent = Agent(Rc::new(AgentCell { realm: UnsafeCell::new(realm) }));
         let r = agent.realm_mut();
-        r.host_data = Some(Box::new(AgentTable::default()));
+        r.host_data = Some(Box::new(AgentTable { agent: Rc::downgrade(&agent.0), ..Default::default() }));
         r.on_realm_switch = Some(on_realm_switch);
         r.foreign_native = Some(around_foreign_native);
         r.on_realm_collected = Some(on_realm_collected);
@@ -104,6 +104,8 @@ pub(crate) struct RealmEntry {
 /// The realms of an agent, by realm index (kept in `Realm::host_data`).
 #[derive(Default)]
 pub(crate) struct AgentTable {
+    pub(crate) agent: std::rc::Weak<AgentCell>,
+    pub(crate) frame_proxy_realm_slot: Option<SymbolId>,
     pub(crate) entries: Vec<Option<RealmEntry>>,
     pub(crate) ce_constructing: Vec<crate::host::CustomElementConstruction>,
     pub(crate) ce_active_batches: crate::shadow::ActiveCeBatches,

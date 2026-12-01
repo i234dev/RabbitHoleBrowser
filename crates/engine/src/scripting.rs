@@ -1100,15 +1100,14 @@ impl HostEnv for EngineEnv<'_> {
         page.bridged_frame_document()
     }
     fn frame_proxy_document(&mut self, id: u64) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
-        if self.engine.shared_frame_agents {
-            return None;
-        }
         let engine = self.engine;
         let origin = self.frame_proxy_access_origin();
         let binding = engine.frames.borrow_mut().observe_frame_document(id, origin)?;
         if binding.awaiting_document() {
             if let Some(page) = self.scriptable_frame_page(id) {
-                engine.publish_frame_proxy_document(page);
+                if crate::frames::frame_access_origin(page, true).as_deref().is_some_and(|origin| binding.observes(origin)) {
+                    engine.initialize_frame_proxy_document(page, &binding);
+                }
             }
         }
         Some(binding)
@@ -1602,6 +1601,7 @@ impl Engine {
         host.set_focused(self.focused_node(page));
         page.script.agent = Some(host.agent());
         page.script.realm_serial = Some(host.realm_serial());
+        self.bind_shared_frame_proxy_documents(page);
         host
     }
 
