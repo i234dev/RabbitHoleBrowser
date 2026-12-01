@@ -1354,6 +1354,9 @@ impl HostGuard {
 
 impl Drop for ScriptHost {
     fn drop(&mut self) {
+        if let Some(cache) = &self.state.borrow().frame_proxies {
+            frames::release_window_proxy_roots(cache);
+        }
         // The realm stays in a shared agent (other realms may hold its
         // objects), without its document from now on.
         if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {

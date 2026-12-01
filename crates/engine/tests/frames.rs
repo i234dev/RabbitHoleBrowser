@@ -325,6 +325,32 @@ fn retained_window_proxy_ignores_a_pending_uncommitted_navigation() {
 }
 
 #[test]
+fn retained_window_proxy_keeps_live_expandos_until_the_context_is_removed() {
+    let mut engine = engine();
+    engine.shared_frame_agents = false;
+    let mut page = load(&mut engine, "<!doctype html><iframe id=subject></iframe>");
+    eval(&engine, &mut page, r#"
+        const subjectFrame = document.getElementById('subject');
+        subjectFrame.contentWindow.bag = {number: 7};
+        subjectFrame.contentWindow.call = () => 11;
+        const witness = new WeakRef(subjectFrame.contentWindow);
+    "#);
+    page.script.host.as_mut().unwrap().gc();
+    assert_eq!(eval(&engine, &mut page, r#"
+        [
+            subjectFrame.contentWindow === witness.deref(),
+            subjectFrame.contentWindow.bag.number,
+            subjectFrame.contentWindow.call()
+        ].join(',')
+    "#), "true,7,11");
+    eval(&engine, &mut page, "subjectFrame.remove()");
+    settle(&engine, &mut page);
+    page.script.host.as_mut().unwrap().gc();
+    page.script.host.as_mut().unwrap().gc();
+    assert_eq!(eval(&engine, &mut page, "witness.deref() === undefined"), "true");
+}
+
+#[test]
 fn download_fallback_document_inherits_its_owners_base_url() {
     for shared in [false, true] {
         let recorder = record_frame_requests();

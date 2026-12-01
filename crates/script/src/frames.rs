@@ -7,8 +7,8 @@
 
 use crate::env::with_env;
 use crate::host::{arg, root_value, state};
-use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value};
-use std::cell::RefCell;
+use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Root, Value};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
@@ -17,38 +17,69 @@ use std::rc::{Rc, Weak};
 #[derive(Debug)]
 pub struct FrameProxyDocument {
     frame: u64,
+    origin: Option<String>,
     document: RefCell<FrameProxyDocumentState>,
+    attached: Cell<bool>,
+    live_proxy_roots: RefCell<Vec<Weak<RefCell<Option<Root>>>>>,
 }
 
 #[derive(Debug)]
 enum FrameProxyDocumentState {
     AwaitingDocument,
     Inaccessible,
-    Committed { origin: String, document: crate::FrameDocument },
+    Committed(crate::FrameDocument),
 }
 
 impl FrameProxyDocument {
-    pub fn new(frame: u64) -> Self {
-        Self { frame, document: RefCell::new(FrameProxyDocumentState::AwaitingDocument) }
+    pub fn new(frame: u64, origin: Option<String>) -> Self {
+        Self {
+            frame,
+            origin,
+            document: RefCell::new(FrameProxyDocumentState::AwaitingDocument),
+            attached: Cell::new(true),
+            live_proxy_roots: RefCell::new(Vec::new()),
+        }
     }
 
     pub fn awaiting_document(&self) -> bool {
         matches!(*self.document.borrow(), FrameProxyDocumentState::AwaitingDocument)
     }
 
-    pub fn commit(&self, document: Option<(String, crate::FrameDocument)>) {
+    pub fn observes(&self, origin: &str) -> bool {
+        self.origin.as_deref() == Some(origin)
+    }
+
+    pub fn commit(&self, document: Option<crate::FrameDocument>) {
         *self.document.borrow_mut() = match document {
-            Some((origin, document)) => FrameProxyDocumentState::Committed { origin, document },
+            Some(document) => FrameProxyDocumentState::Committed(document),
             None => FrameProxyDocumentState::Inaccessible,
         };
     }
 
+    pub fn detach(&self) {
+        self.attached.set(false);
+        for root in self.live_proxy_roots.borrow_mut().drain(..).filter_map(|root| root.upgrade()) {
+            root.borrow_mut().take();
+        }
+    }
+
+    fn keep_proxy_live(&self, root: Root) -> Option<Rc<RefCell<Option<Root>>>> {
+        if !self.attached.get() {
+            return None;
+        }
+        let root = Rc::new(RefCell::new(Some(root)));
+        let mut roots = self.live_proxy_roots.borrow_mut();
+        roots.retain(|root| root.strong_count() != 0);
+        roots.push(Rc::downgrade(&root));
+        Some(root)
+    }
+
     fn retired_document(&self, frame: u64, origin: &str) -> Option<crate::FrameDocument> {
         let binding = self.document.borrow();
-        let FrameProxyDocumentState::Committed { origin: committed_origin, document } = &*binding else {
+        let FrameProxyDocumentState::Committed(document) = &*binding else {
             return None;
         };
-        (self.frame == frame && committed_origin == origin && document.is_retired()).then(|| document.clone())
+        (self.frame == frame && self.observes(origin) && document.is_retired()).then(|| document.clone())
     }
 }
 
@@ -59,10 +90,12 @@ pub(crate) struct CachedBridgeObject {
     target: ObjectId,
     marker: ObjectId,
     lifetime: Weak<BridgeObjectLifetime>,
+    /// Only the observing HostState owns a live bridged proxy root.
+    live_root: Option<Rc<RefCell<Option<Root>>>>,
 }
 
 /// A private JS object owns this token. The cache and its entries have
-/// no strong edge to the wrapper, its realm, or a retained DOM arena.
+/// no strong edge to the wrapper after its live proxy root is released.
 struct BridgeObjectLifetime {
     id: u64,
     cache: Weak<RefCell<HashMap<u64, CachedBridgeObject>>>,
@@ -101,7 +134,9 @@ pub(crate) fn cache_bridge_object(realm: &mut Realm, cache: &BridgeObjectCache, 
     let _root = realm.root_object(object);
     let lifetime = Rc::new(BridgeObjectLifetime { id, cache: Rc::downgrade(cache) });
     let marker = realm.new_object();
-    cache.borrow_mut().insert(id, CachedBridgeObject { object, target, marker, lifetime: Rc::downgrade(&lifetime) });
+    cache.borrow_mut().insert(id, CachedBridgeObject {
+        object, target, marker, lifetime: Rc::downgrade(&lifetime), live_root: None,
+    });
     realm.set_host_data(marker, Box::new(lifetime));
     realm.define_property(target, key, Value::Object(marker), 0);
 }
@@ -113,7 +148,7 @@ pub(crate) fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
     cached_bridge_object(realm, st.frame_proxies.as_ref()?, &key, id)
 }
 
-fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId) {
+fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId, binding: &Value) {
     let st = state();
     let (cache, key) = {
         let mut st = st.borrow_mut();
@@ -121,6 +156,18 @@ fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId) {
         (st.frame_proxies.get_or_insert_with(Default::default).clone(), key)
     };
     cache_bridge_object(realm, &cache, key, id, proxy, target);
+    if let Some(binding) = binding.as_object().and_then(|object| realm.host_data::<Rc<FrameProxyDocument>>(object)).cloned() {
+        let root = binding.keep_proxy_live(realm.root_object(proxy));
+        if let Some(entry) = cache.borrow_mut().get_mut(&id) {
+            entry.live_root = root;
+        }
+    }
+}
+
+pub(crate) fn release_window_proxy_roots(cache: &BridgeObjectCache) {
+    for entry in cache.borrow_mut().values_mut() {
+        entry.live_root = None;
+    }
 }
 
 // A FrameId survives navigation, but transferred-port capabilities must not
@@ -428,7 +475,7 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "cachedProxy" => cached_proxy(realm, id).unwrap_or(Value::Undefined),
         "cacheProxy" => {
             if let (Some(proxy), Some(target)) = (arg(args, 2).as_object(), arg(args, 3).as_object()) {
-                cache_proxy(realm, id, proxy, target);
+                cache_proxy(realm, id, proxy, target, &arg(args, 4));
             }
             Value::Undefined
         }
