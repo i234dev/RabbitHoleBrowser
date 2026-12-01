@@ -470,18 +470,23 @@ impl HostEnv for EngineEnv<'_> {
         // add and change it); only the head is searched, which is where
         // base elements live in practice and keeps this cheap.
         let doc = &self.page.doc;
+        let inherited = if self.page.url.scheme == "about" {
+            doc.fallback_base.as_deref().and_then(Url::parse_absolute)
+        } else {
+            None
+        };
         if let Some(head) = doc.head() {
             if let Some(b) = doc.children(head).find(|&c| doc.is_element(c, "base") && doc.attr(c, "href").is_some()) {
                 // (An about:blank or srcdoc document resolves it against its
                 // fallback base URL, its creator's; data: and javascript:
                 // base URLs are ignored.)
-                let fallback = if self.page.url.scheme == "about" { &self.page.base_url } else { &self.page.url };
+                let fallback = inherited.as_ref().unwrap_or(&self.page.url);
                 if let Some(u) = doc.attr(b, "href").and_then(|h| fallback.join(h.trim())).filter(|u| !matches!(u.scheme.as_str(), "data" | "javascript")) {
                     return u;
                 }
             }
         }
-        self.page.base_url.clone()
+        inherited.unwrap_or_else(|| self.page.base_url.clone())
     }
     fn mark_dom_dirty(&mut self) {
         self.page.script.dom_dirty = true;

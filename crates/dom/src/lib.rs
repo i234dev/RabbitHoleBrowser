@@ -465,9 +465,11 @@ pub struct Document {
     /// The document's URL when it differs from its browsing context's
     /// (documents made by `DOMParser` take their creator's URL).
     pub url: Option<String>,
-    /// The base URL used when no `<base>` element applies (a clone keeps
-    /// its source's computed base URL).
+    /// The base URL inherited by an about:blank or about:srcdoc document.
     pub fallback_base: Option<String>,
+    /// A clone's snapshot of the source's effective base URL, used when
+    /// the clone does not have a `<base href>` element of its own.
+    pub base_url_override: Option<String>,
     /// Elements painted above the document, in opening order.
     pub top_layer: Vec<NodeId>,
     pending_pointer_capture: Option<NodeId>,
@@ -586,6 +588,7 @@ impl Document {
             shadow_reference_targets: HashMap::new(),
             url: None,
             fallback_base: None,
+            base_url_override: None,
             top_layer: Vec::new(),
             pending_pointer_capture: None,
             close_order: HashMap::new(),
