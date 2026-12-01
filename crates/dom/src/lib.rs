@@ -1242,7 +1242,7 @@ impl Document {
             }
         }
         if self.has_live_positions() {
-            self.live_before_remove(parent, child, moving);
+            self.live_before_remove(parent, child);
         }
         let prev = self.nodes[child].prev_sibling;
         let next = self.nodes[child].next_sibling;
@@ -2349,12 +2349,13 @@ impl Document {
         out
     }
 
-    /// `:defined`: not a custom element name, or an upgraded custom element.
+    /// `:defined` matches ordinary elements and upgraded custom elements.
     pub fn is_defined(&self, id: NodeId) -> bool {
-        match self.tag(id) {
-            Some(t) if t.contains('-') => self.defined_custom.contains(&id),
-            _ => true,
-        }
+        self.element(id).is_some_and(|element| {
+            element.ns != Namespace::Html
+                || self.defined_custom.contains(&id)
+                || (!valid_custom_element_name(&element.tag) && self.custom_element_is(id).is_none())
+        })
     }
 
     /// Shadow roots whose host is connected, in creation order.

@@ -115,6 +115,7 @@ pub(crate) struct AgentTable {
     pub(crate) form_submission_value_key: Option<SymbolId>,
     pub(crate) window_proxy_context: Option<SymbolId>,
     template_fragment_document: Option<SymbolId>,
+    pub(crate) live_range_states: Option<rabbithole_js::ObjectId>,
 }
 
 pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {

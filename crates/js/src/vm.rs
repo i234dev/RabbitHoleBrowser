@@ -6184,8 +6184,8 @@ impl Realm {
     /// or the TypeError its checks throw for receiver `this` and `argc`
     /// arguments.
     pub(crate) fn idl_target(&mut self, f: ObjectId, this: &Value, argc: usize) -> JsResult<Value> {
-        let (target, brand, required, iface, name) = match &self.obj(f).kind {
-            ObjectKind::Native(n) if n.captures.len() >= 4 => (n.captures[0].clone(), n.captures[1].clone(), n.captures[2].clone(), n.captures[3].clone(), n.name.clone()),
+        let (target, brand, required, iface, name, realm) = match &self.obj(f).kind {
+            ObjectKind::Native(n) if n.captures.len() >= 4 => (n.captures[0].clone(), n.captures[1].clone(), n.captures[2].clone(), n.captures[3].clone(), n.name.clone(), n.realm),
             _ => return self.type_error("Illegal invocation"),
         };
         let branded = match brand.v() {
@@ -6206,7 +6206,7 @@ impl Realm {
             _ => true,
         };
         if !branded {
-            return self.type_error("Illegal invocation");
+            return self.in_realm(realm, |realm| realm.type_error("Illegal invocation"));
         }
         let required = match required.v() {
             V::Number(r) => r as usize,
@@ -6218,7 +6218,8 @@ impl Realm {
                 _ => String::new(),
             };
             let s = if required == 1 { "" } else { "s" };
-            return self.type_error(&format!("Failed to execute '{}' on '{iface}': {required} argument{s} required, but only {argc} present.", name.to_rust_string()));
+            let message = format!("Failed to execute '{}' on '{iface}': {required} argument{s} required, but only {argc} present.", name.to_rust_string());
+            return self.in_realm(realm, |realm| realm.type_error(&message));
         }
         Ok(target)
     }
