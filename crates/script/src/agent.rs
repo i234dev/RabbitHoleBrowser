@@ -506,7 +506,7 @@ pub(crate) fn node_document_fully_active(realm: &Realm, node: &Value) -> bool {
     let owner = if held.node.doc == 0 {
         // The binding already names its exact document by realm serial.
         // No auxiliary document alias is needed to check an old owner.
-        entry_index(realm, held.serial)
+        if held.serial == active().serial { Some(realm.current_realm) } else { entry_index(realm, held.serial) }
     } else {
         held.resolve(realm).and_then(|node| owner_of(realm, node)).map(|(index, _)| index as u16)
     };
@@ -586,6 +586,8 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
     // Every move in this adoption has the same source and destination
     // documents. Resolve document ownership and aliases once per subtree.
     let Some(t) = table(realm) else { return };
+    let Some(destination) = t.entries[dest].as_ref() else { return };
+    let (destination_state, destination_serial) = (destination.state.clone(), destination.serial);
     let source_realms: Vec<_> = t.entries.iter().enumerate().filter_map(|(index, entry)| {
         let entry = entry.as_ref()?;
         let alias = relative_to(entry, first_from, current_retired.as_ref())?;
@@ -595,11 +597,6 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
         && source.is_some_and(|(source, _)| source != realm.current_realm as usize);
     for &(from, to) in moves {
         let dest_ref = NodeRef { doc: dest_sample.doc, node: to.node };
-        // Custom element state (upgraded, failed, its definition) follows.
-        let ce_names = crate::host::with_doc(to.doc, |doc| match doc.element(to.node) {
-            Some(e) if e.ns == rabbithole_dom::Namespace::Html => Some((e.tag.clone(), doc.custom_element_is(to.node).map(str::to_owned))),
-            _ => None,
-        });
         let mut upgraded = false;
         let mut failed = false;
         let mut definition = None;
@@ -613,30 +610,27 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
             if let Some(obj) = st.wrappers.remove(&from_e) {
                 wrapper = Some((*index, obj));
             }
+            let mut look_up_definition = false;
             if st.ce_upgraded.remove(&from_e) {
                 upgraded = true;
                 let instance = st.shadow.instances.remove(&from_e);
                 if definition.is_none() {
-                    definition = instance.or_else(|| ce_names.as_ref().and_then(|(tag, is)| {
-                        crate::shadow::definition_in(&st.shadow, from_e, tag, is.as_deref())
-                    }));
+                    definition = instance;
+                    look_up_definition = definition.is_none();
                 }
             }
-            if let Some(d) = st.shadow.foreign_defs.remove(&from_e) {
-                definition = Some(d);
-            }
+            let foreign_definition = st.shadow.foreign_defs.remove(&from_e);
             if st.ce_failed.remove(&from_e) {
                 failed = true;
             }
             let key = TargetKey::Node(from_e);
             if let Some(l) = st.listeners.remove(&key) {
-                listeners.extend(l);
-            }
-            let ks: Vec<(TargetKey, String)> = st.listener_counts.keys().filter(|(k, _)| *k == key).cloned().collect();
-            for k in ks {
-                if let Some(c) = st.listener_counts.remove(&k) {
-                    counts.push((k.1, c));
+                for listener in &l {
+                    if let Some(((_, ty), count)) = st.listener_counts.remove_entry(&(key, listener.ty.clone())) {
+                        counts.push((ty, count));
+                    }
                 }
+                listeners.extend(l);
             }
             let hs: Vec<(NodeRef, String)> = st.inline_handlers.keys().filter(|(k, _)| *k == from_e).cloned().collect();
             for k in hs {
@@ -644,16 +638,23 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
                     handlers.push((k.1, h));
                 }
             }
+            drop(st);
+            if let Some(foreign) = foreign_definition {
+                definition = Some(foreign);
+            } else if look_up_definition {
+                definition = crate::host::with_doc(to.doc, |doc| {
+                    let element = doc.element(to.node).filter(|e| e.ns == rabbithole_dom::Namespace::Html)?;
+                    crate::shadow::definition_in(&state.borrow().shadow, from_e, &element.tag, doc.custom_element_is(to.node))
+                });
+            }
         }
-        let Some(e) = table(realm).and_then(|t| t.entries[dest].as_ref()) else { continue };
-        let (state, serial) = (e.state.clone(), e.serial);
-        let Ok(mut st) = state.try_borrow_mut() else { continue };
+        let Ok(mut st) = destination_state.try_borrow_mut() else { continue };
         if let Some((source, obj)) = wrapper {
             let target = crate::host::host_obj(realm, &Value::Object(obj)).unwrap_or(obj);
             if let Some(h) = realm.host_data_mut::<HeldNode>(target) {
-                let changed_owner = h.serial != serial;
+                let changed_owner = h.serial != destination_serial;
                 let uses_realm_roots = !crate::host::is_bridged_doc(h.node.doc) && !crate::host::is_bridged_doc(dest_ref.doc);
-                *h = HeldNode::in_owner(dest_ref, serial);
+                *h = HeldNode::in_owner(dest_ref, destination_serial);
                 if changed_owner {
                     // The creation realm's prototype stays on an adopted node.
                     // Trace its current owner separately, replacing any old edge.
