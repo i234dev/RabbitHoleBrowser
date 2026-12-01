@@ -173,7 +173,7 @@ fn d_default_view(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     if let Some(frame) = frame_id_of(d) {
         return crate::frames::window_for(realm, Some(frame));
     }
-    if d != 0 {
+    if d != 0 || !with_env(|env| env.has_browsing_context()) {
         return Ok(Value::Null);
     }
     let window = crate::events::window_value(realm);
