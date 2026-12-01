@@ -379,6 +379,11 @@
   const setLiveRange = WeakMap.prototype.set.bind(liveRanges);
   const rangeState = range => getLiveRange(range) ?? range[S];
   const hasLivePoints = state => state?.a !== undefined;
+  function requireLiveRange(range) {
+    const state = getLiveRange(range);
+    if (!state) throw new TypeError('Illegal invocation');
+    return state;
+  }
   class AbstractRange {
     constructor() { ILLEGAL(); }
     get startContainer() { return rangeState(this).sc; }
@@ -464,7 +469,7 @@
     return range;
   }
   function selectRangePoints(range, node, start, end) {
-    let s = getLiveRange(range);
+    let s = requireLiveRange(range);
     if (node instanceof AttrC) {
       setLiveRange(range, new AttributeRangeState(node));
       highlightsChanged();
@@ -486,7 +491,7 @@
       return r;
     }
     get commonAncestorContainer() {
-      const { sc, ec } = getLiveRange(this);
+      const { sc, ec } = requireLiveRange(this);
       let a = sc;
       while (!isInclusiveAncestor(a, ec)) a = a.parentNode;
       return a;
@@ -497,7 +502,7 @@
     setStartAfter(node) { const p = parentOrThrow(node); this.setStart(p, index(node) + 1); }
     setEndBefore(node) { const p = parentOrThrow(node); this.setEnd(p, index(node)); }
     setEndAfter(node) { const p = parentOrThrow(node); this.setEnd(p, index(node) + 1); }
-    collapse(toStart = false) { const s = getLiveRange(this); if (toStart) { s.ec = s.sc; s.eo = s.so; } else { s.sc = s.ec; s.so = s.eo; } rangeMoved(this); }
+    collapse(toStart = false) { const s = requireLiveRange(this); if (toStart) { s.ec = s.sc; s.eo = s.so; } else { s.sc = s.ec; s.so = s.eo; } rangeMoved(this); }
     selectNode(node) { const p = parentOrThrow(node); const i = index(node); selectRangePoints(this, p, i, i + 1); }
     selectNodeContents(node) {
       rangeNode(node);
@@ -507,7 +512,7 @@
     compareBoundaryPoints(how, src) {
       rangeArguments(arguments, 2, 'compareBoundaryPoints');
       how = rangeUnsignedLong(how) & 0xFFFF;
-      const s = getLiveRange(this), o = src == null ? null : getLiveRange(src);
+      const s = requireLiveRange(this), o = src == null ? null : getLiveRange(src);
       if (!o) throw new TypeError("parameter 2 is not of type 'Range'.");
       if (how > 3) throw domError('The comparison method provided must be one of START_TO_START, START_TO_END, END_TO_END, or END_TO_START.', 'NotSupportedError');
       if (rootOf(s.sc) !== rootOf(o.sc)) throw domError("The two Ranges are not in the same tree.", 'WrongDocumentError');
@@ -522,8 +527,7 @@
     deleteContents() { removeContents(this, false); }
     extractContents() { return removeContents(this, true); }
     cloneContents() {
-      const s = getLiveRange(this);
-      if (!s) throw new TypeError('Illegal invocation');
+      const s = requireLiveRange(this);
       const frag = (s.sc.nodeType === 9 ? s.sc : s.sc.ownerDocument).createDocumentFragment();
       if (this.collapsed) return frag;
       if (s.sc === s.ec && isCharData(s.sc)) { const c = s.sc.cloneNode(); c.data = s.sc.data.slice(s.so, s.eo); frag.appendChild(c); return frag; }
@@ -531,7 +535,7 @@
       return frag;
     }
     insertNode(node) {
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       rangeNode(node);
       const text = s.sc.nodeType === 3 || s.sc.nodeType === 4;
       if (!hasLivePoints(s) || node instanceof AttrC || (s.sc.nodeType === 8 || s.sc.nodeType === 7) || (text && !s.sc.parentNode) || s.sc === node) throw domError("Failed to execute 'insertNode' on 'Range': The node cannot be inserted at the range start.", 'HierarchyRequestError');
@@ -546,7 +550,7 @@
       if (this.collapsed) { s.ec = parent; s.eo = (ref ? index(ref) : parent.childNodes.length); }
     }
     surroundContents(newParent) {
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       for (const n of partiallyContained(this)) if (n.nodeType !== 3 && n.nodeType !== 4) throw domError("Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.", 'InvalidStateError');
       if ([9, 10, 11].includes(newParent.nodeType)) throw domError("Failed to execute 'surroundContents' on 'Range': The node provided is of invalid type.", 'InvalidNodeTypeError');
       const frag = this.extractContents();
@@ -557,7 +561,7 @@
       void s;
     }
     cloneRange() {
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       if (!hasLivePoints(s)) return attributeRange(s.sc);
       const r = new Range(), t = getLiveRange(r);
       t.sc = s.sc; t.so = s.so; t.ec = s.ec; t.eo = s.eo;
@@ -568,7 +572,7 @@
       rangeArguments(arguments, 2, 'isPointInRange');
       rangeNode(node);
       offset = rangeUnsignedLong(offset);
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       if (rootOf(node) !== rootOf(s.sc)) return false;
       checkOffset(node, offset);
       return comparePoints(node, offset, s.sc, s.so) >= 0 && comparePoints(node, offset, s.ec, s.eo) <= 0;
@@ -577,7 +581,7 @@
       rangeArguments(arguments, 2, 'comparePoint');
       rangeNode(node);
       offset = rangeUnsignedLong(offset);
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       if (rootOf(node) !== rootOf(s.sc)) throw domError("The node provided and the Range are not in the same tree.", 'WrongDocumentError');
       checkOffset(node, offset);
       if (comparePoints(node, offset, s.sc, s.so) < 0) return -1;
@@ -586,7 +590,7 @@
     }
     intersectsNode(node) {
       rangeNode(node);
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       if (rootOf(node) !== rootOf(s.sc)) return false;
       const p = node.parentNode;
       if (!p) return true;
@@ -594,7 +598,7 @@
       return comparePoints(p, i, s.ec, s.eo) < 0 && comparePoints(p, i + 1, s.sc, s.so) > 0;
     }
     toString() {
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       if (!hasLivePoints(s)) return '';
       if (s.sc === s.ec && s.sc.nodeType === 3) return s.sc.data.slice(s.so, s.eo);
       let out = '';
@@ -607,7 +611,7 @@
     }
     getClientRects() {
       const rects = [];
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       if (!hasLivePoints(s)) return rects;
       const nodes = [];
       if (s.sc === s.ec && (s.sc.nodeType === 3)) nodes.push(s.sc.parentNode);
@@ -628,7 +632,7 @@
       if (arguments.length < 1) throw new TypeError("Failed to execute 'createContextualFragment' on 'Range': 1 argument required, but only 0 present.");
       // HTML or XML fragment parsing in the start node's context; the
       // scripts run when inserted (unlike innerHTML's).
-      const s = getLiveRange(this);
+      const s = requireLiveRange(this);
       return N.contextualFragment(!hasLivePoints(s) ? s.sc.ownerDocument : s.sc, String(html));
     }
   }
@@ -644,7 +648,7 @@
     rangeNode(node);
     offset = rangeUnsignedLong(offset);
     checkOffset(node, offset);
-    const s = getLiveRange(range);
+    const s = requireLiveRange(range);
     if (node instanceof AttrC || !hasLivePoints(s)) {
       selectRangePoints(range, node, offset, offset);
       return;
@@ -659,14 +663,14 @@
     rangeMoved(range);
   }
   function contained(range, n) {
-    const s = getLiveRange(range);
+    const s = requireLiveRange(range);
     const p = n.parentNode;
     if (!p) return false;
     const i = index(n);
     return comparePoints(p, i, s.sc, s.so) >= 0 && comparePoints(p, i + 1, s.ec, s.eo) <= 0;
   }
   function partiallyContained(range) {
-    const s = getLiveRange(range);
+    const s = requireLiveRange(range);
     const out = [];
     for (let n = s.sc; n; n = n.parentNode) if (!isInclusiveAncestor(n, s.ec)) out.push(n);
     for (let n = s.ec; n; n = n.parentNode) if (!isInclusiveAncestor(n, s.sc)) out.push(n);
@@ -680,7 +684,7 @@
     return Array.from(ca.childNodes).filter((c) => range.intersectsNode(c));
   }
   function cloneBounded(range, n) {
-    const s = getLiveRange(range);
+    const s = requireLiveRange(range);
     if (contained(range, n)) return n.cloneNode(true);
     if (isCharData(n)) {
       const c = n.cloneNode();
@@ -744,7 +748,7 @@
     return [ref.parentNode, index(ref) + 1];
   }
   function removeContents(range, extract) {
-    const s = getLiveRange(range);
+    const s = requireLiveRange(range);
     const sc = s.sc, so = s.so, ec = s.ec, eo = s.eo;
     if (sc === ec && so === eo) return extract ? (sc.nodeType === 9 ? sc : sc.ownerDocument).createDocumentFragment() : undefined;
     const [newNode, newOffset] = sc === ec && isCharData(sc) ? [sc, so] : collapsePoint(sc, so, ec);
