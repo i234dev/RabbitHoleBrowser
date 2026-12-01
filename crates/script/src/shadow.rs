@@ -564,13 +564,13 @@ fn construct_snapshot_element(realm: &mut Realm, n: NodeRef, def: &Rc<CeDefiniti
 }
 
 pub(crate) fn queue_upgrades(n: NodeRef) {
-    // (Documents without a browsing context have no registry.)
-    if !any_definitions() || n.doc != 0 {
+    if !any_definitions() || (n.doc != 0 && !with_doc(n.doc, |doc| doc.has_custom_element_registry_associations())) {
         return;
     }
     let mut q = Vec::new();
     for e in subtree_elements(n) {
-        if definition_for(e).is_some() {
+        let eligible = e.doc == 0 || with_doc(e.doc, |doc| matches!(doc.custom_element_registry(e.node), RegistryBinding::Scoped(_)));
+        if eligible && definition_for(e).is_some() {
             q.push(CeReaction::Upgrade(e));
         }
     }
@@ -1235,14 +1235,18 @@ pub(crate) fn registry_creation_option(realm: &mut Realm, doc: u32, options: &Va
     if matches!(option.v(), rabbithole_js::V::Null) {
         return Ok(RegistryBinding::Null { keep: false });
     }
-    let registry = registry_receiver(realm, &option)?;
+    let binding = registry_binding_from_value(realm, doc, &option)?;
+    retain_registry_in_document(realm, doc, binding);
+    Ok(binding)
+}
+
+pub(crate) fn registry_binding_from_value(realm: &mut Realm, doc: u32, option: &Value) -> JsResult<RegistryBinding> {
+    let registry = registry_receiver(realm, option)?;
     if let Some(id) = registry.scoped {
-        let binding = RegistryBinding::Scoped(id);
-        retain_registry_in_document(realm, doc, binding);
-        return Ok(binding);
+        return Ok(RegistryBinding::Scoped(id));
     }
     let owner = custom_element_registry_value(realm, NodeRef { doc, node: Document::ROOT });
-    if !realm.strict_equals(&option, &owner) {
+    if !realm.strict_equals(option, &owner) {
         return Err(crate::misc::dom_exception(realm, "NotSupportedError", "The global registry belongs to another document."));
     }
     Ok(RegistryBinding::Global)

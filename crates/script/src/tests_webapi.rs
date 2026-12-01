@@ -507,6 +507,47 @@ fn adoption_retargets_null_and_global_registries_and_preserves_scoped_ones() {
 }
 
 #[test]
+fn imported_nodes_use_the_requested_registry_only_for_eligible_copies() {
+    let out = result_of("<!doctype html><body>", r#"
+        const preferred = new CustomElementRegistry(), existing = new CustomElementRegistry();
+        class Preferred extends HTMLElement {}
+        class Existing extends HTMLElement {}
+        class Global extends HTMLElement {}
+        preferred.define('x-copy', Preferred);
+        existing.define('x-copy', Existing);
+        customElements.define('x-copy', Global);
+        const root = document.createElement('div', {customElementRegistry: null});
+        const child = document.createElement('x-copy', {customElementRegistry: existing});
+        child.append(document.createElement('x-copy', {customElementRegistry: null}));
+        root.append(child);
+        const shadow = root.attachShadow({mode: 'open', customElementRegistry: null, clonable: true});
+        shadow.innerHTML = '<x-copy></x-copy>';
+        const copied = document.importNode(root, {customElementRegistry: preferred});
+        const shallow = document.importNode(root, {selfOnly: true});
+        const source = document.implementation.createHTMLDocument();
+        const candidate = source.createElement('x-copy');
+        const crossDocument = document.importNode(candidate, {customElementRegistry: preferred});
+        const target = document.implementation.createHTMLDocument();
+        preferred.initialize(target);
+        const intoScopedDocument = target.importNode(candidate);
+        const marked = document.createElement('div');
+        marked.innerHTML = '<div customelementregistry><x-copy></x-copy></div>';
+        const preserved = document.importNode(marked.firstChild, {customElementRegistry: preferred});
+        const globallyDefined = document.importNode(document.createElement('x-copy'), {customElementRegistry: preferred});
+        let invalid;
+        try { document.importNode(root, {customElementRegistry: null}); } catch (e) { invalid = e.name; }
+        window.result = [root.customElementRegistry === null, copied.customElementRegistry === preferred,
+            copied.firstChild instanceof Existing, copied.firstChild.firstChild instanceof Preferred,
+            copied.shadowRoot.customElementRegistry === null && copied.shadowRoot.firstChild.customElementRegistry === null,
+            !shallow.hasChildNodes() && shallow.shadowRoot.firstChild.localName === 'x-copy',
+            crossDocument instanceof Preferred, intoScopedDocument instanceof Preferred,
+            preserved.customElementRegistry === null && preserved.firstChild.customElementRegistry === null,
+            globallyDefined instanceof Global, invalid].join('|');
+    "#);
+    assert_eq!(out, "'true|true|true|true|true|true|true|true|true|true|TypeError'");
+}
+
+#[test]
 fn custom_element_reaction_order() {
     let (mut env, mut host) = setup("<html><body><x-pre a=1></x-pre></body></html>");
     run(
