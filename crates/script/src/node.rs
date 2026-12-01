@@ -1388,13 +1388,19 @@ fn n_text_content_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     Ok(Value::Undefined)
 }
 
-fn n_parent_node(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn n_parent_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &[], n_parent_node) {
+        return result;
+    }
     let n = this_node(realm, &this, "parentNode")?;
     let p = with_doc(n.doc, |doc| doc.parent(n.node));
     Ok(wrap_opt(realm, n.doc, p))
 }
 
-fn n_parent_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn n_parent_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &[], n_parent_element) {
+        return result;
+    }
     let n = this_node(realm, &this, "parentElement")?;
     // Fragments and shadow roots are element-shaped internally but are not
     // elements: their children have no parent element.
@@ -1517,7 +1523,10 @@ fn n_next_element_sibling(realm: &mut Realm, this: Value, _: &[Value]) -> JsResu
     Ok(wrap_opt(realm, n.doc, c))
 }
 
-fn n_owner_document(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn n_owner_document(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &[], n_owner_document) {
+        return result;
+    }
     let n = this_node(realm, &this, "ownerDocument")?;
     if node_type(n) == DOCUMENT_NODE {
         return Ok(Value::Null);
@@ -1525,7 +1534,10 @@ fn n_owner_document(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
     Ok(wrap(realm, NodeRef { doc: n.doc, node: Document::ROOT }))
 }
 
-fn n_is_connected(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn n_is_connected(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &[], n_is_connected) {
+        return result;
+    }
     let n = this_node(realm, &this, "isConnected")?;
     Ok(Value::Bool(with_doc(n.doc, |doc| doc.is_connected(n.node))))
 }
@@ -1562,6 +1574,9 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
 }
 
 fn n_append_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &args[..args.len().min(1)], n_append_child) {
+        return result;
+    }
     let n = this_node(realm, &this, "appendChild")?;
     let child = match node_of(realm, &arg(args, 0)) {
         Some(c) => c,
@@ -1572,6 +1587,9 @@ fn n_append_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
 }
 
 fn n_insert_before(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &args[..args.len().min(2)], n_insert_before) {
+        return result;
+    }
     let n = this_node(realm, &this, "insertBefore")?;
     let child = match node_of(realm, &arg(args, 0)) {
         Some(c) => c,
@@ -1639,6 +1657,9 @@ fn n_move_before(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
 }
 
 fn n_remove_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &args[..args.len().min(1)], n_remove_child) {
+        return result;
+    }
     let n = this_node(realm, &this, "removeChild")?;
     let child = match node_of(realm, &arg(args, 0)) {
         Some(c) => c,
@@ -1655,6 +1676,9 @@ fn n_remove_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
 }
 
 fn n_replace_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &args[..args.len().min(2)], n_replace_child) {
+        return result;
+    }
     let n = this_node(realm, &this, "replaceChild")?;
     let new = node_of(realm, &arg(args, 0));
     let old = node_of(realm, &arg(args, 1));
@@ -1680,7 +1704,10 @@ pub(crate) fn replace_child(realm: &mut Realm, parent: NodeRef, new: NodeRef, ol
     insert_node_checked(realm, parent, new, next, Insertion::Replace)
 }
 
-fn n_remove(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn n_remove(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &[], n_remove) {
+        return result;
+    }
     let n = this_node(realm, &this, "remove")?;
     remove_node(realm, n);
     if crate::shadow::has_pending_reactions() {
@@ -2017,6 +2044,9 @@ fn n_get_root_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
 }
 
 fn n_query_selector(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, &[], n_query_selector) {
+        return result;
+    }
     let n = this_node(realm, &this, "querySelector")?;
     if args.is_empty() {
         return Err(realm.throw_type_error("Failed to execute 'querySelector': 1 argument required, but only 0 present."));
