@@ -719,12 +719,16 @@ fn find_box(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
 }
 
 impl Engine {
+    fn frame_page_is_active(&self, page: &Page) -> bool {
+        page.frame_depth == 0 || self.frames.borrow().exists(page.frame_id)
+    }
+
     pub(crate) fn focused_node(&self, page: &Page) -> Option<NodeId> {
         self.frames.borrow().focused_node(page.frame_id).unwrap_or(page.state.focused)
     }
 
     fn active_focus_node(&self, page: &Page) -> Option<NodeId> {
-        if self.frames.borrow().document_has_focus(page.frame_id) {
+        if self.frame_page_is_active(page) && self.frames.borrow().document_has_focus(page.frame_id) {
             self.focused_node(page)
         } else {
             None
@@ -811,6 +815,21 @@ impl Engine {
         self.with_child(page, i, |c| self.with_frame(c, id, f)).flatten()
     }
 
+    fn with_script_frame<R>(&self, page: &mut Page, id: u64, run: &mut dyn FnMut(&mut Page) -> R) -> Option<R> {
+        if id == page.frame_id {
+            return None;
+        }
+        let owner = self.frames.borrow().common_frame_ancestor(page.frame_id, id)?;
+        let branch = if owner == page.frame_id { page } else { active_frame_ancestor(owner)? };
+        if branch.frame_id == id {
+            // This ancestor is already guarded. A resident browsing context
+            // in another branch must be taken out of its slot before JS.
+            Some(run(branch))
+        } else {
+            self.with_frame(branch, id, run)
+        }
+    }
+
     /// Run a same-origin request in the realm of frame `id` (see
     /// [`rabbithole_script::FrameCall`]): a descendant of `page`, or an
     /// ancestor (or a frame below one) of the page whose script is running
@@ -838,12 +857,7 @@ impl Engine {
             child.script.dom_dirty = true;
             Some(reply)
         };
-        let descendant = page.frames.children.iter().any(|c| c.id == id || c.page.as_ref().is_some_and(|p| find_frame_page(p, id)));
-        let r = if descendant {
-            self.with_frame(page, id, &mut run).flatten()
-        } else {
-            crate::frames::ancestor_page(id).filter(|p| p.frame_id != page.frame_id).and_then(|p| run(p))
-        };
+        let r = self.with_script_frame(page, id, &mut run).flatten();
         if r.is_some() {
             TOUCHED.with(|t| {
                 let mut t = t.borrow_mut();
@@ -869,11 +883,7 @@ impl Engine {
                     child.script.dom_dirty = true;
                 }
             };
-            if self.with_frame(page, id, &mut run).is_none() {
-                if let Some(p) = crate::frames::ancestor_page(id).filter(|p| p.frame_id != page.frame_id) {
-                    run(p);
-                }
-            }
+            self.with_script_frame(page, id, &mut run);
         }
     }
 
@@ -1028,7 +1038,37 @@ impl Engine {
         }
     }
 
+    pub(crate) fn retire_detached_frames(&self, page: &mut Page) {
+        for node in page.doc.take_detached_frame_owners() {
+            let Some(index) = Self::child_index(page, node) else { continue };
+            let frame = page.frames.children.remove(index);
+            {
+                let mut registry = self.frames.borrow_mut();
+                registry.remove_tree(frame.id);
+                if let Some(owner) = registry.entries.get_mut(&page.frame_id) {
+                    owner.children.retain(|&id| id != frame.id);
+                }
+            }
+            if frame.image.is_some() {
+                page.images.remove(&node);
+            }
+            if page.pointer.frame_hover == Some(node) {
+                page.pointer.frame_hover = None;
+            }
+            if page.pointer.frame_press == Some(node) {
+                page.pointer.frame_press = None;
+            }
+            page.script.dom_dirty = true;
+        }
+    }
+
     pub(crate) fn sync_frames(&self, page: &mut Page) {
+        if !self.frame_page_is_active(page) {
+            // A callback can outlive removal of its frame. Nothing in that
+            // retained document may register new browsing contexts.
+            return;
+        }
+        self.retire_detached_frames(page);
         if page.frames.parser_frontier.as_ref().is_some_and(|frontier| !frontier.doc.is_for(&page.doc)) {
             page.frames.parser_frontier = None;
         }
@@ -1083,6 +1123,7 @@ impl Engine {
         page.frames.children.retain(|c| {
             let keep = iframes.contains(&c.node);
             if !keep {
+                page.doc.untrack_frame_owner(c.node);
                 reg.remove_tree(c.id);
             }
             keep
@@ -1113,6 +1154,9 @@ impl Engine {
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
                     page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None });
+                    if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
+                        page.doc.track_frame_owner(node);
+                    }
                     changed = true;
                 }
             }
@@ -1283,6 +1327,10 @@ impl Engine {
     /// `contentWindow` right after inserting it). A `src` still loads on
     /// the next sync.
     pub(crate) fn create_blank_frame(&self, page: &mut Page, node: NodeId) -> Option<u64> {
+        if !self.frame_page_is_active(page) {
+            return None;
+        }
+        self.retire_detached_frames(page);
         let existing = page.frames.children.iter().position(|c| c.node == node);
         if let Some(frame) = existing.map(|i| &page.frames.children[i]).filter(|frame| frame.has_document()) {
             return Some(frame.id);
@@ -1330,6 +1378,7 @@ impl Engine {
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
         page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None });
+        page.doc.track_frame_owner(node);
         Some(id)
     }
 
@@ -1788,11 +1837,12 @@ impl Engine {
         out.relayout = true;
     }
 
-    /// After a synthetic click inside child frame `i` (hosted by `node`):
-    /// repaint the frame and apply its side effects.
-    pub(crate) fn frame_click_done(&self, page: &mut Page, node: NodeId, i: usize, o: ScriptOutcome, out: &mut ScriptOutcome) {
-        if let Some(c) = page.frames.children.get_mut(i) {
+    /// Apply a synthetic click's effects to the same context that handled it.
+    pub(crate) fn frame_click_done(&self, page: &mut Page, node: NodeId, id: u64, mut o: ScriptOutcome, out: &mut ScriptOutcome) {
+        if let Some(c) = page.frames.children.iter_mut().find(|frame| frame.id == id) {
             c.dirty = true;
+        } else {
+            o.navigation = None;
         }
         self.frame_side_effects(page, node, o, out);
         if self.paint_frames(page) {
@@ -1970,9 +2020,10 @@ impl Engine {
         let prev = page.pointer.frame_hover;
         if prev.is_some() && prev != hit.map(|h| h.0) {
             if let Some(i) = prev.and_then(|n| Self::child_index(page, n)) {
+                let id = page.frames.children[i].id;
                 if let Some(o) = self.with_child(page, i, |child| self.pointer_move(child, -1.0, -1.0, m)) {
-                    if o.relayout {
-                        page.frames.children[i].dirty = true;
+                    if let Some(index) = page.frames.index_after_callback(i, id) {
+                        page.frames.children[index].dirty |= o.relayout;
                     }
                 }
             }
@@ -1980,9 +2031,12 @@ impl Engine {
         page.pointer.frame_hover = hit.map(|h| h.0);
         let Some((node, cx, cy)) = hit else { return false };
         if let Some(i) = Self::child_index(page, node) {
-            if let Some(o) = self.with_child(page, i, |child| self.pointer_move(child, cx, cy, m)) {
-                if o.relayout {
-                    page.frames.children[i].dirty = true;
+            let id = page.frames.children[i].id;
+            if let Some(mut o) = self.with_child(page, i, |child| self.pointer_move(child, cx, cy, m)) {
+                if let Some(index) = page.frames.index_after_callback(i, id) {
+                    page.frames.children[index].dirty |= o.relayout;
+                } else {
+                    o.navigation = None;
                 }
                 self.frame_side_effects(page, node, o, out);
             }
@@ -2005,16 +2059,22 @@ impl Engine {
         page.pointer.down = None;
         page.pointer.pressed = false;
         let i = Self::child_index(page, node)?;
+        let id = page.frames.children[i].id;
         let mut d = self.with_child(page, i, |child| self.pointer_down_counted(child, cx, cy, button, m, count))?;
-        let o = std::mem::take(&mut d.outcome);
-        page.frames.children[i].dirty = true;
+        let mut o = std::mem::take(&mut d.outcome);
+        let live = page.frames.index_after_callback(i, id);
+        if let Some(index) = live {
+            page.frames.children[index].dirty = true;
+        } else {
+            o.navigation = None;
+        }
         self.frame_side_effects(page, node, o, &mut out);
         if self.paint_frames(page) {
             out.relayout = true;
         }
         let navigating = button == crate::pointer::BUTTON_SECONDARY && out.navigation.is_some();
         Some(crate::pointer::PointerDown {
-            target: (!navigating).then_some(node),
+            target: (live.is_some() && !navigating).then_some(node),
             prevented: true,
             context_menu_prevented: navigating || d.context_menu_prevented,
             outcome: out,
@@ -2029,9 +2089,15 @@ impl Engine {
         let (cx, cy) = (x + page.page_scroll.0 - r.x, y + page.page_scroll.1 - r.y);
         let mut out = ScriptOutcome::default();
         let i = Self::child_index(page, node)?;
+        let id = page.frames.children[i].id;
         let mut up = self.with_child(page, i, |child| self.pointer_up_counted(child, cx, cy, button, m, count))?;
         let o = std::mem::take(&mut up.outcome);
-        page.frames.children[i].dirty = true;
+        let Some(index) = page.frames.index_after_callback(i, id) else {
+            self.frame_side_effects(page, node, ScriptOutcome { navigation: None, ..o }, &mut out);
+            out.relayout = true;
+            return Some(crate::pointer::PointerUp { target: None, clicked: None, action: crate::ClickAction::None, outcome: out });
+        };
+        page.frames.children[index].dirty = true;
         let action = match up.action {
             crate::ClickAction::Navigate { url, new_tab: false } => {
                 self.navigate_frame_node(page, node, url);
@@ -2122,20 +2188,20 @@ impl Engine {
         };
         let node = shared_owner.or_else(|| self.active_focus_node(page)).filter(|&node| page.doc.is_connected(node))?;
         let i = Self::child_index(page, node)?;
+        let id = page.frames.children[i].id;
         page.frames.children[i].page.as_ref()?;
         let mut o = self.with_child(page, i, |child| match self.frame_key_event_with_paste(child, key, code, pressed, m, paste) {
             Some(o) => o,
             None => key_into_page(self, child, key, code, pressed, m, paste),
         })?;
-        if o.relayout {
-            page.frames.children[i].dirty = true;
-        }
         let mut out = ScriptOutcome { default_prevented: o.default_prevented, ..Default::default() };
-        let nav = o.navigation.take();
         out.new_windows = std::mem::take(&mut o.new_windows);
         out.dialogs = std::mem::take(&mut o.dialogs);
-        if let Some(nav) = nav {
-            self.navigate_frame_action(page, node, nav.into());
+        if let Some(index) = page.frames.index_after_callback(i, id) {
+            page.frames.children[index].dirty |= o.relayout;
+            if let Some(nav) = o.navigation {
+                self.navigate_frame_action(page, node, nav.into());
+            }
         }
         c_dirty_paint(self, page);
         out.relayout = true;
@@ -2342,18 +2408,18 @@ fn storage_in_tree(engine: &Engine, page: &mut Page, n: &StorageNotice) -> Scrip
             out.merge(engine.settle(page, false));
         }
     }
-    for i in 0..page.frames.children.len() {
-        if page.frames.children[i].page.is_none() {
-            continue;
-        }
-        let node = page.frames.children[i].node;
+    let children: Vec<u64> = page.frames.children.iter().map(|frame| frame.id).collect();
+    for id in children {
+        let Some(i) = page.frames.children.iter().position(|frame| frame.id == id) else { continue };
         if let Some(mut o) = engine.with_child(page, i, |child| storage_in_tree(engine, child, n)) {
-            if o.relayout {
-                page.frames.children[i].dirty = true;
-            }
-            // A handler navigating its own document navigates that frame.
-            if let Some(nav) = o.navigation.take() {
-                engine.navigate_frame_action(page, node, nav.into());
+            let navigation = o.navigation.take();
+            if let Some(index) = page.frames.index_after_callback(i, id) {
+                let frame = &mut page.frames.children[index];
+                frame.dirty |= o.relayout;
+                if let Some(nav) = navigation {
+                    let node = frame.node;
+                    engine.navigate_frame_action(page, node, nav.into());
+                }
             }
             out.merge(o);
         }

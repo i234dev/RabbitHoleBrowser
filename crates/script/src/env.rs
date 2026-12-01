@@ -38,6 +38,8 @@ pub trait HostEnv {
     fn base_url(&self) -> Url;
     /// DOM or style changed: the engine should restyle + relayout lazily.
     fn mark_dom_dirty(&mut self);
+    /// Retire the browsing contexts removed by a completed DOM operation.
+    fn retire_detached_frames(&mut self, _owner_frame: Option<u64>) {}
     /// Force restyle + layout now (before geometry queries).
     fn ensure_layout(&mut self);
     /// Web fonts (or stylesheets) the embedder is still loading in the

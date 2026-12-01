@@ -989,6 +989,7 @@ impl Engine {
 
     fn click_in_frames(&self, page: &mut Page, frames: &[NodeId], node: NodeId) -> ScriptOutcome {
         let Some(i) = page.frames.children.iter().position(|c| c.node == frames[0]) else { return ScriptOutcome::default() };
+        let id = page.frames.children[i].id;
         let rest = &frames[1..];
         let o = self.with_child(page, i, |child| {
             if rest.is_empty() {
@@ -999,7 +1000,7 @@ impl Engine {
         });
         let mut out = ScriptOutcome::default();
         if let Some(o) = o {
-            self.frame_click_done(page, frames[0], i, o, &mut out);
+            self.frame_click_done(page, frames[0], id, o, &mut out);
         }
         out
     }

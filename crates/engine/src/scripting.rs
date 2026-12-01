@@ -485,8 +485,19 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn mark_dom_dirty(&mut self) {
         self.page.script.dom_dirty = true;
+        self.engine.retire_detached_frames(self.page);
         if self.engine.shared_frame_agents {
             self.engine.frames.borrow_mut().forget_disconnected_focus(self.page.frame_id, &self.page.doc);
+        }
+    }
+    fn retire_detached_frames(&mut self, owner_frame: Option<u64>) {
+        let engine = self.engine;
+        if let Some(owner) = owner_frame.filter(|&owner| owner != self.page.frame_id) {
+            if let Some(owner_page) = self.scriptable_frame_page(owner) {
+                engine.retire_detached_frames(owner_page);
+            }
+        } else {
+            engine.retire_detached_frames(self.page);
         }
     }
     fn font_loads_pending(&mut self) -> bool {
@@ -968,6 +979,9 @@ impl HostEnv for EngineEnv<'_> {
         if self.page.frame_depth == 0 {
             return true;
         }
+        if !self.engine.frames.borrow().exists(self.page.frame_id) {
+            return false;
+        }
         let Some(&parent) = crate::frames::ancestors().first() else { return true };
         // SAFETY: see `frames::ancestor_page`; only read here.
         let parent = unsafe { &*parent };
@@ -986,7 +1000,10 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.frames.borrow().children(id)
     }
     fn frame_exists(&self, id: u64) -> bool {
-        id == self.page.frame_id || self.engine.frames.borrow().exists(id)
+        if id == self.page.frame_id {
+            return self.has_browsing_context();
+        }
+        self.engine.frames.borrow().exists(id)
     }
     fn frame_fully_active(&self, id: u64) -> bool {
         fn active_in(page: &Page, id: u64) -> Option<bool> {
@@ -1001,7 +1018,10 @@ impl HostEnv for EngineEnv<'_> {
             }
             None
         }
-        id == self.page.frame_id || active_in(self.page, id).unwrap_or(true)
+        if id == self.page.frame_id {
+            return self.has_browsing_context();
+        }
+        self.engine.frames.borrow().exists(id) && active_in(self.page, id).unwrap_or(true)
     }
     fn active_frame_task_scope(&self, id: u64) -> Option<std::rc::Weak<()>> {
         fn active_frame(page: &Page, id: u64) -> Option<&Page> {
@@ -1062,6 +1082,7 @@ impl HostEnv for EngineEnv<'_> {
             else { crate::frames::find_frame_page_mut(self.page, owner)? };
         if crate::frames::frame_access_origin(owner_page, engine.shared_frame_agents).as_ref() != Some(&origin)
             || !owner_page.doc.is_connected(node) { return None; }
+        engine.retire_detached_frames(owner_page);
         if let Some(child) = owner_page.frames.get(node) { return Some(child.id); }
         engine.create_blank_frame(owner_page, node)
     }
@@ -1145,13 +1166,8 @@ impl HostEnv for EngineEnv<'_> {
         self.with_frame_layout(Some(id), |page| page.layout.used_grid_tracks(&page.doc,node,rows))
     }
     fn ensure_frame(&mut self, node: NodeId) -> Option<u64> {
-        // The frame record is kept until sync_frames, but a disconnected
-        // element stops exposing its browsing context during removal.
         if !self.page.doc.is_connected(node) {
             return None;
-        }
-        if let Some(c) = self.page.frames.get(node).filter(|frame| frame.has_document()) {
-            return Some(c.id);
         }
         self.engine.create_blank_frame(self.page, node)
     }
@@ -1370,7 +1386,8 @@ impl HostEnv for EngineEnv<'_> {
     }
 
     fn document_has_focus(&self, frame: Option<u64>) -> bool {
-        self.engine.frames.borrow().document_has_focus(frame.unwrap_or(self.page.frame_id))
+        let frame = frame.unwrap_or(self.page.frame_id);
+        self.frame_exists(frame) && self.engine.frames.borrow().document_has_focus(frame)
     }
 
     fn focus_node(&mut self, node: Option<NodeId>) {
