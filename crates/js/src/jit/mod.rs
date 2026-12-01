@@ -164,8 +164,7 @@ pub struct Slot {
 
 /// Native code of one function.
 pub struct JitCode {
-    #[allow(dead_code)]
-    mem: CodeMem,
+    mem: std::mem::ManuallyDrop<CodeMem>,
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -281,13 +280,90 @@ pub fn code_bytes() -> usize {
     CODE_BYTES.with(|c| c.get())
 }
 
-// Windows accounts at actual unregistration/free, including retired mappings.
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-impl Drop for JitCode {
-    fn drop(&mut self) {
-        let n = self.mem.mapped_len();
-        CODE_BYTES.with(|c| c.set(c.get().saturating_sub(n)));
+thread_local! {
+    /// Native code of functions that died, not unmapped yet (see
+    /// [`release_deferred_code`]).
+    static DEFERRED: std::cell::RefCell<Vec<CodeMem>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Collector work in progress: code that dies now is queued.
+    static DEFERRING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// While alive, native code of functions that die is queued instead of
+/// unmapped (see [`JitCode`]'s `Drop`).
+pub(crate) struct DeferCode;
+
+impl DeferCode {
+    pub(crate) fn begin() -> DeferCode {
+        let _ = DEFERRING.try_with(|d| d.set(d.get() + 1));
+        DeferCode
     }
+}
+
+impl Drop for DeferCode {
+    fn drop(&mut self) {
+        let _ = DEFERRING.try_with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Dead functions whose native code is freed right away beyond this many.
+const MAX_DEFERRED: usize = 4096;
+
+impl Drop for JitCode {
+    /// Unmapping native code is a system call per function, and on Windows
+    /// also unregisters its unwind table under a process-wide lock. Code
+    /// that dies in bulk during collector work (the functions of a
+    /// document gone, found while scripts run) is queued and unmapped
+    /// later, in idle time or when the code budget needs room.
+    fn drop(&mut self) {
+        // Windows accounts at actual unregistration/free, including retired
+        // mappings.
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            let n = self.mem.mapped_len();
+            let _ = CODE_BYTES.try_with(|c| c.set(c.get().saturating_sub(n)));
+        }
+        // SAFETY: `mem` is not used after this.
+        let mut mem = Some(unsafe { std::mem::ManuallyDrop::take(&mut self.mem) });
+        if DEFERRING.try_with(Cell::get).unwrap_or(0) > 0 {
+            let _ = DEFERRED.try_with(|d| {
+                if let Ok(mut d) = d.try_borrow_mut() {
+                    d.push(mem.take().expect("queued once"));
+                }
+            });
+        }
+        drop(mem);
+    }
+}
+
+/// Unmap the native code of dead functions, until `deadline` (all of it
+/// without one). Returns whether some is left.
+pub fn release_deferred_code(deadline: Option<std::time::Instant>) -> bool {
+    loop {
+        let batch: Vec<CodeMem> = DEFERRED.with(|d| {
+            let mut d = d.borrow_mut();
+            let n = d.len().saturating_sub(64);
+            d.split_off(n)
+        });
+        if batch.is_empty() {
+            return false;
+        }
+        drop(batch);
+        if deadline.is_some_and(|t| std::time::Instant::now() >= t) {
+            return DEFERRED.with(|d| !d.borrow().is_empty());
+        }
+    }
+}
+
+impl Drop for Realm {
+    fn drop(&mut self) {
+        // The code its collections queued goes with the realm (embedders
+        // and tests expect a dropped realm's code budget back).
+        release_deferred_code(None);
+    }
+}
+
+fn deferred_code() -> usize {
+    DEFERRED.with(|d| d.borrow().len())
 }
 
 fn matches(pats: &[String], code: &FunctionCode) -> bool {
@@ -323,6 +399,10 @@ fn exclusion(code: &FunctionCode) -> Option<String> {
         if COMPILED_COUNT.with(|c| c.get()) >= max {
             return Some("RABBITHOLE_JIT_MAX reached".into());
         }
+    }
+    if code_bytes() >= MAX_CODE_BYTES || deferred_code() > MAX_DEFERRED {
+        // Make room with the code of dead functions first.
+        release_deferred_code(None);
     }
     if code_bytes() >= MAX_CODE_BYTES {
         return Some("code memory limit".into());
@@ -388,7 +468,7 @@ pub(crate) fn compile(code: &FunctionCode, stats: &mut Stats) {
             }
             slot.from_interp.set(code.ops.len() >= o.entry_min_ops || has_loop(code));
             slot.entry.set(mem.ptr() as usize);
-            let _ = slot.code.set(JitCode { mem });
+            let _ = slot.code.set(JitCode { mem: std::mem::ManuallyDrop::new(mem) });
             slot.state.set(COMPILED);
         }
         Err(why) => {

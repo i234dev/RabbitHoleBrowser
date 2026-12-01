@@ -1260,6 +1260,10 @@ impl Realm {
         if !self.gc_enabled || self.gc_block != 0 || self.native_depth > 0 || !self.frames.is_empty() || self.gcx.no_gc || !self.gcx.incremental || self.gcx.stress != 0 {
             return false;
         }
+        #[cfg(feature = "jit")]
+        if crate::jit::release_deferred_code(Some(deadline)) {
+            return true;
+        }
         loop {
             let now = std::time::Instant::now();
             if deadline <= now + GC_IDLE_MIN {

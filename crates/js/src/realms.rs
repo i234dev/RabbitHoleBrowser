@@ -324,7 +324,11 @@ impl Realm {
                 *w = None;
             }
             self.template_cache.retain(|_, (_, tr)| *tr != r);
-            self.modules.release_realm(r);
+            {
+                #[cfg(feature = "jit")]
+                let _defer = crate::jit::DeferCode::begin();
+                self.modules.release_realm(r);
+            }
             self.free_realms.push(r);
             if let Some(hook) = self.on_realm_collected {
                 hook(self, r);
