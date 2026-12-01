@@ -1743,6 +1743,11 @@
       return clipboardGesture(doc, cmd) !== false;
     }
     if (!enabled(cmd, t)) return false;
+    if (cmd === 'selectall') {
+      if (t?.control) t.control.select();
+      else if (doc.body) doc.getSelection()?.selectAllChildren(t?.host || doc.body);
+      return true;
+    }
     // An empty list item ends the list when entering at its boundary. A
     // caret inside its placeholder still belongs to the item being split.
     const listPlaceholder = cmd === 'insertparagraph' && t?.leaf?.localName === 'br' &&
@@ -1775,11 +1780,6 @@
         return true;
       }
       return specExecute(doc, state, t, cmd, value);
-    }
-    if (cmd === 'selectall') {
-      if (t?.control) t.control.select();
-      else if (doc.body) doc.getSelection()?.selectAllChildren(t?.host || doc.body);
-      return true;
     }
     if (cmd === 'createlink' || cmd === 'unlink') return editLink(t,state,cmd === 'unlink' ? null : value);
     if (cmd === 'removeformat') return removeFormatting(state,t);

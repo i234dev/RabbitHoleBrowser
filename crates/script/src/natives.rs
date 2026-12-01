@@ -547,6 +547,26 @@ fn callback_inactive(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
     Ok(Value::Bool(inactive))
 }
 
+fn live_range_states(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    use rabbithole_js::heap::{MapData, Object, ObjectKind};
+    if let Some(map) = crate::agent::table(realm).and_then(|table| table.live_range_states) {
+        return Ok(Value::Object(map));
+    }
+    // The map belongs to the agent. Its prototype must not keep the first
+    // document's realm alive after that document is removed.
+    let map = realm.alloc(Object::new(None, ObjectKind::WeakMap(Box::new(MapData::default()))));
+    realm.extra_roots.push(Value::Object(map));
+    crate::agent::table_mut(realm).expect("script agent").live_range_states = Some(map);
+    Ok(Value::Object(map))
+}
+
+fn revoked_proxy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let revoked = arg(args, 0).as_object().is_some_and(|id| {
+        matches!(realm.obj(id).kind, rabbithole_js::ObjectKind::Proxy { revoked: true, .. })
+    });
+    Ok(Value::Bool(revoked))
+}
+
 /// `__rhNative.fullyActive()`: is the running realm's document fully active
 /// (always, unless it is a removed frame's realm sharing an agent)?
 fn fully_active(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -849,7 +869,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "nodeKind", 1, node_kind);
     realm.define_method(o, "fullyActive", 0, fully_active);
     realm.define_method(o, "realmGlobalOf", 1, realm_global_of);
+    realm.define_method(o, "liveRangeStates", 0, live_range_states);
     realm.define_method(o, "callbackInactive", 1, callback_inactive);
+    realm.define_method(o, "revokedProxy", 1, revoked_proxy);
     realm.define_method(o, "postFromIncumbent", 3, post_from_incumbent);
     let dedicated_or_shared = {
         let state = state();

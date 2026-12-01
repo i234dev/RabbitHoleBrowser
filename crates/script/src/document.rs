@@ -486,7 +486,10 @@ fn d_create_comment(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     Ok(wrap(realm, NodeRef { doc: d, node }))
 }
 
-fn d_create_document_fragment(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+fn d_create_document_fragment(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_node_realm(realm, &this, args, d_create_document_fragment) {
+        return result;
+    }
     let d = this_doc(realm, &this)?;
     let node = with_doc(d, |doc| doc.create_element("#fragment", vec![]));
     Ok(wrap(realm, NodeRef { doc: d, node }))

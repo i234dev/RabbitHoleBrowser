@@ -153,7 +153,10 @@ fn create_proxy(realm: &mut Realm, target: Value, handler: Value) -> JsResult<Va
         (V::Object(t), V::Object(h)) => (t, h),
         _ => return realm.type_error("Cannot create proxy with a non-object as target or handler"),
     };
-    let p = realm.alloc(Object::new(None, ObjectKind::Proxy { target: t, handler: h, revoked: false }));
+    // Proxy exotic operations get their prototype from the target. This
+    // internal edge keeps the creating realm available to host callbacks,
+    // including after revocation.
+    let p = realm.alloc(Object::new(Some(realm.intrinsics.object_proto), ObjectKind::Proxy { target: t, handler: h, revoked: false }));
     Ok(Value::Object(p))
 }
 
