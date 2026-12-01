@@ -1707,14 +1707,16 @@ fn n_remove_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
         Some(c) => c,
         None => return Err(realm.throw_type_error("Failed to execute 'removeChild' on 'Node': parameter 1 is not of type 'Node'.")),
     };
-    if with_doc(n.doc, |doc| doc.parent(child.node)) != Some(n.node) || child.doc != n.doc {
-        return Err(crate::misc::dom_exception(realm, "NotFoundError", "The node to be removed is not a child of this node."));
-    }
-    remove_node(realm, child);
-    if crate::shadow::has_pending_reactions() {
-        rabbithole_js::request_post_native();
-    }
-    Ok(arg(args, 0))
+    crate::agent::around_foreign_native(realm, &mut |realm| {
+        if child.doc != n.doc || with_doc(n.doc, |doc| doc.parent(child.node)) != Some(n.node) {
+            return Err(crate::misc::dom_exception(realm, "NotFoundError", "The node to be removed is not a child of this node."));
+        }
+        remove_node(realm, child);
+        if crate::shadow::has_pending_reactions() {
+            rabbithole_js::request_post_native();
+        }
+        Ok(arg(args, 0))
+    })
 }
 
 fn n_replace_child(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
