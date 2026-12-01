@@ -1740,11 +1740,16 @@ fn set_phase_target(realm: &mut Realm, eid: ObjectId, phase: u8, current: Value,
 
 /// A shadow-tree listener leaves any surrounding current event in place.
 /// Use the path's flag even if an earlier listener reparented this node.
-fn with_window_event<R>(realm: &mut Realm, eid: ObjectId, in_shadow_tree: bool, callback: impl FnOnce(&mut Realm) -> R) -> R {
+fn with_window_event<R>(realm: &mut Realm, owner: u16, eid: ObjectId, in_shadow_tree: bool, callback: impl FnOnce(&mut Realm) -> R) -> R {
     if in_shadow_tree {
         return callback(realm);
     }
-    let state = state();
+    let state = if owner == realm.current_realm {
+        state()
+    } else {
+        crate::agent::table(realm).and_then(|table| table.entries.get(owner as usize))
+            .and_then(Option::as_ref).map(|entry| entry.state.clone()).unwrap_or_else(state)
+    };
     state.borrow_mut().event_stack.push(eid);
     let result = callback(realm);
     state.borrow_mut().event_stack.pop();
@@ -1774,10 +1779,10 @@ fn listener_target_fully_active(realm: &Realm, entry: &EventPathEntry) -> bool {
     }
 }
 
-fn listener_callback_fully_active(realm: &mut Realm, callback: &Value) -> bool {
-    let Some(object) = callback.as_object() else { return true };
-    let owner = crate::agent::object_realm(realm, object);
-    crate::agent::realm_fully_active(realm, owner)
+fn listener_realm(realm: &mut Realm, callback: &Value, shared: bool) -> Option<u16> {
+    if !shared { return Some(realm.current_realm); }
+    let owner = callback.as_object().map_or(realm.current_realm, |object| crate::agent::object_realm(realm, object));
+    crate::agent::realm_fully_active(realm, owner).then_some(owner)
 }
 
 fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty: &str, checkpoint: bool) -> bool {
@@ -1785,9 +1790,7 @@ fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, 
     let current = &entry.invocation_target;
     let ev = Value::Object(eid);
     let Some(h) = inline_handler(realm, key, current, ty) else { return false };
-    if crate::agent::multi_realm(realm) && !listener_callback_fully_active(realm, &h) {
-        return false;
-    }
+    let Some(owner) = listener_realm(realm, &h, crate::agent::multi_realm(realm)) else { return false };
     // Each listener of a top-level dispatch is a watchdog task of its own.
     realm.begin_task();
     // Window and worker globals use the five-argument onerror callback
@@ -1798,7 +1801,7 @@ fn run_inline_handler(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, 
         None
     };
     let special_error = fields.is_some();
-    with_window_event(realm, eid, entry.in_shadow_tree, |realm| {
+    with_window_event(realm, owner, eid, entry.in_shadow_tree, |realm| {
         match call_event_function(realm, entry, h, fields.as_deref().unwrap_or(&[ev])) {
             Ok(v) => {
                 if matches!(v.v(), V::Bool(cancel) if cancel == special_error) && ty != "mouseover" {
@@ -1857,9 +1860,7 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
             ran |= run_inline_handler(realm, entry, eid, ty, checkpoint);
             continue;
         }
-        if shared && !listener_callback_fully_active(realm, &l.callback) {
-            continue;
-        }
+        let Some(owner) = listener_realm(realm, &l.callback, shared) else { continue };
         if l.once {
             remove_listener(realm, key, ty, &l.callback, l.capture);
         }
@@ -1871,7 +1872,7 @@ fn invoke_listeners(realm: &mut Realm, entry: &EventPathEntry, eid: ObjectId, ty
             }
         }
         realm.begin_task();
-        with_window_event(realm, eid, entry.in_shadow_tree, |realm| {
+        with_window_event(realm, owner, eid, entry.in_shadow_tree, |realm| {
             let r = if realm.is_callable(&cb) {
                 call_event_function(realm, entry, cb, &[ev.clone()])
             } else {

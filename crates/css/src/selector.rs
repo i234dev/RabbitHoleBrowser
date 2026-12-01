@@ -1518,6 +1518,11 @@ fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state
     if c.tag.is_some() || c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() {
         return None;
     }
+    // A default namespace supplies an implicit universal selector. The
+    // host pseudo-classes themselves match without that type selector.
+    if c.namespace.is_some() && c.pseudos.iter().any(|p| !matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_))) {
+        return None;
+    }
     let mut hostish = false;
     let mut ok = true;
     let match_one = |list: &'s [Selector]| list.iter().filter_map(|s| featureless_selector(s, doc, host, state, matcher)).max();
