@@ -113,6 +113,7 @@ pub(crate) struct AgentTable {
     custom_element_definition_key: Option<SymbolId>,
     custom_element_registry_key: Option<SymbolId>,
     pub(crate) form_submission_value_key: Option<SymbolId>,
+    pub(crate) window_proxy_context: Option<SymbolId>,
     template_fragment_document: Option<SymbolId>,
 }
 
