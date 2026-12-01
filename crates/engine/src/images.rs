@@ -553,6 +553,8 @@ struct Req {
     url: String,
     density: f32,
     status: Status,
+    /// Set when the request starts. Resuming a deferred request leaves it clear.
+    delays_load: bool,
 }
 
 /// Per-page image bookkeeping (lives in [`Page`]).
@@ -674,9 +676,9 @@ impl Page {
     /// Eager image requests and their queued events finish before `load`.
     pub(crate) fn has_load_delaying_image(&self) -> bool {
         let state = &self.image_state;
-        let eager = |node| self.doc.is_connected(node) && self.doc.is_element(node, "img") && !is_lazy(&self.doc, node);
-        (!state.in_flight.is_empty() && state.reqs.iter().any(|(&node, request)| request.status == Status::Loading && eager(node)))
-            || state.events.iter().any(|&(node, _)| eager(node))
+        let delaying = |node, request: &Req| request.delays_load && self.doc.is_connected(node) && self.doc.is_element(node, "img");
+        (!state.in_flight.is_empty() && state.reqs.iter().any(|(&node, request)| request.status == Status::Loading && delaying(node, request)))
+            || state.events.iter().any(|&(node, _)| state.reqs.get(&node).is_some_and(|request| delaying(node, request)))
     }
 
     /// Script-visible state of an `<img>` (naturalWidth, complete, ...).
@@ -806,7 +808,8 @@ impl Engine {
                 if scripting && !page.frame_scripts_disabled && !image.broken && matches!(page.doc.tag(n), Some("img" | "input")) {
                     page.image_state.initial_loads.push((n, key.clone()));
                 }
-                page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Loaded });
+                let delays_load = !scripting || !is_lazy(&page.doc, n);
+                page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Loaded, delays_load });
                 continue;
             }
             if !dom_changed && !script_nodes.contains(&n)
@@ -825,29 +828,33 @@ impl Engine {
                 }
                 continue;
             }
-            if scripting && is_lazy(&page.doc, n) && !script_nodes.contains(&n) && page.doc.is_connected(n) {
+            let lazy = scripting && is_lazy(&page.doc, n);
+            if lazy && !script_nodes.contains(&n) && page.doc.is_connected(n) {
                 let near = !page.frame_hidden && rects.get(&n).is_some_and(|r| {
                     !r.intersect(&view).is_empty() || r.is_empty() && r.y >= view.y && r.y <= view.bottom()
                 });
                 if !near {
-                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred });
+                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false });
                     continue;
                 }
             }
-            match self.loader.cached_image(&key) {
+            let delays_load = !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.delays_load);
+            let mut request = Req { url: key, density, status: Status::Loading, delays_load };
+            match self.loader.cached_image(&request.url) {
                 Some(None) if environment_update => {
-                    page.image_state.environment_reqs.insert(n, Req { url: key, density, status: Status::Failed });
+                    request.status = Status::Failed;
+                    page.image_state.environment_reqs.insert(n, request);
                 }
                 Some(result) => {
-                    let document = self.loader.is_document_resource(&key);
-                    changed |= install(page, n, Some(result), density, &key, document);
+                    let document = self.loader.is_document_resource(&request.url);
+                    changed |= install(page, n, Some(result), request, document);
                 }
                 None => {
-                    let requests = if environment_update { &mut page.image_state.environment_reqs } else { &mut page.image_state.reqs };
-                    requests.insert(n, Req { url: key.clone(), density, status: Status::Loading });
-                    if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|u| u.to_string() == key) {
+                    if !page.image_state.in_flight.contains(&request.url) && !to_fetch.iter().any(|u| u.to_string() == request.url) {
                         to_fetch.push(url);
                     }
+                    let requests = if environment_update { &mut page.image_state.environment_reqs } else { &mut page.image_state.reqs };
+                    requests.insert(n, request);
                 }
             }
         }
@@ -960,26 +967,26 @@ impl Engine {
                 }
             }
         }
-        let ready: Vec<(NodeId, String, f32)> = page
+        let ready: Vec<_> = page
             .image_state
             .reqs
             .iter()
             .filter(|(_, r)| r.status == Status::Loading && done.contains(&r.url))
-            .map(|(n, r)| (*n, r.url.clone(), r.density))
+            .map(|(&node, request)| (node, request.clone()))
             .collect();
         let mut changed = bg_changed;
-        for (n, key, density) in ready {
-            let document = self.loader.is_document_resource(&key);
-            changed |= install(page, n, self.loader.cached_image(&key), density, &key, document);
+        for (node, request) in ready {
+            let document = self.loader.is_document_resource(&request.url);
+            changed |= install(page, node, self.loader.cached_image(&request.url), request, document);
         }
         let ready: Vec<_> = page.image_state.environment_reqs.iter()
             .filter(|(_, req)| req.status == Status::Loading && done.contains(&req.url))
-            .map(|(&node, req)| (node, req.url.clone(), req.density))
+            .map(|(&node, request)| (node, request.clone()))
             .collect();
-        for (node, key, density) in ready {
-            if let Some(Some(image)) = self.loader.cached_image(&key) {
+        for (node, request) in ready {
+            if let Some(Some(image)) = self.loader.cached_image(&request.url) {
                 page.image_state.environment_reqs.remove(&node);
-                changed |= install(page, node, Some(Some(image)), density, &key, false);
+                changed |= install(page, node, Some(Some(image)), request, false);
             } else if let Some(req) = page.image_state.environment_reqs.get_mut(&node) {
                 req.status = Status::Failed;
             }
@@ -1153,7 +1160,7 @@ pub(crate) fn is_dangling_fetch(url: &str) -> bool {
 /// which an `<object>` shows as a nested browsing context (its content is
 /// not rendered here: a transparent 300×150 box, the default object size)
 /// instead of falling back to its children.
-fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, density: f32, key: &str, document: bool) -> bool {
+fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, mut request: Req, document: bool) -> bool {
     let decoded = result.flatten();
     let decoded = match decoded {
         None if document && (page.doc.is_element(n, "object") || page.doc.is_element(n, "embed")) => Some(Arc::new(Image::new(1, 1, vec![0; 4]).with_natural_size(300, 150))),
@@ -1161,7 +1168,9 @@ fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, densi
     };
     let is_img = page.doc.is_element(n, "img") || page.doc.is_element(n, "input");
     let ok = decoded.is_some();
-    page.image_state.reqs.insert(n, Req { url: key.to_string(), density, status: if ok { Status::Loaded } else { Status::Failed } });
+    request.status = if ok { Status::Loaded } else { Status::Failed };
+    let density = request.density;
+    page.image_state.reqs.insert(n, request);
     page.image_state.events.push((n, if ok { "load" } else { "error" }));
     match decoded {
         Some(img) => {
