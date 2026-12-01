@@ -813,7 +813,7 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
     // Post-connection steps in tree order: scripts run and frames are set
     // up one after the other, so a script sees the frames inserted before
     // it (not those after it) with a content window.
-    enum Step { Script(NodeId), Frame(NodeId, bool) }
+    enum Step { Script(NodeId), Frame(NodeId) }
     let mut steps = Vec::new();
     {
         let st = state();
@@ -825,8 +825,7 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
                     if doc.is_element(d, "script") && !st.ran_scripts.contains(&d) {
                         steps.push(Step::Script(d));
                     } else if matches!(doc.tag(d), Some("iframe" | "frame")) {
-                        let blank = doc.attr(d, "src").is_none() && (!doc.is_element(d, "iframe") || doc.attr(d, "srcdoc").is_none());
-                        steps.push(Step::Frame(d, blank));
+                        steps.push(Step::Frame(d));
                     }
                 }
             }
@@ -837,7 +836,7 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
         let st = state();
         let mut st = st.borrow_mut();
         for s in &steps {
-            if let Step::Frame(f, _) = s {
+            if let Step::Frame(f) = s {
                 st.frames_pending_setup.push(*f);
             }
         }
@@ -847,21 +846,35 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
     crate::shadow::drain_ce_reactions(realm);
     for s in steps {
         match s {
-            Step::Frame(f, blank) => {
+            Step::Frame(f) => {
                 if has_scripts {
                     state().borrow_mut().frames_pending_setup.retain(|&p| p != f);
                 }
-                // An iframe inserted without `src` gets its initial
-                // about:blank document and fires `load` synchronously (HTML
-                // "process the iframe attributes", initial insertion).
-                if blank && with_env(|env| env.ensure_frame(f)).is_some() && is_connected(NodeRef::main(f)) && with_env(|env| env.take_initial_frame_load(f)) {
-                    crate::events::dispatch(realm, TargetKey::Node(NodeRef::main(f)), "load", crate::EventInit { bubbles: false, cancelable: false, detail: None }, true);
-                }
+                connect_initial_blank_frame(realm, f);
             }
             Step::Script(sc) => run_script_element(realm, NodeRef::main(sc)),
         }
     }
     Ok(())
+}
+
+/// A newly connected frame without a source fires its initial about:blank
+/// load during insertion. Check its current attributes because earlier
+/// insertion steps can have navigated or removed it.
+fn connect_initial_blank_frame(realm: &mut Realm, frame: NodeId) {
+    let blank = with_doc(0, |doc| {
+        frame < doc.node_count() && doc.element(frame).is_some_and(|element| {
+            element.ns == Namespace::Html && matches!(element.tag.as_str(), "iframe" | "frame")
+                && element.attr("src").is_none()
+                && (element.tag != "iframe" || element.attr("srcdoc").is_none())
+        })
+    });
+    let target = NodeRef::main(frame);
+    if blank && with_env(|env| env.ensure_frame(frame)).is_some()
+        && is_connected(target) && with_env(|env| env.take_initial_frame_load(frame))
+    {
+        crate::events::dispatch(realm, TargetKey::Node(target), "load", crate::EventInit::simple(false, false), true);
+    }
 }
 
 /// Is `ty` a JavaScript MIME type essence (HTML "JavaScript MIME type")?
@@ -1164,22 +1177,30 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
         added
     });
     crate::element::queue_pending_details_toggles(realm, n.doc);
-    // Scripts created through innerHTML never run.
-    if n.doc == 0 {
+    // Mark fragment scripts inert and collect frame post-connection steps
+    // in the same traversal. Load handlers can mutate the tree.
+    let (connected, initial_frames) = if n.doc == 0 {
         let st = state();
         let mut st = st.borrow_mut();
         with_env(|env| {
             let doc = env.doc();
+            let connected = doc.is_connected(n.node);
+            let mut frames = Vec::new();
             for a in &added {
                 for d in doc.descendants(a.node) {
-                    if doc.is_element(d, "script") {
-                        st.ran_scripts.insert(d);
+                    match doc.tag(d) {
+                        Some("script") => { st.ran_scripts.insert(d); }
+                        Some("iframe" | "frame") if connected => frames.push(d),
+                        _ => {}
                     }
                 }
             }
-        });
-    }
-    if !is_template && n.doc == 0 && !is_connected(n) {
+            (connected, (!frames.is_empty()).then(|| (doc.weak_identity(), frames)))
+        })
+    } else {
+        (false, None)
+    };
+    if !is_template && n.doc == 0 && !connected {
         for child in &added {
             crate::shadow::queue_upgrades(realm, *child);
         }
@@ -1187,6 +1208,14 @@ pub(crate) fn set_inner_html(realm: &mut Realm, n: NodeRef, html: &str) -> JsRes
     record_child_list(realm, n, added, old);
     if n.doc == 0 {
         mark_dirty();
+    }
+    if let Some((document, frames)) = initial_frames {
+        for frame in frames {
+            if !with_doc(0, |doc| document.is_for(doc)) {
+                break;
+            }
+            connect_initial_blank_frame(realm, frame);
+        }
     }
     Ok(())
 }
