@@ -35,6 +35,20 @@ In a paired Speedometer 3.1 run on x86-64 on 17 November 2026, the JIT was
 faster in 10 of 10 blocks, with a median of 1.020×.
 [Measurement](docs/benchmarks/speedometer-2026-11-17-jit-default.md) · [JIT design](docs/jit-design.md)
 
+Version 0.2.58 runs same-origin frames in one shared scripting agent, so their
+windows, documents and nodes are directly accessible to each other. Custom
+element reactions, Shadow DOM, editing, `Range` and selection keep their
+identity across those frames and through node adoption. Lazy images in frames
+that are not rendered wait until they are, and eager images finish loading
+before the window's `load` event. A closed frame's JavaScript memory and
+native code are released with it.
+[Targeted compatibility checks](docs/benchmarks/compatibility-2026-12-01-v0.2.58.md)
+
+On 1 December, full Speedometer 3.1 measured the 0.2.58 engine against 0.2.57
+in median: 1.31% lower score on native Windows (9 of 10 pairs slower), 0.35%
+and 1.26% below in two Dell WSL2 runs, and 0.87% and 1.74% below in two
+MacBook Air M5 runs. [Measurements](docs/benchmarks/speedometer-2026-12-01-v0.2.58.md)
+
 Version 0.2.57 displays images that finish loading in idle same-origin frames
 and delivers their `load` and `error` events in the frame. Native text fields
 and editable content share undo and redo between keyboard shortcuts and
@@ -369,7 +383,7 @@ CSSOM, and bounded legacy frameset geometry. Directed visual checks passed
 | Acid2 | **0 pixels** different from the reference | 2026-11-29, 0.2.56 candidate `51dc6a1c`, committed fixtures, both JIT modes, profile ci. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | Acid3 | 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c`, WPT `831baf28`, numbered testharness cases. [Measurement](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | Framework suite (React 18/19, Vue 3, Svelte 5, Lit 3, Preact, Solid, Alpine, htmx, jQuery) | 66 / 66 in both modes | functional DOM/input checks on 2026-11-14 (Europe/Madrid), v0.1.11 source `b88c8ff`, WSL2/Linux x86-64; JIT off/on with threshold 0 and incremental-GC stress, profile ci; [measurement](docs/benchmarks/frameworks-2026-11-14-v0.1.11.json), not a timing benchmark |
-| Speedometer 3.1 on the Dell | **0.99813×** vs pooled 0.2.56 (4 of 8 rounds) | 2026-11-30, candidate `a5be0de0`, corpus `1386415be8fe`, 20 workloads × 3 iterations, aligned headless release, native JIT and i7-12700H/WSL2 x86-64/CPU 8. [Measurement](docs/benchmarks/speedometer-2026-11-30-v0.2.57.md) |
+| Speedometer 3.1 on the Dell | **0.99650×** and **0.98738×** vs 0.2.57 (3 and 0 of 8 rounds) | 2026-12-01, engine `e3eb5a79`, corpus `1386415be8fe`, 20 workloads × 3 iterations, aligned headless release, native JIT and i7-12700H/WSL2 x86-64/CPU 8; native Windows MSVC: 1.31% lower median score. [Measurement](docs/benchmarks/speedometer-2026-12-01-v0.2.58.md) |
 | JavaScript microbenchmarks | 27 cases, 432 observations | 2026-11-15, same v0.1.18 source and release/CPU conditions; individual medians/ranges, no aggregate speedup. `array_map` is **0.990×**. [All cases](docs/benchmarks/performance-2026-11-15-v0.1.18.md#individual-javascript-microbenchmarks) |
 | Directed CSS pixel controls | 33 / 33 | 2026-11-15, bootstrap source `37cb93d`, profile ci; CSS code identical to final 0.1.18. 31 WPT cases and 2 local controls; no fresh global CSS/WPT percentage. [Scope](docs/benchmarks/performance-2026-11-15-v0.1.18.md#directed-css-controls) |
 
