@@ -1212,13 +1212,28 @@
     // decode(): settles with the element's load / error.
     method(g.HTMLImageElement, 'decode', function decode() {
       const img = this;
-      // A document that is no longer fully active (its frame was removed)
-      // decodes nothing.
-      if (!N.fullyActive()) return Promise.reject(domError('The source image cannot be decoded.', 'EncodingError'));
-      if (img.complete) return img.naturalWidth || !img.getAttribute('src') ? Promise.resolve() : Promise.reject(domError('The source image cannot be decoded.', 'EncodingError'));
       return new Promise((resolve, reject) => {
-        img.addEventListener('load', () => resolve(), { once: true });
-        img.addEventListener('error', () => reject(domError('The source image cannot be decoded.', 'EncodingError')), { once: true });
+        const encodingError = () => reject(domError('The source image cannot be decoded.', 'EncodingError'));
+        // Image requests can change or lose their document during this task.
+        queueMicrotask(() => {
+          if (!img.ownerDocument.defaultView) { encodingError(); return; }
+          if (img.complete) {
+            if (img.naturalWidth || !img.getAttribute('src')) resolve();
+            else encodingError();
+            return;
+          }
+          const loaded = () => {
+            img.removeEventListener('error', failed);
+            if (img.ownerDocument.defaultView) resolve();
+            else encodingError();
+          };
+          const failed = () => {
+            img.removeEventListener('load', loaded);
+            encodingError();
+          };
+          img.addEventListener('load', loaded, { once: true });
+          img.addEventListener('error', failed, { once: true });
+        });
       });
     }, true);
     acc(g.HTMLImageElement, 'x', function () { return Math.round(this.getBoundingClientRect().left + scrollX); });
