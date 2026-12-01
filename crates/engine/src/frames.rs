@@ -2170,14 +2170,14 @@ impl Engine {
 
     /// Release after a press that started in a frame: released in the
     /// child (activation behaviour runs there).
-    pub(crate) fn frame_pointer_up(&self, page: &mut Page, x: f32, y: f32, button: u8, m: crate::Modifiers, count: u8) -> Option<crate::pointer::PointerUp> {
+    pub(crate) fn frame_pointer_up(&self, page: &mut Page, x: f32, y: f32, button: u8, m: crate::Modifiers, count: u8, dispatch_double_click: bool) -> Option<crate::pointer::PointerUp> {
         let node = page.pointer.frame_press.take()?;
         let r = page.frame_content_rect(node)?;
         let (cx, cy) = (x + page.page_scroll.0 - r.x, y + page.page_scroll.1 - r.y);
         let mut out = ScriptOutcome::default();
         let i = Self::child_index(page, node)?;
         let id = page.frames.children[i].id;
-        let mut up = self.with_child(page, i, |child| self.pointer_up_counted(child, cx, cy, button, m, count))?;
+        let mut up = self.with_child(page, i, |child| self.finish_pointer_up(child, cx, cy, button, m, count, dispatch_double_click))?;
         let o = std::mem::take(&mut up.outcome);
         let Some(index) = page.frames.index_after_callback(i, id) else {
             self.frame_side_effects(page, node, ScriptOutcome { navigation: None, ..o }, &mut out);

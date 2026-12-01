@@ -238,6 +238,8 @@ pub(crate) fn cached_proxy(realm: &mut Realm, id: u64) -> Option<Value> {
     cached_bridge_object(realm, st.frame_proxies.as_ref()?, &key, id)
 }
 
+struct FrameProxyTarget(u64);
+
 fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId, binding: &Value) {
     let st = state();
     let (cache, key) = {
@@ -246,6 +248,7 @@ fn cache_proxy(realm: &mut Realm, id: u64, proxy: ObjectId, target: ObjectId, bi
         (st.frame_proxies.get_or_insert_with(Default::default).clone(), key)
     };
     cache_bridge_object(realm, &cache, key, id, proxy, target);
+    realm.set_host_data(proxy, Box::new(FrameProxyTarget(id)));
     if let Some(binding) = binding.as_object().and_then(|object| realm.host_data::<FrameProxyDocumentToken>(object))
         .filter(|binding| binding.shared.is_none()).map(|binding| binding.binding.clone())
     {
@@ -636,6 +639,13 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "shared" => bound_shared_realm(realm, id, &arg(args, 2))
             .or_else(|| shared_realm(realm, id))
             .map_or(Value::Null, |index| Value::Object(realm.realm_global(index))),
+        "observeWindow" => {
+            let value = arg(args, 2);
+            if let Some(FrameProxyTarget(frame)) = value.as_object().and_then(|object| realm.host_data::<FrameProxyTarget>(object)) {
+                return window_for(realm, Some(*frame));
+            }
+            value
+        }
         "parent" => id_value(with_env(|env| {
             env.frame_exists(id).then(|| env.frame_parent(id).unwrap_or(id))
         })),

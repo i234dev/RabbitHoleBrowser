@@ -137,7 +137,7 @@ fn gui_navigation_referrer_privacy_cannot_be_undone_by_clones_or_policy_override
 #[test]
 fn gui_manual_redirects_apply_response_policy_and_preserve_cross_site_taint(){
     let worker_a=r#"onactivate=e=>e.waitUntil(clients.claim());onfetch=e=>{if(e.request.mode!=='navigate')return;const path=new URL(e.request.url).pathname;
-      if(path.endsWith('/bounce'))e.respondWith(caches.match('target').then(r=>r.text()).then(url=>{const r=Response.redirect(url,302);r.headers.set('referrer-policy','no-referrer');return r;}));
+      if(path.endsWith('/bounce'))e.respondWith(caches.match('target').then(r=>r.text()).then(url=>new Response(null,{status:302,headers:{location:url,'referrer-policy':'no-referrer'}})));
       else if(path.endsWith('/landing')){console.log('return-view',JSON.stringify([e.request.referrer,e.request.clone().referrer,new Request(e.request).referrer]),e.request.referrerPolicy);e.respondWith(fetch(e.request.clone()));}
     };"#;
     let a=Server::new(&[("/app/start",200,"text/html",START,&[("Set-Cookie","strict=one; SameSite=Strict; Path=/")]),("/app/sw.js",200,"text/javascript",worker_a,&[]),("/app/baseline",200,"text/plain","ok",&[]),("/app/landing",200,"text/html","<!doctype html><title>Return protected</title>",&[])]);
