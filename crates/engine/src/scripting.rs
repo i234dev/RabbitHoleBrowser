@@ -2400,7 +2400,7 @@ impl Engine {
 
 impl Page {
     fn has_load_delaying_resource(&self) -> bool {
-        self.script.async_scripts.is_some() || self.has_load_delaying_frame()
+        self.script.async_scripts.is_some() || self.has_load_delaying_frame() || self.has_load_delaying_image()
     }
 
     /// The document's current URL: where scripts moved it (`pushState`,
