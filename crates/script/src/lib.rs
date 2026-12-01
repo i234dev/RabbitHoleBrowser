@@ -24,6 +24,7 @@ mod modules;
 mod live;
 pub use live::SharedRange;
 pub use host::{AuxiliaryDocument, FrameDocument};
+pub use frames::FrameProxyDocument;
 mod media;
 pub use rabbithole_media::video_stats::FrameTiming;
 pub use rabbithole_media::player::VideoReader;

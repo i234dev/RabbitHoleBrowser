@@ -1097,10 +1097,23 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_document_handle(&mut self, id: u64) -> Option<rabbithole_script::FrameDocument> {
         if self.engine.shared_frame_agents { return None; }
         let page = if id == self.page.frame_id { &mut *self.page } else { self.scriptable_frame_page(id)? };
-        if page.frame_document_handle.is_none() {
-            page.frame_document_handle = rabbithole_script::FrameDocument::new(id, &mut page.doc);
+        page.bridged_frame_document()
+    }
+    fn frame_proxy_document(&mut self, id: u64) -> Option<Rc<rabbithole_script::FrameProxyDocument>> {
+        if self.engine.shared_frame_agents || self.frame_proxy_access_origin().is_none() {
+            return None;
         }
-        page.frame_document_handle.clone()
+        let engine = self.engine;
+        let binding = engine.frames.borrow_mut().observe_frame_document(id)?;
+        if binding.awaiting_document() {
+            if let Some(page) = self.scriptable_frame_page(id) {
+                engine.publish_frame_proxy_document(page);
+            }
+        }
+        Some(binding)
+    }
+    fn frame_proxy_access_origin(&self) -> Option<String> {
+        self.has_browsing_context().then(|| crate::frames::frame_access_origin(self.page, true)).flatten()
     }
     fn frame_computed_style(&mut self, id: u64, node: NodeId) -> Option<Rc<ComputedStyle>> {
         // The frame's media queries depend on its size, which depends on
