@@ -323,6 +323,25 @@ pub(crate) fn shared_realm(realm: &mut Realm, id: u64) -> Option<u16> {
     crate::agent::realm_attached(realm, serial).then_some(index)
 }
 
+/// A WindowProxy already tracks its current same-origin document. Reuse its
+/// registered realm without borrowing the live browsing-context tree.
+fn bound_shared_realm(realm: &Realm, frame: u64, binding: &Value) -> Option<u16> {
+    let token = realm.host_data::<FrameProxyDocumentToken>(binding.as_object()?)?;
+    let binding = &token.binding;
+    if binding.frame != frame || !binding.attached.get() || token.shared.is_none() {
+        return None;
+    }
+    let serial = binding.shared_serial()?;
+    let origin = with_env(|env| env.frame_proxy_access_origin())?;
+    if !binding.observes(&origin) {
+        return None;
+    }
+    let index = crate::agent::table(realm)?.entries.iter().position(|entry| {
+        entry.as_ref().is_some_and(|entry| entry.attached && entry.serial == serial && entry.frame == frame)
+    })?;
+    Some(index as u16)
+}
+
 /// The document of frame `id` as a node of this realm (same-origin
 /// frames), or null. A frame sharing this agent: its realm's own wrapper
 /// of its document.
@@ -614,10 +633,9 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             Value::Undefined
         }
         // The current global backing a same-agent WindowProxy.
-        "shared" => match shared_realm(realm, id) {
-            Some(index) => Value::Object(realm.realm_global(index)),
-            None => Value::Null,
-        },
+        "shared" => bound_shared_realm(realm, id, &arg(args, 2))
+            .or_else(|| shared_realm(realm, id))
+            .map_or(Value::Null, |index| Value::Object(realm.realm_global(index))),
         "parent" => id_value(with_env(|env| {
             env.frame_exists(id).then(|| env.frame_parent(id).unwrap_or(id))
         })),
