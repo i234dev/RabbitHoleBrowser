@@ -1242,15 +1242,23 @@ impl HostEnv for EngineEnv<'_> {
         if frame == self.page.frame_id {
             return false;
         }
-        let owner = self.engine.frames.borrow().common_frame_ancestor(self.page.frame_id, frame);
-        let Some(owner) = owner else { return false };
-        let branch = if owner == self.page.frame_id {
-            &mut *self.page
-        } else {
-            let Some(branch) = crate::frames::active_frame_ancestor(owner) else { return false };
-            branch
+        let branch = {
+            let registry = self.engine.frames.borrow();
+            match registry.common_frame_ancestor(self.page.frame_id, frame) {
+                Some(owner) if owner == self.page.frame_id => Some(&mut *self.page),
+                Some(owner) => crate::frames::active_frame_ancestor(owner),
+                // A suspended document can have lost its slot in a
+                // callback. Its ancestor guards still keep the surviving
+                // owners alive while that entry point unwinds.
+                None if !registry.exists(self.page.frame_id) => {
+                    std::iter::successors(Some(frame), |&id| registry.parent(id))
+                        .find_map(crate::frames::active_frame_ancestor)
+                }
+                None => None,
+            }
         };
-        let detached = owner != frame;
+        let Some(branch) = branch else { return false };
+        let detached = branch.frame_id != frame;
         let engine = self.engine;
         // A navigation the frame's realm starts from another frame's script
         // (`frame.contentWindow.location.href = ...`) is a navigation of
@@ -1348,8 +1356,8 @@ impl HostEnv for EngineEnv<'_> {
         })
     }
 
-    fn focused_context(&self) -> Option<u64> {
-        self.engine.frames.borrow().focused_context(self.page.frame_id)
+    fn focused_context(&self, frame: Option<u64>) -> Option<u64> {
+        self.engine.frames.borrow().focused_context(frame.unwrap_or(self.page.frame_id))
     }
 
     fn local_focused_node(&mut self) -> Option<NodeId> {

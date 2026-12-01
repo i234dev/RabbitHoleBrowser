@@ -236,7 +236,7 @@ pub trait HostEnv {
         None
     }
     fn focus_node(&mut self, node: Option<NodeId>);
-    fn focused_context(&self) -> Option<u64> { None }
+    fn focused_context(&self, _frame: Option<u64>) -> Option<u64> { None }
     fn local_focused_node(&mut self) -> Option<NodeId> {
         self.focused_node(None).flatten()
     }
