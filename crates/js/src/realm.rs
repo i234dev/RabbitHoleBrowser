@@ -1195,9 +1195,12 @@ impl Realm {
             return;
         }
         if self.gcx.stress == GC_STRESS_INCREMENTAL {
-            // A few units of work at every safe point.
+            // Vary the slice size to exercise collections across safe points.
+            // Realm setup can allocate thousands of objects between two safe
+            // points, so also budget mark and sweep work for new allocations.
             self.gcx.stress_n = self.gcx.stress_n.wrapping_add(1);
-            let units = 1 + (self.gcx.stress_n.wrapping_mul(7919) % 48) as usize;
+            let allocations = self.heap.allocated_total - self.gcx.last_alloc;
+            let units = 1 + (self.gcx.stress_n.wrapping_mul(7919) % 48) as usize + 2 * allocations;
             self.gc_slice(crate::heap::GcBudget::units(units), false);
             return;
         }
