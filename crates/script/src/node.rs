@@ -585,6 +585,12 @@ pub(crate) fn record_cloned_replacement(realm: &mut Realm, parent: NodeRef, adde
 }
 
 fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeRef>, removed: Vec<NodeRef>, siblings: Option<(Option<NodeId>, Option<NodeId>)>, change: ChildListChange) {
+    if change != ChildListChange::Move && !removed.is_empty() {
+        let owner_frame = frame_id_of(parent.doc);
+        if parent.doc == 0 || owner_frame.is_some() {
+            with_env(|env| env.retire_detached_frames(owner_frame));
+        }
+    }
     if crate::shadow::on_child_list(parent, &added, &removed, change) {
         crate::shadow::schedule_microtask_work(realm);
     }

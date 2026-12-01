@@ -184,6 +184,12 @@ impl MutationLog {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct FrameOwners {
+    attached: Vec<NodeId>,
+    detached: Vec<NodeId>,
+}
+
 /// A value whose every mutable access is stamped with a fresh,
 /// process-wide unique number, so readers can tell cheaply whether it may
 /// have changed (style sources kept outside the node tree).
@@ -359,6 +365,8 @@ pub struct Document {
     pub pending_srcdoc: std::collections::HashSet<NodeId>,
     /// Assigning src can replace deferred navigation even when the text is unchanged.
     pub pending_iframe_src: std::collections::HashSet<NodeId>,
+    /// Browsing-context owners tracked independently of the style mutation log.
+    frame_owners: Option<Box<FrameOwners>>,
     /// Ordered notifications of changes to the presence of a details open attribute.
     pending_details_toggles: Vec<DetailsToggle>,
     /// Fast path for documents that have never had a nonempty details name.
@@ -504,6 +512,7 @@ impl Document {
             parsed_svg_script_text: HashMap::new(),
             pending_srcdoc: Default::default(),
             pending_iframe_src: Default::default(),
+            frame_owners: None,
             pending_details_toggles: Vec::new(),
             has_named_details: false,
             autofocus: DocumentAutofocus::default(),
@@ -984,6 +993,26 @@ impl Document {
 
     // ------------------------------------------------------------ mutation
 
+    /// Record an element for which the embedder allocated a browsing context.
+    pub fn track_frame_owner(&mut self, node: NodeId) {
+        let owners = self.frame_owners.get_or_insert_with(Default::default);
+        if !owners.attached.contains(&node) {
+            owners.attached.push(node);
+        }
+    }
+
+    pub fn untrack_frame_owner(&mut self, node: NodeId) {
+        if let Some(owners) = self.frame_owners.as_mut() {
+            owners.attached.retain(|&owner| owner != node);
+        }
+    }
+
+    /// Contexts whose owner passed through removal steps, even if the
+    /// element is connected again by the time the embedder reconciles it.
+    pub fn take_detached_frame_owners(&mut self) -> Vec<NodeId> {
+        self.frame_owners.as_mut().map_or_else(Vec::new, |owners| std::mem::take(&mut owners.detached))
+    }
+
     /// Requested target for the document's mouse pointer. Detaching the
     /// target or an ancestor clears the request even if it is reinserted.
     pub fn pending_pointer_capture(&self) -> Option<NodeId> {
@@ -1007,6 +1036,18 @@ impl Document {
 
     fn detach_inner(&mut self, child: NodeId, moving: bool, report_selectedcontent: bool) -> Option<NodeId> {
         let parent = self.nodes[child].parent?;
+        if !moving {
+            if let Some(mut owners) = self.frame_owners.take() {
+                owners.attached.retain(|&owner| {
+                    let detached = self.is_shadow_including_inclusive_ancestor(child, owner);
+                    if detached {
+                        owners.detached.push(owner);
+                    }
+                    !detached
+                });
+                self.frame_owners = Some(owners);
+            }
+        }
         if !moving && self.pending_pointer_capture.is_some_and(|target| {
             self.is_shadow_including_inclusive_ancestor(child, target)
         }) {
@@ -2434,6 +2475,32 @@ mod tests {
         assert_eq!(d.element_by_id("b"), Some(body));
         assert_eq!(d.text_content(html), "hi");
         assert_eq!(d.descendants(Document::ROOT).count(), 4);
+    }
+
+    #[test]
+    fn frame_removals_outlive_the_layout_journal_and_exclude_state_preserving_moves() {
+        let mut doc = Document::new();
+        let parent = doc.create_element("div", vec![]);
+        let host = doc.create_element("div", vec![]);
+        let shadow = doc.attach_shadow(host);
+        let frame = doc.create_element("iframe", vec![]);
+        let sibling = doc.create_element("iframe", vec![]);
+        doc.append_child(Document::ROOT, parent);
+        doc.append_child(Document::ROOT, host);
+        doc.append_child(shadow, frame);
+        doc.append_child(parent, sibling);
+        doc.track_frame_owner(frame);
+        doc.track_frame_owner(sibling);
+        doc.track_mutations(true);
+
+        doc.move_before(parent, host, None);
+        assert!(doc.take_detached_frame_owners().is_empty());
+
+        doc.insert_before(Document::ROOT, host, None);
+        assert!(doc.is_connected(frame));
+        assert!(!doc.take_mutations().is_empty());
+        assert_eq!(doc.take_detached_frame_owners(), [frame]);
+        assert!(doc.take_detached_frame_owners().is_empty());
     }
 
     #[test]

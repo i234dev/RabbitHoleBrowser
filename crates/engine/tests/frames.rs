@@ -807,6 +807,68 @@ fn removed_iframes_stop_exposing_their_browsing_context_synchronously() {
     assert_eq!(result, "true");
 }
 
+#[test]
+fn iframe_reinsertion_restarts_only_the_removed_context() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, r#"<!doctype html>
+            <section id=first><div id=owner><iframe id=child srcdoc="<p id=original>old</p>"></iframe></div></section>
+            <section id=second></section><iframe id=sibling></iframe>
+        "#);
+        let result = eval(&engine, &mut page, r#"
+            var oldWindow = child.contentWindow, oldDocument = child.contentDocument;
+            var oldNode = oldDocument.getElementById('original'), siblingWindow = sibling.contentWindow;
+            second.moveBefore(owner, null);
+            const preserved = oldWindow === child.contentWindow && oldDocument === child.contentDocument;
+            owner.remove();
+            const removed = child.contentWindow === null && child.contentDocument === null && window.length === 1;
+            child.srcdoc = '<p id=fresh>new</p>';
+            var loads = 0;
+            child.onload = () => loads++;
+            first.appendChild(owner);
+            var newWindow = child.contentWindow;
+            [preserved, removed, newWindow !== oldWindow, child.contentDocument !== oldDocument,
+             oldDocument.getElementById('original') === oldNode && oldNode.isConnected,
+             oldDocument.defaultView === null, oldWindow.closed, sibling.contentWindow === siblingWindow].join();
+        "#);
+        assert_eq!(result, "true,true,true,true,true,true,true,true", "shared={shared}");
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, r#"
+            [child.contentWindow === newWindow, child.contentDocument.getElementById('fresh').textContent,
+             oldNode.textContent, loads, window.length].join();
+        "#), "true,new,old,1,2", "shared={shared}");
+    }
+}
+
+#[test]
+fn a_pointer_callback_can_reinsert_its_own_frame() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let srcdoc = escape_attr(r#"<!doctype html><body style="margin:0">
+            <button id=press style="width:80px;height:40px">Press</button>
+            <script>document.getElementById('press').onmousedown = () => parent.reinsert();</script>
+        "#);
+        let mut page = load(&mut engine, &format!(r#"<!doctype html>
+            <iframe id=child style="position:absolute;left:0;top:0;border:0" srcdoc="{srcdoc}"></iframe>
+            <script>
+                var previousWindow, reinserted = false;
+                function reinsert() {{
+                    previousWindow = child.contentWindow;
+                    child.remove();
+                    document.body.appendChild(child);
+                    reinserted = child.contentWindow !== previousWindow;
+                }}
+            </script>
+        "#));
+        engine.pointer_down(&mut page, 20.0, 20.0, 0, Modifiers::default());
+        engine.pointer_up(&mut page, 20.0, 20.0, 0, Modifiers::default());
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "[reinserted, previousWindow.closed, window.length].join()"), "true,true,1", "shared={shared}");
+    }
+}
+
 /// A frame inside a shadow tree keeps its browsing context: frames were
 /// only looked for in the document tree, so the shadow tree's frame lost
 /// its document on the next sync, and nodes scripts had appended to it
