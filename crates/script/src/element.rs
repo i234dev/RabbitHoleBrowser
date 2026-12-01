@@ -897,10 +897,12 @@ fn e_inner_html_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 fn e_inner_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "innerHTML")?;
     let html = arg_null_to_empty(realm, args, 0)?;
-    set_inner_html(realm, n, &html)?;
-    // [CEReactions]: the new elements' reactions run before returning.
-    crate::shadow::drain_ce_reactions(realm);
-    Ok(Value::Undefined)
+    crate::agent::around_foreign_native(realm, &mut |realm| {
+        set_inner_html(realm, n, &html)?;
+        // [CEReactions]: the new elements' reactions run before returning.
+        crate::shadow::drain_ce_reactions(realm);
+        Ok(Value::Undefined)
+    })
 }
 
 fn e_outer_html_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

@@ -224,7 +224,7 @@ fn on_realm_switch(realm: &mut Realm) {
 /// call, so the natives it runs in turn (listeners dispatching into the
 /// frame's DOM) find it on the stack instead of asking the engine each
 /// time.
-fn around_foreign_native(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> rabbithole_js::JsResult<Value>) -> rabbithole_js::JsResult<Value> {
+pub(crate) fn around_foreign_native<R>(realm: &mut Realm, call: &mut dyn FnMut(&mut Realm) -> R) -> R {
     match with_active_frame(realm, call) {
         Some(result) => result,
         // The frame's document is gone (or not reachable). Natives can

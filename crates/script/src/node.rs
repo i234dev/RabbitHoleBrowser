@@ -735,6 +735,13 @@ enum Insertion {
 }
 
 fn insert_node_checked(realm: &mut Realm, parent: NodeRef, child: NodeRef, before: Option<NodeId>, insertion: Insertion) -> JsResult<()> {
+    let mut insertion = Some(insertion);
+    crate::agent::around_foreign_native(realm, &mut |realm| {
+        insert_node_in_frame(realm, parent, child, before, insertion.take().expect("one DOM insertion"))
+    })
+}
+
+fn insert_node_in_frame(realm: &mut Realm, parent: NodeRef, child: NodeRef, before: Option<NodeId>, insertion: Insertion) -> JsResult<()> {
     if matches!(insertion, Insertion::PreInsert) {
         ensure_insert_validity(realm, parent, child, before, false)?;
     }
