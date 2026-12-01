@@ -1618,6 +1618,8 @@ impl Heap {
             GcPhase::Sweeping => {}
         }
         let debug = std::env::var_os("RH_DEBUG_GC").is_some();
+        #[cfg(feature = "jit")]
+        let _defer = crate::jit::DeferCode::begin();
         // Look-ahead (in slots) of the prefetches of what dead objects
         // own: freeing them reads their scattered parts, which would
         // otherwise each miss the cache in turn.
