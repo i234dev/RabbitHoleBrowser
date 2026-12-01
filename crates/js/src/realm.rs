@@ -1061,7 +1061,7 @@ impl Realm {
         // (A weak realm's templates live with it, see `prepare_weak_realms`.)
         let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
         roots.extend(self.template_cache.values().filter(|(_, r)| !weak(*r)).map(|(o, _)| *o));
-        self.modules.trace(&mut tmp);
+        self.modules.trace(&mut tmp, |r| !weak(r));
         if let Some(c) = self.current_callee {
             roots.push(c);
         }

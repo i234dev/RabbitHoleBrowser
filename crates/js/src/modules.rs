@@ -140,6 +140,9 @@ pub struct ModuleRecord {
     async_order: u64,
     /// `[[AsyncParentModules]]`.
     async_parents: Vec<ModuleId>,
+    /// The realm that compiled the module: its objects live with that
+    /// realm (see [`ModuleRegistry::trace`]).
+    realm: u16,
 }
 
 impl ModuleRecord {
@@ -171,6 +174,7 @@ impl ModuleRecord {
             async_evaluation: false,
             async_order: 0,
             async_parents: Vec::new(),
+            realm: 0,
         }
     }
 
@@ -268,6 +272,9 @@ impl ModuleRecord {
     }
 }
 
+/// [`ModuleRecord::realm`] of a record released with its realm.
+const RELEASED: u16 = u16::MAX;
+
 /// All modules of a realm plus the host hooks.
 #[derive(Default)]
 pub struct ModuleRegistry {
@@ -290,15 +297,55 @@ impl ModuleRegistry {
         self.records.is_empty()
     }
 
-    /// GC roots held by module records.
-    pub(crate) fn trace(&self, out: &mut Vec<Value>) {
-        for r in &self.records {
-            for id in [r.env, r.body, r.namespace, r.deferred_namespace, r.meta, r.completion].into_iter().flatten() {
-                out.push(Value::Object(id));
-            }
-            if let Some(e) = &r.error {
-                out.push(e.clone());
-            }
+    /// GC roots held by the module records of the realms `strong` accepts.
+    /// The records of a weak realm (several browsing contexts sharing one
+    /// agent: a frame whose document is gone) live with it instead, see
+    /// [`ModuleRegistry::trace_realm`]: as strong roots they would keep
+    /// the realm, its heap and its native code alive for good.
+    pub(crate) fn trace(&self, out: &mut Vec<Value>, strong: impl Fn(u16) -> bool) {
+        for r in self.records.iter().filter(|r| strong(r.realm)) {
+            r.trace(out);
+        }
+    }
+
+    /// Objects of the module records of realm `realm`.
+    pub(crate) fn trace_realm(&self, realm: u16, out: &mut Vec<ObjectId>) {
+        let mut values = Vec::new();
+        for r in self.records.iter().filter(|r| r.realm == realm) {
+            r.trace(&mut values);
+        }
+        out.extend(values.iter().filter_map(Value::as_object));
+    }
+
+    /// Does a record still hold code or objects?
+    #[cfg(test)]
+    pub(crate) fn holds_anything(&self) -> bool {
+        self.records.iter().any(|r| {
+            let mut out = Vec::new();
+            r.trace(&mut out);
+            r.code.is_some() || !out.is_empty()
+        })
+    }
+
+    /// Drop what the module records of collected realm `realm` hold (their
+    /// code and objects): nothing can run or import them any more. The
+    /// records stay (module ids are indices) but match no URL.
+    pub(crate) fn release_realm(&mut self, realm: u16) {
+        for r in self.records.iter_mut().filter(|r| r.realm == realm) {
+            *r = ModuleRecord::new("");
+            r.status = ModuleStatus::Evaluated;
+            r.realm = RELEASED;
+        }
+    }
+}
+
+impl ModuleRecord {
+    fn trace(&self, out: &mut Vec<Value>) {
+        for id in [self.env, self.body, self.namespace, self.deferred_namespace, self.meta, self.completion].into_iter().flatten() {
+            out.push(Value::Object(id));
+        }
+        if let Some(e) = &self.error {
+            out.push(e.clone());
         }
     }
 }
@@ -371,6 +418,7 @@ impl Realm {
         rec.slots = slots;
         rec.has_tla = program.has_top_level_await;
         rec.collect_entries(&program);
+        rec.realm = self.current_realm;
         self.modules.records.push(rec);
         Ok(id)
     }
@@ -387,6 +435,7 @@ impl Realm {
         }
         let env = self.alloc(Object::new(None, ObjectKind::Scope(ScopeBox::from_values(values, None, None))));
         rec.env = Some(env);
+        rec.realm = self.current_realm;
         let id = ModuleId(self.modules.records.len() as u32);
         self.modules.records.push(rec);
         id
