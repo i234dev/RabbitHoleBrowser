@@ -106,6 +106,7 @@ pub(crate) struct RealmEntry {
 pub(crate) struct AgentTable {
     pub(crate) entries: Vec<Option<RealmEntry>>,
     pub(crate) ce_constructing: Vec<crate::host::CustomElementConstruction>,
+    pub(crate) ce_active_batches: crate::shadow::ActiveCeBatches,
     // The heap's symbol table lasts as long as the agent.
     custom_element_definition_key: Option<SymbolId>,
     custom_element_registry_key: Option<SymbolId>,

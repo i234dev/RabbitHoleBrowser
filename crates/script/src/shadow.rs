@@ -8,8 +8,9 @@
 use crate::host::*;
 use crate::node::{self, ChildListChange};
 use rabbithole_dom::{valid_custom_element_name, CustomElementRegistry as RegistryBinding, Document, DocumentWeak, NodeId, ShadowInfo};
-use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Value, CONFIGURABLE, ENUMERABLE};
+use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Root, Value, CONFIGURABLE, ENUMERABLE};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
@@ -609,105 +610,177 @@ fn ready_ce_reactions(realm: &Realm) -> Vec<CeReaction> {
     ready
 }
 
+enum CallbackArguments {
+    None,
+    Adoption(Root, Root),
+    Attribute(String, Option<String>, Option<String>),
+}
+
+enum ReadyReaction {
+    Upgrade(NodeRef),
+    Callback {
+        element: Root,
+        definition: Rc<CeDefinition>,
+        name: LifecycleCallback,
+        arguments: CallbackArguments,
+    },
+}
+
+impl ReadyReaction {
+    fn prepare(realm: &mut Realm, reaction: CeReaction) -> Option<Self> {
+        let (node, name) = match &reaction {
+            CeReaction::Upgrade(node) => return Some(Self::Upgrade(*node)),
+            CeReaction::Connected(node) => (*node, LifecycleCallback::Connected),
+            CeReaction::Disconnected(node) => (*node, LifecycleCallback::Disconnected),
+            CeReaction::Moved(node) => (*node, LifecycleCallback::ConnectedMove),
+            CeReaction::Adopted(node, ..) => (*node, LifecycleCallback::Adopted),
+            CeReaction::Attr(node, ..) => (*node, LifecycleCallback::AttributeChanged),
+        };
+        if !state().borrow().ce_upgraded.contains(&node) {
+            return None;
+        }
+        let definition = definition_for(node)?;
+        let has_callback = |name| definition.callbacks[name as usize].is_some();
+        if !has_callback(name) && !(matches!(name, LifecycleCallback::ConnectedMove)
+            && (has_callback(LifecycleCallback::Disconnected) || has_callback(LifecycleCallback::Connected))) {
+            return None;
+        }
+        if let CeReaction::Attr(_, attribute, ..) = &reaction {
+            if !definition.observed.iter().any(|name| name.eq_ignore_ascii_case(attribute)) {
+                return None;
+            }
+        }
+        // A callback earlier in the batch can adopt this wrapper or retire
+        // a document it uses. Keep the receiver and arguments until delivery.
+        let element = wrap(realm, node);
+        let element = realm.root_object(element.as_object()?);
+        let arguments = match reaction {
+            CeReaction::Adopted(_, from, to) => {
+                let old_doc = wrap(realm, NodeRef { doc: from, node: Document::ROOT });
+                let old_doc = realm.root(old_doc);
+                let new_doc = wrap(realm, NodeRef { doc: to, node: Document::ROOT });
+                CallbackArguments::Adoption(old_doc, realm.root(new_doc))
+            }
+            CeReaction::Attr(_, attribute, old, new) => CallbackArguments::Attribute(attribute, old, new),
+            _ => CallbackArguments::None,
+        };
+        Some(Self::Callback { element, definition, name, arguments })
+    }
+
+    fn receiver(&self) -> Option<ObjectId> {
+        match self {
+            Self::Upgrade(_) => None,
+            Self::Callback { element, .. } => element.object(),
+        }
+    }
+
+    fn invoke(self, realm: &mut Realm) {
+        let (element, definition, name, arguments) = match self {
+            Self::Upgrade(node) => return invoke_upgrade(realm, node),
+            Self::Callback { element, definition, name, arguments } => (element, definition, name, arguments),
+        };
+        let callback = |realm: &mut Realm, name, args: &[Value]| definition.call_callback(realm, &element.value(), name, args);
+        match arguments {
+            CallbackArguments::Adoption(old, new) => callback(realm, name, &[old.value(), new.value()]),
+            CallbackArguments::Attribute(attribute, old, new) => {
+                let v = |value: Option<String>| value.as_deref().map(Value::str).unwrap_or(Value::Null);
+                callback(realm, name, &[Value::str(&attribute), v(old), v(new), Value::Null]);
+            }
+            CallbackArguments::None => {
+                if matches!(name, LifecycleCallback::ConnectedMove) && definition.callbacks[name as usize].is_none() {
+                    callback(realm, LifecycleCallback::Disconnected, &[]);
+                    callback(realm, LifecycleCallback::Connected, &[]);
+                } else {
+                    callback(realm, name, &[]);
+                }
+            }
+        }
+    }
+}
+
+fn invoke_upgrade(realm: &mut Realm, node: NodeRef) {
+    // A descendant can have been upgraded by an earlier reaction.
+    let already_processed = {
+        let host = state();
+        let host = host.borrow();
+        host.ce_upgraded.contains(&node) || host.ce_failed.contains(&node)
+    };
+    if already_processed {
+        return;
+    }
+    let Some(definition) = definition_for(node) else { return };
+    let connected = is_connected(node);
+    if connected && construct_snapshot_element(realm, node, &definition) {
+        return;
+    }
+    if connected && node.doc != 0 && !with_doc(node.doc, |doc| matches!(doc.custom_element_registry(node.node), RegistryBinding::Scoped(_))) {
+        return;
+    }
+    let element = crate::host::upgrade_custom_element(realm, node, &definition, false);
+    if connected {
+        let live_node = node_of(realm, &element).unwrap_or(node);
+        if state().borrow().ce_upgraded.contains(&live_node) {
+            definition.call_callback(realm, &element, LifecycleCallback::Connected, &[]);
+        }
+    }
+}
+
+type ReactionBatch = Rc<RefCell<VecDeque<ReadyReaction>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct ActiveCeBatches(Rc<RefCell<Vec<ReactionBatch>>>);
+
+struct ActiveCeBatch {
+    stack: ActiveCeBatches,
+    reactions: ReactionBatch,
+}
+
+impl ActiveCeBatch {
+    fn new(stack: ActiveCeBatches, reactions: VecDeque<ReadyReaction>) -> Self {
+        let reactions = Rc::new(RefCell::new(reactions));
+        stack.0.borrow_mut().push(reactions.clone());
+        Self { stack, reactions }
+    }
+
+    fn next(&self) -> Option<ReadyReaction> {
+        let receiver = self.reactions.borrow().front()?.receiver();
+        if let Some(receiver) = receiver {
+            let batches = self.stack.0.borrow();
+            for batch in batches.iter().take_while(|batch| !Rc::ptr_eq(batch, &self.reactions)) {
+                let mut reactions = batch.borrow_mut();
+                if let Some(index) = reactions.iter().position(|reaction| reaction.receiver() == Some(receiver)) {
+                    // The new callback stays pending while the earlier one
+                    // runs, so a third level of reentry still finds it.
+                    return reactions.remove(index);
+                }
+            }
+        }
+        self.reactions.borrow_mut().pop_front()
+    }
+}
+
+impl Drop for ActiveCeBatch {
+    fn drop(&mut self) {
+        let batch = self.stack.0.borrow_mut().pop();
+        debug_assert!(batch.as_ref().is_some_and(|batch| Rc::ptr_eq(batch, &self.reactions)));
+    }
+}
+
 /// Run queued custom element reactions (upgrades and callbacks).
 pub(crate) fn drain_ce_reactions(realm: &mut Realm) {
     for _ in 0..64 {
-        let q = ready_ce_reactions(realm);
-        if q.is_empty() {
+        let pending = ready_ce_reactions(realm);
+        if pending.is_empty() {
             break;
         }
-        // Earlier callbacks in this batch can adopt a later element. Keep
-        // its original wrapper and definition while delivering the batch.
-        let connections: HashMap<_, _> = q.iter().filter_map(|reaction| {
-            let CeReaction::Connected(node) = reaction else { return None };
-            if !state().borrow().ce_upgraded.contains(node) {
-                return None;
-            }
-            let definition = definition_for(*node)?;
-            if definition.callbacks[LifecycleCallback::Connected as usize].is_none() {
-                return None;
-            }
-            let wrapper = wrap(realm, *node);
-            Some((*node, (realm.root(wrapper), definition)))
-        }).collect();
-        for r in q {
-            match r {
-                CeReaction::Upgrade(n) => {
-                    // A descendant can already have been upgraded by a
-                    // mutation inside an earlier constructor or callback.
-                    let already_processed = {
-                        let host = state();
-                        let host = host.borrow();
-                        host.ce_upgraded.contains(&n) || host.ce_failed.contains(&n)
-                    };
-                    if already_processed {
-                        continue;
-                    }
-                    let Some(def) = definition_for(n) else { continue };
-                    let connected = is_connected(n);
-                    if connected && construct_snapshot_element(realm, n, &def) {
-                        continue;
-                    }
-                    if connected && n.doc != 0 && !with_doc(n.doc, |doc| matches!(doc.custom_element_registry(n.node), RegistryBinding::Scoped(_))) {
-                        continue;
-                    }
-                    let el = crate::host::upgrade_custom_element(realm, n, &def, false);
-                    if connected {
-                        let live_node = node_of(realm, &el).unwrap_or(n);
-                        if state().borrow().ce_upgraded.contains(&live_node) {
-                            def.call_callback(realm, &el, LifecycleCallback::Connected, &[]);
-                        }
-                    }
-                }
-                CeReaction::Connected(n) => {
-                    if let Some((element, def)) = connections.get(&n) {
-                        def.call_callback(realm, &element.value(), LifecycleCallback::Connected, &[]);
-                    }
-                }
-                CeReaction::Disconnected(n) => {
-                    if !state().borrow().ce_upgraded.contains(&n) {
-                        continue;
-                    }
-                    let Some(def) = definition_for(n) else { continue };
-                    let el = wrap(realm, n);
-                    def.call_callback(realm, &el, LifecycleCallback::Disconnected, &[]);
-                }
-                CeReaction::Moved(n) => {
-                    let Some(def) = definition_for(n) else { continue };
-                    if !state().borrow().ce_upgraded.contains(&n) {
-                        continue;
-                    }
-                    let el = wrap(realm, n);
-                    if def.callbacks[LifecycleCallback::ConnectedMove as usize].is_some() {
-                        def.call_callback(realm, &el, LifecycleCallback::ConnectedMove, &[]);
-                    } else {
-                        def.call_callback(realm, &el, LifecycleCallback::Disconnected, &[]);
-                        def.call_callback(realm, &el, LifecycleCallback::Connected, &[]);
-                    }
-                }
-                CeReaction::Adopted(n, from, to) => {
-                    if !state().borrow().ce_upgraded.contains(&n) {
-                        continue;
-                    }
-                    let Some(def) = definition_for(n) else { continue };
-                    let el = wrap(realm, n);
-                    let old_doc = wrap(realm, NodeRef { doc: from, node: rabbithole_dom::Document::ROOT });
-                    let new_doc = wrap(realm, NodeRef { doc: to, node: rabbithole_dom::Document::ROOT });
-                    def.call_callback(realm, &el, LifecycleCallback::Adopted, &[old_doc, new_doc]);
-                }
-                CeReaction::Attr(n, name, old, new) => {
-                    if !state().borrow().ce_upgraded.contains(&n) {
-                        continue;
-                    }
-                    let Some(def) = definition_for(n) else { continue };
-                    if !def.observed.iter().any(|o| o.as_str() == name || o.eq_ignore_ascii_case(&name)) {
-                        continue;
-                    }
-                    let el = wrap(realm, n);
-                    let v = |s: &Option<String>| s.as_deref().map(Value::str).unwrap_or(Value::Null);
-                    def.call_callback(realm, &el, LifecycleCallback::AttributeChanged, &[Value::str(&name), v(&old), v(&new), Value::Null]);
-                }
-            }
+        let reactions: VecDeque<_> = pending.into_iter().filter_map(|reaction| ReadyReaction::prepare(realm, reaction)).collect();
+        if reactions.is_empty() {
+            continue;
+        }
+        let stack = crate::agent::table(realm).map(|agent| agent.ce_active_batches.clone()).unwrap_or_default();
+        let batch = ActiveCeBatch::new(stack, reactions);
+        while let Some(reaction) = batch.next() {
+            reaction.invoke(realm);
         }
     }
 }
