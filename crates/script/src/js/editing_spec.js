@@ -5485,6 +5485,9 @@ function deleteSelection(flags) {
         }
     );
 
+    var editingHost = startNode == endNode ? getEditingHostOf(startNode) : null;
+    var keepCaretFormatting = editingHost && editingHost.contentEditable == "plaintext-only";
+
     // "For each node in node list:"
     for (var i = 0; i < nodeList.length; i++) {
         var node = nodeList[i];
@@ -5494,6 +5497,14 @@ function deleteSelection(flags) {
 
         // "Remove node from parent."
         parent_.removeChild(node);
+
+        // The caret in a plaintext-only line keeps its existing inline
+        // formatting after deleting the last text, including after blur.
+        if (keepCaretFormatting && parent_ == startNode && isEditable(parent_) && isInlineNode(parent_)
+        && ![].some.call(getBlockNodeOf(parent_).childNodes, isVisible)) {
+            parent_.appendChild(document.createElement("br"));
+            continue;
+        }
 
         // "If strip wrappers is true or parent is not an ancestor container of
         // start node, while parent is an editable inline node with length 0,

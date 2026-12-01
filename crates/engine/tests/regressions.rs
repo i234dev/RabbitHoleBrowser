@@ -1119,6 +1119,22 @@ fn rich_editing_strips_empty_wrappers_before_adding_a_line_placeholder() {
 }
 
 #[test]
+fn plaintext_editing_keeps_inline_formatting_after_deleting_a_line() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<main id=editor contenteditable=plaintext-only><p><b>abc</b></p></main>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const bold = editor.querySelector('b');
+        editor.focus();
+        getSelection().selectAllChildren(bold);
+        document.execCommand('delete');
+        const erased = editor.innerHTML;
+        document.execCommand('insertText', false, 'a');
+        return [erased, editor.innerHTML].join('|');
+    })()"#);
+    assert_eq!(result, "<p><b><br></b></p>|<p><b>a</b></p>");
+}
+
+#[test]
 fn rich_editing_deletes_one_adjacent_noneditable_child_at_a_time() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<main id=editor contenteditable>a<span contenteditable=false>one</span><span contenteditable=false>two</span>b</main>");
