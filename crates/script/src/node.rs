@@ -1522,12 +1522,14 @@ fn n_base_uri(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::str(&node_base_url(n).to_string()))
 }
 
-/// The base URL of the document of `n`: the page's for this realm's own
-/// document; otherwise the document's first `<base href>` resolved
-/// against its URL, or its URL (about:blank documents use the page's).
+/// A live page supplies its document's base URL. Auxiliary and retired
+/// documents resolve their first `<base href>` against their stored URL
+/// or the fallback inherited when an about:blank frame was created.
 pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
     if n.doc == 0 {
-        return base_url();
+        if let Some(url) = with_env(|env| env.has_browsing_context().then(|| env.base_url())) {
+            return url;
+        }
     }
     let doc_url = if let Some(frame) = frame_id_of(n.doc) {
         with_env(|env| env.frame_url(frame))
@@ -1536,12 +1538,11 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
     };
     let href = with_doc(n.doc, |doc| doc.descendants(Document::ROOT).find(|&e| doc.element(e).map(|el| el.tag == "base" && el.ns == rabbithole_dom::Namespace::Html && el.attr("href").is_some()).unwrap_or(false)).and_then(|e| doc.attr(e, "href").map(|s| s.to_string())));
     let fallback = with_doc(n.doc, |doc| doc.fallback_base.clone()).and_then(|u| rabbithole_net::Url::parse_absolute(&u));
-    let Some(url) = doc_url.and_then(|u| rabbithole_net::Url::parse_absolute(&u)).filter(|u| u.scheme != "about") else {
-        return fallback.unwrap_or_else(base_url);
-    };
-    match href.and_then(|h| url.join(h.trim())) {
+    let url = doc_url.and_then(|u| rabbithole_net::Url::parse_absolute(&u));
+    let base = url.filter(|url| url.scheme != "about").or_else(|| fallback.clone()).unwrap_or_else(base_url);
+    match href.and_then(|h| base.join(h.trim())).filter(|url| !matches!(url.scheme.as_str(), "data" | "javascript")) {
         Some(b) => b,
-        None => fallback.unwrap_or(url),
+        None => fallback.unwrap_or(base),
     }
 }
 

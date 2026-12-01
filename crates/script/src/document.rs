@@ -108,11 +108,10 @@ pub(crate) fn document_url(d: u32) -> String {
             return u;
         }
     }
-    if d != 0 {
-        let own = with_doc(d, |doc| doc.url.clone());
-        return own.unwrap_or_else(|| "about:blank".into());
+    if d == 0 && with_env(|env| env.has_browsing_context()) {
+        return crate::window::current_href();
     }
-    crate::window::current_href()
+    with_doc(d, |doc| doc.url.clone()).unwrap_or_else(|| "about:blank".into())
 }
 
 fn d_referrer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
