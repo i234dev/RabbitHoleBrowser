@@ -407,7 +407,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         r
     } else {
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
-        let mut request = module_request(&url, referer);
+        let mut request = module_request(&url, referer, kind);
         // Imports use the fetch options of the script that imports them.
         if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
             request.referrer_policy = p;
@@ -481,9 +481,17 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
 }
 
 /// A module script request with the document's referrer policy.
-fn module_request(url: &Url, referer: Url) -> rabbithole_net::Request {
+fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::Request {
     let policy = crate::window::request_referrer_policy();
-    rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy)
+    // The request's destination follows the module type: JSON and text
+    // modules are not scripts (their responses are not refused for an
+    // image, audio or video MIME type), CSS modules are style requests.
+    let dest = match kind {
+        ModuleKind::JavaScript => rabbithole_net::Destination::Script,
+        ModuleKind::Css => rabbithole_net::Destination::Style,
+        ModuleKind::Json | ModuleKind::Text => rabbithole_net::Destination::Empty,
+    };
+    rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy)
 }
 
 /// Start background requests for the dependencies of the module at
@@ -530,7 +538,7 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
                 continue;
             }
         }
-        let request = module_request(&url, doc_url.clone());
+        let request = module_request(&url, doc_url.clone(), ModuleKind::JavaScript);
         if let Some(rx) = with_env(|env| env.fetch_background(request)) {
             state().borrow_mut().modules.prefetch.in_flight.insert(key, rx);
         }
