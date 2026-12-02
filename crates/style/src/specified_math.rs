@@ -133,12 +133,30 @@ fn substitution_function(name: &str) -> bool {
 /// of them is invalid there, else its serialization.
 pub fn specified(name: &str, tokens: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<Option<String>> {
     let mut math = false;
+    let mut url_depth: Option<i32> = None;
+    let mut depth = 0i32;
     for t in tokens {
-        if let Token::Function(f) = t {
-            if substitution_function(f) {
-                return None;
+        match t {
+            Token::Function(f) => {
+                if substitution_function(f) {
+                    return None;
+                }
+                math |= is_math_function(f) || tree_counting(f);
+                // (A function inside url() is a request modifier.)
+                math |= url_depth.is_some();
+                if url_depth.is_none() && (f.eq_ignore_ascii_case("url") || f.eq_ignore_ascii_case("src")) {
+                    url_depth = Some(depth);
+                }
+                depth += 1;
             }
-            math |= is_math_function(f) || tree_counting(f);
+            Token::OpenParen => depth += 1,
+            Token::CloseParen => {
+                depth -= 1;
+                if url_depth == Some(depth) {
+                    url_depth = None;
+                }
+            }
+            _ => {}
         }
     }
     if name.starts_with("--") {
@@ -188,7 +206,9 @@ fn walk(tokens: &[Token], expect: Expect, out: &mut String, css: &dyn Fn(&[Token
             Token::Function(f) => {
                 let end = block_end(tokens, i);
                 let block = &tokens[i..end];
-                if tree_counting(f) {
+                if f.eq_ignore_ascii_case("url") || f.eq_ignore_ascii_case("src") {
+                    out.push_str(&url_css(block, css)?);
+                } else if tree_counting(f) {
                     // No arguments; an integer.
                     if block[1..].iter().any(|t| !matches!(t, Token::Whitespace | Token::CloseParen)) || !expect.accepts(&Calc::Num(1.0)) {
                         return None;
@@ -249,6 +269,48 @@ fn calc_size_css(c: &[Token], name: &str) -> Option<String> {
     }
     let (spec, expr) = crate::values::parse_calc_size(c)?;
     css(&spec, &expr, name)
+}
+
+/// `url("..." <request-modifier>*)`: each of `cross-origin()`,
+/// `integrity()` and `referrer-policy()` at most once, valid, and
+/// serialized in that order.
+fn url_css(block: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<String> {
+    let Some(Token::Function(name)) = block.first() else { return None };
+    let inner = match block {
+        [_, inner @ .., Token::CloseParen] => inner,
+        [_, inner @ ..] => inner,
+        _ => return None,
+    };
+    let parts = crate::values::components(inner);
+    let (url, modifiers) = parts.split_first()?;
+    let [Token::String(_)] = url else { return None };
+    let mut slots: [Option<String>; 3] = [None, None, None];
+    for m in modifiers {
+        let [Token::Function(f), args @ ..] = m else { return None };
+        let args: Vec<&[Token]> = crate::values::components(args.strip_suffix(&[Token::CloseParen]).unwrap_or(args));
+        let (slot, text) = match (f.to_ascii_lowercase().as_str(), args.as_slice()) {
+            ("cross-origin", [[Token::Ident(k)]]) if matches!(k.to_ascii_lowercase().as_str(), "anonymous" | "use-credentials") => {
+                (0, format!("cross-origin({})", k.to_ascii_lowercase()))
+            }
+            ("integrity", [s @ [Token::String(_)]]) => (1, format!("integrity({})", css(s))),
+            ("referrer-policy", [[Token::Ident(k)]]) if matches!(k.to_ascii_lowercase().as_str(),
+                "no-referrer" | "no-referrer-when-downgrade" | "same-origin" | "origin" | "strict-origin"
+                | "origin-when-cross-origin" | "strict-origin-when-cross-origin" | "unsafe-url") => {
+                (2, format!("referrer-policy({})", k.to_ascii_lowercase()))
+            }
+            _ => return None,
+        };
+        if slots[slot].replace(text).is_some() {
+            return None;
+        }
+    }
+    let mut out = format!("{}({}", name.to_ascii_lowercase(), css(url));
+    for m in slots.into_iter().flatten() {
+        out.push(' ');
+        out.push_str(&m);
+    }
+    out.push(')');
+    Some(out)
 }
 
 /// One math function: its simplified serialization when it is valid for
