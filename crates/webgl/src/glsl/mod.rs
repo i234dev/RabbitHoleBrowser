@@ -29,6 +29,16 @@ pub(crate) struct Limits {
     pub draw_buffers: u32,
     /// Longest identifier: 256 for WebGL 1 contexts, 1024 for WebGL 2.
     pub max_identifier: u32,
+    /// Shader extensions the context has enabled with getExtension.
+    pub extensions: Vec<String>,
+}
+
+/// Language extensions enabled by #extension directives.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Ext {
+    pub derivatives: bool,
+    pub texture_lod: bool,
+    pub frag_depth: bool,
 }
 
 impl Default for Limits {
@@ -43,6 +53,7 @@ impl Default for Limits {
             combined_texture_units: 32,
             draw_buffers: 1,
             max_identifier: 1024,
+            extensions: Vec::new(),
         }
     }
 }
@@ -108,8 +119,28 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
     if version > max_version {
         return Err(format!("ERROR: 0:1: this context permits GLSL ES {max_version}, not {version}"));
     }
+    let mut ext = Ext::default();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("#extension ") else { continue };
+        let mut w = rest.split_whitespace();
+        let (name, behavior) = (w.next().unwrap_or(""), w.next().unwrap_or(""));
+        let on = behavior != "disable";
+        let supported = limits.extensions.iter().any(|e| e == name) && version < 300;
+        if behavior == "require" && !supported {
+            return Err(format!("ERROR: 0:1: extension '{name}' is not supported"));
+        }
+        if !supported {
+            continue;
+        }
+        match name {
+            "GL_OES_standard_derivatives" => ext.derivatives = on,
+            "GL_EXT_shader_texture_lod" => ext.texture_lod = on,
+            "GL_EXT_frag_depth" => ext.frag_depth = on,
+            _ => {}
+        }
+    }
     let toks = lex::lex(&text, version)?;
-    let module = front::parse(&toks, version, vertex, limits, &fold)?;
+    let module = front::parse(&toks, version, vertex, limits, ext, &fold)?;
     if version >= 300 && !vertex {
         let outs: Vec<_> = module.interface.iter().filter(|v| module.vars[**v].storage == Storage::FragOut).collect();
         if outs.iter().any(|v| module.vars[**v].location.unwrap_or(0) > 0 || module.vars[**v].ty.is_array()) {

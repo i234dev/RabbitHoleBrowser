@@ -8,7 +8,7 @@ use super::ast::*;
 use super::builtins::{self, Builtin};
 use super::lex::{Tok, Token};
 use super::types::{builtin_type, reserved, Base, Scalar, StructDef, Type};
-use super::Limits;
+use super::{Ext, Limits};
 
 #[derive(Clone)]
 enum Sym {
@@ -36,6 +36,7 @@ struct Front<'a> {
     version: u32,
     vertex: bool,
     limits: &'a Limits,
+    ext: Ext,
     vars: Vec<Var>,
     funcs: Vec<Function>,
     scopes: Vec<HashMap<String, Sym>>,
@@ -61,6 +62,7 @@ pub(crate) fn parse(
     version: u32,
     vertex: bool,
     limits: &Limits,
+    ext: Ext,
     fold: &dyn Fn(&[Var], &Expr) -> Option<Vec<u32>>,
 ) -> R<Module> {
     let mut f = Front {
@@ -69,6 +71,7 @@ pub(crate) fn parse(
         version,
         vertex,
         limits,
+        ext,
         vars: Vec::new(),
         funcs: Vec::new(),
         scopes: vec![HashMap::new(), HashMap::new()],
@@ -289,6 +292,9 @@ impl<'a> Front<'a> {
                 self.builtin_var("gl_FragDepth", Type::float(), Storage::Builtin, false, None);
             } else {
                 self.builtin_var("gl_FragColor", v4.clone(), Storage::Builtin, false, None);
+                if self.ext.frag_depth {
+                    self.builtin_var("gl_FragDepthEXT", Type::float(), Storage::Builtin, false, None);
+                }
                 self.builtin_var("gl_FragData", v4.with_array(l.draw_buffers), Storage::Builtin, false, None);
             }
         }
@@ -822,7 +828,7 @@ impl<'a> Front<'a> {
         }
         self.expect(")")?;
         let types: Vec<Type> = params.iter().map(|(id, _)| self.vars[*id].ty.clone()).collect();
-        if builtins::resolve(&name, &types, self.version, self.vertex).is_some() || is_builtin_name(&name, self.version) {
+        if builtins::resolve(&name, &types, self.version, self.vertex, self.ext).is_some() || is_builtin_name(&name, self.version) {
             self.pop_scope();
             return err(line, format!("'{name}' redefines a built-in function"));
         }
@@ -1873,7 +1879,7 @@ impl<'a> Front<'a> {
                 Ok(Expr { ty: ret, kind: ExprKind::Call(id, args), constant: false })
             }
             Some(Sym::Var(_)) | Some(Sym::Struct(_)) => err(line, format!("'{name}' is not a callable function")),
-            None => match builtins::resolve(name, &types, self.version, self.vertex) {
+            None => match builtins::resolve(name, &types, self.version, self.vertex, self.ext) {
                 Some(Ok((b, ret))) => {
                     if b == Builtin::Modf {
                         self.check_lvalue(&args[1], line)?;

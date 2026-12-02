@@ -132,6 +132,8 @@ pub struct Context {
     depth_func: u32,
     front_face: u32,
     context_version: u32,
+    /// WebGL extensions enabled through getExtension.
+    extensions: std::collections::BTreeSet<String>,
     max_glsl_version: u32,
     current_vertex_array: u32,
     vertex_arrays: BTreeMap<u32, vertex_array::VertexArray>,
@@ -212,6 +214,7 @@ impl Context {
             depth_func: gl::LESS,
             front_face: gl::CCW,
             context_version: 1,
+            extensions: std::collections::BTreeSet::new(),
             max_glsl_version: 100,
             current_vertex_array: 0,
             vertex_arrays: BTreeMap::from([(0, vertex_array::VertexArray::default())]),
@@ -252,6 +255,13 @@ impl Context {
         let mut context = Self::new(width, height)?;
         context.max_glsl_version = max_version;
         Ok(context)
+    }
+    /// Enables a WebGL extension (names as getExtension reports them).
+    pub fn enable_extension(&mut self, name: &str) {
+        self.extensions.insert(name.to_string());
+    }
+    pub(crate) fn has_ext(&self, name: &str) -> bool {
+        self.extensions.contains(name)
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -449,9 +459,9 @@ impl Context {
         Ok(())
     }
     pub fn compile_shader(&mut self, id: u32) -> Result<()> {
+        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, draw_buffers: if self.max_glsl_version >= 300 { 4 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
-        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, draw_buffers: if self.max_glsl_version >= 300 { 4 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, ..glsl::Limits::default() };
-        match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
+                match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
             Ok(c) => {
                 s.compiled = Some(c);
                 s.log.clear();
@@ -1023,7 +1033,7 @@ impl Context {
         Ok(())
     }
     pub fn vertex_attrib_divisor(&mut self, index: u32, divisor: u32) -> Result<()> {
-        if self.context_version != 2 {
+        if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
         self.attributes
@@ -1033,7 +1043,7 @@ impl Context {
         Ok(())
     }
     pub fn vertex_attrib_divisor_value(&self, index: u32) -> Result<u32> {
-        if self.context_version != 2 {
+        if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
         Ok(self
@@ -1049,7 +1059,7 @@ impl Context {
         count: u32,
         instances: u32,
     ) -> Result<()> {
-        if self.context_version != 2 {
+        if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
         validate_mode(mode)?;
@@ -1068,7 +1078,7 @@ impl Context {
         offset: usize,
         instances: u32,
     ) -> Result<()> {
-        if self.context_version != 2 {
+        if self.context_version != 2 && !self.has_ext("ANGLE_instanced_arrays") {
             return Err(Error::InvalidOperation);
         }
         self.draw_elements_instances(mode, count, kind, offset, instances)
@@ -1100,7 +1110,7 @@ impl Context {
         let size = match kind {
             gl::UNSIGNED_BYTE => 1,
             gl::UNSIGNED_SHORT => 2,
-            gl::UNSIGNED_INT if self.context_version == 2 => 4,
+            gl::UNSIGNED_INT if self.context_version == 2 || self.has_ext("OES_element_index_uint") => 4,
             _ => return Err(Error::InvalidEnum),
         };
         if offset % size != 0 {

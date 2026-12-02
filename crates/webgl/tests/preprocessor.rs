@@ -92,7 +92,7 @@ fn preprocessing_failures_are_compile_errors_and_keep_the_linked_executable() {
     for version in [100, 300] {
         let mut c = context(version);
         let (_, f) = scene(&mut c, &vertex(version), &fragment(version, "", "vec4(0.0,1.0,0.0,1.0)"));
-        for bad in ["#define F(x,x) x\n", "#define F(x) x\n#define V F(1.0,2.0)\nV\n", "#if MISSING\n#endif\n", "#define D defined\n#if D(X)\n#endif\n", "#extension all : disable\n", "#line 20\n", "#error expected rejection\n"] {
+        for bad in ["#define F(x,x) x\n", "#define F(x) x\n#define V F(1.0,2.0)\nV\n", "#if MISSING\n#endif\n", "#define D defined\n#if D(X)\n#endif\n", "#extension all : enable\n", "#line x\n", "#error expected rejection\n"] {
             c.shader_source(f, &fragment(version, bad, "vec4(1.0,0.0,0.0,1.0)")).unwrap();
             c.compile_shader(f).unwrap();
             assert!(!c.shader_compile_status(f).unwrap(), "{bad}");
