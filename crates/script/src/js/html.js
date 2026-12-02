@@ -501,7 +501,9 @@
         // Compiled with the `v` flag; an invalid pattern is ignored. Each
         // value of an `<input type=email multiple>` must match.
         let re = null;
-        try { re = new RegExp('^(?:' + pattern + ')$', 'v'); } catch (e) {}
+        // (The pattern must compile on its own first: ")|(a" cannot
+        // escape the anchoring group.)
+        try { new RegExp(pattern, 'v'); re = new RegExp('^(?:' + pattern + ')$', 'v'); } catch (e) {}
         if (re) {
           const values = type === 'email' && el.multiple ? value.split(',').map((v) => v.trim()) : [value];
           f.patternMismatch = !values.every((v) => re.test(v));

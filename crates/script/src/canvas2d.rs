@@ -1138,12 +1138,26 @@ fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     let width = glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
     let lm = fc.metrics(fid, size);
     let (mut asc, mut desc) = (0.0f32, 0.0f32);
+    // Horizontal ink extent (glyphs without ink, like spaces, have none).
+    let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
     for g in &glyphs {
         let b = fc.rasterize(g.font, g.glyph, size);
-        asc = asc.max(b.top as f32);
-        desc = desc.max(b.height as f32 - b.top as f32);
+        if b.width == 0 || b.height == 0 {
+            continue;
+        }
+        asc = asc.max(b.top as f32 + g.dy);
+        desc = desc.max(b.height as f32 - b.top as f32 - g.dy);
+        left = left.min(g.x + g.dx + b.left as f32);
+        right = right.max(g.x + g.dx + b.left as f32 + b.width as f32);
     }
-    Ok(object_from(realm, vec![("width", Value::Number(width as f64)), ("ascent", Value::Number(asc as f64)), ("descent", Value::Number(desc as f64)), ("fontAscent", Value::Number(lm.ascent as f64)), ("fontDescent", Value::Number(lm.descent as f64))]))
+    if !left.is_finite() {
+        (left, right) = (0.0, 0.0);
+    }
+    Ok(object_from(realm, vec![
+        ("width", Value::Number(width as f64)), ("ascent", Value::Number(asc as f64)), ("descent", Value::Number(desc as f64)),
+        ("fontAscent", Value::Number(lm.ascent as f64)), ("fontDescent", Value::Number(lm.descent as f64)),
+        ("inkLeft", Value::Number(left as f64)), ("inkRight", Value::Number(right as f64)), ("size", Value::Number(size as f64)),
+    ]))
 }
 
 /// Shape `text` with CSS letter-spacing (after every character) and
