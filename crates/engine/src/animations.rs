@@ -141,6 +141,157 @@ enum Prop {
     Ry,
     X,
     Y,
+    /// An SVG painting property (index into [`SVG_PROPS`]).
+    Svg(u8),
+}
+
+/// SVG painting properties the style system keeps as declared tokens:
+/// (name, kind, initial value).
+const SVG_PROPS: &[(&str, SvgKind, &str)] = &[
+    ("stroke-width", SvgKind::Length, "1px"),
+    ("stroke-dashoffset", SvgKind::Length, "0px"),
+    ("stroke-dasharray", SvgKind::List, "none"),
+    ("stroke-miterlimit", SvgKind::Number, "4"),
+    ("fill-opacity", SvgKind::Opacity, "1"),
+    ("stroke-opacity", SvgKind::Opacity, "1"),
+    ("stop-opacity", SvgKind::Opacity, "1"),
+    ("flood-opacity", SvgKind::Opacity, "1"),
+    ("fill", SvgKind::Paint, "black"),
+    ("stroke", SvgKind::Paint, "none"),
+    ("stop-color", SvgKind::Paint, "black"),
+    ("flood-color", SvgKind::Paint, "black"),
+    ("lighting-color", SvgKind::Paint, "white"),
+    ("fill-rule", SvgKind::Keyword, "nonzero"),
+    ("clip-rule", SvgKind::Keyword, "nonzero"),
+    ("stroke-linecap", SvgKind::Keyword, "butt"),
+    ("stroke-linejoin", SvgKind::Keyword, "miter"),
+    ("text-anchor", SvgKind::Keyword, "start"),
+    ("paint-order", SvgKind::Keyword, "normal"),
+    ("vector-effect", SvgKind::Keyword, "none"),
+    ("color-interpolation-filters", SvgKind::Keyword, "linearRGB"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SvgKind {
+    Length,
+    List,
+    Number,
+    Opacity,
+    Paint,
+    Keyword,
+}
+
+/// A typed SVG painting property value.
+#[derive(Debug, Clone, PartialEq)]
+enum SvgVal {
+    Len(Length),
+    List(Vec<Length>),
+    Num(f32),
+    Color(Color),
+    /// Values that only animate discretely.
+    Tokens(Vec<rabbithole_css::Token>),
+}
+
+fn svg_tokens(text: &str) -> Vec<rabbithole_css::Token> {
+    rabbithole_css::Tokenizer::tokenize(text)
+}
+
+/// The value of SVG property `i` in `s` (declared, else initial).
+fn svg_get(s: &ComputedStyle, i: usize) -> SvgVal {
+    use rabbithole_style::values;
+    let (name, kind, initial) = SVG_PROPS[i];
+    let declared = s.svg_props.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone());
+    let tokens = match declared {
+        Some(t) if !matches!(values::components(&t).as_slice(), [c] if values::ident(c).is_some_and(|k| matches!(k.as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer"))) => t,
+        _ => svg_tokens(initial),
+    };
+    let comps = values::components(&tokens);
+    let font = s.computed_font_size();
+    let len = |c: &[rabbithole_css::Token]| -> Option<Length> {
+        if let [rabbithole_css::Token::Number(n)] = c {
+            return Some(Length::Px(*n));
+        }
+        match values::parse_length(c)? {
+            values::LengthValue::Px(v) => Some(Length::Px(v)),
+            values::LengthValue::Em(v) => Some(Length::Px(v * font)),
+            values::LengthValue::Percent(p) => Some(Length::Percent(p)),
+            _ => None,
+        }
+    };
+    let typed = match (kind, comps.as_slice()) {
+        (SvgKind::Length, [c]) => len(c).map(SvgVal::Len),
+        (SvgKind::List, [c]) if values::is_ident(c, "none") => Some(SvgVal::List(Vec::new())),
+        (SvgKind::List, list) => list.iter().filter(|c| !matches!(c, [rabbithole_css::Token::Comma])).map(|c| len(c)).collect::<Option<Vec<_>>>().map(SvgVal::List),
+        (SvgKind::Number, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num(*n)),
+        (SvgKind::Opacity, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num(n.clamp(0.0, 1.0))),
+        (SvgKind::Opacity, [[rabbithole_css::Token::Percentage(p)]]) => Some(SvgVal::Num((p / 100.0).clamp(0.0, 1.0))),
+        (SvgKind::Paint, [c]) => match values::parse_color(c) {
+            Some(values::ColorValue::Color(c)) => Some(SvgVal::Color(c)),
+            Some(values::ColorValue::CurrentColor) => Some(SvgVal::Color(s.color)),
+            None => None,
+        },
+        _ => None,
+    };
+    typed.unwrap_or(SvgVal::Tokens(tokens))
+}
+
+/// Set SVG property `i` of `s` to `v`.
+fn svg_set(s: &mut ComputedStyle, i: usize, v: &SvgVal) {
+    let (name, kind, _) = SVG_PROPS[i];
+    let num = |v: f32| { let r = (v as f64 * 1e6).round() / 1e6; format!("{r}") };
+    let len = |l: &Length, clamp: bool| match *l {
+        Length::Px(v) => format!("{}px", num(if clamp { v.max(0.0) } else { v })),
+        Length::Percent(p) => format!("{}%", num(if clamp { p.max(0.0) } else { p })),
+        Length::Calc(v, p) => format!("calc({}% + {}px)", num(p), num(v)),
+        other => format!("{}px", num(other.resolve_or_zero(0.0))),
+    };
+    let text = match v {
+        SvgVal::Len(l) => len(l, name == "stroke-width"),
+        SvgVal::List(l) if l.is_empty() => "none".to_string(),
+        SvgVal::List(l) => l.iter().map(|l| len(l, true)).collect::<Vec<_>>().join(", "),
+        SvgVal::Num(n) => num(if kind == SvgKind::Opacity { n.clamp(0.0, 1.0) } else if name == "stroke-miterlimit" { n.max(1.0) } else { *n }),
+        SvgVal::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(f32::from(c.a) / 255.0)),
+        SvgVal::Tokens(t) => {
+            let t = t.clone();
+            match s.svg_props.iter_mut().find(|(n, _)| n == name) {
+                Some(slot) => slot.1 = t,
+                None => s.svg_props.push((name.to_string(), t)),
+            }
+            return;
+        }
+    };
+    let t = svg_tokens(&text);
+    match s.svg_props.iter_mut().find(|(n, _)| n == name) {
+        Some(slot) => slot.1 = t,
+        None => s.svg_props.push((name.to_string(), t)),
+    }
+}
+
+/// Dash arrays interpolate after repeating both to the least common
+/// multiple of their lengths (SVG 2 §13.5.7).
+fn lerp_dashes(a: &[Length], b: &[Length], t: f32) -> Option<Vec<Length>> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let gcd = |mut x: usize, mut y: usize| { while y != 0 { (x, y) = (y, x % y); } x };
+    let n = a.len() / gcd(a.len(), b.len()) * b.len();
+    if n > 1000 {
+        return None;
+    }
+    (0..n).map(|i| lerp_lp(&a[i % a.len()], &b[i % b.len()], t)).collect()
+}
+
+fn lerp_svg(a: &SvgVal, b: &SvgVal, t: f32) -> Option<SvgVal> {
+    Some(match (a, b) {
+        (SvgVal::Len(x), SvgVal::Len(y)) => SvgVal::Len(lerp_lp(x, y, t)?),
+        (SvgVal::List(x), SvgVal::List(y)) => SvgVal::List(lerp_dashes(x, y, t)?),
+        (SvgVal::Num(x), SvgVal::Num(y)) => SvgVal::Num(lerp(*x, *y, t)),
+        (SvgVal::Color(x), SvgVal::Color(y)) => match interpolate_colors(&Val::C(*x), &Val::C(*y), t) {
+            Val::C(c) => SvgVal::Color(c),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 const ALL: &[Prop] = &[
@@ -254,6 +405,9 @@ const ALL: &[Prop] = &[
     Prop::Ry,
     Prop::X,
     Prop::Y,
+    Prop::Svg(0), Prop::Svg(1), Prop::Svg(2), Prop::Svg(3), Prop::Svg(4), Prop::Svg(5), Prop::Svg(6),
+    Prop::Svg(7), Prop::Svg(8), Prop::Svg(9), Prop::Svg(10), Prop::Svg(11), Prop::Svg(12), Prop::Svg(13),
+    Prop::Svg(14), Prop::Svg(15), Prop::Svg(16), Prop::Svg(17), Prop::Svg(18), Prop::Svg(19), Prop::Svg(20),
 ];
 
 impl Prop {
@@ -369,6 +523,7 @@ impl Prop {
             Prop::Ry => "ry",
             Prop::X => "x",
             Prop::Y => "y",
+            Prop::Svg(i) => SVG_PROPS[i as usize].0,
         }
     }
 
@@ -500,6 +655,8 @@ enum Val {
     Slice([Length; 4], bool),
     /// Border image widths or outsets (top, right, bottom, left).
     Biw([BorderImageWidth; 4]),
+    /// An SVG painting property.
+    Svg(SvgVal),
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -621,6 +778,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
                 _ => Val::Biw(mb.image.outset),
             }
         }
+        Svg(i) => Val::Svg(svg_get(s, i as usize)),
         Cx | Cy | R | Rx | Ry | X | Y => Val::L(s.svg_geometry.as_deref().copied().unwrap_or_default().get(p.name()).unwrap_or(Length::Px(0.0))),
     }
 }
@@ -821,6 +979,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.text_indent_flags = *flags;
         }
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
+        (Svg(i), Val::Svg(v)) => svg_set(s, i as usize, v),
         (Cx | Cy | R | Rx | Ry | X | Y, Val::L(l)) => {
             let mut g = s.svg_geometry.as_deref().copied().unwrap_or_default();
             // (Radii are not negative.)
@@ -1765,6 +1924,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
+        (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, t).map(Val::Svg).unwrap_or_else(discrete),
         // Integers interpolate rounded to the nearest (CSS Values 4 §3.1).
         (Val::Count(Some(x)), Val::Count(Some(y))) => Val::Count(Some((lerp(*x as f32, *y as f32, t) + 0.5 + 1e-4).floor().max(1.0) as u32)),
         (Val::OptPx(Some(x)), Val::OptPx(Some(y))) => Val::OptPx(Some(lerp(*x, *y, t).max(0.0))),
@@ -2920,6 +3080,12 @@ fn add_values(under: &Val, v: &Val) -> Val {
             }).collect();
             sum.map_or_else(|| v.clone(), |s| Val::Slice([s[0], s[1], s[2], s[3]], *f))
         }
+        (Val::Svg(SvgVal::Len(a)), Val::Svg(SvgVal::Len(b))) => add_lp(*a, *b).map(|l| Val::Svg(SvgVal::Len(l))).unwrap_or_else(|| v.clone()),
+        (Val::Svg(SvgVal::Num(a)), Val::Svg(SvgVal::Num(b))) => Val::Svg(SvgVal::Num(a + b)),
+        (Val::Svg(SvgVal::Color(_)), Val::Svg(SvgVal::Color(_))) => match add_values(&match under { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }, &match v { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }) {
+            Val::C(c) => Val::Svg(SvgVal::Color(c)),
+            _ => v.clone(),
+        },
         (Val::Biw(a), Val::Biw(b)) => {
             let sum: Option<Vec<BorderImageWidth>> = a.iter().zip(b).map(|(a, b)| match (a, b) {
                 (BorderImageWidth::Number(x), BorderImageWidth::Number(y)) => Some(BorderImageWidth::Number(x + y)),
@@ -3027,6 +3193,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
+        (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, 0.5).is_some(),
         _ => false,
     }
 }
