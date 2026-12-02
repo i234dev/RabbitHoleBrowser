@@ -316,6 +316,20 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
     if let Some(id) = state().borrow().modules.cache.get(&key) {
         return Ok(*id);
     }
+    // Content Security Policy before the request (by the type its URL
+    // suggests; the response's type is checked again below).
+    let guessed = match module_kind(&url, "") {
+        ModuleKind::JavaScript => "script-src-elem",
+        ModuleKind::Json => "connect-src",
+        ModuleKind::Css => "style-src-elem",
+    };
+    if url.scheme != "blob" && crate::csp::blocks(realm, guessed, &url, false, None) {
+        let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
+        if !realm.is_dynamic_module_load() {
+            host::log("error", &msg);
+        }
+        return Err(realm.throw_type_error(&msg));
+    }
     // Fetching and compiling a dependency is not script execution: the
     // time it takes (network, size of the graph) moves the running
     // script's deadline instead of eating its budget.
@@ -345,7 +359,7 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
             ModuleKind::Css => "style-src-elem",
         };
         let redirected = r.url.without_fragment() != url.without_fragment();
-        if crate::csp::blocks(realm, effective, &url, false, None) || (redirected && crate::csp::blocks(realm, effective, &r.url, true, None)) {
+        if (effective != guessed && crate::csp::blocks(realm, effective, &url, false, None)) || (redirected && crate::csp::blocks(realm, effective, &r.url, true, None)) {
             let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
             if !realm.is_dynamic_module_load() {
                 host::log("error", &msg);
@@ -435,7 +449,7 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
     let doc_url = with_env(|env| env.document_url());
     for spec in specs {
         let Ok(url) = resolve_from(&referrer, &spec) else { continue };
-        if !url.is_http() {
+        if !url.is_http() || crate::csp::would_block("script-src-elem", &url) {
             continue;
         }
         let key = url.to_string();
