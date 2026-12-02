@@ -891,13 +891,63 @@ fn connect_initial_blank_frame(realm: &mut Realm, frame: NodeId) {
 }
 
 /// Is `ty` a JavaScript MIME type essence (HTML "JavaScript MIME type")?
-pub(crate) fn is_js_mime(ty: &str) -> bool {
+pub fn is_js_mime(ty: &str) -> bool {
     matches!(
         ty,
         "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "application/x-ecmascript" | "application/x-javascript"
             | "text/javascript1.0" | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3" | "text/javascript1.4" | "text/javascript1.5"
             | "text/livescript" | "text/x-ecmascript" | "text/x-javascript"
     )
+}
+
+/// The kind of script a `<script>` element's `type` / `language`
+/// attributes select (HTML "prepare the script element", steps 7-10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScriptBlockType {
+    Classic,
+    Module,
+    ImportMap,
+    /// Any other type: the element is a data block and does not run.
+    Data,
+}
+
+/// Determine the script block's type from the raw `type` and `language`
+/// attribute values.
+pub fn script_block_type(ty: Option<&str>, lang: Option<&str>) -> ScriptBlockType {
+    // Like browsers, "module" and "importmap" must match the attribute's
+    // value exactly (ignoring case): `type="module "` is a data block.
+    if let Some(t) = ty {
+        if t.eq_ignore_ascii_case("module") {
+            return ScriptBlockType::Module;
+        }
+        if t.eq_ignore_ascii_case("importmap") {
+            return ScriptBlockType::ImportMap;
+        }
+    }
+    let owned;
+    let ty: &str = match (ty, lang) {
+        (Some(""), _) | (None, Some("")) | (None, None) => return ScriptBlockType::Classic,
+        // The type attribute's value with ASCII whitespace stripped; the
+        // language attribute's value is used as is.
+        (Some(t), _) => t.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')),
+        (None, Some(l)) => {
+            owned = format!("text/{l}");
+            &owned
+        }
+    };
+    if ty.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = ty.to_ascii_lowercase();
+        return script_block_type_lower(&lower);
+    }
+    script_block_type_lower(ty)
+}
+
+fn script_block_type_lower(ty: &str) -> ScriptBlockType {
+    if is_js_mime(ty) {
+        ScriptBlockType::Classic
+    } else {
+        ScriptBlockType::Data
+    }
 }
 
 /// Execute a `<script>` element (inline or external) now.
@@ -929,18 +979,15 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         return;
     }
     let (ty, src, inline, nomodule, check_svg_text) = with_doc(0, |doc| {
-        let ty = doc.attr(n.node, "type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
+        let ty = script_block_type(doc.attr(n.node, "type"), doc.attr(n.node, "language"));
         let src = doc.attr(n.node, "src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let svg = doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg);
         let inline = if svg { doc.child_text_content(n.node) } else { doc.text_content(n.node) };
         let check_svg_text = svg && !inline.is_empty() && !doc.matches_parsed_svg_script_text(n.node, &inline);
         (ty, src, inline, doc.attr(n.node, "nomodule").is_some(), check_svg_text)
     });
-    let is_module = ty == "module";
-    let is_js = ty.is_empty()
-        || is_module
-        || matches!(ty.as_str(), "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript");
-    if !is_js || nomodule {
+    let is_module = ty == ScriptBlockType::Module;
+    if !(is_module || ty == ScriptBlockType::Classic) || (nomodule && !is_module) {
         return;
     }
     let (source, url) = match src {
@@ -967,7 +1014,10 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             }
             let resp = with_env(|env| env.fetch(req));
             match resp {
-                Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string()),
+                Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string()),
+                Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
+                    (crate::modules::module_script_text(&r).unwrap_or_default(), url.to_string())
+                }
                 _ => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
@@ -1045,8 +1095,12 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     let any = !ready.is_empty();
     for (n, url, is_module, r) in ready {
         match r {
-            Ok(resp) if resp.status < 400 => {
-                let source = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
+            Ok(resp) if resp.status < 400 && (!is_module || crate::modules::module_script_text(&resp).is_some()) => {
+                let source = if is_module {
+                    crate::modules::module_script_text(&resp).unwrap_or_default()
+                } else {
+                    rabbithole_net::decode_text(&resp.body, resp.charset.as_deref())
+                };
                 let prev = state().borrow().current_script;
                 state().borrow_mut().current_script = current_script_for(n, is_module);
                 let dbg = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();

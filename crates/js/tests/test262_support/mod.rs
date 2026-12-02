@@ -492,9 +492,15 @@ fn resolve_specifier(referrer: &str, specifier: &str) -> PathBuf {
 
 fn install_loader(realm: &mut Realm) {
     let cache: Rc<RefCell<HashMap<PathBuf, ModuleId>>> = Rc::new(RefCell::new(HashMap::new()));
-    realm.set_module_loader(Box::new(move |realm: &mut Realm, referrer: &str, specifier: &str| {
+    realm.set_module_loader(Box::new(move |realm: &mut Realm, referrer: &str, request: &str| {
+        let (specifier, ty) = rabbithole_js::modules::split_module_request(request);
         let path = if referrer.is_empty() { PathBuf::from(specifier) } else { resolve_specifier(referrer, specifier) };
-        if let Some(id) = cache.borrow().get(&path) {
+        // Module map key: (path, type).
+        let key = match ty {
+            Some(t) => PathBuf::from(format!("{}\u{0}{t}", path.display())),
+            None => path.clone(),
+        };
+        if let Some(id) = cache.borrow().get(&key) {
             return Ok(*id);
         }
         let src = match std::fs::read_to_string(&path) {
@@ -502,7 +508,10 @@ fn install_loader(realm: &mut Realm) {
             Err(e) => return Err(realm.new_error("TypeError", &format!("cannot load module {}: {e}", path.display()))),
         };
         let url = path.to_string_lossy().to_string();
-        let id = if url.ends_with(".json") {
+        let id = if ty == Some("text") {
+            let s = realm.new_string(&src);
+            realm.create_synthetic_module(&url, vec![("default".to_string(), s)])
+        } else if ty == Some("json") || url.ends_with(".json") {
             let json = realm.get(Value::Object(realm.global()), PropertyKey::str("JSON"))?;
             let parse = realm.get(json.clone(), PropertyKey::str("parse"))?;
             let s = realm.new_string(&src);
@@ -511,7 +520,7 @@ fn install_loader(realm: &mut Realm) {
         } else {
             realm.compile_module(&src, &url)?
         };
-        cache.borrow_mut().insert(path, id);
+        cache.borrow_mut().insert(key, id);
         Ok(id)
     }));
 }
