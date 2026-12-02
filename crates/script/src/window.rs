@@ -29,6 +29,14 @@ pub(crate) fn request_referrer_policy() -> rabbithole_net::ReferrerPolicy {
 /// referrer is the client's current URL, which can exceed the 4 KB limit
 /// only after such a change).
 pub(crate) fn referrer_source(document_url: Url) -> Url {
+    // An about:srcdoc document's requests are referred by its creator;
+    // its fallback base URL is the parent document's base URL.
+    if document_url.scheme == "about" && document_url.path == "srcdoc" {
+        let base = with_env(|env| env.base_url());
+        if base.is_http() {
+            return base;
+        }
+    }
     let moved = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.location_override.clone()));
     moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| u.origin() == document_url.origin()).unwrap_or(document_url)
 }

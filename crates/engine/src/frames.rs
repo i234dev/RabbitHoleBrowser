@@ -1261,7 +1261,7 @@ impl Engine {
 
         // Sizes from layout; start loads.
         let base_loader = {
-            let mut l = self.loader.bound_to(page);
+            let mut l = self.loader.bound_to_frames_of(page);
             l.defer_scripts = false;
             l.xml_documents = true;
             l
