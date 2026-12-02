@@ -18,7 +18,7 @@ It can be used three ways:
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Capture details](docs/wikipedia.capture.json)
 
-## Status (v0.2.58)
+## Status (v0.2.59)
 
 [Download RabbitHole 0.2.58 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.58).
 
@@ -34,6 +34,27 @@ Apple silicon. `--jit=off` or `RABBITHOLE_JIT=off` selects the interpreter.
 In a paired Speedometer 3.1 run on x86-64 on 17 November 2026, the JIT was
 faster in 10 of 10 blocks, with a median of 1.020×.
 [Measurement](docs/benchmarks/speedometer-2026-11-17-jit-default.md) · [JIT design](docs/jit-design.md)
+
+Version 0.2.59 validates and simplifies CSS math functions, adds `calc-size()`,
+`calc-mix()` and inline `if()`, implements the CSS Typed OM and registered
+custom properties, and computes flow-relative (logical) properties. Module
+imports honour Content Security Policy nonces and referrer policies, and JSON,
+CSS and text modules use their own request destinations. Canvas gains color
+spaces, image shadows, text ink extents and origin-clean tracking; forms,
+labels, `<track>` text tracks, `srcset` and script error reporting follow the
+specification more closely. `focus()` checks only the element's own rendering,
+autofocus is left to the top-level document, and removed frames count towards
+the collector's memory budget.
+WPT's network areas are now also measured with the checkout's own wptserve:
+`referrer-policy` 8,391 / 8,815, `fetch` 6,375 / 8,595 and
+`content-security-policy` 2,293 / 4,331; `css/css-values` passes 9,022 of
+10,366 and CSS reftests 17,193 of 19,627. These are targeted checks, not a new
+full WPT run.
+[Compatibility checks](docs/benchmarks/compatibility-2026-12-02-v0.2.59.md) · [wptserve record](docs/benchmarks/wpt-wptserve-2026-12-02.md)
+
+On 2 December, full Speedometer 3.1 on the MacBook Air M5 measured 0.2.59
+against 0.2.58 at a median pair ratio of 0.9990× (5 of 10 pairs faster).
+[Measurement](docs/benchmarks/speedometer-2026-12-02-v0.2.59.md)
 
 Version 0.2.58 runs same-origin frames in one shared scripting agent, so their
 windows, documents and nodes are directly accessible to each other. Custom

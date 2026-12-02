@@ -24,8 +24,9 @@ changing the page or its generator.
 The build uses Rust's standard library and embeds only the resulting table,
 not the complete baseline files. It requires no Python or network requests.
 
-The Dell and Mac M5 Speedometer rows use the [0.2.58 measurements](../../docs/benchmarks/speedometer-2026-12-01-v0.2.58.md)
-of engine `e3eb5a79` against 0.2.57; both platforms record two runs. The
+The Mac M5 Speedometer row uses the [0.2.59 measurement](../../docs/benchmarks/speedometer-2026-12-02-v0.2.59.md)
+of `4c1251e1` against 0.2.58. The Dell row uses the [0.2.58 measurements](../../docs/benchmarks/speedometer-2026-12-01-v0.2.58.md)
+of engine `e3eb5a79` against 0.2.57, which record two runs. The
 selector cache row uses the [0.2.57 measurements](../../docs/benchmarks/speedometer-2026-11-30-v0.2.57.md).
 The [0.2.56 full-corpus comparison](../../docs/benchmarks/speedometer-2026-11-29-v0.2.56.md)
 on source `792259a7` remains a historical record. The [0.1.28 record](../../docs/benchmarks/speedometer-2026-11-18-v0.1.28.md)
