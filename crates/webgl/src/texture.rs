@@ -807,7 +807,7 @@ impl Context {
 
     /// Filtered lookup for a sampler of `dim` on `unit`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4] {
+    pub(super) fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>, grad: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
         let black = [0, 0, 0, 1f32.to_bits()];
         let id = self.unit_texture(unit as usize, dim_slot(dim));
         let Some(t) = self.textures.get(&id) else { return black };
@@ -821,8 +821,17 @@ impl Context {
             return black;
         }
         let (face, uv) = if dim == SamplerDim::Cube { cube_face(coord) } else { (0, coord) };
-        // Without screen-space derivatives the implicit level of detail is the bias.
-        let lambda = (lod.unwrap_or(0.0) + bias).clamp(t.min_lod, t.max_lod);
+        // Level of detail: explicit, or log2 of the larger screen-space footprint (GLES 3.0 §3.8.10.1).
+        let implicit = match (lod, grad, t.level(face, t.base_level)) {
+            (None, Some((dx, dy)), Some(b)) => {
+                let size = [b.w as f32, b.h as f32, if dim == SamplerDim::D3 { b.d as f32 } else { 0.0 }];
+                let len = |d: [f32; 3]| (0..3).map(|i| (d[i] * size[i]).powi(2)).sum::<f32>().sqrt();
+                let rho = len(dx).max(len(dy));
+                if rho > 0.0 && rho.is_finite() { rho.log2() } else { 0.0 }
+            }
+            _ => 0.0,
+        };
+        let lambda = (lod.unwrap_or(implicit) + bias).clamp(t.min_lod, t.max_lod);
         let base = t.base_level;
         let max = t.effective_max_level();
         let mipmapped = !matches!(t.min, gl::NEAREST | gl::LINEAR);
