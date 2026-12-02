@@ -199,7 +199,7 @@ fn indexed_query(doc: &mut Document, root: NodeId, list: &[Selector], first_only
         let c = s.compounds.last()?;
         let candidates = if let Some(id) = &c.id {
             doc.attr_candidates("id", id)?
-        } else if let Some(a) = c.attrs.iter().find(|a| a.op == AttrOp::Equals && !a.case_insensitive) {
+        } else if let Some(a) = c.attrs.iter().find(|a| a.op == AttrOp::Equals && !a.case_insensitive && !a.html_case_insensitive) {
             doc.attr_candidates(&a.name, &a.value)?
         } else if let Some(class) = c.classes.first() {
             doc.class_candidates(class)?
