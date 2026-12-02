@@ -958,6 +958,11 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 schedule_script_events(realm);
                 return;
             };
+            if crate::csp::blocks_script_element(realm, n, &url, sync, false) {
+                state().borrow_mut().pending_script_events.push((n, "error"));
+                schedule_script_events(realm);
+                return;
+            }
             let (referer, document_policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
             let referer = crate::window::referrer_source(referer);
             let policy = with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse)).unwrap_or(document_policy);
@@ -970,7 +975,9 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             }
             let resp = with_env(|env| env.fetch(req));
             match resp {
-                Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string()),
+                Ok(r) if r.status < 400 && !(r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, sync, true)) => {
+                    (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string())
+                }
                 _ => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
@@ -995,6 +1002,9 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             } else {
                 inline
             };
+            if crate::csp::blocks_inline_script(realm, n, &inline, sync) {
+                return;
+            }
             (inline, url)
         }
     };
@@ -1047,8 +1057,12 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     };
     let any = !ready.is_empty();
     for (n, url, is_module, r) in ready {
+        let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| {
+            resp.url.without_fragment().to_string() != url.split('#').next().unwrap_or(&url)
+                && crate::csp::blocks_script_element(realm, n, &resp.url, false, true)
+        };
         match r {
-            Ok(resp) if resp.status < 400 => {
+            Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) => {
                 let source = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
                 let prev = state().borrow().current_script;
                 state().borrow_mut().current_script = current_script_for(n, is_module);

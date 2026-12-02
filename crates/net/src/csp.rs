@@ -1,0 +1,387 @@
+//! Content Security Policy (CSP Level 3), the URL-checking part: parsing
+//! serialized policies from `Content-Security-Policy` headers and `<meta>`
+//! elements, directive fallback lists, and matching a request URL against
+//! a source list (`*`, schemes, hosts with wildcards, ports and paths,
+//! `'self'`, `'none'`).
+
+use crate::url::{percent_decode, Url};
+
+/// One policy of a CSP list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Policy {
+    /// Directive names (ASCII lowercase) and their values, first one wins.
+    pub directives: Vec<(String, Vec<String>)>,
+    /// The policy as delivered (for `originalPolicy`).
+    pub serialized: String,
+    /// `Content-Security-Policy-Report-Only`: violations are reported only.
+    pub report_only: bool,
+    /// URL of the protected resource (its origin is `'self'`).
+    self_url: Url,
+}
+
+/// A request blocked (or reported) by a policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Violation {
+    pub effective_directive: String,
+    pub violated_directive: String,
+    pub original_policy: String,
+    pub report_only: bool,
+}
+
+/// Parse a serialized CSP list (a header value; policies separated by
+/// commas). Policies without directives are dropped.
+pub fn parse_header(value: &str, self_url: &Url, report_only: bool) -> Vec<Policy> {
+    value.split(',').filter_map(|p| parse_policy(p, self_url, report_only)).collect()
+}
+
+fn is_ascii_ws(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\u{c}' | '\r' | ' ')
+}
+
+/// CSP3 §2.2.1, parse a serialized CSP.
+pub fn parse_policy(text: &str, self_url: &Url, report_only: bool) -> Option<Policy> {
+    let mut directives: Vec<(String, Vec<String>)> = Vec::new();
+    for token in text.split(';') {
+        let token = token.trim_matches(is_ascii_ws);
+        if token.is_empty() {
+            continue;
+        }
+        let (name, rest) = token.split_once(is_ascii_ws).unwrap_or((token, ""));
+        let name = name.to_ascii_lowercase();
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            continue;
+        }
+        if directives.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        // Values are runs of visible ASCII separated by ASCII whitespace;
+        // a directive with anything else is ignored.
+        if rest.chars().any(|c| !(is_ascii_ws(c) || ('\u{21}'..='\u{7e}').contains(&c))) {
+            continue;
+        }
+        let values = rest.split(is_ascii_ws).filter(|v| !v.is_empty()).map(str::to_string).collect();
+        directives.push((name, values));
+    }
+    if directives.is_empty() {
+        return None;
+    }
+    Some(Policy { directives, serialized: text.trim_matches(is_ascii_ws).to_string(), report_only, self_url: self_url.clone() })
+}
+
+/// The directives consulted for `effective`, most specific first (CSP3
+/// §6.8.3, directive fallback list).
+pub fn fallback_list(effective: &str) -> &'static [&'static str] {
+    match effective {
+        "script-src-elem" => &["script-src-elem", "script-src", "default-src"],
+        "script-src-attr" => &["script-src-attr", "script-src", "default-src"],
+        "style-src-elem" => &["style-src-elem", "style-src", "default-src"],
+        "style-src-attr" => &["style-src-attr", "style-src", "default-src"],
+        "worker-src" => &["worker-src", "child-src", "script-src", "default-src"],
+        "connect-src" => &["connect-src", "default-src"],
+        "manifest-src" => &["manifest-src", "default-src"],
+        "object-src" => &["object-src", "default-src"],
+        "frame-src" => &["frame-src", "child-src", "default-src"],
+        "media-src" => &["media-src", "default-src"],
+        "font-src" => &["font-src", "default-src"],
+        "img-src" => &["img-src", "default-src"],
+        _ => &[],
+    }
+}
+
+impl Policy {
+    pub fn directive(&self, name: &str) -> Option<&[String]> {
+        self.directives.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_slice())
+    }
+
+    /// Check a request for `url` whose effective directive is `effective`;
+    /// `redirected` skips path matching (CSP3 §6.7.2.5).
+    pub fn check_url(&self, effective: &str, url: &Url, redirected: bool) -> Option<Violation> {
+        for name in fallback_list(effective) {
+            if let Some(list) = self.directive(name) {
+                if matches_source_list(url, list, &self.self_url, redirected) {
+                    return None;
+                }
+                // 'strict-dynamic' trusts script-loaded scripts and workers
+                // instead of URL allowlists.
+                if name.starts_with("script-src") && effective != "script-src-attr" && list.iter().any(|e| e.eq_ignore_ascii_case("'strict-dynamic'")) {
+                    return None;
+                }
+                return Some(Violation {
+                    effective_directive: effective.to_string(),
+                    violated_directive: name.to_string(),
+                    original_policy: self.serialized.clone(),
+                    report_only: self.report_only,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Check `url` against every policy: all violations, enforced or not.
+pub fn check_url(policies: &[Policy], effective: &str, url: &Url, redirected: bool) -> Vec<Violation> {
+    policies.iter().filter_map(|p| p.check_url(effective, url, redirected)).collect()
+}
+
+/// Check an external `<script>` element's request (CSP3 §6.7.1.1, the
+/// script-src pre-request check): a matching nonce allows it, so do
+/// integrity hashes listed as hash sources; with `'strict-dynamic'`, only
+/// scripts not inserted by the parser are allowed; otherwise the URL must
+/// match the source list.
+pub fn check_script_element(policies: &[Policy], url: &Url, nonce: Option<&str>, integrity: Option<&str>, parser_inserted: bool, redirected: bool) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for p in policies {
+        let Some((name, list)) = fallback_list("script-src-elem").iter().find_map(|n| p.directive(n).map(|l| (*n, l))) else { continue };
+        if nonce.is_some_and(|n| !n.is_empty() && list.iter().any(|e| e.len() > 8 && e.to_ascii_lowercase().starts_with("'nonce-") && e.ends_with('\'') && &e[7..e.len() - 1] == n)) {
+            continue;
+        }
+        let integrity_items: Vec<&str> = integrity.map(|i| i.split_ascii_whitespace().collect()).unwrap_or_default();
+        if !integrity_items.is_empty() && integrity_items.iter().all(|item| {
+            let item = item.split('?').next().unwrap_or(item);
+            list.iter().any(|e| e.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')).is_some_and(|h| h.eq_ignore_ascii_case(item) || h == item))
+        }) {
+            continue;
+        }
+        if list.iter().any(|e| e.eq_ignore_ascii_case("'strict-dynamic'")) {
+            if !parser_inserted {
+                continue;
+            }
+        } else if matches_source_list(url, list, &p.self_url, redirected) {
+            continue;
+        }
+        out.push(Violation { effective_directive: "script-src-elem".to_string(), violated_directive: name.to_string(), original_policy: p.serialized.clone(), report_only: p.report_only });
+    }
+    out
+}
+
+/// Check inline content (a `<script>` or `<style>` element's text) for
+/// `effective` (`script-src-elem`, `style-src-elem`): allowed by a
+/// matching `'nonce-…'`, a matching hash source (`hash` returns the
+/// base64 digest of the content for "sha256", "sha384" or "sha512"), or
+/// `'unsafe-inline'` when the list has no nonce or hash sources (and, for
+/// scripts, no `'strict-dynamic'`). CSP3 §6.7.3.3.
+pub fn check_inline(policies: &[Policy], effective: &str, nonce: Option<&str>, hash: &dyn Fn(&str) -> Option<String>) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for p in policies {
+        let Some((name, list)) = fallback_list(effective).iter().find_map(|n| p.directive(n).map(|l| (*n, l))) else { continue };
+        if inline_allowed(list, effective.starts_with("script"), nonce, hash) {
+            continue;
+        }
+        out.push(Violation { effective_directive: effective.to_string(), violated_directive: name.to_string(), original_policy: p.serialized.clone(), report_only: p.report_only });
+    }
+    out
+}
+
+fn inline_allowed(list: &[String], script: bool, nonce: Option<&str>, hash: &dyn Fn(&str) -> Option<String>) -> bool {
+    let mut has_nonce_or_hash = false;
+    let mut unsafe_inline = false;
+    let mut strict_dynamic = false;
+    for expr in list {
+        let lower = expr.to_ascii_lowercase();
+        if lower == "'unsafe-inline'" {
+            unsafe_inline = true;
+        } else if lower == "'strict-dynamic'" {
+            strict_dynamic = true;
+        } else if let Some(value) = expr.strip_suffix('\'').and_then(|e| e.get(7..).filter(|_| lower.starts_with("'nonce-"))) {
+            has_nonce_or_hash = true;
+            if nonce.is_some_and(|n| !n.is_empty() && n == value) {
+                return true;
+            }
+        } else if let Some((alg, value)) = expr.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')).and_then(|e| e.split_once('-')) {
+            let alg = alg.to_ascii_lowercase();
+            if matches!(alg.as_str(), "sha256" | "sha384" | "sha512") {
+                has_nonce_or_hash = true;
+                // base64url and base64 encodings are equivalent.
+                let value = value.replace('-', "+").replace('_', "/");
+                if hash(&alg).is_some_and(|actual| actual.trim_end_matches('=') == value.trim_end_matches('=')) {
+                    return true;
+                }
+            }
+        }
+    }
+    unsafe_inline && !has_nonce_or_hash && !(script && strict_dynamic)
+}
+
+/// CSP3 §6.7.2.5, does url match source list in origin.
+pub fn matches_source_list(url: &Url, list: &[String], self_url: &Url, redirected: bool) -> bool {
+    if list.len() == 1 && list[0].eq_ignore_ascii_case("'none'") {
+        return false;
+    }
+    list.iter().any(|expr| matches_expression(url, expr, self_url, redirected))
+}
+
+/// CSP3 §6.7.2.7, scheme-part match.
+fn scheme_part_match(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    a == b || (a == "http" && b == "https") || (a == "ws" && matches!(b.as_str(), "wss" | "http" | "https")) || (a == "wss" && b == "https")
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn effective_port(url: &Url) -> Option<u16> {
+    url.port.or_else(|| default_port(&url.scheme))
+}
+
+fn matches_expression(url: &Url, expr: &str, self_url: &Url, redirected: bool) -> bool {
+    if expr == "*" {
+        return matches!(url.scheme.as_str(), "http" | "https" | "ws" | "wss") || url.scheme == self_url.scheme;
+    }
+    if expr.eq_ignore_ascii_case("'self'") {
+        if url.origin() != "null" && url.origin() == self_url.origin() {
+            return true;
+        }
+        let same_host = !url.host.is_empty() && url.host.eq_ignore_ascii_case(&self_url.host);
+        let ports = url.port == self_url.port || (effective_port(url) == default_port(&url.scheme) && effective_port(self_url) == default_port(&self_url.scheme));
+        return same_host && ports && (matches!(url.scheme.as_str(), "https" | "wss") || (self_url.scheme == "http" && matches!(url.scheme.as_str(), "http" | "ws")));
+    }
+    if expr.starts_with('\'') {
+        return false;
+    }
+    // scheme-source: `https:`.
+    if let Some(scheme) = expr.strip_suffix(':') {
+        if is_scheme(scheme) {
+            return scheme_part_match(scheme, &url.scheme);
+        }
+    }
+    // host-source: [scheme://]host[:port][path]
+    let (scheme, rest) = match expr.split_once("://") {
+        Some((s, r)) if is_scheme(s) => (Some(s), r),
+        Some(_) => return false,
+        None => (None, expr),
+    };
+    match scheme {
+        Some(s) if !scheme_part_match(s, &url.scheme) => return false,
+        None if !scheme_part_match(&self_url.scheme, &url.scheme) => return false,
+        _ => {}
+    }
+    if url.host.is_empty() {
+        return false;
+    }
+    let path_start = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(path_start);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => (h, Some(p)),
+        _ => (authority, None),
+    };
+    if !host_part_match(host, &url.host) {
+        return false;
+    }
+    if !port_part_match(port, url) {
+        return false;
+    }
+    if redirected || path.is_empty() {
+        return true;
+    }
+    path_part_match(path, &url.path)
+}
+
+fn is_scheme(s: &str) -> bool {
+    let mut b = s.bytes();
+    b.next().is_some_and(|c| c.is_ascii_alphabetic()) && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+}
+
+fn host_part_match(pattern: &str, host: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
+    let pattern = pattern.strip_suffix('.').unwrap_or(&pattern);
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix('*') {
+        return suffix.starts_with('.') && host.ends_with(suffix) && host.len() > suffix.len();
+    }
+    pattern == host
+}
+
+fn port_part_match(pattern: Option<&str>, url: &Url) -> bool {
+    match pattern {
+        None => url.port.is_none() || url.port == default_port(&url.scheme),
+        Some("*") => true,
+        Some(p) => match p.parse::<u16>() {
+            Ok(p) => effective_port(url) == Some(p) || (p == 80 && url.scheme == "https" && effective_port(url) == Some(443)),
+            Err(_) => false,
+        },
+    }
+}
+
+fn path_part_match(pattern: &str, path: &str) -> bool {
+    let pattern = percent_decode(pattern);
+    let path = percent_decode(if path.is_empty() { "/" } else { path });
+    if pattern.ends_with('/') {
+        path.starts_with(&pattern)
+    } else {
+        path == pattern
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u(s: &str) -> Url {
+        Url::parse_absolute(s).unwrap()
+    }
+
+    #[test]
+    fn source_lists_and_fallbacks() {
+        let me = u("http://example.test:8000/page");
+        let p = &parse_header("script-src 'self' https://cdn.test/js/ *.static.test:*; img-src 'none'", &me, false);
+        assert_eq!(p.len(), 1);
+        let ok = |effective: &str, url: &str| check_url(p, effective, &u(url), false).is_empty();
+        assert!(ok("script-src-elem", "http://example.test:8000/a.js"));
+        assert!(!ok("script-src-elem", "http://www.example.test:8000/a.js"));
+        assert!(ok("script-src-elem", "https://cdn.test/js/x.js"));
+        assert!(!ok("script-src-elem", "https://cdn.test/other.js"));
+        assert!(ok("script-src-elem", "http://a.static.test:81/x.js") && !ok("script-src-elem", "http://static.test/x.js"));
+        // Worker requests fall back to script-src; img-src 'none'.
+        assert!(ok("worker-src", "https://cdn.test/js/w.js"));
+        assert!(!ok("img-src", "http://example.test:8000/i.png"));
+        let v = check_url(p, "worker-src", &u("http://evil.test/w.js"), false);
+        assert_eq!((v[0].violated_directive.as_str(), v[0].effective_directive.as_str()), ("script-src", "worker-src"));
+        // Every policy of a list applies.
+        let two = parse_header("script-src *, default-src data:", &me, false);
+        assert_eq!(two.len(), 2);
+        assert_eq!(check_url(&two, "script-src-elem", &u("https://cdn.test/a.js"), false).len(), 1);
+        // Paths are ignored after a redirect.
+        assert!(p[0].check_url("script-src-elem", &u("https://cdn.test/other.js"), true).is_none());
+        // '*' does not cover data:, scheme sources do; 'self' upgrades.
+        let p = parse_header("connect-src *; img-src data: 'self'", &me, false);
+        assert!(check_url(&p, "connect-src", &u("https://any.test/"), false).is_empty());
+        assert!(!check_url(&p, "connect-src", &u("data:,x"), false).is_empty());
+        assert!(check_url(&p, "img-src", &u("data:,x"), false).is_empty());
+        let plain = u("http://example.test/");
+        let p = parse_header("img-src 'self'", &plain, false);
+        assert!(check_url(&p, "img-src", &u("https://example.test/i.png"), false).is_empty());
+        assert!(parse_header(" ; ,", &me, false).is_empty());
+        // Inline content: nonces, hashes and 'unsafe-inline'.
+        let none = |_: &str| None;
+        let p = parse_header("script-src 'self' 'nonce-abc' 'sha256-AbC-_'; style-src 'unsafe-inline'", &me, false);
+        assert!(check_inline(&p, "script-src-elem", Some("abc"), &none).is_empty());
+        assert_eq!(check_inline(&p, "script-src-elem", Some("abd"), &none).len(), 1);
+        assert!(check_inline(&p, "script-src-elem", None, &|alg| (alg == "sha256").then(|| "AbC+/".to_string())).is_empty());
+        assert!(check_inline(&p, "style-src-elem", None, &none).is_empty());
+        let p = parse_header("script-src 'unsafe-inline' 'nonce-x'", &me, false);
+        assert_eq!(check_inline(&p, "script-src-elem", None, &none).len(), 1);
+        assert!(check_inline(&parse_header("img-src 'none'", &me, false), "script-src-elem", None, &none).is_empty());
+        // Script elements: nonces, integrity hashes and 'strict-dynamic'.
+        let p = parse_header("script-src 'nonce-n' 'sha256-abc' 'strict-dynamic'", &me, false);
+        let far = u("https://far.test/a.js");
+        assert!(check_script_element(&p, &far, Some("n"), None, true, false).is_empty());
+        assert!(check_script_element(&p, &far, None, Some("sha256-abc"), true, false).is_empty());
+        assert_eq!(check_script_element(&p, &far, None, None, true, false).len(), 1);
+        assert!(check_script_element(&p, &far, None, None, false, false).is_empty());
+        let p = parse_header("script-src 'self'", &me, false);
+        assert_eq!(check_script_element(&p, &far, Some("n"), None, false, false).len(), 1);
+    }
+}
