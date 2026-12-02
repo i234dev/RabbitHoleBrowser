@@ -2204,6 +2204,18 @@ fn inherit_fragment(url: &mut Url, requested: &Url) {
     }
 }
 
+/// Parse `href` against `base` with `doc`'s character encoding for the
+/// query (HTML "encoding-parse a URL").
+pub(crate) fn encoding_join(doc: &Document, base: &Url, href: &str) -> Option<Url> {
+    if doc.character_set.eq_ignore_ascii_case("utf-8") {
+        return base.join(href);
+    }
+    match rabbithole_net::encoding::Encoding::for_label(&doc.character_set) {
+        Some(enc) => rabbithole_net::url::parse_with_encoding(href, Some(base), enc),
+        None => base.join(href),
+    }
+}
+
 fn empty_layout() -> LayoutTree {
     LayoutTree::empty()
 }
@@ -3030,13 +3042,14 @@ impl Page {
         self.resolve(href)
     }
 
-    /// Resolve a reference against the page's base URL.
+    /// Resolve a reference against the page's base URL ("encoding-parse a
+    /// URL": the query is encoded with the document's encoding).
     pub fn resolve(&self, href: &str) -> Option<Url> {
         let href = href.trim();
         if href.starts_with("javascript:") {
             return None;
         }
-        self.base_url.join(href)
+        encoding_join(&self.doc, &self.base_url, href)
     }
 
     /// Vertical scroll position for navigating to `fragment` (HTML "scroll
