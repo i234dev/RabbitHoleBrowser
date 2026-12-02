@@ -641,6 +641,14 @@
       if (dw < 0) { dx += dw; dw = -dw; }
       if (dh < 0) { dy += dh; dh = -dh; }
       if (!sw || !sh || !dw || !dh || !ok(sx, sy, sw, sh, dx, dy, dw, dh)) return;
+      // The source rectangle is clipped to the image, and the destination
+      // rectangle with it in proportion.
+      const fx = dw / sw, fy = dh / sh;
+      if (sx < 0) { dx -= sx * fx; dw += sx * fx; sw += sx; sx = 0; }
+      if (sy < 0) { dy -= sy * fy; dh += sy * fy; sh += sy; sy = 0; }
+      if (sx + sw > src.width) { const over = sx + sw - src.width; sw -= over; dw -= over * fx; }
+      if (sy + sh > src.height) { const over = sy + sh - src.height; sh -= over; dh -= over * fy; }
+      if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return;
       const st = this[S].state, sf = surf(this);
       if (!sourceOriginClean(image)) sf.originClean = false;
       const srcData = convertPixels(src.data, sourceSpace(image), surfaceSpace(sf));
