@@ -1200,6 +1200,9 @@
       c[S].serial = ++cueSerial;
       this[S].cues.push(c);
       sortCues(this[S].cues);
+      // During playback the new cue takes part at once.
+      const media = this[S].element ? this[S].element.parentNode : this[S].media;
+      if (media && watchedMedia.has(media) && !media.paused) timeMarchesOn(media, false);
     }
     removeCue(c) {
       if (!(c instanceof TextTrackCue)) throw new TypeError("Failed to execute 'removeCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
@@ -1547,12 +1550,61 @@
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scanTracks); else queueMicrotask(scanTracks);
   }
+  // "Time marches on": update the active cues of a media element's
+  // showing and hidden text tracks for its current playback position,
+  // firing enter / exit at cues (missed cues included, in time order) and
+  // cuechange at tracks and their <track> elements.
+  const lastTimes = new WeakMap();
+  const watchedMedia = new WeakSet();
+  function watchMedia(media) {
+    if (!media || watchedMedia.has(media)) return;
+    watchedMedia.add(media);
+    const run = () => timeMarchesOn(media, false);
+    for (const type of ['timeupdate', 'playing', 'pause', 'ended']) media.addEventListener(type, run);
+    media.addEventListener('seeked', () => timeMarchesOn(media, true));
+  }
+  function timeMarchesOn(media, seeked) {
+    const now = media.currentTime;
+    const last = lastTimes.has(media) ? lastTimes.get(media) : 0;
+    lastTimes.set(media, now);
+    const forward = !seeked && now >= last;
+    const events = [];
+    for (const track of Array.from(media.textTracks)) {
+      const st = track[S];
+      if (!st || st.mode === 'disabled') continue;
+      const active = st.cues.filter((c) => c[S].start <= now && now < c[S].end);
+      const entered = active.filter((c) => !st.active.includes(c));
+      const exited = st.active.filter((c) => !active.includes(c));
+      // Cues that started and ended between the two positions.
+      const missed = forward ? st.cues.filter((c) => !active.includes(c) && !st.active.includes(c) && c[S].start >= last && c[S].end <= now && c[S].start < now) : [];
+      if (!entered.length && !exited.length && !missed.length) continue;
+      for (const c of missed) { events.push([c[S].start, 'enter', c, track]); events.push([c[S].end, 'exit', c, track]); }
+      for (const c of entered) events.push([c[S].start, 'enter', c, track]);
+      for (const c of exited) events.push([c[S].end, 'exit', c, track]);
+      st.active.length = 0;
+      st.active.push(...active);
+      sortCues(st.active);
+      if (!media.paused && (exited.some((c) => c[S].pause) || missed.some((c) => c[S].pause))) media.pause();
+    }
+    if (!events.length) return;
+    events.sort((a, b) => a[0] - b[0] || (a[1] === 'exit' ? -1 : 1) - (b[1] === 'exit' ? -1 : 1));
+    setTimeout(() => {
+      const changed = new Set();
+      for (const [, type, cue, track] of events) { cue.dispatchEvent(new Event(type)); changed.add(track); }
+      for (const track of changed) {
+        track.dispatchEvent(new Event('cuechange'));
+        const el = track[S].element;
+        if (el) el.dispatchEvent(new Event('cuechange'));
+      }
+    }, 0);
+  }
   N.trackMutation = function (el, what) {
     const ts = trackState(el);
     if (what === 'trackinserted') {
       const media = el.parentNode;
       if (!isMedia(media)) return;
       ts.media = media;
+      watchMedia(media);
       fireTrackEvent(media, 'addtrack', ts.track);
       queueTrackSelection(media);
       if (ts.track[S].mode !== 'disabled') startTrackLoad(el, false);
@@ -1644,6 +1696,7 @@
       if (!TRACK_KINDS.includes(kind)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`);
       const t = newTextTrack(kind, String(label), String(language), null);
       t[S].media = this;
+      watchMedia(this);
       const m = ms(this);
       (m.addedText || (m.addedText = [])).push(t);
       m.text[S].push(t);
