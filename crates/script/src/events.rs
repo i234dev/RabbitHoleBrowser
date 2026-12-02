@@ -2543,7 +2543,12 @@ pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitt
     }
     let document = with_doc(form.doc, |doc| doc.is_connected(form.node).then(|| doc.weak_identity()));
     let Some(document) = document else { return };
-    let entries = if any_listener_on_path(realm, TargetKey::Node(form), "formdata")
+    // Files chosen by script (input.files = ...) are only known here: the
+    // script side builds the entry list for those forms too.
+    let chosen: Vec<NodeId> = state().borrow().file_input_values.keys().filter(|n| n.doc == form.doc).map(|n| n.node).collect();
+    let script_files = !chosen.is_empty() && with_doc(form.doc, |doc| doc.form_controls(form.node).any(|c| chosen.contains(&c)));
+    let entries = if script_files
+        || any_listener_on_path(realm, TargetKey::Node(form), "formdata")
         || crate::fetch::has_custom_form_entries(realm, form)
     {
         let Ok(entries) = crate::fetch::submission_entries(realm, form, submitter) else { return };

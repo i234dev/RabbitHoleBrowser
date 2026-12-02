@@ -265,7 +265,14 @@ pub(crate) fn submit_request_with_entries(
         .unwrap_or(Encoding::UTF_8)
         .output_encoding();
     let urlencode = |s: &str| percent_encode_after_encoding(enc, s, |b| in_set(EncodeSet::FormUrlencoded, b), true);
-    // Outside multipart/form-data, files are submitted as their names.
+    // Outside multipart/form-data, newlines in names and values are
+    // normalized to CRLF and files are submitted as their names.
+    let (fields, file_parts) = if enctype != "multipart/form-data" {
+        let fields: Vec<(String, String)> = fields.into_iter().map(|(k, v)| (form_line_endings(&k), form_line_endings(&v))).collect();
+        (fields, file_parts)
+    } else {
+        (fields, file_parts)
+    };
     let (fields, file_parts) = if enctype != "multipart/form-data" && !file_parts.is_empty() {
         let mut fields = fields;
         fields.extend(file_parts.iter().map(|(name, filename, _, _)| (name.clone(), filename.clone())));
