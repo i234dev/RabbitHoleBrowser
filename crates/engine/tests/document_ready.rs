@@ -108,3 +108,25 @@ fn document_autofocus_applies_to_dynamic_insertion_once_per_page() {
     let active = engine.eval_in_page(&mut page, "document.getElementById('modal').showModal(); document.activeElement.id");
     assert_eq!(active, "'inner'");
 }
+
+#[test]
+fn nested_documents_do_not_collect_autofocus_candidates() {
+    // Only the top-level document runs the autofocus steps. A frame whose
+    // document has an autofocus control must not keep queueing candidates
+    // (and walking each inserted subtree for them) for as long as it lives.
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(
+        "<!doctype html><iframe srcdoc=\"<input autofocus><div id=list></div><script>for (let i = 0; i < 3; i++) list.insertAdjacentHTML('beforeend', '<p><input autofocus></p>')</script>\"></iframe>",
+        Url::parse("https://example.test/").unwrap(), VIEW,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while page.frames.children.first().and_then(|f| f.page.as_ref()).is_none() && std::time::Instant::now() < deadline {
+        engine.tick(&mut page);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let child = page.frames.children.first().and_then(|f| f.page.as_ref()).expect("srcdoc child");
+    let inputs = child.doc.descendants(rabbithole_engine::dom::Document::ROOT).filter(|&n| child.doc.tag(n) == Some("input")).count();
+    assert_eq!(inputs, 4, "the frame's script ran");
+    assert!(!child.doc.has_autofocus_candidates());
+    assert!(page.state.focused.is_none());
+}
