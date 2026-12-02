@@ -144,12 +144,10 @@ fn positive_integer(c: &[Token]) -> Option<u16> {
     match c {
         [Token::Number(n)] if n.fract() == 0.0 && *n >= 1.0 => Some(n.min(u16::MAX as f32) as u16),
         [Token::Function(_), ..] => {
-            let n = super::math_value(c, &|t| match t {
-                Token::Number(n) => Some(*n),
-                _ => None,
-            })?
-            .round();
-            (n >= 1.0).then(|| n.min(u16::MAX as f32) as u16)
+            // (A calculated integer rounds to the nearest; values below
+            // the range clamp to 1.)
+            let n = values::number(c)?.round();
+            Some(n.clamp(1.0, u16::MAX as f32) as u16)
         }
         _ => None,
     }

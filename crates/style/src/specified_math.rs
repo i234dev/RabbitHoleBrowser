@@ -117,11 +117,14 @@ fn opaque_function(name: &str) -> bool {
     COLORS.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
+fn tree_counting(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sibling-index") || name.eq_ignore_ascii_case("sibling-count")
+}
+
 /// Functions substituted at computed-value time: values using them keep
 /// their text.
 fn substitution_function(name: &str) -> bool {
-    const SUBSTITUTED: [&str; 10] =
-        ["var", "env", "attr", "if", "inherit", "random", "random-item", "sibling-index", "sibling-count", "ident"];
+    const SUBSTITUTED: [&str; 8] = ["var", "env", "attr", "if", "inherit", "random", "random-item", "ident"];
     name.starts_with("--") || SUBSTITUTED.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
@@ -135,7 +138,7 @@ pub fn specified(name: &str, tokens: &[Token], css: &dyn Fn(&[Token]) -> String)
             if substitution_function(f) {
                 return None;
             }
-            math |= is_math_function(f);
+            math |= is_math_function(f) || tree_counting(f);
         }
     }
     if name.starts_with("--") {
@@ -185,7 +188,13 @@ fn walk(tokens: &[Token], expect: Expect, out: &mut String, css: &dyn Fn(&[Token
             Token::Function(f) => {
                 let end = block_end(tokens, i);
                 let block = &tokens[i..end];
-                if is_math_function(f) {
+                if tree_counting(f) {
+                    // No arguments; an integer.
+                    if block[1..].iter().any(|t| !matches!(t, Token::Whitespace | Token::CloseParen)) || !expect.accepts(&Calc::Num(1.0)) {
+                        return None;
+                    }
+                    out.push_str(&format!("{}()", f.to_ascii_lowercase()));
+                } else if is_math_function(f) {
                     out.push_str(&serialize(block, expect)?);
                 } else if opaque_function(f) {
                     out.push_str(&css(block));

@@ -243,6 +243,14 @@ fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
             };
             parse_sum(inner, keywords)
         }
+        // Tree-counting functions (CSS Values 5 §8): integers known once
+        // the element is, taking no arguments.
+        [Token::Function(f), rest @ ..] if !top && (f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")) => {
+            if !rest.iter().all(|t| matches!(t, Token::Whitespace | Token::CloseParen)) || rest.iter().filter(|t| **t == Token::CloseParen).count() != 1 {
+                return None;
+            }
+            Some(Calc::Key(format!("{}()", f.to_ascii_lowercase())))
+        }
         [Token::Function(f), ..] => {
             let name = f.to_ascii_lowercase();
             if !is_math_function(&name) {
@@ -936,6 +944,8 @@ impl Calc {
     /// comparison one.
     pub fn to_css_as(&self, outer: &str) -> String {
         match self {
+            // (A lone tree-counting function needs no calc().)
+            Calc::Key(k) if k.starts_with("sibling-") => k.clone(),
             Calc::Func(name, _) if outer.eq_ignore_ascii_case("calc") && !matches!(name.as_str(), "min" | "max" | "clamp") => {
                 format!("calc({})", self.node_css(true))
             }
