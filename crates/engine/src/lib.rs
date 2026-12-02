@@ -639,6 +639,12 @@ impl Loader {
                 sources.push((Src::Inline(text.clone(), None), None));
             }
         }
+        // (Last: script registrations take precedence over `@property`.)
+        if let Some(list) = doc.adopted_styles.get(&Document::SCRIPT_PROPERTIES) {
+            for text in list {
+                sources.push((Src::Inline(text.clone(), None), None));
+            }
+        }
         for root in doc.connected_shadow_roots() {
             scan(root, Some(root), &mut sources);
         }
@@ -2862,6 +2868,7 @@ fn stylesheet_signature(doc: &Document) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc.adopted_styles.get(&Document::SCRIPT_FONT_FACES).hash(&mut h);
+    doc.adopted_styles.get(&Document::SCRIPT_PROPERTIES).hash(&mut h);
     let mut roots = vec![Document::ROOT];
     roots.extend(doc.connected_shadow_roots());
     for root in roots {

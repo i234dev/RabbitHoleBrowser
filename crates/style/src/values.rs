@@ -54,8 +54,13 @@ pub fn set_calc_context(ctx: LengthContext) {
     CALC_CONTEXT.with(|c| c.set(ctx));
 }
 
+/// The units math functions currently resolve against.
+pub fn calc_context() -> LengthContext {
+    CALC_CONTEXT.with(|c| c.get())
+}
+
 /// A relative length in px in the current calc context.
-fn calc_relative_px(v: f64, unit: &str) -> Option<f64> {
+pub fn calc_relative_px(v: f64, unit: &str) -> Option<f64> {
     let ctx = CALC_CONTEXT.with(|c| c.get());
     let lv = dimension(v as f32, unit)?;
     Some(f64::from(lin_of(&lv)?.px_part(&ctx)))

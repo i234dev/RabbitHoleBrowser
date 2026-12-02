@@ -523,6 +523,9 @@ impl Document {
     /// `adopted_styles` key of the `@font-face` rules for fonts added
     /// through `document.fonts` (CSS Font Loading).
     pub const SCRIPT_FONT_FACES: NodeId = usize::MAX;
+    /// `adopted_styles` key of the `@property` rules of the custom
+    /// properties registered with `CSS.registerProperty()`.
+    pub const SCRIPT_PROPERTIES: NodeId = usize::MAX - 1;
 
     pub fn new() -> Self {
         Document {

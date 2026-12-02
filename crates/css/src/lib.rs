@@ -46,11 +46,28 @@ pub struct StyleScope {
 pub const RULE_USES_ATTR: u8 = 1;
 /// Some declaration is `revert` or `revert-layer`.
 pub const RULE_USES_ROLLBACK: u8 = 2;
-/// Some declaration calls a CSS custom function.
+/// Some declaration calls a CSS custom function (or `if()`, evaluated the
+/// same way).
 pub const RULE_USES_CUSTOM_FUNCTION: u8 = 4;
 
+/// Whether a value calls a custom function or `if()` / `inherit()`, which
+/// evaluate against the element at computed-value time. (An `if()` with
+/// `attr()` values or URLs is left alone: attribute-tainted values, which
+/// must not become URLs, are not tracked through its conditions.)
 pub fn value_uses_custom_function(value: &[Token]) -> bool {
-    value.iter().any(|t| matches!(t, Token::Function(name) if name.starts_with("--")))
+    let (mut conditional, mut unsafe_inputs) = (false, false);
+    for t in value {
+        match t {
+            Token::Function(name) if name.starts_with("--") => return true,
+            Token::Function(name) => {
+                unsafe_inputs |= ["attr", "url", "src", "image", "image-set", "-webkit-image-set", "cross-fade"].iter().any(|n| name.eq_ignore_ascii_case(n));
+                conditional |= name.eq_ignore_ascii_case("if") || name.eq_ignore_ascii_case("inherit");
+            }
+            Token::Url(_) => unsafe_inputs = true,
+            _ => {}
+        }
+    }
+    conditional && !unsafe_inputs
 }
 
 /// Does a declaration need `attr()` substituted at computed-value time?
@@ -135,6 +152,9 @@ pub enum Rule {
     /// is a dashed ident (`device-cmyk` is not supported).
     ColorProfile { name: String, declarations: Vec<Declaration> },
     PositionTry { name: String, declarations: Vec<Declaration> },
+    /// `@property --name { syntax; inherits; initial-value }` (CSS
+    /// Properties and Values API), descriptors not yet validated.
+    Property { name: String, declarations: Vec<Declaration> },
     Function(std::sync::Arc<FunctionRule>),
     /// `@font-feature-values <family>#` (CSS Fonts 4 §6.9.1): for each
     /// family, (block kind such as `styleset`, value name, numbers).
@@ -430,6 +450,22 @@ impl Stylesheet {
                     Rule::PositionTry { name, declarations } => out.push((name,declarations)),
                     Rule::Media { query, rules } if query.evaluate(env) => collect(rules,env,out),
                     Rule::Supports { matches: true, rules } => collect(rules,env,out),
+                    _ => {}
+                }
+            }
+        }
+        collect(&self.rules, env, out);
+    }
+
+    /// `@property` rules in source order (inside active conditional
+    /// groups too), as (name, descriptors).
+    pub fn properties<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+        fn collect<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+            for r in rules {
+                match r {
+                    Rule::Property { name, declarations } => out.push((name, declarations)),
+                    Rule::Media { query, rules } if query.evaluate(env) => collect(rules, env, out),
+                    Rule::Supports { matches: true, rules } => collect(rules, env, out),
                     _ => {}
                 }
             }
@@ -734,6 +770,15 @@ impl<'a> Parser<'a> {
                                         let mut declarations = self.subparser(inner).parse_declarations();
                                         declarations.retain(|d| !d.important && position_try::DESCRIPTORS.contains(&d.name.as_str()));
                                         rules.push(Rule::PositionTry { name: name.to_string(), declarations });
+                                    }
+                                }
+                                "property" if parent.is_none() => {
+                                    let names: Vec<&Token> = prelude.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                                    if let [Token::Ident(name)] = names.as_slice() {
+                                        if name.starts_with("--") && name.len() > 2 {
+                                            let declarations = self.subparser(inner).parse_declarations();
+                                            rules.push(Rule::Property { name: name.clone(), declarations });
+                                        }
                                     }
                                 }
                                 "function" if parent.is_none() => {

@@ -345,11 +345,19 @@ impl<'a> FunctionEvaluation<'a> {
         None
     }
 
+    /// An `<if-condition>`: `else`, or a boolean expression (`not`,
+    /// `and`, `or`, parentheses) of `style()`, `media()` and `supports()`
+    /// tests. `None` when it is malformed.
     fn condition(self, condition: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
+        let condition = trim(condition);
         if matches!(condition, [Token::Ident(word)] if word.eq_ignore_ascii_case("else")) {
             return Some(true);
         }
-        let [Token::Function(name), tail @ ..] = condition else { return None };
+        boolean(condition, &|test: &[Token]| self.if_test(test, vars, depth), true)
+    }
+
+    fn if_test(self, test: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
+        let [Token::Function(name), tail @ ..] = test else { return None };
         let (body, rest) = function_contents(tail)?;
         if !trim(rest).is_empty() { return None; }
         if name.eq_ignore_ascii_case("media") {
@@ -361,17 +369,59 @@ impl<'a> FunctionEvaluation<'a> {
         if !name.eq_ignore_ascii_case("style") {
             return None;
         }
-        let (name, value) = split_at_first(body, &Token::Colon).map_or((trim(body), None), |(name, value)| (name, Some(value)));
-        let [Token::Ident(name)] = name else { return None };
-        if !name.starts_with("--") { return None; }
+        // A query that is not understood is false (unknown); one whose
+        // value cannot be substituted (a cycle) makes the if() invalid.
+        INVALID_QUERY.with(|f| f.set(false));
+        let result = self.style_query(trim(body), vars, depth).unwrap_or(false);
+        if INVALID_QUERY.with(|f| f.replace(false)) {
+            return None;
+        }
+        Some(result)
+    }
+
+    /// A style query: one feature, or a boolean expression of
+    /// parenthesized ones.
+    fn style_query(self, body: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
+        if let Some(v) = self.style_feature(body, vars, depth) {
+            return Some(v);
+        }
+        boolean(body, &|inner: &[Token]| self.style_feature(trim(inner), vars, depth), false)
+    }
+
+    /// `--name`, `--name: value` or a range (`--x > 3px`, `1em < 2em`).
+    fn style_feature(self, body: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
+        if let [Token::Ident(name)] = body {
+            return name.starts_with("--").then(|| self.variable(name, vars, depth + 1).is_some());
+        }
+        let mut nesting = 0i32;
+        let comparison = body.iter().any(|t| {
+            match t {
+                Token::Function(_) | Token::OpenParen => nesting += 1,
+                Token::CloseParen => nesting -= 1,
+                _ => {}
+            }
+            nesting == 0 && matches!(t, Token::Delim('<' | '>' | '='))
+        });
+        if comparison && !body.iter().any(|t| *t == Token::Colon) {
+            return Some(self.range(body, vars, depth).unwrap_or(false));
+        }
+        let (name, value) = split_at_first(body, &Token::Colon)?;
+        let [Token::Ident(name)] = trim(name) else { return None };
+        if !name.starts_with("--") { return Some(false); }
         let actual = self.variable(name, vars, depth + 1);
-        let Some(value) = value else { return Some(actual.is_some()) };
-        let specified = substitute_value(value, vars, depth + 1, Some(self))?;
+        let Some(specified) = substitute_value(value, vars, depth + 1, Some(self)) else {
+            INVALID_QUERY.with(|f| f.set(true));
+            return None;
+        };
+        let registered = crate::registered::lookup(name);
         let expected = match wide_keyword(&specified) {
-            Some("initial") => self.locals.and_then(|frame| {
+            Some("initial") => match self.locals.and_then(|frame| {
                 let i = frame.rule.signature.parameters.iter().position(|p| p.name == *name)?;
-                self.parameter(frame, i, vars, depth + 1)
-            }),
+                Some((frame, i))
+            }) {
+                Some((frame, i)) => self.parameter(frame, i, vars, depth + 1),
+                None => registered.as_ref().and_then(|r| r.initial.as_deref().map(<[Token]>::to_vec)),
+            },
             Some("inherit" | "unset") => {
                 let outside = Self { locals: self.locals.and_then(|frame| frame.parent), defaults: None, ..self };
                 outside.variable(name, vars, depth + 1)
@@ -382,21 +432,99 @@ impl<'a> FunctionEvaluation<'a> {
         Some(match (actual, expected) {
             (None, None) => true,
             (Some(actual), Some(expected)) => {
-                let syntax = self.binding_syntax(name);
+                let syntax = self.binding_syntax(name).or(registered.as_ref().map(|r| &r.syntax));
                 if syntax.and_then(Syntax::single_type) == Some("color") {
                     let color = |value: &[Token]| crate::color_model::resolve_tokens(trim(value)).map(|(_, color)| color);
                     color(&actual).zip(color(&expected)).is_some_and(|(actual, expected)| actual == expected)
                 } else {
-                    let expected = match syntax {
-                        Some(syntax) => compute_value(syntax, expected),
-                        None => Some(expected),
+                    let compute = |v: Vec<Token>| -> Option<Vec<Token>> {
+                        match (self.binding_syntax(name), &registered) {
+                            (Some(syntax), _) => compute_value(syntax, v),
+                            (None, Some(r)) => crate::registered::compute(&r.syntax, &v, &crate::values::calc_context()),
+                            (None, None) => Some(v),
+                        }
                     };
-                    expected.is_some_and(|expected| actual.iter().filter(|t| **t != Token::Whitespace)
-                        .eq(expected.iter().filter(|t| **t != Token::Whitespace)))
+                    let actual = if registered.is_some() && self.binding_syntax(name).is_none() { compute(actual) } else { Some(actual) };
+                    match (actual, compute(expected)) {
+                        (Some(a), Some(e)) => a.iter().filter(|t| **t != Token::Whitespace).eq(e.iter().filter(|t| **t != Token::Whitespace)),
+                        _ => false,
+                    }
                 }
             }
             _ => false,
         })
+    }
+
+    /// A range query: two or three operands (custom properties or
+    /// numeric values) compared with `<`, `<=`, `>`, `>=` or `=`.
+    fn range(self, body: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
+        let mut operands: Vec<&[Token]> = Vec::new();
+        let mut ops: Vec<&str> = Vec::new();
+        let mut start = 0;
+        let mut i = 0;
+        let mut nesting = 0i32;
+        while i < body.len() {
+            match &body[i] {
+                Token::Function(_) | Token::OpenParen => nesting += 1,
+                Token::CloseParen => nesting -= 1,
+                Token::Delim(c @ ('<' | '>' | '=')) if nesting == 0 => {
+                    operands.push(trim(&body[start..i]));
+                    let eq = *c != '=' && matches!(body.get(i + 1), Some(Token::Delim('=')));
+                    ops.push(match (c, eq) {
+                        ('<', true) => "<=",
+                        ('>', true) => ">=",
+                        ('<', false) => "<",
+                        ('>', false) => ">",
+                        _ => "=",
+                    });
+                    i += if eq { 2 } else { 1 };
+                    start = i;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        operands.push(trim(&body[start..]));
+        if operands.len() < 2 || operands.len() > 3 || operands.iter().any(|o| o.is_empty()) {
+            return None;
+        }
+        let values: Vec<(f64, crate::color_calc::Ty)> = operands.iter().map(|o| self.range_value(o, vars, depth)).collect::<Option<_>>()?;
+        let zero_number = |v: &(f64, crate::color_calc::Ty)| v.1 == crate::color_calc::Ty::NUMBER && v.0 == 0.0;
+        let mut result = true;
+        for (k, op) in ops.iter().enumerate() {
+            let (a, b) = (values[k], values[k + 1]);
+            // (A bare 0 compares with a length.)
+            let same = a.1 == b.1 || ((zero_number(&a) || zero_number(&b)) && (a.1 == crate::color_calc::Ty::LENGTH || b.1 == crate::color_calc::Ty::LENGTH));
+            if !same {
+                return Some(false);
+            }
+            result &= match *op {
+                "<" => a.0 < b.0,
+                "<=" => a.0 <= b.0,
+                ">" => a.0 > b.0,
+                ">=" => a.0 >= b.0,
+                _ => a.0 == b.0,
+            };
+        }
+        Some(result)
+    }
+
+    fn range_value(self, operand: &[Token], vars: &'a Vars, depth: u32) -> Option<(f64, crate::color_calc::Ty)> {
+        let tokens = match operand {
+            [Token::Ident(name)] if name.starts_with("--") => self.variable(name, vars, depth + 1)?,
+            _ => substitute_value(operand, vars, depth + 1, Some(self))?,
+        };
+        let tokens = trim(&tokens);
+        let mut wrapped = vec![Token::Function("calc".into())];
+        wrapped.extend_from_slice(tokens);
+        wrapped.push(Token::CloseParen);
+        let node = crate::color_calc::parse_tree(&wrapped)?;
+        let ty = node.ty_with(crate::color_calc::Ty::PERCENT)?;
+        if !ty.is_base() {
+            return None;
+        }
+        Some((node.eval(&|_| None, &crate::values::calc_relative_px)?, ty))
     }
 
     pub(super) fn call(self, name: &str, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
@@ -487,4 +615,46 @@ fn compute_value(syntax: &Syntax, mut value: Vec<Token>) -> Option<Vec<Token>> {
 fn pure_pixels(lin: &Lin) -> bool {
     !lin.is_number && [lin.em, lin.rem, lin.percent, lin.vw, lin.vh, lin.vmin, lin.vmax, lin.ch, lin.ex, lin.ic, lin.lh]
         .into_iter().all(|part| part == 0.0)
+}
+
+/// A boolean expression over `leaf` tests: `not X`, `X and Y ...`,
+/// `X or Y ...`, with parenthesized sub-expressions. `None` when it is
+/// malformed (or a leaf is). Leaves are in parentheses unless `bare`.
+fn boolean(tokens: &[Token], leaf: &dyn Fn(&[Token]) -> Option<bool>, bare: bool) -> Option<bool> {
+    let comps = crate::values::components(tokens);
+    let operand = |c: &[Token]| -> Option<bool> {
+        match c {
+            [Token::OpenParen, inner @ .., Token::CloseParen] => boolean(trim(inner), leaf, bare).or_else(|| leaf(trim(inner))),
+            _ if bare => leaf(c),
+            _ => None,
+        }
+    };
+    match comps.as_slice() {
+        [] => None,
+        [one] => operand(one),
+        [not, x] if crate::values::is_ident(not, "not") => operand(x).map(|v| !v),
+        _ => {
+            if comps.len() % 2 == 0 {
+                return None;
+            }
+            let op = crate::values::ident(comps[1])?;
+            if op != "and" && op != "or" {
+                return None;
+            }
+            let mut result = operand(comps[0])?;
+            for pair in comps[1..].chunks(2) {
+                if crate::values::ident(pair[0]).as_deref() != Some(op.as_str()) {
+                    return None;
+                }
+                let v = operand(pair[1])?;
+                result = if op == "and" { result && v } else { result || v };
+            }
+            Some(result)
+        }
+    }
+}
+
+thread_local! {
+    /// Set when a style query's value cannot be substituted.
+    static INVALID_QUERY: Cell<bool> = const { Cell::new(false) };
 }
