@@ -828,6 +828,7 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
     // Properties of keywords only, and of colors only.
     let keywords: &[&str] = match name.as_str() {
         "clip-rule" | "fill-rule" => &["nonzero", "evenodd"],
+        "color-interpolation" => &["auto", "srgb", "linearrgb"],
         "stroke-linecap" => &["butt", "round", "square"],
         "stroke-linejoin" => &["miter", "miter-clip", "round", "bevel", "arcs"],
         "text-anchor" => &["start", "middle", "end"],

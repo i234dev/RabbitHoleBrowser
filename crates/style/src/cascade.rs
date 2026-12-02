@@ -673,6 +673,11 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
         Some(s.container_names.as_deref().cloned().unwrap_or_default())
     }
 
+    fn size_container(&self, n: NodeId) -> Option<(bool, bool)> {
+        let s = self.styles.get(n)?.as_ref()?;
+        Some((s.container_size || s.container_inline, s.display == Display::Inline))
+    }
+
     fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
         let vars = self.vars.get(n)?.as_ref()?;
         Some(Self::query_property(vars, name))
@@ -4163,11 +4168,19 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
     None
 }
 
+/// The inherited ones of [`SVG_PROPS`].
+const SVG_INHERITED: &[&str] = &[
+    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
+    "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "clip-rule",
+    "color-interpolation-filters", "color-interpolation",
+];
+
 /// SVG presentation properties kept for the SVG renderer.
 const SVG_PROPS: &[&str] = &[
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "vector-effect", "stop-color",
     "stop-opacity", "clip-rule", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
+    "color-interpolation",
 ];
 
 fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) {
@@ -4179,6 +4192,20 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         value
     };
     if SVG_PROPS.contains(&name) || name == "clip-path" || name == "filter" {
+        // `inherit` takes the parent's declared value (with none, the
+        // property inherits through the ancestors' declarations anyway).
+        if (values::is_ident(value, "inherit") || values::is_ident(value, "unset")) && SVG_INHERITED.contains(&name) {
+            match parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()) {
+                Some(v) => match style.svg_props.iter_mut().find(|(n, _)| n == name) {
+                    Some(slot) => slot.1 = v,
+                    None => style.svg_props.push((name.to_string(), v)),
+                },
+                None => style.svg_props.retain(|(n, _)| n != name),
+            }
+            if name != "clip-path" && name != "filter" {
+                return;
+            }
+        }
         let v = value.to_vec();
         match style.svg_props.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = v,

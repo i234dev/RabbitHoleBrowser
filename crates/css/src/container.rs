@@ -462,6 +462,11 @@ pub trait StyleSource {
     /// The computed value of custom property `name` on `n`: `Some(None)`
     /// when it is not set, `None` when `n` has no style yet.
     fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>>;
+    /// Whether `n` is a size container (`container-type: size` /
+    /// `inline-size`), and whether it is inline (no box to query).
+    fn size_container(&self, _n: NodeId) -> Option<(bool, bool)> {
+        None
+    }
     /// Do two values compute to the same value (same tokens, or the same
     /// color)?
     fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
@@ -506,6 +511,16 @@ fn query_matches(q: &ContainerQuery, doc: &Document, node: NodeId, pseudo: bool,
         };
         if candidate {
             return q.condition.eval(size, style.map(|s| (s, n)), env) == Some(true);
+        }
+        // (The nearest size container has no box: size queries fail.)
+        if needs_size && size.is_none() {
+            if let Some((true, inline)) = style.and_then(|s| s.size_container(n)) {
+                let svg_content = doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
+                    && parent_element(doc, n).and_then(|p| doc.element(p)).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg);
+                if inline || svg_content {
+                    return false;
+                }
+            }
         }
         cur = parent_element(doc, n);
     }

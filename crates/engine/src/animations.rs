@@ -169,6 +169,7 @@ const SVG_PROPS: &[(&str, SvgKind, &str)] = &[
     ("paint-order", SvgKind::Keyword, "normal"),
     ("vector-effect", SvgKind::Keyword, "none"),
     ("color-interpolation-filters", SvgKind::Keyword, "linearRGB"),
+    ("color-interpolation", SvgKind::Keyword, "sRGB"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -188,6 +189,8 @@ enum SvgVal {
     List(Vec<Length>),
     Num(f32),
     Color(Color),
+    /// A color outside the legacy sRGB syntax (interpolates in Oklab).
+    Wide(rabbithole_style::color_model::Abs),
     /// Values that only animate discretely.
     Tokens(Vec<rabbithole_css::Token>),
 }
@@ -225,11 +228,9 @@ fn svg_get(s: &ComputedStyle, i: usize) -> SvgVal {
         (SvgKind::Number, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num(*n)),
         (SvgKind::Opacity, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num(n.clamp(0.0, 1.0))),
         (SvgKind::Opacity, [[rabbithole_css::Token::Percentage(p)]]) => Some(SvgVal::Num((p / 100.0).clamp(0.0, 1.0))),
-        (SvgKind::Paint, [c]) => match values::parse_color(c) {
-            Some(values::ColorValue::Color(c)) => Some(SvgVal::Color(c)),
-            Some(values::ColorValue::CurrentColor) => Some(SvgVal::Color(s.color)),
-            None => None,
-        },
+        (SvgKind::Paint, [c]) => rabbithole_style::color_model::Spec::parse(c)
+            .and_then(|spec| spec.resolve(Some(&rabbithole_style::color_model::Abs::from_gfx(s.color))))
+            .map(|abs| if abs.legacy { SvgVal::Color(abs.to_gfx()) } else { SvgVal::Wide(abs) }),
         _ => None,
     };
     typed.unwrap_or(SvgVal::Tokens(tokens))
@@ -251,6 +252,7 @@ fn svg_set(s: &mut ComputedStyle, i: usize, v: &SvgVal) {
         SvgVal::List(l) => l.iter().map(|l| len(l, true)).collect::<Vec<_>>().join(", "),
         SvgVal::Num(n) => num(if kind == SvgKind::Opacity { n.clamp(0.0, 1.0) } else if name == "stroke-miterlimit" { n.max(1.0) } else { *n }),
         SvgVal::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(f32::from(c.a) / 255.0)),
+        SvgVal::Wide(a) => a.to_css(),
         SvgVal::Tokens(t) => {
             let t = t.clone();
             match s.svg_props.iter_mut().find(|(n, _)| n == name) {
@@ -286,10 +288,14 @@ fn lerp_svg(a: &SvgVal, b: &SvgVal, t: f32) -> Option<SvgVal> {
         (SvgVal::Len(x), SvgVal::Len(y)) => SvgVal::Len(lerp_lp(x, y, t)?),
         (SvgVal::List(x), SvgVal::List(y)) => SvgVal::List(lerp_dashes(x, y, t)?),
         (SvgVal::Num(x), SvgVal::Num(y)) => SvgVal::Num(lerp(*x, *y, t)),
-        (SvgVal::Color(x), SvgVal::Color(y)) => match interpolate_colors(&Val::C(*x), &Val::C(*y), t) {
-            Val::C(c) => SvgVal::Color(c),
-            _ => return None,
-        },
+        (SvgVal::Color(_) | SvgVal::Wide(_), SvgVal::Color(_) | SvgVal::Wide(_)) => {
+            let val = |v: &SvgVal| match v { SvgVal::Color(c) => Val::C(*c), SvgVal::Wide(a) => Val::Cw(*a), _ => Val::C(Color::TRANSPARENT) };
+            match interpolate_colors(&val(a), &val(b), t) {
+                Val::C(c) => SvgVal::Color(c),
+                Val::Cw(a) => SvgVal::Wide(a),
+                _ => return None,
+            }
+        }
         _ => return None,
     })
 }
@@ -408,6 +414,7 @@ const ALL: &[Prop] = &[
     Prop::Svg(0), Prop::Svg(1), Prop::Svg(2), Prop::Svg(3), Prop::Svg(4), Prop::Svg(5), Prop::Svg(6),
     Prop::Svg(7), Prop::Svg(8), Prop::Svg(9), Prop::Svg(10), Prop::Svg(11), Prop::Svg(12), Prop::Svg(13),
     Prop::Svg(14), Prop::Svg(15), Prop::Svg(16), Prop::Svg(17), Prop::Svg(18), Prop::Svg(19), Prop::Svg(20),
+    Prop::Svg(21),
 ];
 
 impl Prop {

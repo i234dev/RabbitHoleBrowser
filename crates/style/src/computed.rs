@@ -2841,7 +2841,10 @@ impl ComputedStyle {
     /// copies (keep both lists in sync)? Children of an element whose
     /// inherited part did not change need no restyle for inheritance.
     pub fn inherited_eq(&self, o: &ComputedStyle) -> bool {
+        // (Children resolve `inherit` / `unset` of SVG properties against
+        // the parent's declared ones.)
         self.color == o.color
+            && self.svg_props == o.svg_props
             && self.justify_items_flags.has(AlignFlags::LEGACY) == o.justify_items_flags.has(AlignFlags::LEGACY)
             && (!self.justify_items_flags.has(AlignFlags::LEGACY) || self.justify_items == o.justify_items && self.justify_items_flags == o.justify_items_flags)
             && self.color_components == o.color_components

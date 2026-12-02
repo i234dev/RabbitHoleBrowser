@@ -5,7 +5,7 @@
 
 use super::{color_css, images, tokens_to_css};
 use rabbithole_css::Token;
-use rabbithole_style::values::{self, ColorValue, LengthValue};
+use rabbithole_style::values::{self, LengthValue};
 use rabbithole_style::ComputedStyle;
 
 /// (property, inherited, initial computed value).
@@ -25,6 +25,7 @@ const PROPS: &[(&str, bool, &str)] = &[
     ("paint-order", true, "normal"),
     ("clip-rule", true, "nonzero"),
     ("color-interpolation-filters", true, "linearrgb"),
+    ("color-interpolation", true, "srgb"),
     ("vector-effect", false, "none"),
     ("stop-color", false, "rgb(0, 0, 0)"),
     ("stop-opacity", false, "1"),
@@ -63,10 +64,11 @@ fn number(v: f32) -> String {
 }
 
 fn color(tokens: &[Token], s: &ComputedStyle) -> Option<String> {
-    match values::parse_color(tokens)? {
-        ColorValue::Color(c) => Some(color_css(c)),
-        ColorValue::CurrentColor => Some(color_css(s.color)),
-    }
+    use rabbithole_style::color_model::{Abs, Spec};
+    let comps = values::components(tokens);
+    let [c] = comps.as_slice() else { return None };
+    let abs = Spec::parse(c)?.resolve(Some(&Abs::from_gfx(s.color)))?;
+    Some(if abs.legacy { color_css(abs.to_gfx()) } else { abs.to_css() })
 }
 
 fn length(c: &[Token], s: &ComputedStyle) -> Option<String> {
@@ -110,7 +112,7 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
             _ => None,
         },
         "stroke-miterlimit" => match comps.as_slice() {
-            [[Token::Number(n)]] if *n >= 1.0 => Some(number(*n)),
+            [[Token::Number(n)]] if *n >= 0.0 => Some(number(*n)),
             _ => None,
         },
         "stroke-width" | "stroke-dashoffset" => match comps.as_slice() {
@@ -126,32 +128,14 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
         }
         "fill-rule" | "clip-rule" => one(&["nonzero", "evenodd"]),
         "stroke-linecap" => one(&["butt", "round", "square"]),
-        "stroke-linejoin" => one(&["miter", "round", "bevel", "miter-clip", "arcs"]),
+        // (Other keywords are kept as declared.)
+        "stroke-linejoin" => match comps.as_slice() { [c] => values::ident(c).filter(|k| !matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer")), _ => None },
         "text-anchor" => one(&["start", "middle", "end"]),
         "vector-effect" => one(&["none", "non-scaling-stroke"]),
-        "color-interpolation-filters" => one(&["auto", "srgb", "linearrgb"]),
+        "color-interpolation-filters" | "color-interpolation" => one(&["auto", "srgb", "linearrgb"]),
         "paint-order" => {
             let words: Option<Vec<String>> = comps.iter().map(|c| values::ident(c).filter(|k| matches!(k.as_str(), "normal" | "fill" | "stroke" | "markers"))).collect();
-            let words = words?;
-            if words.len() == 1 && words[0] == "normal" {
-                return Some("normal".into());
-            }
-            if words.is_empty() || words.iter().any(|w| w == "normal") {
-                return None;
-            }
-            // The shortest form giving the same order.
-            let mut order = words.clone();
-            for w in ["fill", "stroke", "markers"] {
-                if !order.iter().any(|o| o == w) {
-                    order.push(w.into());
-                }
-            }
-            let canonical = ["fill", "stroke", "markers"];
-            if order.iter().map(String::as_str).eq(canonical) {
-                return Some("normal".into());
-            }
-            let keep = if order[1..].iter().map(String::as_str).eq(canonical.iter().copied().filter(|w| *w != order[0])) { 1 } else { 2 };
-            Some(order[..keep].join(" "))
+            words.filter(|w| !w.is_empty()).map(|w| w.join(" "))
         }
         _ => None,
     }
