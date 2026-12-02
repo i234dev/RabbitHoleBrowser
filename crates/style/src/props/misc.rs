@@ -253,7 +253,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
     match name {
         "pointer-events" => {
             if let Some(kw) = values::ident(c0) {
-                style.pointer_events = if kw == "none" { PointerEvents::None } else { PointerEvents::Auto };
+                if let Some(v) = PointerEvents::parse(&kw) {
+                    style.pointer_events = v;
+                }
             }
         }
         "user-select" => {

@@ -1735,7 +1735,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::FlexDirection::ColumnReverse => "column-reverse",
         }
         .to_string(),
-        "pointer-events" => if s.pointer_events == rabbithole_style::PointerEvents::None { "none".into() } else { "auto".into() },
+        "pointer-events" => s.pointer_events.as_str().into(),
         "cursor" => s.cursor.into(),
         "transform" => {
             if s.transform.is_empty() {

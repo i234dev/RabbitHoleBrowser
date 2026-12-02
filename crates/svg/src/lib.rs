@@ -8,6 +8,7 @@
 
 mod color;
 pub mod filter;
+mod hit;
 mod paint;
 mod parse;
 mod style;
@@ -223,10 +224,14 @@ impl SvgTree {
         self.render_mode(canvas, fonts, dest, true);
     }
 
-    fn render_mode(&self, canvas: &mut Canvas, fonts: &FontContext, dest: Rect, viewport: bool) {
+    /// The user space of the root drawn into `dest` (see
+    /// [`SvgTree::render`], [`SvgTree::render_viewport`]): the matrix to
+    /// `dest`'s space and the viewport size in user units. `None` when
+    /// nothing renders.
+    fn root_space(&self, dest: Rect, viewport: bool) -> Option<(rabbithole_gfx::Matrix, (f32, f32))> {
         // A zero-sized `viewBox` disables rendering (SVG 2 §8.7).
         if dest.w <= 0.0 || dest.h <= 0.0 || self.built.zero_viewbox {
-            return;
+            return None;
         }
         let b = &self.built;
         // As an image, an SVG with a width and height but no viewBox scales
@@ -236,7 +241,7 @@ impl SvgTree {
             _ => None,
         };
         let viewbox = b.viewbox.or(synthesized);
-        let (vw, vh) = match viewbox {
+        let size = match viewbox {
             Some(v) => (v.w, v.h),
             None if viewport => (dest.w, dest.h),
             None => (b.width.unwrap_or(dest.w), b.height.unwrap_or(dest.h)),
@@ -251,6 +256,24 @@ impl SvgTree {
                 [sx, 0.0, 0.0, sy, dest.x, dest.y]
             }
         };
+        Some((m, size))
+    }
+
+    /// The elements whose painted area (as `pointer-events` selects it)
+    /// is under point `(x, y)`, topmost first, for the tree drawn into
+    /// `dest` (`as_image`: as by [`SvgTree::render_viewport`]). Elements
+    /// in `<use>` shadow trees hit as their `<use>`.
+    pub fn hit_test(&self, fonts: &FontContext, dest: Rect, as_image: bool, x: f32, y: f32) -> Vec<NodeId> {
+        let Some((m, size)) = self.root_space(dest, as_image) else { return Vec::new() };
+        if !self.built.overflow_visible && !dest.contains(x, y) {
+            return Vec::new();
+        }
+        hit::hit_test(&self.built, fonts, m, size, (x, y))
+    }
+
+    fn render_mode(&self, canvas: &mut Canvas, fonts: &FontContext, dest: Rect, viewport: bool) {
+        let Some((m, (vw, vh))) = self.root_space(dest, viewport) else { return };
+        let b = &self.built;
         if !b.overflow_visible {
             canvas.push_clip(dest);
         }

@@ -1631,10 +1631,55 @@ pub enum Overscroll {
     None,
 }
 
+/// `pointer-events`. The SVG values act as `auto` on CSS boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerEvents {
     Auto,
     None,
+    BoundingBox,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+}
+
+impl PointerEvents {
+    pub fn parse(keyword: &str) -> Option<PointerEvents> {
+        Some(match keyword.to_ascii_lowercase().as_str() {
+            "auto" => PointerEvents::Auto,
+            "none" => PointerEvents::None,
+            "bounding-box" => PointerEvents::BoundingBox,
+            "visiblepainted" => PointerEvents::VisiblePainted,
+            "visiblefill" => PointerEvents::VisibleFill,
+            "visiblestroke" => PointerEvents::VisibleStroke,
+            "visible" => PointerEvents::Visible,
+            "painted" => PointerEvents::Painted,
+            "fill" => PointerEvents::Fill,
+            "stroke" => PointerEvents::Stroke,
+            "all" => PointerEvents::All,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PointerEvents::Auto => "auto",
+            PointerEvents::None => "none",
+            PointerEvents::BoundingBox => "bounding-box",
+            PointerEvents::VisiblePainted => "visiblepainted",
+            PointerEvents::VisibleFill => "visiblefill",
+            PointerEvents::VisibleStroke => "visiblestroke",
+            PointerEvents::Visible => "visible",
+            PointerEvents::Painted => "painted",
+            PointerEvents::Fill => "fill",
+            PointerEvents::Stroke => "stroke",
+            PointerEvents::All => "all",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

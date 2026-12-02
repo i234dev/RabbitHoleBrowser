@@ -304,3 +304,21 @@ fn zero_sized_viewbox_renders_nothing() {
     let t = SvgTree::parse(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 0"><rect width="100%" height="100%" fill="lime"/></svg>"#).unwrap();
     assert_eq!(t.rasterize(&fonts(), 10, 10).pixel(5, 5)[3], 0);
 }
+
+#[test]
+fn hit_testing_follows_pointer_events_and_painted_areas() {
+    let t = SvgTree::parse(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="200" height="100">
+        <rect x="10" y="10" width="20" height="20" stroke-width="10"/>
+        <circle cx="70" cy="25" r="15" fill="none" stroke="blue" stroke-width="4" pointer-events="visibleStroke"/>
+        <rect x="40" y="40" width="5" height="5" visibility="hidden" pointer-events="painted"/>
+    </svg>"#).unwrap();
+    let fonts = fonts();
+    // The viewBox scales by 2 into the 200×100 destination.
+    let hits = |x: f32, y: f32| t.hit_test(&fonts, Rect::new(0.0, 0.0, 200.0, 100.0), false, x, y).len();
+    assert_eq!(hits(40.0, 40.0), 1, "rect fill");
+    assert_eq!(hits(12.0, 12.0), 0, "unpainted stroke");
+    assert_eq!(hits(140.0, 50.0), 0, "circle hole");
+    assert_eq!(hits(140.0 + 30.0, 50.0), 1, "circle stroke");
+    assert_eq!(hits(85.0, 85.0), 1, "hidden but painted");
+    assert_eq!(hits(250.0, 50.0), 0, "outside the viewport");
+}
