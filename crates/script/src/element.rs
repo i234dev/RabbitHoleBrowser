@@ -110,6 +110,7 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         // A new content attribute value replaces the compiled (or
         // deactivated) handler.
         state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
+        crate::events::body_handler_attribute_changed(realm, n, ty);
     }
     node::record_attribute(realm, n, &name, old);
     if matches!(name.as_ref(), "open" | "name") {

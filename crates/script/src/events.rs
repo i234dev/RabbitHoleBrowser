@@ -1904,6 +1904,21 @@ fn run_listener_checkpoint(realm: &mut Realm) {
     realm.run_jobs();
 }
 
+/// A `<body>` / `<frameset>` event handler content attribute of a Window-
+/// reflecting handler changed: it replaces the window's handler set from
+/// script (the last one set wins).
+pub(crate) fn body_handler_attribute_changed(realm: &mut Realm, n: NodeRef, ty: &str) {
+    if n.doc != 0 || !matches!(ty, "load" | "unload" | "beforeunload" | "resize" | "scroll" | "hashchange" | "popstate" | "message" | "pageshow" | "pagehide" | "storage" | "online" | "offline" | "focus" | "blur" | "error" | "afterprint" | "beforeprint" | "languagechange" | "messageerror" | "rejectionhandled" | "unhandledrejection") {
+        return;
+    }
+    let is_body = with_doc(0, |doc| doc.body() == Some(n.node) && matches!(doc.tag(n.node), Some("body" | "frameset")));
+    if !is_body {
+        return;
+    }
+    let global = realm.global();
+    crate::host::set_hidden(realm, global, &format!("__on_{ty}"), Value::Undefined);
+}
+
 /// The `onX` handler of a target: IDL property, else compiled attribute.
 fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) -> Option<Value> {
     let hidden = format!("__on_{ty}");
@@ -1923,6 +1938,7 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
             if matches!(
                 ty,
                 "load" | "unload" | "beforeunload" | "resize" | "scroll" | "hashchange" | "popstate" | "message" | "pageshow" | "pagehide" | "storage" | "online" | "offline" | "focus" | "blur"
+                    | "error" | "afterprint" | "beforeprint" | "languagechange" | "messageerror" | "rejectionhandled" | "unhandledrejection"
             ) =>
         {
             let body = with_doc(0, |doc| doc.body())?;
@@ -1931,6 +1947,11 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         k => k,
     };
     let TargetKey::Node(n) = key else { return None };
+    // Documents without a browsing context (DOMParser, createHTMLDocument,
+    // ...) have scripting disabled: their handlers are never compiled.
+    if n.doc != 0 && crate::host::frame_id_of(n.doc).is_none() {
+        return None;
+    }
     let attr = format!("on{ty}");
     let body = with_doc(n.doc, |doc| doc.attr(n.node, &attr).map(|s| s.to_string()))?;
     let cached = state().borrow().inline_handlers.get(&(n, ty.to_string())).cloned();
