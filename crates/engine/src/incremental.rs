@@ -86,7 +86,7 @@ pub struct IncrementalState {
     pub(crate) inline_svgs: HashSet<NodeId>,
     /// The tree each rasterized inline `<svg>` root shows (`true`: drawn
     /// as an image of its laid-out size), for hit testing.
-    pub(crate) svg_trees: HashMap<NodeId, (std::sync::Arc<rabbithole_svg::SvgTree>, bool)>,
+    pub(crate) svg_trees: HashMap<NodeId, crate::present::InlineSvg>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
     /// Canvases (element, 2D surface) whose drawing is taken when the
@@ -684,15 +684,20 @@ impl Engine {
         let uses_unloaded = std::mem::take(&mut page.incr.uses_unloaded_family);
         self.load_added_fonts(page, uses_unloaded);
         page.background = canvas_background(&page.doc, &page.styles);
-        // Inline SVGs whose content changed are rasterized again.
+        // Inline SVGs whose content changed are rasterized again: when the
+        // root itself changed (its size may have), right away for layout;
+        // otherwise the raster is only redone when the page is presented.
         let mut stale: Vec<NodeId> = Vec::new();
+        let mut redraw: Vec<NodeId> = Vec::new();
         if !page.incr.inline_svgs.is_empty() {
             let doc = &page.doc;
             let rendered = &page.incr.inline_svgs;
             if log.overflow {
                 stale.extend(rendered.iter().copied());
             } else {
-                let mut consider = |n: NodeId| {
+                // `inside`: a descendant of the root changed (else the
+                // root's own attributes or style).
+                let mut consider = |n: NodeId, inside: bool| {
                     if !in_svg(doc, n) {
                         return;
                     }
@@ -704,27 +709,46 @@ impl Engine {
                         }
                         cur = doc.parent(c);
                     }
-                    if let Some(t) = top.filter(|t| rendered.contains(t) && !stale.contains(t)) {
-                        stale.push(t);
+                    let Some(t) = top.filter(|t| rendered.contains(t)) else { return };
+                    if t == n && !inside {
+                        if !stale.contains(&t) {
+                            stale.push(t);
+                        }
+                    } else if !redraw.contains(&t) {
+                        redraw.push(t);
                     }
                 };
                 for m in &log.entries {
                     match m {
-                        Mutation::Attr { node, .. } | Mutation::Node { node } => consider(*node),
+                        Mutation::Attr { node, .. } | Mutation::Node { node } => consider(*node, false),
                         Mutation::Text { node } => {
                             if let Some(p) = doc.parent(*node) {
-                                consider(p);
+                                consider(p, true);
                             }
                         }
-                        Mutation::Children { parent, .. } => consider(*parent),
+                        Mutation::Children { parent, .. } => consider(*parent, true),
                     }
                 }
                 for &n in &restyled {
-                    consider(n);
+                    consider(n, false);
                 }
             }
+            redraw.retain(|t| !stale.contains(t));
             for &t in &stale {
                 page.images.remove(&t);
+            }
+            let Page { images, incr, .. } = page;
+            for t in redraw {
+                let Some(svg) = incr.svg_trees.get_mut(&t) else { continue };
+                svg.tree = None;
+                match incr.pending_svgs.iter_mut().find(|p| p.node == t && images.get(&t).is_some_and(|i| Arc::ptr_eq(i, &p.placeholder))) {
+                    Some(p) => p.tree = None,
+                    None => {
+                        if let Some(image) = images.get(&t) {
+                            incr.pending_svgs.push(crate::present::PendingSvg::redraw(t, image.clone(), svg.kind));
+                        }
+                    }
+                }
             }
         }
         if fresh || log.overflow || anim_full {

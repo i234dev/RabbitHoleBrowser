@@ -26,10 +26,20 @@ pub(crate) struct PendingSvg {
     /// What `page.images` holds for the node meanwhile: transparent pixels
     /// of the raster's size.
     pub placeholder: Arc<Image>,
-    pub tree: Arc<rabbithole_svg::SvgTree>,
+    /// (`None`: built from the document when rasterized.)
+    pub tree: Option<Arc<rabbithole_svg::SvgTree>>,
     pub kind: SvgRaster,
 }
 
+/// A rasterized inline `<svg>` root.
+pub(crate) struct InlineSvg {
+    /// The tree its raster shows (`None`: its content changed since; the
+    /// raster is redone when the page is presented).
+    pub tree: Option<Arc<rabbithole_svg::SvgTree>>,
+    pub kind: SvgRaster,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SvgRaster {
     /// [`rabbithole_svg::SvgTree::rasterize`] at this pixel size.
     Fixed(u32, u32),
@@ -38,8 +48,18 @@ pub(crate) enum SvgRaster {
     Viewport(f32, f32, f32),
 }
 
+impl SvgRaster {
+    /// The viewport the tree is built for (an image of its laid-out size).
+    pub(crate) fn viewport(self) -> Option<(f32, f32)> {
+        match self {
+            SvgRaster::Viewport(w, h, _) => Some((w, h)),
+            SvgRaster::Fixed(..) => None,
+        }
+    }
+}
+
 impl PendingSvg {
-    pub(crate) fn new(node: NodeId, tree: Arc<rabbithole_svg::SvgTree>, kind: SvgRaster) -> PendingSvg {
+    pub(crate) fn new(node: NodeId, tree: Option<Arc<rabbithole_svg::SvgTree>>, kind: SvgRaster) -> PendingSvg {
         let (w, h) = match kind {
             SvgRaster::Fixed(w, h) => (w.max(1), h.max(1)),
             SvgRaster::Viewport(w, h, scale) => ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32),
@@ -49,11 +69,25 @@ impl PendingSvg {
         PendingSvg { node, placeholder, tree, kind }
     }
 
-    fn raster(&self, fonts: &FontContext) -> Image {
+    /// Draw again over the raster `image` the root shows (same size).
+    pub(crate) fn redraw(node: NodeId, image: Arc<Image>, kind: SvgRaster) -> PendingSvg {
+        PendingSvg { node, placeholder: image, tree: None, kind }
+    }
+
+    fn raster(&self, tree: &rabbithole_svg::SvgTree, fonts: &FontContext) -> Image {
         match self.kind {
-            SvgRaster::Fixed(w, h) => self.tree.rasterize(fonts, w, h),
-            SvgRaster::Viewport(w, h, scale) => self.tree.rasterize_viewport(fonts, w, h, scale),
+            SvgRaster::Fixed(w, h) => tree.rasterize(fonts, w, h),
+            SvgRaster::Viewport(w, h, scale) => tree.rasterize_viewport(fonts, w, h, scale),
         }
+    }
+
+    /// The tree to rasterize: built now when the content changed.
+    fn tree(&self, engine: &Engine, page: &Page) -> Option<Arc<rabbithole_svg::SvgTree>> {
+        if let Some(tree) = &self.tree {
+            return Some(tree.clone());
+        }
+        let filters = crate::svg_filters::Resolver::for_page(&engine.loader, page);
+        crate::build_inline_svg(&page.doc, &page.styles, self.node, self.kind.viewport(), Some(&filters)).map(Arc::new)
     }
 
     /// The page still shows this placeholder for a rendered element.
@@ -233,7 +267,11 @@ impl Engine {
                 keep.push(p);
                 continue;
             }
-            let img = Arc::new(p.raster(&page.fonts));
+            let Some(tree) = p.tree(self, page) else { continue };
+            if let Some(svg) = page.incr.svg_trees.get_mut(&p.node) {
+                svg.tree = Some(tree.clone());
+            }
+            let img = Arc::new(p.raster(&tree, &page.fonts));
             page.images.insert(p.node, img.clone());
             page.incr.image_replaced(p.node, &p.placeholder, &img);
             swaps.push((p.placeholder, img));
@@ -284,7 +322,9 @@ impl Engine {
         let mut swaps = self.frame_swaps(page);
         for p in &page.incr.pending_svgs {
             if p.shown(page) && p.visible(page) {
-                swaps.push((p.placeholder.clone(), Arc::new(p.raster(&page.fonts))));
+                if let Some(tree) = p.tree(self, page) {
+                    swaps.push((p.placeholder.clone(), Arc::new(p.raster(&tree, &page.fonts))));
+                }
             }
         }
         for &(node, surface) in &page.incr.pending_canvases {
