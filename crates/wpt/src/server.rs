@@ -363,8 +363,8 @@ fn fs_path(cfg: &Config, url_path: &str) -> Option<PathBuf> {
     Some(cfg.root.join(p))
 }
 
-const REPORT_JS: &str = include_str!("testharnessreport.js");
-const VENDOR_JS: &str = include_str!("testdriver-vendor.js");
+pub const REPORT_JS: &str = include_str!("testharnessreport.js");
+pub const VENDOR_JS: &str = include_str!("testdriver-vendor.js");
 
 fn respond(req: &Request, cfg: &Config) -> Response {
     if req.method == "OPTIONS" && !req.path.ends_with(".py") {

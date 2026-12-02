@@ -4,10 +4,15 @@
 //! rh-wpt run [PATH...] [--root DIR] [-j N] [--timeout MS] [--depth N]
 //!            [--baseline FILE] [--update-baseline] [--compare]
 //!            [--out FILE.jsonl] [--filter SUBSTR] [--memory-kb N] [--verbose] [--list]
+//!            [--wptserve [--python PYTHON] [--wptserve-dir DIR]]
 //! rh-wpt summary [--baseline FILE] [--depth N]
 //! rh-wpt serve [--root DIR]
-//! rh-wpt child URL TIMEOUT_MS [--verbose] [--loopback-ca PEM]
+//! rh-wpt child URL TIMEOUT_MS [--verbose] [--loopback-ca PEM] [--test-hosts DOMAIN,...]
 //! ```
+//!
+//! `--wptserve` serves the tests with the checkout's Python wptserve on
+//! its fixed ports (see `rabbithole_wpt::wptserve`); run it inside a
+//! private network namespace.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -17,6 +22,7 @@ use rabbithole_wpt::discover::{discover, TestId};
 use rabbithole_wpt::report::{self, BaselineEntry};
 use rabbithole_wpt::runner::{self, RunOptions, TestResult};
 use rabbithole_wpt::server::Server;
+use rabbithole_wpt::wptserve::{self, WptServe};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,14 +80,21 @@ impl Flags {
 }
 
 fn child(args: &[String]) -> i32 {
-    let f = Flags::parse(args, &["loopback-ca"]);
+    let f = Flags::parse(args, &["loopback-ca", "test-hosts"]);
     let (Some(url), Some(ms)) = (f.positional.first(), f.positional.get(1)) else {
         eprintln!("usage: rh-wpt child URL TIMEOUT_MS");
         return 2;
     };
-    if f.has("loopback-ca") {
-        eprintln!("--loopback-ca requires a PEM file");
+    if f.has("loopback-ca") || f.has("test-hosts") {
+        eprintln!("--loopback-ca requires a PEM file and --test-hosts a domain list");
         return 2;
+    }
+    if let Some(list) = f.value("test-hosts") {
+        let domains: Vec<&str> = list.split(',').map(str::trim).filter(|d| !d.is_empty()).collect();
+        if let Err(e) = rabbithole_engine::net::transport::install_test_hosts(&domains) {
+            eprintln!("cannot set test hosts: {e}");
+            return 2;
+        }
     }
     if let Some(file) = f.value("loopback-ca") {
         if let Err(e) = std::fs::read(file).and_then(|pem| rabbithole_engine::net::transport::install_loopback_ca(&pem)) {
@@ -123,7 +136,7 @@ fn summary(args: &[String]) -> i32 {
 }
 
 fn run(args: &[String]) -> i32 {
-    let f = Flags::parse(args, &["root", "j", "jobs", "timeout", "long-timeout", "depth", "baseline", "out", "filter", "memory-kb"]);
+    let f = Flags::parse(args, &["root", "j", "jobs", "timeout", "long-timeout", "depth", "baseline", "out", "filter", "memory-kb", "python", "wptserve-dir"]);
     let root = f.value("root").map(PathBuf::from).unwrap_or_else(rabbithole_wpt::default_root);
     if !root.join("resources/testharness.js").is_file() {
         eprintln!("no WPT checkout at {} (set --root or RH_WPT_ROOT)", root.display());
@@ -146,12 +159,31 @@ fn run(args: &[String]) -> i32 {
         }
         return 0;
     }
+    let use_wptserve = f.has("wptserve");
+    // The native server always runs (it is cheap); with --wptserve the
+    // tests are loaded from wptserve's origins instead.
     let server = match Server::start(&root) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("cannot start server: {e}");
             return 1;
         }
+    };
+    let _wptserve = if use_wptserve {
+        let dir = f.value("wptserve-dir").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("rh-wptserve-{}", std::process::id())));
+        let python = f.value("python").unwrap_or("python3");
+        match WptServe::start(&root, python, &dir, rabbithole_wpt::server::REPORT_JS, rabbithole_wpt::server::VENDOR_JS) {
+            Ok(w) => {
+                eprintln!("wptserve running from {} (log {})", root.display(), w.dir.join("wptserve.log").display());
+                Some(w)
+            }
+            Err(e) => {
+                eprintln!("cannot start wptserve: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
     };
     let timeout = f.num("timeout", 5000u64);
     let opts = RunOptions {
@@ -160,10 +192,12 @@ fn run(args: &[String]) -> i32 {
         long_timeout: Duration::from_millis(f.num("long-timeout", timeout * 3)),
         verbose: f.has("verbose"),
         memory_kb: f.num("memory-kb", 2_500_000u64),
+        wptserve: use_wptserve,
+        child_args: if use_wptserve { wptserve::child_args(&root) } else { Vec::new() },
     };
     // Children install the suite's Ahem font (see `run_child`).
     std::env::set_var("RH_WPT_AHEM", root.join("fonts/Ahem.ttf"));
-    let base = server.base();
+    let base = if use_wptserve { wptserve::test_url("") } else { server.base() };
     eprintln!("running {} tests from {} at {} with {} jobs", tests.len(), root.display(), base, opts.jobs);
     let quiet = f.has("quiet");
     let started = std::time::Instant::now();
