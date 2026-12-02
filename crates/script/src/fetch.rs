@@ -1827,7 +1827,7 @@ pub(crate) enum FetchReplyBody {
 }
 impl From<rabbithole_net::Response> for FetchReply {
     fn from(response: rabbithole_net::Response) -> Self {
-        let status_text = status_text(response.status).to_string();
+        let status_text = response.status_text.clone().unwrap_or_else(|| status_text(response.status).to_string());
         let response_type = if response.status == 0 { "opaque" } else { "basic" }.into();
         Self { response, status_text, response_type, redirected: false, body: FetchReplyBody::Buffered }
     }
@@ -1837,7 +1837,7 @@ impl From<rabbithole_net::fetch::ApiStreamResponse> for FetchReply {
     fn from(streamed: rabbithole_net::fetch::ApiStreamResponse) -> Self {
         let response = streamed.head.response;
         Self {
-            status_text: status_text(response.status).to_string(),
+            status_text: response.status_text.clone().unwrap_or_else(|| status_text(response.status).to_string()),
             response_type: streamed.head.kind.as_str().to_string(),
             redirected: streamed.head.redirected,
             response,
@@ -2782,6 +2782,7 @@ pub(crate) fn blob_url_response(url: &str) -> Option<rabbithole_net::Response> {
         charset,
         headers: vec![("content-type".into(), ty), ("content-length".into(), bytes.len().to_string())],
         body: bytes,
+        status_text: None,
     })
 }
 
@@ -3334,7 +3335,7 @@ fn xhr_complete(realm: &mut Realm, o: ObjectId, generation: u64, result: Result<
     let is_async = xhr.is_async;
     let total = response.header("content-length").and_then(|length| length.parse::<u64>().ok()).filter(|length| *length != 0);
     xhr.status = response.status;
-    xhr.status_text = status_text(response.status).to_string();
+    xhr.status_text = response.status_text.clone().unwrap_or_else(|| status_text(response.status).to_string());
     response.url.fragment = None;
     xhr.response_url = response.url.to_string();
     response.headers.retain(|(name, _)| !is_response_cookie(name));

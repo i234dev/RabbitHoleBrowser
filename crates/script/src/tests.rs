@@ -118,6 +118,7 @@ impl HostEnv for MockEnv {
                 charset: Some("utf-8".into()),
                 body: body.clone().into_bytes(),
                 headers: vec![("content-type".into(), ct.clone()), ("x-test".into(), "yes".into())],
+                status_text: None,
             }),
             None => Err(format!("no mock for {key}")),
         }

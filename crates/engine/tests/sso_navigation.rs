@@ -24,6 +24,7 @@ fn response(html: &str, headers: &[(&str, &str)]) -> Response {
         charset: Some("utf-8".into()),
         body: html.as_bytes().to_vec(),
         headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        status_text: None,
     }
 }
 
