@@ -2394,8 +2394,14 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         } else {
             v
         };
+        // (The input's current value reads the document itself: not inside
+        // the borrow below.)
+        let old_input = (tag == "input").then(|| crate::input_value::current_value(n));
         with_doc(n.doc, |doc| {
-            let old = if tag == "textarea" { doc.control_value(n.node).map(str::to_string).unwrap_or_else(|| doc.text_content(n.node)) } else { crate::input_value::current_value(n) };
+            let old = match old_input {
+                Some(old) => old,
+                None => doc.control_value(n.node).map(str::to_string).unwrap_or_else(|| doc.text_content(n.node)),
+            };
             doc.set_control_value(n.node, Some(&v));
             if old != v {
                 let end = v.encode_utf16().count();

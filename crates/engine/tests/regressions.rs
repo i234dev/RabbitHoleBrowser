@@ -591,7 +591,9 @@ fn media_text_tracks_include_track_children() {
              tt[0].mode, tt[2] === extra, tt.getTrackById('t2') === tt[1]].join();
          </script>",
     );
-    assert_eq!(eval(&e, &mut page, "r"), "2,showing,captions,metadata,disabled,t2|3,true,true,hidden,true,true");
+    // (A default track is shown by the automatic text track selection,
+    // which runs in a later task: the inline script still sees it disabled.)
+    assert_eq!(eval(&e, &mut page, "r"), "2,disabled,captions,metadata,disabled,t2|3,true,true,hidden,true,true");
 }
 
 #[test]
