@@ -107,6 +107,10 @@ pub struct IncrementalState {
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
+    /// Mutation log entries scanned since the last style flush, whether
+    /// one changed the style sheets, and the nodes they changed (see
+    /// [`Engine::style_chain_without_flush`]).
+    sheet_scan: std::cell::RefCell<(usize, bool, HashSet<NodeId, rabbithole_css::selector::BuildNodeHasher>)>,
     /// [`side_sheet_signature`] at the last style flush.
     side_sheets: u64,
     /// Device pixel ratio images were last selected for.
@@ -362,6 +366,97 @@ fn touches_sheets(doc: &Document, m: &Mutation) -> bool {
 }
 
 impl Engine {
+    /// The styles of `node` and its element ancestors for the current tree
+    /// without a style flush, when the pending changes can be resolved
+    /// along that chain alone: the sheets, the media environment and the
+    /// dynamic state are those of the last flush. None: flush instead.
+    pub fn style_chain_without_flush(&self, page: &Page, node: NodeId) -> Option<Vec<(NodeId, std::rc::Rc<rabbithole_style::ComputedStyle>)>> {
+        let se = page.incr.style.as_ref()?;
+        let log = page.doc.mutations();
+        if !page.doc.is_tracking_mutations() || log.overflow || page.resources.sheets_arrived {
+            return None;
+        }
+        if page.incr.fonts_seen != Some(page.fonts.selection_generation()) || side_sheet_signature(&page.doc) != page.incr.side_sheets {
+            return None;
+        }
+        // (The dynamic state may differ from the last flush: a recomputed
+        // part of the chain is matched against the current one.)
+        if !se.env_matches(&media_env(page.viewport, self.scripting)) || se.has_pending(&page.doc) {
+            return None;
+        }
+        // Entries scanned by an earlier call since the last flush are not
+        // scanned again (the log only grows until a flush takes it).
+        let mut scan = page.incr.sheet_scan.borrow_mut();
+        if scan.0 > log.entries.len() {
+            *scan = Default::default();
+        }
+        let (mut touched, mut changed) = (scan.1, std::mem::take(&mut scan.2));
+        for m in &log.entries[scan.0..] {
+            // (A removed subtree adds no style sheet: only a removed sheet
+            // element itself matters, which its own entry shows.)
+            touched = touched || match m {
+                Mutation::Children { parent, child } if !page.doc.is_connected(*child) => matches!(page.doc.tag(*parent), Some("style" | "link")) || matches!(page.doc.tag(*child), Some("style" | "link")),
+                _ => touches_sheets(&page.doc, m),
+            };
+            match m {
+                // Only attributes that commonly decide whether an element is
+                // rendered: a control's value or checkedness, ARIA or data
+                // attributes keep the stored style of the element (a
+                // selector on them hiding the element is not seen here).
+                Mutation::Attr { name, .. } if !matches!(name.as_str(), "class" | "id" | "style" | "hidden" | "type" | "popover" | "open" | "inert" | "dir" | "slot" | "is" | "lang") => {}
+                Mutation::Attr { node, .. } | Mutation::Node { node } => {
+                    changed.insert(*node);
+                }
+                Mutation::Children { child, .. } => {
+                    changed.insert(*child);
+                }
+                Mutation::Text { .. } => {}
+            }
+        }
+        *scan = (log.entries.len(), touched, changed);
+        if touched {
+            return None;
+        }
+        // Common case: nothing on the chain changed since the last flush.
+        let changed = &scan.2;
+        let html = page.doc.html_element()?;
+        let mut stored = Vec::new();
+        let mut cur = Some(node);
+        let mut all_stored = true;
+        while let Some(n) = cur {
+            if page.doc.element(n).is_some() {
+                match page.styles.get(n) {
+                    Some(st) if !changed.contains(&n) => stored.push((n, st.clone())),
+                    _ => {
+                        all_stored = false;
+                        break;
+                    }
+                }
+            }
+            if n == html {
+                break;
+            }
+            cur = page.doc.flat_parent(n);
+        }
+        if all_stored && stored.last().is_some_and(|&(n, _)| n == html) {
+            stored.reverse();
+            return Some(stored);
+        }
+        let base_str = page.base_url.to_string();
+        let opts = StyleOptions {
+            state: &page.state,
+            resolve_url: &|base, raw| resolve_url(base, raw),
+            document_base: &base_str,
+        };
+        let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        // Styles stored by the last flush hold above the highest changed
+        // element of the chain.
+        se.style_chain_partial(&page.doc, &opts, node, &page.styles, &|n| changed.contains(&n))
+    }
+
+
+
+
     /// Computed style of an element that has no stored style because it
     /// is not rendered (inside a `display: none` subtree): computed along
     /// its ancestor chain. Styles must be flushed first.
@@ -392,6 +487,7 @@ impl Engine {
     /// dirty (see [`Engine::flush_layout`]).
     pub fn flush_style(&self, page: &mut Page) {
         page.incr.unrendered.get_mut().clear();
+        *page.incr.sheet_scan.get_mut() = Default::default();
         let fonts_now = page.fonts.selection_generation();
         if page.incr.fonts_seen != Some(fonts_now) {
             if debug_enabled() && page.incr.fonts_seen.is_some() {

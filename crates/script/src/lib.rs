@@ -5,6 +5,8 @@
 //! run scripts, dispatch events, run timers and jobs.
 
 mod agent;
+pub use node::{is_js_mime, script_block_type, ScriptBlockType};
+pub use modules::module_script_text;
 pub use agent::Agent;
 mod aria;
 mod cssom;
@@ -31,6 +33,7 @@ pub use rabbithole_media::player::VideoReader;
 mod node;
 mod reflect;
 mod inner_text;
+mod input_value;
 mod canvas2d;
 mod webcrypto;
 pub use webcrypto::integrity_matches;
@@ -492,6 +495,7 @@ impl ScriptHost {
             inline_handlers: HashMap::default(),
             observers: Vec::new(),
             selection_changes: Vec::new(),
+            select_events: std::collections::VecDeque::new(),
             frames_pending_setup: Vec::new(),
             file_input_values: HashMap::default(),
             implicitly_focusable: HashSet::default(),
@@ -690,7 +694,7 @@ impl ScriptHost {
                 Ok(_) => Ok(()),
                 Err(e) => {
                     let msg = realm.error_to_string(&e);
-                    host::log("error", &format!("Uncaught {msg} ({url})"));
+                    host::report_error(realm, &e, url);
                     Err(msg)
                 }
             }

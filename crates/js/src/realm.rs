@@ -151,6 +151,10 @@ pub type ConsoleSink = Box<dyn FnMut(&str, String)>;
 /// Smallest growth of the thread's memory that triggers a collection (see
 /// [`Realm::maybe_gc`]).
 pub const GC_MIN_BYTES: isize = 4 << 20;
+/// Host memory of dropped frames that alone makes a collection due (at
+/// least; more when the heap's own budget is larger): a page closing a
+/// frame now and then collects on its usual schedule.
+const GC_EXTERNAL_MIN_BYTES: isize = 96 << 20;
 
 /// Objects allocated between two cycles, in percent of the objects alive
 /// after the last one (see [`GcPacing::growth`]). Marking costs in
@@ -261,6 +265,11 @@ pub struct Realm {
     /// [`crate::alloc::thread_bytes_in_use`] after the last collection, and
     /// how much it may grow before the next one.
     gc_bytes_base: isize,
+    /// Memory outside this thread's accounted allocations that the next
+    /// collection may release (see [`Realm::note_external_bytes`]).
+    gc_external_bytes: isize,
+    /// [`Realm::gc_external_bytes`] alone exceed the budget.
+    pub(crate) gc_external_due: bool,
     pub gc_bytes_budget: isize,
     /// Incremental collector pacing (see [`Realm::maybe_gc`]).
     pub(crate) gcx: GcPacing,
@@ -561,6 +570,8 @@ impl Realm {
             new_target_stack: Vec::new(),
             gc_threshold: 200_000,
             gc_bytes_base: 0,
+            gc_external_bytes: 0,
+            gc_external_due: false,
             gc_bytes_budget: GC_MIN_BYTES,
             gcx: GcPacing::from_env(),
             deadline: None,
@@ -1089,6 +1100,20 @@ impl Realm {
         freed
     }
 
+    /// Count `bytes` the host holds for heap objects that may now be
+    /// garbage (a weak realm's documents, styles and layout) towards the
+    /// growth that triggers the next collection: those bytes are not this
+    /// thread's accounted allocations, so without this a page that drops
+    /// frames while allocating little never collects them.
+    pub fn note_external_bytes(&mut self, bytes: isize) {
+        self.gc_external_bytes += bytes.max(0);
+        // Past the budget: a collection is due, even if the script reaches
+        // few safe points outside natives (see `call_native`).
+        if self.gc_external_bytes > self.gc_bytes_budget.max(GC_EXTERNAL_MIN_BYTES) {
+            self.gc_external_due = true;
+        }
+    }
+
     /// Thresholds for the next cycle, from the heap left by this one.
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
         let freed = self.heap.last_freed;
@@ -1112,6 +1137,8 @@ impl Realm {
             );
         }
         self.gc_bytes_base = in_use;
+        self.gc_external_bytes = 0;
+        self.gc_external_due = false;
         self.gc_bytes_budget = (in_use / 2).max(GC_MIN_BYTES);
     }
 
@@ -1124,7 +1151,7 @@ impl Realm {
         // A new object reuses a free heap slot without allocating, so the
         // slots are counted separately.
         let grown = crate::alloc::thread_bytes_in_use() - self.gc_bytes_base + (self.heap.allocated_since_gc * crate::heap::SLOT_BYTES) as isize;
-        grown * den as isize > self.gc_bytes_budget * num as isize
+        grown * den as isize > self.gc_bytes_budget * num as isize || self.gc_external_due
     }
 
     /// One step of the incremental collector (starting a cycle when none
@@ -1226,7 +1253,7 @@ impl Realm {
         let p = &self.gcx;
         let alloc = self.heap.allocated_total - p.last_alloc;
         let bytes = crate::alloc::thread_bytes_in_use() - p.last_bytes;
-        if alloc < GC_SLICE_OBJECTS && bytes < GC_SLICE_BYTES {
+        if alloc < GC_SLICE_OBJECTS && bytes < GC_SLICE_BYTES && !self.gc_external_due {
             return;
         }
         let during = (self.heap.allocated_total - p.cycle_alloc) as isize;

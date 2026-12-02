@@ -27,7 +27,21 @@ pub struct AttrSelector {
     pub op: AttrOp,
     pub value: String,
     pub case_insensitive: bool,
+    /// No `i`/`s` flag and an attribute whose value HTML compares without
+    /// ASCII case on HTML elements in HTML documents (HTML "case-sensitivity
+    /// of selectors").
+    pub html_case_insensitive: bool,
 }
+
+/// Attributes whose values selectors match ASCII case-insensitively on
+/// HTML elements in HTML documents.
+const HTML_CASE_INSENSITIVE_ATTRS: &[&str] = &[
+    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked", "clear", "codetype",
+    "color", "compact", "declare", "defer", "dir", "direction", "disabled", "enctype", "face", "frame",
+    "hreflang", "http-equiv", "lang", "language", "link", "media", "method", "multiple", "nohref", "noresize",
+    "noshade", "nowrap", "readonly", "rel", "rev", "rules", "scope", "scrolling", "selected", "shape",
+    "target", "text", "type", "valign", "valuetype", "vlink",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pseudo {
@@ -634,7 +648,7 @@ impl<'a> SelectorParser<'a> {
         self.skip_ws();
         let op = match self.peek() {
             None if self.eof_closes => {
-                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false });
+                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false, html_case_insensitive: false });
             }
             Some(Token::CloseBracket) => {
                 self.pos += 1;
@@ -644,6 +658,7 @@ impl<'a> SelectorParser<'a> {
                     op: AttrOp::Exists,
                     value: String::new(),
                     case_insensitive: false,
+                    html_case_insensitive: false,
                 });
             }
             Some(Token::Delim('=')) => {
@@ -674,7 +689,9 @@ impl<'a> SelectorParser<'a> {
         };
         self.skip_ws();
         let mut ci = false;
+        let mut flag_given = false;
         if let Some(Token::Ident(flag)) = self.peek() {
+            flag_given = true;
             ci = flag.eq_ignore_ascii_case("i");
             if !ci && !flag.eq_ignore_ascii_case("s") { return None; }
             self.pos += 1;
@@ -686,10 +703,12 @@ impl<'a> SelectorParser<'a> {
             None if eof_closes => {}
             _ => return None,
         }
+        let html_case_insensitive = !flag_given && namespace.is_none() && HTML_CASE_INSENSITIVE_ATTRS.iter().any(|a| a.eq_ignore_ascii_case(&name));
         Some(AttrSelector {
             any_namespace, namespace,
             name,
             op,
+            html_case_insensitive,
             value,
             case_insensitive: ci,
         })
@@ -1723,14 +1742,29 @@ fn child_index(doc: &Document, node: NodeId, of_type: bool, from_end: bool) -> i
 pub fn attr_value_matches(a: &AttrSelector, v: Option<&str>) -> bool {
     let Some(v) = v else { return false };
     a.op == AttrOp::Exists
-        || if a.case_insensitive {
-            attr_op_matches(&a.op, &v.to_ascii_lowercase(), &a.value.to_ascii_lowercase())
+        || if a.case_insensitive || a.html_case_insensitive {
+            attr_op_matches_ci(&a.op, v, &a.value)
         } else {
             attr_op_matches(&a.op, v, &a.value)
         }
 }
 
 /// Compare an attribute value `v` with a selector's `want` by `op`.
+/// [`attr_op_matches`] ignoring ASCII case, without lower-cased copies.
+fn attr_op_matches_ci(op: &AttrOp, v: &str, want: &str) -> bool {
+    let (vb, wb) = (v.as_bytes(), want.as_bytes());
+    let starts = |s: &[u8]| s.len() >= wb.len() && s[..wb.len()].eq_ignore_ascii_case(wb);
+    match op {
+        AttrOp::Exists => true,
+        AttrOp::Equals => vb.eq_ignore_ascii_case(wb),
+        AttrOp::Includes => v.split_ascii_whitespace().any(|x| x.eq_ignore_ascii_case(want)),
+        AttrOp::DashMatch => vb.eq_ignore_ascii_case(wb) || (starts(vb) && vb.get(wb.len()) == Some(&b'-')),
+        AttrOp::Prefix => !wb.is_empty() && starts(vb),
+        AttrOp::Suffix => !wb.is_empty() && vb.len() >= wb.len() && vb[vb.len() - wb.len()..].eq_ignore_ascii_case(wb),
+        AttrOp::Substring => !wb.is_empty() && vb.len() >= wb.len() && vb.windows(wb.len()).any(|w| w.eq_ignore_ascii_case(wb)),
+    }
+}
+
 fn attr_op_matches(op: &AttrOp, v: &str, want: &str) -> bool {
     match op {
         AttrOp::Exists => true,
@@ -1787,8 +1821,9 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
         }
     }
     for a in &c.attrs {
-        let matches_value = |v: &str| a.op == AttrOp::Exists || if a.case_insensitive {
-            attr_op_matches(&a.op, &v.to_ascii_lowercase(), &a.value.to_ascii_lowercase())
+        let ci = a.case_insensitive || (a.html_case_insensitive && doc.is_html && el.ns == rabbithole_dom::Namespace::Html);
+        let matches_value = |v: &str| a.op == AttrOp::Exists || if ci {
+            attr_op_matches_ci(&a.op, v, &a.value)
         } else {
             attr_op_matches(&a.op, v, &a.value)
         };
@@ -2052,19 +2087,37 @@ fn parse_num(v: Option<&str>) -> Option<f64> {
 }
 
 /// `Some(out_of_range)` for inputs with a range limitation.
+/// `:in-range` (`Some(false)`) / `:out-of-range` (`Some(true)`): inputs
+/// whose type has a range limitation (a minimum or maximum) and that are
+/// candidates for constraint validation; out of range when suffering from
+/// an underflow or overflow (time inputs with min > max have a reversed
+/// range).
 fn range_state(doc: &Document, node: NodeId) -> Option<bool> {
+    use rabbithole_dom::input_value as iv;
     let el = doc.element(node)?;
-    let t = input_type(el);
-    if el.tag != "input" || !matches!(t.as_str(), "number" | "range") {
+    if el.tag != "input" || el.ns != rabbithole_dom::Namespace::Html {
         return None;
     }
-    let min = parse_num(el.attr("min"));
-    let max = parse_num(el.attr("max"));
-    if t == "number" && min.is_none() && max.is_none() {
+    let t = iv::input_type_keyword(el.attr("type"));
+    if !iv::has_numeric_value(t) {
         return None;
     }
-    let Some(v) = parse_num(doc.control_value(node)) else { return Some(false) };
-    Some((t == "number" && min.is_some_and(|m| v < m)) || (t == "number" && max.is_some_and(|m| v > m)))
+    let attr = |name: &str| el.attr(name).map(str::to_string);
+    let (min, max) = (iv::minimum(t, &attr), iv::maximum(t, &attr));
+    if min.is_none() && max.is_none() {
+        return None;
+    }
+    if !is_validation_candidate(doc, node) {
+        return None;
+    }
+    let value = iv::sanitize(t, doc.control_value(node).unwrap_or(""), &attr);
+    let Some(v) = iv::string_to_number(t, &value) else { return Some(false) };
+    if let (Some(lo), Some(hi)) = (min, max) {
+        if t == "time" && lo > hi {
+            return Some(v > hi && v < lo);
+        }
+    }
+    Some(min.is_some_and(|m| v < m) || max.is_some_and(|m| v > m))
 }
 
 /// The internal attribute marking a control's user validity as set.
@@ -2133,10 +2186,7 @@ fn is_invalid_control(doc: &Document, node: NodeId) -> bool {
                 "url" => !v
                     .split_once(':')
                     .is_some_and(|(scheme, _)| scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))),
-                "number" => match parse_num(Some(v)) {
-                    None => false,
-                    Some(n) => parse_num(el.attr("min")).is_some_and(|m| n < m) || parse_num(el.attr("max")).is_some_and(|m| n > m),
-                },
+                "number" | "range" | "date" | "month" | "week" | "time" | "datetime-local" => range_state(doc, node) == Some(true),
                 _ => false,
             }
         }

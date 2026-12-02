@@ -426,6 +426,12 @@ pub(crate) fn note_slotchange_listener() {
 
 /// Called after an attribute change.
 pub(crate) fn on_attribute(n: NodeRef, name: &str, old: Option<String>, new: Option<&str>) {
+    if name == "type" && old.as_deref() != new {
+        crate::input_value::type_changed(n, old.as_deref(), new);
+    }
+    if (name == "crossorigin" || name == "referrerpolicy") && n.doc == 0 {
+        crate::element::img_fetch_attribute_changed(n, name, old.as_deref(), new);
+    }
     if name == "nonce" {
         crate::reflect::nonce_attribute_changed(n, new);
     }

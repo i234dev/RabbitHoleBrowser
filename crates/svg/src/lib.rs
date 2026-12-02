@@ -116,6 +116,12 @@ impl SvgTree {
         (self.built.width, self.built.height, self.built.viewbox)
     }
 
+    /// Whether the root's `width` / `height` attributes are zero (natural
+    /// dimensions of zero, which [`Self::intrinsic_size`] leaves out).
+    pub fn zero_size(&self) -> (bool, bool) {
+        self.built.zero_size
+    }
+
     /// Size to use when laid out with the given available dimensions (CSS
     /// replaced-element sizing using the intrinsic ratio from `viewBox`).
     pub fn resolve_size(&self, width: Option<f32>, height: Option<f32>) -> (f32, f32) {

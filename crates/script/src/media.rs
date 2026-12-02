@@ -35,9 +35,13 @@ pub(crate) fn note_attribute(n: NodeRef, name: &str) {
     if name != "src" || !hooked() {
         return;
     }
-    let media = with_doc(n.doc, |d| d.element(n.node).is_some_and(|e| is_media_tag(&e.tag)));
-    if media {
-        with_media(|m| m.pending.push((n, "src")));
+    let what = with_doc(n.doc, |d| match d.element(n.node) {
+        Some(e) if is_media_tag(&e.tag) => Some("src"),
+        Some(e) if e.tag == "track" => Some("tracksrc"),
+        _ => None,
+    });
+    if let Some(what) = what {
+        with_media(|m| m.pending.push((n, what)));
         rabbithole_js::request_post_native();
     }
 }
@@ -54,6 +58,10 @@ pub(crate) fn note_child_list(parent: NodeRef, added: &[NodeRef], removed: &[Nod
             for a in list {
                 if parent_media && what == "inserted" && d.element(a.node).is_some_and(|e| e.tag == "source") {
                     found.push((parent, "source"));
+                }
+                // <track> children of a media element (text track lists).
+                if parent_media && d.element(a.node).is_some_and(|e| e.tag == "track") {
+                    found.push((*a, if what == "inserted" { "trackinserted" } else { "trackremoved" }));
                 }
                 for x in d.descendants(a.node) {
                     if d.element(x).is_some_and(|e| is_media_tag(&e.tag)) {

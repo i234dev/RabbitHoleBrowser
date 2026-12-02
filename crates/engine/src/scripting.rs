@@ -648,6 +648,13 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.with_frame_layout(frame, read).unwrap_or(false)
     }
+    fn style_chain_without_flush(&mut self, node: NodeId) -> Option<Vec<(NodeId, Rc<ComputedStyle>)>> {
+        // (Clean styles are read from the last flush.)
+        if !self.page.script.dom_dirty || self.page.anim.script.is_some() {
+            return None;
+        }
+        self.engine.style_chain_without_flush(self.page, node)
+    }
     fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>> {
         let r = if self.page.script.dom_dirty {
             // Scripts often interleave style writes and reads. Flush the
@@ -794,8 +801,15 @@ impl HostEnv for EngineEnv<'_> {
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
         Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), None))
     }
-    fn image_pixels(&mut self, node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
-        self.page.images.get(&node).filter(|img| !img.broken).map(|img| (img.width, img.height, img.pixels().to_vec()))
+    fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
+        let img = self.page.images.get(&node).filter(|img| !img.broken)?.clone();
+        // Only images turned by their EXIF orientation look at the style.
+        if let Some(raw) = img.unoriented.as_ref().filter(|_| honor_orientation) {
+            if self.computed_style(node).is_some_and(|s| s.image_orientation_none) {
+                return Some((raw.width, raw.height, raw.pixels().to_vec()));
+            }
+        }
+        Some((img.width, img.height, img.pixels().to_vec()))
     }
     fn set_canvas_surface(&mut self, node: NodeId, surface: u32, width: u32, height: u32) -> bool {
         crate::present::canvas_surface_shown(self.page, node, surface, width, height);
@@ -1849,6 +1863,13 @@ impl Engine {
         // Prefetched images are already available, but their listeners
         // must run before the window and owning iframe report completion.
         out.merge(self.fire_image_events(page, true));
+        // Images inserted by scripts (or DOMContentLoaded listeners) start
+        // their requests once styled: they delay the load event too. (Frame
+        // documents are styled by their owner, which knows their visibility
+        // for lazy loading.)
+        if page.frame_depth == 0 {
+            self.restyle(page);
+        }
         if page.has_load_delaying_resource() {
             page.script.waiting_for_load = true;
             out.merge(self.settle(page, false));

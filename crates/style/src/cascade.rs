@@ -3765,6 +3765,10 @@ pub struct ResolvedFontShorthand {
     pub weight: u16,
     pub italic: bool,
     pub families: Vec<FontFamilyName>,
+    /// `small-caps` was given.
+    pub small_caps: bool,
+    /// The width keyword (`font-stretch`), in percent.
+    pub stretch: Option<u16>,
 }
 
 /// Resolve the existing CSS font-shorthand grammar against an explicit base.
@@ -3817,6 +3821,8 @@ pub fn resolve_font_shorthand(value: &[Token], parent: &ComputedStyle, context: 
         weight,
         italic: matches!(parsed.style, Some(FontStyle::Italic)),
         families,
+        small_caps: parsed.small_caps,
+        stretch: parsed.stretch,
     })
 }
 

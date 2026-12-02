@@ -60,6 +60,9 @@ pub struct ModuleState {
     pub import_map_nodes: HashSet<NodeId>,
     /// Whether the document has been scanned for import maps at least once.
     pub scanned: bool,
+    /// A module of the graph being loaded could not be fetched (an error
+    /// event at the script element, not a reported exception).
+    pub fetch_failed: bool,
     /// `import_map` normalised against a base URL (the map and base it was
     /// computed from, to notice changes): resolving a specifier must not
     /// re-parse every key of a large map.
@@ -276,31 +279,75 @@ fn resolve_from(referrer: &str, specifier: &str) -> Result<Url, String> {
 
 // ------------------------------------------------------------------ loader
 
-/// What a fetched module is.
+/// The module type a module request asks for (its `type` import
+/// attribute; HTML "module type").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModuleKind {
     JavaScript,
     Json,
     Css,
+    Text,
 }
 
-fn module_kind(url: &Url, content_type: &str) -> ModuleKind {
-    let path = url.path.to_ascii_lowercase();
-    if content_type.ends_with("json") || path.ends_with(".json") {
-        ModuleKind::Json
-    } else if content_type == "text/css" || path.ends_with(".css") {
-        ModuleKind::Css
-    } else {
-        ModuleKind::JavaScript
+impl ModuleKind {
+    fn from_attribute(ty: Option<&str>) -> Option<ModuleKind> {
+        match ty {
+            None => Some(ModuleKind::JavaScript),
+            Some("json") => Some(ModuleKind::Json),
+            Some("css") => Some(ModuleKind::Css),
+            Some("text") => Some(ModuleKind::Text),
+            Some(_) => None,
+        }
     }
+
+    /// Whether a response with this MIME type essence may be used for the
+    /// module type (HTML "fetch a single module script", step 13).
+    fn accepts(self, url: &Url, content_type: &str) -> bool {
+        match self {
+            // Local files and other URLs without a declared type are
+            // treated as JavaScript.
+            ModuleKind::JavaScript => crate::node::is_js_mime(content_type) || (content_type.is_empty() && !url.is_http()),
+            ModuleKind::Json => is_json_mime(content_type),
+            ModuleKind::Css => content_type == "text/css",
+            ModuleKind::Text => true,
+        }
+    }
+}
+
+/// MIME Sniffing "JSON MIME type": a subtype ending in `+json`, or
+/// `application/json` / `text/json`.
+fn is_json_mime(essence: &str) -> bool {
+    let token = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    let Some((ty, sub)) = essence.split_once('/') else { return false };
+    if !token(ty) || !token(sub) {
+        return false;
+    }
+    essence == "application/json" || essence == "text/json" || sub.ends_with("+json")
+}
+
+/// The source text of a fetched module script with JavaScript module type,
+/// or `None` when its MIME type does not allow running it.
+pub fn module_script_text(resp: &rabbithole_net::Response) -> Option<String> {
+    ModuleKind::JavaScript.accepts(&resp.url, &resp.content_type).then(|| utf8_decode(&resp.body))
+}
+
+/// Module scripts are always UTF-8 ("UTF-8 decode": a UTF-8 BOM is
+/// removed, other byte order marks are not honoured).
+fn utf8_decode(body: &[u8]) -> String {
+    String::from_utf8_lossy(body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body)).into_owned()
 }
 
 /// The realm's module loader: resolve, fetch (synchronously), compile and
 /// cache by URL.
-fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<ModuleId, Value> {
+fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<ModuleId, Value> {
     if !state().borrow().modules.scanned {
         collect_import_maps(realm);
     }
+    let (specifier, ty) = rabbithole_js::modules::split_module_request(request);
+    let Some(kind) = ModuleKind::from_attribute(ty) else {
+        let msg = format!("\"{}\" is not a valid module type.", ty.unwrap_or_default());
+        return Err(realm.throw_type_error(&msg));
+    };
     let url = match resolve_from(referrer, specifier) {
         Ok(u) => u,
         Err(msg) => {
@@ -313,19 +360,25 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         }
     };
     let key = url.to_string();
-    if let Some(id) = state().borrow().modules.cache.get(&key) {
+    // The module map is keyed by (URL, module type).
+    let map_key = match kind {
+        ModuleKind::JavaScript => key.clone(),
+        _ => format!("{}\u{0}{key}", ty.unwrap_or_default()),
+    };
+    if let Some(id) = state().borrow().modules.cache.get(&map_key) {
         return Ok(*id);
     }
-    // Content Security Policy before the request (by the type its URL
-    // suggests; the response's type is checked again below).
-    let guessed = match module_kind(&url, "") {
+    // Content Security Policy before the request, by the module's type:
+    // JSON and text modules are connect-src requests, CSS modules
+    // style-src-elem ones.
+    let directive = match kind {
         ModuleKind::JavaScript => "script-src-elem",
-        ModuleKind::Json => "connect-src",
+        ModuleKind::Json | ModuleKind::Text => "connect-src",
         ModuleKind::Css => "style-src-elem",
     };
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
-    if url.scheme != "blob" && crate::csp::blocks_module(realm, guessed, &url, nonce.as_deref(), false) {
+    if url.scheme != "blob" && crate::csp::blocks_module(realm, directive, &url, nonce.as_deref(), false) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
         if !realm.is_dynamic_module_load() {
             host::log("error", &msg);
@@ -341,14 +394,16 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
     let started = std::time::Instant::now();
     // blob: URLs (URL.createObjectURL) are served from the page's store.
     prefetch_requests_of(realm, referrer);
-    if let Some(id) = take_compiled(&key) {
-        state().borrow_mut().modules.cache.insert(key, id);
-        prefetch_requests(realm, id);
-        return Ok(id);
+    if kind == ModuleKind::JavaScript {
+        if let Some(id) = take_compiled(&key) {
+            state().borrow_mut().modules.cache.insert(map_key, id);
+            prefetch_requests(realm, id);
+            return Ok(id);
+        }
     }
     let resp = if url.scheme == "blob" {
         crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
-    } else if let Some(r) = wait_prefetched(realm, &key) {
+    } else if let Some(r) = if kind == ModuleKind::JavaScript { wait_prefetched(realm, &key) } else { None } {
         r
     } else {
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
@@ -359,16 +414,11 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         }
         with_env(|env| env.fetch(request))
     };
-    // Content Security Policy for the module request: JSON modules are
-    // connect-src requests, CSS modules style-src-elem ones.
+    // Content Security Policy after a redirect: the final URL is checked
+    // too (with the directive of the module's type).
     if let Ok(r) = &resp {
-        let effective = match module_kind(&url, &r.content_type) {
-            ModuleKind::JavaScript => "script-src-elem",
-            ModuleKind::Json => "connect-src",
-            ModuleKind::Css => "style-src-elem",
-        };
         let redirected = r.url.without_fragment() != url.without_fragment();
-        if (effective != guessed && crate::csp::blocks_module(realm, effective, &url, nonce.as_deref(), false)) || (redirected && crate::csp::blocks_module(realm, effective, &r.url, nonce.as_deref(), true)) {
+        if redirected && crate::csp::blocks_module(realm, directive, &r.url, nonce.as_deref(), true) {
             let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
             if !realm.is_dynamic_module_load() {
                 host::log("error", &msg);
@@ -376,13 +426,15 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
             return Err(realm.throw_type_error(&msg));
         }
     }
-    let (text, kind) = match resp {
-        Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), module_kind(&url, &r.content_type)),
+    let text = match resp {
+        Ok(r) if r.status < 400 && kind.accepts(&url, &r.content_type) => utf8_decode(&r.body),
         other => {
             let reason = match other {
+                Ok(r) if r.status < 400 => format!("unexpected MIME type \"{}\"", r.content_type),
                 Ok(r) => format!("HTTP {}", r.status),
                 Err(e) => e,
             };
+            state().borrow_mut().modules.fetch_failed = true;
             let msg = if realm.is_dynamic_module_load() { format!("Failed to fetch dynamically imported module: {key}") } else { format!("Failed to load module script: {key}") };
             if !realm.is_dynamic_module_load() {
                 host::log("error", &format!("Failed to load module \"{specifier}\" ({key}) imported from {referrer}: {reason}"));
@@ -412,13 +464,16 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
             realm.create_synthetic_module(&key, vec![("default".into(), value)])
         }
         ModuleKind::Css => {
-            // CSS module scripts are a stub: the default export is an
-            // empty object instead of a constructed CSSStyleSheet.
-            let sheet = Value::Object(realm.new_object());
+            // A constructed CSSStyleSheet with the module's text.
+            let sheet = css_module_sheet(realm, &text).inspect_err(|e| {
+                let msg = realm.error_to_string(e);
+                host::log("error", &format!("Failed to create CSS module \"{specifier}\" ({key}): {msg}"));
+            })?;
             realm.create_synthetic_module(&key, vec![("default".into(), sheet)])
         }
+        ModuleKind::Text => realm.create_synthetic_module(&key, vec![("default".into(), Value::str(&text))]),
     };
-    state().borrow_mut().modules.cache.insert(key, id);
+    state().borrow_mut().modules.cache.insert(map_key, id);
     if kind == ModuleKind::JavaScript {
         prefetch_requests(realm, id);
     }
@@ -457,7 +512,11 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
     }
     let doc_url = with_env(|env| env.document_url());
     for spec in specs {
-        let Ok(url) = resolve_from(&referrer, &spec) else { continue };
+        let (spec, ty) = rabbithole_js::modules::split_module_request(&spec);
+        if ty.is_some() {
+            continue;
+        }
+        let Ok(url) = resolve_from(&referrer, spec) else { continue };
         let nonce = crate::csp::nonce_for(realm, &referrer);
         if !url.is_http() || crate::csp::would_block_module(&url, nonce.as_deref()) {
             continue;
@@ -522,8 +581,8 @@ fn pump_prefetches(realm: &mut Realm) {
     };
     for (key, r) in done {
         let compiled = match &r {
-            Ok(resp) if resp.status < 400 => Url::parse_absolute(&key).filter(|u| module_kind(u, &resp.content_type) == ModuleKind::JavaScript).and_then(|_| {
-                let text = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
+            Ok(resp) if resp.status < 400 => Url::parse_absolute(&key).filter(|u| ModuleKind::JavaScript.accepts(u, &resp.content_type)).and_then(|_| {
+                let text = utf8_decode(&resp.body);
                 realm.compile_module(&text, &key).ok()
             }),
             _ => None,
@@ -538,6 +597,16 @@ fn pump_prefetches(realm: &mut Realm) {
             }
         }
     }
+}
+
+/// `new CSSStyleSheet()` with `replaceSync(text)` applied.
+fn css_module_sheet(realm: &mut Realm, text: &str) -> JsResult<Value> {
+    let global = Value::Object(realm.global());
+    let ctor = realm.get_str(global, "CSSStyleSheet")?;
+    let sheet = realm.construct(ctor.clone(), &[], ctor)?;
+    let replace = realm.get_str(sheet.clone(), "replaceSync")?;
+    realm.call(replace, sheet.clone(), &[Value::str(text)])?;
+    Ok(sheet)
 }
 
 fn parse_json(realm: &mut Realm, text: &str) -> JsResult<Value> {
@@ -581,13 +650,19 @@ pub(crate) fn during_module_script<T>(run: impl FnOnce() -> T) -> T {
 /// dependencies), evaluate and drain jobs. Errors are logged.
 pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str) -> Result<(), String> {
     collect_import_maps(realm);
+    state().borrow_mut().modules.fetch_failed = false;
     let r = during_module_script(|| realm.run_module(source, url));
     realm.run_jobs();
     match r {
         Ok(_) => Ok(()),
         Err(e) => {
             let msg = realm.error_to_string(&e);
-            host::log("error", &format!("Uncaught {msg} ({url})"));
+            // A graph that failed to fetch is not an exception to report.
+            if std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
+                host::log("error", &format!("Uncaught {msg} ({url})"));
+            } else {
+                host::report_error(realm, &e, url);
+            }
             Err(msg)
         }
     }

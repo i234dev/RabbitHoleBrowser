@@ -4,6 +4,19 @@
 // collections), tables, media elements, templates, DOMStringMap, misc.
 (function () {
   'use strict';
+  // A canonical array index string ("0", "17"; not "01"): a char loop,
+  // not a regular expression (proxy traps run on every property access).
+  const isIndexKey = (k) => {
+    if (typeof k !== 'string' || k.length === 0 || k.length > 10 || (k.length > 1 && k.charCodeAt(0) === 48)) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
+  // Only ASCII digits (leading zeros allowed).
+  const isDigits = (k) => {
+    if (typeof k !== 'string' || k.length === 0) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -489,14 +502,25 @@
         f.valueMissing = !group.some((r) => r.checked);
       } else if (type === 'file') f.valueMissing = !(el.files && el.files.length);
       else if (name === 'select') f.valueMissing = el.selectedIndex < 0 || (el.options[el.selectedIndex] && el.options[el.selectedIndex].value === '' && !el.multiple && el.options[el.selectedIndex].index === 0);
-      else f.valueMissing = value === '';
+      // Value-mode inputs and textareas are only missing a value while
+      // mutable (not disabled, not read-only).
+      else f.valueMissing = value === '' && !el.disabled && !el.hasAttribute('readonly');
     }
     if (value !== '') {
       if (type === 'email') f.typeMismatch = !(el.multiple ? value.split(',').every((v) => EMAIL.test(v.trim())) : EMAIL.test(value));
       if (type === 'url') f.typeMismatch = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value) || (() => { try { new URL(value); return false; } catch (e) { return true; } })();
       const pattern = el.getAttribute && el.getAttribute('pattern');
       if (pattern !== null && pattern !== undefined && ['text', 'search', 'tel', 'url', 'email', 'password'].includes(type)) {
-        try { f.patternMismatch = !new RegExp('^(?:' + pattern + ')$', 'v').test(value); } catch (e) { try { f.patternMismatch = !new RegExp('^(?:' + pattern + ')$', 'u').test(value); } catch (e2) {} }
+        // Compiled with the `v` flag; an invalid pattern is ignored. Each
+        // value of an `<input type=email multiple>` must match.
+        let re = null;
+        // (The pattern must compile on its own first: ")|(a" cannot
+        // escape the anchoring group.)
+        try { new RegExp(pattern, 'v'); re = new RegExp('^(?:' + pattern + ')$', 'v'); } catch (e) {}
+        if (re) {
+          const values = type === 'email' && el.multiple ? value.split(',').map((v) => v.trim()) : [value];
+          f.patternMismatch = !values.every((v) => re.test(v));
+        }
       }
       const len = value.length;
       const maxL = parseInt(el.getAttribute('maxlength'), 10), minL = parseInt(el.getAttribute('minlength'), 10);
@@ -507,8 +531,13 @@
         if (Number.isNaN(n)) f.badInput = type === 'number' ? false : false;
         else {
           const min = numValue(type, el.getAttribute('min') || ''), max = numValue(type, el.getAttribute('max') || '');
-          if (!Number.isNaN(min) && n < min) f.rangeUnderflow = true;
-          if (!Number.isNaN(max) && n > max) f.rangeOverflow = true;
+          if (type === 'time' && !Number.isNaN(min) && !Number.isNaN(max) && min > max) {
+            // A reversed range (times wrap around midnight).
+            if (n > max && n < min) f.rangeUnderflow = f.rangeOverflow = true;
+          } else {
+            if (!Number.isNaN(min) && n < min) f.rangeUnderflow = true;
+            if (!Number.isNaN(max) && n > max) f.rangeOverflow = true;
+          }
           const stepAttr = (el.getAttribute('step') || '').toLowerCase();
           if (stepAttr !== 'any') {
             const unit = type === 'time' || type === 'datetime-local' ? 1000 : type === 'date' ? 86400000 : type === 'week' ? 604800000 : 1;
@@ -873,22 +902,37 @@
       get: options, configurable: true, enumerable: true,
     });
   }
-  method(g.HTMLSelectElement, 'showPicker', function () {});
-  method(g.HTMLInputElement, 'showPicker', function () {});
+  // showPicker(): mutable controls, transient activation (consumed), and
+  // same-origin with the top-level document except for file and color.
+  const NO_READONLY = ['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'];
+  function showPickerChecks(el, iface, readonlyApplies) {
+    if (el.matches(':disabled') || (readonlyApplies && el.hasAttribute('readonly'))) throw domError(`Failed to execute 'showPicker' on '${iface}': ${iface === 'HTMLSelectElement' ? 'Select' : 'Input'} element is disabled or readonly.`, 'InvalidStateError');
+    if (!(iface === 'HTMLInputElement' && (el.type === 'file' || el.type === 'color'))) {
+      let crossOrigin = false;
+      try { void g.top.document; } catch (e) { crossOrigin = true; }
+      if (crossOrigin) throw domError(`Failed to execute 'showPicker' on '${iface}': showPicker() called from cross-origin iframe.`, 'SecurityError');
+    }
+    if (!(N.hasTransientActivation && N.hasTransientActivation())) throw domError(`Failed to execute 'showPicker' on '${iface}': showPicker() requires a user gesture.`, 'NotAllowedError');
+    N.consumeUserActivation();
+  }
+  method(g.HTMLSelectElement, 'showPicker', function () { showPickerChecks(this, 'HTMLSelectElement', false); }, true);
+  method(g.HTMLInputElement, 'showPicker', function () { showPickerChecks(this, 'HTMLInputElement', !NO_READONLY.includes(this.type)); }, true);
+  // valueAsDate: dates, weeks and times are time values (valueAsNumber);
+  // months count months since 1970 and map to the first of the month.
   acc(g.HTMLInputElement, 'valueAsDate', function () {
-    if (!['date', 'month', 'week', 'time', 'datetime-local'].includes(this.type) || this.type === 'datetime-local') return null;
-    const n = numValue(this.type, this.value);
+    if (!['date', 'month', 'week', 'time'].includes(this.type)) return null;
+    const n = this.valueAsNumber;
     if (Number.isNaN(n)) return null;
-    if (this.type === 'month') return new Date(Date.UTC(1970 + Math.floor(n / 12), n % 12, 1));
+    if (this.type === 'month') return new Date(Date.UTC(1970 + Math.floor(n / 12), ((n % 12) + 12) % 12, 1));
     return new Date(n);
   }, function (d) {
+    if (!['date', 'month', 'week', 'time'].includes(this.type)) throw domError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.", 'InvalidStateError');
     if (d === null) { this.value = ''; return; }
     if (!(d instanceof Date)) throw new TypeError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': The provided value is not a Date.");
-    const iso = d.toISOString();
-    if (this.type === 'date') this.value = iso.slice(0, 10);
-    else if (this.type === 'month') this.value = iso.slice(0, 7);
-    else if (this.type === 'time') this.value = iso.slice(11, 16);
-    else throw domError("This input element does not support Date values.", 'InvalidStateError');
+    const t = d.getTime();
+    if (Number.isNaN(t)) { this.value = ''; return; }
+    if (this.type === 'month') this.valueAsNumber = (d.getUTCFullYear() - 1970) * 12 + d.getUTCMonth();
+    else this.valueAsNumber = t;
   });
   for (const C of [g.HTMLTextAreaElement]) {
     acc(C, 'selectionDirection', function () { return 'none'; }, function () {});
@@ -942,10 +986,90 @@
       return d && d.contentType === 'image/svg+xml' ? d : null;
     });
   }
-  function labelsFor(el) {
+  // A live NodeList over `read()` (indexed access, length, item(),
+  // forEach() and iteration recompute it).
+  function liveNodeList(read) {
+    const target = Object.create(g.NodeList.prototype);
+    const own = (k, v) => Object.defineProperty(target, k, { value: v, configurable: true });
+    Object.defineProperty(target, 'length', { get: () => read().length, configurable: true });
+    own('item', (i) => read()[i >>> 0] ?? null);
+    own('forEach', function (cb, thisArg) { read().forEach((n, i) => cb.call(thisArg, n, i, this)); });
+    own('entries', () => read().entries());
+    own('keys', () => read().keys());
+    own('values', () => read().values());
+    own(Symbol.iterator, () => read()[Symbol.iterator]());
+    const index = (k) => isIndexKey(k) ? +k : -1;
+    return new Proxy(target, {
+      get(t, k, r) { const i = index(k); return i >= 0 ? read()[i] : Reflect.get(t, k, r); },
+      has(t, k) { const i = index(k); return i >= 0 ? i < read().length : Reflect.has(t, k); },
+      set(t, k, v) { return index(k) >= 0 ? false : Reflect.set(t, k, v); },
+      getOwnPropertyDescriptor(t, k) { const i = index(k); if (i >= 0) { const v = read()[i]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; } return Reflect.getOwnPropertyDescriptor(t, k); },
+      ownKeys(t) { return [...read().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+    });
+  }
+  // A live HTMLCollection over `read()` (indices, length, item(),
+  // namedItem() and iteration recompute it).
+  function liveHTMLCollection(read) {
+    const target = Object.create(g.HTMLCollection.prototype);
+    const own = (k, v) => Object.defineProperty(target, k, { value: v, configurable: true });
+    Object.defineProperty(target, 'length', { get: () => read().length, configurable: true });
+    own('item', (i) => read()[i >>> 0] ?? null);
+    own('namedItem', (name) => { name = String(name); return name === '' ? null : read().find((e) => e.id === name || (e.namespaceURI === 'http://www.w3.org/1999/xhtml' && e.getAttribute('name') === name)) || null; });
+    own(Symbol.iterator, () => read()[Symbol.iterator]());
+    const index = (k) => isIndexKey(k) ? +k : -1;
+    return new Proxy(target, {
+      get(t, k, r) { const i = index(k); return i >= 0 ? read()[i] : Reflect.get(t, k, r); },
+      has(t, k) { const i = index(k); return i >= 0 ? i < read().length : Reflect.has(t, k); },
+      set(t, k, v) { return index(k) >= 0 ? false : Reflect.set(t, k, v); },
+      getOwnPropertyDescriptor(t, k) { const i = index(k); if (i >= 0) { const v = read()[i]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; } return Reflect.getOwnPropertyDescriptor(t, k); },
+      ownKeys(t) { return [...read().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+    });
+  }
+  // select.selectedOptions: the same live collection.
+  if (g.HTMLSelectElement) {
+    const d = Object.getOwnPropertyDescriptor(g.HTMLSelectElement.prototype, 'selectedOptions');
+    const native = d && d.get;
+    if (native) {
+      const lists = new WeakMap();
+      Object.defineProperty(g.HTMLSelectElement.prototype, 'selectedOptions', {
+        get: N.branded(g.HTMLSelectElement, function () {
+          let l = lists.get(this);
+          if (!l) { const el = this; l = liveHTMLCollection(() => Array.from(native.call(el))); lists.set(this, l); }
+          return l;
+        }, 'get', 'selectedOptions'),
+        configurable: true, enumerable: true,
+      });
+    }
+  }
+  // `labels`: the same live NodeList for an element (null when it is not
+  // labelable, as an <input type=hidden>).
+  const labelLists = new WeakMap();
+  for (const C of [g.HTMLInputElement, g.HTMLButtonElement, g.HTMLSelectElement, g.HTMLTextAreaElement]) {
+    if (!C) continue;
+    const d = Object.getOwnPropertyDescriptor(C.prototype, 'labels');
+    const native = d && d.get;
+    if (!native) continue;
+    Object.defineProperty(C.prototype, 'labels', {
+      get: N.branded(C, function () {
+        if (native.call(this) === null) return null;
+        let l = labelLists.get(this);
+        if (!l) { const el = this; l = liveNodeList(() => Array.from(native.call(el) || [])); labelLists.set(this, l); }
+        return l;
+      }, 'get', 'labels'),
+      configurable: true, enumerable: true,
+    });
+  }
+  function labelsNow(el) {
     const out = [];
-    for (const l of document.querySelectorAll('label')) if (l.control === el) out.push(l);
-    return Object.setPrototypeOf(out, g.NodeList.prototype);
+    const root = el.getRootNode();
+    const labels = root.querySelectorAll ? root.querySelectorAll('label') : [];
+    for (const l of labels) if (l.control === el) out.push(l);
+    return out;
+  }
+  function labelsFor(el) {
+    let l = labelLists.get(el);
+    if (!l) { l = liveNodeList(() => labelsNow(el)); labelLists.set(el, l); }
+    return l;
   }
 
   // ------------------------------------------------------------- tables
@@ -1027,75 +1151,496 @@
   class VideoTrack { constructor() { ILLEGAL(); } get id() { return this[S].id; } get kind() { return this[S].kind; } get label() { return this[S].label; } get language() { return this[S].language; } get selected() { return this[S].selected; } set selected(v) { this[S].selected = !!v; } get sourceBuffer() { return null; } }
   tag(AudioTrack, 'AudioTrack'); tag(VideoTrack, 'VideoTrack');
 
+  // ------------------------------------------------------- text tracks
+  // TextTrack / TextTrackCue / VTTCue, the <track> element's processing
+  // model (fetching and parsing WebVTT) and automatic track selection.
   class TextTrackCueList {
     constructor() { ILLEGAL(); }
     get length() { return this[S].length; }
-    getCueById(id) { return this[S].find((c) => c.id === String(id)) || null; }
+    getCueById(id) { id = String(id); return id === '' ? null : (this[S].find((c) => c[S].id === id) || null); }
     [Symbol.iterator]() { return this[S][Symbol.iterator](); }
   }
   tag(TextTrackCueList, 'TextTrackCueList');
-  const cueList = (arr) => { const l = Object.create(TextTrackCueList.prototype); hidden(l, S, arr); return new Proxy(l, { get(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? arr[+k] : Reflect.get(t, k, t); } }); };
+  // A live list over `arr` (indexed reads only).
+  const cueList = (arr) => {
+    const l = Object.create(TextTrackCueList.prototype);
+    hidden(l, S, arr);
+    const index = (k) => isIndexKey(k) ? +k : -1;
+    return new Proxy(l, {
+      get(t, k) { const i = index(k); return i >= 0 ? arr[i] : Reflect.get(t, k, t); },
+      set(t, k, v) { if (index(k) >= 0) return false; return Reflect.set(t, k, v); },
+      defineProperty(t, k, d) { if (index(k) >= 0) return false; return Reflect.defineProperty(t, k, d); },
+      has(t, k) { const i = index(k); return i >= 0 ? i < arr.length : Reflect.has(t, k); },
+      getOwnPropertyDescriptor(t, k) { const i = index(k); if (i >= 0) return i < arr.length ? { value: arr[i], writable: false, enumerable: true, configurable: true } : undefined; return Reflect.getOwnPropertyDescriptor(t, k); },
+      ownKeys(t) { return [...arr.map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+    });
+  };
+  // Text track cue order: start time, then end time descending, then
+  // insertion order.
+  let cueSerial = 0;
+  function sortCues(arr) { arr.sort((a, b) => a[S].start - b[S].start || b[S].end - a[S].end || a[S].serial - b[S].serial); }
+  const TRACK_KINDS = ['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'];
   class TextTrack extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
-    get kind() { return this[S].kind; } get label() { return this[S].label; } get language() { return this[S].language; }
-    get id() { return this[S].id; } get inBandMetadataTrackDispatchType() { return ''; }
-    get mode() { return this[S].mode; } set mode(v) { if (['disabled', 'hidden', 'showing'].includes(v)) this[S].mode = v; }
-    get cues() { return this[S].mode === 'disabled' ? null : cueList(this[S].cues); }
-    get activeCues() { return this[S].mode === 'disabled' ? null : cueList([]); }
-    addCue(c) { if (!this[S].cues.includes(c)) { this[S].cues.push(c); this[S].cues.sort((a, b) => a.startTime - b.startTime); c[S].track = this; } }
-    removeCue(c) { const i = this[S].cues.indexOf(c); if (i < 0) throw domError('The specified cue is not listed in the TextTrack\'s list of cues.', 'NotFoundError'); this[S].cues.splice(i, 1); c[S].track = null; }
+    get kind() { const el = this[S].element; return el ? el.kind : this[S].kind; }
+    get label() { const el = this[S].element; return el ? (el.getAttribute('label') ?? '') : this[S].label; }
+    get language() { const el = this[S].element; return el ? (el.getAttribute('srclang') ?? '') : this[S].language; }
+    get id() { const el = this[S].element; return el ? el.id : ''; }
+    get inBandMetadataTrackDispatchType() { return ''; }
+    get mode() { return this[S].mode; }
+    set mode(v) {
+      v = String(v);
+      if (!['disabled', 'hidden', 'showing'].includes(v)) return;
+      setTrackMode(this, v);
+    }
+    get cues() {
+      const st = this[S];
+      if (st.mode === 'disabled') return null;
+      sortCues(st.cues);
+      return st.cueList || (st.cueList = cueList(st.cues));
+    }
+    get activeCues() {
+      const st = this[S];
+      if (st.mode === 'disabled') return null;
+      return st.activeList || (st.activeList = cueList(st.active));
+    }
+    addCue(c) {
+      if (!(c instanceof TextTrackCue)) throw new TypeError("Failed to execute 'addCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
+      const old = c[S].track;
+      if (old === this) return;
+      if (old) { const i = old[S].cues.indexOf(c); if (i >= 0) old[S].cues.splice(i, 1); }
+      c[S].track = this;
+      c[S].serial = ++cueSerial;
+      this[S].cues.push(c);
+      sortCues(this[S].cues);
+      // During playback the new cue takes part at once.
+      const media = this[S].element ? this[S].element.parentNode : this[S].media;
+      if (media && watchedMedia.has(media) && !media.paused) timeMarchesOn(media, false);
+    }
+    removeCue(c) {
+      if (!(c instanceof TextTrackCue)) throw new TypeError("Failed to execute 'removeCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
+      const i = this[S].cues.indexOf(c);
+      if (i < 0) throw domError('The specified cue is not listed in the TextTrack\'s list of cues.', 'NotFoundError');
+      this[S].cues.splice(i, 1);
+      const a = this[S].active.indexOf(c);
+      if (a >= 0) this[S].active.splice(a, 1);
+      c[S].track = null;
+    }
   }
   tag(TextTrack, 'TextTrack');
   N.installHandlers(TextTrack.prototype, ['cuechange']);
-  function newTextTrack(kind, label, language) {
+  function newTextTrack(kind, label, language, element) {
     const t = Object.create(TextTrack.prototype);
-    hidden(t, S, { kind: kind || 'subtitles', label: label || '', language: language || '', id: '', mode: 'hidden', cues: [] });
+    hidden(t, S, { kind: kind || 'subtitles', label: label ?? '', language: language ?? '', element: element || null, mode: element ? 'disabled' : 'hidden', cues: [], active: [], cueList: null, activeList: null, media: null });
     return t;
   }
+  const finiteTime = (v, what) => { v = +v; if (!Number.isFinite(v)) throw new TypeError(`Failed to set the '${what}' property on 'TextTrackCue': The provided double value is non-finite.`); return v; };
   class TextTrackCue extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
     get track() { return this[S].track || null; }
     get id() { return this[S].id; } set id(v) { this[S].id = String(v); }
-    get startTime() { return this[S].start; } set startTime(v) { this[S].start = +v; }
-    get endTime() { return this[S].end; } set endTime(v) { this[S].end = +v; }
+    get startTime() { return this[S].start; } set startTime(v) { this[S].start = finiteTime(v, 'startTime'); }
+    get endTime() { return this[S].end; }
+    // (unrestricted: +Infinity is an unbounded cue.)
+    set endTime(v) { v = +v; this[S].end = v === Infinity ? v : finiteTime(v, 'endTime'); }
     get pauseOnExit() { return this[S].pause; } set pauseOnExit(v) { this[S].pause = !!v; }
   }
   tag(TextTrackCue, 'TextTrackCue');
   N.installHandlers(TextTrackCue.prototype, ['enter', 'exit']);
+  const enumSet = (list) => (v) => list.includes(String(v)) ? String(v) : undefined;
+  const VERTICAL = enumSet(['', 'rl', 'lr']), ALIGN = enumSet(['start', 'center', 'end', 'left', 'right']);
+  const LINE_ALIGN = enumSet(['start', 'center', 'end']), POS_ALIGN = enumSet(['line-left', 'center', 'line-right', 'auto']);
   class VTTCue extends TextTrackCue {
     constructor(start, end, text) {
+      if (arguments.length < 3) throw new TypeError(`Failed to construct 'VTTCue': 3 arguments required, but only ${arguments.length} present.`);
       const c = Object.create(new.target.prototype);
-      hidden(c, S, { id: '', start: +start, end: +end, pause: false, text: String(text), track: null, vertical: '', snapToLines: true, line: 'auto', position: 'auto', size: 100, align: 'center', region: null });
+      hidden(c, S, { id: '', start: finiteTime(start, 'startTime'), end: +end === Infinity ? Infinity : finiteTime(end, 'endTime'), pause: false, text: String(text), track: null, serial: 0, vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null });
       return c;
     }
     get text() { return this[S].text; } set text(v) { this[S].text = String(v); }
-    get vertical() { return this[S].vertical; } set vertical(v) { this[S].vertical = v; }
+    get vertical() { return this[S].vertical; } set vertical(v) { v = VERTICAL(v); if (v !== undefined) this[S].vertical = v; }
     get snapToLines() { return this[S].snapToLines; } set snapToLines(v) { this[S].snapToLines = !!v; }
-    get line() { return this[S].line; } set line(v) { this[S].line = v; }
-    get position() { return this[S].position; } set position(v) { this[S].position = v; }
-    get size() { return this[S].size; } set size(v) { this[S].size = +v; }
-    get align() { return this[S].align; } set align(v) { this[S].align = v; }
-    get region() { return this[S].region; } set region(v) { this[S].region = v; }
-    getCueAsHTML() { const f = document.createDocumentFragment(); f.textContent = this[S].text; return f; }
+    get line() { return this[S].line; }
+    set line(v) { if (v === 'auto') { this[S].line = 'auto'; return; } v = +v; if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'line' property on 'VTTCue': The provided double value is non-finite."); this[S].line = v; }
+    get lineAlign() { return this[S].lineAlign; } set lineAlign(v) { v = LINE_ALIGN(v); if (v !== undefined) this[S].lineAlign = v; }
+    get position() { return this[S].position; }
+    set position(v) { if (v === 'auto') { this[S].position = 'auto'; return; } v = +v; if (!(v >= 0 && v <= 100)) throw domError(`The value provided (${v}) is outside the range [0, 100].`, 'IndexSizeError'); this[S].position = v; }
+    get positionAlign() { return this[S].positionAlign; } set positionAlign(v) { v = POS_ALIGN(v); if (v !== undefined) this[S].positionAlign = v; }
+    get size() { return this[S].size; }
+    set size(v) { v = +v; if (!(v >= 0 && v <= 100)) throw domError(`The value provided (${v}) is outside the range [0, 100].`, 'IndexSizeError'); this[S].size = v; }
+    get align() { return this[S].align; } set align(v) { v = ALIGN(v); if (v !== undefined) this[S].align = v; }
+    get region() { return this[S].region; } set region(v) { this[S].region = v ?? null; }
+    getCueAsHTML() { return cueTextToFragment(this[S].text); }
   }
   tag(VTTCue, 'VTTCue');
 
-  // The TextTrack of a <track> element (created on first use; a track
-  // marked `default` starts showing, others disabled, as after the
-  // media element's automatic track selection).
-  const trackOfElement = new WeakMap();
-  function elementTrack(el) {
-    let t = trackOfElement.get(el);
-    if (!t) {
-      const k = (el.getAttribute('kind') || '').toLowerCase();
-      const kind = el.hasAttribute('kind') ? (['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'].includes(k) ? k : 'metadata') : 'subtitles';
-      t = newTextTrack(kind, el.getAttribute('label'), el.getAttribute('srclang'));
-      t[S].id = el.id || '';
-      t[S].mode = el.hasAttribute('default') && (kind === 'subtitles' || kind === 'captions') ? 'showing' : 'disabled';
-      trackOfElement.set(el, t);
-    }
-    return t;
+  // ------------------------------------------------- WebVTT parsing
+  // Timestamp "(hh:)mm:ss.ttt" at `s[i]`: [seconds, next index] or null.
+  function vttTimestamp(s, i) {
+    const digits = () => { const st = i; while (i < s.length && s[i] >= '0' && s[i] <= '9') i++; return s.slice(st, i); };
+    let hoursUnits = false;
+    const d1 = digits();
+    if (!d1) return null;
+    if (d1.length !== 2 || +d1 > 59) hoursUnits = true;
+    if (s[i] !== ':') return null;
+    i++;
+    const d2 = digits();
+    if (d2.length !== 2) return null;
+    let h = 0, m, sec;
+    if (hoursUnits || s[i] === ':') {
+      if (s[i] !== ':') return null;
+      i++;
+      const d3 = digits();
+      if (d3.length !== 2) return null;
+      h = +d1; m = +d2; sec = +d3;
+    } else { m = +d1; sec = +d2; }
+    if (s[i] !== '.') return null;
+    i++;
+    const d4 = digits();
+    if (d4.length !== 3) return null;
+    if (m > 59 || sec > 59) return null;
+    return [h * 3600 + m * 60 + sec + +d4 / 1000, i];
   }
+  const isVttSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
+  // A timing line: [start, end, settings] or null.
+  function vttTimings(line) {
+    let i = 0;
+    while (isVttSpace(line[i])) i++;
+    const a = vttTimestamp(line, i);
+    if (!a) return null;
+    i = a[1];
+    while (isVttSpace(line[i])) i++;
+    if (line.slice(i, i + 3) !== '-->') return null;
+    i += 3;
+    while (isVttSpace(line[i])) i++;
+    const b = vttTimestamp(line, i);
+    if (!b) return null;
+    i = b[1];
+    // The timestamp must be followed by whitespace or the end.
+    if (i < line.length && !isVttSpace(line[i])) return null;
+    return [a[0], b[0], line.slice(i)];
+  }
+  function vttPercentage(v) { return /^\d+(\.\d+)?%$/.test(v) ? parseFloat(v) : null; }
+  function vttSettings(cue, text) {
+    const st = cue[S];
+    for (const setting of text.split(/[ \t\n\f\r]+/)) {
+      const colon = setting.indexOf(':');
+      if (colon <= 0 || colon === setting.length - 1) continue;
+      const name = setting.slice(0, colon), value = setting.slice(colon + 1);
+      if (name === 'vertical') { if (value === 'rl' || value === 'lr') st.vertical = value; }
+      else if (name === 'line') {
+        const [linePos, align] = value.split(',');
+        if (align !== undefined && !['start', 'center', 'end'].includes(align)) continue;
+        let line;
+        if (linePos.endsWith('%')) { line = vttPercentage(linePos); if (line === null || line > 100) continue; }
+        else { if (!/^-?\d+(\.\d+)?$/.test(linePos)) continue; line = parseFloat(linePos); }
+        st.line = line; st.snapToLines = !linePos.endsWith('%');
+        if (align !== undefined) st.lineAlign = align;
+      } else if (name === 'position') {
+        const [pos, align] = value.split(',');
+        if (align !== undefined && !['line-left', 'center', 'line-right'].includes(align)) continue;
+        const p = vttPercentage(pos);
+        if (p === null || p > 100) continue;
+        st.position = p;
+        if (align !== undefined) st.positionAlign = align;
+      } else if (name === 'size') {
+        const p = vttPercentage(value);
+        if (p === null || p > 100) continue;
+        st.size = p;
+      } else if (name === 'align') {
+        if (['start', 'center', 'end', 'left', 'right'].includes(value)) st.align = value;
+      }
+    }
+  }
+  // Parse a WebVTT file: the list of cues, or null without the signature.
+  function parseWebVTT(input) {
+    const text = input.replace(/\0/g, '�');
+    const lines = text.split(/\r\n|\r|\n/);
+    const first = lines[0];
+    if (!/^(﻿)?WEBVTT([ \t].*)?$/.test(first)) return null;
+    const cues = [];
+    let i = 1;
+    // The header runs to the first blank line; a line with "-->" there
+    // starts the cue blocks.
+    let headerDone = false;
+    while (i < lines.length && !headerDone) {
+      if (lines[i] === '') { headerDone = true; break; }
+      if (lines[i].includes('-->')) break;
+      i++;
+    }
+    while (i < lines.length) {
+      while (i < lines.length && lines[i] === '') i++;
+      if (i >= lines.length) break;
+      // Collect a block.
+      let count = 0, seenArrow = false, buffer = '', cue = null, hasCue = false;
+      while (i < lines.length) {
+        const line = lines[i];
+        count++;
+        if (line.includes('-->')) {
+          if (count === 1 || (count === 2 && !seenArrow)) {
+            seenArrow = true;
+            i++;
+            const t = vttTimings(line);
+            if (t) {
+              cue = new VTTCue(t[0], t[1], '');
+              cue[S].id = buffer;
+              vttSettings(cue, t[2]);
+              hasCue = true;
+            } else cue = null;
+            buffer = '';
+            continue;
+          }
+          break;
+        }
+        if (line === '') { i++; break; }
+        if (!seenArrow && count === 1 && /^(NOTE|STYLE|REGION)([ \t]|$)/.test(line)) {
+          // Comments, style and region blocks: skip to the blank line (a
+          // later line with "-->" starts the next block).
+          i++;
+          while (i < lines.length && lines[i] !== '' && !lines[i].includes('-->')) i++;
+          buffer = '';
+          break;
+        }
+        if (buffer) buffer += '\n';
+        buffer += line;
+        i++;
+      }
+      if (hasCue && cue) { cue[S].text = buffer; cues.push(cue); }
+    }
+    return cues;
+  }
+  // The WebVTT cue text DOM construction rules (a DocumentFragment).
+  const VTT_ENTITIES = { amp: '&', lt: '<', gt: '>', lrm: '‎', rlm: '‏', nbsp: ' ' };
+  function decodeVttEntities(s) {
+    if (!s.includes('&')) return s;
+    const t = document.createElement('textarea');
+    return s.replace(/&(#\d+;|#[xX][0-9a-fA-F]+;|[A-Za-z][A-Za-z0-9]*;?)/g, (m, e) => {
+      const plain = e.replace(/;$/, '');
+      if (VTT_ENTITIES[plain] !== undefined && e.endsWith(';')) return VTT_ENTITIES[plain];
+      t.innerHTML = m;
+      return t.value;
+    });
+  }
+  function cueTextToFragment(text) {
+    const frag = document.createDocumentFragment();
+    if (text === '') { frag.appendChild(document.createTextNode('')); return frag; }
+    let cur = frag;
+    const stack = [];
+    const tags = { c: 'span', i: 'i', b: 'b', u: 'u', ruby: 'ruby', rt: 'rt', v: 'span', lang: 'span' };
+    let i = 0;
+    while (i < text.length) {
+      const lt = text.indexOf('<', i);
+      const chunk = text.slice(i, lt < 0 ? text.length : lt);
+      if (chunk) cur.appendChild(document.createTextNode(decodeVttEntities(chunk)));
+      if (lt < 0) break;
+      const gt = text.indexOf('>', lt);
+      const raw = text.slice(lt + 1, gt < 0 ? text.length : gt);
+      i = gt < 0 ? text.length : gt + 1;
+      if (raw.startsWith('/')) {
+        // (An end tag's name runs to the '>', with no whitespace skipped.)
+        const name = raw.slice(1).split('.')[0];
+        const k = stack.map((e) => e.vtt).lastIndexOf(name);
+        if (k >= 0) { stack.length = k; cur = k === 0 ? frag : stack[k - 1].el; }
+        continue;
+      }
+      if (/^\d/.test(raw)) {
+        const ts = vttTimestamp(raw, 0);
+        if (ts && ts[1] === raw.length) cur.appendChild(document.createProcessingInstruction('timestamp', raw));
+        continue;
+      }
+      const m = /^([^\s.]+)((?:\.[^\s.]+)*)(?:[ \t\n\f\r]+([\s\S]*))?$/.exec(raw);
+      if (!m || !(m[1] in tags)) continue;
+      const name = m[1];
+      if (name === 'rt' && !stack.some((e) => e.vtt === 'ruby')) continue;
+      const el = document.createElement(tags[name]);
+      const classes = m[2] ? m[2].slice(1).split('.').filter(Boolean) : [];
+      if (classes.length) el.className = classes.join(' ');
+      const annotation = (m[3] || '').trim();
+      if (name === 'v') el.title = decodeVttEntities(annotation);
+      if (name === 'lang') el.lang = annotation;
+      cur.appendChild(el);
+      stack.push({ vtt: name, el });
+      cur = el;
+    }
+    return frag;
+  }
+
+  // ------------------------------------------ the <track> element
+  const TRACK_NONE = 0, TRACK_LOADING = 1, TRACK_LOADED = 2, TRACK_ERROR = 3;
+  const trackOfElement = new WeakMap();
+  function trackState(el) {
+    let ts = trackOfElement.get(el);
+    if (!ts) {
+      const k = (el.getAttribute('kind') || '').toLowerCase();
+      const kind = el.hasAttribute('kind') ? (TRACK_KINDS.includes(k) ? k : 'metadata') : 'subtitles';
+      ts = { track: newTextTrack(kind, '', '', el), readyState: TRACK_NONE, gen: 0, media: null, loadedUrl: null };
+      trackOfElement.set(el, ts);
+    }
+    return ts;
+  }
+  const elementTrack = (el) => trackState(el).track;
+  const isMedia = (n) => n && n.namespaceURI === 'http://www.w3.org/1999/xhtml' && (n.localName === 'video' || n.localName === 'audio');
+  function fireSimple(target, type) { target.dispatchEvent(new Event(type)); }
+  // Start the track processing model (fetch and parse its WebVTT file).
+  function startTrackLoad(el, force) {
+    const ts = trackState(el);
+    if (!isMedia(el.parentNode)) return;
+    if (ts.track[S].mode === 'disabled') return;
+    const src = el.getAttribute('src');
+    const url = src ? el.src : '';
+    if (!force && (ts.readyState === TRACK_LOADING || ts.readyState === TRACK_LOADED || ts.readyState === TRACK_ERROR) && ts.loadedUrl === url) return;
+    const gen = ++ts.gen;
+    ts.loadedUrl = url;
+    ts.readyState = TRACK_LOADING;
+    ts.visibleState = ts.visibleState ?? TRACK_NONE;
+    // The readiness state becomes "loading" at the next stable state.
+    queueMicrotask(() => { if (gen === ts.gen) ts.visibleState = null; });
+    const fail = () => {
+      if (gen !== ts.gen) return;
+      ts.readyState = TRACK_ERROR;
+      fireSimple(el, 'error');
+    };
+    if (!url) { setTimeout(fail, 0); return; }
+    let fetched;
+    try { fetched = g.fetch(url, { credentials: 'same-origin' }); } catch (e) { setTimeout(fail, 0); return; }
+    fetched.then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status)))).then((buf) => {
+      if (gen !== ts.gen) return;
+      const cues = parseWebVTT(new TextDecoder('utf-8').decode(buf));
+      if (!cues) return fail();
+      for (const c of cues) ts.track.addCue(c);
+      ts.readyState = TRACK_LOADED;
+      fireSimple(el, 'load');
+    }, fail);
+  }
+  function setTrackMode(track, mode) {
+    const st = track[S];
+    if (st.mode === mode) return;
+    st.mode = mode;
+    if (st.element && mode !== 'disabled') startTrackLoad(st.element, false);
+    const media = st.element ? st.element.parentNode : st.media;
+    if (isMedia(media)) queueTrackChange(media);
+  }
+  // One `change` event per task at a media element's TextTrackList.
+  const changeQueued = new WeakSet();
+  function queueTrackChange(media) {
+    if (changeQueued.has(media)) return;
+    changeQueued.add(media);
+    setTimeout(() => { changeQueued.delete(media); media.textTracks.dispatchEvent(new Event('change')); }, 0);
+  }
+  function fireTrackEvent(media, type, track) {
+    setTimeout(() => {
+      const ev = new g.TrackEvent(type, { track });
+      media.textTracks.dispatchEvent(ev);
+    }, 0);
+  }
+  // Automatic text track selection for a media element (queued as a task).
+  const selectionQueued = new WeakSet();
+  function queueTrackSelection(media) {
+    if (selectionQueued.has(media)) return;
+    selectionQueued.add(media);
+    setTimeout(() => {
+      selectionQueued.delete(media);
+      const tracks = [];
+      for (let c = media.firstElementChild; c; c = c.nextElementSibling) if (c.localName === 'track' && c.namespaceURI === 'http://www.w3.org/1999/xhtml') tracks.push(c);
+      const choose = (kinds) => {
+        const group = tracks.filter((t) => kinds.includes(elementTrack(t).kind));
+        if (group.some((t) => elementTrack(t).mode === 'showing')) return;
+        const pick = group.find((t) => t.hasAttribute('default') && elementTrack(t).mode === 'disabled');
+        if (pick) setTrackMode(elementTrack(pick), 'showing');
+      };
+      choose(['subtitles', 'captions']);
+      choose(['descriptions']);
+      for (const t of tracks) {
+        const tt = elementTrack(t);
+        if ((tt.kind === 'chapters' || tt.kind === 'metadata') && t.hasAttribute('default') && tt.mode === 'disabled') setTrackMode(tt, 'hidden');
+      }
+    }, 0);
+  }
+  // Parser-created <track> children of media elements.
+  if (g.document && g.document.addEventListener) {
+    const scanTracks = () => {
+      for (const t of document.querySelectorAll('video > track, audio > track')) if (!trackState(t).media) N.trackMutation(t, 'trackinserted');
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scanTracks); else queueMicrotask(scanTracks);
+  }
+  // "Time marches on": update the active cues of a media element's
+  // showing and hidden text tracks for its current playback position,
+  // firing enter / exit at cues (missed cues included, in time order) and
+  // cuechange at tracks and their <track> elements.
+  const lastTimes = new WeakMap();
+  const watchedMedia = new WeakSet();
+  function watchMedia(media) {
+    if (!media || watchedMedia.has(media)) return;
+    watchedMedia.add(media);
+    const run = () => timeMarchesOn(media, false);
+    for (const type of ['timeupdate', 'playing', 'pause', 'ended']) media.addEventListener(type, run);
+    media.addEventListener('seeked', () => timeMarchesOn(media, true));
+  }
+  function timeMarchesOn(media, seeked) {
+    const now = media.currentTime;
+    const last = lastTimes.has(media) ? lastTimes.get(media) : 0;
+    lastTimes.set(media, now);
+    const forward = !seeked && now >= last;
+    const events = [];
+    for (const track of Array.from(media.textTracks)) {
+      const st = track[S];
+      if (!st || st.mode === 'disabled') continue;
+      const active = st.cues.filter((c) => c[S].start <= now && now < c[S].end);
+      const entered = active.filter((c) => !st.active.includes(c));
+      const exited = st.active.filter((c) => !active.includes(c));
+      // Cues that started and ended between the two positions.
+      const missed = forward ? st.cues.filter((c) => !active.includes(c) && !st.active.includes(c) && c[S].start >= last && c[S].end <= now && c[S].start < now) : [];
+      if (!entered.length && !exited.length && !missed.length) continue;
+      for (const c of missed) { events.push([c[S].start, 'enter', c, track]); events.push([c[S].end, 'exit', c, track]); }
+      for (const c of entered) events.push([c[S].start, 'enter', c, track]);
+      for (const c of exited) events.push([c[S].end, 'exit', c, track]);
+      st.active.length = 0;
+      st.active.push(...active);
+      sortCues(st.active);
+      if (!media.paused && (exited.some((c) => c[S].pause) || missed.some((c) => c[S].pause))) media.pause();
+    }
+    if (!events.length) return;
+    events.sort((a, b) => a[0] - b[0] || (a[1] === 'exit' ? -1 : 1) - (b[1] === 'exit' ? -1 : 1));
+    setTimeout(() => {
+      const changed = new Set();
+      for (const [, type, cue, track] of events) { cue.dispatchEvent(new Event(type)); changed.add(track); }
+      for (const track of changed) {
+        track.dispatchEvent(new Event('cuechange'));
+        const el = track[S].element;
+        if (el) el.dispatchEvent(new Event('cuechange'));
+      }
+    }, 0);
+  }
+  N.trackMutation = function (el, what) {
+    const ts = trackState(el);
+    if (what === 'trackinserted') {
+      const media = el.parentNode;
+      if (!isMedia(media)) return;
+      ts.media = media;
+      watchMedia(media);
+      fireTrackEvent(media, 'addtrack', ts.track);
+      queueTrackSelection(media);
+      if (ts.track[S].mode !== 'disabled') startTrackLoad(el, false);
+    } else if (what === 'trackremoved') {
+      const media = ts.media;
+      if (media && el.parentNode !== media) {
+        ts.media = null;
+        fireTrackEvent(media, 'removetrack', ts.track);
+      }
+    } else if (what === 'tracksrc') {
+      // A new URL: forget the cues and load again.
+      if (ts.readyState !== TRACK_NONE || ts.track[S].mode !== 'disabled') {
+        const st = ts.track[S];
+        for (const c of st.cues) c[S].track = null;
+        st.cues.length = 0;
+        st.active.length = 0;
+        ts.readyState = TRACK_NONE;
+        ts.gen++;
+        ts.loadedUrl = null;
+        startTrackLoad(el, true);
+      }
+    }
+  };
   const ME = g.HTMLMediaElement;
   if (ME) {
     const NET = { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 };
@@ -1159,7 +1704,18 @@
     method(ME, 'pause', function () { const m = ms(this); if (!m.paused) { m.paused = true; this.dispatchEvent(new Event('pause')); } }, true);
     method(ME, 'load', function () { ms(this).time = 0; this.dispatchEvent(new Event('emptied')); }, true);
     method(ME, 'canPlayType', function () { return ''; }, true);
-    method(ME, 'addTextTrack', function (kind, label, language) { const t = newTextTrack(kind, label, language); const m = ms(this); (m.addedText || (m.addedText = [])).push(t); m.text[S].push(t); return t; }, true);
+    method(ME, 'addTextTrack', function (kind, label = '', language = '') {
+      kind = String(kind);
+      if (!TRACK_KINDS.includes(kind)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`);
+      const t = newTextTrack(kind, String(label), String(language), null);
+      t[S].media = this;
+      watchMedia(this);
+      const m = ms(this);
+      (m.addedText || (m.addedText = [])).push(t);
+      m.text[S].push(t);
+      fireTrackEvent(this, 'addtrack', t);
+      return t;
+    }, true);
   }
   if (g.HTMLVideoElement) {
     const V = g.HTMLVideoElement;
@@ -1184,7 +1740,7 @@
   if (g.HTMLTrackElement) {
     const TE = g.HTMLTrackElement;
     for (const [k, v] of Object.entries({ NONE: 0, LOADING: 1, LOADED: 2, ERROR: 3 })) { Object.defineProperty(TE, k, { value: v, enumerable: true }); Object.defineProperty(TE.prototype, k, { value: v, enumerable: true, configurable: true }); }
-    acc(TE, 'readyState', function () { return 0; });
+    acc(TE, 'readyState', function () { const ts = trackState(this); return ts.visibleState ?? ts.readyState; });
     acc(TE, 'track', function () { return elementTrack(this); });
   }
 

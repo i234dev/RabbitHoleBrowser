@@ -2212,9 +2212,29 @@ pub(crate) fn canvas_color(realm: &mut Realm, _: Value, args: &[Value]) -> JsRes
     let Some(spec) = Spec::parse(c) else { return Ok(Value::Null) };
     let current = rabbithole_style::color_model::Abs::from_gfx(rabbithole_gfx::Color::BLACK);
     let Some(abs) = spec.resolve(Some(&current)) else { return Ok(Value::Null) };
-    let rgb = if abs.legacy { let g = abs.to_gfx(); [g.r, g.g, g.b].map(|v| f64::from(v) / 255.0) } else { gamut_map_srgb(&abs) };
+    // A canvas color space other than sRGB (`display-p3`, linear spaces):
+    // the color in that space, clamped.
+    let space = match arg(args, 2).v() {
+        V::Undefined => None,
+        _ => Some(arg_str(realm, args, 2)?),
+    };
+    let target = match space.as_deref() {
+        Some("display-p3") => Some(rabbithole_style::color_model::Space::DisplayP3),
+        Some("display-p3-linear") => Some(rabbithole_style::color_model::Space::DisplayP3Linear),
+        Some("srgb-linear") => Some(rabbithole_style::color_model::Space::SrgbLinear),
+        _ => None,
+    };
+    let rgb = if let Some(target) = target {
+        let c = abs.convert(target);
+        [0, 1, 2].map(|i| if c.has(i) { c.c[i].clamp(0.0, 1.0) } else { 0.0 })
+    } else if abs.legacy { let g = abs.to_gfx(); [g.r, g.g, g.b].map(|v| f64::from(v) / 255.0) } else { gamut_map_srgb(&abs) };
     let byte = |v: f64| Value::Number((v * 255.0).round().clamp(0.0, 255.0));
-    Ok(realm.new_array_value(vec![byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), Value::Number(abs.alpha_value().clamp(0.0, 1.0))]))
+    // Then whether it is a legacy color (serialized as hex/rgba) and its
+    // components (for color(srgb ...) serialization).
+    Ok(realm.new_array_value(vec![
+        byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), Value::Number(abs.alpha_value().clamp(0.0, 1.0)),
+        Value::Bool(abs.legacy), Value::Number(rgb[0]), Value::Number(rgb[1]), Value::Number(rgb[2]),
+    ]))
 }
 
 fn css_supports(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {

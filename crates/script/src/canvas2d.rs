@@ -17,7 +17,7 @@ use crate::host::*;
 use rabbithole_gfx::path::{flatten, Polylines};
 use rabbithole_gfx::raster::{box_blur, rasterize, Mask};
 use rabbithole_gfx::{FillRule, FontContext, GlyphBitmap, LineCap, LineJoin, PathSeg, Point, StrokeStyle};
-use rabbithole_js::{JsResult, Realm, Value};
+use rabbithole_js::{JsResult, Realm, Value, V};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -418,6 +418,7 @@ fn composite(d: &mut [u8], s: [f32; 4], cov: f32, op: &str) {
         "destination-out" => (0.0, 1.0 - sa, None),
         "destination-atop" => (1.0 - da, sa, None),
         "copy" => (1.0, 0.0, None),
+        "clear" => (0.0, 0.0, None),
         "xor" => (1.0 - da, 1.0 - sa, None),
         "lighter" => (1.0, 1.0, None),
         "multiply" => (1.0, 1.0 - sa, Some(|cb, cs| cb * cs)),
@@ -520,9 +521,17 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
         let mh = mask.height as i32 + 2 * pad;
         if mw > 0 && mh > 0 && (mw as i64) * (mh as i64) < 64_000_000 {
             let mut data = vec![0u8; (mw * mh) as usize];
+            // The shadow's opacity is the coverage times the source's alpha
+            // (transparent gradients and patterns cast no shadow).
+            let solid = matches!(src, Src::Solid(_));
             for y in 0..mask.height as i32 {
                 for x in 0..mask.width as i32 {
-                    data[((y + pad) * mw + x + pad) as usize] = mask.data[(y * mask.width as i32 + x) as usize];
+                    let mut v = mask.data[(y * mask.width as i32 + x) as usize];
+                    if !solid && v > 0 {
+                        let a = src.at(mask.x0 + x, mask.y0 + y)[3];
+                        v = (v as f32 * a.clamp(0.0, 1.0)).round() as u8;
+                    }
+                    data[((y + pad) * mw + x + pad) as usize] = v;
                 }
             }
             let r = rabbithole_gfx::raster::blur_radius_for_sigma((blur / 2.0) as f32);
@@ -561,12 +570,25 @@ fn limit(s: &Surface) -> (i32, i32, i32, i32) {
     (0, 0, s.width as i32, s.height as i32)
 }
 
+/// The area to rasterize a shape in: the canvas, extended to where parts
+/// of the shape outside it cast their shadow onto it.
+fn limit_with_shadow(s: &Surface, p: &DrawParams) -> (i32, i32, i32, i32) {
+    let (x0, y0, x1, y1) = limit(s);
+    let Some((_, blur, ox, oy)) = p.shadow else { return (x0, y0, x1, y1) };
+    if !(ox.abs() < 16384.0 && oy.abs() < 16384.0 && blur < 1024.0) {
+        return (x0, y0, x1, y1);
+    }
+    let pad = (blur * 1.5).ceil() as i32 + 2;
+    let (ox, oy) = (ox.round() as i32, oy.round() as i32);
+    (x0.min(x0 - ox - pad), y0.min(y0 - oy - pad), x1.max(x1 - ox + pad), y1.max(y1 - oy + pad))
+}
+
 /// Do one recorded drawing call.
 fn draw(s: &mut Surface, op: Op) {
     match op {
         Op::Fill { segs, even, src, p } => {
             let p = p.resolve(s);
-            let mask = rasterize(&fill_polys(&segs), if even { FillRule::EvenOdd } else { FillRule::NonZero }, limit(s));
+            let mask = rasterize(&fill_polys(&segs), if even { FillRule::EvenOdd } else { FillRule::NonZero }, limit_with_shadow(s, &p));
             paint_mask(s, &mask, &src, &p);
         }
         Op::Stroke { segs, style, m, src, p } => {
@@ -592,7 +614,7 @@ fn draw(s: &mut Surface, op: Op) {
                 let pts = c.points.iter().map(|pt| map(pt, &m)).collect();
                 dev.contours.push(rabbithole_gfx::path::Contour { points: pts, closed: true });
             }
-            let mask = rasterize(&dev, FillRule::NonZero, limit(s));
+            let mask = rasterize(&dev, FillRule::NonZero, limit_with_shadow(s, &p));
             paint_mask(s, &mask, &src, &p);
         }
         Op::Clip { id, segs, even, prev } => {
@@ -676,18 +698,41 @@ fn draw(s: &mut Surface, op: Op) {
                 [inv[0] * ax, inv[1] * ay, inv[2] * ax, inv[3] * ay, (inv[4] - dx) * ax + sx, (inv[5] - dy) * ay + sy]
             };
             let src = ImageSrc { inv: full, w: iw, h: ih, rgba: img, smooth, bounds: (sx, sy, sx + sw, sy + sh) };
+            let ub = unbounded(&p.op);
+            // The image's shadow: its alpha over the destination quad
+            // (including parts outside the canvas that cast it inside).
+            if p.shadow.is_some() && !ub {
+                let shape = rasterize(&poly, FillRule::NonZero, limit_with_shadow(s, &p));
+                let mut data = shape.data.clone();
+                for yy in 0..shape.height as i32 {
+                    for xx in 0..shape.width as i32 {
+                        let k = (yy * shape.width as i32 + xx) as usize;
+                        if data[k] > 0 {
+                            let a = src.at(shape.x0 + xx, shape.y0 + yy)[3];
+                            data[k] = (data[k] as f32 * a.clamp(0.0, 1.0)).round() as u8;
+                        }
+                    }
+                }
+                let alpha_mask = Mask { x0: shape.x0, y0: shape.y0, width: shape.width, height: shape.height, data };
+                paint_mask(s, &alpha_mask, &Src::Solid([0.0, 0.0, 0.0, 0.0]), &p);
+            }
             let w = s.width as i32;
-            for y in mask.y0.max(0)..(mask.y0 + mask.height as i32).min(s.height as i32) {
-                for x in mask.x0.max(0)..(mask.x0 + mask.width as i32).min(w) {
+            let (x0, y0, x1, y1) = if ub { (0, 0, w, s.height as i32) } else { (mask.x0.max(0), mask.y0.max(0), (mask.x0 + mask.width as i32).min(w), (mask.y0 + mask.height as i32).min(s.height as i32)) };
+            for y in y0..y1 {
+                for x in x0..x1 {
                     let i = (y * w + x) as usize;
                     let mut cov = mask.get(x, y) as f32 / 255.0;
                     if let Some(c) = &p.clip {
+                        if c[i] == 0 {
+                            continue;
+                        }
                         cov *= c[i] as f32 / 255.0;
                     }
-                    if cov <= 0.0 {
+                    if cov <= 0.0 && !ub {
                         continue;
                     }
-                    let mut c = src.at(x, y);
+                    // (Unbounded operators clear what the image does not cover.)
+                    let mut c = if cov > 0.0 { src.at(x, y) } else { [0.0; 4] };
                     c[3] *= p.alpha;
                     composite(&mut s.rgba[i * 4..i * 4 + 4], c, cov, &p.op);
                 }
@@ -987,13 +1032,20 @@ impl ImageSrc {
 
 /// Parse a CSS `font` shorthand: (size px, family, weight, italic).
 fn parse_font(font: &str) -> Option<rabbithole_style::cascade::ResolvedFontShorthand> {
-    // Match the existing Canvas base: em/% use 16px, rem uses 16px and
-    // viewport units have no viewport here. Element-relative font resolution
-    // is a separate feature; do not borrow another document's unit TLS.
-    let parent = rabbithole_style::ComputedStyle::initial();
+    parse_font_with_base(font, 16.0)
+}
+
+/// Parse a CSS font shorthand for canvas with relative sizes (em, %)
+/// resolved against `base` px (the canvas element's font size, else the
+/// default 10px).
+fn parse_font_with_base(font: &str, base: f32) -> Option<rabbithole_style::cascade::ResolvedFontShorthand> {
+    // Viewport units have no viewport here. Do not borrow another
+    // document's unit TLS.
+    let mut parent = rabbithole_style::ComputedStyle::initial();
+    parent.font_size = base;
     let context = rabbithole_style::values::LengthContext {
-        font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0,
-        ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2,
+        font_size: base, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0,
+        ch: 0.5, ex: 0.5, ic: 1.0, lh: base * 1.2,
     };
     let tokens = rabbithole_css::Tokenizer::tokenize(font);
     rabbithole_style::cascade::resolve_font_shorthand(&tokens, &parent, &context)
@@ -1012,27 +1064,161 @@ pub(crate) fn resolve_font(fc: &FontContext, font: &str) -> Option<(f32, rabbith
     Some((parsed.size, fc.select(rabbithole_gfx::Family::Sans, parsed.weight, parsed.italic)))
 }
 
+/// `canvasAddFont(family, weight, italic, bytes)`: a web font for canvas
+/// text where no style engine loads them (workers' FontFaceSet).
+fn canvas_add_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let family = arg_str(realm, args, 0)?;
+    let weight = realm.to_number(arg(args, 1))?.clamp(1.0, 1000.0) as u16;
+    let italic = realm.to_boolean(&arg(args, 2));
+    let bytes = bytes(realm, &arg(args, 3))?;
+    Ok(Value::Bool(fonts().add_font_data(&family, weight, italic, &bytes).is_some()))
+}
+
 fn canvas_valid_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let font = arg_str(realm, args, 0)?;
     Ok(Value::Bool(parse_font(&font).is_some()))
+}
+
+/// CSS serialization of a family name: an identifier sequence when it
+/// can be one, else a string.
+fn serialize_family(name: &str) -> String {
+    let ident = |w: &str| {
+        let mut chars = w.chars();
+        let first_ok = match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' || !c.is_ascii() => true,
+            Some('-') => w.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '-' || !c.is_ascii()),
+            _ => false,
+        };
+        first_ok && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
+    };
+    let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "emoji", "math", "fangsong", "inherit", "initial", "unset", "default"];
+    let words: Vec<&str> = name.split(' ').collect();
+    if !name.is_empty() && words.iter().all(|w| ident(w)) && !generic.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+        return name.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\{:x} ", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `canvasSerializeFont(font, basePx)`: the serialized computed font of a
+/// valid canvas font shorthand (style, small-caps, weight, width, size in
+/// px and families; no line-height), or null when invalid.
+/// `canvasInheritedRtl(canvas)`: whether the nearest `dir` attribute on
+/// the element or an ancestor says `rtl` (one native call per text
+/// operation instead of a script walk over the ancestors).
+fn canvas_inherited_rtl(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    let rtl = with_doc(n.doc, |doc| {
+        let mut cur = Some(n.node);
+        while let Some(node) = cur {
+            if let Some(d) = doc.attr(node, "dir") {
+                return d.trim_matches(|c: char| c.is_ascii_whitespace()).eq_ignore_ascii_case("rtl");
+            }
+            cur = doc.parent(node);
+        }
+        false
+    });
+    Ok(Value::Bool(rtl))
+}
+
+fn canvas_serialize_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    use rabbithole_style::cascade::FontFamilyName;
+    let font = arg_str(realm, args, 0)?;
+    let base = match arg(args, 1).v() {
+        V::Undefined => 10.0,
+        _ => realm.to_number(arg(args, 1))? as f32,
+    };
+    let base = if base.is_finite() && base > 0.0 { base } else { 10.0 };
+    let Some(f) = parse_font_with_base(font.trim(), base) else { return Ok(Value::Null) };
+    let mut parts: Vec<String> = Vec::new();
+    if f.italic {
+        parts.push("italic".into());
+    }
+    if f.small_caps {
+        parts.push("small-caps".into());
+    }
+    if f.weight != 400 {
+        parts.push(f.weight.to_string());
+    }
+    if let Some(stretch) = f.stretch.filter(|s| *s != 100) {
+        let kw = match stretch {
+            50 => "ultra-condensed", 62 => "extra-condensed", 75 => "condensed", 87 => "semi-condensed",
+            112 => "semi-expanded", 125 => "expanded", 150 => "extra-expanded", 200 => "ultra-expanded",
+            _ => "",
+        };
+        if !kw.is_empty() {
+            parts.push(kw.into());
+        }
+    }
+    parts.push(format!("{}px", rabbithole_js::value::number_to_string(f.size as f64)));
+    let families: Vec<String> = f.families.iter().map(|fam| match fam {
+        FontFamilyName::Named(n) => serialize_family(n),
+        FontFamilyName::Generic(g) => g.to_ascii_lowercase(),
+    }).collect();
+    Ok(Value::str(&format!("{} {}", parts.join(" "), families.join(", "))))
 }
 
 /// `canvasMeasureText(text, font)` → { width, ascent, descent, fontAscent, fontDescent }.
 fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let font = arg_str(realm, args, 1)?;
+    let (letter, word) = (num(realm, args, 2).unwrap_or(0.0) as f32, num(realm, args, 3).unwrap_or(0.0) as f32);
     let fc = fonts();
     let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
-    let glyphs = fc.shape(fid, size, &text, 0.0);
+    let glyphs = spaced_glyphs(&fc, fid, size, &text, letter, word);
     let width = glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
     let lm = fc.metrics(fid, size);
     let (mut asc, mut desc) = (0.0f32, 0.0f32);
+    // Horizontal ink extent (glyphs without ink, like spaces, have none).
+    let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
     for g in &glyphs {
         let b = fc.rasterize(g.font, g.glyph, size);
-        asc = asc.max(b.top as f32);
-        desc = desc.max(b.height as f32 - b.top as f32);
+        if b.width == 0 || b.height == 0 {
+            continue;
+        }
+        asc = asc.max(b.top as f32 + g.dy);
+        desc = desc.max(b.height as f32 - b.top as f32 - g.dy);
+        left = left.min(g.x + g.dx + b.left as f32);
+        right = right.max(g.x + g.dx + b.left as f32 + b.width as f32);
     }
-    Ok(object_from(realm, vec![("width", Value::Number(width as f64)), ("ascent", Value::Number(asc as f64)), ("descent", Value::Number(desc as f64)), ("fontAscent", Value::Number(lm.ascent as f64)), ("fontDescent", Value::Number(lm.descent as f64))]))
+    if !left.is_finite() {
+        (left, right) = (0.0, 0.0);
+    }
+    Ok(object_from(realm, vec![
+        ("width", Value::Number(width as f64)), ("ascent", Value::Number(asc as f64)), ("descent", Value::Number(desc as f64)),
+        ("fontAscent", Value::Number(lm.ascent as f64)), ("fontDescent", Value::Number(lm.descent as f64)),
+        ("inkLeft", Value::Number(left as f64)), ("inkRight", Value::Number(right as f64)), ("size", Value::Number(size as f64)),
+    ]))
+}
+
+/// Shape `text` with CSS letter-spacing (after every character) and
+/// word-spacing (after every space), in px at `size`.
+fn spaced_glyphs(fc: &FontContext, fid: rabbithole_gfx::FontId, size: f32, text: &str, letter: f32, word: f32) -> Vec<rabbithole_gfx::ShapedGlyph> {
+    let letter = if letter.is_finite() { letter } else { 0.0 };
+    let word = if word.is_finite() { word } else { 0.0 };
+    let mut glyphs = fc.shape(fid, size, text, letter);
+    if word != 0.0 {
+        let mut extra = 0.0;
+        for g in glyphs.iter_mut() {
+            g.x += extra;
+            if text[g.byte_index..].starts_with(' ') {
+                g.advance += word;
+                extra += word;
+            }
+        }
+    }
+    glyphs
 }
 
 /// `canvasFillText(id, text, x, y, font, paint, matrix, params, strokeWidth)`
@@ -1048,7 +1234,8 @@ fn canvas_fill_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
     let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt().max(0.01);
     let dev_size = (size as f64 * scale) as f32;
-    let glyphs = fc.shape(fid, dev_size, &text, 0.0);
+    let (letter, word) = (num(realm, args, 9).unwrap_or(0.0) * scale, num(realm, args, 10).unwrap_or(0.0) * scale);
+    let glyphs = spaced_glyphs(&fc, fid, dev_size, &text, letter as f32, word as f32);
     with_surface(realm, &arg(args, 0), |realm, s| {
         let p = read_params(realm, &arg(args, 7))?;
         let (ox, oy) = apply(&m, x, y);
@@ -1080,17 +1267,50 @@ fn canvas_present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     }
     let id = num(realm, args, 0)? as u32;
     let webgl = store(|st| st.webgl.contexts.contains_key(&id));
+    // A canvas in another color space is shown converted to sRGB.
+    let space = match arg(args, 2).v() {
+        V::Undefined | V::Null => None,
+        _ => Some(arg_str(realm, args, 2)?).filter(|s| s != "srgb"),
+    };
     with_surface(realm, &arg(args, 0), |_, s| {
         let (w, h) = (s.width, s.height);
         // 2D drawing is done when the engine shows it.
-        if !webgl && w > 0 && h > 0 && with_env(|env| env.set_canvas_surface(n.node, id, w, h)) {
+        if !webgl && space.is_none() && w > 0 && h > 0 && with_env(|env| env.set_canvas_surface(n.node, id, w, h)) {
             return Ok(Value::Undefined);
         }
         s.flush();
-        let rgba = if w > 0 && h > 0 { Some(s.rgba.clone()) } else { None };
+        let rgba = if w > 0 && h > 0 {
+            let mut px = s.rgba.clone();
+            if let Some(space) = &space {
+                pixels_to_srgb(&mut px, space);
+            }
+            Some(px)
+        } else {
+            None
+        };
         with_env(|env| env.set_canvas_image(n.node, w, h, rgba));
         Ok(Value::Undefined)
     })
+}
+
+/// Convert straight RGBA pixels encoded in a canvas color space
+/// (`display-p3`, `srgb-linear`, `display-p3-linear`) to sRGB.
+fn pixels_to_srgb(px: &mut [u8], space: &str) {
+    let p3 = space.starts_with("display-p3");
+    let linear = space.ends_with("-linear");
+    let decode = |c: f64| if linear { c } else if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let encode = |c: f64| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    const M: [f64; 9] = [1.2249401, -0.2249404, 0.0, -0.0420569, 1.0420571, 0.0, -0.0196376, -0.0786361, 1.0982735];
+    let mut memo: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
+    for p in px.chunks_exact_mut(4) {
+        let key = [p[0], p[1], p[2]];
+        let out = *memo.entry(key).or_insert_with(|| {
+            let l = key.map(|c| decode(c as f64 / 255.0));
+            let l = if p3 { [M[0] * l[0] + M[1] * l[1] + M[2] * l[2], M[3] * l[0] + M[4] * l[1] + M[5] * l[2], M[6] * l[0] + M[7] * l[1] + M[8] * l[2]] } else { l };
+            l.map(|c| (encode(c.clamp(0.0, 1.0)) * 255.0).round() as u8)
+        });
+        p[..3].copy_from_slice(&out);
+    }
 }
 
 /// The pixels of surface `id` with its recorded drawing done: (width,
@@ -1145,6 +1365,9 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasDrawImage", 9, canvas_draw_image);
     realm.define_method(o, "canvasValidFont", 1, canvas_valid_font);
     realm.define_method(o, "canvasMeasureText", 2, canvas_measure);
+    realm.define_method(o, "canvasInheritedRtl", 1, canvas_inherited_rtl);
+    realm.define_method(o, "canvasSerializeFont", 2, canvas_serialize_font);
+    realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 9, canvas_fill_text);
     realm.define_method(o, "canvasPresent", 2, canvas_present);
     realm.define_method(o, "canvasEncode", 3, canvas_encode);

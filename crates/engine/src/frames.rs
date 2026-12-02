@@ -2464,7 +2464,7 @@ fn frame_source(doc: &Document, node: NodeId, base: &Url) -> FrameSource {
     if src.len() >= 11 && src[..11].eq_ignore_ascii_case("javascript:") {
         return FrameSource::Blank;
     }
-    match base.join(src) {
+    match crate::encoding_join(doc, base, src) {
         Some(u) if matches!(u.scheme.as_str(), "http" | "https" | "data" | "file" | "about" | "blob") => FrameSource::Url(u),
         _ => FrameSource::Blank,
     }

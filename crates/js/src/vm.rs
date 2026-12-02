@@ -286,6 +286,12 @@ impl Realm {
             self.gc_block -= 1;
         }
         self.native_depth -= 1;
+        if self.gc_external_due && self.native_depth == 0 {
+            // A native dropped host memory past the budget (frames went
+            // away): reach a safe point at the caller's next tick.
+            self.tick = 1;
+            self.entry_ticks = 1;
+        }
         if self.current_realm != caller_realm {
             self.switch_realm(caller_realm);
         }
@@ -5188,7 +5194,9 @@ impl Realm {
         let mut last = None;
         for f in self.frames.iter().rev() {
             let name = &f.code().filename;
-            if &**name != "eval" {
+            // eval and `new Function` code imports relative to the script
+            // that runs it.
+            if &**name != "eval" && &**name != "Function" {
                 return name.clone();
             }
             last = Some(name.clone());

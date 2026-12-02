@@ -639,7 +639,13 @@ fn webgl_texture_uploads_canvas_imagedata_and_imagebitmap_pixels() {
       });
     "#
     );
-    let out = run(&mut env, &mut host, &source);
+    let mut out = run(&mut env, &mut host, &source);
+    // createImageBitmap resolves from a task.
+    let before = env.logs.len();
+    let now = env.now + 1000.0;
+    host.run_timers(&mut env, now);
+    host.run_jobs(&mut env);
+    out.extend(env.logs[before..].iter().filter(|(l, _)| l == "log").map(|(_, m)| m.clone()));
     assert_eq!(
         out,
         [

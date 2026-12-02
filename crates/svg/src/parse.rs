@@ -169,6 +169,8 @@ pub struct Built {
     pub ids: HashMap<String, usize>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    /// The root's `width` / `height` attributes are zero lengths.
+    pub zero_size: (bool, bool),
     pub viewbox: Option<ViewBox>,
     pub par: AspectRatio,
     pub overflow_visible: bool,
@@ -229,6 +231,9 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
         Length::Px(v) if v > 0.0 => Some(v),
         _ => None,
     });
+    // Zero `width` / `height` attributes: natural dimensions of zero.
+    let zero = |name: &str| doc.attr(root, name).and_then(parse_length).is_some_and(|l| matches!(l, Length::Px(v) if v == 0.0));
+    let zero_size = (zero("width"), zero("height"));
     let viewbox = attr_ci(doc, root, "viewbox").and_then(parse_viewbox);
     let par = parse_aspect_ratio(attr_ci(doc, root, "preserveaspectratio"));
     // Percentages resolve against the viewBox, else the intrinsic size when
@@ -245,7 +250,7 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
     b.resolve_patterns();
     let overflow_visible = b.nodes[root_idx].spec.overflow_visible.unwrap_or(false);
     let zero_viewbox = attr_ci(doc, root, "viewbox").map(crate::units::parse_number_list).is_some_and(|n| n.len() == 4 && n[2] >= 0.0 && n[3] >= 0.0 && (n[2] == 0.0 || n[3] == 0.0));
-    let mut built = Built { nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox };
+    let mut built = Built { nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size };
     compute_bboxes(&mut built);
     if built.nodes.iter().any(|n| n.xform.is_some()) {
         for i in 0..built.nodes.len() {

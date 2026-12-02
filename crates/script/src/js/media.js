@@ -5,6 +5,19 @@
 // of the native media pipeline (`__rhNative.media*`, `ms*`, `sb*`).
 (function () {
   'use strict';
+  // A canonical array index string ("0", "17"; not "01"): a char loop,
+  // not a regular expression (proxy traps run on every property access).
+  const isIndexKey = (k) => {
+    if (typeof k !== 'string' || k.length === 0 || k.length > 10 || (k.length > 1 && k.charCodeAt(0) === 48)) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
+  // Only ASCII digits (leading zeros allowed).
+  const isDigits = (k) => {
+    if (typeof k !== 'string' || k.length === 0) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -86,7 +99,9 @@
     }
   }
   const fire = (el, type) => el.dispatchEvent(new Event(type));
-  const fireQueued = (el, type) => queue(el, () => fire(el, type), type === 'volumechange' || type === 'ratechange');
+  // (The load algorithm removes every task the element queued, events for
+  // volume and rate changes included.)
+  const fireQueued = (el, type) => queue(el, () => fire(el, type));
 
   // ----------------------------------------------------------- play promises
   function takePending(s) { return s.pending.splice(0); }
@@ -561,6 +576,11 @@
     // realm's documents) keeps its state, and its media element algorithms,
     // in its own realm.
     if (N.realmGlobalOf(el) !== g) return;
+    // <track> elements: the text track processing model (js/html.js).
+    if (what === 'tracksrc' || what === 'trackinserted' || what === 'trackremoved') {
+      if (N.trackMutation) N.trackMutation(el, what);
+      return;
+    }
     const s = st(el);
     if (what === 'src') {
       if (el.hasAttribute('src') || s.networkState !== NETWORK_EMPTY) loadAlgorithm(el);
@@ -598,8 +618,8 @@
     const l = Object.create(SourceBufferList.prototype);
     Object.defineProperty(l, SBS, { value: arr });
     return new Proxy(l, {
-      get(t, k) { if (typeof k === 'string' && /^\d+$/.test(k)) return arr[+k]; return Reflect.get(t, k, t); },
-      has(t, k) { if (typeof k === 'string' && /^\d+$/.test(k)) return +k < arr.length; return Reflect.has(t, k); },
+      get(t, k) { if (isDigits(k)) return arr[+k]; return Reflect.get(t, k, t); },
+      has(t, k) { if (isDigits(k)) return +k < arr.length; return Reflect.has(t, k); },
     });
   }
 

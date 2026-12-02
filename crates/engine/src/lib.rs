@@ -26,6 +26,7 @@ mod present;
 pub mod reftest;
 pub mod scripting;
 pub mod select;
+mod sizes;
 mod text;
 
 pub use select::{SelectStart, TextRun};
@@ -170,8 +171,11 @@ impl ScriptSource {
     fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
         self.fetched = true;
         match result {
-            Ok(resp) if resp.status < 400 => {
+            Ok(resp) if resp.status < 400 && !self.is_module => {
                 self.source = decode_text(&resp.body, resp.charset.as_deref());
+            }
+            Ok(resp) if resp.status < 400 && rabbithole_script::module_script_text(resp).is_some() => {
+                self.source = rabbithole_script::module_script_text(resp).unwrap_or_default();
             }
             failed => {
                 if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
@@ -704,6 +708,9 @@ impl Loader {
                     }
                 }
                 match el.tag.as_str() {
+                    // (A type other than text/css makes a style element
+                    // hold no style sheet.)
+                    "style" if el.attr("type").is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css")) => {}
                     "style" => {
                         let media = el.attr("media").map(|m| m.to_string());
                         sources.push((Src::Inline(doc.text_content(n), media), scope));
@@ -1406,15 +1413,9 @@ impl Loader {
             if el.tag != "script" || !matches!(el.ns, rabbithole_dom::Namespace::Html | rabbithole_dom::Namespace::Svg) {
                 continue;
             }
-            let ty = el.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
-            let is_module = ty == "module";
-            let is_js = ty.is_empty()
-                || is_module
-                || matches!(
-                    ty.as_str(),
-                    "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "module"
-                );
-            if !is_js || el.attr("nomodule").is_some() {
+            let ty = rabbithole_script::script_block_type(el.attr("type"), el.attr("language"));
+            let is_module = ty == rabbithole_script::ScriptBlockType::Module;
+            if !(is_module || ty == rabbithole_script::ScriptBlockType::Classic) || (!is_module && el.attr("nomodule").is_some()) {
                 continue;
             }
             let idx = out.len();
@@ -2321,6 +2322,18 @@ fn inherit_fragment(url: &mut Url, requested: &Url) {
     }
 }
 
+/// Parse `href` against `base` with `doc`'s character encoding for the
+/// query (HTML "encoding-parse a URL").
+pub(crate) fn encoding_join(doc: &Document, base: &Url, href: &str) -> Option<Url> {
+    if doc.character_set.eq_ignore_ascii_case("utf-8") {
+        return base.join(href);
+    }
+    match rabbithole_net::encoding::Encoding::for_label(&doc.character_set) {
+        Some(enc) => rabbithole_net::url::parse_with_encoding(href, Some(base), enc),
+        None => base.join(href),
+    }
+}
+
 fn empty_layout() -> LayoutTree {
     LayoutTree::empty()
 }
@@ -2352,7 +2365,9 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
             (Some(_), Some(_)) => None,
             _ => viewbox.filter(|v| v.w > 0.0 && v.h > 0.0).map(|v| v.w / v.h),
         };
-        img.vector = Some(Arc::new(rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text, fragment }))));
+        let mut vector = rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text, fragment }));
+        vector.zero_size = tree.zero_size();
+        img.vector = Some(Arc::new(vector));
         return Some(img);
     }
     Image::decode(bytes)
@@ -2992,6 +3007,7 @@ fn stylesheet_signature(doc: &Document) -> u64 {
             "style" => {
                 0u8.hash(&mut h);
                 el.attr("media").hash(&mut h);
+                el.attr("type").hash(&mut h);
                 for c in doc.children(n) {
                     if let Some(t) = doc.text(c) {
                         t.hash(&mut h);
@@ -3146,13 +3162,14 @@ impl Page {
         self.resolve(href)
     }
 
-    /// Resolve a reference against the page's base URL.
+    /// Resolve a reference against the page's base URL ("encoding-parse a
+    /// URL": the query is encoded with the document's encoding).
     pub fn resolve(&self, href: &str) -> Option<Url> {
         let href = href.trim();
         if href.starts_with("javascript:") {
             return None;
         }
-        self.base_url.join(href)
+        encoding_join(&self.doc, &self.base_url, href)
     }
 
     /// Vertical scroll position for navigating to `fragment` (HTML "scroll

@@ -35,60 +35,125 @@ pub struct SrcCandidate {
 /// Parse a `srcset` attribute (HTML "parse a srcset attribute": URLs may
 /// contain commas; descriptors end at a comma outside parentheses).
 pub fn parse_srcset(input: &str) -> Vec<SrcCandidate> {
-    let s = input.as_bytes();
+    let chars: Vec<char> = input.chars().collect();
+    let ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r');
     let mut i = 0;
     let mut out = Vec::new();
-    while i < s.len() {
-        while i < s.len() && (s[i].is_ascii_whitespace() || s[i] == b',') {
+    loop {
+        // Splitting loop: skip whitespace and commas, then the URL.
+        while i < chars.len() && (ws(chars[i]) || chars[i] == ',') {
             i += 1;
         }
-        if i >= s.len() {
-            break;
+        if i >= chars.len() {
+            return out;
         }
         let start = i;
-        while i < s.len() && !s[i].is_ascii_whitespace() {
+        while i < chars.len() && !ws(chars[i]) {
             i += 1;
         }
-        let mut url = &input[start..i];
-        let mut descriptors = String::new();
+        let mut url: String = chars[start..i].iter().collect();
+        let mut descriptors: Vec<String> = Vec::new();
         if url.ends_with(',') {
-            url = url.trim_end_matches(',');
+            url = url.trim_end_matches(',').to_string();
         } else {
-            let mut depth = 0;
-            while i < s.len() {
-                let c = s[i];
-                if c == b'(' {
-                    depth += 1;
-                } else if c == b')' {
-                    depth -= 1;
-                } else if c == b',' && depth <= 0 {
-                    i += 1;
-                    break;
+            // Descriptor tokenizer.
+            while i < chars.len() && ws(chars[i]) {
+                i += 1;
+            }
+            #[derive(PartialEq)]
+            enum St { In, Parens, After }
+            let mut state = St::In;
+            let mut current = String::new();
+            loop {
+                let c = chars.get(i).copied();
+                match state {
+                    St::In => match c {
+                        Some(c) if ws(c) => {
+                            if !current.is_empty() {
+                                descriptors.push(std::mem::take(&mut current));
+                                state = St::After;
+                            }
+                        }
+                        Some(',') => {
+                            i += 1;
+                            if !current.is_empty() {
+                                descriptors.push(std::mem::take(&mut current));
+                            }
+                            break;
+                        }
+                        Some('(') => {
+                            current.push('(');
+                            state = St::Parens;
+                        }
+                        None => {
+                            if !current.is_empty() {
+                                descriptors.push(std::mem::take(&mut current));
+                            }
+                            break;
+                        }
+                        Some(c) => current.push(c),
+                    },
+                    St::Parens => match c {
+                        Some(')') => {
+                            current.push(')');
+                            state = St::In;
+                        }
+                        None => {
+                            descriptors.push(std::mem::take(&mut current));
+                            break;
+                        }
+                        Some(c) => current.push(c),
+                    },
+                    St::After => match c {
+                        Some(c) if ws(c) => {}
+                        None => break,
+                        Some(_) => {
+                            state = St::In;
+                            continue;
+                        }
+                    },
                 }
-                descriptors.push(c as char);
                 i += 1;
             }
         }
         if url.is_empty() {
             continue;
         }
-        let mut cand = SrcCandidate { url: url.to_string(), width: None, density: None };
-        let mut bad = false;
-        for d in descriptors.split_ascii_whitespace() {
-            let (num, unit) = d.split_at(d.len() - 1);
-            let v: Option<f32> = num.parse().ok();
-            match (unit, v) {
-                ("w" | "W", Some(v)) if v > 0.0 && cand.width.is_none() && cand.density.is_none() => cand.width = Some(v),
-                ("x" | "X", Some(v)) if v > 0.0 && cand.width.is_none() && cand.density.is_none() => cand.density = Some(v),
-                ("h" | "H", Some(_)) => {}
-                _ => bad = true,
+        // Descriptor parser.
+        let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+        let (mut width, mut density, mut height): (Option<f32>, Option<f32>, Option<f32>) = (None, None, None);
+        let mut error = false;
+        for d in &descriptors {
+            let Some(last) = d.chars().last() else { error = true; break };
+            let value = &d[..d.len() - last.len_utf8()];
+            match last {
+                'w' if width.is_none() && density.is_none() && digits(value) => match value.parse::<f32>() {
+                    Ok(v) if v > 0.0 && v.is_finite() => width = Some(v),
+                    _ => error = true,
+                },
+                'x' if width.is_none() && density.is_none() && height.is_none() && rabbithole_dom::input_value::is_valid_float(value) => {
+                    match rabbithole_dom::input_value::parse_float(value) {
+                        Some(v) if v >= 0.0 => density = Some(v as f32),
+                        _ => error = true,
+                    }
+                }
+                'h' if height.is_none() && density.is_none() && digits(value) => match value.parse::<f32>() {
+                    Ok(v) if v > 0.0 && v.is_finite() => height = Some(v),
+                    _ => error = true,
+                },
+                _ => error = true,
+            }
+            if error {
+                break;
             }
         }
-        if !bad {
-            out.push(cand);
+        if height.is_some() && width.is_none() {
+            error = true;
+        }
+        if !error {
+            out.push(SrcCandidate { url, width, density });
         }
     }
-    out
 }
 
 /// Evaluate a media query list with device-pixel-ratio support
@@ -290,70 +355,12 @@ impl LenParser<'_> {
 /// Evaluate a `sizes` attribute to a CSS pixel width (`auto` uses
 /// `layout_width` when known). Defaults to `100vw`.
 pub fn eval_sizes(sizes: &str, vp: Viewport, dpr: f32, layout_width: Option<f32>) -> f32 {
-    for item in split_top_level(sizes, ',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        // The size is the last top-level component; the rest is a media
-        // condition.
-        let (cond, len) = match last_component(item) {
-            Some(i) => (item[..i].trim(), item[i..].trim()),
-            None => ("", item),
-        };
-        if len.eq_ignore_ascii_case("auto") {
-            if cond.is_empty() || media_matches(cond, vp, dpr, true) {
-                if let Some(w) = layout_width.filter(|w| *w > 0.0) {
-                    return w;
-                }
-            }
-            continue;
-        }
-        if !cond.is_empty() && !media_matches(cond, vp, dpr, true) {
-            continue;
-        }
-        if let Some(v) = eval_length(len, vp) {
-            if v >= 0.0 {
-                return v;
-            }
-        }
+    let layout_width = layout_width.filter(|w| *w > 0.0);
+    match crate::sizes::source_size(sizes, vp, dpr, layout_width.is_some()) {
+        Some(crate::sizes::SourceSize::Px(v)) => v,
+        Some(crate::sizes::SourceSize::Auto) => layout_width.unwrap_or(vp.width),
+        None => vp.width,
     }
-    vp.width
-}
-
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            c if c == sep && depth <= 0 => {
-                out.push(&s[start..i]);
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(&s[start..]);
-    out
-}
-
-/// Byte index where the last top-level whitespace-separated component
-/// starts (None when the item is a single component).
-fn last_component(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    let mut depth = 0i32;
-    for i in (0..b.len()).rev() {
-        match b[i] {
-            b')' => depth += 1,
-            b'(' => depth -= 1,
-            c if c.is_ascii_whitespace() && depth == 0 => return Some(i + 1),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// The resource an element should show.
@@ -511,6 +518,30 @@ fn embed_image_url<'d>(doc: &'d Document, n: NodeId) -> Option<&'d str> {
 }
 
 /// Give an image the natural size implied by its `srcset` density.
+/// The natural size reported for a vector image (`naturalWidth`): its
+/// natural dimensions (from `width`/`height`, or one of them and the
+/// ratio) corrected for the source's density, and the default object size
+/// (300×150, or 300 wide with the ratio) for missing ones, uncorrected.
+fn vector_natural_size(v: &rabbithole_gfx::image::Vector, density: f32) -> (u32, u32) {
+    let density = if density > 0.0 { density } else { 1.0 };
+    let (mut w, mut h) = (v.width.or(v.zero_size.0.then_some(0.0)), v.height.or(v.zero_size.1.then_some(0.0)));
+    match (w, h, v.ratio) {
+        (Some(nw), None, Some(r)) => h = Some(nw / r),
+        (None, Some(nh), Some(r)) => w = Some(nh * r),
+        _ => {}
+    }
+    let px = |x: f32| x.max(0.0).round() as u32;
+    match (w, h) {
+        (Some(w), Some(h)) => (px(w / density), px(h / density)),
+        (Some(w), None) => (px(w / density), 150),
+        (None, Some(h)) => (300, px(h / density)),
+        (None, None) => match v.ratio {
+            Some(r) => (300, px(300.0 / r)),
+            None => (300, 150),
+        },
+    }
+}
+
 pub(crate) fn apply_density(img: Arc<Image>, density: f32) -> Arc<Image> {
     if (density - 1.0).abs() < 1e-3 || density <= 0.0 || img.broken {
         return img;
@@ -676,7 +707,9 @@ impl Page {
     /// Eager image requests and their queued events finish before `load`.
     pub(crate) fn has_load_delaying_image(&self) -> bool {
         let state = &self.image_state;
-        let delaying = |node, request: &Req| request.delays_load && self.doc.is_connected(node) && self.doc.is_element(node, "img");
+        // (An img delays its node document's load event whether or not it
+        // is connected: `new Image()` loads delay it too.)
+        let delaying = |node, request: &Req| request.delays_load && self.doc.is_element(node, "img");
         (!state.in_flight.is_empty() && state.reqs.iter().any(|(&node, request)| request.status == Status::Loading && delaying(node, request)))
             || state.events.iter().any(|&(node, _)| state.reqs.get(&node).is_some_and(|request| delaying(node, request)))
     }
@@ -691,9 +724,16 @@ impl Page {
             Some(Status::Loading) | Some(Status::Deferred) => false,
             None => img.is_some() || !has_src,
         };
+        let (natural_width, natural_height) = match img {
+            Some(i) => match &i.vector {
+                Some(v) => vector_natural_size(v, req.map(|r| r.density).unwrap_or(1.0)),
+                None => (i.natural_width, i.natural_height),
+            },
+            None => (0, 0),
+        };
         ImageInfo {
-            natural_width: img.map(|i| i.natural_width).unwrap_or(0),
-            natural_height: img.map(|i| i.natural_height).unwrap_or(0),
+            natural_width,
+            natural_height,
             complete,
             current_src: req.map(|r| r.url.clone()).unwrap_or_default(),
         }
@@ -785,7 +825,7 @@ impl Engine {
             // (Dangling markup: not fetched.)
             let choice = select_image(&page.doc, n, vp, dpr, scripting, layout_w)
                 .filter(|c| !is_dangling_fetch(&c.url))
-                .and_then(|c| page.base_url.join(&c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
+                .and_then(|c| crate::encoding_join(&page.doc, &page.base_url, &c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
             let Some((url, density)) = choice else {
                 page.image_state.environment_reqs.remove(&n);
                 if page.image_state.reqs.remove(&n).is_some() || page.images.contains_key(&n) {
@@ -798,7 +838,9 @@ impl Engine {
             let key = url.to_string();
             let existing = page.image_state.reqs.get(&n);
             if let Some(r) = existing {
-                if r.url == key && r.status != Status::Deferred {
+                // (A relevant mutation by script, even to the same URL,
+                // updates the image data again and fires load again.)
+                if r.url == key && r.status != Status::Deferred && !(script_nodes.contains(&n) && matches!(r.status, Status::Loaded | Status::Failed)) {
                     page.image_state.environment_reqs.remove(&n);
                     continue;
                 }

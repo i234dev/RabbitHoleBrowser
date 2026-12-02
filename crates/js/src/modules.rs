@@ -88,6 +88,33 @@ pub struct IndirectExport {
 /// Host hook resolving + fetching + compiling a module:
 /// `(realm, referrer_url, specifier) -> module id`. It must return the
 /// cached id for URLs it has already loaded.
+/// Prefix of a module request carrying a `type` import attribute (see
+/// [`module_request`]).
+const MODULE_TYPE_PREFIX: &str = "\u{0}type=";
+
+/// The module request string for `specifier` with the import attribute
+/// `type` (HTML: the module type). Module records keep requests as
+/// strings; a request with a type is `"\0type=<type>\0<specifier>"`, so
+/// the same specifier imported with different types are different
+/// requests, as with ModuleRequest records.
+pub fn module_request(specifier: &str, ty: Option<&str>) -> String {
+    match ty {
+        Some(ty) => format!("{MODULE_TYPE_PREFIX}{ty}\u{0}{specifier}"),
+        None => specifier.to_string(),
+    }
+}
+
+/// Split a module request made by [`module_request`] into its specifier
+/// and `type` attribute.
+pub fn split_module_request(request: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = request.strip_prefix(MODULE_TYPE_PREFIX) {
+        if let Some((ty, spec)) = rest.split_once('\u{0}') {
+            return (spec, Some(ty));
+        }
+    }
+    (request, None)
+}
+
 pub type ModuleLoader = Box<dyn FnMut(&mut Realm, &str, &str) -> Result<ModuleId, Value>>;
 
 /// Host hook called once per module when its `import.meta` object is
@@ -1168,9 +1195,13 @@ impl Realm {
     /// happens in a job so the importing code continues first.
     pub(crate) fn start_dynamic_import(&mut self, specifier: Value, referrer: &str, options: Value, phase: ImportPhase) -> ObjectId {
         let promise = self.new_promise_object();
-        let r = self.to_string(specifier).and_then(|s| self.check_import_options(options).map(|_| s));
+        let r = self.to_string(specifier).and_then(|s| self.check_import_options(options).map(|ty| (s, ty)));
         match r {
-            Ok(s) => {
+            Ok((s, ty)) => {
+                let s = match ty {
+                    Some(ty) => crate::value::JsStr::new(&module_request(&s.to_rust_string(), Some(&ty))),
+                    None => s,
+                };
                 let deferred = Value::Bool(phase == ImportPhase::Defer);
                 let job = self.new_native_function_full("", 0, dynamic_import_job, None, vec![Value::Object(promise), Value::String(s), Value::str(referrer), deferred], false);
                 self.enqueue_callback(Value::Object(job), Value::Undefined, Vec::new());
@@ -1182,23 +1213,28 @@ impl Realm {
 
     /// The options argument of `import()`: an object whose `with` is
     /// undefined or an object of string values (EvaluateImportCall).
-    fn check_import_options(&mut self, options: Value) -> JsResult<()> {
+    fn check_import_options(&mut self, options: Value) -> JsResult<Option<String>> {
         if options.is_undefined() {
-            return Ok(());
+            return Ok(None);
         }
         let V::Object(o) = options.v() else { return self.type_error("The second argument of import() must be an object") };
         let attrs = self.get(Value::Object(o), PropertyKey::str("with"))?;
         if attrs.is_undefined() {
-            return Ok(());
+            return Ok(None);
         }
         let V::Object(a) = attrs.v() else { return self.type_error("The 'with' option of import() must be an object") };
+        let mut ty = None;
         for k in self.own_enumerable_string_keys(a)? {
+            let is_type = matches!(&k, PropertyKey::String(name) if name.to_rust_string() == "type");
             let v = self.get(Value::Object(a), k)?;
-            if !matches!(v.v(), V::String(_)) {
+            let V::String(v) = v.v() else {
                 return self.type_error("Import attribute values must be strings");
+            };
+            if is_type {
+                ty = Some(v.to_rust_string());
             }
         }
-        Ok(())
+        Ok(ty)
     }
 
     /// Load and link a dynamic import, leaving evaluation to its phase.
