@@ -50,12 +50,21 @@
   // computed color when it has one (black otherwise).
   function contextColor(ctx, v) {
     const el = ctx[S].el;
-    if (el && /^\s*currentcolor\s*$/i.test(String(v))) {
+    let e, text = String(v);
+    if (el && /^\s*currentcolor\s*$/i.test(text)) {
       let c = null;
-      try { if (el.isConnected && g.getComputedStyle) c = g.getComputedStyle(el).color; } catch (e) {}
-      return parseColorCached(c || 'black', false);
+      try { if (el.isConnected && g.getComputedStyle) c = g.getComputedStyle(el).color; } catch (e2) {}
+      text = c || 'black';
+      e = parseColorCached(text, false);
+    } else e = parseColorCached(v, !el);
+    // Painted in the canvas's color space (the serialization stays sRGB).
+    const space = surfaceSpace(ctx[S].surface);
+    if (e && space !== 'srgb') {
+      const wide = N.canvasColor(text, !el, space);
+      const rgb = wide ? wide.slice(0, 3) : convertRgb8(e[1], 'srgb', space);
+      e = [e[0], Object.freeze(rgb.concat([e[1][3]]))];
     }
-    return parseColorCached(v, !el);
+    return e;
   }
   function parseColorCached(v, noContext) {
     const s = String(v);
@@ -379,6 +388,52 @@
   });
   hidden(N, 'measureText', (text, font) => N.canvasMeasureText(String(text), String(font)));
 
+  // -------------------------------------------------------- color spaces
+  // PredefinedColorSpace: 8-bit canvas and ImageData pixels are encoded in
+  // one of these spaces and converted (through linear-light sRGB) when
+  // they move between spaces.
+  const COLOR_SPACES = ['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'];
+  function colorSpaceOf(settings, fallback, what) {
+    const v = settings && settings.colorSpace;
+    if (v === undefined) return fallback;
+    const cs = String(v);
+    if (!COLOR_SPACES.includes(cs)) throw new TypeError(`Failed to read the 'colorSpace' property from '${what}': The provided value '${cs}' is not a valid enum value of type PredefinedColorSpace.`);
+    return cs;
+  }
+  const srgbDecode = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  const srgbEncode = (c) => (c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
+  const P3_TO_SRGB = [1.2249401, -0.2249404, 0, -0.0420569, 1.0420571, 0, -0.0196376, -0.0786361, 1.0982735];
+  const SRGB_TO_P3 = [0.8224621, 0.177538, 0, 0.0331941, 0.9668058, 0, 0.0170827, 0.0723974, 0.9105199];
+  const mul3 = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
+  // Linear-light sRGB of an encoded [0, 1] triple, and back.
+  function toLinearSrgb(space, v) {
+    const lin = space === 'srgb' || space === 'display-p3' ? v.map(srgbDecode) : v;
+    return space === 'display-p3' || space === 'display-p3-linear' ? mul3(P3_TO_SRGB, lin) : lin;
+  }
+  function fromLinearSrgb(space, lin) {
+    const v = space === 'display-p3' || space === 'display-p3-linear' ? mul3(SRGB_TO_P3, lin) : lin;
+    return space === 'srgb' || space === 'display-p3' ? v.map((c) => srgbEncode(Math.max(0, c))) : v;
+  }
+  // An 8-bit RGB triple converted between spaces (clamped).
+  function convertRgb8(rgb, from, to) {
+    const out = fromLinearSrgb(to, toLinearSrgb(from, [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255]));
+    return out.map((c) => Math.max(0, Math.min(255, Math.round(c * 255))));
+  }
+  // RGBA pixels converted between spaces (alpha unchanged); a new array.
+  function convertPixels(data, from, to) {
+    if (from === to || !data.length) return data;
+    const out = new Uint8ClampedArray(data.length);
+    const memo = new Map();
+    for (let i = 0; i < data.length; i += 4) {
+      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+      let c = memo.get(key);
+      if (!c) { c = convertRgb8([data[i], data[i + 1], data[i + 2]], from, to); memo.set(key, c); }
+      out[i] = c[0]; out[i + 1] = c[1]; out[i + 2] = c[2]; out[i + 3] = data[i + 3];
+    }
+    return out;
+  }
+  const surfaceSpace = (sf) => (sf && sf.colorSpace) || 'srgb';
+
   // ------------------------------------------------------------- ImageData
   class ImageData {
     constructor(a, b, c, d) {
@@ -395,7 +450,7 @@
         data = new Uint8ClampedArray(w * h * 4);
       }
       const o = Object.create(new.target ? new.target.prototype : ImageData.prototype);
-      hidden(o, S, { data, width: w, height: h, colorSpace: (settings && settings.colorSpace) || 'srgb', pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
+      hidden(o, S, { data, width: w, height: h, colorSpace: colorSpaceOf(settings, 'srgb', 'ImageDataSettings'), pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
       return o;
     }
     get width() { return this[S].width; }
@@ -439,7 +494,7 @@
   function flushCanvases() {
     flushQueued = false;
     for (const s of pendingFlush) if (s.owner.isConnected) {
-      N.canvasPresent(s.id, s.owner);
+      N.canvasPresent(s.id, s.owner, s.colorSpace);
       if (s.mode === 'webgl') N.webglSurfacePresented(s);
     }
     pendingFlush.clear();
@@ -545,21 +600,26 @@
       N.canvasClear(sf.id, F64(p.ops), { clip: this[S].state.clip });
       markDirty(sf);
     }
-    createImageData(a, b, settings) { return a instanceof ImageData ? new ImageData(a.width, a.height) : new ImageData(Math.abs(a >> 0), Math.abs(b >> 0), settings); }
+    createImageData(a, b, settings) {
+      if (a instanceof ImageData) return new ImageData(a.width, a.height, { colorSpace: a.colorSpace });
+      return new ImageData(Math.abs(a >> 0), Math.abs(b >> 0), { colorSpace: colorSpaceOf(settings, surfaceSpace(surf(this)), 'ImageDataSettings') });
+    }
     getImageData(sx, sy, sw, sh, settings) {
       sx = sx | 0; sy = sy | 0; sw = sw | 0; sh = sh | 0;
       if (!sw || !sh) throw domError(`Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${!sw ? 'width' : 'height'} is 0.`, 'IndexSizeError');
       checkReadable(surf(this), 'getImageData');
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
-      return new ImageData(new Uint8ClampedArray(N.canvasGetImageData(surf(this).id, sx, sy, sw, sh)), sw, sh, settings);
+      const sf = surf(this), space = colorSpaceOf(settings, surfaceSpace(sf), 'ImageDataSettings');
+      const raw = new Uint8ClampedArray(N.canvasGetImageData(sf.id, sx, sy, sw, sh));
+      return new ImageData(convertPixels(raw, surfaceSpace(sf), space), sw, sh, { colorSpace: space });
     }
     putImageData(img, dx, dy, dirtyX = 0, dirtyY = 0, dirtyW = img.width, dirtyH = img.height) {
       if (!(img instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
       if (dirtyW < 0) { dirtyX += dirtyW; dirtyW = -dirtyW; }
       if (dirtyH < 0) { dirtyY += dirtyH; dirtyH = -dirtyH; }
       const sf = surf(this);
-      N.canvasPutImageData(sf.id, img.data, img.width, img.height, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyW | 0, dirtyH | 0);
+      N.canvasPutImageData(sf.id, convertPixels(img.data, img.colorSpace, surfaceSpace(sf)), img.width, img.height, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyW | 0, dirtyH | 0);
       markDirty(sf);
     }
     drawImage(image, ...a) {
@@ -577,7 +637,8 @@
       if (!sw || !sh || !dw || !dh || !ok(sx, sy, sw, sh, dx, dy, dw, dh)) return;
       const st = this[S].state, sf = surf(this);
       if (!sourceOriginClean(image)) sf.originClean = false;
-      N.canvasDrawImage(sf.id, src.data, src.width, src.height, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
+      const srcData = convertPixels(src.data, sourceSpace(image), surfaceSpace(sf));
+      N.canvasDrawImage(sf.id, srcData, src.width, src.height, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
       markDirty(sf);
     }
     createLinearGradient(x0, y0, x1, y1) { if (!ok(x0, y0, x1, y1)) throw new TypeError("Failed to execute 'createLinearGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1, stops: [], noContext: !this[S].el }); return gr; }
@@ -589,7 +650,8 @@
       repetition = repetition === null || repetition === '' ? 'repeat' : String(repetition);
       if (!['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].includes(repetition)) throw new SyntaxError(`Failed to execute 'createPattern': The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
       const p = Object.create(CanvasPattern.prototype);
-      hidden(p, S, { src: { width: src.width, height: src.height, data: new Uint8ClampedArray(src.data) }, repetition, matrix: null, originClean: sourceOriginClean(image) });
+      const data = convertPixels(src.data, sourceSpace(image), surfaceSpace(surf(this)));
+      hidden(p, S, { src: { width: src.width, height: src.height, data: data === src.data ? new Uint8ClampedArray(src.data) : data }, repetition, matrix: null, originClean: sourceOriginClean(image) });
       return p;
     }
     fillText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, false); }
@@ -714,6 +776,14 @@
     }
     return true;
   }
+  // The color space of a CanvasImageSource's pixels.
+  function sourceSpace(image) {
+    if (isA(image, HTMLCanvasElement)) return surfaceSpace(surfaceOf(image));
+    if (image instanceof OffscreenCanvas) return surfaceSpace(image[S].surface);
+    if (image instanceof ImageBitmap) return image[S].colorSpace || 'srgb';
+    if (image instanceof ImageData) return image.colorSpace;
+    return 'srgb';
+  }
   function checkReadable(surface, what) {
     if (surface && surface.originClean === false) throw domError(`Failed to execute '${what}': Tainted canvases may not be exported.`, 'SecurityError');
   }
@@ -749,7 +819,9 @@
   const contexts = new WeakMap();
   function makeContext(owner, surface, attrs, C) {
     const ctx = Object.create(C.prototype);
-    hidden(ctx, S, { canvas: owner, el: isA(owner, HTMLCanvasElement), surface, attrs: { alpha: attrs.alpha !== false, colorSpace: attrs.colorSpace || 'srgb', desynchronized: !!attrs.desynchronized, willReadFrequently: !!attrs.willReadFrequently, colorType: 'unorm8' } });
+    const colorSpace = colorSpaceOf(attrs, 'srgb', 'CanvasRenderingContext2DSettings');
+    surface.colorSpace = colorSpace;
+    hidden(ctx, S, { canvas: owner, el: isA(owner, HTMLCanvasElement), surface, attrs: { alpha: attrs.alpha !== false, colorSpace, desynchronized: !!attrs.desynchronized, willReadFrequently: !!attrs.willReadFrequently, colorType: 'unorm8' } });
     resetState(ctx);
     surface.ctx = ctx;
     surface.mode = '2d';
@@ -843,7 +915,7 @@
       if (type === 'webgl' || type === 'webgl2') { const c = N.makeWebGLContext(this, this[S].surface, attrs === null ? {} : attrs, type === 'webgl2' ? 2 : 1); if (c) { this[S].ctx = c; this[S].type = type; } return c; }
       return null;
     }
-    transferToImageBitmap() { requireAttached(this); const s = this[S].surface; const bm = makeBitmap(s.width, s.height, pixelsOf(s)); bm[S].originClean = s.originClean !== false; N.canvasResize(s.id, s.width, s.height); return bm; }
+    transferToImageBitmap() { requireAttached(this); const s = this[S].surface; const bm = makeBitmap(s.width, s.height, pixelsOf(s)); bm[S].originClean = s.originClean !== false; bm[S].colorSpace = surfaceSpace(s); N.canvasResize(s.id, s.width, s.height); return bm; }
     convertToBlob(options = {}) {
       if (this[S].detached) return Promise.reject(domError('The OffscreenCanvas has been transferred.', 'InvalidStateError'));
       if (this[S].surface.originClean === false) return Promise.reject(domError("Failed to execute 'convertToBlob' on 'OffscreenCanvas': Tainted OffscreenCanvas may not be exported.", 'SecurityError'));
@@ -863,6 +935,24 @@
     state.detached = true;
   };
   clone.receiveCanvas = size => new OffscreenCanvas(size[0], size[1]);
+  // Serializable ImageData and ImageBitmap (pixels, size, color space,
+  // origin-clean flag).
+  if (clone.platform) {
+    clone.platform.push({
+      kind: 'ImageData',
+      encode: (v) => (v instanceof ImageData ? { w: v.width, h: v.height, cs: v.colorSpace, d: Array.from(v.data) } : null),
+      decode: (r) => new ImageData(new Uint8ClampedArray(r.d), r.w, r.h, { colorSpace: r.cs }),
+    });
+    clone.platform.push({
+      kind: 'ImageBitmap',
+      encode: (v) => {
+        if (!(v instanceof ImageBitmap)) return null;
+        if (v[S].closed) throw domError('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
+        return { w: v[S].width, h: v[S].height, d: Array.from(v[S].data), cs: v[S].colorSpace || 'srgb', clean: v[S].originClean !== false };
+      },
+      decode: (r) => { const bm = makeBitmap(r.w, r.h, new Uint8ClampedArray(r.d)); bm[S].colorSpace = r.cs; bm[S].originClean = r.clean; return bm; },
+    });
+  }
   tag(OffscreenCanvas, 'OffscreenCanvas');
   N.installHandlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
   // WebIDL shape of the 2D context, Path2D and friends: operation lengths
@@ -933,6 +1023,7 @@
         }
         const bm = makeBitmap(sw, sh, out);
         bm[S].originClean = clean;
+        try { bm[S].colorSpace = source instanceof g.Blob ? 'srgb' : sourceSpace(source); } catch (e) {}
         resolve(bm);
       };
       let clean = true;

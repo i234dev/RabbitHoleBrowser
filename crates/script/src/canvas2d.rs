@@ -17,7 +17,7 @@ use crate::host::*;
 use rabbithole_gfx::path::{flatten, Polylines};
 use rabbithole_gfx::raster::{box_blur, rasterize, Mask};
 use rabbithole_gfx::{FillRule, FontContext, GlyphBitmap, LineCap, LineJoin, PathSeg, Point, StrokeStyle};
-use rabbithole_js::{JsResult, Realm, Value};
+use rabbithole_js::{JsResult, Realm, Value, V};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1101,17 +1101,50 @@ fn canvas_present(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     }
     let id = num(realm, args, 0)? as u32;
     let webgl = store(|st| st.webgl.contexts.contains_key(&id));
+    // A canvas in another color space is shown converted to sRGB.
+    let space = match arg(args, 2).v() {
+        V::Undefined | V::Null => None,
+        _ => Some(arg_str(realm, args, 2)?).filter(|s| s != "srgb"),
+    };
     with_surface(realm, &arg(args, 0), |_, s| {
         let (w, h) = (s.width, s.height);
         // 2D drawing is done when the engine shows it.
-        if !webgl && w > 0 && h > 0 && with_env(|env| env.set_canvas_surface(n.node, id, w, h)) {
+        if !webgl && space.is_none() && w > 0 && h > 0 && with_env(|env| env.set_canvas_surface(n.node, id, w, h)) {
             return Ok(Value::Undefined);
         }
         s.flush();
-        let rgba = if w > 0 && h > 0 { Some(s.rgba.clone()) } else { None };
+        let rgba = if w > 0 && h > 0 {
+            let mut px = s.rgba.clone();
+            if let Some(space) = &space {
+                pixels_to_srgb(&mut px, space);
+            }
+            Some(px)
+        } else {
+            None
+        };
         with_env(|env| env.set_canvas_image(n.node, w, h, rgba));
         Ok(Value::Undefined)
     })
+}
+
+/// Convert straight RGBA pixels encoded in a canvas color space
+/// (`display-p3`, `srgb-linear`, `display-p3-linear`) to sRGB.
+fn pixels_to_srgb(px: &mut [u8], space: &str) {
+    let p3 = space.starts_with("display-p3");
+    let linear = space.ends_with("-linear");
+    let decode = |c: f64| if linear { c } else if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let encode = |c: f64| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    const M: [f64; 9] = [1.2249401, -0.2249404, 0.0, -0.0420569, 1.0420571, 0.0, -0.0196376, -0.0786361, 1.0982735];
+    let mut memo: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
+    for p in px.chunks_exact_mut(4) {
+        let key = [p[0], p[1], p[2]];
+        let out = *memo.entry(key).or_insert_with(|| {
+            let l = key.map(|c| decode(c as f64 / 255.0));
+            let l = if p3 { [M[0] * l[0] + M[1] * l[1] + M[2] * l[2], M[3] * l[0] + M[4] * l[1] + M[5] * l[2], M[6] * l[0] + M[7] * l[1] + M[8] * l[2]] } else { l };
+            l.map(|c| (encode(c.clamp(0.0, 1.0)) * 255.0).round() as u8)
+        });
+        p[..3].copy_from_slice(&out);
+    }
 }
 
 /// The pixels of surface `id` with its recorded drawing done: (width,
