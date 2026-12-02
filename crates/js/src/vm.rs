@@ -5188,7 +5188,9 @@ impl Realm {
         let mut last = None;
         for f in self.frames.iter().rev() {
             let name = &f.code().filename;
-            if &**name != "eval" {
+            // eval and `new Function` code imports relative to the script
+            // that runs it.
+            if &**name != "eval" && &**name != "Function" {
                 return name.clone();
             }
             last = Some(name.clone());
