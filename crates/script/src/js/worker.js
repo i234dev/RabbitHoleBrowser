@@ -107,6 +107,8 @@
   for (const k of gone) {
     try { if (!delete g[k]) Object.defineProperty(g, k, { value: undefined, configurable: true }); } catch (e) { /* non-configurable: keep */ }
   }
+  // The worker's FontFaceSet (CSS Font Loading: WorkerGlobalScope.fonts).
+  if (N.workerFontSet) { const set = N.workerFontSet; Object.defineProperty(g, 'fonts', { get() { return set; }, configurable: true, enumerable: true }); }
   Object.defineProperty(g, 'self', { get: { 'get self'() { return g; } }['get self'], set: { 'set self'(v) { Object.defineProperty(g, 'self', { value: v, writable: true, configurable: true }); } }['set self'], configurable: true });
   // [Replaceable] readonly attribute name.
   Object.defineProperty(g, 'name', {
