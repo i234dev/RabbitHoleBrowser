@@ -1655,6 +1655,11 @@ impl Fetcher {
                     return Err(FetchError::Other("Invalid HTTP redirect URL".into()));
                 }
             }
+            // Fetch §4.1 (main fetch): script-like destinations refuse
+            // audio/*, image/*, video/* and text/csv responses.
+            if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker) && script_mime_blocked(&hop.headers) {
+                return Err(FetchError::Other(format!("{url}: MIME type not allowed for scripts")));
+            }
             let (status, headers, body, kind) = match tainting {
                 ResponseType::Opaque => {
                     let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
@@ -2031,6 +2036,20 @@ fn platform_name() -> &'static str {
     } else {
         "\"Linux\""
     }
+}
+
+/// Should a response with `headers` be blocked for a script-like
+/// destination because of its MIME type (Fetch §2.10)?
+fn script_mime_blocked(headers: &[(String, String)]) -> bool {
+    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()));
+    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    essence.starts_with("audio/") || essence.starts_with("image/") || essence.starts_with("video/") || essence == "text/csv"
+}
+
+/// Fetch Metadata headers are sent only to potentially trustworthy URLs
+/// (Fetch Metadata §5.1: `https`, `wss`, loopback hosts).
+fn sends_fetch_metadata(url: &Url) -> bool {
+    crate::cookies::is_secure_url(url)
 }
 
 /// `Sec-Fetch-Site` for a request to `url` initiated from `initiator`.

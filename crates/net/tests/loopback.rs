@@ -938,6 +938,21 @@ fn http2_protocol_error_falls_back_to_http1() {
     assert_eq!(srv.h1_requests.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn script_destinations_refuse_media_and_csv_types() {
+    let srv = serve(Arc::new(|r: &Req| {
+        let ct = r.path.trim_start_matches("/?type=").replace("%2F", "/");
+        (200, vec![("Content-Type".into(), ct)], b"1".to_vec())
+    }));
+    let f = Fetcher::isolated();
+    for (ct, blocked) in [("image/png", true), ("audio/x", true), ("VIDEO/whatever", true), ("text/csv", true), ("text/plain", false), ("text/html", false)] {
+        let script = f.request(&Request::get(srv.url(&format!("/?type={ct}"))).with_dest(Destination::Script));
+        assert_eq!(script.is_err(), blocked, "{ct}");
+        // Other destinations are not affected.
+        assert!(f.request(&Request::get(srv.url(&format!("/?type={ct}"))).with_dest(Destination::Image)).is_ok(), "{ct}");
+    }
+}
+
 // ----------------------------------------------------------- live tests
 
 fn live(url: &str) -> (Response, String) {
