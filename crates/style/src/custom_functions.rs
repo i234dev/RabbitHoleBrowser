@@ -312,7 +312,22 @@ impl<'a> FunctionEvaluation<'a> {
     }
 
     pub(super) fn conditional(self, body: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
-        for branch in split_on(body, &Token::Semicolon).into_iter().filter(|branch| !branch.is_empty()) {
+        let branches: Vec<&[Token]> = split_on(body, &Token::Semicolon).into_iter().filter(|branch| !branch.is_empty()).collect();
+        // (A `!` outside blocks in any branch's value makes the if()
+        // invalid.)
+        for branch in &branches {
+            let (_, result) = split_at_first(branch, &Token::Colon)?;
+            let mut nesting = 0i32;
+            for t in result {
+                match t {
+                    Token::Function(_) | Token::OpenParen | Token::OpenBracket | Token::OpenBrace => nesting += 1,
+                    Token::CloseParen | Token::CloseBracket | Token::CloseBrace => nesting -= 1,
+                    Token::Delim('!') if nesting == 0 => return None,
+                    _ => {}
+                }
+            }
+        }
+        for branch in branches {
             let (condition, result) = split_at_first(branch, &Token::Colon)?;
             if self.condition(condition, vars, depth)? {
                 return substitute_value(result, vars, depth + 1, Some(self));
@@ -357,7 +372,10 @@ impl<'a> FunctionEvaluation<'a> {
     }
 
     fn if_test(self, test: &[Token], vars: &'a Vars, depth: u32) -> Option<bool> {
-        let [Token::Function(name), tail @ ..] = test else { return None };
+        // (Anything else is an unknown test: false.)
+        let [Token::Function(name), tail @ ..] = test else {
+            return matches!(test, [Token::Ident(_)]).then_some(false);
+        };
         let (body, rest) = function_contents(tail)?;
         if !trim(rest).is_empty() { return None; }
         if name.eq_ignore_ascii_case("media") {
@@ -367,7 +385,7 @@ impl<'a> FunctionEvaluation<'a> {
             return Some(rabbithole_css::supports::evaluate_script_condition(body));
         }
         if !name.eq_ignore_ascii_case("style") {
-            return None;
+            return Some(false);
         }
         // A query that is not understood is false (unknown); one whose
         // value cannot be substituted (a cycle) makes the if() invalid.
