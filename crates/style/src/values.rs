@@ -286,6 +286,9 @@ pub struct Lin {
     pub lh: f32,
     /// True when this is a bare number (no unit at all).
     pub is_number: bool,
+    /// A percentage term was written, even if it sums to zero
+    /// (`calc(0% + 10px)` still depends on the percentage base).
+    pub pct_term: bool,
 }
 
 impl Lin {
@@ -305,6 +308,7 @@ impl Lin {
             ic: self.ic + sign * o.ic,
             lh: self.lh + sign * o.lh,
             is_number: self.is_number && o.is_number,
+            pct_term: self.pct_term || o.pct_term,
         }
     }
     fn scale(self, f: f32) -> Lin {
@@ -325,6 +329,7 @@ impl Lin {
             ic: m(self.ic),
             lh: m(self.lh),
             is_number: self.is_number,
+            pct_term: self.pct_term,
         }
     }
     fn has_percent(&self) -> bool {
@@ -674,9 +679,12 @@ impl LengthValue {
                     if v.is_nan() { 0.0 } else if v.is_infinite() { 1e9_f32.copysign(v) } else { v }
                 };
                 let (px, percent) = (finite(lin.px_part(ctx)), finite(lin.percent));
-                if lin.has_percent() && px != 0.0 {
+                // (`calc(0% + 0px)` stays a percentage; a zero percentage
+                // beside a length does not change it.)
+                let has_percent = lin.has_percent() || (lin.pct_term && px == 0.0);
+                if has_percent && px != 0.0 {
                     Length::Calc(px, percent)
-                } else if lin.has_percent() {
+                } else if has_percent {
                     Length::Percent(percent)
                 } else {
                     Length::Px(px)
@@ -1000,7 +1008,10 @@ fn lin_of(lv: &LengthValue) -> Option<Lin> {
         LengthValue::Px(v) => l.px = *v,
         LengthValue::Em(v) => l.em = *v,
         LengthValue::Rem(v) => l.rem = *v,
-        LengthValue::Percent(v) => l.percent = *v,
+        LengthValue::Percent(v) => {
+            l.percent = *v;
+            l.pct_term = true;
+        }
         LengthValue::Vw(v) => l.vw = *v,
         LengthValue::Vh(v) => l.vh = *v,
         LengthValue::Vmin(v) => l.vmin = *v,

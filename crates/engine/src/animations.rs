@@ -895,6 +895,52 @@ fn combine_calc_size(a: &Length, b: &Length, t: Option<f32>) -> Option<Length> {
         return None;
     }
     let ((ba, ea), (bb, eb)) = (calc_size_parts(a)?, calc_size_parts(b)?);
+    // Length bases and nested calc-size()s fold into the expression (the
+    // basis' `size` substituted), so that only keyword bases must agree.
+    fn nodes(c: &Calc) -> usize {
+        match c {
+            Calc::Sum(v) | Calc::Prod(v) | Calc::Func(_, v) => 1 + v.iter().map(nodes).sum::<usize>(),
+            Calc::Neg(x) | Calc::Inv(x) => 1 + nodes(x),
+            _ => 1,
+        }
+    }
+    fn flatten(basis: CalcSizeBasis, expr: Calc) -> Option<(CalcSizeBasis, Calc)> {
+        // (Kept linear and flat when possible: nested bases would multiply
+        // the `size` terms, and give up when they grow too much.)
+        let substitute = |expr: &Calc, size: &Calc| -> Option<Calc> {
+            let size = flat_linear(size).unwrap_or_else(|| size.clone());
+            fn refs(c: &Calc) -> usize {
+                match c {
+                    Calc::Key(k) if k == "size" => 1,
+                    Calc::Sum(v) | Calc::Prod(v) | Calc::Func(_, v) => v.iter().map(refs).sum(),
+                    Calc::Neg(x) | Calc::Inv(x) => refs(x),
+                    _ => 0,
+                }
+            }
+            if nodes(expr) + refs(expr) * nodes(&size) > 4096 {
+                return None;
+            }
+            let out = expr.map_leaves(&|leaf| matches!(leaf, Calc::Key(k) if k == "size").then(|| size.clone()));
+            let out = flat_linear(&out).unwrap_or(out);
+            (nodes(&out) <= 4096).then_some(out)
+        };
+        Some(match basis {
+            CalcSizeBasis::Length(l) => (CalcSizeBasis::Any, substitute(&expr, &l)?),
+            CalcSizeBasis::Nested(n) => match *n {
+                rabbithole_style::MathNode::CalcSize(inner) => {
+                    let (ib, ie) = flatten(inner.0, inner.1)?;
+                    (ib, substitute(&expr, &ie)?)
+                }
+                other => (CalcSizeBasis::Nested(Box::new(other)), expr),
+            },
+            b => (b, expr),
+        })
+    }
+    let ((ba, ea), (bb, eb)) = (flatten(ba, ea)?, flatten(bb, eb)?);
+    // (Non-linear expressions of nested bases can grow exponentially.)
+    if nodes(&ea) + nodes(&eb) > 4096 {
+        return None;
+    }
     // A soft keyword (no `interpolate-size: allow-keywords`) only
     // combines with an authored calc-size() of its basis.
     let soft = |b: &CalcSizeBasis| matches!(b, CalcSizeBasis::Keyword(k) if k.starts_with('~'));
@@ -920,7 +966,69 @@ fn combine_calc_size(a: &Length, b: &Length, t: Option<f32>) -> Option<Length> {
         }
         None => Calc::Sum(vec![ea, eb]),
     };
+    // Keep linear expressions flat: values interpolated from interpolated
+    // values must not nest without bound.
+    let expr = flat_linear(&expr).unwrap_or(expr);
     Some(Length::Math(rabbithole_style::intern_math(rabbithole_style::MathNode::CalcSize(Box::new((basis, expr))))))
+}
+
+/// A calculation linear in `size` and `%` (with px lengths) as
+/// `a * size + b * % + c px`; None for other calculations.
+fn flat_linear(c: &rabbithole_style::color_calc::Calc) -> Option<rabbithole_style::color_calc::Calc> {
+    use rabbithole_style::color_calc::Calc;
+    // (number, size, percent, px)
+    fn terms(c: &Calc) -> Option<[f64; 4]> {
+        Some(match c {
+            Calc::Num(n) => [*n, 0.0, 0.0, 0.0],
+            Calc::Key(k) if k == "size" => [0.0, 1.0, 0.0, 0.0],
+            Calc::Key(k) if k == "%" => [0.0, 0.0, 1.0, 0.0],
+            Calc::Dim(v, u) if u == "px" => [0.0, 0.0, 0.0, *v],
+            Calc::Neg(x) => terms(x)?.map(|v| -v),
+            Calc::Inv(x) => {
+                let t = terms(x)?;
+                if t[1..].iter().any(|v| *v != 0.0) {
+                    return None;
+                }
+                [1.0 / t[0], 0.0, 0.0, 0.0]
+            }
+            Calc::Sum(v) => v.iter().try_fold([0.0; 4], |acc, x| {
+                let t = terms(x)?;
+                Some([acc[0] + t[0], acc[1] + t[1], acc[2] + t[2], acc[3] + t[3]])
+            })?,
+            Calc::Prod(v) => {
+                let mut acc = [1.0, 0.0, 0.0, 0.0];
+                for x in v {
+                    let t = terms(x)?;
+                    let a_const = acc[1..].iter().all(|v| *v == 0.0);
+                    let t_const = t[1..].iter().all(|v| *v == 0.0);
+                    acc = if t_const {
+                        acc.map(|v| v * t[0])
+                    } else if a_const {
+                        t.map(|v| v * acc[0])
+                    } else {
+                        return None;
+                    };
+                }
+                acc
+            }
+            _ => return None,
+        })
+    }
+    let [n, size, pct, px] = terms(c)?;
+    if n != 0.0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    if size != 0.0 {
+        out.push(Calc::Prod(vec![Calc::Num(size), Calc::Key("size".into())]));
+    }
+    if pct != 0.0 {
+        out.push(Calc::Prod(vec![Calc::Num(pct), Calc::Key("%".into())]));
+    }
+    if px != 0.0 || out.is_empty() {
+        out.push(Calc::Dim(px, "px".into()));
+    }
+    Some(if out.len() == 1 { out.pop()? } else { Calc::Sum(out) })
 }
 
 /// A length-percentage as (px, percent), for interpolating mixed units.
