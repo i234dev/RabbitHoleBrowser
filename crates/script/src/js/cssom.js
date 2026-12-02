@@ -999,6 +999,12 @@
     return new Proxy(l, {
       get(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? getter()[+k] : Reflect.get(t, k, t); },
       has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < getter().length : k in t; },
+      getOwnPropertyDescriptor(t, k) {
+        if (typeof k === 'string' && /^\d+$/.test(k)) { const v = getter()[+k]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; }
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+      ownKeys(t) { return [...getter().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+      defineProperty(t, k, d) { if (typeof k === 'string' && /^\d+$/.test(k)) return false; return Reflect.defineProperty(t, k, d); },
     });
   }
   const sheetsIn = (root) => {
