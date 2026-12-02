@@ -1931,6 +1931,8 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
             return None; // explicitly set to null
         }
     }
+    // The window's onerror takes five arguments (OnErrorEventHandler).
+    let window_error = key == TargetKey::Window && ty == "error";
     // `<body onload=...>` & co. are the window's handlers (HTML: "Window-
     // reflecting body element event handler set").
     let key = match key {
@@ -1959,7 +1961,11 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         // Null: deactivated by document.open until the attribute changes.
         return (!c.is_null()).then_some(c);
     }
-    let src = format!("(function(event) {{\n{body}\n}})");
+    let src = if window_error {
+        format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
+    } else {
+        format!("(function(event) {{\n{body}\n}})")
+    };
     match realm.eval(&src, "inline-handler") {
         Ok(f) => {
             root_listener(realm, key, &f);
