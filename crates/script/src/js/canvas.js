@@ -40,28 +40,23 @@
       if (h.length !== 6 && h.length !== 8) return null;
       return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
     }
-    if ((m = /^rgba?\(([^)]*)\)$/.exec(s))) {
-      const p = m[1].split(/[\s,/]+/).filter(Boolean);
-      if (p.length < 3) return null;
-      const ch = (v) => (v.endsWith('%') ? parseFloat(v) * 2.55 : parseFloat(v));
-      const a = p[3] === undefined ? 1 : p[3].endsWith('%') ? parseFloat(p[3]) / 100 : parseFloat(p[3]);
-      return [ch(p[0]), ch(p[1]), ch(p[2]), a].map((v, i) => (i < 3 ? Math.max(0, Math.min(255, Math.round(v))) : Math.max(0, Math.min(1, v))));
-    }
-    if ((m = /^hsla?\(([^)]*)\)$/.exec(s))) {
-      const p = m[1].split(/[\s,/]+/).filter(Boolean);
-      const h = (((parseFloat(p[0]) % 360) + 360) % 360) / 360, sat = parseFloat(p[1]) / 100, l = parseFloat(p[2]) / 100;
-      const a = p[3] === undefined ? 1 : p[3].endsWith('%') ? parseFloat(p[3]) / 100 : parseFloat(p[3]);
-      const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat, pp = 2 * l - q;
-      const hue = (t) => { t = (t + 1) % 1; return t < 1 / 6 ? pp + (q - pp) * 6 * t : t < 1 / 2 ? q : t < 2 / 3 ? pp + (q - pp) * (2 / 3 - t) * 6 : pp; };
-      const out = [hue(h + 1 / 3), hue(h), hue(h - 1 / 3)].map((v) => Math.round(v * 255)).concat([a]);
-      if (out.every((v) => v === v)) return out;
-    }
-    // Every other CSS color (named, Color 4/5 functions), gamut mapped.
+    // Every other CSS color (functions, named, Color 4/5), gamut mapped.
     return N.canvasColor(s, !!noContext);
   }
   // Parsed colors by source text: [serialization, rgba] or null. Pages
   // set the same few colors over and over.
   const colorCache = new Map();
+  // A color for a 2D context: `currentcolor` is the canvas element's
+  // computed color when it has one (black otherwise).
+  function contextColor(ctx, v) {
+    const el = ctx[S].el;
+    if (el && /^\s*currentcolor\s*$/i.test(String(v))) {
+      let c = null;
+      try { if (el.isConnected && g.getComputedStyle) c = g.getComputedStyle(el).color; } catch (e) {}
+      return parseColorCached(c || 'black', false);
+    }
+    return parseColorCached(v, !el);
+  }
   function parseColorCached(v, noContext) {
     const s = String(v);
     const key = noContext ? '\u0001' + s : s;
@@ -175,19 +170,53 @@
       P.ellipse(st, c[0], c[1], r, r, 0, Math.atan2(t1[1] - c[1], t1[0] - c[0]), Math.atan2(t2[1] - c[1], t2[0] - c[0]), cross > 0);
     },
     rect(st, x, y, w, h) { if (!ok4(x, y, w, h)) return; P.moveTo(st, x, y); P.lineTo(st, x + w, y); P.lineTo(st, x + w, y + h); P.lineTo(st, x, y + h); P.closePath(st); },
+    // HTML "roundRect(x, y, w, h, radii)": radii are numbers or
+    // DOMPointInit (elliptical corners); negative sizes mirror the corners.
     roundRect(st, x, y, w, h, radii = 0) {
-      const list = Array.isArray(radii) ? radii : [radii];
+      if (!ok4(x, y, w, h)) return;
+      x = +x; y = +y; w = +w; h = +h;
+      const list = (radii !== null && typeof radii === 'object' && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
       if (list.length < 1 || list.length > 4) throw new RangeError(`Failed to execute 'roundRect': ${list.length} radii provided. Between one and four radii are necessary.`);
-      const r = list.map((v) => (typeof v === 'object' ? Math.max(v.x || 0, v.y || 0) : +v));
-      if (r.some((v) => v < 0)) throw new RangeError("Failed to execute 'roundRect': Radius value is negative.");
-      let [tl, tr, br, bl] = r.length === 1 ? [r[0], r[0], r[0], r[0]] : r.length === 2 ? [r[0], r[1], r[0], r[1]] : r.length === 3 ? [r[0], r[1], r[2], r[1]] : r;
-      const f = Math.min(1, Math.abs(w) / (tl + tr || Infinity), Math.abs(w) / (bl + br || Infinity), Math.abs(h) / (tl + bl || Infinity), Math.abs(h) / (tr + br || Infinity));
-      tl *= f; tr *= f; br *= f; bl *= f;
-      P.moveTo(st, x + tl, y);
-      P.lineTo(st, x + w - tr, y); if (tr) P.ellipse(st, x + w - tr, y + tr, tr, tr, 0, -Math.PI / 2, 0);
-      P.lineTo(st, x + w, y + h - br); if (br) P.ellipse(st, x + w - br, y + h - br, br, br, 0, 0, Math.PI / 2);
-      P.lineTo(st, x + bl, y + h); if (bl) P.ellipse(st, x + bl, y + h - bl, bl, bl, 0, Math.PI / 2, Math.PI);
-      P.lineTo(st, x, y + tl); if (tl) P.ellipse(st, x + tl, y + tl, tl, tl, 0, Math.PI, Math.PI * 1.5);
+      const norm = [];
+      let skip = false;
+      for (const v of list) {
+        if (v !== null && typeof v === 'object') {
+          const rx = v.x === undefined ? 0 : +v.x, ry = v.y === undefined ? 0 : +v.y;
+          if (!Number.isFinite(rx) || !Number.isFinite(ry)) { skip = true; continue; }
+          if (rx < 0 || ry < 0) throw new RangeError(`Failed to execute 'roundRect': X and Y radii must be positive.`);
+          norm.push([rx, ry]);
+        } else {
+          const r = +v;
+          if (!Number.isFinite(r)) { skip = true; continue; }
+          if (r < 0) throw new RangeError("Failed to execute 'roundRect': Radius value is negative.");
+          norm.push([r, r]);
+        }
+      }
+      if (skip) return;
+      const n = norm.length;
+      let [ul, ur, lr, ll] = n === 1 ? [norm[0], norm[0], norm[0], norm[0]] : n === 2 ? [norm[0], norm[1], norm[0], norm[1]] : n === 3 ? [norm[0], norm[1], norm[2], norm[1]] : norm;
+      if (w < 0) { [ul, ur] = [ur, ul]; [ll, lr] = [lr, ll]; }
+      if (h < 0) { [ul, ll] = [ll, ul]; [ur, lr] = [lr, ur]; }
+      const top = ul[0] + ur[0], right = ur[1] + lr[1], bottom = lr[0] + ll[0], left = ul[1] + ll[1];
+      const f = Math.min(1, Math.abs(w) / (top || Infinity), Math.abs(h) / (right || Infinity), Math.abs(w) / (bottom || Infinity), Math.abs(h) / (left || Infinity));
+      [ul, ur, lr, ll] = [ul, ur, lr, ll].map((r) => [r[0] * f, r[1] * f]);
+      const sx = w < 0 ? -1 : 1, sy = h < 0 ? -1 : 1;
+      const corner = (cx, cy, r, fromX, fromY, toX, toY) => {
+        if (r[0] > 0 && r[1] > 0) {
+          const a0 = Math.atan2((fromY - cy) / r[1], (fromX - cx) / r[0]);
+          const a1 = Math.atan2((toY - cy) / r[1], (toX - cx) / r[0]);
+          P.ellipse(st, cx, cy, r[0], r[1], 0, a0, a1, sx * sy < 0);
+        } else P.lineTo(st, toX, toY);
+      };
+      P.moveTo(st, x + sx * ul[0], y);
+      P.lineTo(st, x + w - sx * ur[0], y);
+      corner(x + w - sx * ur[0], y + sy * ur[1], ur, x + w - sx * ur[0], y, x + w, y + sy * ur[1]);
+      P.lineTo(st, x + w, y + h - sy * lr[1]);
+      corner(x + w - sx * lr[0], y + h - sy * lr[1], lr, x + w, y + h - sy * lr[1], x + w - sx * lr[0], y + h);
+      P.lineTo(st, x + sx * ll[0], y + h);
+      corner(x + sx * ll[0], y + h - sy * ll[1], ll, x + sx * ll[0], y + h, x, y + h - sy * ll[1]);
+      P.lineTo(st, x, y + sy * ul[1]);
+      corner(x + sx * ul[0], y + sy * ul[1], ul, x, y + sy * ul[1], x + sx * ul[0], y);
       P.closePath(st);
       P.moveTo(st, x, y);
     },
@@ -634,7 +663,7 @@
         if (k === 'shadowBlur') { v = +v; if (v >= 0 && isFinite(v)) st[k] = v; return; }
         if (k === 'lineDashOffset' || k === 'shadowOffsetX' || k === 'shadowOffsetY') { v = +v; if (isFinite(v)) st[k] = v; return; }
         if (k === 'imageSmoothingEnabled') { st[k] = !!v; return; }
-        if (k === 'shadowColor') { const e = parseColorCached(v, !this[S].el); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
+        if (k === 'shadowColor') { const e = contextColor(this, v); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
         if (k === 'font') { v = String(v).trim(); if (N.canvasValidFont(v)) st[k] = v; return; }
         st[k] = String(v);
       },
@@ -647,7 +676,7 @@
       set(v) {
         const st = this[S].state;
         if (v instanceof CanvasGradient || v instanceof CanvasPattern) { st[k] = v; return; }
-        const e = parseColorCached(v, !this[S].el);
+        const e = contextColor(this, v);
         if (e) { st[k] = e[0]; st[slot] = e[1]; }
       },
       configurable: true, enumerable: true,
