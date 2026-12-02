@@ -875,20 +875,22 @@
   }
   method(g.HTMLSelectElement, 'showPicker', function () {});
   method(g.HTMLInputElement, 'showPicker', function () {});
+  // valueAsDate: dates, weeks and times are time values (valueAsNumber);
+  // months count months since 1970 and map to the first of the month.
   acc(g.HTMLInputElement, 'valueAsDate', function () {
-    if (!['date', 'month', 'week', 'time', 'datetime-local'].includes(this.type) || this.type === 'datetime-local') return null;
-    const n = numValue(this.type, this.value);
+    if (!['date', 'month', 'week', 'time'].includes(this.type)) return null;
+    const n = this.valueAsNumber;
     if (Number.isNaN(n)) return null;
-    if (this.type === 'month') return new Date(Date.UTC(1970 + Math.floor(n / 12), n % 12, 1));
+    if (this.type === 'month') return new Date(Date.UTC(1970 + Math.floor(n / 12), ((n % 12) + 12) % 12, 1));
     return new Date(n);
   }, function (d) {
+    if (!['date', 'month', 'week', 'time'].includes(this.type)) throw domError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.", 'InvalidStateError');
     if (d === null) { this.value = ''; return; }
     if (!(d instanceof Date)) throw new TypeError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': The provided value is not a Date.");
-    const iso = d.toISOString();
-    if (this.type === 'date') this.value = iso.slice(0, 10);
-    else if (this.type === 'month') this.value = iso.slice(0, 7);
-    else if (this.type === 'time') this.value = iso.slice(11, 16);
-    else throw domError("This input element does not support Date values.", 'InvalidStateError');
+    const t = d.getTime();
+    if (Number.isNaN(t)) { this.value = ''; return; }
+    if (this.type === 'month') this.valueAsNumber = (d.getUTCFullYear() - 1970) * 12 + d.getUTCMonth();
+    else this.valueAsNumber = t;
   });
   for (const C of [g.HTMLTextAreaElement]) {
     acc(C, 'selectionDirection', function () { return 'none'; }, function () {});
