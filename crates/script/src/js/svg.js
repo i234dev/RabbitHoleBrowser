@@ -913,6 +913,8 @@
     });
   }
   if (SE) {
+    // SVGElement.className is the animated class attribute.
+    acc(SE, 'className', function () { return cached(this, 'Sclass', () => make(SVGAnimatedString, { el: this, attr: 'class' })); });
     acc(SE, 'viewportElement', function () {
       for (let n = this.parentNode; n && isSvg(n); n = n.parentNode) if (n instanceof g.SVGSVGElement || n.localName === 'symbol') return n;
       return null;
@@ -989,8 +991,8 @@
       createSVGTransform() { return newTransform(transformOf(T.MATRIX, [1, 0, 0, 1, 0, 0])); },
       createSVGTransformFromMatrix(m = {}) { const x = g.DOMMatrix.fromMatrix(m); return newTransform(transformOf(T.MATRIX, [x.a, x.b, x.c, x.d, x.e, x.f])); },
       getElementById(id) { id = String(id); for (const el of this.querySelectorAll('[id]')) if (el.id === id) return el; return null; },
-      suspendRedraw() { return 1; },
-      unsuspendRedraw() {},
+      suspendRedraw(maxWait) { return 1; },
+      unsuspendRedraw(id) {},
       unsuspendRedrawAll() {},
       forceRedraw() {},
       deselectAll() { const s = g.getSelection && g.getSelection(); if (s) s.removeAllRanges(); },
@@ -998,9 +1000,45 @@
       getEnclosureList(rect, ref) { return list(this, rect, ref, true); },
       checkIntersection(el, rect) { return inRect(el, rect, false); },
       checkEnclosure(el, rect) { return inRect(el, rect, true); },
+      // (No SMIL timing: the document time does not advance.)
+      pauseAnimations() { this[S + 'paused'] = true; },
+      unpauseAnimations() { this[S + 'paused'] = false; },
+      animationsPaused() { return !!this[S + 'paused']; },
+      getCurrentTime() { return 0; },
+      setCurrentTime() {},
     };
     for (const [k, f] of Object.entries(methods)) hidden(SS.prototype, k, f);
   }
+
+  // WebIDL operation checks: the receiver's interface, then the number
+  // of required arguments.
+  const enforce = (C, name, n) => {
+    if (!C) return;
+    const f = Object.getOwnPropertyDescriptor(C.prototype, name);
+    if (!f || typeof f.value !== 'function') return;
+    const fn = f.value;
+    const iface = C.name;
+    const w = { [name]() {
+      if (!(this instanceof C)) throw new TypeError(`Failed to execute '${name}' on '${iface}': Illegal invocation`);
+      if (arguments.length < n) throw new TypeError(`Failed to execute '${name}' on '${iface}': ${n} argument${n > 1 ? 's' : ''} required, but only ${arguments.length} present.`);
+      return fn.apply(this, arguments);
+    } }[name];
+    Object.defineProperty(w, 'length', { value: n });
+    hidden(C.prototype, name, w);
+  };
+  const ops = (C, list) => { for (const [name, n] of list) enforce(C, name, n); };
+  ops(R('SVGGeometryElement'), [['getTotalLength', 0], ['getPointAtLength', 1], ['isPointInFill', 0], ['isPointInStroke', 0]]);
+  ops(R('SVGGraphicsElement'), [['getCTM', 0], ['getScreenCTM', 0], ['getBBox', 0]]);
+  ops(R('SVGTextContentElement'), [['getSubStringLength', 2], ['getStartPositionOfChar', 1], ['getEndPositionOfChar', 1], ['getExtentOfChar', 1], ['getRotationOfChar', 1], ['getCharNumAtPosition', 0], ['selectSubString', 2], ['getNumberOfChars', 0], ['getComputedTextLength', 0]]);
+  ops(R('SVGSVGElement'), [['createSVGNumber', 0], ['createSVGLength', 0], ['createSVGAngle', 0], ['createSVGPoint', 0], ['createSVGMatrix', 0], ['createSVGRect', 0], ['createSVGTransform', 0], ['createSVGTransformFromMatrix', 0],
+    ['getElementById', 1], ['suspendRedraw', 1], ['unsuspendRedraw', 1], ['unsuspendRedrawAll', 0], ['forceRedraw', 0], ['deselectAll', 0], ['getIntersectionList', 2], ['getEnclosureList', 2], ['checkIntersection', 2], ['checkEnclosure', 2],
+    ['pauseAnimations', 0], ['unpauseAnimations', 0], ['animationsPaused', 0], ['getCurrentTime', 0], ['setCurrentTime', 1]]);
+  ops(SVGLength, [['newValueSpecifiedUnits', 2], ['convertToSpecifiedUnits', 1]]);
+  ops(SVGAngle, [['newValueSpecifiedUnits', 2], ['convertToSpecifiedUnits', 1]]);
+  for (const L of [SVGLengthList, SVGNumberList, SVGPointList, SVGStringList, SVGTransformList]) {
+    ops(L, [['clear', 0], ['initialize', 1], ['getItem', 1], ['insertItemBefore', 2], ['replaceItem', 2], ['removeItem', 1], ['appendItem', 1]]);
+  }
+  ops(SVGTransformList, [['createSVGTransformFromMatrix', 0], ['consolidate', 0]]);
 
   define('SVGLength', SVGLength);
   define('SVGAngle', SVGAngle);
