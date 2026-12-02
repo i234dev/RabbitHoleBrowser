@@ -518,6 +518,37 @@ pub(crate) fn cssom_function_declarations(realm: &mut Realm, _: Value, args: &[V
     Ok(realm.new_array_value(out))
 }
 
+/// `cssomTypedValid(property, cssText)`: whether a Typed OM value may be
+/// set on `property` (stricter than `CSS.supports()`: values the cascade
+/// cannot confirm are rejected).
+pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let name = arg_str(realm, args, 0)?.to_ascii_lowercase();
+    let tokens = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 1)?);
+    rabbithole_style::install_supports_validator();
+    if !rabbithole_css::supports::evaluate_property(&name, &tokens) {
+        return Ok(Value::Bool(false));
+    }
+    let parts = rabbithole_style::values::components(&tokens);
+    // A numeric value must have a type the property takes.
+    if let [c] = parts.as_slice() {
+        let numeric = matches!(c, [Token::Number(_) | Token::Dimension(..) | Token::Percentage(_)])
+            || matches!(c, [Token::Function(f), ..] if rabbithole_style::color_calc::is_math_function(f));
+        if numeric {
+            let expect = rabbithole_style::specified_math::property_expect(&name, 1);
+            if expect != rabbithole_style::specified_math::Expect::Any {
+                let mut wrapped = vec![Token::Function("calc".into())];
+                wrapped.extend_from_slice(c);
+                wrapped.push(Token::CloseParen);
+                if rabbithole_style::specified_math::serialize(&wrapped, expect).is_none() {
+                    return Ok(Value::Bool(false));
+                }
+            }
+        }
+    }
+    Ok(Value::Bool(rabbithole_style::cascade::supports_declaration(&name, &tokens) != Some(false)
+        && rabbithole_style::cascade::supports_declaration(&name, &tokens).is_some()))
+}
+
 /// A CSS string literal.
 fn css_string(s: &str) -> String {
     let mut out = String::from("\"");
