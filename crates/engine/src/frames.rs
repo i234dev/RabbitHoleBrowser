@@ -1261,10 +1261,9 @@ impl Engine {
 
         // Sizes from layout; start loads.
         let base_loader = {
-            let mut l = self.loader.clone();
+            let mut l = self.loader.bound_to_frames_of(page);
             l.defer_scripts = false;
             l.xml_documents = true;
-            l.initiator = Some(page.url.clone());
             l
         };
         // A frame without a document and without `src` gets its initial
@@ -1287,6 +1286,7 @@ impl Engine {
                         && !changed_src.contains(&node) && !repeated_srcdoc.contains(&node)
                 });
             let defer = lazy && (waits_for_parser || !page.lazy_frame_near_viewport(node));
+            let referrer_source = page.location_url();
             let c = &mut page.frames.children[i];
             let hidden = page.frame_hidden || size.is_none();
             if let Some(s) = size.filter(|s| (s.0 - c.size.0).abs() > 0.01 || (s.1 - c.size.1).abs() > 0.01) {
@@ -1388,7 +1388,7 @@ impl Engine {
                     }
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
-                        let req = Request::get(url).with_dest(dest).with_referer(page.url.clone()).with_referrer_policy(policy);
+                        let req = Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy);
                         c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
                     }
                 }

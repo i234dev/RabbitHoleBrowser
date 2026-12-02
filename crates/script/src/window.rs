@@ -17,6 +17,30 @@ pub(crate) fn current_href() -> String {
     with_env(|env| env.document_url().to_string())
 }
 
+/// The referrer policy of requests from the running realm: a worker's own
+/// (see `HostState::worker_referrer_policy`), else the document's.
+pub(crate) fn request_referrer_policy() -> rabbithole_net::ReferrerPolicy {
+    let worker = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.worker_referrer_policy));
+    worker.unwrap_or_else(|| with_env(|env| env.referrer_policy()))
+}
+
+/// The document URL as a request's referrer source: where `pushState` or
+/// a fragment navigation moved it, else the URL it was loaded from (the
+/// referrer is the client's current URL, which can exceed the 4 KB limit
+/// only after such a change).
+pub(crate) fn referrer_source(document_url: Url) -> Url {
+    // An about:srcdoc document's requests are referred by its creator;
+    // its fallback base URL is the parent document's base URL.
+    if document_url.scheme == "about" && document_url.path == "srcdoc" {
+        let base = with_env(|env| env.base_url());
+        if base.is_http() {
+            return base;
+        }
+    }
+    let moved = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.location_override.clone()));
+    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| u.origin() == document_url.origin()).unwrap_or(document_url)
+}
+
 fn current_url() -> Url {
     Url::parse_absolute(&current_href()).unwrap_or_else(|| with_env(|env| env.document_url()))
 }
@@ -493,7 +517,7 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         req.body = None;
     }
     let (referer, policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
-    let req = req.with_dest(rabbithole_net::Destination::Empty).with_referer(referer).with_referrer_policy(policy).with_mode(mode, rabbithole_net::CredentialsMode::Include);
+    let req = req.with_dest(rabbithole_net::Destination::Empty).with_referer(referrer_source(referer)).with_referrer_policy(policy).with_mode(mode, rabbithole_net::CredentialsMode::Include);
     match with_env(|env| env.fetch_background(req.clone())) {
         Some(rx) => BEACONS.with(|b| b.borrow_mut().push((rx, size))),
         // Environments without background requests (tests, embedders).

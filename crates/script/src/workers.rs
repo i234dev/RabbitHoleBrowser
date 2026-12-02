@@ -72,6 +72,8 @@ struct WorkerStart {
     name: String,
     module: bool,
     inbox: Vec<String>,
+    /// The creator's CSP list (inherited by data: and blob: workers).
+    creator_csp: Vec<rabbithole_net::csp::Policy>,
 }
 
 /// A controlled client's startup must wait for the service worker between tasks.
@@ -425,14 +427,25 @@ impl ScriptHost {
             fail(self, env, format!("Script at '{url}' cannot be accessed from origin '{origin}'"));
             return;
         }
-        let start = WorkerStart { id, shared, aliases: Vec::new(), url: u, name: name.into(), module, inbox: Vec::new() };
+        // Content Security Policy: worker-src (and its fallbacks) of the
+        // creator governs the worker script request.
+        let (creator_csp, blocked) = self.enter(env, |realm| {
+            let blocked = !inline && crate::csp::blocks(realm, "worker-src", &u, false, None);
+            (crate::csp::policies(), blocked)
+        });
+        if blocked {
+            fail(self, env, format!("Refused to load the worker script '{url}' because it violates the Content Security Policy"));
+            return;
+        }
+        let start = WorkerStart { id, shared, aliases: Vec::new(), url: u, name: name.into(), module, inbox: Vec::new(), creator_csp };
         let response = if inline {
             self.enter(env, |_| crate::fetch::do_fetch(url, "GET", &[], &[]))
         } else {
             let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
             let request = Request::get(start.url.clone())
                 .with_dest(destination)
-                .with_referer(env.document_url())
+                .with_referer(self.referrer_source(env.document_url()))
+                .with_referrer_policy(self.request_referrer_policy(env))
                 .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
             match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
                 Ok(Some((reply, cancellation))) => {
@@ -468,7 +481,7 @@ impl ScriptHost {
     }
 
     fn finish_worker(&mut self, env: &mut dyn HostEnv, start: WorkerStart, response: Result<Response, String>) {
-        let WorkerStart { id, shared, aliases, url, name, module, inbox } = start;
+        let WorkerStart { id, shared, aliases, url, name, module, inbox, creator_csp } = start;
         let source_url = url.to_string();
         let response = match response {
             Ok(response) if response.status < 400 => response,
@@ -483,11 +496,20 @@ impl ScriptHost {
             }
         };
         let source = rabbithole_net::decode_text(&response.body, response.charset.as_deref());
+        // The worker's referrer policy: its response's, or its creator's
+        // for local schemes.
+        let referrer_policy = if matches!(url.scheme.as_str(), "data" | "blob") {
+            self.request_referrer_policy(env)
+        } else {
+            rabbithole_net::ReferrerPolicy::from_headers(&response.headers).unwrap_or_default()
+        };
         let errors = Rc::new(RefCell::new(Vec::new()));
         let mut doc = Document::new();
         let host = {
             let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
             let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
+            host.set_worker_csp(crate::csp::worker_policies(&url, &response.headers, creator_csp));
+            host.set_worker_referrer_policy(referrer_policy);
             let _ = host.run_script(&mut wenv, &source, &source_url, module);
             host.run_jobs(&mut wenv);
             host

@@ -361,13 +361,18 @@ pub struct RunOptions {
     pub verbose: bool,
     /// Address-space limit for each child (KiB, 0 = none).
     pub memory_kb: u64,
+    /// Load tests from the official wptserve origins (see [`crate::wptserve`])
+    /// instead of `base`.
+    pub wptserve: bool,
+    /// Extra arguments for every child (host and CA configuration).
+    pub child_args: Vec<String>,
 }
 
 /// Run one test in a child process with a hard kill deadline.
 pub fn run_one(exe: &std::path::Path, base: &str, test: &TestId, opts: &RunOptions) -> TestResult {
     let start = Instant::now();
     let timeout = if test.long { opts.long_timeout } else { opts.timeout };
-    let url = format!("{base}{}", test.url);
+    let url = if opts.wptserve { crate::wptserve::test_url(&test.url) } else { format!("{base}{}", test.url) };
     // Each page runs under an address-space limit (the machines running
     // this are small and shared): `sh -c 'ulimit -v N; exec rh-wpt child ...'`.
     let mut cmd = if cfg!(unix) && opts.memory_kb > 0 {
@@ -377,7 +382,7 @@ pub fn run_one(exe: &std::path::Path, base: &str, test: &TestId, opts: &RunOptio
     } else {
         Command::new(exe)
     };
-    cmd.arg("child").arg(&url).arg(timeout.as_millis().to_string());
+    cmd.arg("child").arg(&url).arg(timeout.as_millis().to_string()).args(&opts.child_args);
     if opts.verbose {
         cmd.arg("--verbose");
     }

@@ -316,6 +316,25 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
     if let Some(id) = state().borrow().modules.cache.get(&key) {
         return Ok(*id);
     }
+    // Content Security Policy before the request (by the type its URL
+    // suggests; the response's type is checked again below).
+    let guessed = match module_kind(&url, "") {
+        ModuleKind::JavaScript => "script-src-elem",
+        ModuleKind::Json => "connect-src",
+        ModuleKind::Css => "style-src-elem",
+    };
+    // Imports carry the nonce of the script that imports them.
+    let nonce = crate::csp::nonce_for(realm, referrer);
+    if url.scheme != "blob" && crate::csp::blocks_module(realm, guessed, &url, nonce.as_deref(), false) {
+        let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
+        if !realm.is_dynamic_module_load() {
+            host::log("error", &msg);
+        }
+        return Err(realm.throw_type_error(&msg));
+    }
+    if let Some(n) = &nonce {
+        crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &key, n);
+    }
     // Fetching and compiling a dependency is not script execution: the
     // time it takes (network, size of the graph) moves the running
     // script's deadline instead of eating its budget.
@@ -332,8 +351,31 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
     } else if let Some(r) = wait_prefetched(realm, &key) {
         r
     } else {
-        with_env(|env| env.fetch(module_request(&url, env.document_url())))
+        let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
+        let mut request = module_request(&url, referer);
+        // Imports use the fetch options of the script that imports them.
+        if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
+            request.referrer_policy = p;
+        }
+        with_env(|env| env.fetch(request))
     };
+    // Content Security Policy for the module request: JSON modules are
+    // connect-src requests, CSS modules style-src-elem ones.
+    if let Ok(r) = &resp {
+        let effective = match module_kind(&url, &r.content_type) {
+            ModuleKind::JavaScript => "script-src-elem",
+            ModuleKind::Json => "connect-src",
+            ModuleKind::Css => "style-src-elem",
+        };
+        let redirected = r.url.without_fragment() != url.without_fragment();
+        if (effective != guessed && crate::csp::blocks_module(realm, effective, &url, nonce.as_deref(), false)) || (redirected && crate::csp::blocks_module(realm, effective, &r.url, nonce.as_deref(), true)) {
+            let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
+            if !realm.is_dynamic_module_load() {
+                host::log("error", &msg);
+            }
+            return Err(realm.throw_type_error(&msg));
+        }
+    }
     let (text, kind) = match resp {
         Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), module_kind(&url, &r.content_type)),
         other => {
@@ -383,8 +425,10 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
     Ok(id)
 }
 
+/// A module script request with the document's referrer policy.
 fn module_request(url: &Url, referer: Url) -> rabbithole_net::Request {
-    rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer)
+    let policy = crate::window::request_referrer_policy();
+    rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy)
 }
 
 /// Start background requests for the dependencies of the module at
@@ -414,7 +458,8 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
     let doc_url = with_env(|env| env.document_url());
     for spec in specs {
         let Ok(url) = resolve_from(&referrer, &spec) else { continue };
-        if !url.is_http() {
+        let nonce = crate::csp::nonce_for(realm, &referrer);
+        if !url.is_http() || crate::csp::would_block_module(&url, nonce.as_deref()) {
             continue;
         }
         let key = url.to_string();
@@ -426,7 +471,8 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
                 continue;
             }
         }
-        if let Some(rx) = with_env(|env| env.fetch_background(module_request(&url, doc_url.clone()))) {
+        let request = module_request(&url, doc_url.clone());
+        if let Some(rx) = with_env(|env| env.fetch_background(request)) {
             state().borrow_mut().modules.prefetch.in_flight.insert(key, rx);
         }
     }

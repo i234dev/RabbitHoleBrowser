@@ -905,8 +905,7 @@ impl Engine {
                 page.image_state.in_flight.insert(u.to_string());
             }
             page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
-            let mut loader = self.loader.clone();
-            loader.initiator = Some(page.url.clone());
+            let loader = self.loader.bound_to(page);
             let tx = page.image_state.tx.clone();
             std::thread::spawn(move || {
                 // Small batches so the first images show up early.

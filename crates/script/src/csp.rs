@@ -1,0 +1,261 @@
+//! Content Security Policy for requests made by scripts: the realm's CSP
+//! list (a worker's own, or the document's header and `<meta>` policies),
+//! checks before and after a fetch, and `securitypolicyviolation` events.
+
+use crate::env::with_env;
+use crate::host::{with_doc, NodeRef};
+use rabbithole_dom::Document;
+use rabbithole_js::{Realm, Value};
+use rabbithole_net::csp::{self, Policy, Violation};
+use rabbithole_net::Url;
+
+/// The CSP list of the running realm.
+pub(crate) fn policies() -> Vec<Policy> {
+    policies_before(None)
+}
+
+/// The CSP list as it applied when the parser reached `before`: a
+/// `<meta>` policy only applies from its insertion, and the parser
+/// creates nodes in document order.
+fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
+    let worker = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.worker_csp.clone()));
+    if let Some(list) = worker {
+        return list;
+    }
+    let (url, headers) = with_env(|env| (env.document_url(), env.csp_headers()));
+    let mut out: Vec<Policy> = headers.iter().flat_map(|(value, report_only)| csp::parse_header(value, &url, *report_only)).collect();
+    // <meta http-equiv> policies count only as children of <head>.
+    let metas: Vec<String> = with_doc(0, |doc| {
+        let head = doc.child_elements(Document::ROOT).next().and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
+        let Some(head) = head else { return Vec::new() };
+        doc.child_elements(head)
+            .filter(|&n| before.is_none_or(|b| n < b))
+            .filter(|&n| doc.is_element(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")))
+            .filter_map(|n| doc.attr(n, "content").map(str::to_owned))
+            .collect()
+    });
+    for value in metas {
+        out.extend(csp::parse_header(&value, &url, false));
+    }
+    out
+}
+
+/// Would an enforced policy block a module request for `url` whose
+/// importing script had `nonce`? (No reports: for speculative requests
+/// such as module prefetches.)
+pub(crate) fn would_block_module(url: &Url, nonce: Option<&str>) -> bool {
+    let policies = policies();
+    !policies.is_empty() && csp::check_script_element(&policies, url, nonce, None, false, false).iter().any(|v| !v.report_only)
+}
+
+/// Check a module request: script modules as script elements that are not
+/// parser-inserted, with the nonce of the script that imports them; JSON
+/// and CSS modules by their own directive.
+pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce: Option<&str>, redirected: bool) -> bool {
+    if effective != "script-src-elem" {
+        return blocks(realm, effective, url, redirected, None);
+    }
+    let policies = policies();
+    if policies.is_empty() {
+        return false;
+    }
+    let violations = csp::check_script_element(&policies, url, nonce, None, false, redirected);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report(realm, v, url, None);
+    }
+    blocked
+}
+
+/// Check a request for `url` (`effective`: its effective directive, e.g.
+/// `script-src-elem`), reporting every violation at `target` (an element,
+/// else the document or the worker global). Returns whether an enforced
+/// policy blocks it.
+pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected: bool, target: Option<NodeRef>) -> bool {
+    let policies = policies();
+    if policies.is_empty() {
+        return false;
+    }
+    let violations = csp::check_url(&policies, effective, url, redirected);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report(realm, v, url, target);
+    }
+    blocked
+}
+
+/// Check an external `<script>` element's request for `url` (its nonce
+/// and integrity attributes count, see `csp::check_script_element`).
+pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected: bool) -> bool {
+    let policies = policies_before(parser_inserted.then_some(n.node));
+    if policies.is_empty() {
+        return false;
+    }
+    let (nonce, integrity) = with_doc(n.doc, |doc| (doc.attr(n.node, "nonce").map(str::to_owned), doc.attr(n.node, "integrity").map(str::to_owned)));
+    let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report(realm, v, url, Some(n));
+    }
+    blocked
+}
+
+/// Check an inline `<script>` element's text (`script-src-elem`): its
+/// `nonce` attribute, hashes of `source`, `'unsafe-inline'`. Reports
+/// violations at the element; returns whether it must not run.
+pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, parser_inserted: bool) -> bool {
+    let policies = policies_before(parser_inserted.then_some(n.node));
+    if policies.is_empty() {
+        return false;
+    }
+    let nonce = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").map(str::to_owned));
+    let hash = |alg: &str| {
+        use ring::digest;
+        let alg = match alg {
+            "sha256" => &digest::SHA256,
+            "sha384" => &digest::SHA384,
+            "sha512" => &digest::SHA512,
+            _ => return None,
+        };
+        Some(rabbithole_net::transport::base64_encode(digest::digest(alg, source.as_bytes()).as_ref()))
+    };
+    let violations = csp::check_inline(&policies, "script-src-elem", nonce.as_deref(), &hash);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report_inline(realm, v, n);
+    }
+    blocked
+}
+
+fn report_inline(realm: &mut Realm, violation: &Violation, n: NodeRef) {
+    let inline = Url::parse_absolute("about:inline");
+    if let Some(u) = inline {
+        report_with_uri(realm, violation, &u, "inline", Some(n));
+    }
+}
+
+/// Fire a `securitypolicyviolation` event (CSP3 §5.3, report a violation).
+fn report(realm: &mut Realm, violation: &Violation, blocked: &Url, target: Option<NodeRef>) {
+    let mut u = blocked.without_fragment();
+    u.username.clear();
+    u.password.clear();
+    report_with_uri(realm, violation, blocked, &u.to_string(), target);
+}
+
+fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blocked_uri: &str, target: Option<NodeRef>) {
+    let document_url = with_env(|env| env.document_url());
+    let worker = crate::host::try_state().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.worker_info.is_some()));
+    let global = Value::Object(realm.global());
+    let Ok(ctor) = realm.get_str(global.clone(), "SecurityPolicyViolationEvent") else { return };
+    if !ctor.is_object() {
+        return;
+    }
+    let init = Value::Object(realm.new_object());
+    let strip = |u: &Url| {
+        let mut u = u.without_fragment();
+        u.username.clear();
+        u.password.clear();
+        u.to_string()
+    };
+    let fields: [(&str, Value); 13] = [
+        ("bubbles", Value::Bool(true)),
+        ("composed", Value::Bool(true)),
+        ("documentURI", Value::str(&strip(&document_url))),
+        ("referrer", Value::str("")),
+        ("blockedURI", Value::str(blocked_uri)),
+        ("violatedDirective", Value::str(&violation.effective_directive)),
+        ("effectiveDirective", Value::str(&violation.effective_directive)),
+        ("originalPolicy", Value::str(&violation.original_policy)),
+        ("sourceFile", Value::str("")),
+        ("sample", Value::str("")),
+        ("disposition", Value::str(if violation.report_only { "report" } else { "enforce" })),
+        ("statusCode", Value::Number(if document_url.is_http() { 200.0 } else { 0.0 })),
+        ("lineNumber", Value::Number(0.0)),
+    ];
+    for (key, value) in fields {
+        let _ = realm.set_str(init.clone(), key, value);
+    }
+    let Ok(event) = realm.construct(ctor.clone(), &[Value::str("securitypolicyviolation"), init], ctor) else { return };
+    let target = match target {
+        Some(n) if !worker && with_doc(n.doc, |doc| doc.is_connected(n.node)) => crate::host::wrap(realm, n),
+        _ if worker => global,
+        _ => crate::host::wrap_main(realm, Document::ROOT),
+    };
+    if let Ok(dispatch) = realm.get_str(target.clone(), "dispatchEvent") {
+        if let Err(e) = realm.call(dispatch, target, &[event]) {
+            crate::host::report_error(realm, &e, "securitypolicyviolation");
+        }
+    }
+}
+
+/// The CSP list a worker started from `url` gets: its response's policies,
+/// or its creator's for local schemes (data:, blob:).
+pub(crate) fn worker_policies(url: &Url, headers: &[(String, String)], creator: Vec<Policy>) -> Vec<Policy> {
+    if matches!(url.scheme.as_str(), "data" | "blob") {
+        return creator;
+    }
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("content-security-policy") {
+                Some(csp::parse_header(v, url, false))
+            } else if k.eq_ignore_ascii_case("content-security-policy-report-only") {
+                Some(csp::parse_header(v, url, true))
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect()
+}
+
+// ------------------------------------------------------------ nonces
+
+/// Nonces of the scripts each realm ran, by script name, and the latest
+/// one: module imports are fetched with the nonce of the script that
+/// imports them. Keyed by agent and realm index, not by the host state
+/// that happens to be active, because same-origin frames share one agent
+/// and its job queue.
+#[derive(Default)]
+struct RealmNonces {
+    by_script: std::collections::HashMap<String, String>,
+    latest: Option<String>,
+}
+
+thread_local! {
+    static NONCES: std::cell::RefCell<std::collections::HashMap<(usize, u16), RealmNonces>> = Default::default();
+}
+
+fn realm_key(agent: *const Realm, index: u16) -> (usize, u16) {
+    (agent as usize, index)
+}
+
+/// Remember that realm `index` of `agent` ran script `name` with `nonce`.
+pub(crate) fn note_nonce(agent: *const Realm, index: u16, name: &str, nonce: &str) {
+    NONCES.with(|n| {
+        let mut n = n.borrow_mut();
+        let entry = n.entry(realm_key(agent, index)).or_default();
+        entry.by_script.insert(name.to_string(), nonce.to_string());
+        entry.latest = Some(nonce.to_string());
+    });
+}
+
+/// Forget a realm's nonces (its index is being given to a new realm).
+pub(crate) fn forget_nonces(agent: *const Realm, index: u16) {
+    NONCES.with(|n| n.borrow_mut().remove(&realm_key(agent, index)));
+}
+
+/// The nonce for an import made by `referrer` in the running realm: the
+/// nonce of that script, or, for code without a script URL of its own
+/// (`new Function`, `eval`), of the latest nonced script of the realm.
+pub(crate) fn nonce_for(realm: &Realm, referrer: &str) -> Option<String> {
+    NONCES.with(|n| {
+        let n = n.borrow();
+        let entry = n.get(&realm_key(realm as *const Realm, realm.current_realm))?;
+        if let Some(nonce) = entry.by_script.get(referrer) {
+            return Some(nonce.clone());
+        }
+        let has_url = Url::parse_absolute(referrer.strip_suffix("#inline").unwrap_or(referrer)).is_some();
+        if has_url { None } else { entry.latest.clone() }
+    })
+}

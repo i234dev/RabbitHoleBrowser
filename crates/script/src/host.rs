@@ -223,6 +223,14 @@ pub struct HostState {
     pub workers: crate::workers::WorkerState,
     /// Set in worker realms: (name, shared, id).
     pub worker_info: Option<(String, bool, u32)>,
+    /// A worker realm's Content Security Policy list (see [`crate::csp`]).
+    pub worker_csp: Option<Vec<rabbithole_net::csp::Policy>>,
+    /// A worker realm's referrer policy (its script response's
+    /// Referrer-Policy, or its creator's for data: and blob: workers).
+    pub worker_referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
+    /// `referrerpolicy` attributes of the script elements that loaded
+    /// these script URLs (their imports use the same policy).
+    pub script_referrer_policies: HashMap<String, rabbithole_net::ReferrerPolicy>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
     pub canvases: crate::canvas2d::CanvasStore,
@@ -280,6 +288,11 @@ pub(crate) fn replace_active_state(state: Rc<RefCell<HostState>>) {
 }
 
 /// The active host state (inside an entry point).
+/// The active host state, if a realm is running.
+pub(crate) fn try_state() -> Option<Rc<RefCell<HostState>>> {
+    STATE.with(|s| s.try_borrow().ok().and_then(|s| s.last().cloned()))
+}
+
 pub(crate) fn state() -> Rc<RefCell<HostState>> {
     STATE.with(|s| s.borrow().last().cloned()).expect("script host: no active state")
 }
