@@ -69,6 +69,7 @@ pub struct Specified {
     pub lighting_color: Option<ColorSpec>,
     /// `color-interpolation-filters` is linearRGB (`auto` and sRGB: false).
     pub cif_linear: Option<bool>,
+    pub pointer_events: Option<rabbithole_style::PointerEvents>,
 }
 
 /// Fully resolved (inherited) properties used while painting.
@@ -94,6 +95,7 @@ pub struct Props {
     pub visible: bool,
     pub paint_order_stroke_first: bool,
     pub non_scaling_stroke: bool,
+    pub pointer_events: rabbithole_style::PointerEvents,
 }
 
 impl Default for Props {
@@ -119,6 +121,7 @@ impl Default for Props {
             visible: true,
             paint_order_stroke_first: false,
             non_scaling_stroke: false,
+            pointer_events: rabbithole_style::PointerEvents::Auto,
         }
     }
 }
@@ -191,6 +194,9 @@ impl Props {
         }
         if let Some(v) = spec.non_scaling_stroke {
             p.non_scaling_stroke = v;
+        }
+        if let Some(v) = spec.pointer_events {
+            p.pointer_events = v;
         }
         p
     }
@@ -395,6 +401,11 @@ impl Specified {
                 }
             }
             "display" => self.display_none = v.eq_ignore_ascii_case("none"),
+            "pointer-events" => {
+                if let Some(pe) = rabbithole_style::PointerEvents::parse(v.trim()) {
+                    self.pointer_events = Some(pe);
+                }
+            }
             "paint-order" => {
                 let l = v.to_ascii_lowercase();
                 self.paint_order_stroke_first = Some(l.starts_with("stroke") || (l.contains("stroke") && !l.starts_with("fill") && !l.starts_with("markers fill")));
@@ -473,7 +484,7 @@ pub const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
     "font-size", "font-family", "font-weight", "font-style", "text-anchor", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",
-    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
+    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events",
 ];
 
 /// Serialize CSS tokens back to text (so declaration values can reuse the

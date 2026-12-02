@@ -407,6 +407,9 @@ pub struct HitList {
     pub shapes: Vec<(rabbithole_gfx::path::Polylines, FillRule)>,
     /// Paint-order entries for anonymous summaries, which hit their details host.
     details_summaries: Vec<usize>,
+    /// Entries of inline `<svg>` roots (ascending) with their content
+    /// boxes: their graphics elements are hit inside.
+    svg_roots: Vec<(usize, Rect)>,
 }
 
 impl HitList {
@@ -420,18 +423,34 @@ impl HitList {
     /// All elements under the point, topmost first (like
     /// `document.elementsFromPoint`, without ancestors that were not hit).
     pub fn hit_test_all(&self, vx: f32, vy: f32, page_scroll: (f32, f32)) -> Vec<NodeId> {
+        self.hit_test_all_in(vx, vy, page_scroll, &mut |_, _, _, _| Vec::new())
+    }
+
+    /// [`Self::hit_test_all`] where `svg(root, content_box, x, y)` gives
+    /// the elements hit inside an inline `<svg>` root at local point
+    /// `(x, y)`, topmost first (they come before the root).
+    pub fn hit_test_all_in(&self, vx: f32, vy: f32, page_scroll: (f32, f32), svg: &mut dyn FnMut(NodeId, Rect, f32, f32) -> Vec<NodeId>) -> Vec<NodeId> {
         // Memoized point of each scope: None = not computed, Some(None) =
         // clipped out, Some(Some(p)) = local point.
         let mut memo: Vec<Option<Option<(f32, f32)>>> = vec![None; self.scopes.len()];
         let doc = (vx + page_scroll.0, vy + page_scroll.1);
         let mut out = Vec::new();
-        for e in self.entries.iter().rev() {
+        for (i, e) in self.entries.iter().enumerate().rev() {
             let p = match e.scope {
                 None => Some(doc),
                 Some(s) => self.scope_point(s, doc, (vx, vy), &mut memo),
             };
             if let Some((x, y)) = p {
                 if e.rect.contains(x, y) && !out.contains(&e.node) {
+                    if !self.svg_roots.is_empty() {
+                        if let Ok(k) = self.svg_roots.binary_search_by_key(&i, |r| r.0) {
+                            for n in svg(e.node, self.svg_roots[k].1, x, y) {
+                                if !out.contains(&n) {
+                                    out.push(n);
+                                }
+                            }
+                        }
+                    }
                     out.push(e.node);
                 }
             }
@@ -761,6 +780,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn record_box_hit(&mut self, rect: Rect, b: &LayoutBox) {
         let entry = self.hits.entries.len();
         self.record_hit(rect, b.node);
+        if b.image.is_some() && self.hits.entries.len() != entry && b.node.is_some_and(|n| self.ctx.doc.is_element(n, "svg")) {
+            self.hits.svg_roots.push((entry, b.content_rect));
+        }
         if b.pseudo == Some(PseudoElement::DetailsSummary) && self.hits.entries.len() != entry {
             self.hits.details_summaries.push(entry);
         }
@@ -1820,10 +1842,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn text_mask_items(&mut self, b: &'t LayoutBox) -> Vec<DisplayItem> {
         let start = self.list.items.len();
         let (hits, scopes, scope) = (self.hits.entries.len(), self.hits.scopes.len(), self.scope);
-        let summaries = self.hits.details_summaries.len();
+        let (summaries, svgs) = (self.hits.details_summaries.len(), self.hits.svg_roots.len());
         self.paint_phase(b, Phase::Content);
         self.hits.entries.truncate(hits);
         self.hits.details_summaries.truncate(summaries);
+        self.hits.svg_roots.truncate(svgs);
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
         self.list

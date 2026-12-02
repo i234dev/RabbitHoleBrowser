@@ -147,6 +147,8 @@ pub struct Node {
     /// CSS `transform` / `transform-origin` / `transform-box`, resolved
     /// into `transform` once bounding boxes are known.
     pub xform: Option<Box<XformSpec>>,
+    /// The element it was built from (hit testing).
+    pub dom: Option<NodeId>,
 }
 
 /// The CSS transform properties of an element.
@@ -394,7 +396,7 @@ impl<'a> Builder<'a> {
             let tbox = (self.style_of)(n, "transform-box");
             (css.is_some() || origin.is_some()).then(|| Box::new(XformSpec { css, origin, tbox, view: (vw, vh) }))
         };
-        let mk = |kind: Kind, children: Vec<usize>| Node { kind, spec: spec.clone(), transform, children, id: id.clone(), bbox: None, xform: xform.clone() };
+        let mk = |kind: Kind, children: Vec<usize>| Node { kind, spec: spec.clone(), transform, children, id: id.clone(), bbox: None, xform: xform.clone(), dom: Some(n) };
 
         let node = match tag.as_str() {
             "svg" => {
@@ -829,7 +831,7 @@ impl<'a> Builder<'a> {
                     }
                     let (cx, cy, cdx, cdy) = if first { (x, y, dx, dy) } else { (None, None, 0.0, 0.0) };
                     first = false;
-                    out.push(Chunk { x: cx, y: cy, dx: cdx, dy: cdy, text, spec: spec.clone() });
+                    out.push(Chunk { x: cx, y: cy, dx: cdx, dy: cdy, text, spec: spec.clone(), dom: Some(n) });
                 }
                 NodeData::Element(el) => {
                     if el.tag == "tspan" || el.tag == "a" || el.tag.eq_ignore_ascii_case("textpath") {
@@ -868,7 +870,7 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
         fill, fill_opacity, fill_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
         stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, opacity, font_size, font_family, font_weight,
         font_italic, text_anchor, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
-        stop_opacity, overflow_visible
+        stop_opacity, overflow_visible, pointer_events
     );
     s.display_none = base.display_none || own.display_none;
     s

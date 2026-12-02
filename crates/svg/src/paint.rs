@@ -681,64 +681,23 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_text(&mut self, text: &crate::text::TextNode, base: &Props) {
-        let diag = self.diag();
-        let mut cursor_x = 0.0f32;
-        let mut cursor_y = 0.0f32;
-        let mut i = 0;
-        let chunks = &text.chunks;
-        while i < chunks.len() {
-            // A positioned run: this chunk and the following ones without an explicit x.
-            let mut j = i + 1;
-            while j < chunks.len() && chunks[j].x.is_none() {
-                j += 1;
-            }
-            let run = &chunks[i..j];
-            let run_props: Vec<Props> = run.iter().map(|c| base.inherit(&c.spec, diag)).collect();
-            let run_fonts: Vec<_> = run_props.iter().map(|p| self.fonts.select(p.font_family, p.font_weight, p.font_italic)).collect();
-            let widths: Vec<f32> = run
-                .iter()
-                .zip(run_fonts.iter().zip(run_props.iter()))
-                .map(|(c, (f, p))| self.fonts.measure(*f, p.font_size, &c.text))
-                .collect();
-            let total: f32 = widths.iter().sum();
-            if let Some(x) = run[0].x {
-                cursor_x = x;
-            }
-            if let Some(y) = run[0].y {
-                cursor_y = y;
-            }
-            let anchor_shift = match run_props[0].text_anchor {
-                TextAnchor::Start => 0.0,
-                TextAnchor::Middle => total / 2.0,
-                TextAnchor::End => total,
-            };
-            cursor_x -= anchor_shift;
-            for (k, c) in run.iter().enumerate() {
-                cursor_x += c.dx;
-                cursor_y += c.dy;
-                if k > 0 {
-                    if let Some(y) = c.y {
-                        cursor_y = y;
-                    }
+        for run in layout_text(self.fonts, text, base, self.diag()) {
+            let c = &text.chunks[run.chunk];
+            let p = &run.props;
+            if p.visible && !c.text.is_empty() {
+                let color = self.text_color(p);
+                if let Some(color) = color {
+                    self.canvas.draw_text_ext(self.fonts, run.font, p.font_size, &c.text, run.x, run.y, color, 0.0, false, false);
                 }
-                let p = &run_props[k];
-                if p.visible && !c.text.is_empty() {
-                    let color = self.text_color(p);
-                    if let Some(color) = color {
-                        self.canvas.draw_text_ext(self.fonts, run_fonts[k], p.font_size, &c.text, cursor_x, cursor_y, color, 0.0, false, false);
-                    }
-                    if let Some(stroke) = self.make_paint(&p.stroke, p.stroke_opacity, p, Rect::new(cursor_x, cursor_y - p.font_size, widths[k], p.font_size)) {
-                        // Stroked text: approximate with a slightly offset second draw.
-                        if let Paint::Solid(sc) = stroke {
-                            if color.is_none() {
-                                self.canvas.draw_text_ext(self.fonts, run_fonts[k], p.font_size, &c.text, cursor_x, cursor_y, sc, 0.0, false, false);
-                            }
+                if let Some(stroke) = self.make_paint(&p.stroke, p.stroke_opacity, p, Rect::new(run.x, run.y - p.font_size, run.width, p.font_size)) {
+                    // Stroked text: approximate with a slightly offset second draw.
+                    if let Paint::Solid(sc) = stroke {
+                        if color.is_none() {
+                            self.canvas.draw_text_ext(self.fonts, run.font, p.font_size, &c.text, run.x, run.y, sc, 0.0, false, false);
                         }
                     }
                 }
-                cursor_x += widths[k];
             }
-            i = j;
         }
     }
 
@@ -859,4 +818,65 @@ fn collect_clip_shapes(tree: &Built, idx: usize, m: &rabbithole_gfx::Matrix, out
         }
         _ => {}
     }
+}
+
+/// A chunk of `<text>` placed on its baseline.
+pub(crate) struct TextRun {
+    /// Index into the text's chunks.
+    pub chunk: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub props: Props,
+    pub font: rabbithole_gfx::FontId,
+}
+
+/// Where the chunks of `text` go (anchored runs, `x` / `y` / `dx` / `dy`).
+pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, base: &Props, diag: f32) -> Vec<TextRun> {
+    let mut out = Vec::with_capacity(text.chunks.len());
+    let mut cursor_x = 0.0f32;
+    let mut cursor_y = 0.0f32;
+    let mut i = 0;
+    let chunks = &text.chunks;
+    while i < chunks.len() {
+        // A positioned run: this chunk and the following ones without an explicit x.
+        let mut j = i + 1;
+        while j < chunks.len() && chunks[j].x.is_none() {
+            j += 1;
+        }
+        let run = &chunks[i..j];
+        let run_props: Vec<Props> = run.iter().map(|c| base.inherit(&c.spec, diag)).collect();
+        let run_fonts: Vec<_> = run_props.iter().map(|p| fonts.select(p.font_family, p.font_weight, p.font_italic)).collect();
+        let widths: Vec<f32> = run
+            .iter()
+            .zip(run_fonts.iter().zip(run_props.iter()))
+            .map(|(c, (f, p))| fonts.measure(*f, p.font_size, &c.text))
+            .collect();
+        let total: f32 = widths.iter().sum();
+        if let Some(x) = run[0].x {
+            cursor_x = x;
+        }
+        if let Some(y) = run[0].y {
+            cursor_y = y;
+        }
+        let anchor_shift = match run_props[0].text_anchor {
+            TextAnchor::Start => 0.0,
+            TextAnchor::Middle => total / 2.0,
+            TextAnchor::End => total,
+        };
+        cursor_x -= anchor_shift;
+        for (k, (c, props)) in run.iter().zip(run_props).enumerate() {
+            cursor_x += c.dx;
+            cursor_y += c.dy;
+            if k > 0 {
+                if let Some(y) = c.y {
+                    cursor_y = y;
+                }
+            }
+            out.push(TextRun { chunk: i + k, x: cursor_x, y: cursor_y, width: widths[k], props, font: run_fonts[k] });
+            cursor_x += widths[k];
+        }
+        i = j;
+    }
+    out
 }
