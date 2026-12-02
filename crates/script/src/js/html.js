@@ -1188,7 +1188,9 @@
     get track() { return this[S].track || null; }
     get id() { return this[S].id; } set id(v) { this[S].id = String(v); }
     get startTime() { return this[S].start; } set startTime(v) { this[S].start = finiteTime(v, 'startTime'); }
-    get endTime() { return this[S].end; } set endTime(v) { this[S].end = finiteTime(v, 'endTime'); }
+    get endTime() { return this[S].end; }
+    // (unrestricted: +Infinity is an unbounded cue.)
+    set endTime(v) { v = +v; this[S].end = v === Infinity ? v : finiteTime(v, 'endTime'); }
     get pauseOnExit() { return this[S].pause; } set pauseOnExit(v) { this[S].pause = !!v; }
   }
   tag(TextTrackCue, 'TextTrackCue');
@@ -1200,7 +1202,7 @@
     constructor(start, end, text) {
       if (arguments.length < 3) throw new TypeError(`Failed to construct 'VTTCue': 3 arguments required, but only ${arguments.length} present.`);
       const c = Object.create(new.target.prototype);
-      hidden(c, S, { id: '', start: finiteTime(start, 'startTime'), end: finiteTime(end, 'endTime'), pause: false, text: String(text), track: null, serial: 0, vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null });
+      hidden(c, S, { id: '', start: finiteTime(start, 'startTime'), end: +end === Infinity ? Infinity : finiteTime(end, 'endTime'), pause: false, text: String(text), track: null, serial: 0, vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null });
       return c;
     }
     get text() { return this[S].text; } set text(v) { this[S].text = String(v); }
@@ -1340,8 +1342,10 @@
         }
         if (line === '') { i++; break; }
         if (!seenArrow && count === 1 && /^(NOTE|STYLE|REGION)([ \t]|$)/.test(line)) {
-          // Comments, style and region blocks: skip to the blank line.
-          while (i < lines.length && lines[i] !== '') i++;
+          // Comments, style and region blocks: skip to the blank line (a
+          // later line with "-->" starts the next block).
+          i++;
+          while (i < lines.length && lines[i] !== '' && !lines[i].includes('-->')) i++;
           buffer = '';
           break;
         }
@@ -1367,6 +1371,7 @@
   }
   function cueTextToFragment(text) {
     const frag = document.createDocumentFragment();
+    if (text === '') { frag.appendChild(document.createTextNode('')); return frag; }
     let cur = frag;
     const stack = [];
     const tags = { c: 'span', i: 'i', b: 'b', u: 'u', ruby: 'ruby', rt: 'rt', v: 'span', lang: 'span' };
@@ -1498,6 +1503,13 @@
         if ((tt.kind === 'chapters' || tt.kind === 'metadata') && t.hasAttribute('default') && tt.mode === 'disabled') setTrackMode(tt, 'hidden');
       }
     }, 0);
+  }
+  // Parser-created <track> children of media elements.
+  if (g.document && g.document.addEventListener) {
+    const scanTracks = () => {
+      for (const t of document.querySelectorAll('video > track, audio > track')) if (!trackState(t).media) N.trackMutation(t, 'trackinserted');
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scanTracks); else queueMicrotask(scanTracks);
   }
   N.trackMutation = function (el, what) {
     const ts = trackState(el);
