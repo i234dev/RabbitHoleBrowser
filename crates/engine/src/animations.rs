@@ -143,6 +143,7 @@ enum Prop {
     Y,
     /// An SVG painting property (index into [`SVG_PROPS`]).
     Svg(u8),
+    MaskPosition,
 }
 
 /// SVG painting properties the style system keeps as declared tokens:
@@ -283,6 +284,25 @@ fn lerp_dashes(a: &[Length], b: &[Length], t: f32) -> Option<Vec<Length>> {
     (0..n).map(|i| lerp_lp(&a[i % a.len()], &b[i % b.len()], t)).collect()
 }
 
+/// Position lists interpolate pairwise after repeating both to the least
+/// common multiple of their lengths.
+fn lerp_positions(a: &[(Length, Length)], b: &[(Length, Length)], t: f32) -> Option<Vec<(Length, Length)>> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let gcd = |mut x: usize, mut y: usize| { while y != 0 { (x, y) = (y, x % y); } x };
+    let n = a.len() / gcd(a.len(), b.len()) * b.len();
+    if n > 1000 {
+        return None;
+    }
+    // (The ends keep their own form: `0%` stays a percentage.)
+    (0..n).map(|i| match t {
+        0.0 => Some(a[i % a.len()]),
+        1.0 => Some(b[i % b.len()]),
+        _ => lerp_pair(&a[i % a.len()], &b[i % b.len()], t),
+    }).collect()
+}
+
 fn lerp_svg(a: &SvgVal, b: &SvgVal, t: f32) -> Option<SvgVal> {
     Some(match (a, b) {
         (SvgVal::Len(x), SvgVal::Len(y)) => SvgVal::Len(lerp_lp(x, y, t)?),
@@ -415,6 +435,7 @@ const ALL: &[Prop] = &[
     Prop::Svg(7), Prop::Svg(8), Prop::Svg(9), Prop::Svg(10), Prop::Svg(11), Prop::Svg(12), Prop::Svg(13),
     Prop::Svg(14), Prop::Svg(15), Prop::Svg(16), Prop::Svg(17), Prop::Svg(18), Prop::Svg(19), Prop::Svg(20),
     Prop::Svg(21),
+    Prop::MaskPosition,
 ];
 
 impl Prop {
@@ -531,6 +552,7 @@ impl Prop {
             Prop::X => "x",
             Prop::Y => "y",
             Prop::Svg(i) => SVG_PROPS[i as usize].0,
+            Prop::MaskPosition => "mask-position",
         }
     }
 
@@ -568,6 +590,7 @@ impl Prop {
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => self == OutlineWidth,
             "flex" => matches!(self, FlexGrow | FlexShrink),
+            "mask" | "mask-position-x" | "mask-position-y" => self == MaskPosition,
             "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset),
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => self == BackgroundColor,
@@ -664,6 +687,8 @@ enum Val {
     Biw([BorderImageWidth; 4]),
     /// An SVG painting property.
     Svg(SvgVal),
+    /// A list of layer positions (`mask-position`).
+    Positions(Vec<(Length, Length)>),
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -786,6 +811,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
             }
         }
         Svg(i) => Val::Svg(svg_get(s, i as usize)),
+        MaskPosition => Val::Positions(if s.mask_layers.is_empty() { vec![(Length::Percent(0.0), Length::Percent(0.0))] } else { s.mask_layers.iter().map(|l| l.position).collect() }),
         Cx | Cy | R | Rx | Ry | X | Y => Val::L(s.svg_geometry.as_deref().copied().unwrap_or_default().get(p.name()).unwrap_or(Length::Px(0.0))),
     }
 }
@@ -987,6 +1013,14 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
         (Svg(i), Val::Svg(v)) => svg_set(s, i as usize, v),
+        (MaskPosition, Val::Positions(v)) if !v.is_empty() => {
+            if s.mask_layers.is_empty() {
+                s.mask_layers.push(rabbithole_style::BackgroundLayer::default());
+            }
+            for (i, l) in s.mask_layers.iter_mut().enumerate() {
+                l.position = v[i % v.len()];
+            }
+        }
         (Cx | Cy | R | Rx | Ry | X | Y, Val::L(l)) => {
             let mut g = s.svg_geometry.as_deref().copied().unwrap_or_default();
             // (Radii are not negative.)
@@ -1932,6 +1966,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, t).map(Val::Svg).unwrap_or_else(discrete),
+        (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, t).map(Val::Positions).unwrap_or_else(discrete),
         // Integers interpolate rounded to the nearest (CSS Values 4 §3.1).
         (Val::Count(Some(x)), Val::Count(Some(y))) => Val::Count(Some((lerp(*x as f32, *y as f32, t) + 0.5 + 1e-4).floor().max(1.0) as u32)),
         (Val::OptPx(Some(x)), Val::OptPx(Some(y))) => Val::OptPx(Some(lerp(*x, *y, t).max(0.0))),
@@ -3087,6 +3122,10 @@ fn add_values(under: &Val, v: &Val) -> Val {
             }).collect();
             sum.map_or_else(|| v.clone(), |s| Val::Slice([s[0], s[1], s[2], s[3]], *f))
         }
+        (Val::Positions(a), Val::Positions(b)) if a.len() == b.len() => {
+            let sum: Option<Vec<(Length, Length)>> = a.iter().zip(b).map(|(p, q)| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?))).collect();
+            sum.map_or_else(|| v.clone(), Val::Positions)
+        }
         (Val::Svg(SvgVal::Len(a)), Val::Svg(SvgVal::Len(b))) => add_lp(*a, *b).map(|l| Val::Svg(SvgVal::Len(l))).unwrap_or_else(|| v.clone()),
         (Val::Svg(SvgVal::Num(a)), Val::Svg(SvgVal::Num(b))) => Val::Svg(SvgVal::Num(a + b)),
         (Val::Svg(SvgVal::Color(_)), Val::Svg(SvgVal::Color(_))) => match add_values(&match under { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }, &match v { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }) {
@@ -3201,6 +3240,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, 0.5).is_some(),
+        (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         _ => false,
     }
 }

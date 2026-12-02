@@ -1926,6 +1926,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "direction" => if s.direction == rabbithole_style::Direction::Rtl { "rtl".into() } else { "ltr".into() },
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),
+        "mask-repeat" | "mask-size" | "mask-position" | "mask-origin" | "mask-clip" => mask_layers_css(&s.mask_layers, prop),
         "min-width" => length_css(&s.min_width, cb.w),
         "max-width" => if s.max_width.is_auto() { "none".into() } else { length_css(&s.max_width, cb.w) },
         "min-height" => length_css(&s.min_height, cb.h),
@@ -1985,6 +1986,40 @@ fn box_area_css(a: rabbithole_style::BoxArea) -> &'static str {
         rabbithole_style::BoxArea::PaddingBox => "padding-box",
         rabbithole_style::BoxArea::ContentBox => "content-box",
     }
+}
+
+/// A computed mask layer longhand: one value per layer.
+fn mask_layers_css(layers: &[rabbithole_style::BackgroundLayer], prop: &str) -> String {
+    use rabbithole_style::{BackgroundRepeat as R, BackgroundSize as Z};
+    let initial = rabbithole_style::BackgroundLayer::default();
+    let layers = if layers.is_empty() { std::slice::from_ref(&initial) } else { layers };
+    let one = |l: &rabbithole_style::BackgroundLayer| -> String {
+        match prop {
+            "mask-repeat" => {
+                let w = |r: R| match r { R::Repeat => "repeat", R::NoRepeat => "no-repeat", R::Space => "space", R::Round => "round" };
+                match l.repeat {
+                    (R::Repeat, R::NoRepeat) => "repeat-x".into(),
+                    (R::NoRepeat, R::Repeat) => "repeat-y".into(),
+                    (a, b) if a == b => w(a).into(),
+                    (a, b) => format!("{} {}", w(a), w(b)),
+                }
+            }
+            "mask-size" => match l.size {
+                Z::Auto => "auto".into(),
+                Z::Cover => "cover".into(),
+                Z::Contain => "contain".into(),
+                Z::Explicit(w, h) => {
+                    // (Sizes are not negative.)
+                    let c = |l: &Length| match l { _ if l.is_auto() => "auto".to_string(), Length::Px(v) if *v < 0.0 => "0px".into(), l => position_css(l) };
+                    if h.is_auto() && w.is_auto() { "auto".into() } else { format!("{} {}", c(&w), c(&h)) }
+                }
+            },
+            "mask-position" => format!("{} {}", position_css(&l.position.0), position_css(&l.position.1)),
+            "mask-origin" => box_area_css(if layers.len() == 1 && *l == initial { rabbithole_style::BoxArea::BorderBox } else { l.origin }).into(),
+            _ => box_area_css(l.clip).into(),
+        }
+    };
+    layers.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 /// A background position component: percentages stay percentages.
