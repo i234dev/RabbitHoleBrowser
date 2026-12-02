@@ -4838,3 +4838,64 @@ fn web_crypto_rsa_binds_hash_padding_and_labels_to_native_key_operations() {
     assert_eq!(lines, ["RSA-OAEP-256 1,2,3 OperationError InvalidAccessError",
         "RSA-PSS 1024 1,0,1 true false", "false", "RSASSA-PKCS1-v1_5 1024 1,0,1 true false", "done"]);
 }
+
+/// URLPattern: constructor strings with a base URL, named and regexp
+/// groups, canonicalized components and the error cases.
+#[test]
+fn url_pattern_matches_and_canonicalizes() {
+    let out = result_of("<!doctype html>", r#"
+        const p = new URLPattern('/books/:id(\\d+)/*\\?q=:q', 'https://Example.com:443');
+        const m = p.exec('https://example.com/books/12/x/y?q=rust');
+        const parts = [p.protocol, p.hostname, p.port, p.pathname, p.search, String(p.hasRegExpGroups),
+            m.pathname.groups.id, m.pathname.groups[0], m.search.groups.q, String(p.test('https://example.com/books/x/y'))];
+        const h = new URLPattern({ hostname: '{:sub.}?café.com' });
+        parts.push(h.hostname, h.exec({ hostname: 'xn--caf-dma.com' }).hostname.groups.sub === undefined);
+        let errors = 0;
+        for (const bad of [() => new URLPattern({ pathname: '/:a/:a' }), () => new URLPattern('/relative'), () => new URLPattern({ hostname: 'bad hostname' }), () => new URLPattern({ pathname: '()' })]) {
+            try { bad(); } catch (e) { if (e instanceof TypeError) errors++; }
+        }
+        parts.push(errors);
+        window.result = parts.join('|');
+    "#);
+    assert_eq!(out, "'https|example.com||/books/:id(\\d+)/*|q=:q|true|12|x/y|rust|false|{:sub.}?xn--caf-dma.com|true|4'");
+}
+
+/// Content Security Policy from <meta>: script-src blocks a cross-origin
+/// script element and connect-src a fetch, each with a
+/// securitypolicyviolation event; same-origin requests are not reported.
+#[test]
+fn csp_blocks_script_elements_and_fetches_with_violation_events() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline'; connect-src 'none'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.effectiveDirective, e.blockedURI, e.disposition, e.target === s].join(' ')));
+        var s = document.createElement('script');
+        s.src = 'https://evil.test/x.js';
+        document.head.appendChild(s);
+        let rejected = false;
+        fetch('/same-origin-but-none').catch(() => { rejected = true; });
+        window.result = log;
+        Promise.resolve().then(() => { log.push('rejected ' + rejected); });
+    "#);
+    assert_eq!(out, "'script-src-elem https://evil.test/x.js enforce true,connect-src https://example.test/same-origin-but-none enforce false,rejected true'");
+}
+
+/// Inline scripts inserted by script follow script-src nonces and hashes.
+#[test]
+fn csp_inline_scripts_need_a_nonce_or_hash() {
+    // sha256 of "window.h = 1;"
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n1' 'sha256-3QpaH9n7M/t0Xuw85rzo6xq962ifUybgyW9GVqYsD4g='\"></head>";
+    let out = result_of(html, r#"
+        window.a = 0; window.b = 0; window.h = 0;
+        let violations = 0;
+        document.addEventListener('securitypolicyviolation', e => { if (e.blockedURI === 'inline') violations++; });
+        for (const [text, nonce] of [['window.a = 1;', 'n1'], ['window.b = 1;', 'other'], ['window.h = 1;', '']]) {
+            const s = document.createElement('script');
+            if (nonce) s.setAttribute('nonce', nonce);
+            s.textContent = text;
+            document.head.appendChild(s);
+        }
+        window.result = [a, b, h, violations].join();
+    "#);
+    assert_eq!(out, "'1,0,1,1'");
+}

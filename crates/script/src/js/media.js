@@ -356,7 +356,7 @@
         return;
       }
       s.preloadNone = false;
-      const id = N.mediaCreate(url, null);
+      const id = N.mediaCreate(url, null, el.localName);
       if (typeof id === 'string') return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, id);
       s.id = id;
     }

@@ -2152,10 +2152,20 @@ enum Activation {
     Label,
 }
 
+/// The hyperlink target of a link element: `href`, or SVG's `xlink:href`.
+fn link_href(doc: &Document, n: NodeId) -> Option<&str> {
+    let svg = doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg);
+    doc.attr(n, "href").or_else(|| if svg { doc.attr(n, "xlink:href") } else { None })
+}
+
 fn activation_of(doc: &Document, n: NodeId) -> Option<Activation> {
     let e = doc.element(n)?;
-    if e.ns != rabbithole_dom::Namespace::Html {
-        return None;
+    match e.ns {
+        rabbithole_dom::Namespace::Html => {}
+        // SVG <a> and MathML elements with href are links too.
+        rabbithole_dom::Namespace::Svg if e.tag == "a" => return link_href(doc, n).map(|_| Activation::Link),
+        rabbithole_dom::Namespace::MathMl => return e.attr("href").map(|_| Activation::Link),
+        _ => return None,
     }
     let ty = || e.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
     match e.tag.as_str() {
@@ -2401,7 +2411,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 return;
             }
             let (href, target) = with_doc(0, |doc| {
-                let href = doc.attr(n.node, "href").map(str::to_owned);
+                let href = link_href(doc, n.node).map(str::to_owned);
                 let noopener = doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace()
                     .any(|token| token.eq_ignore_ascii_case("noopener") || token.eq_ignore_ascii_case("noreferrer")));
                 let target = if noopener { None } else { doc.attr(n.node, "target").map(str::to_owned) };

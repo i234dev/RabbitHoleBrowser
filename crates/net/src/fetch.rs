@@ -28,6 +28,9 @@ pub struct Response {
     pub body: Vec<u8>,
     /// All response headers (lower-cased names) of the final response.
     pub headers: Vec<(String, String)>,
+    /// The HTTP/1 reason phrase ("" over HTTP/2); `None` when there is
+    /// none to report (cached or non-HTTP responses).
+    pub status_text: Option<String>,
 }
 
 impl Response {
@@ -63,6 +66,8 @@ pub struct StreamedResponse {
     pub headers: Vec<(String, String)>,
     pub content_length: Option<u64>,
     pub reader: Box<dyn Read + Send>,
+    /// See [`Response::status_text`].
+    pub status_text: Option<String>,
 }
 
 impl StreamedResponse {
@@ -74,7 +79,7 @@ impl StreamedResponse {
     /// Read the whole body (up to `limit` bytes) into a `Response`.
     pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
         let body = read_limited(&mut self.reader, limit)?;
-        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers })
+        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
     }
 
     /// Stream the body to `dest`, reporting progress; returns false from
@@ -247,6 +252,8 @@ pub enum Destination {
     Worker,
     SharedWorker,
     Font,
+    Audio,
+    Video,
     /// `fetch()` / `XMLHttpRequest`.
     Empty,
 }
@@ -263,6 +270,8 @@ impl Destination {
             Self::Worker => "worker",
             Self::SharedWorker => "sharedworker",
             Self::Font => "font",
+            Self::Audio => "audio",
+            Self::Video => "video",
             Self::Empty => "",
         }
     }
@@ -280,7 +289,7 @@ impl Destination {
             Destination::Script | Destination::Worker | Destination::SharedWorker => Priority::High,
             Destination::Font => Priority::High,
             Destination::Empty => Priority::Medium,
-            Destination::Image => Priority::Low,
+            Destination::Image | Destination::Audio | Destination::Video => Priority::Low,
         }
     }
 
@@ -292,7 +301,7 @@ impl Destination {
             Destination::Script | Destination::Worker | Destination::SharedWorker => 2,
             Destination::Font => 3,
             Destination::Empty => 4,
-            Destination::Image => 5,
+            Destination::Image | Destination::Audio | Destination::Video => 5,
         }
     }
 }
@@ -365,7 +374,7 @@ impl Request {
         let context = CookieContext::new(initiator, &self.url, true, "GET");
         let same_site_chain = self.navigation_redirect.as_ref().is_none_or(|c| c.same_site_chain) && context.same_site_chain && context.is_same_site(target);
         self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(initiator, target)), same_site_chain });
-        if let Some(policy) = response.headers.iter().filter(|(name,_)| name.eq_ignore_ascii_case("referrer-policy")).filter_map(|(_,value)| ReferrerPolicy::parse(value)).last() { self.referrer_policy = policy; }
+        if let Some(policy) = ReferrerPolicy::from_headers(&response.headers) { self.referrer_policy = policy; }
         self.url = target.clone();
     }
 
@@ -991,6 +1000,8 @@ impl Read for CacheTee {
 /// One HTTP exchange (after cache handling).
 struct Hop {
     status: u16,
+    /// Reason phrase (`None` for cached responses).
+    reason: Option<String>,
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
@@ -1002,6 +1013,7 @@ struct Hop {
 struct Outcome {
     url: Url,
     status: u16,
+    reason: Option<String>,
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
@@ -1107,6 +1119,7 @@ impl Fetcher {
                         charset: Some("utf-8".into()),
                         body: Vec::new(),
                         headers: Vec::new(),
+                        status_text: None,
                     })
                 } else {
                     Err(FetchError::UnsupportedScheme(url.to_string()))
@@ -1153,7 +1166,7 @@ impl Fetcher {
         } else {
             native_response_headers(out.headers)
         };
-        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers })
+        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason })
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -1191,7 +1204,7 @@ impl Fetcher {
         let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
         let redirected = out.url_list.len() > 1;
         Ok(ApiResponse {
-            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers },
+            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
             kind: out.kind,
             redirected,
             url_list: out.url_list,
@@ -1213,6 +1226,7 @@ impl Fetcher {
                 headers: r.headers,
                 content_length: Some(len),
                 reader: Box::new(std::io::Cursor::new(r.body)),
+                status_text: r.status_text,
             });
         }
         self.check_robots(req)?;
@@ -1230,7 +1244,7 @@ impl Fetcher {
         if let (Some(l), Some(id)) = (&self.log, id) {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }
-        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body })
+        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason })
     }
 
     /// Stream a URL to a file, reporting progress as (bytes so far, total
@@ -1256,6 +1270,7 @@ impl Fetcher {
             charset: stream.charset.clone(),
             body: Vec::new(),
             headers: stream.headers.clone(),
+            status_text: stream.status_text.clone(),
         };
         stream.save_to(dest, &mut progress)?;
         Ok(meta)
@@ -1264,7 +1279,7 @@ impl Fetcher {
     /// Build the request headers in Chrome's order. `origin_header` is the
     /// `Origin` value to send, if any.
     #[allow(clippy::too_many_arguments)]
-    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: &'static str, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, RequestHeaderValue)> {
+    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: Option<&'static str>, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, RequestHeaderValue)> {
         let mut h: Vec<(String, RequestHeaderValue)> = Vec::with_capacity(20);
         let mode = req.mode.map(|m| m.as_str()).unwrap_or(default_mode(req.dest));
         if self.header_profile == HeaderProfile::Browser {
@@ -1290,12 +1305,15 @@ impl Fetcher {
         }
         h.push(("User-Agent".into(), self.user_agent.clone().into()));
         h.push(("Accept".into(), default_accept(req.dest).into()));
-        h.push(("Sec-Fetch-Site".into(), site.into()));
-        h.push(("Sec-Fetch-Mode".into(), mode.into()));
-        if req.dest == Destination::Document && mode == "navigate" {
-            h.push(("Sec-Fetch-User".into(), "?1".into()));
+        // Fetch Metadata goes only to potentially trustworthy URLs.
+        if let Some(site) = site {
+            h.push(("Sec-Fetch-Site".into(), site.into()));
+            h.push(("Sec-Fetch-Mode".into(), mode.into()));
+            if req.dest == Destination::Document && mode == "navigate" {
+                h.push(("Sec-Fetch-User".into(), "?1".into()));
+            }
+            h.push(("Sec-Fetch-Dest".into(), dest_name(req.dest).into()));
         }
-        h.push(("Sec-Fetch-Dest".into(), dest_name(req.dest).into()));
         if let Some(r) = referer {
             h.push(("Referer".into(), r.into()));
         }
@@ -1434,7 +1452,7 @@ impl Fetcher {
             }),
             _ => decoded,
         };
-        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
+        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
     }
 
     fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
@@ -1478,9 +1496,11 @@ impl Fetcher {
         }
         h.push(("Origin".into(), origin.into()));
         h.push(("User-Agent".into(), self.user_agent.clone().into()));
-        h.push(("Sec-Fetch-Mode".into(), "cors".into()));
-        h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), url)).into()));
-        h.push(("Sec-Fetch-Dest".into(), "empty".into()));
+        if sends_fetch_metadata(url) {
+            h.push(("Sec-Fetch-Mode".into(), "cors".into()));
+            h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), url)).into()));
+            h.push(("Sec-Fetch-Dest".into(), "empty".into()));
+        }
         // Preflight shares the current hop's already-filtered referrer. Never
         // reconstruct it from the original request after an earlier redirect.
         if let Some(r) = referer {
@@ -1527,9 +1547,16 @@ impl Fetcher {
                 && !(req.mode.is_some() && cors::is_forbidden_request_header(name))
         }).cloned().collect();
         let mut redirect_headers = RedirectHeaders::default();
+        let secure_client = req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|c| matches!(c.scheme.as_str(), "https" | "wss"));
         for _hop in 0..20 {
             if url.port.is_some_and(crate::url::is_bad_port) {
                 return Err(FetchError::Other("Restricted network port".into()));
+            }
+            if secure_client && req.dest != Destination::Document && !crate::cookies::is_secure_url(&url) {
+                mixed_content(&mut url, req.dest)?;
+                if let Some(last) = url_list.last_mut() {
+                    *last = url.clone();
+                }
             }
             let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
             referrer_source = referer.as_deref().and_then(Url::parse_absolute);
@@ -1588,7 +1615,8 @@ impl Fetcher {
             } else {
                 None
             };
-            let headers = self.build_headers(req, &redirect_headers, site, origin_header, referer, body.as_ref(), cookie);
+            let metadata_site = sends_fetch_metadata(&url).then_some(site);
+            let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie);
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
             if include_creds {
                 if let Some(jar) = &self.cookies {
@@ -1610,7 +1638,8 @@ impl Fetcher {
                     RedirectMode::Manual => {
                         let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
-                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+                        let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -1633,7 +1662,7 @@ impl Fetcher {
                         if redirect_headers.strip_authorization || redirect_headers.strip_body {
                             author_headers.retain(|(name, _)| redirect_headers.keeps(name));
                         }
-                        if let Some(p) = hop.headers.iter().find(|(k, _)| k == "referrer-policy").and_then(|(_, v)| ReferrerPolicy::parse(v)) {
+                        if let Some(p) = ReferrerPolicy::from_headers(&hop.headers) {
                             policy = p;
                         }
                         let next = next.without_fragment();
@@ -1655,6 +1684,11 @@ impl Fetcher {
                     return Err(FetchError::Other("Invalid HTTP redirect URL".into()));
                 }
             }
+            // Fetch §4.1 (main fetch): script-like destinations refuse
+            // audio/*, image/*, video/* and text/csv responses.
+            if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker) && script_mime_blocked(&hop.headers) {
+                return Err(FetchError::Other(format!("{url}: MIME type not allowed for scripts")));
+            }
             let (status, headers, body, kind) = match tainting {
                 ResponseType::Opaque => {
                     let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
@@ -1668,7 +1702,8 @@ impl Fetcher {
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
-            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+            let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -1678,6 +1713,12 @@ impl Fetcher {
     /// The same URL listed several times (a font shared by several
     /// `@font-face` rules, an image used twice…) is fetched once.
     pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
+        self.fetch_many_with_policy(urls, parallelism, dest, initiator, &|_| ReferrerPolicy::default())
+    }
+
+    /// [`Fetcher::fetch_many_for`] with the referrer policy of each URL's
+    /// request (the document's, or its element's `referrerpolicy`).
+    pub fn fetch_many_with_policy(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>, policy: &dyn Fn(&Url) -> ReferrerPolicy) -> Vec<Result<Response, FetchError>> {
         let mut unique: Vec<&Url> = Vec::with_capacity(urls.len());
         let mut index: Vec<usize> = Vec::with_capacity(urls.len());
         let mut seen: HashMap<String, usize> = HashMap::new();
@@ -1691,7 +1732,7 @@ impl Fetcher {
         let reqs: Vec<Request> = unique
             .iter()
             .map(|u| {
-                let mut r = Request::get((*u).clone()).with_dest(dest);
+                let mut r = Request::get((*u).clone()).with_dest(dest).with_referrer_policy(policy(u));
                 r.referer = initiator.cloned();
                 r
             })
@@ -1778,14 +1819,14 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
             }
             let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
             let head = ApiResponse {
-                response: Response { url, status, content_type, charset, body: Vec::new(), headers },
+                response: Response { url, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
                 kind,
                 redirected: url_list.len() > 1,
                 url_list,
@@ -1894,7 +1935,7 @@ fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (Stri
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
+    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).
@@ -1909,7 +1950,7 @@ impl AsRef<[u8]> for ArcBytes {
 fn default_mode(dest: Destination) -> &'static str {
     match dest {
         Destination::Document | Destination::Frame | Destination::IFrame => "navigate",
-        Destination::Image | Destination::Style | Destination::Script => "no-cors",
+        Destination::Image | Destination::Style | Destination::Script | Destination::Audio | Destination::Video => "no-cors",
         Destination::Worker | Destination::SharedWorker => "same-origin",
         Destination::Font | Destination::Empty => "cors",
     }
@@ -1921,6 +1962,7 @@ fn default_accept(dest: Destination) -> &'static str {
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::Style => "text/css,*/*;q=0.1",
         Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::Font | Destination::Empty => "*/*",
+        Destination::Audio | Destination::Video => "*/*",
     }
 }
 
@@ -1969,6 +2011,7 @@ impl Fetcher {
                 charset: Some("utf-8".into()),
                 body: html.into_bytes(),
                 headers: Vec::new(),
+                status_text: None,
             });
         }
         if meta.len() as usize > self.max_body {
@@ -1983,6 +2026,7 @@ impl Fetcher {
             charset: None,
             body,
             headers: Vec::new(),
+            status_text: None,
         })
     }
 }
@@ -2033,6 +2077,35 @@ fn platform_name() -> &'static str {
     }
 }
 
+/// Mixed Content §4: a request from a secure context to an insecure URL is
+/// upgraded to `https` for images, audio and video ("upgradeable"
+/// content) and blocked otherwise. Top-level navigations are not mixed
+/// content.
+fn mixed_content(url: &mut Url, dest: Destination) -> Result<(), FetchError> {
+    if url.scheme == "http" && matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
+        url.scheme = "https".into();
+        if url.port == Some(80) {
+            url.port = None;
+        }
+        return Ok(());
+    }
+    Err(FetchError::Other(format!("Mixed Content: insecure request to {url} blocked")))
+}
+
+/// Should a response with `headers` be blocked for a script-like
+/// destination because of its MIME type (Fetch §2.10)?
+fn script_mime_blocked(headers: &[(String, String)]) -> bool {
+    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()));
+    let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    essence.starts_with("audio/") || essence.starts_with("image/") || essence.starts_with("video/") || essence == "text/csv"
+}
+
+/// Fetch Metadata headers are sent only to potentially trustworthy URLs
+/// (Fetch Metadata §5.1: `https`, `wss`, loopback hosts).
+fn sends_fetch_metadata(url: &Url) -> bool {
+    crate::cookies::is_secure_url(url)
+}
+
 /// `Sec-Fetch-Site` for a request to `url` initiated from `initiator`.
 fn fetch_site(initiator: Option<&Url>, url: &Url) -> &'static str {
     match initiator {
@@ -2059,12 +2132,14 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
     }
     push("Accept", accept);
     let site = fetch_site(initiator, url);
-    push("Sec-Fetch-Site", site);
-    push("Sec-Fetch-Mode", mode);
-    if dest == Destination::Document {
-        push("Sec-Fetch-User", "?1");
+    if sends_fetch_metadata(url) {
+        push("Sec-Fetch-Site", site);
+        push("Sec-Fetch-Mode", mode);
+        if dest == Destination::Document {
+            push("Sec-Fetch-User", "?1");
+        }
+        push("Sec-Fetch-Dest", dest_name(dest));
     }
-    push("Sec-Fetch-Dest", dest_name(dest));
     if mode == "cors" && (site != "same-origin" || method != "GET") {
         if let Some(i) = initiator.filter(|i| i.is_http()) {
             push("Origin", &i.origin());
@@ -2076,43 +2151,73 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
 }
 
 fn fetch_data(url: &Url) -> Result<Response, FetchError> {
-    // path = "[<mediatype>][;base64],<data>"
-    let (meta, data) = url
-        .path
-        .split_once(',')
-        .ok_or_else(|| FetchError::Other("malformed data: URL".into()))?;
-    let mut params: Vec<&str> = meta.split(';').map(|s| s.trim()).collect();
-    let is_base64 = params.last().map(|p| p.eq_ignore_ascii_case("base64")).unwrap_or(false);
-    if is_base64 {
-        params.pop();
+    // Fetch §4.2.1, the data: URL processor, on the URL without its fragment.
+    let mut input = url.path.clone();
+    if let Some(q) = &url.query {
+        input.push('?');
+        input.push_str(q);
     }
-    let mime = params.first().copied().unwrap_or("");
-    let mime = if mime.is_empty() || !mime.contains('/') { "text/plain" } else { mime };
-    let mut charset = params
-        .iter()
-        .skip(1)
-        .find_map(|p| p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("charset")).map(|(_, v)| v.to_ascii_lowercase()));
-    if charset.is_none() && mime == "text/plain" && params.first().map(|p| p.is_empty()).unwrap_or(true) {
-        charset = Some("us-ascii".into());
+    let (mime, data) = input.split_once(',').ok_or_else(|| FetchError::Other("malformed data: URL".into()))?;
+    let mut mime = mime.trim_matches(|c: char| c.is_ascii_whitespace()).to_string();
+    let mut body = percent_decode_bytes(data);
+    if let Some(rest) = strip_base64_suffix(&mime) {
+        let text: String = body.iter().map(|&b| b as char).collect();
+        body = forgiving_base64_decode(&text).ok_or_else(|| FetchError::Other("invalid base64 in data: URL".into()))?;
+        mime = rest.to_string();
     }
-    let body = if is_base64 {
-        base64_decode(&percent_decode(data)).ok_or_else(|| FetchError::Other("invalid base64 in data: URL".into()))?
-    } else {
-        percent_decode_bytes(data)
-    };
-    // Fetch §4.2 (data: URLs): the response carries Content-Type.
-    let header = match &charset {
-        Some(c) => format!("{};charset={}", mime.to_ascii_lowercase(), c),
-        None => mime.to_ascii_lowercase(),
-    };
-    Ok(Response {
-        url: url.clone(),
-        status: 200,
-        content_type: mime.to_ascii_lowercase(),
-        charset,
-        body,
-        headers: vec![("content-type".into(), header)],
-    })
+    if mime.starts_with(';') {
+        mime.insert_str(0, "text/plain");
+    }
+    let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
+    let essence = header.split(';').next().unwrap_or("").to_string();
+    let charset = crate::mime::charset(&header);
+    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
+}
+
+/// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),
+/// when it has one.
+fn strip_base64_suffix(mime: &str) -> Option<&str> {
+    let n = mime.len();
+    if n < 6 || !mime.is_char_boundary(n - 6) || !mime[n - 6..].eq_ignore_ascii_case("base64") {
+        return None;
+    }
+    mime[..n - 6].trim_end_matches(' ').strip_suffix(';')
+}
+
+/// Forgiving-base64 decode (Infra §4.6): ASCII whitespace is ignored, up
+/// to two `=` of padding when the length is a multiple of four, and any
+/// other character or a length of 1 modulo 4 is a failure.
+pub fn forgiving_base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut data: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')).collect();
+    if data.len() % 4 == 0 {
+        for _ in 0..2 {
+            if data.last() == Some(&b'=') {
+                data.pop();
+            }
+        }
+    }
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in data {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Percent-decode to raw bytes (no UTF-8 validation).
@@ -2406,8 +2511,21 @@ mod tests {
         let u = Url::parse_absolute("data:,Hello%2C%20World%21").unwrap();
         let r = fetch(&u).unwrap();
         assert_eq!(r.content_type, "text/plain");
-        assert_eq!(r.charset.as_deref(), Some("us-ascii"));
+        assert_eq!(r.charset.as_deref(), Some("US-ASCII"));
         assert_eq!(r.body, b"Hello, World!");
+        assert_eq!(r.headers[0].1, "text/plain;charset=US-ASCII");
+
+        // Invalid types fall back to text/plain;charset=US-ASCII; the
+        // base64 marker may be followed by spaces only before it.
+        let r = fetch(&Url::parse_absolute("data:/,x").unwrap()).unwrap();
+        assert_eq!(r.headers[0].1, "text/plain;charset=US-ASCII");
+        let r = fetch(&Url::parse_absolute("data:text/plain;  BASE64,WA").unwrap()).unwrap();
+        assert_eq!((r.body.as_slice(), r.headers[0].1.as_str()), (b"X".as_slice(), "text/plain"));
+        let r = fetch(&Url::parse_absolute("data:;charset=x;base64,WA==").unwrap()).unwrap();
+        assert_eq!((r.body.as_slice(), r.headers[0].1.as_str()), (b"X".as_slice(), "text/plain;charset=x"));
+        assert!(fetch(&Url::parse_absolute("data:;base64,WA=").unwrap()).is_err());
+        assert!(fetch(&Url::parse_absolute("data:;base64,W-==").unwrap()).is_err());
+        assert_eq!(fetch(&Url::parse_absolute("data:,a?b").unwrap()).unwrap().body, b"a?b");
 
         let u = Url::parse_absolute("data:text/plain,a b").unwrap();
         assert_eq!(fetch(&u).unwrap().body, b"a b");

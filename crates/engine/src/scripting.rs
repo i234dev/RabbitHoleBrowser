@@ -482,6 +482,7 @@ impl HostEnv for EngineEnv<'_> {
         self.page.url.clone()
     }
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { self.page.referrer_policy }
+    fn csp_headers(&self) -> Vec<(String, bool)> { self.page.csp_headers.clone() }
     fn document_is_complete(&self) -> bool { self.page.script.load_complete }
     fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
     fn security_origin(&self) -> String { crate::frames::page_origin(self.page) }
@@ -1738,7 +1739,21 @@ impl Engine {
         } else {
             host.set_current_script(Some(script.node));
         }
+        // Content Security Policy (script-src-elem) for parser-inserted
+        // scripts: a blocked external script fails, a blocked inline one
+        // does not run.
+        let mut script = script;
+        if !script.failed && script.node != Document::ROOT && host.csp_blocks_script(env, script.node, script.url.as_ref(), &script.source) {
+            if script.url.is_some() {
+                script.failed = true;
+            } else {
+                script.source.clear();
+            }
+        }
         if !script.failed {
+            if script.node != Document::ROOT {
+                host.note_script_nonce(&name, script.node, &env.page.doc);
+            }
             let _ = host.run_script(env, &script.source, &name, script.is_module);
         }
         host.set_current_script(None);

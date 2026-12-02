@@ -958,7 +958,19 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 schedule_script_events(realm);
                 return;
             };
-            let req = with_env(|env| rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(env.document_url()));
+            if crate::csp::blocks_script_element(realm, n, &url, sync, false) {
+                state().borrow_mut().pending_script_events.push((n, "error"));
+                schedule_script_events(realm);
+                return;
+            }
+            let (referer, document_policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
+            let referer = crate::window::referrer_source(referer);
+            let attribute = with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse));
+            if let Some(p) = attribute {
+                state().borrow_mut().script_referrer_policies.insert(url.to_string(), p);
+            }
+            let policy = attribute.unwrap_or(document_policy);
+            let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy);
             // Like browsers, download injected scripts without blocking the
             // inserting script; they run when the download completes.
             if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
@@ -967,7 +979,9 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             }
             let resp = with_env(|env| env.fetch(req));
             match resp {
-                Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string()),
+                Ok(r) if r.status < 400 && !(r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, sync, true)) => {
+                    (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string())
+                }
                 _ => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
@@ -992,11 +1006,17 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             } else {
                 inline
             };
+            if crate::csp::blocks_inline_script(realm, n, &inline, sync) {
+                return;
+            }
             (inline, url)
         }
     };
     let prev = state().borrow().current_script;
     state().borrow_mut().current_script = current_script_for(n, is_module);
+    if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
+        crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
+    }
     let r = if is_module {
         crate::modules::during_module_script(|| realm.eval_module(&source, &url))
     } else {
@@ -1044,9 +1064,16 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     };
     let any = !ready.is_empty();
     for (n, url, is_module, r) in ready {
+        let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| {
+            resp.url.without_fragment().to_string() != url.split('#').next().unwrap_or(&url)
+                && crate::csp::blocks_script_element(realm, n, &resp.url, false, true)
+        };
         match r {
-            Ok(resp) if resp.status < 400 => {
+            Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) => {
                 let source = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
+                if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
+                    crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
+                }
                 let prev = state().borrow().current_script;
                 state().borrow_mut().current_script = current_script_for(n, is_module);
                 let dbg = std::env::var_os("RH_DEBUG_SCRIPTS").is_some();

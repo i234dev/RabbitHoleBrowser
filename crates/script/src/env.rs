@@ -27,6 +27,9 @@ pub trait HostEnv {
     fn doc(&mut self) -> &mut Document;
     fn document_url(&self) -> Url;
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { Default::default() }
+    /// The document response's Content-Security-Policy header values
+    /// (`true`: report-only).
+    fn csp_headers(&self) -> Vec<(String, bool)> { Vec::new() }
     /// The document can finish loading before its first script realm exists.
     fn document_is_complete(&self) -> bool { false }
     /// Parsing finished while a child still delays the load event.

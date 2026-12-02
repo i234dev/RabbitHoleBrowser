@@ -55,6 +55,7 @@
       });
     }
   }
+  register('urlpattern', 'URLPattern');
   register('idb', 'IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBRecord indexedDB');
   register('webgl', 'WebGLObject WebGL2RenderingContext WebGLVertexArrayObject WebGLRenderingContext WebGLShader WebGLProgram WebGLBuffer WebGLTexture WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent',
     'makeWebGLContext resizeWebGLSurface webglSurfacePresented');

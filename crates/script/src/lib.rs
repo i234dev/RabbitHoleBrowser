@@ -45,6 +45,7 @@ mod serialization;
 mod shadow;
 mod templates;
 mod window;
+mod csp;
 mod windows;
 pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
 mod workers;
@@ -226,6 +227,12 @@ pub(crate) trait PanicFallback {
 
 impl PanicFallback for () {
     fn after_panic(_: &str) {}
+}
+
+impl PanicFallback for (Vec<rabbithole_net::csp::Policy>, bool) {
+    fn after_panic(_: &str) -> Self {
+        (Vec::new(), false)
+    }
 }
 
 impl PanicFallback for bool {
@@ -419,6 +426,7 @@ impl ScriptHost {
             _ => (Agent::new_for_page(), 0),
         };
         let serial = agent::next_serial();
+        crate::csp::forget_nonces(agent.realm_ptr(), index);
         let frame = env.frame_id();
         let realm = agent.realm_mut();
         // Set up the new realm as the running one (the agent may be running
@@ -522,6 +530,9 @@ impl ScriptHost {
             canvases: Default::default(),
             workers: Default::default(),
             worker_info: worker.clone(),
+            worker_csp: None,
+            worker_referrer_policy: None,
+            script_referrer_policies: HashMap::default(),
             service_worker: service_context,
             live_freed: Default::default(),
             doc_parsers: HashMap::default(),
@@ -1297,7 +1308,51 @@ impl ScriptHost {
     /// The URL scripts moved the document to (fragment navigation,
     /// `pushState`), when it differs from the loaded one.
     pub fn location_override(&self) -> Option<String> {
-        self.state.borrow().location_override.clone()
+        self.state.try_borrow().ok().and_then(|s| s.location_override.clone())
+    }
+
+    /// Content Security Policy for a parser-inserted script about to run:
+    /// `url` for an external one (`script-src-elem`), else its inline
+    /// `source`. Reports violations; returns whether it must not run.
+    pub fn csp_blocks_script(&mut self, env: &mut dyn HostEnv, node: NodeId, url: Option<&Url>, source: &str) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| match url {
+            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, false),
+            None => crate::csp::blocks_inline_script(realm, n, source, true),
+        })
+    }
+
+    /// The referrer policy of requests from this realm: a worker's own,
+    /// else the document's.
+    pub(crate) fn request_referrer_policy(&self, env: &dyn HostEnv) -> rabbithole_net::ReferrerPolicy {
+        self.state.borrow().worker_referrer_policy.unwrap_or_else(|| env.referrer_policy())
+    }
+
+    /// Remember the nonce of the script element `node` run as `name`, for
+    /// the module imports it makes.
+    pub fn note_script_nonce(&mut self, name: &str, node: NodeId, doc: &Document) {
+        if let Some(nonce) = doc.attr(node, "nonce").filter(|n| !n.is_empty()) {
+            crate::csp::note_nonce(self.agent.realm_ptr(), self.index, name, nonce);
+        }
+    }
+
+    /// Set the referrer policy of a worker realm.
+    pub(crate) fn set_worker_referrer_policy(&self, policy: rabbithole_net::ReferrerPolicy) {
+        self.state.borrow_mut().worker_referrer_policy = Some(policy);
+    }
+
+    /// Set the Content Security Policy list of a worker realm.
+    pub(crate) fn set_worker_csp(&self, policies: Vec<rabbithole_net::csp::Policy>) {
+        self.state.borrow_mut().worker_csp = Some(policies);
+    }
+
+    /// `document_url` as a request's referrer source: the URL scripts moved
+    /// the document to (same origin), else `document_url`.
+    pub(crate) fn referrer_source(&self, document_url: rabbithole_net::Url) -> rabbithole_net::Url {
+        self.location_override()
+            .and_then(|href| rabbithole_net::Url::parse_absolute(&href))
+            .filter(|url| url.origin() == document_url.origin())
+            .unwrap_or(document_url)
     }
 
     /// The location `href` as scripts see it (after pushState).

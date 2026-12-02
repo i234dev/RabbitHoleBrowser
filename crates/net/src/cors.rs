@@ -122,6 +122,34 @@ impl ReferrerPolicy {
         s.split(',').filter_map(|t| ReferrerPolicy::parse_one(t.trim())).last()
     }
 
+    /// The policy of a response's `Referrer-Policy` header lines
+    /// (Referrer Policy §8.1): the last recognized token of the combined
+    /// comma-separated list, or none when any token is not a valid
+    /// `policy-token` (letters and `-`).
+    pub fn from_header_values<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<ReferrerPolicy> {
+        let mut policy = None;
+        for value in values {
+            for token in value.split(',') {
+                let token = token.trim_matches([' ', '\t']);
+                if token.is_empty() {
+                    continue;
+                }
+                if !token.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+                    return None;
+                }
+                if let Some(p) = ReferrerPolicy::parse_one(token) {
+                    policy = Some(p);
+                }
+            }
+        }
+        policy
+    }
+
+    /// [`ReferrerPolicy::from_header_values`] over a response's headers.
+    pub fn from_headers(headers: &[(String, String)]) -> Option<ReferrerPolicy> {
+        ReferrerPolicy::from_header_values(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy")).map(|(_, v)| v.as_str()))
+    }
+
     fn parse_one(s: &str) -> Option<ReferrerPolicy> {
         Some(match s.to_ascii_lowercase().as_str() {
             "no-referrer" => ReferrerPolicy::NoReferrer,
@@ -433,6 +461,10 @@ mod tests {
         assert!(referrer_for(&from, &cross, ReferrerPolicy::SameOrigin).is_none());
         assert_eq!(referrer_for(&from, &cross, ReferrerPolicy::NoReferrerWhenDowngrade).unwrap(), "https://a.com/page?q=1");
         assert_eq!(ReferrerPolicy::parse("unknown, origin, bogus"), Some(ReferrerPolicy::Origin));
+        // Header lines: unknown tokens are skipped, malformed ones void it.
+        assert_eq!(ReferrerPolicy::from_header_values(["unknown, origin", "bogus"]), Some(ReferrerPolicy::Origin));
+        assert_eq!(ReferrerPolicy::from_header_values(["origin", "origin no-referrer"]), None);
+        assert_eq!(ReferrerPolicy::from_header_values(["no-referrer,", " unsafe-url "]), Some(ReferrerPolicy::UnsafeUrl));
         assert_eq!(origin_for_unsafe_request(&from, &down, p), "null");
         assert_eq!(origin_for_unsafe_request(&from, &cross, p), "https://a.com");
     }
