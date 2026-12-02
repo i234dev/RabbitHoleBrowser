@@ -44,7 +44,7 @@
         st.source = source;
         const m = /url\(\s*(['"]?)([^'")]+)\1\s*\)/.exec(source);
         if (!m) { st.status = 'error'; st.reject(domError(`Failed to construct 'FontFace': The source provided ('${source}') could not be parsed as a value list.`, 'SyntaxError')); }
-        else st.cssUrl = new URL(m[2], document.baseURI).href;
+        else st.cssUrl = new URL(m[2], g.document ? g.document.baseURI : g.location.href).href;
       } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
         const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
         st.binary = bytes.slice();
@@ -69,7 +69,10 @@
         setLoading();
         N.loadFontFamilies([st.family.replace(/^['"]|['"]$/g, '')]);
       }
-      g.fetch(st.cssUrl).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }).then(() => {
+      g.fetch(st.cssUrl).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }).then((buf) => {
+        // Workers have no style engine: the face is given to the canvas
+        // text renderer directly.
+        if (!g.document) { st.binary = new Uint8Array(buf); registerWorkerFace(this); return; }
         if (fontSet && fontSet[S].faces.has(this)) return engineIdle();
       }).then(() => {
         st.status = 'loaded';
@@ -210,9 +213,21 @@
       if (st.readyResolve) { st.readyResolve(fontSet); st.readyResolve = null; }
     }, 0);
   }
+  // A loaded face of a worker's FontFaceSet, for OffscreenCanvas text.
+  function registerWorkerFace(face) {
+    const st = face[S];
+    if (!st.binary || st.registered || !N.canvasAddFont) return;
+    st.registered = true;
+    const w = /^\d+$/.test(st.weight) ? +st.weight : st.weight === 'bold' ? 700 : 400;
+    N.canvasAddFont(st.family.replace(/^['"]|['"]$/g, ''), w, st.style === 'italic' || st.style === 'oblique', st.binary);
+  }
   // Script-added faces as @font-face rules for the style engine.
   function syncFaces() {
     if (!fontSet) return;
+    if (!g.document) {
+      for (const f of fontSet[S].faces) if (f[S].status === 'loaded') registerWorkerFace(f);
+      return;
+    }
     const rules = [];
     for (const f of fontSet[S].faces) {
       const st = f[S];
@@ -225,6 +240,8 @@
   hidden(fontSet, S, { faces: new Set(), status: 'loaded', loading: new Set(), loadedFaces: [], failedFaces: [], ready: Promise.resolve(null) });
   fontSet[S].ready = Promise.resolve(fontSet);
   Object.defineProperty(g.Document.prototype, 'fonts', { get() { addCssFaces(); return fontSet; }, configurable: true, enumerable: true });
+  // WorkerGlobalScope.fonts (installed by worker.js).
+  hidden(N, 'workerFontSet', fontSet);
   define('FontFace', FontFace);
   define('FontFaceSet', FontFaceSet);
   define('FontFaceSetLoadEvent', FontFaceSetLoadEvent);

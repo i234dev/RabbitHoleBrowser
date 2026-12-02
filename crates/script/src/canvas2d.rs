@@ -1033,6 +1033,16 @@ pub(crate) fn resolve_font(fc: &FontContext, font: &str) -> Option<(f32, rabbith
     Some((parsed.size, fc.select(rabbithole_gfx::Family::Sans, parsed.weight, parsed.italic)))
 }
 
+/// `canvasAddFont(family, weight, italic, bytes)`: a web font for canvas
+/// text where no style engine loads them (workers' FontFaceSet).
+fn canvas_add_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let family = arg_str(realm, args, 0)?;
+    let weight = realm.to_number(arg(args, 1))?.clamp(1.0, 1000.0) as u16;
+    let italic = realm.to_boolean(&arg(args, 2));
+    let bytes = bytes(realm, &arg(args, 3))?;
+    Ok(Value::Bool(fonts().add_font_data(&family, weight, italic, &bytes).is_some()))
+}
+
 fn canvas_valid_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let font = arg_str(realm, args, 0)?;
     Ok(Value::Bool(parse_font(&font).is_some()))
@@ -1199,6 +1209,7 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasDrawImage", 9, canvas_draw_image);
     realm.define_method(o, "canvasValidFont", 1, canvas_valid_font);
     realm.define_method(o, "canvasMeasureText", 2, canvas_measure);
+    realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 9, canvas_fill_text);
     realm.define_method(o, "canvasPresent", 2, canvas_present);
     realm.define_method(o, "canvasEncode", 3, canvas_encode);
