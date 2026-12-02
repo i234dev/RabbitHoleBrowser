@@ -114,10 +114,6 @@ fn opaque_function(name: &str) -> bool {
         "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix", "light-dark",
         "contrast-color", "alpha", "device-cmyk", "color-layers",
     ];
-    // (Sizing and mixing functions not parsed here keep their text.)
-    if name.eq_ignore_ascii_case("calc-mix") {
-        return true;
-    }
     COLORS.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
