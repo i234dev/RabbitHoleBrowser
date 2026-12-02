@@ -964,8 +964,11 @@ fn dimension(v: f32, unit: &str) -> Option<LengthValue> {
         "rem" => LengthValue::Rem(v),
         "vw" | "svw" | "lvw" | "dvw" => LengthValue::Vw(v),
         "vh" | "svh" | "lvh" | "dvh" => LengthValue::Vh(v),
-        "vmin" => LengthValue::Vmin(v),
-        "vmax" => LengthValue::Vmax(v),
+        // (The inline and block axes as in horizontal writing modes.)
+        "vi" | "svi" | "lvi" | "dvi" => LengthValue::Vw(v),
+        "vb" | "svb" | "lvb" | "dvb" => LengthValue::Vh(v),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => LengthValue::Vmin(v),
+        "vmax" | "svmax" | "lvmax" | "dvmax" => LengthValue::Vmax(v),
         "ch" => LengthValue::Ch(v),
         "ex" => LengthValue::Ex(v),
         "ic" => LengthValue::Ic(v),
@@ -1226,6 +1229,8 @@ fn eval_unit(comps: &[&[Token]], i: &mut usize) -> Option<Lin> {
                 Some(number_lin(f32::INFINITY))
             } else if is("-infinity") {
                 Some(number_lin(f32::NEG_INFINITY))
+            } else if is("nan") {
+                Some(number_lin(f32::NAN))
             } else {
                 None
             }

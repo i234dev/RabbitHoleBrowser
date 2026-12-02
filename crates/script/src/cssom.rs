@@ -666,6 +666,16 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
         && rabbithole_style::cascade::supports_declaration(&name, &tokens).is_some()))
 }
 
+/// `cssomRegisteredSyntax(name)`: the syntax of a registered custom
+/// property (`*` included), or null.
+pub(crate) fn cssom_registered_syntax(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let name = arg_str(realm, args, 0)?;
+    Ok(match rabbithole_style::registered::lookup(&name) {
+        Some(r) => Value::str(&r.syntax.css_text(|s| s.to_string())),
+        None => Value::Null,
+    })
+}
+
 /// A CSS string literal.
 fn css_string(s: &str) -> String {
     let mut out = String::from("\"");
@@ -1103,6 +1113,12 @@ fn physical_property(prop: &str, mode: rabbithole_style::WritingMode, rtl: bool)
 
 /// Computed value of `prop` for a node, as a CSS string.
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
+    // Flow-relative box shorthands combine their longhands.
+    if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline")) {
+        let values: Vec<String> = longhands.iter().map(|l| computed_value(n, l)).collect::<Option<_>>()?;
+        let texts: Vec<&str> = values.iter().map(String::as_str).collect();
+        return Some(combine_box(&texts).unwrap_or_default());
+    }
     // Flow-relative properties read their physical associates.
     if prop.contains("inline") || prop.contains("block") || prop.starts_with("border-start-") || prop.starts_with("border-end-") {
         let style = match frame_id_of(n.doc) {
@@ -1619,6 +1635,16 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "min-height" => length_css(&s.min_height, cb.h),
         "max-height" => if s.max_height.is_auto() { "none".into() } else { length_css(&s.max_height, cb.h) },
         "letter-spacing" => if s.letter_spacing == 0.0 { "normal".into() } else { px(s.letter_spacing) },
+        "text-indent" => {
+            // (A mix of a percentage and no length is the percentage.)
+            let mut v = match s.text_indent {
+                Length::Calc(px, p) if px == 0.0 => format!("{}%", rabbithole_style::color_calc::fmt_number(f64::from(p))),
+                ref l => position_css(l),
+            };
+            if s.text_indent_flags & 2 != 0 { v.push_str(" hanging"); }
+            if s.text_indent_flags & 1 != 0 { v.push_str(" each-line"); }
+            v
+        }
         "text-transform" => match s.text_transform {
             rabbithole_style::TextTransform::None => "none",
             rabbithole_style::TextTransform::Uppercase => "uppercase",

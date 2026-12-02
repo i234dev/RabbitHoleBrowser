@@ -973,7 +973,7 @@
   // One value of `property` as a typed value.
   function reifyOne(property, text) {
     text = text.trim();
-    if (property.startsWith('--')) return unparsedFrom(text);
+    if (property.startsWith('--')) return reifyCustom(property, text);
     if (/var\(/i.test(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
@@ -991,6 +991,34 @@
     }
     return opaque(text, property);
   }
+  // A custom property's value: typed as its registered syntax when that
+  // is a single type, else unparsed.
+  function reifyCustom(property, text) {
+    const syntax = N.cssomRegisteredSyntax(property);
+    if (!syntax || /var\(/i.test(text)) return unparsedFrom(text);
+    const tokens = tokenize(text).filter((t) => t.type !== 'ws');
+    switch (syntax) {
+      case '<length>': case '<number>': case '<percentage>': case '<length-percentage>': case '<angle>':
+      case '<time>': case '<resolution>': case '<integer>':
+        return parseNumeric(tokens) || unparsedFrom(text);
+      case '<custom-ident>':
+        return tokens.length === 1 && tokens[0].type === 'ident' ? new CSSKeywordValue(tokens[0].name) : unparsedFrom(text);
+      case '<transform-function>': case '<transform-list>':
+        return transformFrom(text) || unparsedFrom(text);
+      case '<image>': case '<url>':
+        if (/^url\(/i.test(text)) {
+          const v = new CSSImageValue(INTERNAL);
+          v[S] = { text, property };
+          return v;
+        }
+        return opaque(text, property);
+      case '<color>': case '<string>':
+        return opaque(text, property);
+      default:
+        return unparsedFrom(text);
+    }
+  }
+
   function reify(property, text) {
     if (LIST_VALUED.has(property) && !/var\(/i.test(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
     return [reifyOne(property, text)];
