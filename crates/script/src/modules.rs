@@ -324,7 +324,7 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         ModuleKind::Css => "style-src-elem",
     };
     // Imports carry the nonce of the script that imports them.
-    let nonce = state().borrow().script_nonces.get(referrer).cloned();
+    let nonce = crate::csp::nonce_for(realm, referrer);
     if url.scheme != "blob" && crate::csp::blocks_module(realm, guessed, &url, nonce.as_deref(), false) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
         if !realm.is_dynamic_module_load() {
@@ -333,7 +333,7 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         return Err(realm.throw_type_error(&msg));
     }
     if let Some(n) = &nonce {
-        state().borrow_mut().script_nonces.insert(key.clone(), n.clone());
+        crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &key, n);
     }
     // Fetching and compiling a dependency is not script execution: the
     // time it takes (network, size of the graph) moves the running
@@ -458,7 +458,7 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
     let doc_url = with_env(|env| env.document_url());
     for spec in specs {
         let Ok(url) = resolve_from(&referrer, &spec) else { continue };
-        let nonce = state().borrow().script_nonces.get(&referrer).cloned();
+        let nonce = crate::csp::nonce_for(realm, &referrer);
         if !url.is_http() || crate::csp::would_block_module(&url, nonce.as_deref()) {
             continue;
         }

@@ -425,6 +425,7 @@ impl ScriptHost {
             _ => (Agent::new_for_page(), 0),
         };
         let serial = agent::next_serial();
+        crate::csp::forget_nonces(agent.realm_ptr(), index);
         let frame = env.frame_id();
         let realm = agent.realm_mut();
         // Set up the new realm as the running one (the agent may be running
@@ -531,7 +532,6 @@ impl ScriptHost {
             worker_csp: None,
             worker_referrer_policy: None,
             script_referrer_policies: HashMap::default(),
-            script_nonces: HashMap::default(),
             service_worker: service_context,
             live_freed: Default::default(),
             doc_parsers: HashMap::default(),
@@ -1331,7 +1331,7 @@ impl ScriptHost {
     /// the module imports it makes.
     pub fn note_script_nonce(&mut self, name: &str, node: NodeId, doc: &Document) {
         if let Some(nonce) = doc.attr(node, "nonce").filter(|n| !n.is_empty()) {
-            self.state.borrow_mut().script_nonces.insert(name.to_string(), nonce.to_string());
+            crate::csp::note_nonce(self.agent.realm_ptr(), self.index, name, nonce);
         }
     }
 
