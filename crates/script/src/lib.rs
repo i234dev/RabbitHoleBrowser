@@ -486,6 +486,7 @@ impl ScriptHost {
             inline_handlers: HashMap::default(),
             observers: Vec::new(),
             selection_changes: Vec::new(),
+            select_events: std::collections::VecDeque::new(),
             frames_pending_setup: Vec::new(),
             file_input_values: HashMap::default(),
             implicitly_focusable: HashSet::default(),

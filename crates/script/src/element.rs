@@ -2590,6 +2590,9 @@ fn set_control_selection(realm: &mut Realm, n: NodeRef, start: usize, end: usize
     });
     if n.doc == 0 { mark_dirty(); }
     if changed {
+        // Queue a task to fire `select` at the control.
+        state().borrow_mut().select_events.push_back(n);
+        crate::window::queue_task(realm, "select", fire_select_event);
         let first = {
             let st = state();
             let mut st = st.borrow_mut();
@@ -2603,6 +2606,16 @@ fn set_control_selection(realm: &mut Realm, n: NodeRef, start: usize, end: usize
             crate::window::queue_task(realm, "selectionchange", fire_selection_changes);
         }
     }
+}
+
+/// Task: `select` (bubbling) at the next text control whose selection was
+/// changed through the API.
+fn fire_select_event(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    let target = state().borrow_mut().select_events.pop_front();
+    if let Some(n) = target {
+        crate::events::dispatch(realm, crate::host::TargetKey::Node(n), "select", crate::EventInit { bubbles: true, cancelable: false, detail: None }, true);
+    }
+    Ok(Value::Undefined)
 }
 
 /// Task: `selectionchange` (bubbling) at each text control whose selection
