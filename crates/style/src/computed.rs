@@ -92,6 +92,9 @@ pub enum MathNode {
     /// `size` key is the size of the basis, and percentages are the
     /// `%` key times the base / 100.
     CalcSize(Box<(CalcSizeBasis, crate::color_calc::Calc)>),
+    /// A calculation that is not a sum of terms (`sign()`, `abs()`,
+    /// `mod()`, ... of percentages), its percentages the `%` key.
+    Calc(Box<crate::color_calc::Calc>),
 }
 
 /// The basis of a `calc-size()`.
@@ -165,6 +168,7 @@ impl MathNode {
             MathNode::FitContent(a) => a.eval(base),
             MathNode::Stretch => base,
             MathNode::CalcSize(c) => calc_size_value(c, Some(base), Some(0.0)).unwrap_or(0.0),
+            MathNode::Calc(c) => eval_size_calc(c, base, 0.0),
         }
     }
     pub fn has_anchor(&self) -> bool {
@@ -189,7 +193,7 @@ impl MathNode {
             Self::Clamp(a) => Some(ev(&a[1])?.min(ev(&a[2])?).max(ev(&a[0])?)),
             Self::FitContent(n) => ev(n),
             Self::Stretch => Some(base),
-            Self::CalcSize(_) => Some(self.eval(base)),
+            Self::CalcSize(_) | Self::Calc(_) => Some(self.eval(base)),
         }
     }
 
@@ -203,7 +207,7 @@ impl MathNode {
             MathNode::Clamp(a) => a.iter().any(|n| n.has_percent()),
             MathNode::FitContent(a) => a.has_percent(),
             MathNode::Stretch => true,
-            MathNode::CalcSize(_) => true,
+            MathNode::CalcSize(_) | MathNode::Calc(_) => true,
         }
     }
     /// CSS serialisation (`min(100%, 500px)`, `calc(100% - 20px)`).
@@ -243,6 +247,7 @@ impl MathNode {
             MathNode::Clamp(a) => format!("clamp({})", list(&a[..])),
             MathNode::FitContent(a) => format!("fit-content({})", a.to_css()),
             MathNode::Stretch => "stretch".to_string(),
+            MathNode::Calc(c) => c.to_css(),
             MathNode::CalcSize(c) => {
                 let basis = match &c.0 {
                     CalcSizeBasis::Any => "any".to_string(),

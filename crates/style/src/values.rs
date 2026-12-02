@@ -390,6 +390,9 @@ pub enum Expr {
     Leaf(Lin),
     /// `calc-size(basis, expression)` before its units resolve.
     CalcSize(Box<(CalcSizeSpec, crate::color_calc::Calc)>),
+    /// A calculation other functions than sums, products and comparisons
+    /// make non-linear, before its units resolve.
+    Calc(Box<crate::color_calc::Calc>),
     Anchor(crate::props::anchor_length::Query),
     Sum(Vec<Expr>),
     Scale(Box<Expr>, f32),
@@ -410,7 +413,7 @@ impl Expr {
                 Some(acc)
             }
             Expr::Scale(e, f) => Some(e.to_lin()?.scale(*f)),
-            Expr::Fn(..) | Expr::Anchor(_) | Expr::CalcSize(_) => None,
+            Expr::Fn(..) | Expr::Anchor(_) | Expr::CalcSize(_) | Expr::Calc(_) => None,
         }
     }
     fn is_number(&self) -> Option<f32> {
@@ -431,6 +434,7 @@ impl Expr {
             Expr::Fn(MathFn::Max, v) => MathNode::Max(v.iter().map(|e| e.compute(ctx)).collect()),
             Expr::Fn(MathFn::Clamp, v) if v.len() == 3 => MathNode::Clamp(Box::new([v[0].compute(ctx), v[1].compute(ctx), v[2].compute(ctx)])),
             Expr::Fn(MathFn::Clamp, v) => v.first().map(|e| e.compute(ctx)).unwrap_or(MathNode::Leaf(0.0, 0.0)),
+            Expr::Calc(c) => MathNode::Calc(Box::new(computed_calc(c, ctx))),
             Expr::CalcSize(c) => {
                 use crate::computed::CalcSizeBasis;
                 let basis = match &c.0 {
@@ -546,7 +550,7 @@ pub(crate) fn anchor_math(c: &[Token], ctx: &LengthContext,
             Expr::Anchor(_) => true,
             Expr::Sum(parts) | Expr::Fn(_,parts) => parts.iter().all(dimensional),
             Expr::Scale(e,f) => f.is_finite() && dimensional(e),
-            Expr::CalcSize(_) => false,
+            Expr::CalcSize(_) | Expr::Calc(_) => false,
         }
     }
     let expression = sum_with(&[c],Some(query))?;
@@ -883,6 +887,12 @@ pub fn parse_length_opts(c: &[Token], allow_unitless: bool) -> Option<LengthValu
                 if let Some(v) = v {
                     let v = if v.is_nan() { 0.0 } else { v.clamp(-1e9, 1e9) };
                     return Some(LengthValue::Px(v as f32));
+                }
+                // With percentages: kept as a calculation for layout.
+                if let Some(node) = crate::color_calc::parse_tree(c) {
+                    if node.has_percentage() && node.ty_with(crate::color_calc::Ty::LENGTH) == Some(crate::color_calc::Ty::LENGTH) {
+                        return Some(LengthValue::Tree(Box::new(Expr::Calc(Box::new(node)))));
+                    }
                 }
             }
             let lf = f.to_ascii_lowercase();
