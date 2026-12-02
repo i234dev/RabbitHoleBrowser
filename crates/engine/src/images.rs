@@ -642,7 +642,9 @@ impl Page {
     /// Eager image requests and their queued events finish before `load`.
     pub(crate) fn has_load_delaying_image(&self) -> bool {
         let state = &self.image_state;
-        let delaying = |node, request: &Req| request.delays_load && self.doc.is_connected(node) && self.doc.is_element(node, "img");
+        // (An img delays its node document's load event whether or not it
+        // is connected: `new Image()` loads delay it too.)
+        let delaying = |node, request: &Req| request.delays_load && self.doc.is_element(node, "img");
         (!state.in_flight.is_empty() && state.reqs.iter().any(|(&node, request)| request.status == Status::Loading && delaying(node, request)))
             || state.events.iter().any(|&(node, _)| state.reqs.get(&node).is_some_and(|request| delaying(node, request)))
     }
