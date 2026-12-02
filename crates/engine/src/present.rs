@@ -26,7 +26,7 @@ pub(crate) struct PendingSvg {
     /// What `page.images` holds for the node meanwhile: transparent pixels
     /// of the raster's size.
     pub placeholder: Arc<Image>,
-    pub tree: rabbithole_svg::SvgTree,
+    pub tree: Arc<rabbithole_svg::SvgTree>,
     pub kind: SvgRaster,
 }
 
@@ -39,7 +39,7 @@ pub(crate) enum SvgRaster {
 }
 
 impl PendingSvg {
-    pub(crate) fn new(node: NodeId, tree: rabbithole_svg::SvgTree, kind: SvgRaster) -> PendingSvg {
+    pub(crate) fn new(node: NodeId, tree: Arc<rabbithole_svg::SvgTree>, kind: SvgRaster) -> PendingSvg {
         let (w, h) = match kind {
             SvgRaster::Fixed(w, h) => (w.max(1), h.max(1)),
             SvgRaster::Viewport(w, h, scale) => ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32),
@@ -92,6 +92,9 @@ fn canvas_image(page: &Page, surface: u32) -> Option<Image> {
 pub(crate) fn prune_pending_svgs(page: &mut Page) {
     let Page { images, incr, .. } = page;
     incr.pending_svgs.retain(|p| images.get(&p.node).is_some_and(|i| Arc::ptr_eq(i, &p.placeholder)));
+    // (Roots whose image is gone are rasterized again or no longer shown.)
+    incr.svg_trees.retain(|n, _| images.contains_key(n));
+    incr.inline_svgs.retain(|n| images.contains_key(n));
 }
 
 impl Page {

@@ -2404,7 +2404,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         loader, page_url: url, inherited_origin: frame_origin.as_deref(), document: url,
         base: base_url, referrer_policy: *referrer_policy, cache: svg_filters,
     };
-    let (filtered, pending) = (&mut incr.filtered_svgs, &mut incr.pending_svgs);
+    let (rendered, trees, pending) = (&mut incr.inline_svgs, &mut incr.svg_trees, &mut incr.pending_svgs);
     let mut roots = Vec::new();
     let candidates: Vec<NodeId> = match only {
         None => doc.shadow_including_descendants(Document::ROOT),
@@ -2430,6 +2430,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
                 "opacity" if s.opacity < 1.0 => Some(format!("{}", s.opacity)),
                 "display" if s.display.is_none() => Some("none".into()),
                 "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
+                "pointer-events" if s.pointer_events != rabbithole_style::PointerEvents::Auto => Some(s.pointer_events.as_str().into()),
                 "transform" => svg_transform_text(s, doc.attr(node, "transform")),
                 "transform-origin" => s.transform3d.as_ref().filter(|t| t.origin_specified).map(|_| format!("{} {}", svg_length_text(&s.transform_origin.0), svg_length_text(&s.transform_origin.1))),
                 "transform-box" => s.transform3d.as_ref().map(|t| t.transform_box).filter(|b| *b != rabbithole_style::TransformBox::ViewBox).map(|b| {
@@ -2446,9 +2447,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
             }
         };
         let Some(tree) = rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, None, Some(&filters)) else { continue };
-        if tree.has_filters() {
-            filtered.insert(n);
-        }
+        rendered.insert(n);
         let st = styles.get(n).cloned();
         let css_w = st.as_ref().and_then(|s| match s.width { rabbithole_style::Length::Px(v) => Some(v), _ => None });
         let css_h = st.as_ref().and_then(|s| match s.height { rabbithole_style::Length::Px(v) => Some(v), _ => None });
@@ -2462,9 +2461,12 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         // is the viewport: percentages resolve against it and user units
         // are CSS px.
         let p = if tree.viewport_dependent() {
-            let tree = rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, Some((w, h)), Some(&filters)).unwrap_or(tree);
+            let tree = std::sync::Arc::new(rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, Some((w, h)), Some(&filters)).unwrap_or(tree));
+            trees.insert(n, (tree.clone(), true));
             present::PendingSvg::new(n, tree, present::SvgRaster::Viewport(w, h, pw as f32 / w))
         } else {
+            let tree = std::sync::Arc::new(tree);
+            trees.insert(n, (tree.clone(), false));
             present::PendingSvg::new(n, tree, present::SvgRaster::Fixed(pw, ph))
         };
         // Layout sees the raster's size now; the pixels are drawn when
@@ -3128,7 +3130,8 @@ impl Page {
     /// `visibility` and `pointer-events` match what is painted.
     pub fn node_at_viewport(&self, vx: f32, vy: f32) -> Option<NodeId> {
         let node = self.display_list.hits.hit_test(vx, vy, self.page_scroll)?;
-        if self.doc.is_inert(node) {
+        // (Inside an inline `<svg>`, its graphics elements are hit.)
+        if self.doc.is_inert(node) || self.incr.svg_trees.contains_key(&node) {
             return self.nodes_at_viewport(vx, vy).into_iter().next();
         }
         Some(node)
@@ -3136,7 +3139,13 @@ impl Page {
 
     /// All elements under a viewport point, topmost first.
     pub fn nodes_at_viewport(&self, vx: f32, vy: f32) -> Vec<NodeId> {
-        let mut nodes = self.display_list.hits.hit_test_all(vx, vy, self.page_scroll);
+        let trees = &self.incr.svg_trees;
+        let fonts = &self.fonts;
+        let mut svg = |root: NodeId, content: Rect, x: f32, y: f32| match trees.get(&root) {
+            Some((tree, as_image)) => tree.hit_test(fonts, content, *as_image, x, y),
+            None => Vec::new(),
+        };
+        let mut nodes = self.display_list.hits.hit_test_all_in(vx, vy, self.page_scroll, &mut svg);
         nodes.retain(|&node| !self.doc.is_inert(node));
         nodes
     }

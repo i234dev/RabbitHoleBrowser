@@ -81,9 +81,12 @@ pub struct IncrementalState {
     layout_dirty: bool,
     /// The display list is out of date.
     dl_dirty: bool,
-    /// Rasterized inline `<svg>` roots that use filters: rasterized again
-    /// when their content changes.
-    pub(crate) filtered_svgs: HashSet<NodeId>,
+    /// Rasterized inline `<svg>` roots: rasterized again when their
+    /// content changes.
+    pub(crate) inline_svgs: HashSet<NodeId>,
+    /// The tree each rasterized inline `<svg>` root shows (`true`: drawn
+    /// as an image of its laid-out size), for hit testing.
+    pub(crate) svg_trees: HashMap<NodeId, (std::sync::Arc<rabbithole_svg::SvgTree>, bool)>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
     /// Canvases (element, 2D surface) whose drawing is taken when the
@@ -577,7 +580,7 @@ impl Engine {
         let mut anim_full = fresh;
         // Elements this flush started rendering (incremental restyles).
         let mut newly_styled: Vec<NodeId> = Vec::new();
-        // Elements restyled (only collected while filtered SVGs exist).
+        // Elements restyled (only collected while inline SVGs exist).
         let mut restyled: Vec<NodeId> = Vec::new();
         let anim_snapshot = page.anim.snapshot(&page.styles);
         // Element styles before a full recomputation.
@@ -622,8 +625,9 @@ impl Engine {
             } else {
                 incr.stats.style_incremental += 1;
                 incr.stats.elements_restyled += out.recomputed as u64;
-                if !incr.filtered_svgs.is_empty() {
-                    restyled.extend(out.changes.iter().map(|c| c.node));
+                if !incr.inline_svgs.is_empty() {
+                    let doc = &page.doc;
+                    restyled.extend(out.changes.iter().map(|c| c.node).filter(|&n| in_svg(doc, n)));
                 }
                 if !incr.unloaded_families.is_empty() {
                     let unloaded = &incr.unloaded_families;
@@ -680,18 +684,18 @@ impl Engine {
         let uses_unloaded = std::mem::take(&mut page.incr.uses_unloaded_family);
         self.load_added_fonts(page, uses_unloaded);
         page.background = canvas_background(&page.doc, &page.styles);
-        if fresh || log.overflow || anim_full {
-            crate::present::prune_pending_svgs(page);
-            rasterize_inline_svgs(page, &self.loader, None);
-        } else {
-            // Only newly rendered elements can be SVGs without an image.
-            let mut roots: Vec<NodeId> = std::mem::take(&mut newly_styled).into_iter().filter(|&n| page.doc.is_element(n, "svg")).collect();
-            // Filtered SVGs whose content changed are rasterized again.
-            if !page.incr.filtered_svgs.is_empty() {
-                let doc = &page.doc;
-                let filtered = &page.incr.filtered_svgs;
-                let mut stale: Vec<NodeId> = Vec::new();
+        // Inline SVGs whose content changed are rasterized again.
+        let mut stale: Vec<NodeId> = Vec::new();
+        if !page.incr.inline_svgs.is_empty() {
+            let doc = &page.doc;
+            let rendered = &page.incr.inline_svgs;
+            if log.overflow {
+                stale.extend(rendered.iter().copied());
+            } else {
                 let mut consider = |n: NodeId| {
+                    if !in_svg(doc, n) {
+                        return;
+                    }
                     let mut top = None;
                     let mut cur = Some(n);
                     while let Some(c) = cur {
@@ -700,24 +704,38 @@ impl Engine {
                         }
                         cur = doc.parent(c);
                     }
-                    if let Some(t) = top.filter(|t| filtered.contains(t) && !stale.contains(t)) {
+                    if let Some(t) = top.filter(|t| rendered.contains(t) && !stale.contains(t)) {
                         stale.push(t);
                     }
                 };
                 for m in &log.entries {
                     match m {
-                        Mutation::Attr { node, .. } | Mutation::Node { node } | Mutation::Text { node } => consider(*node),
+                        Mutation::Attr { node, .. } | Mutation::Node { node } => consider(*node),
+                        Mutation::Text { node } => {
+                            if let Some(p) = doc.parent(*node) {
+                                consider(p);
+                            }
+                        }
                         Mutation::Children { parent, .. } => consider(*parent),
                     }
                 }
                 for &n in &restyled {
                     consider(n);
                 }
-                for t in stale {
-                    page.images.remove(&t);
-                    if !roots.contains(&t) {
-                        roots.push(t);
-                    }
+            }
+            for &t in &stale {
+                page.images.remove(&t);
+            }
+        }
+        if fresh || log.overflow || anim_full {
+            crate::present::prune_pending_svgs(page);
+            rasterize_inline_svgs(page, &self.loader, None);
+        } else {
+            // Only newly rendered elements can be SVGs without an image.
+            let mut roots: Vec<NodeId> = std::mem::take(&mut newly_styled).into_iter().filter(|&n| page.doc.is_element(n, "svg")).collect();
+            for t in stale {
+                if !roots.contains(&t) {
+                    roots.push(t);
                 }
             }
             if !roots.is_empty() {
@@ -1209,6 +1227,12 @@ fn collect_containers(root: &rabbithole_layout::LayoutBox) -> HashMap<NodeId, ra
 /// Layout damage implied by DOM mutations (independent of style changes):
 /// changed text, child lists and attributes (replaced elements, list
 /// markers, form controls...).
+/// Whether `n` is an element of the SVG namespace (part of an inline
+/// `<svg>` drawing).
+fn in_svg(doc: &Document, n: NodeId) -> bool {
+    doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
+}
+
 fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &MutationLog, dirty: &mut HashSet<NodeId>, full: &mut bool) {
     if log.overflow {
         *full = true;
