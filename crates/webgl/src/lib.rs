@@ -149,6 +149,8 @@ pub struct Context {
     array_buffer: u32,
     /// WebGL 2 generic binding points (copy, uniform, transform feedback, pixel buffers).
     other_buffers: BTreeMap<u32, u32>,
+    /// Indexed uniform buffer bindings: (buffer, offset, size; 0 = whole buffer).
+    uniform_bindings: Vec<(u32, usize, usize)>,
     element_buffer: u32,
     current_program: u32,
     attributes: [Attribute; MAX_VERTEX_ATTRIBS as usize],
@@ -232,6 +234,7 @@ impl Context {
             buffers: BTreeMap::new(),
             array_buffer: 0,
             other_buffers: BTreeMap::new(),
+            uniform_bindings: vec![(0, 0, 0); 24],
             element_buffer: 0,
             current_program: 0,
             attributes: [Attribute::default(); MAX_VERTEX_ATTRIBS as usize],
@@ -674,7 +677,10 @@ impl Context {
         Ok(self.executable(id)?.active_attributes())
     }
     pub fn active_uniforms(&self, id: u32) -> Result<Vec<ActiveInfo>> {
-        Ok(self.executable(id)?.active_uniforms())
+        let e = self.executable(id)?;
+        let mut list = e.active_uniforms();
+        list.extend(e.blocks.iter().flat_map(|b| b.members.iter().map(|m| ActiveInfo { name: m.name.clone(), size: m.size as i32, kind: program::gl_kind(&m.ty) })));
+        Ok(list)
     }
     /// Uniform value as numbers: floats, ints, uints and bools (0/1) by kind.
     pub fn get_uniform(&self, id: u32, location: i32) -> Result<Vec<f32>> {
@@ -850,6 +856,121 @@ impl Context {
             return Err(Error::InvalidOperation);
         }
         Ok(id)
+    }
+    /// bindBufferBase / bindBufferRange (WebGL 2); `size` 0 binds the whole buffer.
+    pub fn bind_buffer_range(&mut self, target: u32, index: u32, id: u32, offset: i64, size: i64) -> Result<()> {
+        if self.max_glsl_version < 300 || !matches!(target, 0x8A11 | 0x8C8E) {
+            return Err(Error::InvalidEnum);
+        }
+        let max = if target == 0x8A11 { 24 } else { 4 };
+        if index >= max || offset < 0 || size < 0 {
+            return Err(Error::InvalidValue);
+        }
+        if target == 0x8A11 && offset % 256 != 0 {
+            return Err(Error::InvalidValue);
+        }
+        if id != 0 && self.buffers.get(&id).is_none_or(|b| b.deleted) {
+            return Err(Error::InvalidOperation);
+        }
+        self.bind_buffer(target, id)?;
+        if target == 0x8A11 {
+            self.uniform_bindings[index as usize] = (id, offset as usize, size as usize);
+        }
+        Ok(())
+    }
+    /// getIndexedParameter for UNIFORM_BUFFER_BINDING/START/SIZE.
+    pub fn indexed_parameter(&self, pname: u32, index: u32) -> Result<f64> {
+        let b = self.uniform_bindings.get(index as usize).ok_or(Error::InvalidValue)?;
+        Ok(match pname {
+            0x8A28 => b.0 as f64,
+            0x8A29 => b.1 as f64,
+            0x8A2A => b.2 as f64,
+            _ => return Err(Error::InvalidEnum),
+        })
+    }
+    /// Bytes visible through uniform buffer binding `index`.
+    pub(crate) fn uniform_range(&self, index: u32) -> Option<Vec<u8>> {
+        let &(id, offset, size) = self.uniform_bindings.get(index as usize)?;
+        let bytes = &self.buffers.get(&id)?.bytes;
+        let end = if size == 0 { bytes.len() } else { (offset + size).min(bytes.len()) };
+        bytes.get(offset..end).map(|b| b.to_vec())
+    }
+    pub fn uniform_block_index(&self, program: u32, name: &str) -> Result<u32> {
+        Ok(self.executable(program)?.blocks.iter().position(|b| b.name == name).map_or(u32::MAX, |i| i as u32))
+    }
+    pub fn active_uniform_block_name(&self, program: u32, index: u32) -> Result<String> {
+        Ok(self.executable(program)?.blocks.get(index as usize).ok_or(Error::InvalidValue)?.name.clone())
+    }
+    pub fn active_uniform_block_count(&self, program: u32) -> Result<u32> {
+        Ok(self.executable(program)?.blocks.len() as u32)
+    }
+    pub fn active_uniform_block_parameter(&self, program: u32, index: u32, pname: u32) -> Result<Vec<f64>> {
+        let e = self.executable(program)?;
+        let b = e.blocks.get(index as usize).ok_or(Error::InvalidValue)?;
+        let first = e.uniforms.len() as u32 + e.blocks[..index as usize].iter().map(|b| b.members.len() as u32).sum::<u32>();
+        Ok(match pname {
+            0x8A3F => vec![b.binding as f64],
+            0x8A40 => vec![b.data_size as f64],
+            0x8A42 => vec![b.members.len() as f64],
+            0x8A43 => (0..b.members.len() as u32).map(|i| (first + i) as f64).collect(),
+            0x8A44 => vec![b.vs.is_some() as u32 as f64],
+            0x8A46 => vec![b.fs.is_some() as u32 as f64],
+            _ => return Err(Error::InvalidEnum),
+        })
+    }
+    pub fn uniform_block_binding(&mut self, program: u32, index: u32, binding: u32) -> Result<()> {
+        if binding >= 24 {
+            return Err(Error::InvalidValue);
+        }
+        let e = self.programs.get_mut(&program).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        e.blocks.get_mut(index as usize).ok_or(Error::InvalidValue)?.binding = binding;
+        Ok(())
+    }
+    /// getActiveUniforms for a list of indices (block members follow plain uniforms).
+    pub fn active_uniforms_parameter(&self, program: u32, indices: &[u32], pname: u32) -> Result<Vec<f64>> {
+        let e = self.executable(program)?;
+        let plain = e.uniforms.len();
+        let members: Vec<(usize, &program::BlockMember)> = e.blocks.iter().enumerate().flat_map(|(i, b)| b.members.iter().map(move |m| (i, m))).collect();
+        let mut out = Vec::new();
+        for &i in indices {
+            let i = i as usize;
+            if i >= plain + members.len() {
+                return Err(Error::InvalidValue);
+            }
+            let v = if i < plain {
+                let u = &e.uniforms[i];
+                match pname {
+                    0x8A37 => program::gl_kind(&u.ty) as f64,
+                    0x8A38 => u.size as f64,
+                    0x8A3A => -1.0,
+                    0x8A3B | 0x8A3C | 0x8A3D => -1.0,
+                    0x8A3E => 0.0,
+                    _ => return Err(Error::InvalidEnum),
+                }
+            } else {
+                let (b, m) = members[i - plain];
+                match pname {
+                    0x8A37 => program::gl_kind(&m.ty) as f64,
+                    0x8A38 => m.size as f64,
+                    0x8A3A => b as f64,
+                    0x8A3B => m.offset as f64,
+                    0x8A3C => m.array_stride as f64,
+                    0x8A3D => m.matrix_stride as f64,
+                    0x8A3E => m.row_major as u32 as f64,
+                    _ => return Err(Error::InvalidEnum),
+                }
+            };
+            out.push(v);
+        }
+        Ok(out)
+    }
+    pub fn uniform_indices(&self, program: u32, names: &[String]) -> Result<Vec<u32>> {
+        let e = self.executable(program)?;
+        let all: Vec<String> = e.uniforms.iter().map(|u| u.name.clone()).chain(e.blocks.iter().flat_map(|b| b.members.iter().map(|m| m.name.clone()))).collect();
+        Ok(names
+            .iter()
+            .map(|n| all.iter().position(|a| a == n || a.strip_suffix("[0]") == Some(n.as_str())).map_or(u32::MAX, |i| i as u32))
+            .collect())
     }
     /// copyBufferSubData (WebGL 2).
     pub fn copy_buffer_sub_data(&mut self, read: u32, write: u32, from: i64, to: i64, size: i64) -> Result<()> {

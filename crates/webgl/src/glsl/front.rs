@@ -13,6 +13,8 @@ use super::{Ext, Limits};
 #[derive(Clone)]
 enum Sym {
     Var(VarId),
+    /// A member of a uniform block declared without an instance name.
+    Member(VarId, usize),
     Funcs(Vec<FnId>),
     Struct(Arc<StructDef>),
 }
@@ -28,6 +30,7 @@ pub(crate) struct Module {
     pub main: FnId,
     /// Interface variables in declaration order.
     pub interface: Vec<VarId>,
+    pub blocks: Vec<Block>,
 }
 
 struct Front<'a> {
@@ -43,6 +46,7 @@ struct Front<'a> {
     precisions: Vec<HashMap<String, Precision>>,
     globals: Vec<Stmt>,
     interface: Vec<VarId>,
+    blocks: Vec<Block>,
     structs: u32,
     ret: Option<Type>,
     loops: u32,
@@ -78,6 +82,7 @@ pub(crate) fn parse(
         precisions: vec![HashMap::new()],
         globals: Vec::new(),
         interface: Vec::new(),
+        blocks: Vec::new(),
         structs: 0,
         ret: None,
         loops: 0,
@@ -103,7 +108,7 @@ pub(crate) fn parse(
         return Err("main is declared but not defined".into());
     }
     f.check_calls()?;
-    Ok(Module { version, vertex, vars: f.vars, funcs: f.funcs, globals: f.globals, main, interface: f.interface })
+    Ok(Module { version, vertex, vars: f.vars, funcs: f.funcs, globals: f.globals, main, interface: f.interface, blocks: f.blocks })
 }
 
 fn err<T>(line: u32, msg: impl std::fmt::Display) -> R<T> {
@@ -240,6 +245,7 @@ impl<'a> Front<'a> {
             invariant: false,
             read_only,
             global: true,
+            block: None,
         });
         self.scopes[0].insert(name.into(), Sym::Var(id));
     }
@@ -459,6 +465,15 @@ impl<'a> Front<'a> {
             return self.invariant_redeclaration();
         }
         let q = self.qualifiers()?;
+        if self.version >= 300 && q.storage == Storage::Uniform {
+            if self.eat(";") {
+                // Default block layout declaration, e.g. `layout(std140) uniform;`.
+                return Ok(());
+            }
+            if matches!(self.peek(), Tok::Ident(n) if builtin_type(n, self.version).is_none() && !matches!(self.lookup(n), Some(Sym::Struct(_)))) && matches!(self.peek_at(1), Tok::Punct("{")) {
+                return self.uniform_block(q, line);
+            }
+        }
         let precision = self.skip_precision_qualifier();
         let tline = self.line();
         let Some(ty) = self.try_type()? else {
@@ -484,6 +499,83 @@ impl<'a> Front<'a> {
             return self.function(name, ty, precision, name_line);
         }
         self.declarators(q, precision, ty, name, name_line, true)?;
+        Ok(())
+    }
+
+    /// `uniform Name { members } [instance [N]];` (ESSL 3.00 §4.3.7).
+    fn uniform_block(&mut self, q: Quals, line: u32) -> R<()> {
+        let name = self.ident()?;
+        self.expect("{")?;
+        let mut fields: Vec<(String, Type)> = Vec::new();
+        let mut row_major = Vec::new();
+        let block_major = q.row_major.unwrap_or(false);
+        while !self.eat("}") {
+            let fl = self.line();
+            let mq = self.qualifiers()?;
+            if mq.storage != Storage::Plain && mq.storage != Storage::Uniform {
+                return err(fl, "invalid qualifier on a uniform block member");
+            }
+            self.skip_precision_qualifier();
+            let Some(base) = self.try_type()? else { return err(fl, "expected a block member type") };
+            if base.contains_sampler() || base.is_void() {
+                return err(fl, "uniform block members cannot be samplers or void");
+            }
+            let base = self.array_suffix(base)?;
+            loop {
+                let fname = self.ident()?;
+                let ty = self.array_suffix(base.clone())?;
+                if ty.array == Some(0) {
+                    return err(fl, "uniform block members need an explicit array size");
+                }
+                if fields.iter().any(|(n, _)| *n == fname) {
+                    return err(fl, format!("duplicate block member '{fname}'"));
+                }
+                fields.push((fname, ty));
+                row_major.push(mq.row_major.unwrap_or(block_major));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(";")?;
+        }
+        if fields.is_empty() {
+            return err(line, "uniform block has no members");
+        }
+        let instance = if let Tok::Ident(_) = self.peek() { Some(self.ident()?) } else { None };
+        self.structs += 1;
+        let def = Arc::new(StructDef { name: name.clone(), fields: fields.clone(), id: self.structs });
+        let mut ty = Type { base: Base::Struct(def), array: None };
+        if instance.is_some() {
+            ty = self.array_suffix(ty)?;
+        }
+        self.expect(";")?;
+        let index = self.blocks.len();
+        let var = self.add_var(Var {
+            name: instance.clone().unwrap_or_else(|| name.clone()),
+            ty,
+            storage: Storage::Uniform,
+            precision: Some(Precision::High),
+            constant: None,
+            location: None,
+            flat: false,
+            invariant: false,
+            read_only: true,
+            global: true,
+            block: Some(index),
+        });
+        if self.blocks.iter().any(|b| b.name == name) {
+            return err(line, format!("uniform block '{name}' redefinition"));
+        }
+        match &instance {
+            Some(i) => self.declare(i, Sym::Var(var), line)?,
+            None => {
+                for (k, (f, _)) in fields.iter().enumerate() {
+                    self.declare(f, Sym::Member(var, k), line)?;
+                }
+            }
+        }
+        self.blocks.push(Block { name, instance, var, row_major });
+        self.interface.push(var);
         Ok(())
     }
 
@@ -575,6 +667,11 @@ impl<'a> Front<'a> {
                             return err(l, format!("unknown layout qualifier '{id}'"));
                         } else {
                             q.block_layout = true;
+                            match id.as_str() {
+                                "row_major" => q.row_major = Some(true),
+                                "column_major" => q.row_major = Some(false),
+                                _ => {}
+                            }
                         }
                         if !self.eat(",") {
                             break;
@@ -742,6 +839,7 @@ impl<'a> Front<'a> {
             invariant: q.invariant,
             read_only: false,
             global,
+            block: None,
         });
         self.declare(name, Sym::Var(id), line)?;
         if matches!(storage, Storage::Uniform | Storage::VertexIn | Storage::Varying | Storage::FragOut) {
@@ -817,6 +915,7 @@ impl<'a> Front<'a> {
                 invariant: false,
                 read_only: is_const,
                 global: false,
+                block: None,
             });
             if !pname.is_empty() {
                 self.declare(&pname, Sym::Var(id), pl)?;
@@ -1734,6 +1833,13 @@ impl<'a> Front<'a> {
                 }
                 Ok(Expr { ty: v.ty.clone(), kind: ExprKind::Var(id), constant: false })
             }
+            Some(Sym::Member(var, k)) => {
+                let (var, k) = (*var, *k);
+                let Base::Struct(sd) = &self.vars[var].ty.base else { unreachable!() };
+                let ty = sd.fields[k].1.clone();
+                let base = Expr { ty: self.vars[var].ty.clone(), kind: ExprKind::Var(var), constant: false };
+                Ok(Expr { ty, kind: ExprKind::Field(Box::new(base), k), constant: false })
+            }
             Some(_) => err(line, format!("'{name}' is not a variable")),
             None => err(line, format!("unknown variable {name}: undeclared identifier")),
         }
@@ -1878,7 +1984,7 @@ impl<'a> Front<'a> {
                 let ret = self.funcs[id].ret.clone();
                 Ok(Expr { ty: ret, kind: ExprKind::Call(id, args), constant: false })
             }
-            Some(Sym::Var(_)) | Some(Sym::Struct(_)) => err(line, format!("'{name}' is not a callable function")),
+            Some(Sym::Var(_)) | Some(Sym::Struct(_)) | Some(Sym::Member(..)) => err(line, format!("'{name}' is not a callable function")),
             None => match builtins::resolve(name, &types, self.version, self.vertex, self.ext) {
                 Some(Ok((b, ret))) => {
                     if b == Builtin::Modf {
@@ -1919,6 +2025,7 @@ struct Quals {
     centroid: bool,
     layout: Option<u32>,
     block_layout: bool,
+    row_major: Option<bool>,
 }
 
 impl Default for Storage {
