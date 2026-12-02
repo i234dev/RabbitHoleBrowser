@@ -77,6 +77,51 @@ pub fn math(c: &[Token], want: crate::color_calc::Ty) -> Option<f64> {
     node.eval(&|_| None, &calc_relative_px)
 }
 
+/// A calculation as `px + pct%` when its percentages are only summed and
+/// scaled (functions of other terms evaluated now), else None.
+fn linear_percentage(c: &crate::color_calc::Calc) -> Option<(f64, f64)> {
+    use crate::color_calc::Calc;
+    // (number, px, percent)
+    fn terms(c: &Calc) -> Option<[f64; 3]> {
+        if !c.has_percentage() {
+            let v = c.eval(&|_| None, &calc_relative_px)?;
+            let ty = c.ty_with(crate::color_calc::Ty::PERCENT)?;
+            return Some(if ty == crate::color_calc::Ty::NUMBER { [v, 0.0, 0.0] } else { [0.0, v, 0.0] });
+        }
+        Some(match c {
+            Calc::Pct(p) => [0.0, 0.0, *p],
+            Calc::Neg(x) => terms(x)?.map(|v| -v),
+            Calc::Sum(v) => v.iter().try_fold([0.0; 3], |a, x| {
+                let t = terms(x)?;
+                Some([a[0] + t[0], a[1] + t[1], a[2] + t[2]])
+            })?,
+            Calc::Prod(v) => {
+                let mut acc = [1.0, 0.0, 0.0];
+                for x in v {
+                    let t = match x {
+                        Calc::Inv(inner) => {
+                            let t = terms(inner)?;
+                            if t[1] != 0.0 || t[2] != 0.0 {
+                                return None;
+                            }
+                            [1.0 / t[0], 0.0, 0.0]
+                        }
+                        x => terms(x)?,
+                    };
+                    let a_const = acc[1] == 0.0 && acc[2] == 0.0;
+                    let t_const = t[1] == 0.0 && t[2] == 0.0;
+                    acc = if t_const { acc.map(|v| v * t[0]) } else if a_const { t.map(|v| v * acc[0]) } else { return None };
+                }
+                acc
+            }
+            Calc::Func(name, args) if name == "calc" && args.len() == 1 => terms(&args[0])?,
+            _ => return None,
+        })
+    }
+    let [n, px, pct] = terms(c)?;
+    (n == 0.0).then_some((px, pct))
+}
+
 /// Whether a math function uses functions beyond sums and products
 /// (`min()`, `max()`, `clamp()` and `calc()` keep their own evaluation).
 fn nonlinear_math(c: &[Token]) -> bool {
@@ -802,9 +847,9 @@ pub fn number(c: &[Token]) -> Option<f32> {
     if let [Token::Function(f), ..] = c {
         if crate::color_calc::is_math_function(f) {
             if let Some(v) = math(c, crate::color_calc::Ty::NUMBER) {
-                // (NaN at the top of a calculation computes to 0, and
-                // infinities to the largest finite values.)
-                return Some(if v.is_nan() { 0.0 } else { (v as f32).clamp(-f32::MAX, f32::MAX) });
+                // (NaN at the top of a calculation computes to 0;
+                // properties clamp infinities to their ranges.)
+                return Some(if v.is_nan() { 0.0 } else { v as f32 });
             }
         }
     }
@@ -913,9 +958,15 @@ fn parse_length_terms(c: &[Token], allow_unitless: bool) -> Option<LengthValue> 
                     let v = if v.is_nan() { 0.0 } else { v.clamp(-1e9, 1e9) };
                     return Some(LengthValue::Px(v as f32));
                 }
-                // With percentages: kept as a calculation for layout.
+                // With percentages: a sum of a length and a percentage
+                // when the functions apply to other terms only, else kept
+                // as a calculation for layout.
                 if let Some(node) = crate::color_calc::parse_tree(c) {
                     if node.has_percentage() && node.ty_with(crate::color_calc::Ty::LENGTH) == Some(crate::color_calc::Ty::LENGTH) {
+                        if let Some((px, pct)) = linear_percentage(&node) {
+                            let finite = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(-1e9, 1e9) as f32 };
+                            return Some(LengthValue::Calc(Lin { px: finite(px), percent: finite(pct), pct_term: true, ..Lin::default() }));
+                        }
                         return Some(LengthValue::Tree(Box::new(Expr::Calc(Box::new(node)))));
                     }
                 }

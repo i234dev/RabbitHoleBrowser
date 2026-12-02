@@ -1131,6 +1131,22 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
     vars
 }
 
+/// Whether a property applies to `::first-line`: font, color, opacity,
+/// background, spacing, text decoration and transform properties, line
+/// layout and animations (and custom properties).
+fn first_line_property(name: &str) -> bool {
+    name.starts_with("--")
+        || name.starts_with("font")
+        || name.starts_with("background")
+        || name.starts_with("animation")
+        || name.starts_with("text-decoration")
+        || name.starts_with("text-emphasis")
+        || name.starts_with("text-underline")
+        || name.starts_with("-webkit-text")
+        || matches!(name, "color" | "opacity" | "word-spacing" | "letter-spacing" | "text-shadow" | "text-transform" | "text-justify"
+            | "vertical-align" | "line-height" | "ruby-position" | "all" | "-webkit-animation")
+}
+
 /// Substitute the `attr()` functions of a custom property value, keeping
 /// its `var()` references for the elements that use it.
 fn substitute_attrs_only(value: &[Token], vars: &Vars) -> Option<Vec<Token>> {
@@ -1242,6 +1258,8 @@ fn cascade_matched(
         let decls: Vec<Matched> = pseudo_local
             .iter()
             .filter(|m| m.pseudo == Some(which))
+            // (Only some properties apply to ::first-line, CSS Pseudo 4 §2.2.)
+            .filter(|m| which != PseudoElement::FirstLine || first_line_property(&m.decl.name))
             .copied()
             .collect();
         if decls.is_empty() {
@@ -3704,6 +3722,8 @@ fn line_height_of(c: &[Token], font_size: f32, ctx: &LengthContext) -> Option<Op
     match values::parse_length(c)?.resolve(ctx) {
         Length::Px(v) => Some(Some(v.max(0.0))),
         Length::Percent(p) => Some(Some(font_size * p / 100.0)),
+        // (Percentages of the font size.)
+        l @ (Length::Calc(..) | Length::Math(_)) => Some(Some(l.resolve_or_zero(font_size).max(0.0))),
         _ => None,
     }
 }
@@ -4792,8 +4812,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             } else if let Some(n) = values::number(c0).filter(|n| n.fract() == 0.0) {
                 style.z_index = Some(n as i32);
             } else if let (Some(n), [Token::Function(_), ..]) = (values::number(c0), c0) {
-                // (A calculated integer rounds to the nearest.)
-                style.z_index = Some((n + 0.5).floor() as i32);
+                // (A calculated integer rounds to the nearest; infinities
+                // clamp to the integer range.)
+                style.z_index = Some((n + 0.5).floor().clamp(i32::MIN as f32, i32::MAX as f32) as i32);
             }
         }
         "cursor" => {
