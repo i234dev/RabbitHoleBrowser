@@ -86,7 +86,9 @@
     }
   }
   const fire = (el, type) => el.dispatchEvent(new Event(type));
-  const fireQueued = (el, type) => queue(el, () => fire(el, type), type === 'volumechange' || type === 'ratechange');
+  // (The load algorithm removes every task the element queued, events for
+  // volume and rate changes included.)
+  const fireQueued = (el, type) => queue(el, () => fire(el, type));
 
   // ----------------------------------------------------------- play promises
   function takePending(s) { return s.pending.splice(0); }
