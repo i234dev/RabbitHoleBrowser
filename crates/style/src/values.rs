@@ -802,8 +802,9 @@ pub fn number(c: &[Token]) -> Option<f32> {
     if let [Token::Function(f), ..] = c {
         if crate::color_calc::is_math_function(f) {
             if let Some(v) = math(c, crate::color_calc::Ty::NUMBER) {
-                // (NaN at the top of a calculation computes to 0.)
-                return Some(if v.is_nan() { 0.0 } else { v as f32 });
+                // (NaN at the top of a calculation computes to 0, and
+                // infinities to the largest finite values.)
+                return Some(if v.is_nan() { 0.0 } else { (v as f32).clamp(-f32::MAX, f32::MAX) });
             }
         }
     }
@@ -867,6 +868,30 @@ pub fn parse_length(c: &[Token]) -> Option<LengthValue> {
 }
 
 pub fn parse_length_opts(c: &[Token], allow_unitless: bool) -> Option<LengthValue> {
+    let parsed = parse_length_terms(c, allow_unitless);
+    if parsed.is_some() {
+        return parsed;
+    }
+    // Math functions the term-wise evaluation does not take (infinities
+    // inside comparisons, ...): the full calculation.
+    match c {
+        [Token::Function(f), ..] if crate::color_calc::is_math_function(f) && !f.eq_ignore_ascii_case("calc-size") => {
+            let node = crate::color_calc::parse_tree(c)?;
+            if node.ty_with(crate::color_calc::Ty::LENGTH)? != crate::color_calc::Ty::LENGTH {
+                return None;
+            }
+            if node.has_percentage() {
+                return Some(LengthValue::Tree(Box::new(Expr::Calc(Box::new(node)))));
+            }
+            let v = math(c, crate::color_calc::Ty::LENGTH)?;
+            let v = if v.is_nan() { 0.0 } else { v.clamp(-1e9, 1e9) };
+            Some(LengthValue::Px(v as f32))
+        }
+        _ => None,
+    }
+}
+
+fn parse_length_terms(c: &[Token], allow_unitless: bool) -> Option<LengthValue> {
     match c {
         [Token::Dimension(v, u)] => dimension(*v, u),
         [Token::Percentage(p)] => Some(LengthValue::Percent(*p)),
