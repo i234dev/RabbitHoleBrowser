@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod adoption;
+pub mod input_value;
 mod details;
 mod form;
 mod history;
