@@ -2076,43 +2076,73 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
 }
 
 fn fetch_data(url: &Url) -> Result<Response, FetchError> {
-    // path = "[<mediatype>][;base64],<data>"
-    let (meta, data) = url
-        .path
-        .split_once(',')
-        .ok_or_else(|| FetchError::Other("malformed data: URL".into()))?;
-    let mut params: Vec<&str> = meta.split(';').map(|s| s.trim()).collect();
-    let is_base64 = params.last().map(|p| p.eq_ignore_ascii_case("base64")).unwrap_or(false);
-    if is_base64 {
-        params.pop();
+    // Fetch §4.2.1, the data: URL processor, on the URL without its fragment.
+    let mut input = url.path.clone();
+    if let Some(q) = &url.query {
+        input.push('?');
+        input.push_str(q);
     }
-    let mime = params.first().copied().unwrap_or("");
-    let mime = if mime.is_empty() || !mime.contains('/') { "text/plain" } else { mime };
-    let mut charset = params
-        .iter()
-        .skip(1)
-        .find_map(|p| p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("charset")).map(|(_, v)| v.to_ascii_lowercase()));
-    if charset.is_none() && mime == "text/plain" && params.first().map(|p| p.is_empty()).unwrap_or(true) {
-        charset = Some("us-ascii".into());
+    let (mime, data) = input.split_once(',').ok_or_else(|| FetchError::Other("malformed data: URL".into()))?;
+    let mut mime = mime.trim_matches(|c: char| c.is_ascii_whitespace()).to_string();
+    let mut body = percent_decode_bytes(data);
+    if let Some(rest) = strip_base64_suffix(&mime) {
+        let text: String = body.iter().map(|&b| b as char).collect();
+        body = forgiving_base64_decode(&text).ok_or_else(|| FetchError::Other("invalid base64 in data: URL".into()))?;
+        mime = rest.to_string();
     }
-    let body = if is_base64 {
-        base64_decode(&percent_decode(data)).ok_or_else(|| FetchError::Other("invalid base64 in data: URL".into()))?
-    } else {
-        percent_decode_bytes(data)
-    };
-    // Fetch §4.2 (data: URLs): the response carries Content-Type.
-    let header = match &charset {
-        Some(c) => format!("{};charset={}", mime.to_ascii_lowercase(), c),
-        None => mime.to_ascii_lowercase(),
-    };
-    Ok(Response {
-        url: url.clone(),
-        status: 200,
-        content_type: mime.to_ascii_lowercase(),
-        charset,
-        body,
-        headers: vec![("content-type".into(), header)],
-    })
+    if mime.starts_with(';') {
+        mime.insert_str(0, "text/plain");
+    }
+    let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
+    let essence = header.split(';').next().unwrap_or("").to_string();
+    let charset = crate::mime::charset(&header);
+    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)] })
+}
+
+/// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),
+/// when it has one.
+fn strip_base64_suffix(mime: &str) -> Option<&str> {
+    let n = mime.len();
+    if n < 6 || !mime.is_char_boundary(n - 6) || !mime[n - 6..].eq_ignore_ascii_case("base64") {
+        return None;
+    }
+    mime[..n - 6].trim_end_matches(' ').strip_suffix(';')
+}
+
+/// Forgiving-base64 decode (Infra §4.6): ASCII whitespace is ignored, up
+/// to two `=` of padding when the length is a multiple of four, and any
+/// other character or a length of 1 modulo 4 is a failure.
+pub fn forgiving_base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut data: Vec<u8> = input.bytes().filter(|b| !matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')).collect();
+    if data.len() % 4 == 0 {
+        for _ in 0..2 {
+            if data.last() == Some(&b'=') {
+                data.pop();
+            }
+        }
+    }
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in data {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Percent-decode to raw bytes (no UTF-8 validation).
@@ -2406,8 +2436,21 @@ mod tests {
         let u = Url::parse_absolute("data:,Hello%2C%20World%21").unwrap();
         let r = fetch(&u).unwrap();
         assert_eq!(r.content_type, "text/plain");
-        assert_eq!(r.charset.as_deref(), Some("us-ascii"));
+        assert_eq!(r.charset.as_deref(), Some("US-ASCII"));
         assert_eq!(r.body, b"Hello, World!");
+        assert_eq!(r.headers[0].1, "text/plain;charset=US-ASCII");
+
+        // Invalid types fall back to text/plain;charset=US-ASCII; the
+        // base64 marker may be followed by spaces only before it.
+        let r = fetch(&Url::parse_absolute("data:/,x").unwrap()).unwrap();
+        assert_eq!(r.headers[0].1, "text/plain;charset=US-ASCII");
+        let r = fetch(&Url::parse_absolute("data:text/plain;  BASE64,WA").unwrap()).unwrap();
+        assert_eq!((r.body.as_slice(), r.headers[0].1.as_str()), (b"X".as_slice(), "text/plain"));
+        let r = fetch(&Url::parse_absolute("data:;charset=x;base64,WA==").unwrap()).unwrap();
+        assert_eq!((r.body.as_slice(), r.headers[0].1.as_str()), (b"X".as_slice(), "text/plain;charset=x"));
+        assert!(fetch(&Url::parse_absolute("data:;base64,WA=").unwrap()).is_err());
+        assert!(fetch(&Url::parse_absolute("data:;base64,W-==").unwrap()).is_err());
+        assert_eq!(fetch(&Url::parse_absolute("data:,a?b").unwrap()).unwrap().body, b"a?b");
 
         let u = Url::parse_absolute("data:text/plain,a b").unwrap();
         assert_eq!(fetch(&u).unwrap().body, b"a b");
