@@ -286,6 +286,12 @@ impl Realm {
             self.gc_block -= 1;
         }
         self.native_depth -= 1;
+        if self.gc_external_due && self.native_depth == 0 {
+            // A native dropped host memory past the budget (frames went
+            // away): reach a safe point at the caller's next tick.
+            self.tick = 1;
+            self.entry_ticks = 1;
+        }
         if self.current_realm != caller_realm {
             self.switch_realm(caller_realm);
         }
