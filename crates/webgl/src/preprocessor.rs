@@ -1,6 +1,7 @@
 //! Bounded GLSL ES token preprocessing, before the shader grammar/type checker.
 //! GLSL ES 1.00 §3.4 and 3.00 §3.1/3.4/3.5 define the implemented rules.
-//! Unsigned conditional arithmetic, #line and extensions remain explicit errors.
+//! Unsigned conditional arithmetic remains an explicit error; #extension
+//! directives are passed to the compiler.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -233,7 +234,29 @@ pub(crate) fn preprocess(source: &str, token_limit: usize) -> Result<String, Str
             }
             "error" => return Err(error(where_, format!("#error {}", line[2..].iter().map(|token| token.text.as_str()).collect::<Vec<_>>().join(" ")))),
             "pragma" => processor.pragma(&line[2..], where_)?,
-            "extension" | "line" | "include" => return Err(error(where_, format!("#{directive} is unsupported by this bounded preprocessor"))),
+            "extension" => {
+                // #extension name : behavior (ESSL 1.00 §3.4); the compiler decides support.
+                let t = &line[2..];
+                if t.len() != 3 || t[1].text != ":" || !t[0].identifier() {
+                    return Err(error(where_, "malformed #extension directive"));
+                }
+                let behavior = t[2].text.as_str();
+                if !matches!(behavior, "require" | "enable" | "warn" | "disable") {
+                    return Err(error(where_, format!("unknown #extension behavior '{behavior}'")));
+                }
+                if t[0].text == "all" && matches!(behavior, "require" | "enable") {
+                    return Err(error(where_, "#extension all can only warn or disable"));
+                }
+                output.push_str(&format!("\n#extension {} {}\n", t[0].text, behavior));
+            }
+            "line" => {
+                // Line renumbering only affects diagnostics; validate the form.
+                let t = &line[2..];
+                if t.is_empty() || t.len() > 2 || !t.iter().all(|x| x.text.bytes().all(|b| b.is_ascii_digit())) {
+                    return Err(error(where_, "malformed #line directive"));
+                }
+            }
+            "include" => return Err(error(where_, "#include is not part of GLSL ES")),
             _ => return Err(error(where_, format!("unknown directive #{directive}"))),
         }
     }
@@ -611,7 +634,7 @@ mod tests {
         for source in ["#else", "#elif 1", "#endif", "#if 1", "#if\n#endif", "#if 0\n#else\n#else\n#endif", "#if 0\n#else\n#elif 1\n#endif", "#if 0\n#endif junk", "#if 0\n#else junk\n#endif", "#if defined()\n#endif"] {
             assert!(preprocess(source, 1024).is_err(), "{source}");
         }
-        for directive in ["#line 2", "#extension all : disable", "#include <x>", "#unknown"] { assert!(preprocess(directive, 1024).is_err(), "{directive}"); }
+        for directive in ["#line x", "#extension all : enable", "#include <x>", "#unknown"] { assert!(preprocess(directive, 1024).is_err(), "{directive}"); }
         for source in ["#define F(x) #x", "#define F(x,y) x##y", "#define F(...) 1"] { assert!(preprocess(source, 1024).is_err(), "{source}"); }
         rejects("#error expected marker", "expected marker");
         assert_eq!(words("#pragma unknown_tokens\n#pragma optimize(off)\n#pragma debug(on)\n0.5"), ["0.5"]);

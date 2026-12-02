@@ -345,6 +345,7 @@ enum Command {
     CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
     CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
     GenerateMipmap(u32),
+    EnableExtension(String),
     AttribIPointer(u32, u32, u32, u32, usize),
     AttribI(u32, [u32; 4], bool),
     FragDataLocation(u32, String),
@@ -502,6 +503,7 @@ impl Command {
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
             "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
             "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "enableExtension" => Self::EnableExtension(arg_str(realm, args, 2)?),
             "fragDataLocation" => Self::FragDataLocation(u!(2), arg_str(realm, args, 3)?),
             "clearBuffer" => Self::ClearBuffer(u!(2), n!(3) as i32, n!(4), [n!(5), n!(6), n!(7), n!(8)]),
             "copyBufferSubData" => Self::CopyBufferSubData(u!(2), u!(3), n!(4), n!(5), n!(6)),
@@ -886,6 +888,10 @@ impl Command {
                     Reply::Void
                 }
                 Self::GetBufferSubData(target, offset, len) => Reply::Bytes(ctx.get_buffer_sub_data(target, offset as i64, len as usize)?),
+                Self::EnableExtension(name) => {
+                    ctx.enable_extension(&name);
+                    Reply::Void
+                }
                 Self::GenerateMipmap(target) => {
                     ctx.generate_mipmap(target)?;
                     Reply::Void

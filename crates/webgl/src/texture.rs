@@ -64,6 +64,7 @@ pub(super) struct Texture {
     pub(super) compare_mode: u32,
     pub(super) compare_func: u32,
     pub(super) immutable_levels: u32,
+    pub(super) anisotropy: f32,
 }
 impl Default for Texture {
     fn default() -> Self {
@@ -87,6 +88,7 @@ impl Default for Texture {
             compare_mode: gl::NONE,
             compare_func: gl::LEQUAL,
             immutable_levels: 0,
+            anisotropy: 1.0,
         }
     }
 }
@@ -303,7 +305,7 @@ impl Context {
             return Err(Error::InvalidEnum);
         }
         let (id, face) = self.bound_texture(target)?;
-        let fmt = format::resolve(internal, format, ty, self.webgl2()).map_err(err_from)?;
+        let fmt = self.resolve_format(internal, format, ty)?;
         if level < 0 || w < 0 || h < 0 || d < 0 || border != 0 || level as u32 >= self.max_levels(target) {
             return Err(Error::InvalidValue);
         }
@@ -384,12 +386,30 @@ impl Context {
         Ok(())
     }
 
+    /// Internal format of an upload, including WebGL 1 float texture extensions.
+    fn resolve_format(&self, internal: u32, format: u32, ty: u32) -> Result<Format> {
+        let float = ty == gl::FLOAT && self.has_ext("OES_texture_float");
+        let half = ty == gl::HALF_FLOAT_OES && self.has_ext("OES_texture_half_float");
+        if !self.webgl2() && (float || half) && internal == format && matches!(format, gl::RGBA | gl::RGB | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::ALPHA) {
+            let mut f = format::resolve(internal, format, gl::UNSIGNED_BYTE, false).map_err(err_from)?;
+            f.float = true;
+            f.bits = if half { [16; 4] } else { [0; 4] };
+            f.filterable = half && self.has_ext("OES_texture_half_float_linear") || float && self.has_ext("OES_texture_float_linear");
+            f.renderable = false;
+            return Ok(f);
+        }
+        let mut f = format::resolve(internal, format, ty, self.webgl2()).map_err(err_from)?;
+        if f.float && f.bits[0] == 0 && self.has_ext("OES_texture_float_linear") {
+            f.filterable = true;
+        }
+        Ok(f)
+    }
     /// texImage from a DOM source already decoded to straight RGBA8, row 0 at the top.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image_rgba8(&mut self, target: u32, level: i32, internal: u32, format: u32, ty: u32, w: u32, h: u32, d: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
         // The first source row becomes texture row 0, as with client arrays.
         let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
-        let fmt = format::resolve(internal, format, ty, self.webgl2()).map_err(err_from)?;
+        let fmt = self.resolve_format(internal, format, ty)?;
         if fmt.kind != Kind::Float {
             return Err(Error::InvalidOperation);
         }
@@ -652,6 +672,7 @@ impl Context {
             return Err(Error::InvalidEnum);
         }
         let webgl2 = self.webgl2();
+        let anisotropic = self.has_ext("EXT_texture_filter_anisotropic");
         let (id, _) = self.bound_texture(target)?;
         let t = self.textures.get_mut(&id).unwrap();
         let value = ivalue as u32;
@@ -697,6 +718,12 @@ impl Context {
                 }
                 t.max_level = ivalue as u32;
             }
+            0x84FE if anisotropic => {
+                if fvalue < 1.0 {
+                    return Err(Error::InvalidValue);
+                }
+                t.anisotropy = fvalue;
+            }
             gl::TEXTURE_MIN_LOD if webgl2 => t.min_lod = fvalue,
             gl::TEXTURE_MAX_LOD if webgl2 => t.max_lod = fvalue,
             gl::TEXTURE_COMPARE_MODE if webgl2 => {
@@ -740,6 +767,7 @@ impl Context {
             gl::TEXTURE_COMPARE_FUNC if webgl2 => t.compare_func as f64,
             gl::TEXTURE_IMMUTABLE_FORMAT if webgl2 => (t.immutable_levels > 0) as u32 as f64,
             gl::TEXTURE_IMMUTABLE_LEVELS if webgl2 => t.immutable_levels as f64,
+            0x84FE if self.has_ext("EXT_texture_filter_anisotropic") => t.anisotropy as f64,
             _ => return Err(Error::InvalidEnum),
         })
     }

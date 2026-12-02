@@ -206,7 +206,7 @@ fn webgl_clear_context_lock_and_aliases() {
             "true true true true",
             "true",
             "64,128,191,255 0 8 8",
-            "false 1 true",
+            "false 13 true",
             "null true",
             "true [object WebGLDebugRendererInfo] 37445 RabbitHole string 0"
         ]
@@ -1078,8 +1078,8 @@ fn webgl2_instance_divisor_is_vao_state_and_converted_once() {
             "0",
             "2",
             "7",
-            "undefined undefined true",
-            "true",
+            "undefined undefined false",
+            "false",
             "true"
         ]
     );

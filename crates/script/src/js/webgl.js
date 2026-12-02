@@ -85,8 +85,16 @@
     if (object === null || (typeof object !== 'object' && typeof object !== 'function')) throw new TypeError(`Expected WebGL${kind}`);
     const record = objects.get(object);
     if (!record || record.kind !== kind) throw new TypeError(`Expected WebGL${kind}`);
-    if (record.context !== s || (record.deleted && !deleted)) { flag(s, GL.INVALID_OPERATION); return null; }
+    if (record.context !== s) { flag(s, GL.INVALID_OPERATION); return null; }
+    // Deleted objects: bind points report INVALID_OPERATION, other uses INVALID_VALUE.
+    if (record.deleted && !deleted) { flag(s, nullable ? GL.INVALID_OPERATION : GL.INVALID_VALUE); return null; }
     return record;
+  }
+  // Shader variable names: length limit and the ESSL character set (WebGL 1 §6.21-6.22).
+  function validName(s, name) {
+    if (name.length > (s.version === 2 ? 1024 : 256)) { flag(s, GL.INVALID_VALUE); return false; }
+    if (/[^\t\n\v\f\r -~]|["$'@\\`]/.test(name)) { flag(s, GL.INVALID_VALUE); return false; }
+    return true;
   }
   function wrap(s, kind, id, extra = {}) {
     if (!id) { flag(s, GL.OUT_OF_MEMORY); return null; }
@@ -227,6 +235,44 @@
   class WebGLUniformLocation { constructor() { illegal(); } }
   class WebGLActiveInfo { constructor() { illegal(); } }
   class WebGLShaderPrecisionFormat { constructor() { illegal(); } }
+  function extensionNames(s) {
+    const common = ['WEBGL_debug_renderer_info', 'EXT_texture_filter_anisotropic', 'OES_texture_float_linear'];
+    if (s.version === 2) return common;
+    return common.concat(['OES_standard_derivatives', 'EXT_shader_texture_lod', 'EXT_frag_depth', 'OES_element_index_uint', 'OES_vertex_array_object', 'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'OES_texture_float', 'OES_texture_half_float', 'OES_texture_half_float_linear']);
+  }
+  function makeExtension(ctx, s, name) {
+    const proto = extensionProtos[name] || (extensionProtos[name] = (() => { const C = function () { illegal(); }; defineProperty(C, 'name', { value: name }); tag(C, name); return C.prototype; })());
+    const e = Object.create(proto);
+    const constant = (k, v) => defineProperty(e, k, { value: v, enumerable: true });
+    const method = (k, f) => defineProperty(e, k, { value: f, configurable: true, writable: true });
+    const gl2p = WebGL2RenderingContext.prototype;
+    // Extension entry points reuse the WebGL 2 implementations, which otherwise
+    // reject WebGL 1 receivers.
+    const via = (f) => function (...a) { s.viaExtension = true; try { return f.apply(ctx, a); } finally { s.viaExtension = false; } };
+    const gl2 = { createVertexArray: via(gl2p.createVertexArray), deleteVertexArray: via(gl2p.deleteVertexArray), isVertexArray: via(gl2p.isVertexArray), bindVertexArray: via(gl2p.bindVertexArray), drawArraysInstanced: via(gl2p.drawArraysInstanced), drawElementsInstanced: via(gl2p.drawElementsInstanced), vertexAttribDivisor: via(gl2p.vertexAttribDivisor) };
+    switch (name) {
+      case 'WEBGL_debug_renderer_info': return s.debugInfo || (s.debugInfo = Object.create(WEBGL_debug_renderer_info.prototype));
+      case 'EXT_texture_filter_anisotropic': constant('TEXTURE_MAX_ANISOTROPY_EXT', 0x84FE); constant('MAX_TEXTURE_MAX_ANISOTROPY_EXT', 0x84FF); break;
+      case 'OES_standard_derivatives': constant('FRAGMENT_SHADER_DERIVATIVE_HINT_OES', 0x8B8B); break;
+      case 'EXT_blend_minmax': constant('MIN_EXT', 0x8007); constant('MAX_EXT', 0x8008); break;
+      case 'OES_texture_half_float': constant('HALF_FLOAT_OES', 0x8D61); break;
+      case 'OES_vertex_array_object':
+        constant('VERTEX_ARRAY_BINDING_OES', 0x85B5);
+        method('createVertexArrayOES', function () { return gl2.createVertexArray(); });
+        method('deleteVertexArrayOES', function (v) { return gl2.deleteVertexArray(v); });
+        method('isVertexArrayOES', function (v) { return gl2.isVertexArray(v); });
+        method('bindVertexArrayOES', function (v) { return gl2.bindVertexArray(v); });
+        break;
+      case 'ANGLE_instanced_arrays':
+        s.instancing = true; constant('VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE', 0x88FE);
+        method('drawArraysInstancedANGLE', function (...a) { return gl2.drawArraysInstanced(...a); });
+        method('drawElementsInstancedANGLE', function (...a) { return gl2.drawElementsInstanced(...a); });
+        method('vertexAttribDivisorANGLE', function (...a) { return gl2.vertexAttribDivisor(...a); });
+        break;
+    }
+    return e;
+  }
+  const extensionProtos = {};
   class WEBGL_debug_renderer_info { constructor() { illegal(); } }
   for (const [k, v] of [['UNMASKED_VENDOR_WEBGL', 0x9245], ['UNMASKED_RENDERER_WEBGL', 0x9246]]) defineProperty(WEBGL_debug_renderer_info.prototype, k, { value: v, enumerable: true });
   class WebGLContextEvent extends Event {
@@ -240,14 +286,19 @@
     getContextAttributes() { const s = state(this); syncSize(s); return s.lost ? null : { ...s.attrs }; }
     isContextLost() { const s = state(this); syncSize(s); return s.lost; }
     getError() { const s = state(this); syncSize(s); return s.errors.length ? s.errors.shift() : GL.NO_ERROR; }
-    getSupportedExtensions() { const s = state(this); return s.lost ? null : ['WEBGL_debug_renderer_info']; }
+    getSupportedExtensions() { const s = state(this); return s.lost ? null : extensionNames(s); }
     getExtension(name) {
       required('getExtension', 1, arguments); const s = state(this); name = String(name);
-      // Extension names match case-insensitively; each context returns
-      // the same object every time. Only the renderer-info query is
-      // exposed: pages read it (behind a null check that many skip).
-      if (s.lost || name.toLowerCase() !== 'webgl_debug_renderer_info') return null;
-      return s.debugInfo || (s.debugInfo = Object.create(WEBGL_debug_renderer_info.prototype));
+      if (s.lost) return null;
+      // Names match case-insensitively; each context returns the same object every time.
+      const real = extensionNames(s).find((n) => n.toLowerCase() === name.toLowerCase());
+      if (!real) return null;
+      s.extensions = s.extensions || {};
+      if (!s.extensions[real]) {
+        if (real !== 'WEBGL_debug_renderer_info') call(s, 'enableExtension', real);
+        s.extensions[real] = makeExtension(this, s, real);
+      }
+      return s.extensions[real];
     }
     createShader(type) { required('createShader', 1, arguments); const s = state(this); type >>>= 0; const r = call(s, 'createShader', type); return r.error ? null : wrap(s, 'Shader', r.value, { type, source: '' }); }
     shaderSource(shader, source) { required('shaderSource', 2, arguments); const s = state(this), o = owned(s, shader, 'Shader'); source = String(source); if (o && !call(s, 'shaderSource', o.id, source).error) o.source = source; }
@@ -264,7 +315,7 @@
     createProgram() { const s = state(this), r = call(s, 'createProgram'); return r.error ? null : wrap(s, 'Program', r.value, { shaders: new Set(), generation: 0 }); }
     attachShader(program, shader) { required('attachShader', 2, arguments); const s = state(this), p = owned(s, program, 'Program'), o = owned(s, shader, 'Shader'); if (p && o && !call(s, 'attachShader', p.id, o.id).error) p.shaders.add(shader); }
     getAttachedShaders(program) { const s = state(this), p = owned(s, program, 'Program', false, true); return p ? Array.from(p.shaders) : null; }
-    bindAttribLocation(program, location, name) { required('bindAttribLocation', 3, arguments); const s = state(this), p = owned(s, program, 'Program'); if (p) call(s, 'bindAttrib', p.id, location >>> 0, String(name)); }
+    bindAttribLocation(program, location, name) { required('bindAttribLocation', 3, arguments); const s = state(this), p = owned(s, program, 'Program'); name = String(name); if (p && validName(s, name)) call(s, 'bindAttrib', p.id, location >>> 0, name); }
     linkProgram(program) { required('linkProgram', 1, arguments); const s = state(this), p = owned(s, program, 'Program'); if (p && !call(s, 'linkProgram', p.id).error) p.generation++; }
     validateProgram(program) { required('validateProgram', 1, arguments); const s = state(this), p = owned(s, program, 'Program', false, true); if (p) call(s, 'validateProgram', p.id); }
     getProgramParameter(program, pname) {
@@ -284,10 +335,11 @@
     useProgram(program) { required('useProgram', 1, arguments); const s = state(this), p = owned(s, program, 'Program', true); if (p && !call(s, 'useProgram', p.id).error) s.program = program; }
     deleteProgram(program) { required('deleteProgram', 1, arguments); const s = state(this); if (program === null) return; const p = owned(s, program, 'Program', false, true); if (p && !p.deleted && !call(s, 'deleteProgram', p.id).error) p.deleted = true; }
     isProgram(program) { required('isProgram', 1, arguments); const s = state(this), p = objects.get(program); return !!p && p.context === s && p.kind === 'Program' && !s.lost && !!call(s, 'isProgram', p.id).value; }
-    getAttribLocation(program, name) { required('getAttribLocation', 2, arguments); const s = state(this), p = owned(s, program, 'Program'); if (!p) return -1; const r = call(s, 'attribLocation', p.id, String(name)); return r.error ? -1 : r.value; }
+    getAttribLocation(program, name) { required('getAttribLocation', 2, arguments); const s = state(this), p = owned(s, program, 'Program'); if (!p) return -1; name = String(name); if (!validName(s, name)) return -1; if (/^(webgl_|_webgl_)/.test(name)) return -1; const r = call(s, 'attribLocation', p.id, name); return r.error ? -1 : r.value; }
     getUniformLocation(program, name) {
       required('getUniformLocation', 2, arguments); const s = state(this), p = owned(s, program, 'Program'); if (!p) return null;
-      const r = call(s, 'uniformLocation', p.id, String(name)); if (r.error || r.value < 0) return null;
+      name = String(name); if (!validName(s, name) || /^(webgl_|_webgl_)/.test(name)) return null;
+      const r = call(s, 'uniformLocation', p.id, name); if (r.error || r.value < 0) return null;
       const location = Object.create(WebGLUniformLocation.prototype); locations.set(location, { context: s, program, generation: p.generation, id: r.value }); return location;
     }
     getActiveAttrib(program, index) { required('getActiveAttrib', 2, arguments); return activeInfo(state(this), program, index, 'activeAttribs'); }
@@ -353,7 +405,7 @@
     disableVertexAttribArray(location) { required('disableVertexAttribArray', 1, arguments); const s = state(this), i = index(s, location); if (i !== null && !call(s, 'enableAttrib', i, false).error) s.attribs[i].enabled = false; }
     getVertexAttrib(location, pname) {
       required('getVertexAttrib', 2, arguments); const s = state(this), i = index(s, location); if (i === null) return null; const a = s.attribs[i]; pname >>>= 0;
-      if (pname === 0x88FE) { if (s.version === 2) return a.divisor; flag(s, GL.INVALID_ENUM); return null; }
+      if (pname === 0x88FE) { if (s.version === 2 || s.instancing) return a.divisor; flag(s, GL.INVALID_ENUM); return null; }
       switch (pname) { case GL.VERTEX_ATTRIB_ARRAY_ENABLED: return a.enabled; case GL.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: return a.buffer; case GL.VERTEX_ATTRIB_ARRAY_SIZE: return a.size; case GL.VERTEX_ATTRIB_ARRAY_TYPE: return a.type; case GL.VERTEX_ATTRIB_ARRAY_NORMALIZED: return a.normalized; case GL.VERTEX_ATTRIB_ARRAY_STRIDE: return a.stride; case GL.CURRENT_VERTEX_ATTRIB: return new Float32Array(a.current); default: flag(s, GL.INVALID_ENUM); return null; }
     }
     getVertexAttribOffset(location, pname) { required('getVertexAttribOffset', 2, arguments); const s = state(this), i = index(s, location); if (i === null) return 0; if ((pname >>> 0) !== GL.VERTEX_ATTRIB_ARRAY_POINTER) { flag(s, GL.INVALID_ENUM); return 0; } return s.attribs[i].offset; }
@@ -431,9 +483,20 @@
       if (pname === GL.UNPACK_COLORSPACE_CONVERSION_WEBGL) { value >>>= 0; if (value !== GL.NONE && value !== GL.BROWSER_DEFAULT_WEBGL) { flag(s, GL.INVALID_VALUE); return; } s.unpackColorspace = value; return; }
       flag(s, GL.INVALID_ENUM);
     }
+    hint(target, mode) {
+      required('hint', 2, arguments); const s = state(this); target >>>= 0; mode >>>= 0;
+      if (![0x1100, 0x1101, 0x1102].includes(mode)) { flag(s, GL.INVALID_ENUM); return; }
+      if (target === 0x8192) { s.mipmapHint = mode; return; }
+      if (target === 0x8B8B && (s.version === 2 || (s.extensions || {}).OES_standard_derivatives)) { s.derivativeHint = mode; return; }
+      flag(s, GL.INVALID_ENUM);
+    }
     getParameter(pname) {
       required('getParameter', 1, arguments); const s = state(this); syncSize(s); if (s.lost) return null;
       pname >>>= 0;
+      const ext = s.extensions || {};
+      if (pname === 0x84FF && ext.EXT_texture_filter_anisotropic) return 16;
+      if (pname === 0x8B8B && (ext.OES_standard_derivatives || s.version === 2)) return s.derivativeHint || 0x1100;
+      if (pname === 0x85B5 && ext.OES_vertex_array_object) return s.currentVAO || null;
       if (s.drawFramebuffer && pname >= GL.RED_BITS && pname <= GL.STENCIL_BITS) { const r = call(s, 'framebufferBits', pname); return r.error ? null : r.value; }
       switch (pname) {
         case GL.VERSION: return s.version === 2 ? 'WebGL 2.0 (RabbitHole experimental software subset)' : 'WebGL 1.0 (RabbitHole experimental software subset)';
@@ -649,22 +712,22 @@
       changed(s, call(s, 'blitFramebuffer', srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter));
     }
     vertexAttribDivisor(location, divisor) {
-      required('vertexAttribDivisor', 2, arguments); const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); location >>>= 0; divisor >>>= 0; const i = index(s, location);
+      required('vertexAttribDivisor', 2, arguments); const s = state(this); if (s.version !== 2 && !s.viaExtension) throw new TypeError('Illegal invocation'); location >>>= 0; divisor >>>= 0; const i = index(s, location);
       if (i !== null && !call(s, 'attribDivisor', i, divisor).error) s.attribs[i].divisor = divisor;
     }
     drawArraysInstanced(mode, first, count, instances) {
-      required('drawArraysInstanced', 4, arguments); const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); mode >>>= 0; first |= 0; count |= 0; instances |= 0;
+      required('drawArraysInstanced', 4, arguments); const s = state(this); if (s.version !== 2 && !s.viaExtension) throw new TypeError('Illegal invocation'); mode >>>= 0; first |= 0; count |= 0; instances |= 0;
       if (first < 0 || count < 0 || instances < 0) { flag(s, GL.INVALID_VALUE); return; }
       changed(s, call(s, 'drawArraysInstanced', mode, first, count, instances));
     }
     drawElementsInstanced(mode, count, type, byteOffset, instances) {
-      required('drawElementsInstanced', 5, arguments); const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); mode >>>= 0; count |= 0; type >>>= 0; byteOffset = +byteOffset; instances |= 0; byteOffset = offset(s, byteOffset);
+      required('drawElementsInstanced', 5, arguments); const s = state(this); if (s.version !== 2 && !s.viaExtension) throw new TypeError('Illegal invocation'); mode >>>= 0; count |= 0; type >>>= 0; byteOffset = +byteOffset; instances |= 0; byteOffset = offset(s, byteOffset);
       if (count < 0 || instances < 0) { flag(s, GL.INVALID_VALUE); return; }
       if (byteOffset !== null) changed(s, call(s, 'drawElementsInstanced', mode, count, type, byteOffset, instances));
     }
-    createVertexArray() { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); const r = call(s, 'createVertexArray'); return r.error ? null : wrap(s, 'VertexArrayObject', r.value, { bound: false, element: null, attribs: freshAttributes() }); }
+    createVertexArray() { const s = state(this); if (s.version !== 2 && !s.viaExtension) throw new TypeError('Illegal invocation'); const r = call(s, 'createVertexArray'); return r.error ? null : wrap(s, 'VertexArrayObject', r.value, { bound: false, element: null, attribs: freshAttributes() }); }
     bindVertexArray(object) {
-      required('bindVertexArray', 1, arguments); const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); const v = owned(s, object, 'VertexArrayObject', true); if (!v || call(s, 'bindVertexArray', v.id).error) return;
+      required('bindVertexArray', 1, arguments); const s = state(this); if (s.version !== 2 && !s.viaExtension) throw new TypeError('Illegal invocation'); const v = owned(s, object, 'VertexArrayObject', true); if (!v || call(s, 'bindVertexArray', v.id).error) return;
       const old = s.currentVAO ? objects.get(s.currentVAO) : s.defaultVAO;
       old.element = s.bindings[GL.ELEMENT_ARRAY_BUFFER] || null; old.attribs = s.attribs;
       const next = object ? v : s.defaultVAO, constants = s.attribs.map(a => a.current);
@@ -672,11 +735,11 @@
       s.bindings[GL.ELEMENT_ARRAY_BUFFER] = next.element; s.currentVAO = object; if (object) v.bound = true;
     }
     deleteVertexArray(object) {
-      required('deleteVertexArray', 1, arguments); const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if (object === null) return;
+      required('deleteVertexArray', 1, arguments); const s = state(this); if (s.version !== 2 && !s.viaExtension) throw new TypeError('Illegal invocation'); if (object === null) return;
       const v = owned(s, object, 'VertexArrayObject', false, true); if (!v || v.deleted) return;
-      if (!call(s, 'deleteVertexArray', v.id).error) { if (s.currentVAO === object) this.bindVertexArray(null); v.deleted = true; }
+      if (!call(s, 'deleteVertexArray', v.id).error) { if (s.currentVAO === object) WebGL2RenderingContext.prototype.bindVertexArray.call(this, null); v.deleted = true; }
     }
-    isVertexArray(object) { required('isVertexArray', 1, arguments); const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); const v = objects.get(object); return !!v && v.context === s && v.kind === 'VertexArrayObject' && !v.deleted && !s.lost && !!call(s, 'isVertexArray', v.id).value; }
+    isVertexArray(object) { required('isVertexArray', 1, arguments); const s = state(this); if (s.version !== 2 && !s.viaExtension) throw new TypeError('Illegal invocation'); const v = objects.get(object); return !!v && v.context === s && v.kind === 'VertexArrayObject' && !v.deleted && !s.lost && !!call(s, 'isVertexArray', v.id).value; }
   }
   function freshAttributes() { return Array.from({ length: limits.maxVertexAttribs }, () => ({ enabled: false, buffer: null, size: 4, type: GL.FLOAT, normalized: false, stride: 0, offset: 0, divisor: 0, current: [0, 0, 0, 1] })); }
   // These interfaces implement separate WebIDL mixins; WebGL2 is not a WebGL1 subclass.

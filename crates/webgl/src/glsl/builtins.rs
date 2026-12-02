@@ -41,7 +41,7 @@ fn same(a: &Type, b: &Type) -> bool {
 /// Resolves a call of built-in `name` with argument types `args`.
 /// Returns `None` if `name` is not a built-in of this version and stage,
 /// `Some(Err)` if it is but no overload matches.
-pub(crate) fn resolve(name: &str, args: &[Type], version: u32, vertex: bool) -> Option<Result<(Builtin, Type), String>> {
+pub(crate) fn resolve(name: &str, args: &[Type], version: u32, vertex: bool, ext: super::Ext) -> Option<Result<(Builtin, Type), String>> {
     use Builtin::*;
     let v3 = version >= 300;
     let n = args.len();
@@ -248,7 +248,7 @@ pub(crate) fn resolve(name: &str, args: &[Type], version: u32, vertex: bool) -> 
         "not" => {
             if n == 1 && args[0].is_vector() && args[0].scalar_kind() == Some(Scalar::Bool) { (Not, args[0].clone()) } else { return bad() }
         }
-        "dFdx" | "dFdy" | "fwidth" if !vertex && v3 => {
+        "dFdx" | "dFdy" | "fwidth" if !vertex && (v3 || ext.derivatives) => {
             let b = match name {
                 "dFdx" => Dfdx,
                 "dFdy" => Dfdy,
@@ -256,7 +256,7 @@ pub(crate) fn resolve(name: &str, args: &[Type], version: u32, vertex: bool) -> 
             };
             return unary_f(b);
         }
-        _ => return texture(name, args, version, vertex),
+        _ => return texture(name, args, version, vertex, ext),
     }))
 }
 
@@ -280,7 +280,7 @@ fn sampler_info(t: &Type) -> Option<(SamplerDim, bool, Scalar)> {
     }
 }
 
-fn texture(name: &str, args: &[Type], version: u32, vertex: bool) -> Option<Result<(Builtin, Type), String>> {
+fn texture(name: &str, args: &[Type], version: u32, vertex: bool, ext: super::Ext) -> Option<Result<(Builtin, Type), String>> {
     use Builtin::*;
     let bad = || Some(Err(format!("no matching overload for built-in {name}")));
     let fv = |n: u8| Type::vector(Scalar::Float, n);
@@ -296,6 +296,9 @@ fn texture(name: &str, args: &[Type], version: u32, vertex: bool) -> Option<Resu
             "texture2DProjLod" if vertex => (SamplerDim::D2, true, true),
             "textureCube" => (SamplerDim::Cube, false, false),
             "textureCubeLod" if vertex => (SamplerDim::Cube, false, true),
+            "texture2DLodEXT" if !vertex && ext.texture_lod => (SamplerDim::D2, false, true),
+            "texture2DProjLodEXT" if !vertex && ext.texture_lod => (SamplerDim::D2, true, true),
+            "textureCubeLodEXT" if !vertex && ext.texture_lod => (SamplerDim::Cube, false, true),
             _ => return None,
         };
         let Some((sdim, false, Scalar::Float)) = args.first().and_then(sampler_info) else { return bad() };
