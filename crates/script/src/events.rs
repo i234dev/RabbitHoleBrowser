@@ -1904,6 +1904,21 @@ fn run_listener_checkpoint(realm: &mut Realm) {
     realm.run_jobs();
 }
 
+/// A `<body>` / `<frameset>` event handler content attribute of a Window-
+/// reflecting handler changed: it replaces the window's handler set from
+/// script (the last one set wins).
+pub(crate) fn body_handler_attribute_changed(realm: &mut Realm, n: NodeRef, ty: &str) {
+    if n.doc != 0 || !matches!(ty, "load" | "unload" | "beforeunload" | "resize" | "scroll" | "hashchange" | "popstate" | "message" | "pageshow" | "pagehide" | "storage" | "online" | "offline" | "focus" | "blur" | "error" | "afterprint" | "beforeprint" | "languagechange" | "messageerror" | "rejectionhandled" | "unhandledrejection") {
+        return;
+    }
+    let is_body = with_doc(0, |doc| doc.body() == Some(n.node) && matches!(doc.tag(n.node), Some("body" | "frameset")));
+    if !is_body {
+        return;
+    }
+    let global = realm.global();
+    crate::host::set_hidden(realm, global, &format!("__on_{ty}"), Value::Undefined);
+}
+
 /// The `onX` handler of a target: IDL property, else compiled attribute.
 fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) -> Option<Value> {
     let hidden = format!("__on_{ty}");
@@ -1916,6 +1931,8 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
             return None; // explicitly set to null
         }
     }
+    // The window's onerror takes five arguments (OnErrorEventHandler).
+    let window_error = key == TargetKey::Window && ty == "error";
     // `<body onload=...>` & co. are the window's handlers (HTML: "Window-
     // reflecting body element event handler set").
     let key = match key {
@@ -1923,6 +1940,7 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
             if matches!(
                 ty,
                 "load" | "unload" | "beforeunload" | "resize" | "scroll" | "hashchange" | "popstate" | "message" | "pageshow" | "pagehide" | "storage" | "online" | "offline" | "focus" | "blur"
+                    | "error" | "afterprint" | "beforeprint" | "languagechange" | "messageerror" | "rejectionhandled" | "unhandledrejection"
             ) =>
         {
             let body = with_doc(0, |doc| doc.body())?;
@@ -1931,6 +1949,11 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         k => k,
     };
     let TargetKey::Node(n) = key else { return None };
+    // Documents without a browsing context (DOMParser, createHTMLDocument,
+    // ...) have scripting disabled: their handlers are never compiled.
+    if n.doc != 0 && crate::host::frame_id_of(n.doc).is_none() {
+        return None;
+    }
     let attr = format!("on{ty}");
     let body = with_doc(n.doc, |doc| doc.attr(n.node, &attr).map(|s| s.to_string()))?;
     let cached = state().borrow().inline_handlers.get(&(n, ty.to_string())).cloned();
@@ -1938,7 +1961,11 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         // Null: deactivated by document.open until the attribute changes.
         return (!c.is_null()).then_some(c);
     }
-    let src = format!("(function(event) {{\n{body}\n}})");
+    let src = if window_error {
+        format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
+    } else {
+        format!("(function(event) {{\n{body}\n}})")
+    };
     match realm.eval(&src, "inline-handler") {
         Ok(f) => {
             root_listener(realm, key, &f);
@@ -2532,7 +2559,12 @@ pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitt
     }
     let document = with_doc(form.doc, |doc| doc.is_connected(form.node).then(|| doc.weak_identity()));
     let Some(document) = document else { return };
-    let entries = if any_listener_on_path(realm, TargetKey::Node(form), "formdata")
+    // Files chosen by script (input.files = ...) are only known here: the
+    // script side builds the entry list for those forms too.
+    let chosen: Vec<NodeId> = state().borrow().file_input_values.keys().filter(|n| n.doc == form.doc).map(|n| n.node).collect();
+    let script_files = !chosen.is_empty() && with_doc(form.doc, |doc| doc.form_controls(form.node).any(|c| chosen.contains(&c)));
+    let entries = if script_files
+        || any_listener_on_path(realm, TargetKey::Node(form), "formdata")
         || crate::fetch::has_custom_form_entries(realm, form)
     {
         let Ok(entries) = crate::fetch::submission_entries(realm, form, submitter) else { return };

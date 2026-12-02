@@ -199,7 +199,7 @@ fn indexed_query(doc: &mut Document, root: NodeId, list: &[Selector], first_only
         let c = s.compounds.last()?;
         let candidates = if let Some(id) = &c.id {
             doc.attr_candidates("id", id)?
-        } else if let Some(a) = c.attrs.iter().find(|a| a.op == AttrOp::Equals && !a.case_insensitive) {
+        } else if let Some(a) = c.attrs.iter().find(|a| a.op == AttrOp::Equals && !a.case_insensitive && !a.html_case_insensitive) {
             doc.attr_candidates(&a.name, &a.value)?
         } else if let Some(class) = c.classes.first() {
             doc.class_candidates(class)?
@@ -891,13 +891,63 @@ fn connect_initial_blank_frame(realm: &mut Realm, frame: NodeId) {
 }
 
 /// Is `ty` a JavaScript MIME type essence (HTML "JavaScript MIME type")?
-pub(crate) fn is_js_mime(ty: &str) -> bool {
+pub fn is_js_mime(ty: &str) -> bool {
     matches!(
         ty,
         "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "application/x-ecmascript" | "application/x-javascript"
             | "text/javascript1.0" | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3" | "text/javascript1.4" | "text/javascript1.5"
             | "text/livescript" | "text/x-ecmascript" | "text/x-javascript"
     )
+}
+
+/// The kind of script a `<script>` element's `type` / `language`
+/// attributes select (HTML "prepare the script element", steps 7-10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScriptBlockType {
+    Classic,
+    Module,
+    ImportMap,
+    /// Any other type: the element is a data block and does not run.
+    Data,
+}
+
+/// Determine the script block's type from the raw `type` and `language`
+/// attribute values.
+pub fn script_block_type(ty: Option<&str>, lang: Option<&str>) -> ScriptBlockType {
+    // Like browsers, "module" and "importmap" must match the attribute's
+    // value exactly (ignoring case): `type="module "` is a data block.
+    if let Some(t) = ty {
+        if t.eq_ignore_ascii_case("module") {
+            return ScriptBlockType::Module;
+        }
+        if t.eq_ignore_ascii_case("importmap") {
+            return ScriptBlockType::ImportMap;
+        }
+    }
+    let owned;
+    let ty: &str = match (ty, lang) {
+        (Some(""), _) | (None, Some("")) | (None, None) => return ScriptBlockType::Classic,
+        // The type attribute's value with ASCII whitespace stripped; the
+        // language attribute's value is used as is.
+        (Some(t), _) => t.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')),
+        (None, Some(l)) => {
+            owned = format!("text/{l}");
+            &owned
+        }
+    };
+    if ty.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = ty.to_ascii_lowercase();
+        return script_block_type_lower(&lower);
+    }
+    script_block_type_lower(ty)
+}
+
+fn script_block_type_lower(ty: &str) -> ScriptBlockType {
+    if is_js_mime(ty) {
+        ScriptBlockType::Classic
+    } else {
+        ScriptBlockType::Data
+    }
 }
 
 /// Execute a `<script>` element (inline or external) now.
@@ -929,18 +979,22 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         return;
     }
     let (ty, src, inline, nomodule, check_svg_text) = with_doc(0, |doc| {
-        let ty = doc.attr(n.node, "type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
+        let ty = script_block_type(doc.attr(n.node, "type"), doc.attr(n.node, "language"));
         let src = doc.attr(n.node, "src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let svg = doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg);
         let inline = if svg { doc.child_text_content(n.node) } else { doc.text_content(n.node) };
         let check_svg_text = svg && !inline.is_empty() && !doc.matches_parsed_svg_script_text(n.node, &inline);
         (ty, src, inline, doc.attr(n.node, "nomodule").is_some(), check_svg_text)
     });
-    let is_module = ty == "module";
-    let is_js = ty.is_empty()
-        || is_module
-        || matches!(ty.as_str(), "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript");
-    if !is_js || nomodule {
+    let is_module = ty == ScriptBlockType::Module;
+    if !(is_module || ty == ScriptBlockType::Classic) || (nomodule && !is_module) {
+        return;
+    }
+    let external = src.is_some();
+    // A src attribute that is the empty string: an error event (queued).
+    if !external && with_doc(0, |doc| doc.attr(n.node, "src").is_some()) {
+        state().borrow_mut().pending_script_events.push((n, "error"));
+        schedule_script_events(realm);
         return;
     }
     let (source, url) = match src {
@@ -979,8 +1033,14 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             }
             let resp = with_env(|env| env.fetch(req));
             match resp {
-                Ok(r) if r.status < 400 && !(r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, sync, true)) => {
-                    (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string())
+                Ok(r) if r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, sync, true) => {
+                    state().borrow_mut().pending_script_events.push((n, "error"));
+                    schedule_script_events(realm);
+                    return;
+                }
+                Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), url.to_string()),
+                Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
+                    (crate::modules::module_script_text(&r).unwrap_or_default(), url.to_string())
                 }
                 _ => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
@@ -1017,17 +1077,32 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
         crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
     }
+    state().borrow_mut().modules.fetch_failed = false;
     let r = if is_module {
         crate::modules::during_module_script(|| realm.eval_module(&source, &url))
     } else {
         realm.eval(&source, &url)
     };
     state().borrow_mut().current_script = prev;
-    if let Err(e) = r {
-        report_error(realm, &e, &url);
+    let event = script_outcome(realm, r, is_module, &url);
+    // Only scripts from an external file fire load (any can fire error).
+    if external || event == "error" {
+        state().borrow_mut().pending_script_events.push((n, event));
+        schedule_script_events(realm);
     }
-    state().borrow_mut().pending_script_events.push((n, "load"));
-    schedule_script_events(realm);
+}
+
+/// Report a script's exception; a module graph that failed to fetch fires
+/// `error` at the element instead. The event to fire.
+fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str) -> &'static str {
+    let Err(e) = r else { return "load" };
+    if is_module && std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
+        let msg = realm.error_to_string(&e);
+        crate::host::log("error", &format!("{msg} ({url})"));
+        return "error";
+    }
+    report_error(realm, &e, url);
+    "load"
 }
 
 /// `document.currentScript` while `n` runs: the element, unless it is a
@@ -1069,8 +1144,12 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 && crate::csp::blocks_script_element(realm, n, &resp.url, false, true)
         };
         match r {
-            Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) => {
-                let source = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
+            Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) && (!is_module || crate::modules::module_script_text(&resp).is_some()) => {
+                let source = if is_module {
+                    crate::modules::module_script_text(&resp).unwrap_or_default()
+                } else {
+                    rabbithole_net::decode_text(&resp.body, resp.charset.as_deref())
+                };
                 if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
                     crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
                 }
@@ -1083,6 +1162,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 }
                 // A task of its own; large bundles get time to compile.
                 realm.begin_task_with(crate::script_budget(source.len()));
+                state().borrow_mut().modules.fetch_failed = false;
                 let r = if is_module {
                     crate::modules::during_module_script(|| realm.eval_module(&source, &url))
                 } else {
@@ -1092,10 +1172,8 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
                 state().borrow_mut().current_script = prev;
-                if let Err(e) = r {
-                    report_error(realm, &e, &url);
-                }
-                state().borrow_mut().pending_script_events.push((n, "load"));
+                let event = script_outcome(realm, r, is_module, &url);
+                state().borrow_mut().pending_script_events.push((n, event));
             }
             _ => state().borrow_mut().pending_script_events.push((n, "error")),
         }

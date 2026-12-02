@@ -40,28 +40,78 @@
       if (h.length !== 6 && h.length !== 8) return null;
       return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
     }
-    if ((m = /^rgba?\(([^)]*)\)$/.exec(s))) {
-      const p = m[1].split(/[\s,/]+/).filter(Boolean);
-      if (p.length < 3) return null;
-      const ch = (v) => (v.endsWith('%') ? parseFloat(v) * 2.55 : parseFloat(v));
-      const a = p[3] === undefined ? 1 : p[3].endsWith('%') ? parseFloat(p[3]) / 100 : parseFloat(p[3]);
-      return [ch(p[0]), ch(p[1]), ch(p[2]), a].map((v, i) => (i < 3 ? Math.max(0, Math.min(255, Math.round(v))) : Math.max(0, Math.min(1, v))));
+    // The common legacy form `rgb(r, g, b)` / `rgba(r, g, b, a)` with
+    // integer channels and a plain decimal alpha, parsed here (charts set
+    // many distinct ones); everything else goes to the CSS parser.
+    if (s.charCodeAt(0) === 114) { const f = legacyRgb(s); if (f) return f; }
+    // Every other CSS color (functions, named, Color 4/5), gamut mapped.
+    const r = N.canvasColor(s, !!noContext);
+    if (!r) return null;
+    const c = r.slice(0, 4);
+    // Non-legacy colors (color-mix(), relative colors, color(), lab(), ...)
+    // serialize as color(srgb r g b [/ a]).
+    if (r[4] === false) {
+      const num = (x) => String(+x.toFixed(6));
+      Object.defineProperty(c, 'css', { value: `color(srgb ${num(r[5])} ${num(r[6])} ${num(r[7])}${c[3] < 1 ? ' / ' + num(c[3]) : ''})` });
     }
-    if ((m = /^hsla?\(([^)]*)\)$/.exec(s))) {
-      const p = m[1].split(/[\s,/]+/).filter(Boolean);
-      const h = (((parseFloat(p[0]) % 360) + 360) % 360) / 360, sat = parseFloat(p[1]) / 100, l = parseFloat(p[2]) / 100;
-      const a = p[3] === undefined ? 1 : p[3].endsWith('%') ? parseFloat(p[3]) / 100 : parseFloat(p[3]);
-      const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat, pp = 2 * l - q;
-      const hue = (t) => { t = (t + 1) % 1; return t < 1 / 6 ? pp + (q - pp) * 6 * t : t < 1 / 2 ? q : t < 2 / 3 ? pp + (q - pp) * (2 / 3 - t) * 6 : pp; };
-      const out = [hue(h + 1 / 3), hue(h), hue(h - 1 / 3)].map((v) => Math.round(v * 255)).concat([a]);
-      if (out.every((v) => v === v)) return out;
+    return c;
+  }
+  // `rgb(` / `rgba(` with comma-separated unsigned integers and an optional
+  // unsigned decimal alpha (no exponents, signs or percentages), else null.
+  function legacyRgb(s) {
+    const open = s.startsWith('rgba(') ? 5 : s.startsWith('rgb(') ? 4 : 0;
+    if (!open || s.charCodeAt(s.length - 1) !== 41) return null;
+    const out = [0, 0, 0, 1];
+    let k = 0, i = open;
+    const end = s.length - 1;
+    while (true) {
+      while (i < end && s.charCodeAt(i) === 32) i++;
+      const start = i;
+      let v = 0, digits = 0, dot = false, fracDigits = 0;
+      for (; i < end; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 48 && c <= 57) { if (dot) fracDigits++; else v = v * 10 + (c - 48); digits++; }
+        else if (c === 46 && !dot && k === 3) dot = true;
+        else break;
+      }
+      if (!digits || (dot && !fracDigits)) return null;
+      out[k] = k < 3 ? Math.min(255, v) : Math.min(1, dot ? parseFloat(s.slice(start, i)) : v);
+      k++;
+      while (i < end && s.charCodeAt(i) === 32) i++;
+      if (i === end) break;
+      if (s.charCodeAt(i) !== 44 || k === 4) return null;
+      i++;
     }
-    // Every other CSS color (named, Color 4/5 functions), gamut mapped.
-    return N.canvasColor(s, !!noContext);
+    return k === 3 || k === 4 ? out : null;
   }
   // Parsed colors by source text: [serialization, rgba] or null. Pages
   // set the same few colors over and over.
   const colorCache = new Map();
+  // A color for a 2D context: `currentcolor` is the canvas element's
+  // computed color when it has one (black otherwise).
+  // (Without a regular expression or a lower-cased copy per color set.)
+  function isCurrentColor(text) {
+    if (text.length < 12 || text.length > 64 || text.indexOf('(') >= 0) return false;
+    return text.trim().toLowerCase() === 'currentcolor';
+  }
+  function contextColor(ctx, v) {
+    const el = ctx[S].el;
+    let e, text = String(v);
+    if (el && isCurrentColor(text)) {
+      let c = null;
+      try { if (el.isConnected && g.getComputedStyle) c = g.getComputedStyle(el).color; } catch (e2) {}
+      text = c || 'black';
+      e = parseColorCached(text, false);
+    } else e = parseColorCached(v, !el);
+    // Painted in the canvas's color space (the serialization stays sRGB).
+    const space = surfaceSpace(ctx[S].surface);
+    if (e && space !== 'srgb') {
+      const wide = N.canvasColor(text, !el, space);
+      const rgb = wide ? wide.slice(0, 3) : convertRgb8(e[1], 'srgb', space);
+      e = [e[0], Object.freeze(rgb.concat([e[1][3]]))];
+    }
+    return e;
+  }
   function parseColorCached(v, noContext) {
     const s = String(v);
     const key = noContext ? '\u0001' + s : s;
@@ -75,6 +125,7 @@
     return e;
   }
   function serializeColor(c) {
+    if (c.css) return c.css;
     const hex = (v) => v.toString(16).padStart(2, '0');
     return c[3] === 1 ? `#${hex(c[0])}${hex(c[1])}${hex(c[2])}` : `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${+c[3].toFixed(3)})`;
   }
@@ -86,9 +137,10 @@
     constructor() { ILLEGAL(); }
     addColorStop(offset, color) {
       offset = +offset;
+      if (!Number.isFinite(offset)) throw new TypeError("Failed to execute 'addColorStop' on 'CanvasGradient': The provided double value is non-finite.");
       if (!(offset >= 0 && offset <= 1)) throw domError(`Failed to execute 'addColorStop' on 'CanvasGradient': The provided value (${offset}) is outside the range (0.0, 1.0).`, 'IndexSizeError');
-      const c = parseColor(color, this[S].noContext);
-      if (!c) throw new SyntaxError(`Failed to execute 'addColorStop' on 'CanvasGradient': The value provided ('${color}') could not be parsed as a color.`);
+      const e = parseColorCached(color, this[S].noContext), c = e && e[1];
+      if (!c) throw domError(`Failed to execute 'addColorStop' on 'CanvasGradient': The value provided ('${color}') could not be parsed as a color.`, 'SyntaxError');
       const stops = this[S].stops;
       let i = stops.length;
       while (i > 0 && stops[i - 1][0] > offset) i--;
@@ -105,6 +157,9 @@
   function paintOf(style, solid) {
     if (style instanceof CanvasGradient) {
       const st = style[S];
+      // Degenerate gradients (a linear one whose points coincide, a radial
+      // one with equal circles) paint nothing.
+      if ((st.type === 'linear' && st.x0 === st.x1 && st.y0 === st.y1) || (st.type === 'radial' && st.x0 === st.x1 && st.y0 === st.y1 && st.r0 === st.r1)) return { kind: 'solid', color: F64([0, 0, 0, 0]) };
       const stops = F64(st.stops.flatMap(([o, c]) => [o, c[0], c[1], c[2], c[3]]));
       return Object.assign({}, st, { kind: st.type, stops });
     }
@@ -122,7 +177,8 @@
   const IDENT = [1, 0, 0, 1, 0, 0];
   function newPathState(map) { return { ops: [], map: map || null, last: null, start: null }; }
   function mapPt(st, x, y) { const m = st.map ? st.map() : IDENT; return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
-  const ok = (...v) => v.every(Number.isFinite);
+  // (No rest array or callback per call.)
+  function ok() { for (let i = 0; i < arguments.length; i++) if (!Number.isFinite(arguments[i])) return false; return true; }
   // Fixed-arity forms for the hot operations (no rest array per call).
   const fin = Number.isFinite;
   const ok2 = (a, b) => fin(a) && fin(b);
@@ -135,7 +191,7 @@
     bezierCurveTo(st, a, b, c, d, x, y) { if (!ok6(a, b, c, d, x, y)) return; if (!st.last) P.moveTo(st, a, b); const c1 = mapPt(st, a, b), c2 = mapPt(st, c, d), p = mapPt(st, x, y); st.ops.push(3, c1[0], c1[1], c2[0], c2[1], p[0], p[1]); st.last = [x, y]; },
     closePath(st) { if (!st.last) return; st.ops.push(4); st.last = st.start; },
     ellipse(st, x, y, rx, ry, rot, a0, a1, ccw = false) {
-      if (!ok(x, y, rx, ry, rot, a0, a1)) return;
+      if (!(ok4(x, y, rx, ry) && fin(rot) && fin(a0) && fin(a1))) return;
       if (rx < 0 || ry < 0) throw domError(`The ${rx < 0 ? 'major' : 'minor'}-axis radius provided (${rx < 0 ? rx : ry}) is negative.`, 'IndexSizeError');
       const TAU = Math.PI * 2;
       let sweep = a1 - a0;
@@ -155,7 +211,12 @@
         P.bezierCurveTo(st, ps[0] + k * ds[0], ps[1] + k * ds[1], pe[0] - k * de[0], pe[1] - k * de[1], pe[0], pe[1]);
       }
     },
-    arc(st, x, y, r, a0, a1, ccw = false) { if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError'); P.ellipse(st, x, y, r, r, 0, a0, a1, ccw); },
+    arc(st, x, y, r, a0, a1, ccw = false) {
+      // Non-finite arguments are ignored before the radius is checked.
+      if (!(fin(+x) && fin(+y) && fin(+r) && fin(+a0) && fin(+a1))) return;
+      if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError');
+      P.ellipse(st, x, y, r, r, 0, a0, a1, ccw);
+    },
     arcTo(st, x1, y1, x2, y2, r) {
       if (!ok(x1, y1, x2, y2, r)) return;
       if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError');
@@ -175,19 +236,54 @@
       P.ellipse(st, c[0], c[1], r, r, 0, Math.atan2(t1[1] - c[1], t1[0] - c[0]), Math.atan2(t2[1] - c[1], t2[0] - c[0]), cross > 0);
     },
     rect(st, x, y, w, h) { if (!ok4(x, y, w, h)) return; P.moveTo(st, x, y); P.lineTo(st, x + w, y); P.lineTo(st, x + w, y + h); P.lineTo(st, x, y + h); P.closePath(st); },
+    // HTML "roundRect(x, y, w, h, radii)": radii are numbers or
+    // DOMPointInit (elliptical corners); negative sizes mirror the corners.
     roundRect(st, x, y, w, h, radii = 0) {
-      const list = Array.isArray(radii) ? radii : [radii];
+      if (!ok4(x, y, w, h)) return;
+      x = +x; y = +y; w = +w; h = +h;
+      const list = (radii !== null && typeof radii === 'object' && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
       if (list.length < 1 || list.length > 4) throw new RangeError(`Failed to execute 'roundRect': ${list.length} radii provided. Between one and four radii are necessary.`);
-      const r = list.map((v) => (typeof v === 'object' ? Math.max(v.x || 0, v.y || 0) : +v));
-      if (r.some((v) => v < 0)) throw new RangeError("Failed to execute 'roundRect': Radius value is negative.");
-      let [tl, tr, br, bl] = r.length === 1 ? [r[0], r[0], r[0], r[0]] : r.length === 2 ? [r[0], r[1], r[0], r[1]] : r.length === 3 ? [r[0], r[1], r[2], r[1]] : r;
-      const f = Math.min(1, Math.abs(w) / (tl + tr || Infinity), Math.abs(w) / (bl + br || Infinity), Math.abs(h) / (tl + bl || Infinity), Math.abs(h) / (tr + br || Infinity));
-      tl *= f; tr *= f; br *= f; bl *= f;
-      P.moveTo(st, x + tl, y);
-      P.lineTo(st, x + w - tr, y); if (tr) P.ellipse(st, x + w - tr, y + tr, tr, tr, 0, -Math.PI / 2, 0);
-      P.lineTo(st, x + w, y + h - br); if (br) P.ellipse(st, x + w - br, y + h - br, br, br, 0, 0, Math.PI / 2);
-      P.lineTo(st, x + bl, y + h); if (bl) P.ellipse(st, x + bl, y + h - bl, bl, bl, 0, Math.PI / 2, Math.PI);
-      P.lineTo(st, x, y + tl); if (tl) P.ellipse(st, x + tl, y + tl, tl, tl, 0, Math.PI, Math.PI * 1.5);
+      const norm = [];
+      let skip = false;
+      for (const v of list) {
+        if (v !== null && typeof v === 'object') {
+          const rx = v.x === undefined ? 0 : +v.x, ry = v.y === undefined ? 0 : +v.y;
+          if (!Number.isFinite(rx) || !Number.isFinite(ry)) { skip = true; continue; }
+          if (rx < 0 || ry < 0) throw new RangeError(`Failed to execute 'roundRect': X and Y radii must be positive.`);
+          norm.push([rx, ry]);
+        } else {
+          const r = +v;
+          if (!Number.isFinite(r)) { skip = true; continue; }
+          if (r < 0) throw new RangeError("Failed to execute 'roundRect': Radius value is negative.");
+          norm.push([r, r]);
+        }
+      }
+      if (skip) return;
+      const n = norm.length;
+      let [ul, ur, lr, ll] = n === 1 ? [norm[0], norm[0], norm[0], norm[0]] : n === 2 ? [norm[0], norm[1], norm[0], norm[1]] : n === 3 ? [norm[0], norm[1], norm[2], norm[1]] : norm;
+      if (w < 0) { [ul, ur] = [ur, ul]; [ll, lr] = [lr, ll]; }
+      if (h < 0) { [ul, ll] = [ll, ul]; [ur, lr] = [lr, ur]; }
+      const top = ul[0] + ur[0], right = ur[1] + lr[1], bottom = lr[0] + ll[0], left = ul[1] + ll[1];
+      const fit = (len, sum) => (sum > 0 ? Math.abs(len) / sum : Infinity);
+      const f = Math.min(1, fit(w, top), fit(h, right), fit(w, bottom), fit(h, left));
+      [ul, ur, lr, ll] = [ul, ur, lr, ll].map((r) => [r[0] * f, r[1] * f]);
+      const sx = w < 0 ? -1 : 1, sy = h < 0 ? -1 : 1;
+      const corner = (cx, cy, r, fromX, fromY, toX, toY) => {
+        if (r[0] > 0 && r[1] > 0) {
+          const a0 = Math.atan2((fromY - cy) / r[1], (fromX - cx) / r[0]);
+          const a1 = Math.atan2((toY - cy) / r[1], (toX - cx) / r[0]);
+          P.ellipse(st, cx, cy, r[0], r[1], 0, a0, a1, sx * sy < 0);
+        } else P.lineTo(st, toX, toY);
+      };
+      P.moveTo(st, x + sx * ul[0], y);
+      P.lineTo(st, x + w - sx * ur[0], y);
+      corner(x + w - sx * ur[0], y + sy * ur[1], ur, x + w - sx * ur[0], y, x + w, y + sy * ur[1]);
+      P.lineTo(st, x + w, y + h - sy * lr[1]);
+      corner(x + w - sx * lr[0], y + h - sy * lr[1], lr, x + w, y + h - sy * lr[1], x + w - sx * lr[0], y + h);
+      P.lineTo(st, x + sx * ll[0], y + h);
+      corner(x + sx * ll[0], y + h - sy * ll[1], ll, x + sx * ll[0], y + h, x, y + h - sy * ll[1]);
+      P.lineTo(st, x, y + sy * ul[1]);
+      corner(x + sx * ul[0], y + sy * ul[1], ul, x, y + sy * ul[1], x + sx * ul[0], y);
       P.closePath(st);
       P.moveTo(st, x, y);
     },
@@ -350,12 +446,59 @@
   });
   hidden(N, 'measureText', (text, font) => N.canvasMeasureText(String(text), String(font)));
 
+  // -------------------------------------------------------- color spaces
+  // PredefinedColorSpace: 8-bit canvas and ImageData pixels are encoded in
+  // one of these spaces and converted (through linear-light sRGB) when
+  // they move between spaces.
+  const COLOR_SPACES = ['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'];
+  function colorSpaceOf(settings, fallback, what) {
+    const v = settings && settings.colorSpace;
+    if (v === undefined) return fallback;
+    const cs = String(v);
+    if (!COLOR_SPACES.includes(cs)) throw new TypeError(`Failed to read the 'colorSpace' property from '${what}': The provided value '${cs}' is not a valid enum value of type PredefinedColorSpace.`);
+    return cs;
+  }
+  const srgbDecode = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  const srgbEncode = (c) => (c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
+  const P3_TO_SRGB = [1.2249401, -0.2249404, 0, -0.0420569, 1.0420571, 0, -0.0196376, -0.0786361, 1.0982735];
+  const SRGB_TO_P3 = [0.8224621, 0.177538, 0, 0.0331941, 0.9668058, 0, 0.0170827, 0.0723974, 0.9105199];
+  const mul3 = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
+  // Linear-light sRGB of an encoded [0, 1] triple, and back.
+  function toLinearSrgb(space, v) {
+    const lin = space === 'srgb' || space === 'display-p3' ? v.map(srgbDecode) : v;
+    return space === 'display-p3' || space === 'display-p3-linear' ? mul3(P3_TO_SRGB, lin) : lin;
+  }
+  function fromLinearSrgb(space, lin) {
+    const v = space === 'display-p3' || space === 'display-p3-linear' ? mul3(SRGB_TO_P3, lin) : lin;
+    return space === 'srgb' || space === 'display-p3' ? v.map((c) => srgbEncode(Math.max(0, c))) : v;
+  }
+  // An 8-bit RGB triple converted between spaces (clamped).
+  function convertRgb8(rgb, from, to) {
+    const out = fromLinearSrgb(to, toLinearSrgb(from, [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255]));
+    return out.map((c) => Math.max(0, Math.min(255, Math.round(c * 255))));
+  }
+  // RGBA pixels converted between spaces (alpha unchanged); a new array.
+  function convertPixels(data, from, to) {
+    if (from === to || !data.length) return data;
+    const out = new Uint8ClampedArray(data.length);
+    const memo = new Map();
+    for (let i = 0; i < data.length; i += 4) {
+      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+      let c = memo.get(key);
+      if (!c) { c = convertRgb8([data[i], data[i + 1], data[i + 2]], from, to); memo.set(key, c); }
+      out[i] = c[0]; out[i + 1] = c[1]; out[i + 2] = c[2]; out[i + 3] = data[i + 3];
+    }
+    return out;
+  }
+  const surfaceSpace = (sf) => (sf && sf.colorSpace) || 'srgb';
+
   // ------------------------------------------------------------- ImageData
   class ImageData {
     constructor(a, b, c, d) {
       let data, w, h, settings;
       if (a instanceof Uint8ClampedArray) {
         data = a; w = b >>> 0;
+        if (!data.length || data.length % 4) throw domError("Failed to construct 'ImageData': The input data length is zero or not a multiple of 4.", 'InvalidStateError');
         if (!w || data.length % (4 * w)) throw domError("Failed to construct 'ImageData': The input data length is not a multiple of (4 * width).", 'IndexSizeError');
         h = c === undefined ? data.length / 4 / w : c >>> 0;
         if (data.length !== w * h * 4) throw domError("Failed to construct 'ImageData': The input data length is not equal to (4 * width * height).", 'IndexSizeError');
@@ -366,7 +509,7 @@
         data = new Uint8ClampedArray(w * h * 4);
       }
       const o = Object.create(new.target ? new.target.prototype : ImageData.prototype);
-      hidden(o, S, { data, width: w, height: h, colorSpace: (settings && settings.colorSpace) || 'srgb', pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
+      hidden(o, S, { data, width: w, height: h, colorSpace: colorSpaceOf(settings, 'srgb', 'ImageDataSettings'), pixelFormat: (settings && settings.pixelFormat) || 'rgba-unorm8' });
       return o;
     }
     get width() { return this[S].width; }
@@ -410,7 +553,7 @@
   function flushCanvases() {
     flushQueued = false;
     for (const s of pendingFlush) if (s.owner.isConnected) {
-      N.canvasPresent(s.id, s.owner);
+      N.canvasPresent(s.id, s.owner, s.colorSpace);
       if (s.mode === 'webgl') N.webglSurfacePresented(s);
     }
     pendingFlush.clear();
@@ -516,24 +659,34 @@
       N.canvasClear(sf.id, F64(p.ops), { clip: this[S].state.clip });
       markDirty(sf);
     }
-    createImageData(a, b, settings) { return a instanceof ImageData ? new ImageData(a.width, a.height) : new ImageData(Math.abs(a >> 0), Math.abs(b >> 0), settings); }
+    createImageData(a, b, settings) {
+      if (a instanceof ImageData) return new ImageData(a.width, a.height, { colorSpace: a.colorSpace });
+      // ([EnforceRange] long sw, sh; an ImageData otherwise.)
+      if (b === undefined) throw new TypeError("Failed to execute 'createImageData': parameter 1 is not of type 'ImageData'.");
+      if (!Number.isFinite(+a) || !Number.isFinite(+b)) throw new TypeError("Failed to execute 'createImageData': Value is not of type 'long'.");
+      return new ImageData(Math.abs(a >> 0), Math.abs(b >> 0), { colorSpace: colorSpaceOf(settings, surfaceSpace(surf(this)), 'ImageDataSettings') });
+    }
     getImageData(sx, sy, sw, sh, settings) {
+      if (!ok4(+sx, +sy, +sw, +sh)) throw new TypeError("Failed to execute 'getImageData': Value is not of type 'long'.");
       sx = sx | 0; sy = sy | 0; sw = sw | 0; sh = sh | 0;
       if (!sw || !sh) throw domError(`Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${!sw ? 'width' : 'height'} is 0.`, 'IndexSizeError');
+      checkReadable(surf(this), 'getImageData');
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
-      return new ImageData(new Uint8ClampedArray(N.canvasGetImageData(surf(this).id, sx, sy, sw, sh)), sw, sh, settings);
+      const sf = surf(this), space = colorSpaceOf(settings, surfaceSpace(sf), 'ImageDataSettings');
+      const raw = new Uint8ClampedArray(N.canvasGetImageData(sf.id, sx, sy, sw, sh));
+      return new ImageData(convertPixels(raw, surfaceSpace(sf), space), sw, sh, { colorSpace: space });
     }
     putImageData(img, dx, dy, dirtyX = 0, dirtyY = 0, dirtyW = img.width, dirtyH = img.height) {
       if (!(img instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
       if (dirtyW < 0) { dirtyX += dirtyW; dirtyW = -dirtyW; }
       if (dirtyH < 0) { dirtyY += dirtyH; dirtyH = -dirtyH; }
       const sf = surf(this);
-      N.canvasPutImageData(sf.id, img.data, img.width, img.height, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyW | 0, dirtyH | 0);
+      N.canvasPutImageData(sf.id, convertPixels(img.data, img.colorSpace, surfaceSpace(sf)), img.width, img.height, dx | 0, dy | 0, dirtyX | 0, dirtyY | 0, dirtyW | 0, dirtyH | 0);
       markDirty(sf);
     }
     drawImage(image, ...a) {
-      const src = sourcePixels(image);
+      const src = sourcePixels(image, true);
       if (!src) return;
       let sx = 0, sy = 0, sw = src.width, sh = src.height, dx, dy, dw, dh;
       if (a.length === 2) { [dx, dy] = a; dw = sw; dh = sh; }
@@ -545,30 +698,48 @@
       if (dw < 0) { dx += dw; dw = -dw; }
       if (dh < 0) { dy += dh; dh = -dh; }
       if (!sw || !sh || !dw || !dh || !ok(sx, sy, sw, sh, dx, dy, dw, dh)) return;
+      // The source rectangle is clipped to the image, and the destination
+      // rectangle with it in proportion.
+      const fx = dw / sw, fy = dh / sh;
+      if (sx < 0) { dx -= sx * fx; dw += sx * fx; sw += sx; sx = 0; }
+      if (sy < 0) { dy -= sy * fy; dh += sy * fy; sh += sy; sy = 0; }
+      if (sx + sw > src.width) { const over = sx + sw - src.width; sw -= over; dw -= over * fx; }
+      if (sy + sh > src.height) { const over = sy + sh - src.height; sh -= over; dh -= over * fy; }
+      if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return;
       const st = this[S].state, sf = surf(this);
-      N.canvasDrawImage(sf.id, src.data, src.width, src.height, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
+      if (!sourceOriginClean(image)) sf.originClean = false;
+      const srcData = convertPixels(src.data, sourceSpace(image), surfaceSpace(sf));
+      N.canvasDrawImage(sf.id, srcData, src.width, src.height, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
       markDirty(sf);
     }
     createLinearGradient(x0, y0, x1, y1) { if (!ok(x0, y0, x1, y1)) throw new TypeError("Failed to execute 'createLinearGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1, stops: [], noContext: !this[S].el }); return gr; }
-    createRadialGradient(x0, y0, r0, x1, y1, r1) { if (r0 < 0 || r1 < 0) throw domError(`The ${r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError'); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'radial', x0: +x0, y0: +y0, r0: +r0, x1: +x1, y1: +y1, r1: +r1, stops: [], noContext: !this[S].el }); return gr; }
-    createConicGradient(angle, x, y) { const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'conic', angle: +angle, x0: +x, y0: +y, stops: [], noContext: !this[S].el }); return gr; }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) { if (!ok6(+x0, +y0, +r0, +x1, +y1, +r1)) throw new TypeError("Failed to execute 'createRadialGradient': The provided double value is non-finite."); if (r0 < 0 || r1 < 0) throw domError(`The ${r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError'); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'radial', x0: +x0, y0: +y0, r0: +r0, x1: +x1, y1: +y1, r1: +r1, stops: [], noContext: !this[S].el }); return gr; }
+    createConicGradient(angle, x, y) { if (!(fin(+angle) && fin(+x) && fin(+y))) throw new TypeError("Failed to execute 'createConicGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'conic', angle: +angle, x0: +x, y0: +y, stops: [], noContext: !this[S].el }); return gr; }
     createPattern(image, repetition) {
-      const src = sourcePixels(image);
+      // A canvas with no pixels cannot be a pattern source.
+      if ((isA(image, HTMLCanvasElement) || image instanceof OffscreenCanvas) && (!image.width || !image.height)) throw domError("Failed to execute 'createPattern': The image argument is a canvas element with a width or height of 0.", 'InvalidStateError');
+      const src = sourcePixels(image, true);
       if (!src) return null;
       repetition = repetition === null || repetition === '' ? 'repeat' : String(repetition);
       if (!['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].includes(repetition)) throw new SyntaxError(`Failed to execute 'createPattern': The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
       const p = Object.create(CanvasPattern.prototype);
-      hidden(p, S, { src: { width: src.width, height: src.height, data: new Uint8ClampedArray(src.data) }, repetition, matrix: null });
+      const data = convertPixels(src.data, sourceSpace(image), surfaceSpace(surf(this)));
+      hidden(p, S, { src: { width: src.width, height: src.height, data: data === src.data ? new Uint8ClampedArray(src.data) : data }, repetition, matrix: null, originClean: sourceOriginClean(image) });
       return p;
     }
     fillText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, false); }
     strokeText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, true); }
     measureText(text) {
-      const r = N.canvasMeasureText(String(text), this[S].state.font);
+      const sp = spacingPx(this[S].state);
+      resolveDirection(this);
+      const r = N.canvasMeasureText(String(text), this[S].state.font, sp[0], sp[1]);
       const tm = Object.create(TextMetrics.prototype);
       const align = alignOffset(this[S].state, r.width);
       const base = baselineOffset(this[S].state.textBaseline, r);
-      hidden(tm, S, { width: r.width, actualBoundingBoxLeft: align, actualBoundingBoxRight: r.width - align, fontBoundingBoxAscent: r.fontAscent - base, fontBoundingBoxDescent: r.fontDescent + base, actualBoundingBoxAscent: r.ascent - base, actualBoundingBoxDescent: r.descent + base, emHeightAscent: r.fontAscent - base, emHeightDescent: r.fontDescent + base, hangingBaseline: r.fontAscent * 0.8 - base, alphabeticBaseline: -base, ideographicBaseline: -r.fontDescent - base });
+      // The em square split in the font's ascent : descent proportion.
+      const asc = r.fontAscent, desc = r.fontDescent, em = r.size || (asc + desc);
+      const emAscent = asc + desc > 0 ? em * asc / (asc + desc) : em;
+      hidden(tm, S, { width: r.width, actualBoundingBoxLeft: align - r.inkLeft, actualBoundingBoxRight: r.inkRight - align, fontBoundingBoxAscent: asc - base, fontBoundingBoxDescent: desc + base, actualBoundingBoxAscent: r.ascent - base, actualBoundingBoxDescent: r.descent + base, emHeightAscent: emAscent - base, emHeightDescent: em - emAscent + base, hangingBaseline: asc * 0.8 - base, alphabeticBaseline: -base, ideographicBaseline: -desc - base });
       return tm;
     }
     setLineDash(segments) { const s = Array.from(segments).map(Number); if (s.some((v) => !(v >= 0) || !isFinite(v))) return; this[S].state.lineDash = s.length % 2 ? s.concat(s) : s; }
@@ -586,7 +757,7 @@
   }
   // Horizontal offset of the text start from x for textAlign.
   function alignOffset(st, width) {
-    const rtl = st.direction === 'rtl';
+    const rtl = st.direction === 'rtl' || (st.direction === 'inherit' && st.inheritedRtl === true);
     switch (st.textAlign) {
       case 'center': return width / 2;
       case 'right': return width;
@@ -605,11 +776,61 @@
       default: return 0;
     }
   }
+  // letterSpacing / wordSpacing: a CSS <length> serialized in lower case;
+  // in px, font-relative units against the current font size.
+  const SPACING = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|ex|rex|ch|rch|ic|ric|cap|rcap|lh|rlh|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax)\s*$/i;
+  function parseSpacing(v) {
+    const m = SPACING.exec(String(v));
+    if (!m || !Number.isFinite(+m[1])) return null;
+    return String(+m[1]) + m[2].toLowerCase();
+  }
+  const NO_SPACING = [0, 0];
+  const FONT_PX = /(\d*\.?\d+(?:e[+-]?\d+)?)px/;
+  function spacingPx(st) {
+    if (st.letterSpacing === '0px' && st.wordSpacing === '0px') return NO_SPACING;
+    const size = parseFloat(FONT_PX.exec(st.font)?.[1] || '10');
+    const px = (v) => {
+      const m = SPACING.exec(v);
+      if (!m) return 0;
+      const n = +m[1];
+      switch (m[2].toLowerCase()) {
+        case 'px': return n;
+        case 'em': case 'lh': case 'ic': return n * size;
+        case 'rem': case 'rlh': case 'ric': return n * 10;
+        case 'ex': case 'ch': case 'cap': return n * size / 2;
+        case 'rex': case 'rch': case 'rcap': return n * 5;
+        case 'cm': return n * 96 / 2.54;
+        case 'mm': return n * 96 / 25.4;
+        case 'q': return n * 96 / 101.6;
+        case 'in': return n * 96;
+        case 'pt': return n * 96 / 72;
+        case 'pc': return n * 16;
+        default: return 0;
+      }
+    };
+    return [px(st.letterSpacing), px(st.wordSpacing)];
+  }
+  // direction "inherit": the canvas element's directionality (from the
+  // nearest dir attribute; a cheap walk, unlike a style computation per
+  // text call).
+  function resolveDirection(ctx) {
+    const st = ctx[S].state;
+    st.inheritedRtl = false;
+    if (st.direction !== 'inherit' || !ctx[S].el) return;
+    st.inheritedRtl = N.canvasInheritedRtl(ctx[S].canvas);
+  }
+  // (Built once: a literal in the function makes a new RegExp per call.)
+  const TEXT_SPACE = /[\t\n\f\r]/, TEXT_SPACE_ALL = /[\t\n\f\r]/g;
   function drawText(ctx, text, x, y, maxWidth, stroke) {
-    text = String(text).replace(/[\t\n\f\r]/g, ' ');
+    text = String(text);
+    if (TEXT_SPACE.test(text)) text = text.replace(TEXT_SPACE_ALL, ' ');
     if (!ok(x, y)) return;
+    // A maxWidth of zero, a negative one or NaN draws nothing.
+    if (maxWidth !== undefined && !(+maxWidth > 0)) return;
     const st = ctx[S].state, sf = surf(ctx);
-    const r = N.canvasMeasureText(text, st.font);
+    resolveDirection(ctx);
+    const sp = spacingPx(st);
+    const r = N.canvasMeasureText(text, st.font, sp[0], sp[1]);
     let m = st.m;
     if (maxWidth !== undefined && r.width > maxWidth && maxWidth > 0) {
       // Condense horizontally to fit.
@@ -618,11 +839,13 @@
     }
     const tx = x - alignOffset(st, r.width), ty = y + baselineOffset(st.textBaseline, r);
     const paint = stroke ? paintOf(st.strokeStyle, st.stroke) : paintOf(st.fillStyle, st.fill);
-    N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0);
+    N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1]);
     markDirty(sf);
   }
+  // Serialized fonts by source text; false: the size is relative.
+  const fontCache = new Map();
   const STYLE_PROPS = ['globalAlpha', 'globalCompositeOperation', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset', 'font', 'textAlign', 'textBaseline', 'direction', 'letterSpacing', 'wordSpacing', 'fontKerning', 'fontStretch', 'fontVariantCaps', 'textRendering', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'filter', 'imageSmoothingEnabled', 'imageSmoothingQuality', 'lang'];
-  const ENUMS = { lineCap: ['butt', 'round', 'square'], lineJoin: ['round', 'bevel', 'miter'], textAlign: ['start', 'end', 'left', 'right', 'center'], textBaseline: ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'], direction: ['ltr', 'rtl', 'inherit'], globalCompositeOperation: ['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'], imageSmoothingQuality: ['low', 'medium', 'high'], fontKerning: ['auto', 'normal', 'none'], fontStretch: ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'], fontVariantCaps: ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'], textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'] };
+  const ENUMS = { lineCap: ['butt', 'round', 'square'], lineJoin: ['round', 'bevel', 'miter'], textAlign: ['start', 'end', 'left', 'right', 'center'], textBaseline: ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'], direction: ['ltr', 'rtl', 'inherit'], globalCompositeOperation: ['clear', 'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'], imageSmoothingQuality: ['low', 'medium', 'high'], fontKerning: ['auto', 'normal', 'none'], fontStretch: ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'], fontVariantCaps: ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'], textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'] };
   for (const k of STYLE_PROPS) {
     Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
       get() { return this[S].state[k]; },
@@ -634,8 +857,29 @@
         if (k === 'shadowBlur') { v = +v; if (v >= 0 && isFinite(v)) st[k] = v; return; }
         if (k === 'lineDashOffset' || k === 'shadowOffsetX' || k === 'shadowOffsetY') { v = +v; if (isFinite(v)) st[k] = v; return; }
         if (k === 'imageSmoothingEnabled') { st[k] = !!v; return; }
-        if (k === 'shadowColor') { const e = parseColorCached(v, !this[S].el); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
-        if (k === 'font') { v = String(v).trim(); if (N.canvasValidFont(v)) st[k] = v; return; }
+        if (k === 'shadowColor') { const e = contextColor(this, v); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
+        if (k === 'letterSpacing' || k === 'wordSpacing') { const p = parseSpacing(v); if (p !== null) st[k] = p; return; }
+        if (k === 'font') {
+          // Stored as the serialized computed font: relative sizes resolve
+          // against the canvas element's font size, else 10px.
+          // (Fonts without relative sizes are cached: no style lookup.)
+          const text = String(v);
+          let ser = fontCache.get(text);
+          if (ser === undefined) {
+            const a = N.canvasSerializeFont(text, 10);
+            ser = a !== null && a === N.canvasSerializeFont(text, 20) ? a : false;
+            if (fontCache.size >= 256) fontCache.clear();
+            fontCache.set(text, ser);
+          }
+          if (ser === false) {
+            let base = 10;
+            const c = this[S].canvas;
+            if (this[S].el && c.isConnected && g.getComputedStyle) { try { const fs = parseFloat(g.getComputedStyle(c).fontSize); if (fs > 0) base = fs; } catch (e) {} }
+            ser = N.canvasSerializeFont(text, base);
+          }
+          if (ser !== null) st[k] = ser;
+          return;
+        }
         st[k] = String(v);
       },
       configurable: true, enumerable: true,
@@ -645,22 +889,72 @@
     Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
       get() { return this[S].state[k]; },
       set(v) {
-        const st = this[S].state;
-        if (v instanceof CanvasGradient || v instanceof CanvasPattern) { st[k] = v; return; }
-        const e = parseColorCached(v, !this[S].el);
+        const c = this[S], st = c.state;
+        // Fast path: a cached color string in an sRGB canvas (no
+        // `currentcolor`, which depends on the element's style).
+        if (typeof v === 'string') {
+          if ((v.length < 12 || !isCurrentColor(v)) && !(c.surface && c.surface.colorSpace && c.surface.colorSpace !== 'srgb')) {
+            const e = colorCache.get(c.el ? v : '\u0001' + v);
+            if (e !== undefined) { if (e) { st[k] = e[0]; st[slot] = e[1]; } return; }
+          }
+        } else if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
+          st[k] = v;
+          // An origin-unclean pattern taints the canvas.
+          if (v instanceof CanvasPattern && v[S].originClean === false) surf(this).originClean = false;
+          return;
+        }
+        const e = contextColor(this, v);
         if (e) { st[k] = e[0]; st[slot] = e[1]; }
       },
       configurable: true, enumerable: true,
     });
   }
+  // HTML "origin-clean": whether a CanvasImageSource's pixels may be read
+  // back by this origin. Images and videos from another origin are not
+  // (unless requested with CORS); canvases and bitmaps carry their flag.
+  function sameOriginURL(u) {
+    if (!u) return true;
+    try {
+      const url = new URL(u, g.location && g.location.href);
+      if (url.protocol === 'data:' || url.protocol === 'blob:' || url.protocol === 'about:') return true;
+      return url.origin === g.location.origin;
+    } catch (e) { return true; }
+  }
+  function sourceOriginClean(image) {
+    if (isA(image, HTMLCanvasElement)) return surfaceOf(image).originClean !== false;
+    if (image instanceof OffscreenCanvas) return image[S].surface.originClean !== false;
+    if (image instanceof ImageBitmap) return image[S].originClean !== false;
+    if (isA(image, HTMLImageElement) || isA(image, HTMLVideoElement)) {
+      if (image.hasAttribute('crossorigin')) return true;
+      return sameOriginURL(image.currentSrc || image.src);
+    }
+    if (g.SVGImageElement && isA(image, g.SVGImageElement)) {
+      const href = image.href && image.href.baseVal;
+      return sameOriginURL(href);
+    }
+    return true;
+  }
+  // The color space of a CanvasImageSource's pixels.
+  function sourceSpace(image) {
+    if (isA(image, HTMLCanvasElement)) return surfaceSpace(surfaceOf(image));
+    if (image instanceof OffscreenCanvas) return surfaceSpace(image[S].surface);
+    if (image instanceof ImageBitmap) return image[S].colorSpace || 'srgb';
+    if (image instanceof ImageData) return image.colorSpace;
+    return 'srgb';
+  }
+  function checkReadable(surface, what) {
+    if (surface && surface.originClean === false) throw domError(`Failed to execute '${what}': Tainted canvases may not be exported.`, 'SecurityError');
+  }
   // Pixels of a CanvasImageSource: { width, height, data }.
-  function sourcePixels(image) {
+  // (`forDrawing`: drawImage and createPattern draw a same-origin image
+  // as stored under `image-orientation: none`.)
+  function sourcePixels(image, forDrawing) {
     if (isA(image, HTMLCanvasElement)) { const s = surfaceOf(image); if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
     if (image instanceof OffscreenCanvas) { const s = image[S].surface; if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
     if (image instanceof ImageBitmap) { if (image[S].closed) throw domError('The image source is detached.', 'InvalidStateError'); return image[S]; }
     if (image instanceof ImageData) return { width: image.width, height: image.height, data: image.data };
     if (isA(image, HTMLImageElement) || isA(image, g.SVGImageElement)) {
-      const p = N.imagePixels(image);
+      const p = N.imagePixels(image, !!forDrawing && isA(image, HTMLImageElement) && sourceOriginClean(image));
       if (!p) { if (image.complete && image.naturalWidth === 0 && image.getAttribute('src')) throw domError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError'); return null; }
       return { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data) };
     }
@@ -685,7 +979,9 @@
   const contexts = new WeakMap();
   function makeContext(owner, surface, attrs, C) {
     const ctx = Object.create(C.prototype);
-    hidden(ctx, S, { canvas: owner, el: isA(owner, HTMLCanvasElement), surface, attrs: { alpha: attrs.alpha !== false, colorSpace: attrs.colorSpace || 'srgb', desynchronized: !!attrs.desynchronized, willReadFrequently: !!attrs.willReadFrequently, colorType: 'unorm8' } });
+    const colorSpace = colorSpaceOf(attrs, 'srgb', 'CanvasRenderingContext2DSettings');
+    surface.colorSpace = colorSpace;
+    hidden(ctx, S, { canvas: owner, el: isA(owner, HTMLCanvasElement), surface, attrs: { alpha: attrs.alpha !== false, colorSpace, desynchronized: !!attrs.desynchronized, willReadFrequently: !!attrs.willReadFrequently, colorType: 'unorm8' } });
     resetState(ctx);
     surface.ctx = ctx;
     surface.mode = '2d';
@@ -735,17 +1031,26 @@
           surface.width = this.width >>> 0; surface.height = this.height >>> 0;
           N.resizeWebGLSurface(surface, surface.width, surface.height);
           markDirty(surface);
+        } else if (surface && surface.width === this.width >>> 0 && surface.height === this.height >>> 0) {
+          // A 2D bitmap is cleared and its context reset even when the
+          // size does not change (a new size is applied, lazily, by
+          // surfaceOf()).
+          N.canvasResize(surface.id, surface.width, surface.height);
+          if (surface.ctx) resetState(surface.ctx);
+          markDirty(surface);
         }
       },
     });
   }
   hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) {
     const s = surfaceOf(this);
+    checkReadable(s, 'toDataURL');
     const bytes = encode(s, type, quality);
     return bytes ? `data:${mimeOf(type)};base64,${b64(bytes)}` : 'data:,';
   });
   hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) {
     if (typeof cb !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
+    checkReadable(surfaceOf(this), 'toBlob');
     const bytes = encode(surfaceOf(this), type, quality);
     const blob = bytes ? new g.Blob([bytes], { type: mimeOf(type) }) : null;
     setTimeout(() => cb(blob), 0);
@@ -777,9 +1082,10 @@
       if (type === 'webgl' || type === 'webgl2') { const c = N.makeWebGLContext(this, this[S].surface, attrs === null ? {} : attrs, type === 'webgl2' ? 2 : 1); if (c) { this[S].ctx = c; this[S].type = type; } return c; }
       return null;
     }
-    transferToImageBitmap() { requireAttached(this); const s = this[S].surface; const bm = makeBitmap(s.width, s.height, pixelsOf(s)); N.canvasResize(s.id, s.width, s.height); return bm; }
+    transferToImageBitmap() { requireAttached(this); const s = this[S].surface; const bm = makeBitmap(s.width, s.height, pixelsOf(s)); bm[S].originClean = s.originClean !== false; bm[S].colorSpace = surfaceSpace(s); N.canvasResize(s.id, s.width, s.height); return bm; }
     convertToBlob(options = {}) {
       if (this[S].detached) return Promise.reject(domError('The OffscreenCanvas has been transferred.', 'InvalidStateError'));
+      if (this[S].surface.originClean === false) return Promise.reject(domError("Failed to execute 'convertToBlob' on 'OffscreenCanvas': Tainted OffscreenCanvas may not be exported.", 'SecurityError'));
       const bytes = encode(this[S].surface, options.type, options.quality);
       return bytes ? Promise.resolve(new g.Blob([bytes], { type: mimeOf(options.type) })) : Promise.reject(domError('The image is empty.', 'IndexSizeError'));
     }
@@ -796,6 +1102,24 @@
     state.detached = true;
   };
   clone.receiveCanvas = size => new OffscreenCanvas(size[0], size[1]);
+  // Serializable ImageData and ImageBitmap (pixels, size, color space,
+  // origin-clean flag).
+  if (clone.platform) {
+    clone.platform.push({
+      kind: 'ImageData',
+      encode: (v) => (v instanceof ImageData ? { w: v.width, h: v.height, cs: v.colorSpace, d: Array.from(v.data) } : null),
+      decode: (r) => new ImageData(new Uint8ClampedArray(r.d), r.w, r.h, { colorSpace: r.cs }),
+    });
+    clone.platform.push({
+      kind: 'ImageBitmap',
+      encode: (v) => {
+        if (!(v instanceof ImageBitmap)) return null;
+        if (v[S].closed) throw domError('An ImageBitmap is detached and could not be cloned.', 'DataCloneError');
+        return { w: v[S].width, h: v[S].height, d: Array.from(v[S].data), cs: v[S].colorSpace || 'srgb', clean: v[S].originClean !== false };
+      },
+      decode: (r) => { const bm = makeBitmap(r.w, r.h, new Uint8ClampedArray(r.d)); bm[S].colorSpace = r.cs; bm[S].originClean = r.clean; return bm; },
+    });
+  }
   tag(OffscreenCanvas, 'OffscreenCanvas');
   N.installHandlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
   // WebIDL shape of the 2D context, Path2D and friends: operation lengths
@@ -852,37 +1176,82 @@
   }
   tag(ImageBitmap, 'ImageBitmap');
   function makeBitmap(w, h, data) { const b = Object.create(ImageBitmap.prototype); hidden(b, S, { width: w, height: h, data, closed: false }); return b; }
+  // createImageBitmap(image[, sx, sy, sw, sh][, options]) (HTML §8.10):
+  // argument errors reject at once; the bitmap is cropped (negative sizes
+  // flip the rect), resized, optionally flipped and resolved in a task.
+  const RESIZE_QUALITY = ['pixelated', 'low', 'medium', 'high'];
   hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) {
-    return new Promise((resolve, reject) => {
-      const done = (px) => {
-        let [sx, sy, sw, sh] = rest.length >= 4 ? rest : [0, 0, px.width, px.height];
-        sx |= 0; sy |= 0; sw |= 0; sh |= 0;
-        if (!sw || !sh) { reject(domError('The crop rect width or height is 0.', 'IndexSizeError')); return; }
-        const out = new Uint8ClampedArray(Math.abs(sw * sh) * 4);
-        for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
-          const ix = sx + x, iy = sy + y;
-          if (ix < 0 || iy < 0 || ix >= px.width || iy >= px.height) continue;
-          out.set(px.data.subarray((iy * px.width + ix) * 4, (iy * px.width + ix) * 4 + 4), (y * sw + x) * 4);
+    let crop = null, options = undefined;
+    if (rest.length >= 4) { crop = rest.slice(0, 4).map((v) => Number(v) | 0); options = rest[4]; }
+    else if (rest.length >= 1) {
+      if (rest.length > 1) return Promise.reject(new TypeError(`Failed to execute 'createImageBitmap': Valid arities are: [1, 2, 5, 6], but ${rest.length + 1} arguments provided.`));
+      options = rest[0];
+    }
+    const opt = options == null ? {} : options;
+    if (typeof opt !== 'object') return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type 'ImageBitmapOptions'."));
+    const enumOpt = (k, values, dflt) => { const v = opt[k]; if (v === undefined) return dflt; const s2 = String(v); if (!values.includes(s2)) throw new TypeError(`Failed to read the '${k}' property from 'ImageBitmapOptions': The provided value '${s2}' is not a valid enum value.`); return s2; };
+    let orientation, premultiply, conversion, quality;
+    try {
+      orientation = enumOpt('imageOrientation', ['from-image', 'flipY', 'none'], 'from-image');
+      premultiply = enumOpt('premultiplyAlpha', ['none', 'premultiply', 'default'], 'default');
+      conversion = enumOpt('colorSpaceConversion', ['none', 'default'], 'default');
+      quality = enumOpt('resizeQuality', RESIZE_QUALITY, 'low');
+    } catch (e) { return Promise.reject(e); }
+    const rw = opt.resizeWidth === undefined ? undefined : Number(opt.resizeWidth) >>> 0;
+    const rh = opt.resizeHeight === undefined ? undefined : Number(opt.resizeHeight) >>> 0;
+    if (crop && (crop[2] === 0 || crop[3] === 0)) return Promise.reject(new RangeError(`The crop rect ${crop[2] === 0 ? 'width' : 'height'} is 0.`));
+    if (rw === 0 || rh === 0) return Promise.reject(domError(`The resize ${rw === 0 ? 'width' : 'height'} is 0.`, 'InvalidStateError'));
+    if (source instanceof ImageBitmap && source[S].closed) return Promise.reject(domError('The image source is detached.', 'InvalidStateError'));
+    if (source === null || source === undefined || typeof source !== 'object') return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'."));
+    let clean = true;
+    try { clean = source instanceof g.Blob || source instanceof ImageData || sourceOriginClean(source); } catch (e) {}
+    const build = (px, space) => {
+      let [sx, sy, sw, sh] = crop || [0, 0, px.width, px.height];
+      if (sw < 0) { sx += sw; sw = -sw; }
+      if (sh < 0) { sy += sh; sh = -sh; }
+      if (sw * sh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
+      // Output size: both resize sizes, or one with the crop's aspect ratio.
+      let ow = sw, oh = sh;
+      if (rw !== undefined && rh !== undefined) { ow = rw; oh = rh; }
+      else if (rw !== undefined) { ow = rw; oh = Math.ceil(sh * rw / sw); }
+      else if (rh !== undefined) { oh = rh; ow = Math.ceil(sw * rh / sh); }
+      if (ow * oh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
+      const id = N.canvasNew(ow, oh);
+      try {
+        // Pixels outside the source are transparent black.
+        const m = orientation === 'flipY' ? [1, 0, 0, -1, 0, oh] : [1, 0, 0, 1, 0, 0];
+        const ix0 = Math.max(0, sx), iy0 = Math.max(0, sy), ix1 = Math.min(px.width, sx + sw), iy1 = Math.min(px.height, sy + sh);
+        if (ix1 > ix0 && iy1 > iy0) {
+          const fx = ow / sw, fy = oh / sh;
+          const dr = [(ix0 - sx) * fx, (iy0 - sy) * fy, (ix1 - ix0) * fx, (iy1 - iy0) * fy];
+          N.canvasDrawImage(id, px.data, px.width, px.height, F64([ix0, iy0, ix1 - ix0, iy1 - iy0]), F64(dr), F64(m), { alpha: 1, op: 'source-over', clip: null, shadowColor: null, shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0 }, quality !== 'pixelated');
         }
-        resolve(makeBitmap(sw, sh, out));
-      };
+        const data = new Uint8ClampedArray(N.canvasGetImageData(id, 0, 0, ow, oh));
+        const bm = makeBitmap(ow, oh, data);
+        bm[S].originClean = clean;
+        bm[S].colorSpace = space;
+        return bm;
+      } finally { N.canvasFree(id); }
+    };
+    return new Promise((resolve, reject) => {
+      const finish = (px, space) => setTimeout(() => { try { resolve(build(px, space)); } catch (e) { reject(e); } }, 0);
       try {
         if (source instanceof g.Blob) {
           source.arrayBuffer().then((buf) => {
             const d = N.decodeImage(new Uint8Array(buf));
             if (!d) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-            done({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) });
+            finish({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) }, 'srgb');
           }, reject);
           return;
         }
         if (isA(source, HTMLImageElement) && !source.complete) {
-          source.addEventListener('load', () => { try { done(sourcePixels(source)); } catch (e) { reject(e); } }, { once: true });
+          source.addEventListener('load', () => { try { finish(sourcePixels(source), 'srgb'); } catch (e) { reject(e); } }, { once: true });
           source.addEventListener('error', () => reject(domError('The image element contains no image data.', 'InvalidStateError')), { once: true });
           return;
         }
         const px = sourcePixels(source);
         if (!px) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-        done(px);
+        finish(px, sourceSpace(source));
       } catch (e) { reject(e); }
     });
   });

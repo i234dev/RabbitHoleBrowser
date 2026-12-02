@@ -600,6 +600,24 @@ fn realms_of_removed_frames_are_collected() {
 }
 
 #[test]
+fn realms_of_removed_frames_are_collected_without_explicit_collections() {
+    // Making and dropping frames allocates few objects in the page's own
+    // heap: the frames' realms (and the documents they hold) must still be
+    // collected as they pile up, not only when the heap grows.
+    let mut e = engine();
+    let mut page = load(&mut e, "<p>outer</p>");
+    for _ in 0..8 {
+        let r = eval(&e, &mut page, "(function () { for (let i = 0; i < 10; i++) { const f = document.createElement('iframe'); document.body.appendChild(f); getComputedStyle(f.contentDocument.body).marginLeft; f.remove(); } return 'ok'; })()");
+        assert_eq!(r, "ok");
+        for _ in 0..2 {
+            e.tick(&mut page);
+        }
+    }
+    let live = page.script.host.as_mut().expect("script host").realm().live_realm_count();
+    assert!(live <= 30, "{live} realms alive after making 80 frames");
+}
+
+#[test]
 fn realm_of_removed_frame_with_custom_element_definition_is_collected() {
     let mut e = engine();
     let mut page = load(&mut e, &with_frame(r#"<body><script>

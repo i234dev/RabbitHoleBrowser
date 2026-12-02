@@ -537,8 +537,19 @@
   Object.defineProperty(g, 'crossOriginIsolated', { get() { return false; }, configurable: true, enumerable: true });
   const RuntimeErrorEvent = g.ErrorEvent;
   const dispatchRuntimeError = g.dispatchEvent.bind(g);
+  // The script location of an exception: "url:line:col" at the end of a
+  // syntax error's message, else the first frame of its stack.
+  function errorLocation(e) {
+    const text = e && typeof e === 'object' ? [String(e.message || ''), String(e.stack || '')] : [];
+    for (const t of text) {
+      const m = /\(?((?:https?|file|blob|data|about):[^\s()]*?):(\d+):(\d+)\)?/.exec(t);
+      if (m) return { filename: m[1], lineno: +m[2], colno: +m[3] };
+    }
+    return { filename: g.location ? g.location.href : '', lineno: 0, colno: 0 };
+  }
   function reportError(e) {
-    const ev = new RuntimeErrorEvent('error', { message: e && e.message ? String(e.message) : String(e), error: e, cancelable: true });
+    const where = errorLocation(e);
+    const ev = new RuntimeErrorEvent('error', { message: e && e.message ? String(e.message) : String(e), error: e, cancelable: true, filename: where.filename, lineno: where.lineno, colno: where.colno });
     if (dispatchRuntimeError(ev)) console.error('Uncaught ' + (e && e.stack ? e.stack : e));
   }
   hidden(g, 'reportError', reportError);
@@ -581,6 +592,9 @@
   define('UserActivation', UserActivation);
   const ua = make(UserActivation, { been: false, expiresAt: 0 });
   setNav('userActivation', ua);
+  // For APIs gated on transient activation (showPicker(), ...).
+  N.hasTransientActivation = () => ua[S].expiresAt > activationNow();
+  N.consumeUserActivation = () => { ua[S].expiresAt = 0; };
   for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (e.isTrusted) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; } }, true);
 
   // ------------------------------------------------------------------ Origin

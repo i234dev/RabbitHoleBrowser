@@ -377,14 +377,9 @@ enum ScriptKind {
 
 fn classify(d: u32, node: NodeId) -> ScriptKind {
     with_doc(d, |doc| {
-        let ty = doc.attr(node, "type").map(|t| t.trim().to_ascii_lowercase());
-        let lang = doc.attr(node, "language").map(|t| t.trim().to_ascii_lowercase());
-        let module = ty.as_deref() == Some("module");
-        let classic = match (ty.as_deref(), lang.as_deref()) {
-            (Some(""), _) | (None, None) | (None, Some("")) => true,
-            (None, Some(l)) => crate::node::is_js_mime(&format!("text/{l}")),
-            (Some(t), _) => crate::node::is_js_mime(t),
-        };
+        let ty = crate::node::script_block_type(doc.attr(node, "type"), doc.attr(node, "language"));
+        let module = ty == crate::node::ScriptBlockType::Module;
+        let classic = ty == crate::node::ScriptBlockType::Classic;
         if !(module || classic) || (classic && doc.attr(node, "nomodule").is_some()) {
             return ScriptKind::Ignore;
         }

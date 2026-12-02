@@ -5,6 +5,19 @@
 // XSLTProcessor (inert), moveBefore, MutationRecord attributes.
 (function () {
   'use strict';
+  // A canonical array index string ("0", "17"; not "01"): a char loop,
+  // not a regular expression (proxy traps run on every property access).
+  const isIndexKey = (k) => {
+    if (typeof k !== 'string' || k.length === 0 || k.length > 10 || (k.length > 1 && k.charCodeAt(0) === 48)) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
+  // Only ASCII digits (leading zeros allowed).
+  const isDigits = (k) => {
+    if (typeof k !== 'string' || k.length === 0) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -206,15 +219,15 @@
     m = new Proxy(base, {
       get(t, k) {
         if (typeof k === 'string') {
-          if (/^\d+$/.test(k)) return t.item(+k) ?? undefined;
+          if (isDigits(k)) return t.item(+k) ?? undefined;
           if (!(k in t) && el.hasAttribute(k)) return attrNode(el, k.toLowerCase());
         }
         return Reflect.get(t, k, t);
       },
-      has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < el.getAttributeNames().length : k in t || (typeof k === 'string' && el.hasAttribute(k)); },
+      has(t, k) { return isDigits(k) ? +k < el.getAttributeNames().length : k in t || (typeof k === 'string' && el.hasAttribute(k)); },
       ownKeys(t) { return el.getAttributeNames().map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
       getOwnPropertyDescriptor(t, k) {
-        if (typeof k === 'string' && /^\d+$/.test(k) && +k < el.getAttributeNames().length) return { value: t.item(+k), enumerable: true, configurable: true, writable: false };
+        if (isDigits(k) && +k < el.getAttributeNames().length) return { value: t.item(+k), enumerable: true, configurable: true, writable: false };
         return Reflect.getOwnPropertyDescriptor(t, k);
       },
     });

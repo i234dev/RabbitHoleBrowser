@@ -98,6 +98,12 @@ pub trait HostEnv {
     fn write_edit_clipboard(&mut self, _text: String, _html: Option<String>) {}
     fn author_white_space(&mut self, _frame: Option<u64>, _node: NodeId) -> bool { false }
     fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>>;
+    /// The current styles of `node` and its flat-tree element ancestors
+    /// (root first) when they can be resolved without a style flush; None
+    /// when a flush is needed (then use [`HostEnv::computed_style`]).
+    fn style_chain_without_flush(&mut self, _node: NodeId) -> Option<Vec<(NodeId, Rc<ComputedStyle>)>> {
+        None
+    }
     /// The x-height (in px) of the first available font of a node's
     /// computed style (what `1ex` is worth on it).
     fn ex_height(&mut self, _node: NodeId) -> Option<f32> { None }
@@ -171,7 +177,10 @@ pub trait HostEnv {
         }
     }
     /// Decoded pixels of a loaded image element: (width, height, RGBA).
-    fn image_pixels(&mut self, _node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
+    /// With `honor_orientation`, an element whose computed
+    /// `image-orientation` is `none` gives its pixels as stored, without
+    /// the EXIF orientation.
+    fn image_pixels(&mut self, _node: NodeId, _honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
     /// A canvas bitmap to render for `node` (straight RGBA), or `None`.

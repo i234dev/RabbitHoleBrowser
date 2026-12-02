@@ -110,6 +110,7 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         // A new content attribute value replaces the compiled (or
         // deactivated) handler.
         state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
+        crate::events::body_handler_attribute_changed(realm, n, ty);
     }
     node::record_attribute(realm, n, &name, old);
     if matches!(name.as_ref(), "open" | "name") {
@@ -1808,6 +1809,24 @@ fn shadow_including_ancestor(doc: &rabbithole_dom::Document, n: NodeId, of: Node
 fn focus_target_is_rendered(node: NodeId) -> bool {
     use rabbithole_style::{Display, Visibility};
     with_env(|env| {
+        // Pending DOM changes are resolved along the ancestor chain alone
+        // when they can be: focus() does not flush the document's styles.
+        if let Some(chain) = env.style_chain_without_flush(node) {
+            let Some(((last, style), ancestors)) = chain.split_last() else { return false };
+            if *last != node || matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible {
+                return false;
+            }
+            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden) {
+                return false;
+            }
+            let doc = env.doc();
+            return !ancestors.iter().any(|&(parent, _)| {
+                doc.is_element(parent, "details") && doc.attr(parent, "open").is_none() && {
+                    let summary = doc.child_elements(parent).find(|&child| doc.is_element(child, "summary"));
+                    !summary.is_some_and(|summary| doc.is_shadow_including_inclusive_ancestor(summary, node))
+                }
+            });
+        }
         if env.computed_style(node).is_some_and(|style| {
             matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible
         }) {
@@ -1879,7 +1898,10 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     } else if shown_dialog {
         target.or(Some(n.node)).filter(|&node| focus_target_is_rendered(node))
     } else {
-        target
+        // A focusable area is being rendered (or is relevant fallback
+        // content of a rendered canvas). Focusing the focused element does
+        // nothing either way: it needs no style lookup.
+        target.filter(|&node| focused == Some(node) || focus_target_is_rendered(node))
     };
     let Some(target) = target else {
         // Focusing the document element moves focus to the viewport.
@@ -2317,8 +2339,8 @@ fn a_to_string(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// separate from the `value` attribute)? Other modes reflect the attribute
 /// (HTML §4.10.5.4).
 fn input_value_mode_is_value(n: NodeRef) -> bool {
-    let ty = get_attribute(n, "type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
-    !matches!(ty.as_str(), "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio" | "file")
+    let ty = with_doc(n.doc, |doc| crate::input_value::input_type_keyword(doc.attr(n.node, "type")));
+    crate::input_value::value_mode(ty) == crate::input_value::ValueMode::Value
 }
 
 /// The current value of a text-like control (dirty value, else default).
@@ -2334,7 +2356,7 @@ fn input_value_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
         "select" => select_value(n),
         "option" => with_doc(n.doc, |doc| doc.option_value(n.node)),
         "button" => get_attribute(n, "value").unwrap_or_default(),
-        "input" if input_value_mode_is_value(n) => control_value(n).unwrap_or_default(),
+        "input" if input_value_mode_is_value(n) => crate::input_value::current_value(n),
         _ => {
             let ty = get_attribute(n, "type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
             if ty == "file" {
@@ -2361,9 +2383,19 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     if tag == "select" {
         set_select_value(realm, n, &v);
     } else if tag == "textarea" || (tag == "input" && input_value_mode_is_value(n)) {
-        // "value" mode: set the dirty value; the attribute is the default.
+        // "value" mode: set the dirty value (sanitized for the type); the
+        // attribute is the default.
+        let v = if tag == "input" {
+            with_doc(n.doc, |doc| {
+                let ty = crate::input_value::input_type_keyword(doc.attr(n.node, "type"));
+                let attr = |name: &str| doc.attr(n.node, name).map(str::to_string);
+                crate::input_value::sanitize(ty, &v, &attr)
+            })
+        } else {
+            v
+        };
         with_doc(n.doc, |doc| {
-            let old = if tag == "textarea" { doc.control_value(n.node).map(str::to_string).unwrap_or_else(|| doc.text_content(n.node)) } else { doc.control_value(n.node).unwrap_or("").to_string() };
+            let old = if tag == "textarea" { doc.control_value(n.node).map(str::to_string).unwrap_or_else(|| doc.text_content(n.node)) } else { crate::input_value::current_value(n) };
             doc.set_control_value(n.node, Some(&v));
             if old != v {
                 let end = v.encode_utf16().count();
@@ -2529,14 +2561,22 @@ pub(crate) fn form_control_disabled(realm: &mut Realm, _this: Value, args: &[Val
 
 fn input_labels(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "labels")?;
-    let id = get_attribute(n, "id");
-    let labels: Vec<NodeRef> = with_doc(n.doc, |doc| {
-        doc.descendants(Document::ROOT)
-            .filter(|&d| doc.is_element(d, "label") && ((id.is_some() && doc.attr(d, "for") == id.as_deref()) || doc.is_ancestor(d, n.node)))
+    // The labels in the element's tree whose labeled control it is (null
+    // for non-labelable elements such as hidden inputs).
+    let labels: Option<Vec<NodeRef>> = with_doc(n.doc, |doc| {
+        if !is_labelable(doc, n.node) {
+            return None;
+        }
+        let root = tree_root(doc, n.node);
+        Some(doc.descendants(root)
+            .filter(|&d| doc.element(d).is_some_and(|e| e.tag == "label" && e.ns == rabbithole_dom::Namespace::Html) && labeled_control(doc, d) == Some(n.node))
             .map(|d| NodeRef { doc: n.doc, node: d })
-            .collect()
+            .collect())
     });
-    Ok(node::node_list(realm, labels))
+    match labels {
+        Some(labels) => Ok(node::node_list(realm, labels)),
+        None => Ok(Value::Null),
+    }
 }
 
 fn input_select(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -2580,6 +2620,9 @@ fn set_control_selection(realm: &mut Realm, n: NodeRef, start: usize, end: usize
     });
     if n.doc == 0 { mark_dirty(); }
     if changed {
+        // Queue a task to fire `select` at the control.
+        state().borrow_mut().select_events.push_back(n);
+        crate::window::queue_task(realm, "select", fire_select_event);
         let first = {
             let st = state();
             let mut st = st.borrow_mut();
@@ -2593,6 +2636,16 @@ fn set_control_selection(realm: &mut Realm, n: NodeRef, start: usize, end: usize
             crate::window::queue_task(realm, "selectionchange", fire_selection_changes);
         }
     }
+}
+
+/// Task: `select` (bubbling) at the next text control whose selection was
+/// changed through the API.
+fn fire_select_event(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    let target = state().borrow_mut().select_events.pop_front();
+    if let Some(n) = target {
+        crate::events::dispatch(realm, crate::host::TargetKey::Node(n), "select", crate::EventInit { bubbles: true, cancelable: false, detail: None }, true);
+    }
+    Ok(Value::Undefined)
 }
 
 /// Task: `selectionchange` (bubbling) at each text control whose selection
@@ -3209,6 +3262,30 @@ fn img_current_src(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     }
 }
 
+/// An img's crossorigin or referrerpolicy attribute changed: a change of
+/// its state is a relevant mutation (the image data is updated again).
+pub(crate) fn img_fetch_attribute_changed(n: NodeRef, name: &str, old: Option<&str>, new: Option<&str>) {
+    // (Lazy images whose load is deferred stay deferred.)
+    let is_img = with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|e| {
+        e.tag == "img" && e.ns == rabbithole_dom::Namespace::Html && !e.attr("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
+    }));
+    if !is_img {
+        return;
+    }
+    let state = |v: Option<&str>| -> String {
+        match (name, v) {
+            ("crossorigin", None) => "none".into(),
+            ("crossorigin", Some(v)) if v.eq_ignore_ascii_case("use-credentials") => "use-credentials".into(),
+            ("crossorigin", Some(_)) => "anonymous".into(),
+            (_, Some(v)) if ["no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"].iter().any(|k| k.eq_ignore_ascii_case(v)) => v.to_ascii_lowercase(),
+            _ => String::new(),
+        }
+    };
+    if state(old) != state(new) {
+        with_env(|env| env.image_src_changed(n.node));
+    }
+}
+
 /// `srcset`/`sizes` setters: reflect, then let the engine reselect.
 fn img_srcset_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "srcset")?;
@@ -3426,12 +3503,45 @@ fn iframe_content_document(realm: &mut Realm, this: Value, _: &[Value]) -> JsRes
     Ok(crate::frames::frame_document_value(realm, id))
 }
 
+/// HTML "labelable elements" (form-associated custom elements aside).
+fn is_labelable(doc: &Document, n: NodeId) -> bool {
+    doc.element(n).is_some_and(|e| {
+        e.ns == rabbithole_dom::Namespace::Html
+            && match e.tag.as_str() {
+                "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+                "input" => !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+                _ => false,
+            }
+    })
+}
+
+/// The root of `n`'s tree (its document, shadow root or detached subtree).
+fn tree_root(doc: &Document, n: NodeId) -> NodeId {
+    let mut cur = n;
+    while let Some(p) = doc.parent(cur) {
+        cur = p;
+    }
+    cur
+}
+
+/// A label's labeled control: the labelable element whose ID is its `for`
+/// attribute (first in tree order in its tree), else its first labelable
+/// descendant.
+fn labeled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
+    match doc.attr(label, "for") {
+        Some("") => None,
+        Some(id) => {
+            let root = tree_root(doc, label);
+            let target = doc.descendants(root).find(|&d| doc.element(d).is_some_and(|e| e.id() == Some(id)))?;
+            is_labelable(doc, target).then_some(target)
+        }
+        None => doc.descendants(label).skip(1).find(|&d| is_labelable(doc, d)),
+    }
+}
+
 fn label_control(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "control")?;
-    let target = match get_attribute(n, "for") {
-        Some(id) => with_doc(n.doc, |doc| doc.element_by_id(&id)),
-        None => with_doc(n.doc, |doc| doc.descendants(n.node).skip(1).find(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea" | "button")))),
-    };
+    let target = with_doc(n.doc, |doc| labeled_control(doc, n.node));
     Ok(wrap_opt(realm, n.doc, target))
 }
 
@@ -3702,7 +3812,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(input, "selectionStart", Some(input_selection_start), Some(input_selection_start_set), ACC);
     realm.define_accessor(input, "selectionEnd", Some(input_selection_end), Some(input_selection_end_set), ACC);
     realm.define_accessor(input, "selectionDirection", Some(input_selection_direction), Some(input_selection_direction_set), ACC);
-    realm.define_accessor(input, "valueAsNumber", Some(input_value_as_number), Some(input_value_set), ACC);
+    realm.define_accessor(input, "valueAsNumber", Some(input_value_as_number), Some(input_value_as_number_set), ACC);
     realm.define_accessor(input, "list", Some(input_list), None, ACC);
     realm.define_method(input, "select", 0, input_select);
     realm.define_method(input, "setSelectionRange", 2, input_set_selection_range);
@@ -3710,8 +3820,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(input, "checkValidity", 0, input_check_validity);
     realm.define_method(input, "reportValidity", 0, input_check_validity);
     realm.define_method(input, "setCustomValidity", 1, input_set_custom_validity);
-    realm.define_method(input, "stepUp", 0, e_noop);
-    realm.define_method(input, "stepDown", 0, e_noop);
+    realm.define_method(input, "stepUp", 0, input_step_up);
+    realm.define_method(input, "stepDown", 0, input_step_down);
     realm.define_method(input, "showPicker", 0, e_noop);
     for (p, at) in [("name", "name"), ("placeholder", "placeholder"), ("min", "min"), ("max", "max"), ("step", "step"), ("pattern", "pattern"), ("accept", "accept"), ("alt", "alt"), ("dirName", "dirname")] {
         reflect(realm, input, p, at, Reflect::Str);
@@ -3801,8 +3911,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(img, "naturalWidth", Some(img_natural_width), None, ACC);
     realm.define_accessor(img, "naturalHeight", Some(img_natural_height), None, ACC);
     realm.define_accessor(img, "complete", Some(img_complete), None, ACC);
-    realm.define_accessor(img, "width", Some(e_offset_width), Some(img_width_set), ACC);
-    realm.define_accessor(img, "height", Some(e_offset_height), Some(img_height_set), ACC);
+    realm.define_accessor(img, "width", Some(img_width_get), Some(img_width_set), ACC);
+    realm.define_accessor(img, "height", Some(img_height_get), Some(img_height_set), ACC);
     realm.define_method(img, "decode", 0, img_decode);
     for (p, at) in [("alt", "alt"), ("sizes", "sizes"), ("useMap", "usemap")] {
         reflect(realm, img, p, at, Reflect::Str);
@@ -4598,16 +4708,117 @@ fn e_set_attribute_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     Ok(Value::Null)
 }
 
+fn input_type_of(n: NodeRef) -> &'static str {
+    with_doc(n.doc, |doc| crate::input_value::input_type_keyword(doc.attr(n.node, "type")))
+}
+
 fn input_value_as_number(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let v = input_value_get(realm, this, &[])?;
-    let s = realm.to_rust_string(v)?;
-    Ok(Value::Number(s.trim().parse::<f64>().unwrap_or(f64::NAN)))
+    let n = this_node(realm, &this, "valueAsNumber")?;
+    let ty = input_type_of(n);
+    if !crate::input_value::has_numeric_value(ty) {
+        return Ok(Value::Number(f64::NAN));
+    }
+    let v = crate::input_value::current_value(n);
+    Ok(Value::Number(crate::input_value::string_to_number(ty, &v).unwrap_or(f64::NAN)))
+}
+
+fn input_value_as_number_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "valueAsNumber")?;
+    let x = realm.to_number(arg(args, 0))?;
+    if x.is_infinite() {
+        return Err(realm.throw_type_error("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite."));
+    }
+    let ty = input_type_of(n);
+    if !crate::input_value::has_numeric_value(ty) {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values."));
+    }
+    let s = if x.is_nan() { String::new() } else { crate::input_value::number_to_string(ty, x).unwrap_or_default() };
+    input_value_set(realm, this, &[Value::str(&s)])
+}
+
+fn input_step(realm: &mut Realm, this: Value, args: &[Value], up: bool) -> JsResult<Value> {
+    let name = if up { "stepUp" } else { "stepDown" };
+    let n = this_node(realm, &this, name)?;
+    let count = match arg(args, 0).v() {
+        V::Undefined => 1.0,
+        _ => {
+            let x = realm.to_number(arg(args, 0))?;
+            // `long`: ToInt32.
+            if x.is_finite() { (x.trunc() as i64 as i32) as f64 } else { 0.0 }
+        }
+    };
+    let ty = input_type_of(n);
+    let value = crate::input_value::current_value(n);
+    let r = with_doc(n.doc, |doc| {
+        let attr = |a: &str| doc.attr(n.node, a).map(str::to_string);
+        crate::input_value::step(ty, &value, count, up, &attr)
+    });
+    match r {
+        Err(crate::input_value::StepError::InvalidState(msg)) => {
+            Err(crate::misc::dom_exception(realm, "InvalidStateError", &format!("Failed to execute '{name}' on 'HTMLInputElement': {msg}")))
+        }
+        Ok(None) => Ok(Value::Undefined),
+        Ok(Some(s)) => {
+            input_value_set(realm, this, &[Value::str(&s)])?;
+            Ok(Value::Undefined)
+        }
+    }
+}
+
+fn input_step_up(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    input_step(realm, this, args, true)
+}
+
+fn input_step_down(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    input_step(realm, this, args, false)
 }
 
 fn ta_text_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let v = input_value_get(realm, this, &[])?;
     let s = realm.to_rust_string(v)?;
     Ok(Value::Number(s.encode_utf16().count() as f64))
+}
+
+/// `img.width` / `img.height`: the rendered content-box size when the
+/// image is being rendered; otherwise the `width` / `height` attribute when
+/// it is a valid dimension, else the (density-corrected) natural size, else 0.
+fn img_dimension(n: NodeRef, horizontal: bool) -> f64 {
+    let attr = if horizontal { "width" } else { "height" };
+    if n.doc == 0 {
+        let rendered = with_env(|env| {
+            env.ensure_layout();
+            let rect = env.node_rect(n.node)?;
+            let style = env.computed_style(n.node)?;
+            let (border, padding) = if horizontal {
+                (style.border_width.left + style.border_width.right, (style.padding.left.resolve(0.0).unwrap_or(0.0), style.padding.right.resolve(0.0).unwrap_or(0.0)))
+            } else {
+                (style.border_width.top + style.border_width.bottom, (style.padding.top.resolve(0.0).unwrap_or(0.0), style.padding.bottom.resolve(0.0).unwrap_or(0.0)))
+            };
+            let outer = if horizontal { rect.w } else { rect.h };
+            let used = env.used_box_edges(n.node).map(|(_, p)| if horizontal { p[1] + p[3] } else { p[0] + p[2] });
+            Some((outer - border - used.unwrap_or(padding.0 + padding.1)).max(0.0))
+        });
+        if let Some(v) = rendered {
+            return v.round() as f64;
+        }
+    }
+    if let Some(v) = get_attribute(n, attr).and_then(|v| crate::reflect::parse_integer(&v).filter(|v| *v >= 0)) {
+        return v as f64;
+    }
+    match img_engine_state(n) {
+        Some((w, h, _, _)) => if horizontal { w as f64 } else { h as f64 },
+        None => 0.0,
+    }
+}
+
+fn img_width_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "width")?;
+    Ok(Value::Number(img_dimension(n, true)))
+}
+
+fn img_height_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "height")?;
+    Ok(Value::Number(img_dimension(n, false)))
 }
 
 fn img_width_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
