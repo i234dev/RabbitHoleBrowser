@@ -4791,6 +4791,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 style.z_index = None;
             } else if let Some(n) = values::number(c0).filter(|n| n.fract() == 0.0) {
                 style.z_index = Some(n as i32);
+            } else if let (Some(n), [Token::Function(_), ..]) = (values::number(c0), c0) {
+                // (A calculated integer rounds to the nearest.)
+                style.z_index = Some((n + 0.5).floor() as i32);
             }
         }
         "cursor" => {
