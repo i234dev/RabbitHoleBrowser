@@ -347,7 +347,11 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         r
     } else {
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
-        let request = module_request(&url, referer);
+        let mut request = module_request(&url, referer);
+        // Imports use the fetch options of the script that imports them.
+        if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
+            request.referrer_policy = p;
+        }
         with_env(|env| env.fetch(request))
     };
     // Content Security Policy for the module request: JSON modules are
@@ -418,7 +422,7 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
 
 /// A module script request with the document's referrer policy.
 fn module_request(url: &Url, referer: Url) -> rabbithole_net::Request {
-    let policy = with_env(|env| env.referrer_policy());
+    let policy = crate::window::request_referrer_policy();
     rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy)
 }
 

@@ -39,7 +39,12 @@ fn serve(page: String, headers: &'static str) -> (String, mpsc::Receiver<(String
                     }
                 }
             }
-            let (ct, extra, body) = if path == "/page" { ("text/html", headers, page.clone()) } else { ("text/javascript", "", String::new()) };
+            let (ct, extra, body) = match path.as_str() {
+                "/page" => ("text/html", headers, page.clone()),
+                // A worker with its own policy fetches /from-worker.
+                "/worker.js" => ("text/javascript", "Referrer-Policy: no-referrer\r\n", "fetch('/from-worker')".to_string()),
+                _ => ("text/javascript", "", String::new()),
+            };
             if path != "/page" && path != "/favicon.ico" {
                 let _ = tx.send((path, referer));
             }
@@ -85,4 +90,11 @@ fn script_requests_use_the_url_set_by_replace_state() {
     let page = "<script>history.replaceState(null, '', '/moved?q=1');var s=document.createElement('script');s.src='/d.js';document.documentElement.appendChild(s);</script>";
     let (origin, seen) = referers(page, "Referrer-Policy: unsafe-url\r\n", 1);
     assert_eq!(seen, vec![("/d.js".into(), Some(format!("{origin}/moved?q=1")))]);
+}
+
+#[test]
+fn workers_use_the_referrer_policy_of_their_script_response() {
+    let page = "<script>new Worker('/worker.js')</script>";
+    let (origin, seen) = referers(page, "Referrer-Policy: unsafe-url\r\n", 2);
+    assert_eq!(seen, vec![("/from-worker".into(), None), ("/worker.js".into(), Some(format!("{origin}/page")))]);
 }

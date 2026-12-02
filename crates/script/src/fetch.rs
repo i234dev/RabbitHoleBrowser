@@ -1936,7 +1936,8 @@ fn build_request(url: &str, method: &str, headers: Vec<(String, RequestHeaderVal
     // Headers. Passing it through the native text-only body field would
     // serialize non-ASCII parameters with a second encoding.
     request.body = body.map(|body| Body { content_type: String::new(), data: body.to_vec() });
-    let (referer, policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
+    let referer = with_env(|env| env.document_url());
+    let policy = crate::window::request_referrer_policy();
     let referer = crate::window::referrer_source(referer);
     Ok(request.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin))
 }

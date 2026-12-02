@@ -225,6 +225,12 @@ pub struct HostState {
     pub worker_info: Option<(String, bool, u32)>,
     /// A worker realm's Content Security Policy list (see [`crate::csp`]).
     pub worker_csp: Option<Vec<rabbithole_net::csp::Policy>>,
+    /// A worker realm's referrer policy (its script response's
+    /// Referrer-Policy, or its creator's for data: and blob: workers).
+    pub worker_referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
+    /// `referrerpolicy` attributes of the script elements that loaded
+    /// these script URLs (their imports use the same policy).
+    pub script_referrer_policies: HashMap<String, rabbithole_net::ReferrerPolicy>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
     pub canvases: crate::canvas2d::CanvasStore,

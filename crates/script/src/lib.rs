@@ -529,6 +529,8 @@ impl ScriptHost {
             workers: Default::default(),
             worker_info: worker.clone(),
             worker_csp: None,
+            worker_referrer_policy: None,
+            script_referrer_policies: HashMap::default(),
             service_worker: service_context,
             live_freed: Default::default(),
             doc_parsers: HashMap::default(),
@@ -1316,6 +1318,17 @@ impl ScriptHost {
             Some(url) => crate::csp::blocks_script_element(realm, n, url, true, false),
             None => crate::csp::blocks_inline_script(realm, n, source, true),
         })
+    }
+
+    /// The referrer policy of requests from this realm: a worker's own,
+    /// else the document's.
+    pub(crate) fn request_referrer_policy(&self, env: &dyn HostEnv) -> rabbithole_net::ReferrerPolicy {
+        self.state.borrow().worker_referrer_policy.unwrap_or_else(|| env.referrer_policy())
+    }
+
+    /// Set the referrer policy of a worker realm.
+    pub(crate) fn set_worker_referrer_policy(&self, policy: rabbithole_net::ReferrerPolicy) {
+        self.state.borrow_mut().worker_referrer_policy = Some(policy);
     }
 
     /// Set the Content Security Policy list of a worker realm.
