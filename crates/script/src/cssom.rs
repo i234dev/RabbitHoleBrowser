@@ -608,7 +608,7 @@ fn logical_validation(name: &str) -> Option<(&'static str, usize)> {
 }
 
 fn checked_property(name: &str) -> bool {
-    logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+    logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
@@ -618,9 +618,19 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if let Some(result) = rabbithole_style::props::anchor_length::specified(name,tokens,&tokens_to_css) {
         return result;
     }
-    if matches!(name, "shape-outside" | "shape-margin") {
+    {
+        // Masking longhands the cascade keeps loosely.
+        let parts = rabbithole_style::values::components(tokens);
+        let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+        let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if !wide && !substituted && rabbithole_style::props::background::mask_value_valid(name, &parts) == Some(false) {
+            return None;
+        }
+    }
+    if matches!(name, "shape-outside" | "shape-margin" | "clip-path") {
         if rabbithole_style::cascade::supports_declaration(name,tokens) == Some(false) { return None; }
         if name == "shape-outside" { return Some(shapes::specified(tokens,"margin-box")); }
+        if name == "clip-path" { return Some(shapes::specified(tokens,"border-box")); }
     }
     if rabbithole_style::props::motion::property(name) {
         if rabbithole_style::cascade::supports_declaration(name,tokens) != Some(true) { return None; }

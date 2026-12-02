@@ -1346,3 +1346,34 @@ fn add(a: Length, b: Length) -> Length {
         (px, pct) => Length::Calc(px, pct),
     }
 }
+
+/// Whether `comps` is a valid value of a masking longhand that the
+/// cascade keeps loosely (`None`: not one of them). CSS-wide keywords and
+/// substitution functions are the caller's.
+pub fn mask_value_valid(name: &str, comps: &[&[Token]]) -> Option<bool> {
+    let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+    let layers = || values::split_commas(comps);
+    let keywords = |k: &[&str]| layers().iter().all(|l| matches!(l.as_slice(), [c] if values::ident(c).is_some_and(|v| k.contains(&v.as_str()))));
+    const BOXES: &[&str] = &["border-box", "padding-box", "content-box", "fill-box", "stroke-box", "view-box"];
+    Some(match name {
+        "mask-composite" => keywords(&["add", "subtract", "intersect", "exclude"]),
+        "mask-mode" => keywords(&["alpha", "luminance", "match-source"]),
+        "mask-type" => matches!(comps, [c] if values::is_ident(c, "alpha") || values::is_ident(c, "luminance")),
+        "clip-rule" => matches!(comps, [c] if values::is_ident(c, "nonzero") || values::is_ident(c, "evenodd")),
+        "mask-origin" => keywords(BOXES),
+        "mask-clip" => layers().iter().all(|l| matches!(l.as_slice(), [c] if values::ident(c).is_some_and(|v| v == "no-clip" || BOXES.contains(&v.as_str())))),
+        "mask-repeat" => layers().iter().all(|l| match l.as_slice() {
+            [c] => values::ident(c).is_some_and(|v| matches!(v.as_str(), "repeat-x" | "repeat-y" | "repeat" | "space" | "round" | "no-repeat")),
+            [a, b] => [a, b].iter().all(|c| values::ident(c).is_some_and(|v| matches!(v.as_str(), "repeat" | "space" | "round" | "no-repeat"))),
+            _ => false,
+        }),
+        "mask-size" => layers().iter().all(|l| match l.as_slice() {
+            [c] if values::is_ident(c, "cover") || values::is_ident(c, "contain") => true,
+            parts @ ([_] | [_, _]) => parts.iter().all(|c| values::is_ident(c, "auto") || super::len_no_auto(c, &ctx).is_some_and(|l| !matches!(l, Length::Px(v) | Length::Percent(v) if v < 0.0))),
+            _ => false,
+        }),
+        "mask-position" => layers().iter().all(|l| l.len() != 3 && super::clip_path::parse_position(l, &ctx).is_some()),
+        "clip" => super::clip_path::parse_clip_rect(comps, &ctx).is_some(),
+        _ => return None,
+    })
+}
