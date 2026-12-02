@@ -31,7 +31,7 @@ impl Expect {
         }
         let with = |hint: Ty| node.ty_with(hint);
         match self {
-            Expect::Any => [Ty::PERCENT, Ty::LENGTH].iter().any(|h| with(*h).is_some_and(Ty::is_base)),
+            Expect::Any => [Ty::PERCENT, Ty::LENGTH, Ty::ANGLE, Ty::TIME, Ty::FREQUENCY, Ty::RESOLUTION, Ty::FLEX].iter().any(|h| with(*h).is_some_and(Ty::is_base)),
             Expect::Number => with(Ty::PERCENT) == Some(Ty::NUMBER),
             Expect::Percentage => with(Ty::PERCENT) == Some(Ty::PERCENT),
             Expect::NumberPercentage => matches!(with(Ty::PERCENT), Some(t) if t == Ty::NUMBER || t == Ty::PERCENT),
@@ -258,4 +258,80 @@ pub fn serialize(block: &[Token], expect: Expect) -> Option<String> {
         _ => "calc",
     };
     Some(node.simplify_in(expect.resolves_percentages()).to_css_as(outer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rabbithole_css::Tokenizer;
+
+    fn css(tokens: &[Token]) -> String {
+        let mut out = String::new();
+        for t in tokens {
+            match t {
+                Token::Ident(s) => out.push_str(s),
+                Token::Function(f) => {
+                    out.push_str(f);
+                    out.push('(');
+                }
+                Token::Number(n) => out.push_str(&n.to_string()),
+                Token::Dimension(n, u) => out.push_str(&format!("{n}{u}")),
+                Token::Percentage(n) => out.push_str(&format!("{n}%")),
+                Token::Comma => out.push(','),
+                Token::CloseParen => out.push(')'),
+                Token::Whitespace => out.push(' '),
+                Token::Delim(c) => out.push(*c),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn specified_css(name: &str, value: &str) -> Option<Option<String>> {
+        specified(name, &Tokenizer::tokenize(value), &css)
+    }
+
+    #[test]
+    fn math_functions_simplify_in_specified_values() {
+        let v = |name: &str, value: &str| specified_css(name, value).flatten();
+        assert_eq!(v("width", "calc(1px + 2px)").as_deref(), Some("calc(3px)"));
+        assert_eq!(v("width", "calc(1vh + 2px + 3%)").as_deref(), Some("calc(3% + 2px + 1vh)"));
+        assert_eq!(v("width", "min(1in)").as_deref(), Some("calc(96px)"));
+        assert_eq!(v("width", "calc(1px * NaN)").as_deref(), Some("calc(NaN * 1px)"));
+        assert_eq!(v("width", "calc(100px / 0)").as_deref(), Some("calc(infinity * 1px)"));
+        assert_eq!(v("transform", "rotate(acos(-1))").as_deref(), Some("rotate(calc(180deg))"));
+        assert_eq!(v("margin-top", "clamp(none, 2px, 3em)").as_deref(), Some("min(2px, 3em)"));
+        // Percentages of a length do not compare with each other.
+        assert_eq!(v("width", "min(1%, 2%)").as_deref(), Some("min(1%, 2%)"));
+        assert_eq!(v("opacity", "min(10%, 20%)").as_deref(), Some("calc(10%)"));
+        assert_eq!(v("scale", "calc(pow(2, sign(1em - 18px)))").as_deref(), Some("calc(pow(2, sign(1em - 18px)))"));
+        assert_eq!(v("width", "calc(1in)").as_deref(), Some("calc(96px)"));
+        // No math function: left alone.
+        assert_eq!(specified_css("width", "10px"), None);
+    }
+
+    #[test]
+    fn invalid_math_functions_drop_declarations() {
+        let invalid = |name: &str, value: &str| specified_css(name, value) == Some(None);
+        assert!(invalid("border-left-width", "min(0)"));
+        assert!(invalid("border-left-width", "min(1px, 0%)"));
+        assert!(invalid("width", "min(1px, )"));
+        assert!(invalid("width", "calc(1px+2px)"));
+        assert!(invalid("width", "round(nearest, 1px)"));
+        assert!(invalid("transition-delay", "calc(sign(50%) * 1s)"));
+        assert!(invalid("z-index", "clamp(10, none, 20)"));
+        assert!(!invalid("width", "calc(100% - 10px)"));
+    }
+
+    #[test]
+    fn calc_size_values() {
+        let v = |name: &str, value: &str| specified_css(name, value).flatten();
+        assert_eq!(v("height", "calc-size(min-content, size * 2)").as_deref(), Some("calc-size(min-content, 2 * size)"));
+        assert_eq!(v("width", "calc-size(fit-content, 50% + size / 2)").as_deref(), Some("calc-size(fit-content, 50% + (0.5 * size))"));
+        assert_eq!(v("width", "calc-size(calc-size(2in, 30px), 25em)").as_deref(), Some("calc-size(calc-size(192px, 30px), 25em)"));
+        assert_eq!(specified_css("width", "calc-size(any, size)"), Some(None));
+        assert_eq!(specified_css("max-width", "calc-size(auto, size)"), Some(None));
+        assert_eq!(specified_css("margin-left", "calc-size(any, 10px)"), Some(None));
+        assert_eq!(specified_css("width", "calc(calc-size(auto, size))"), Some(None));
+    }
 }

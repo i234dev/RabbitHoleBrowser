@@ -209,14 +209,23 @@ fn ident_constant(k: &str) -> Option<f64> {
     })
 }
 
+/// A token's number as the decimal it was written as (tokens hold
+/// `f32`s: `34.1` must not become `34.099998`).
+fn wide(n: f32) -> f64 {
+    if n.fract() == 0.0 || !n.is_finite() {
+        return f64::from(n);
+    }
+    format!("{n}").parse().unwrap_or(f64::from(n))
+}
+
 fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
     match c {
-        [Token::Number(n)] if !top => Some(Calc::Num(f64::from(*n))),
-        [Token::Percentage(n)] if !top => Some(Calc::Pct(f64::from(*n))),
+        [Token::Number(n)] if !top => Some(Calc::Num(wide(*n))),
+        [Token::Percentage(n)] if !top => Some(Calc::Pct(wide(*n))),
         [Token::Dimension(n, u)] if !top => {
             let u = u.to_ascii_lowercase();
             unit_ty(&u)?;
-            Some(Calc::Dim(f64::from(*n), u))
+            Some(Calc::Dim(wide(*n), u))
         }
         [Token::Ident(k)] if !top => {
             let lower = k.to_ascii_lowercase();
@@ -612,6 +621,8 @@ impl Calc {
     pub fn simplify_in(self, resolved_percentages: bool) -> Calc {
         let p = resolved_percentages;
         match self {
+            // (Absolute dimensions take their canonical unit.)
+            Calc::Dim(..) => self.canonical(),
             Calc::Neg(c) => match c.simplify_in(p) {
                 Calc::Num(n) => Calc::Num(-n),
                 Calc::Pct(n) => Calc::Pct(-n),
