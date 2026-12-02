@@ -967,6 +967,35 @@ fn fetch_metadata_only_reaches_trustworthy_urls() {
     assert!(h.iter().any(|(k, v)| k == "Sec-Fetch-Dest" && v == "image"), "{h:?}");
 }
 
+#[test]
+fn mixed_content_is_blocked_or_upgraded() {
+    // `mixed.test` resolves to this server but is not potentially
+    // trustworthy, like a remote http:// origin.
+    let _ = transport::install_test_hosts(&["mixed.test"]);
+    let srv = serve(Arc::new(|_: &Req| (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec())));
+    let url = Url::parse_absolute(&format!("http://mixed.test:{}/x", srv.port)).unwrap();
+    let secure = Url::parse_absolute("https://secure.test/page").unwrap();
+    let f = Fetcher::isolated();
+    let from_secure = |dest| Request::get(url.clone()).with_dest(dest).with_referer(secure.clone());
+    for dest in [Destination::Script, Destination::Style, Destination::Empty, Destination::IFrame, Destination::Worker] {
+        let err = f.request(&from_secure(dest)).unwrap_err().to_string();
+        assert!(err.contains("Mixed Content"), "{dest:?}: {err}");
+    }
+    assert!(srv.requests().is_empty());
+    // Images, audio and video are requested over https instead (this
+    // plain-text server cannot answer the TLS handshake).
+    for dest in [Destination::Image, Destination::Audio, Destination::Video] {
+        let err = f.request(&from_secure(dest)).unwrap_err().to_string();
+        assert!(!err.contains("Mixed Content"), "{dest:?}: {err}");
+    }
+    assert!(srv.requests().is_empty());
+    // Top-level navigations and insecure clients are not mixed content.
+    assert_eq!(f.request(&from_secure(Destination::Document)).unwrap().body, b"ok");
+    let insecure = Url::parse_absolute("http://plain.test/page").unwrap();
+    assert_eq!(f.request(&Request::get(url.clone()).with_dest(Destination::Script).with_referer(insecure)).unwrap().body, b"ok");
+    assert_eq!(srv.requests().len(), 2);
+}
+
 // ----------------------------------------------------------- live tests
 
 fn live(url: &str) -> (Response, String) {
