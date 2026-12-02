@@ -4838,3 +4838,24 @@ fn web_crypto_rsa_binds_hash_padding_and_labels_to_native_key_operations() {
     assert_eq!(lines, ["RSA-OAEP-256 1,2,3 OperationError InvalidAccessError",
         "RSA-PSS 1024 1,0,1 true false", "false", "RSASSA-PKCS1-v1_5 1024 1,0,1 true false", "done"]);
 }
+
+/// URLPattern: constructor strings with a base URL, named and regexp
+/// groups, canonicalized components and the error cases.
+#[test]
+fn url_pattern_matches_and_canonicalizes() {
+    let out = result_of("<!doctype html>", r#"
+        const p = new URLPattern('/books/:id(\\d+)/*\\?q=:q', 'https://Example.com:443');
+        const m = p.exec('https://example.com/books/12/x/y?q=rust');
+        const parts = [p.protocol, p.hostname, p.port, p.pathname, p.search, String(p.hasRegExpGroups),
+            m.pathname.groups.id, m.pathname.groups[0], m.search.groups.q, String(p.test('https://example.com/books/x/y'))];
+        const h = new URLPattern({ hostname: '{:sub.}?café.com' });
+        parts.push(h.hostname, h.exec({ hostname: 'xn--caf-dma.com' }).hostname.groups.sub === undefined);
+        let errors = 0;
+        for (const bad of [() => new URLPattern({ pathname: '/:a/:a' }), () => new URLPattern('/relative'), () => new URLPattern({ hostname: 'bad hostname' }), () => new URLPattern({ pathname: '()' })]) {
+            try { bad(); } catch (e) { if (e instanceof TypeError) errors++; }
+        }
+        parts.push(errors);
+        window.result = parts.join('|');
+    "#);
+    assert_eq!(out, "'https|example.com||/books/:id(\\d+)/*|q=:q|true|12|x/y|rust|false|{:sub.}?xn--caf-dma.com|true|4'");
+}
