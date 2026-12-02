@@ -20,7 +20,7 @@ fn position(parts: &mut Vec<String>, (x, y): &(Length, Length)) {
     }
 }
 
-fn image(image: &BackgroundImage) -> String {
+pub(super) fn image(image: &BackgroundImage) -> String {
     let mut prelude = Vec::new();
     let (kind, stops, repeating, interp) = match image {
         BackgroundImage::None => return "none".into(),
@@ -85,7 +85,7 @@ fn image(image: &BackgroundImage) -> String {
     format!("{prefix}{kind}-gradient({})",args.join(", "))
 }
 
-fn number(v: f32) -> String {
+pub(super) fn number(v: f32) -> String {
     let r = (v as f64 * 1e6).round() / 1e6;
     format!("{r}")
 }

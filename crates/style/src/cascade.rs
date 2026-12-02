@@ -3166,6 +3166,9 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" | "mask-size" | "-webkit-mask-size" | "mask-position" | "-webkit-mask-position"
         | "mask-repeat" | "-webkit-mask-repeat" | "mask-origin" | "-webkit-mask-origin" | "mask-clip" | "-webkit-mask-clip" => {
             to.mask_layers = from.mask_layers.clone();
+            if matches!(prop, "mask" | "-webkit-mask") {
+                to.mask_border = from.mask_border.clone();
+            }
         }
         "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius" => {
             to.border_radii = from.border_radii;
@@ -3187,6 +3190,23 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 _ => bi.repeat = src.repeat,
             }
             to.border_image = Some(Box::new(bi));
+        }
+        "mask-border" => to.mask_border = from.mask_border.clone(),
+        "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
+            let src = from.mask_border.as_deref().cloned().unwrap_or_default();
+            let mut mb = to.mask_border.as_deref().cloned().unwrap_or_default();
+            match prop {
+                "mask-border-source" => mb.image.source = src.image.source,
+                "mask-border-slice" => {
+                    mb.image.slice = src.image.slice;
+                    mb.image.fill = src.image.fill;
+                }
+                "mask-border-width" => mb.image.width = src.image.width,
+                "mask-border-outset" => mb.image.outset = src.image.outset,
+                "mask-border-repeat" => mb.image.repeat = src.image.repeat,
+                _ => mb.luminance = src.luminance,
+            }
+            to.mask_border = if mb == MaskBorder::default() { None } else { Some(Box::new(mb)) };
         }
         "text-shadow" => to.text_shadow = from.text_shadow.clone(),
         "transform" => {

@@ -1218,6 +1218,35 @@ impl Default for BorderImage {
     }
 }
 
+/// The `mask-border` longhands (CSS Masking 1 §8): the `border-image`
+/// model with its own initial values, and `mask-border-mode`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskBorder {
+    pub image: BorderImage,
+    /// `mask-border-mode: luminance` (else `alpha`).
+    pub luminance: bool,
+}
+
+impl MaskBorder {
+    /// The initial `mask-border-*` values as a border image.
+    pub fn initial_image() -> BorderImage {
+        BorderImage {
+            source: BackgroundImage::None,
+            slice: [Length::Px(0.0); 4],
+            fill: false,
+            width: [BorderImageWidth::Auto; 4],
+            outset: [BorderImageWidth::Number(0.0); 4],
+            repeat: (BorderImageRepeat::Stretch, BorderImageRepeat::Stretch),
+        }
+    }
+}
+
+impl Default for MaskBorder {
+    fn default() -> Self {
+        MaskBorder { image: MaskBorder::initial_image(), luminance: false }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackgroundSize {
     Auto,
@@ -2065,6 +2094,8 @@ pub struct ComputedStyle {
     pub mask_layers: Vec<BackgroundLayer>,
     /// `border-image-*` (None: all initial).
     pub border_image: Option<Box<BorderImage>>,
+    /// `mask-border-*` (None: all initial).
+    pub mask_border: Option<Box<MaskBorder>>,
     /// Corner radii (top-left, top-right, bottom-right, bottom-left), each
     /// (horizontal, vertical). `border_radius` keeps the largest for
     /// compatibility with older code paths.
@@ -2493,6 +2524,7 @@ impl ComputedStyle {
             background_layers: Vec::new(),
             mask_layers: Vec::new(),
             border_image: None,
+            mask_border: None,
             border_radii: [(Length::ZERO, Length::ZERO); 4],
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),

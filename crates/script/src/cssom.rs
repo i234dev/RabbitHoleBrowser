@@ -1200,6 +1200,43 @@ fn length_css(l: &Length, base: f32) -> String {
     }
 }
 
+/// A computed `mask-border-*` longhand.
+fn mask_border_css(mb: rabbithole_style::MaskBorder, prop: &str) -> String {
+    use rabbithole_style::{BorderImageRepeat, BorderImageWidth};
+    let bi = &mb.image;
+    let widths = |w: &[BorderImageWidth; 4]| quad(&w.iter().map(|w| match w {
+        BorderImageWidth::Number(n) => images::number(*n),
+        BorderImageWidth::Length(Length::Percent(p)) => format!("{}%", images::number(*p)),
+        BorderImageWidth::Length(Length::Calc(v, p)) if *p == 0.0 => px(*v),
+        BorderImageWidth::Length(Length::Calc(v, p)) if *v == 0.0 => format!("{}%", images::number(*p)),
+        BorderImageWidth::Length(Length::Calc(v, p)) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        BorderImageWidth::Length(l) => length_css(l, 0.0),
+        BorderImageWidth::Auto => "auto".into(),
+    }).collect::<Vec<_>>());
+    let repeat = |r: BorderImageRepeat| match r {
+        BorderImageRepeat::Stretch => "stretch",
+        BorderImageRepeat::Repeat => "repeat",
+        BorderImageRepeat::Round => "round",
+        BorderImageRepeat::Space => "space",
+    };
+    match prop {
+        "mask-border-source" => images::image(&bi.source),
+        "mask-border-slice" => {
+            let v = quad(&bi.slice.iter().map(|l| match l {
+                Length::Percent(p) => format!("{}%", images::number(*p)),
+                l => images::number(l.resolve_or_zero(0.0)),
+            }).collect::<Vec<_>>());
+            if bi.fill { format!("{v} fill") } else { v }
+        }
+        "mask-border-width" => widths(&bi.width),
+        "mask-border-outset" => widths(&bi.outset),
+        "mask-border-repeat" => {
+            if bi.repeat.0 == bi.repeat.1 { repeat(bi.repeat.0).into() } else { format!("{} {}", repeat(bi.repeat.0), repeat(bi.repeat.1)) }
+        }
+        _ => if mb.luminance { "luminance".into() } else { "alpha".into() },
+    }
+}
+
 fn quad(values: &[String]) -> String {
     let mut count = values.len();
     if count == 4 && values[3] == values[1] { count = 3; }
@@ -1834,6 +1871,9 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "border-image-width" => "1".into(),
         "border-image-outset" => "0".into(),
         "border-image-repeat" => "stretch".into(),
+        "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
+            mask_border_css(s.mask_border.as_deref().cloned().unwrap_or_default(), prop)
+        }
         "background-attachment" => if s.background_layers.first().is_some_and(|l| l.fixed) { "fixed".into() } else { "scroll".into() },
         "background-clip" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::BorderBox, |l| l.clip)).into(),
         "background-origin" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::PaddingBox, |l| l.origin)).into(),
