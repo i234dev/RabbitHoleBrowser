@@ -2317,8 +2317,8 @@ fn a_to_string(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// separate from the `value` attribute)? Other modes reflect the attribute
 /// (HTML §4.10.5.4).
 fn input_value_mode_is_value(n: NodeRef) -> bool {
-    let ty = get_attribute(n, "type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
-    !matches!(ty.as_str(), "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio" | "file")
+    let ty = with_doc(n.doc, |doc| crate::input_value::input_type_keyword(doc.attr(n.node, "type")));
+    crate::input_value::value_mode(ty) == crate::input_value::ValueMode::Value
 }
 
 /// The current value of a text-like control (dirty value, else default).
@@ -2334,7 +2334,7 @@ fn input_value_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
         "select" => select_value(n),
         "option" => with_doc(n.doc, |doc| doc.option_value(n.node)),
         "button" => get_attribute(n, "value").unwrap_or_default(),
-        "input" if input_value_mode_is_value(n) => control_value(n).unwrap_or_default(),
+        "input" if input_value_mode_is_value(n) => crate::input_value::current_value(n),
         _ => {
             let ty = get_attribute(n, "type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
             if ty == "file" {
@@ -2361,9 +2361,19 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     if tag == "select" {
         set_select_value(realm, n, &v);
     } else if tag == "textarea" || (tag == "input" && input_value_mode_is_value(n)) {
-        // "value" mode: set the dirty value; the attribute is the default.
+        // "value" mode: set the dirty value (sanitized for the type); the
+        // attribute is the default.
+        let v = if tag == "input" {
+            with_doc(n.doc, |doc| {
+                let ty = crate::input_value::input_type_keyword(doc.attr(n.node, "type"));
+                let attr = |name: &str| doc.attr(n.node, name).map(str::to_string);
+                crate::input_value::sanitize(ty, &v, &attr)
+            })
+        } else {
+            v
+        };
         with_doc(n.doc, |doc| {
-            let old = if tag == "textarea" { doc.control_value(n.node).map(str::to_string).unwrap_or_else(|| doc.text_content(n.node)) } else { doc.control_value(n.node).unwrap_or("").to_string() };
+            let old = if tag == "textarea" { doc.control_value(n.node).map(str::to_string).unwrap_or_else(|| doc.text_content(n.node)) } else { crate::input_value::current_value(n) };
             doc.set_control_value(n.node, Some(&v));
             if old != v {
                 let end = v.encode_utf16().count();
@@ -3702,7 +3712,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(input, "selectionStart", Some(input_selection_start), Some(input_selection_start_set), ACC);
     realm.define_accessor(input, "selectionEnd", Some(input_selection_end), Some(input_selection_end_set), ACC);
     realm.define_accessor(input, "selectionDirection", Some(input_selection_direction), Some(input_selection_direction_set), ACC);
-    realm.define_accessor(input, "valueAsNumber", Some(input_value_as_number), Some(input_value_set), ACC);
+    realm.define_accessor(input, "valueAsNumber", Some(input_value_as_number), Some(input_value_as_number_set), ACC);
     realm.define_accessor(input, "list", Some(input_list), None, ACC);
     realm.define_method(input, "select", 0, input_select);
     realm.define_method(input, "setSelectionRange", 2, input_set_selection_range);
@@ -3710,8 +3720,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(input, "checkValidity", 0, input_check_validity);
     realm.define_method(input, "reportValidity", 0, input_check_validity);
     realm.define_method(input, "setCustomValidity", 1, input_set_custom_validity);
-    realm.define_method(input, "stepUp", 0, e_noop);
-    realm.define_method(input, "stepDown", 0, e_noop);
+    realm.define_method(input, "stepUp", 0, input_step_up);
+    realm.define_method(input, "stepDown", 0, input_step_down);
     realm.define_method(input, "showPicker", 0, e_noop);
     for (p, at) in [("name", "name"), ("placeholder", "placeholder"), ("min", "min"), ("max", "max"), ("step", "step"), ("pattern", "pattern"), ("accept", "accept"), ("alt", "alt"), ("dirName", "dirname")] {
         reflect(realm, input, p, at, Reflect::Str);
@@ -4598,10 +4608,69 @@ fn e_set_attribute_node(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     Ok(Value::Null)
 }
 
+fn input_type_of(n: NodeRef) -> &'static str {
+    with_doc(n.doc, |doc| crate::input_value::input_type_keyword(doc.attr(n.node, "type")))
+}
+
 fn input_value_as_number(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let v = input_value_get(realm, this, &[])?;
-    let s = realm.to_rust_string(v)?;
-    Ok(Value::Number(s.trim().parse::<f64>().unwrap_or(f64::NAN)))
+    let n = this_node(realm, &this, "valueAsNumber")?;
+    let ty = input_type_of(n);
+    if !crate::input_value::has_numeric_value(ty) {
+        return Ok(Value::Number(f64::NAN));
+    }
+    let v = crate::input_value::current_value(n);
+    Ok(Value::Number(crate::input_value::string_to_number(ty, &v).unwrap_or(f64::NAN)))
+}
+
+fn input_value_as_number_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "valueAsNumber")?;
+    let x = realm.to_number(arg(args, 0))?;
+    if x.is_infinite() {
+        return Err(realm.throw_type_error("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite."));
+    }
+    let ty = input_type_of(n);
+    if !crate::input_value::has_numeric_value(ty) {
+        return Err(crate::misc::dom_exception(realm, "InvalidStateError", "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values."));
+    }
+    let s = if x.is_nan() { String::new() } else { crate::input_value::number_to_string(ty, x).unwrap_or_default() };
+    input_value_set(realm, this, &[Value::str(&s)])
+}
+
+fn input_step(realm: &mut Realm, this: Value, args: &[Value], up: bool) -> JsResult<Value> {
+    let name = if up { "stepUp" } else { "stepDown" };
+    let n = this_node(realm, &this, name)?;
+    let count = match arg(args, 0).v() {
+        V::Undefined => 1.0,
+        _ => {
+            let x = realm.to_number(arg(args, 0))?;
+            // `long`: ToInt32.
+            if x.is_finite() { (x.trunc() as i64 as i32) as f64 } else { 0.0 }
+        }
+    };
+    let ty = input_type_of(n);
+    let value = crate::input_value::current_value(n);
+    let r = with_doc(n.doc, |doc| {
+        let attr = |a: &str| doc.attr(n.node, a).map(str::to_string);
+        crate::input_value::step(ty, &value, count, up, &attr)
+    });
+    match r {
+        Err(crate::input_value::StepError::InvalidState(msg)) => {
+            Err(crate::misc::dom_exception(realm, "InvalidStateError", &format!("Failed to execute '{name}' on 'HTMLInputElement': {msg}")))
+        }
+        Ok(None) => Ok(Value::Undefined),
+        Ok(Some(s)) => {
+            input_value_set(realm, this, &[Value::str(&s)])?;
+            Ok(Value::Undefined)
+        }
+    }
+}
+
+fn input_step_up(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    input_step(realm, this, args, true)
+}
+
+fn input_step_down(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    input_step(realm, this, args, false)
 }
 
 fn ta_text_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

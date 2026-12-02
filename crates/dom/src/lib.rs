@@ -1340,6 +1340,12 @@ impl Document {
         self.control_values.get(&id).map(|s| s.as_str()).or_else(|| self.attr(id, "value"))
     }
 
+    /// Whether the control's value was changed by the user or a script
+    /// (its dirty value flag).
+    pub fn control_value_is_dirty(&self, id: NodeId) -> bool {
+        self.control_values.contains_key(&id)
+    }
+
     pub fn supports_control_selection(&self, id: NodeId) -> bool {
         match self.tag(id) {
             Some("textarea") => true,

@@ -33,6 +33,7 @@ pub use rabbithole_media::player::VideoReader;
 mod node;
 mod reflect;
 mod inner_text;
+mod input_value;
 mod canvas2d;
 mod webcrypto;
 pub use webcrypto::integrity_matches;
