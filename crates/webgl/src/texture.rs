@@ -93,7 +93,29 @@ impl Default for Texture {
     }
 }
 
+/// Sampling state: a texture's own parameters or a bound sampler object's.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Params {
+    pub min: u32,
+    pub mag: u32,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+    pub wrap_r: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub compare_mode: u32,
+    pub compare_func: u32,
+}
+impl Default for Params {
+    fn default() -> Self {
+        Params { min: gl::NEAREST_MIPMAP_LINEAR, mag: gl::LINEAR, wrap_s: gl::REPEAT, wrap_t: gl::REPEAT, wrap_r: gl::REPEAT, min_lod: -1000.0, max_lod: 1000.0, compare_mode: gl::NONE, compare_func: gl::LEQUAL }
+    }
+}
+
 impl Texture {
+    pub(super) fn params(&self) -> Params {
+        Params { min: self.min, mag: self.mag, wrap_s: self.wrap_s, wrap_t: self.wrap_t, wrap_r: self.wrap_r, min_lod: self.min_lod, max_lod: self.max_lod, compare_mode: self.compare_mode, compare_func: self.compare_func }
+    }
     pub(super) fn level(&self, face: usize, level: u32) -> Option<&Level> {
         self.faces.get(face)?.get(level as usize)?.as_ref()
     }
@@ -134,14 +156,14 @@ impl Texture {
             self.max_level
         }
     }
-    fn min_base_filter(&self) -> u32 {
-        match self.min {
+    fn min_base_filter(p: &Params) -> u32 {
+        match p.min {
             gl::LINEAR | gl::LINEAR_MIPMAP_NEAREST | gl::LINEAR_MIPMAP_LINEAR => gl::LINEAR,
             _ => gl::NEAREST,
         }
     }
     /// Texture completeness (GLES 3.0 §3.8.13) for the given context version.
-    fn complete(&self, webgl1: bool) -> bool {
+    fn complete(&self, p: &Params, webgl1: bool) -> bool {
         let base = self.base_level;
         let Some(b) = self.level(0, base) else { return false };
         if b.w == 0 || b.h == 0 || b.d == 0 {
@@ -155,15 +177,15 @@ impl Texture {
                 }
             }
         }
-        let mipmapped = !matches!(self.min, gl::NEAREST | gl::LINEAR);
-        let filtered = self.mag == gl::LINEAR || matches!(self.min, gl::LINEAR | gl::LINEAR_MIPMAP_LINEAR | gl::LINEAR_MIPMAP_NEAREST | gl::NEAREST_MIPMAP_LINEAR);
-        let compare = self.compare_mode == gl::COMPARE_REF_TO_TEXTURE && b.fmt.kind == Kind::Depth;
+        let mipmapped = !matches!(p.min, gl::NEAREST | gl::LINEAR);
+        let filtered = p.mag == gl::LINEAR || matches!(p.min, gl::LINEAR | gl::LINEAR_MIPMAP_LINEAR | gl::LINEAR_MIPMAP_NEAREST | gl::NEAREST_MIPMAP_LINEAR);
+        let compare = p.compare_mode == gl::COMPARE_REF_TO_TEXTURE && b.fmt.kind == Kind::Depth;
         if filtered && !b.fmt.filterable && !compare {
             return false;
         }
         if webgl1 {
             let npot = !b.w.is_power_of_two() || !b.h.is_power_of_two();
-            if npot && (mipmapped || self.wrap_s != gl::CLAMP_TO_EDGE || self.wrap_t != gl::CLAMP_TO_EDGE) {
+            if npot && (mipmapped || p.wrap_s != gl::CLAMP_TO_EDGE || p.wrap_t != gl::CLAMP_TO_EDGE) {
                 return false;
             }
         }
@@ -276,6 +298,13 @@ impl Context {
             self.bound_textures.get(unit).copied().unwrap_or(0)
         } else {
             self.bound_other.get(unit).map_or(0, |b| b[slot - 1])
+        }
+    }
+    /// Sampling parameters on `unit`: the bound sampler object's, else the texture's.
+    pub(super) fn unit_params(&self, unit: u32, t: &Texture) -> Params {
+        match self.bound_samplers.get(unit as usize).and_then(|id| self.samplers.get(id)) {
+            Some(sampler) => *sampler,
+            None => t.params(),
         }
     }
     /// Texture bound to the active unit for `target` (a cube face selects the cube map).
@@ -822,7 +851,7 @@ impl Context {
     pub(super) fn fetch(&self, unit: u32, dim: SamplerDim, p: [i32; 3], lod: i32) -> [u32; 4] {
         let id = self.unit_texture(unit as usize, dim_slot(dim));
         let Some(t) = self.textures.get(&id) else { return [0; 4] };
-        if !t.complete(!self.webgl2()) {
+        if !t.complete(&self.unit_params(unit, t), !self.webgl2()) {
             return [0; 4];
         }
         let level = t.base_level as i32 + lod;
@@ -839,7 +868,8 @@ impl Context {
         let black = [0, 0, 0, 1f32.to_bits()];
         let id = self.unit_texture(unit as usize, dim_slot(dim));
         let Some(t) = self.textures.get(&id) else { return black };
-        if !t.complete(!self.webgl2()) {
+        let p = self.unit_params(unit, t);
+        if !t.complete(&p, !self.webgl2()) {
             return match t.level(0, t.base_level).map(|l| l.fmt.kind) {
                 Some(Kind::Int | Kind::Uint) => [0, 0, 0, 1],
                 _ => black,
@@ -859,25 +889,25 @@ impl Context {
             }
             _ => 0.0,
         };
-        let lambda = (lod.unwrap_or(implicit) + bias).clamp(t.min_lod, t.max_lod);
+        let lambda = (lod.unwrap_or(implicit) + bias).clamp(p.min_lod, p.max_lod);
         let base = t.base_level;
         let max = t.effective_max_level();
-        let mipmapped = !matches!(t.min, gl::NEAREST | gl::LINEAR);
+        let mipmapped = !matches!(p.min, gl::NEAREST | gl::LINEAR);
         let (filter, levels): (u32, [(u32, f32); 2]) = if lambda <= 0.0 || !mipmapped {
-            (if lambda <= 0.0 { t.mag } else { t.min_base_filter() }, [(base, 1.0), (base, 0.0)])
+            (if lambda <= 0.0 { p.mag } else { Texture::min_base_filter(&p) }, [(base, 1.0), (base, 0.0)])
         } else {
             let last_defined = (base..=max.min(base + 32)).take_while(|l| t.level(face, *l).is_some()).last().unwrap_or(base);
             let lmax = last_defined as f32;
-            match t.min {
+            match p.min {
                 gl::NEAREST_MIPMAP_NEAREST | gl::LINEAR_MIPMAP_NEAREST => {
                     let level = (base as f32 + (lambda + 0.5).ceil() - 1.0).min(lmax) as u32;
-                    (if t.min == gl::LINEAR_MIPMAP_NEAREST { gl::LINEAR } else { gl::NEAREST }, [(level, 1.0), (level, 0.0)])
+                    (if p.min == gl::LINEAR_MIPMAP_NEAREST { gl::LINEAR } else { gl::NEAREST }, [(level, 1.0), (level, 0.0)])
                 }
                 _ => {
                     let l0 = (base as f32 + lambda.floor()).min(lmax) as u32;
                     let l1 = (l0 + 1).min(lmax as u32);
                     let frac = lambda.fract();
-                    (if t.min == gl::LINEAR_MIPMAP_LINEAR { gl::LINEAR } else { gl::NEAREST }, [(l0, 1.0 - frac), (l1, frac)])
+                    (if p.min == gl::LINEAR_MIPMAP_LINEAR { gl::LINEAR } else { gl::NEAREST }, [(l0, 1.0 - frac), (l1, frac)])
                 }
             }
         };
@@ -887,7 +917,7 @@ impl Context {
                 continue;
             }
             let Some(l) = t.level(face, level) else { continue };
-            let v = sample_level(t, l, dim, uv, filter, offset, compare);
+            let v = sample_level(&p, l, dim, uv, filter, offset, compare);
             if matches!(l.fmt.kind, Kind::Int | Kind::Uint) {
                 return v;
             }
@@ -986,7 +1016,7 @@ fn compare_depth(func: u32, r: f32, d: f32) -> f32 {
     pass as u32 as f32
 }
 
-fn sample_level(t: &Texture, l: &Level, dim: SamplerDim, uv: [f32; 3], filter: u32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4] {
+fn sample_level(t: &Params, l: &Level, dim: SamplerDim, uv: [f32; 3], filter: u32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4] {
     let integer = matches!(l.fmt.kind, Kind::Int | Kind::Uint);
     let filter = if integer { gl::NEAREST } else { filter };
     let (wrap_s, wrap_t) = if dim == SamplerDim::Cube { (gl::CLAMP_TO_EDGE, gl::CLAMP_TO_EDGE) } else { (t.wrap_s, t.wrap_t) };
@@ -1028,4 +1058,69 @@ fn sample_level(t: &Texture, l: &Level, dim: SamplerDim, uv: [f32; 3], filter: u
         }
     }
     out.map(f32::to_bits)
+}
+
+impl Context {
+    pub fn create_sampler(&mut self) -> u32 {
+        let id = self.id();
+        if id != 0 {
+            self.samplers.insert(id, Params::default());
+        }
+        id
+    }
+    pub fn delete_sampler(&mut self, id: u32) {
+        self.samplers.remove(&id);
+        for b in &mut self.bound_samplers {
+            if *b == id {
+                *b = 0;
+            }
+        }
+    }
+    pub fn is_sampler(&self, id: u32) -> bool {
+        self.samplers.contains_key(&id)
+    }
+    pub fn bind_sampler(&mut self, unit: u32, id: u32) -> Result<()> {
+        if unit >= MAX_TEXTURE_UNITS {
+            return Err(Error::InvalidValue);
+        }
+        if id != 0 && !self.samplers.contains_key(&id) {
+            return Err(Error::InvalidOperation);
+        }
+        self.bound_samplers[unit as usize] = id;
+        Ok(())
+    }
+    pub fn sampler_parameter(&mut self, id: u32, pname: u32, fvalue: f32, ivalue: i32) -> Result<()> {
+        let p = self.samplers.get_mut(&id).ok_or(Error::InvalidOperation)?;
+        let value = ivalue as u32;
+        let wrap = |v: u32| matches!(v, gl::CLAMP_TO_EDGE | gl::REPEAT | gl::MIRRORED_REPEAT);
+        match pname {
+            gl::TEXTURE_MIN_FILTER if matches!(value, gl::NEAREST | gl::LINEAR | gl::NEAREST_MIPMAP_NEAREST | gl::LINEAR_MIPMAP_NEAREST | gl::NEAREST_MIPMAP_LINEAR | gl::LINEAR_MIPMAP_LINEAR) => p.min = value,
+            gl::TEXTURE_MAG_FILTER if matches!(value, gl::NEAREST | gl::LINEAR) => p.mag = value,
+            gl::TEXTURE_WRAP_S if wrap(value) => p.wrap_s = value,
+            gl::TEXTURE_WRAP_T if wrap(value) => p.wrap_t = value,
+            gl::TEXTURE_WRAP_R if wrap(value) => p.wrap_r = value,
+            gl::TEXTURE_MIN_LOD => p.min_lod = fvalue,
+            gl::TEXTURE_MAX_LOD => p.max_lod = fvalue,
+            gl::TEXTURE_COMPARE_MODE if matches!(value, gl::NONE | gl::COMPARE_REF_TO_TEXTURE) => p.compare_mode = value,
+            gl::TEXTURE_COMPARE_FUNC if (gl::NEVER..=gl::ALWAYS).contains(&value) => p.compare_func = value,
+            gl::TEXTURE_MIN_FILTER | gl::TEXTURE_MAG_FILTER | gl::TEXTURE_WRAP_S | gl::TEXTURE_WRAP_T | gl::TEXTURE_WRAP_R | gl::TEXTURE_COMPARE_MODE | gl::TEXTURE_COMPARE_FUNC => return Err(Error::InvalidEnum),
+            _ => return Err(Error::InvalidEnum),
+        }
+        Ok(())
+    }
+    pub fn sampler_parameter_value(&self, id: u32, pname: u32) -> Result<f64> {
+        let p = self.samplers.get(&id).ok_or(Error::InvalidOperation)?;
+        Ok(match pname {
+            gl::TEXTURE_MIN_FILTER => p.min as f64,
+            gl::TEXTURE_MAG_FILTER => p.mag as f64,
+            gl::TEXTURE_WRAP_S => p.wrap_s as f64,
+            gl::TEXTURE_WRAP_T => p.wrap_t as f64,
+            gl::TEXTURE_WRAP_R => p.wrap_r as f64,
+            gl::TEXTURE_MIN_LOD => p.min_lod as f64,
+            gl::TEXTURE_MAX_LOD => p.max_lod as f64,
+            gl::TEXTURE_COMPARE_MODE => p.compare_mode as f64,
+            gl::TEXTURE_COMPARE_FUNC => p.compare_func as f64,
+            _ => return Err(Error::InvalidEnum),
+        })
+    }
 }

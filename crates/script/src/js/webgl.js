@@ -98,7 +98,7 @@
   }
   function wrap(s, kind, id, extra = {}) {
     if (!id) { flag(s, GL.OUT_OF_MEMORY); return null; }
-    const C = { Shader: WebGLShader, Program: WebGLProgram, Buffer: WebGLBuffer, VertexArrayObject: WebGLVertexArrayObject, Texture: WebGLTexture, Framebuffer: WebGLFramebuffer, Renderbuffer: WebGLRenderbuffer }[kind];
+    const C = { Shader: WebGLShader, Program: WebGLProgram, Buffer: WebGLBuffer, VertexArrayObject: WebGLVertexArrayObject, Sampler: WebGLSampler, Texture: WebGLTexture, Framebuffer: WebGLFramebuffer, Renderbuffer: WebGLRenderbuffer }[kind];
     const object = Object.create(C.prototype);
     objects.set(object, { context: s, kind, id, deleted: false, ...extra });
     return object;
@@ -232,6 +232,9 @@
   class WebGLFramebuffer extends WebGLObject { constructor() { illegal(); } }
   class WebGLRenderbuffer extends WebGLObject { constructor() { illegal(); } }
   class WebGLVertexArrayObject extends WebGLObject { constructor() { illegal(); } }
+  class WebGLSampler extends WebGLObject { constructor() { illegal(); } }
+  class WebGLQuery extends WebGLObject { constructor() { illegal(); } }
+  class WebGLSync extends WebGLObject { constructor() { illegal(); } }
   class WebGLUniformLocation { constructor() { illegal(); } }
   class WebGLActiveInfo { constructor() { illegal(); } }
   class WebGLShaderPrecisionFormat { constructor() { illegal(); } }
@@ -750,7 +753,7 @@
     hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if (args.length > maxArgs) { flag(s, GL.INVALID_OPERATION); return null; } return base.apply(this, args); });
   }
   for (const [name, value] of entries({ ...GL, VERTEX_ARRAY_BINDING: 0x85B5, MAX_ELEMENT_INDEX: 0x8D6B, VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9, READ_FRAMEBUFFER_BINDING: 0x8CAA, DRAW_FRAMEBUFFER_BINDING: 0x8CA6, BACK: 0x0405, READ_BUFFER: 0x0C02, DRAW_BUFFER0: 0x8825, MAX_DRAW_BUFFERS: 0x8824, MAX_COLOR_ATTACHMENTS: 0x8CDF })) { defineProperty(WebGL2RenderingContext, name, { value, enumerable: true }); if (!(name in WebGL2RenderingContext.prototype)) defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true }); }
-  for (const name of ['compressedTexImage3D', 'compressedTexSubImage3D', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createQuery', 'deleteQuery', 'isQuery', 'beginQuery', 'endQuery', 'getQuery', 'getQueryParameter', 'createSampler', 'deleteSampler', 'isSampler', 'bindSampler', 'samplerParameteri', 'samplerParameterf', 'getSamplerParameter', 'fenceSync', 'isSync', 'deleteSync', 'clientWaitSync', 'waitSync', 'getSyncParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
+  for (const name of ['compressedTexImage3D', 'compressedTexSubImage3D', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
   {
     const gl2 = (name, fn) => hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); return fn(s, ...args); });
     gl2('vertexAttribIPointer', (s, location, size, type, stride, byteOffset) => {
@@ -785,6 +788,50 @@
       const r = call(s, 'getBufferSubData', target >>> 0, +srcByteOffset, bytes); if (r.error) return;
       view.set(new Uint8Array(r.value), start);
     });
+    // Queries: occlusion results come from the native count of fragments that
+    // passed; results become available only after control returns to the event loop.
+    const later = (f) => { if (typeof g.setTimeout === 'function') g.setTimeout(f, 0); else queueMicrotask(f); };
+    const queryTargets = [0x8C2F, 0x8D6A, 0x8C88];
+    gl2('createQuery', (s) => { const q = Object.create(WebGLQuery.prototype); objects.set(q, { context: s, kind: 'Query', deleted: false, target: 0, result: 0, available: false }); return q; });
+    gl2('deleteQuery', (s, q) => { if (q === null) return; const o = objects.get(q); if (!o || o.kind !== 'Query') throw new TypeError('Expected WebGLQuery'); if (o.context !== s) { flag(s, GL.INVALID_OPERATION); return; } if (s.activeQueries && s.activeQueries[o.target] === q) s.activeQueries[o.target] = null; o.deleted = true; });
+    gl2('isQuery', (s, q) => { const o = objects.get(q); return !!o && o.kind === 'Query' && o.context === s && !o.deleted && o.target !== 0; });
+    gl2('beginQuery', (s, target, q) => {
+      target >>>= 0; if (!queryTargets.includes(target)) { flag(s, GL.INVALID_ENUM); return; }
+      const o = objects.get(q); if (!o || o.kind !== 'Query') throw new TypeError('Expected WebGLQuery');
+      s.activeQueries = s.activeQueries || {};
+      const conflict = target !== 0x8C88 ? (s.activeQueries[0x8C2F] || s.activeQueries[0x8D6A]) : s.activeQueries[target];
+      if (o.context !== s || o.deleted || conflict || (o.target && o.target !== target) || Object.values(s.activeQueries).includes(q)) { flag(s, GL.INVALID_OPERATION); return; }
+      o.target = target; o.available = false; o.start = call(s, 'samplesPassed').value; s.activeQueries[target] = q;
+    });
+    gl2('endQuery', (s, target) => {
+      target >>>= 0; if (!queryTargets.includes(target)) { flag(s, GL.INVALID_ENUM); return; }
+      const q = (s.activeQueries || {})[target]; if (!q) { flag(s, GL.INVALID_OPERATION); return; }
+      const o = objects.get(q); s.activeQueries[target] = null;
+      o.result = target === 0x8C88 ? 0 : (call(s, 'samplesPassed').value - o.start > 0 ? 1 : 0);
+      const token = o.token = {}; later(() => { if (o.token === token) o.available = true; });
+    });
+    gl2('getQuery', (s, target, pname) => { target >>>= 0; if (!queryTargets.includes(target) || (pname >>> 0) !== 0x8865) { flag(s, GL.INVALID_ENUM); return null; } return (s.activeQueries || {})[target] || null; });
+    gl2('getQueryParameter', (s, q, pname) => {
+      const o = objects.get(q); if (!o || o.kind !== 'Query') throw new TypeError('Expected WebGLQuery');
+      if (o.context !== s || o.deleted || !o.target || Object.values(s.activeQueries || {}).includes(q)) { flag(s, GL.INVALID_OPERATION); return null; }
+      pname >>>= 0; if (pname === 0x8867) return o.available; if (pname === 0x8866) return o.available ? (o.target === 0x8C88 ? o.result : !!o.result) : (o.target === 0x8C88 ? 0 : false);
+      flag(s, GL.INVALID_ENUM); return null;
+    });
+    // Sync objects signal once control returns to the event loop.
+    gl2('fenceSync', (s, condition, flags) => { if ((condition >>> 0) !== 0x9117) { flag(s, GL.INVALID_ENUM); return null; } if ((flags >>> 0) !== 0) { flag(s, GL.INVALID_VALUE); return null; } const y = Object.create(WebGLSync.prototype); const o = { context: s, kind: 'Sync', deleted: false, signaled: false }; objects.set(y, o); later(() => { o.signaled = true; }); return y; });
+    const sync = (s, y) => { const o = objects.get(y); if (!o || o.kind !== 'Sync') throw new TypeError('Expected WebGLSync'); if (o.context !== s || o.deleted) { flag(s, GL.INVALID_VALUE); return null; } return o; };
+    gl2('isSync', (s, y) => { const o = objects.get(y); return !!o && o.kind === 'Sync' && o.context === s && !o.deleted; });
+    gl2('deleteSync', (s, y) => { if (y === null) return; const o = sync(s, y); if (o) o.deleted = true; });
+    gl2('clientWaitSync', (s, y, flags, timeout) => { const o = sync(s, y); if (!o) return 0x911D; if ((flags >>> 0) & ~1) { flag(s, GL.INVALID_VALUE); return 0x911D; } return o.signaled ? 0x911A : 0x911B; });
+    gl2('waitSync', (s, y, flags, timeout) => { const o = sync(s, y); if (!o) return; if ((flags >>> 0) !== 0 || timeout !== -1) flag(s, GL.INVALID_VALUE); });
+    gl2('getSyncParameter', (s, y, pname) => { const o = sync(s, y); if (!o) return null; switch (pname >>> 0) { case 0x9112: return 0x9116; case 0x9113: return 0x9117; case 0x9114: return o.signaled ? 0x9119 : 0x9118; case 0x9115: return 0; } flag(s, GL.INVALID_ENUM); return null; });
+    gl2('createSampler', (s) => { const r = call(s, 'createSampler'); return r.error ? null : wrap(s, 'Sampler', r.value, {}); });
+    gl2('deleteSampler', (s, object) => { if (object === null) return; const o = owned(s, object, 'Sampler', false, true); if (o && !o.deleted && !call(s, 'deleteSampler', o.id).error) o.deleted = true; });
+    gl2('isSampler', (s, object) => { const o = objects.get(object); return !!o && o.context === s && o.kind === 'Sampler' && !o.deleted; });
+    gl2('bindSampler', (s, unit, object) => { const o = owned(s, object, 'Sampler', true); if (o) call(s, 'bindSampler', unit >>> 0, o.id); });
+    gl2('samplerParameteri', (s, object, pname, value) => { const o = owned(s, object, 'Sampler'); if (o) call(s, 'samplerParameter', o.id, pname >>> 0, value | 0); });
+    gl2('samplerParameterf', (s, object, pname, value) => { const o = owned(s, object, 'Sampler'); if (o) call(s, 'samplerParameter', o.id, pname >>> 0, Math.fround(+value)); });
+    gl2('getSamplerParameter', (s, object, pname) => { const o = owned(s, object, 'Sampler'); if (!o) return null; const r = call(s, 'getSamplerParameter', o.id, pname >>> 0); return r.error ? null : r.value; });
     gl2('texImage3D', (s, ...a) => { if (a.length < 10) throw new TypeError('Not enough arguments'); uploadTexture(s, false, a, 3); });
     gl2('texSubImage3D', (s, ...a) => { if (a.length < 11) throw new TypeError('Not enough arguments'); uploadTexture(s, true, a, 3); });
     gl2('texStorage2D', (s, target, levels, internal, w, h) => { call(s, 'texStorage', target >>> 0, levels | 0, internal >>> 0, w | 0, h | 0, 1); });
@@ -797,7 +844,7 @@
     for (const n of [1, 2, 3, 4]) gl2('uniform' + n + 'uiv', (s, l, v, o, len) => uniform(s, l, v, n, 2, o, len));
     for (const [c, r] of [[2, 3], [3, 2], [2, 4], [4, 2], [3, 4], [4, 3]]) gl2('uniformMatrix' + c + 'x' + r + 'fv', (s, l, t, v, o, len) => matrix(s, l, t, v, c, r, o, len));
   }
-  for (const C of [WebGLObject, WebGL2RenderingContext, WebGLVertexArrayObject, WebGLRenderingContext, WebGLShader, WebGLProgram, WebGLBuffer, WebGLTexture, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat, WebGLContextEvent]) { tag(C, C.name); hidden(exports, C.name, C); }
+  for (const C of [WebGLObject, WebGL2RenderingContext, WebGLVertexArrayObject, WebGLSampler, WebGLQuery, WebGLSync, WebGLRenderingContext, WebGLShader, WebGLProgram, WebGLBuffer, WebGLTexture, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat, WebGLContextEvent]) { tag(C, C.name); hidden(exports, C.name, C); }
   tag(WEBGL_debug_renderer_info, 'WebGLDebugRendererInfo');
   hidden(exports, 'makeWebGLContext', function (canvas, surface, options, version = 1) {
     if (options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('WebGL context attributes must be a dictionary');

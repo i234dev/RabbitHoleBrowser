@@ -345,6 +345,12 @@ enum Command {
     CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
     CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
     GenerateMipmap(u32),
+    SamplesPassed,
+    CreateSampler,
+    DeleteSampler(u32),
+    BindSampler(u32, u32),
+    SamplerParameter(u32, u32, f64),
+    GetSamplerParameter(u32, u32),
     EnableExtension(String),
     AttribIPointer(u32, u32, u32, u32, usize),
     AttribI(u32, [u32; 4], bool),
@@ -503,6 +509,12 @@ impl Command {
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
             "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
             "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "samplesPassed" => Self::SamplesPassed,
+            "createSampler" => Self::CreateSampler,
+            "deleteSampler" => Self::DeleteSampler(u!(2)),
+            "bindSampler" => Self::BindSampler(u!(2), u!(3)),
+            "samplerParameter" => Self::SamplerParameter(u!(2), u!(3), n!(4)),
+            "getSamplerParameter" => Self::GetSamplerParameter(u!(2), u!(3)),
             "enableExtension" => Self::EnableExtension(arg_str(realm, args, 2)?),
             "fragDataLocation" => Self::FragDataLocation(u!(2), arg_str(realm, args, 3)?),
             "clearBuffer" => Self::ClearBuffer(u!(2), n!(3) as i32, n!(4), [n!(5), n!(6), n!(7), n!(8)]),
@@ -892,6 +904,21 @@ impl Command {
                     ctx.enable_extension(&name);
                     Reply::Void
                 }
+                Self::CreateSampler => Reply::Number(ctx.create_sampler() as f64),
+                Self::DeleteSampler(id) => {
+                    ctx.delete_sampler(id);
+                    Reply::Void
+                }
+                Self::BindSampler(unit, id) => {
+                    ctx.bind_sampler(unit, id)?;
+                    Reply::Void
+                }
+                Self::SamplerParameter(id, pname, value) => {
+                    ctx.sampler_parameter(id, pname, value as f32, value as i32)?;
+                    Reply::Void
+                }
+                Self::GetSamplerParameter(id, pname) => Reply::Number(ctx.sampler_parameter_value(id, pname)?),
+                Self::SamplesPassed => Reply::Number(ctx.samples_passed() as f64),
                 Self::GenerateMipmap(target) => {
                     ctx.generate_mipmap(target)?;
                     Reply::Void

@@ -132,6 +132,8 @@ pub struct Context {
     depth_func: u32,
     front_face: u32,
     context_version: u32,
+    /// Fragments that passed the depth test, for occlusion queries.
+    samples_passed: u64,
     /// WebGL extensions enabled through getExtension.
     extensions: std::collections::BTreeSet<String>,
     max_glsl_version: u32,
@@ -155,6 +157,8 @@ pub struct Context {
     bound_textures: [u32; MAX_TEXTURE_UNITS as usize],
     /// Cube map, 3D and 2D array bindings per unit.
     bound_other: [[u32; 3]; MAX_TEXTURE_UNITS as usize],
+    samplers: BTreeMap<u32, texture::Params>,
+    bound_samplers: [u32; MAX_TEXTURE_UNITS as usize],
     active_texture_unit: usize,
     texture_bytes: usize,
     framebuffers: BTreeMap<u32, framebuffer::Framebuffer>,
@@ -214,6 +218,7 @@ impl Context {
             depth_func: gl::LESS,
             front_face: gl::CCW,
             context_version: 1,
+            samples_passed: 0,
             extensions: std::collections::BTreeSet::new(),
             max_glsl_version: 100,
             current_vertex_array: 0,
@@ -234,6 +239,8 @@ impl Context {
             textures: BTreeMap::new(),
             bound_textures: [0; MAX_TEXTURE_UNITS as usize],
             bound_other: [[0; 3]; MAX_TEXTURE_UNITS as usize],
+            samplers: BTreeMap::new(),
+            bound_samplers: [0; MAX_TEXTURE_UNITS as usize],
             active_texture_unit: 0,
             texture_bytes: 0,
             framebuffers: BTreeMap::new(),
@@ -262,6 +269,9 @@ impl Context {
     }
     pub(crate) fn has_ext(&self, name: &str) -> bool {
         self.extensions.contains(name)
+    }
+    pub fn samples_passed(&self) -> u64 {
+        self.samples_passed
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
