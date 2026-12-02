@@ -959,6 +959,28 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
 fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
     let vars = custom_properties_unregistered(local, parent_vars, memo, functions, pseudo);
     let registry = crate::registered::active();
+    // CSS-wide keywords of unregistered custom properties: `initial` is the
+    // guaranteed-invalid value, the others the parent's value.
+    let mut wide: Option<Vars> = None;
+    for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
+        // (Cheap check first: the declaration itself is a keyword.)
+        if wide_keyword(rabbithole_css::function::trim(&m.decl.value)).is_none() || registry.contains_key(&m.decl.name) {
+            continue;
+        }
+        let name = m.decl.name.as_str();
+        let Some(current) = vars.get(name) else { continue };
+        let Some(keyword) = wide_keyword(rabbithole_css::function::trim(current)) else { continue };
+        let target = match keyword {
+            Wide::Initial => None,
+            Wide::Inherit | Wide::Unset => parent_vars.get(name),
+        };
+        let layer = wide.get_or_insert_with(|| Vars::child_of(&vars));
+        match target {
+            Some(v) => layer.insert(name, Rc::from(v)),
+            None => layer.remove(name),
+        }
+    }
+    let vars = wide.map_or(vars, Rc::new);
     if registry.is_empty() {
         return (vars, Vec::new());
     }
