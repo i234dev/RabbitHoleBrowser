@@ -43,6 +43,11 @@ fn ws_open(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let obj = arg(args, 0);
     let url = arg_str(realm, args, 1)?;
     let Some(u) = rabbithole_net::Url::parse_absolute(&url) else { return Ok(Value::str("invalid URL")) };
+    // Mixed Content: a secure document cannot open an insecure WebSocket.
+    let document = with_env(|env| env.document_url());
+    if document.scheme == "https" && !rabbithole_net::cookies::is_secure_url(&u) {
+        return Ok(Value::str("Mixed Content: insecure WebSocket blocked"));
+    }
     let protos = arg(args, 2);
     let mut protocols = Vec::new();
     if protos.is_object() {

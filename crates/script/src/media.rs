@@ -159,12 +159,13 @@ fn with_media<R>(f: impl FnOnce(&mut MediaState) -> R) -> R {
 struct NetFetcher {
     fetcher: rabbithole_net::Fetcher,
     referer: rabbithole_net::Url,
+    dest: rabbithole_net::Destination,
 }
 
 impl ByteFetcher for NetFetcher {
     fn open(&self, url: &str, start: u64) -> Result<FetchStream, String> {
         let u = rabbithole_net::Url::parse_absolute(url).ok_or("invalid URL")?;
-        let mut req = rabbithole_net::Request::get(u).with_referer(self.referer.clone());
+        let mut req = rabbithole_net::Request::get(u).with_referer(self.referer.clone()).with_dest(self.dest);
         if req.url.is_http() {
             req = req.with_header("Range", &format!("bytes={start}-")).with_header("Accept", "*/*");
         }
@@ -194,7 +195,8 @@ fn id_arg(realm: &mut Realm, args: &[Value], i: usize) -> JsResult<u32> {
     Ok(num(realm, args, i)? as u32)
 }
 
-/// `mediaCreate(url, msId)` → player id, or a string error.
+/// `mediaCreate(url, msId, kind)` → player id, or a string error. `kind`
+/// is the element's local name (`audio` or `video`).
 fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
     let ms = arg(args, 1);
@@ -212,7 +214,8 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     } else {
         let fetcher = with_env(|env| env.media_fetcher()).unwrap_or_else(rabbithole_net::Fetcher::isolated);
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
-        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer }) as Arc<dyn ByteFetcher> }
+        let dest = if arg_str(realm, args, 2)? == "audio" { rabbithole_net::Destination::Audio } else { rabbithole_net::Destination::Video };
+        PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer, dest }) as Arc<dyn ByteFetcher> }
     };
     let player = Player::new(source);
     let id = with_media(|m| {

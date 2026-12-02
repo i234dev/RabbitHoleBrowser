@@ -58,6 +58,7 @@ impl NetLogEntry {
             Destination::Style => "stylesheet",
             Destination::Image => "image",
             Destination::Font => "font",
+            Destination::Audio | Destination::Video => "media",
             Destination::Empty => "other",
         }
     }

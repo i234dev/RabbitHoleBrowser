@@ -247,6 +247,8 @@ pub enum Destination {
     Worker,
     SharedWorker,
     Font,
+    Audio,
+    Video,
     /// `fetch()` / `XMLHttpRequest`.
     Empty,
 }
@@ -263,6 +265,8 @@ impl Destination {
             Self::Worker => "worker",
             Self::SharedWorker => "sharedworker",
             Self::Font => "font",
+            Self::Audio => "audio",
+            Self::Video => "video",
             Self::Empty => "",
         }
     }
@@ -280,7 +284,7 @@ impl Destination {
             Destination::Script | Destination::Worker | Destination::SharedWorker => Priority::High,
             Destination::Font => Priority::High,
             Destination::Empty => Priority::Medium,
-            Destination::Image => Priority::Low,
+            Destination::Image | Destination::Audio | Destination::Video => Priority::Low,
         }
     }
 
@@ -292,7 +296,7 @@ impl Destination {
             Destination::Script | Destination::Worker | Destination::SharedWorker => 2,
             Destination::Font => 3,
             Destination::Empty => 4,
-            Destination::Image => 5,
+            Destination::Image | Destination::Audio | Destination::Video => 5,
         }
     }
 }
@@ -1532,9 +1536,16 @@ impl Fetcher {
                 && !(req.mode.is_some() && cors::is_forbidden_request_header(name))
         }).cloned().collect();
         let mut redirect_headers = RedirectHeaders::default();
+        let secure_client = req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|c| matches!(c.scheme.as_str(), "https" | "wss"));
         for _hop in 0..20 {
             if url.port.is_some_and(crate::url::is_bad_port) {
                 return Err(FetchError::Other("Restricted network port".into()));
+            }
+            if secure_client && req.dest != Destination::Document && !crate::cookies::is_secure_url(&url) {
+                mixed_content(&mut url, req.dest)?;
+                if let Some(last) = url_list.last_mut() {
+                    *last = url.clone();
+                }
             }
             let referer = referrer_source.as_ref().and_then(|r| cors::referrer_for(r, &url, policy));
             referrer_source = referer.as_deref().and_then(Url::parse_absolute);
@@ -1926,7 +1937,7 @@ impl AsRef<[u8]> for ArcBytes {
 fn default_mode(dest: Destination) -> &'static str {
     match dest {
         Destination::Document | Destination::Frame | Destination::IFrame => "navigate",
-        Destination::Image | Destination::Style | Destination::Script => "no-cors",
+        Destination::Image | Destination::Style | Destination::Script | Destination::Audio | Destination::Video => "no-cors",
         Destination::Worker | Destination::SharedWorker => "same-origin",
         Destination::Font | Destination::Empty => "cors",
     }
@@ -1938,6 +1949,7 @@ fn default_accept(dest: Destination) -> &'static str {
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::Style => "text/css,*/*;q=0.1",
         Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::Font | Destination::Empty => "*/*",
+        Destination::Audio | Destination::Video => "*/*",
     }
 }
 
@@ -2048,6 +2060,21 @@ fn platform_name() -> &'static str {
     } else {
         "\"Linux\""
     }
+}
+
+/// Mixed Content §4: a request from a secure context to an insecure URL is
+/// upgraded to `https` for images, audio and video ("upgradeable"
+/// content) and blocked otherwise. Top-level navigations are not mixed
+/// content.
+fn mixed_content(url: &mut Url, dest: Destination) -> Result<(), FetchError> {
+    if url.scheme == "http" && matches!(dest, Destination::Image | Destination::Audio | Destination::Video) {
+        url.scheme = "https".into();
+        if url.port == Some(80) {
+            url.port = None;
+        }
+        return Ok(());
+    }
+    Err(FetchError::Other(format!("Mixed Content: insecure request to {url} blocked")))
 }
 
 /// Should a response with `headers` be blocked for a script-like
