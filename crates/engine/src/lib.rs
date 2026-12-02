@@ -541,13 +541,23 @@ impl Loader {
         let inherited = if same_load { self.referrer_policy } else { None };
         let fallback = fallback_base.as_ref().unwrap_or(&url);
         let base = doc.find_element("base").and_then(|b| doc.attr(b, "href")).and_then(|h| fallback.join(h)).unwrap_or_else(|| fallback.clone());
+        // An about:srcdoc document's requests come from its creator.
+        let srcdoc = url.scheme == "about" && url.path == "srcdoc";
+        let initiator = if srcdoc && fallback_base.as_ref().is_some_and(|b| b.is_http()) { fallback_base.clone() } else { Some(url.clone()) };
         let bound = Loader {
-            initiator: Some(url.clone()),
+            initiator,
             referrer_policy: document_referrer_policy(&doc).or(inherited),
             element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
             ..self.clone()
         };
-        bound.load_bound_document(doc, url, fallback_base, viewport)
+        let local = matches!(url.scheme.as_str(), "about" | "data" | "blob");
+        let mut loaded = bound.load_bound_document(doc, url, fallback_base, viewport);
+        // Documents with a local scheme (about:srcdoc, data:) keep the
+        // policy they inherited for their own scripts' requests too.
+        if local {
+            loaded.referrer_policy = loaded.referrer_policy.or(inherited);
+        }
+        loaded
     }
 
     fn load_bound_document(&self, doc: Document, url: Url, fallback_base: Option<Url>, viewport: Viewport) -> LoadedPage {
