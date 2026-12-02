@@ -336,8 +336,8 @@ impl Context {
                     + 0.5)
                     .clamp(0., 1.) as f32;
                 let at = self.pixel_index(x, y);
-                let stored_depth = self.stored_depth(depth);
-                if self.depth_test {
+                let mut stored_depth = self.stored_depth(depth);
+                if self.depth_test && e.frag_depth.is_none() {
                     let old = self.depth[at];
                     let pass = match self.depth_func {
                         gl::NEVER => false,
@@ -386,8 +386,18 @@ impl Context {
                     d.x = x;
                     d.y = y;
                 }
+                if let Some(a) = e.frag_depth {
+                    fmem[a as usize] = depth.to_bits();
+                }
                 if e.fragment.run(fmem, &TexAccess(self, Some(&derivs))) != glsl::Outcome::Done {
                     continue;
+                }
+                if let Some(a) = e.frag_depth {
+                    // Shader-written depth: late depth test (GLES 3.0 §4.1.5).
+                    stored_depth = self.stored_depth(f32::from_bits(fmem[a as usize]).clamp(0.0, 1.0));
+                    if self.depth_test && !self.depth_passes(stored_depth, at) {
+                        continue;
+                    }
                 }
                 let Some((color_at, _kind)) = e.color else { continue };
                 let c = color_at as usize;
@@ -413,6 +423,19 @@ impl Context {
 }
 
 impl Context {
+    fn depth_passes(&self, stored: f32, at: usize) -> bool {
+        let old = self.depth[at];
+        match self.depth_func {
+            gl::NEVER => false,
+            gl::LESS => stored < old,
+            gl::EQUAL => stored == old,
+            gl::LEQUAL => stored <= old,
+            gl::GREATER => stored > old,
+            gl::NOTEQUAL => stored != old,
+            gl::GEQUAL => stored >= old,
+            _ => true,
+        }
+    }
     fn to_window(&self, p: &[f64; 4]) -> Option<[f64; 4]> {
         if p[3] <= 0.0 || !p.iter().all(|v| v.is_finite()) {
             return None;
@@ -433,8 +456,8 @@ impl Context {
             return;
         }
         let at = self.pixel_index(x, y);
-        let stored_depth = self.stored_depth(depth);
-        if self.depth_test {
+        let mut stored_depth = self.stored_depth(depth);
+        if self.depth_test && e.frag_depth.is_none() {
             let old = self.depth[at];
             let pass = match self.depth_func {
                 gl::NEVER => false,
@@ -467,8 +490,17 @@ impl Context {
             fmem[a as usize] = pc[0].to_bits();
             fmem[a as usize + 1] = pc[1].to_bits();
         }
+        if let Some(a) = e.frag_depth {
+            fmem[a as usize] = depth.to_bits();
+        }
         if e.fragment.run(fmem, &TexAccess(self, None)) != glsl::Outcome::Done {
             return;
+        }
+        if let Some(a) = e.frag_depth {
+            stored_depth = self.stored_depth(f32::from_bits(fmem[a as usize]).clamp(0.0, 1.0));
+            if self.depth_test && !self.depth_passes(stored_depth, at) {
+                return;
+            }
         }
         let Some((color_at, _)) = e.color else { return };
         let c = color_at as usize;
