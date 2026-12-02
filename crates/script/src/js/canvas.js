@@ -41,7 +41,16 @@
       return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
     }
     // Every other CSS color (functions, named, Color 4/5), gamut mapped.
-    return N.canvasColor(s, !!noContext);
+    const r = N.canvasColor(s, !!noContext);
+    if (!r) return null;
+    const c = r.slice(0, 4);
+    // Non-legacy colors (color-mix(), relative colors, color(), lab(), ...)
+    // serialize as color(srgb r g b [/ a]).
+    if (r[4] === false) {
+      const num = (x) => String(+x.toFixed(6));
+      Object.defineProperty(c, 'css', { value: `color(srgb ${num(r[5])} ${num(r[6])} ${num(r[7])}${c[3] < 1 ? ' / ' + num(c[3]) : ''})` });
+    }
+    return c;
   }
   // Parsed colors by source text: [serialization, rgba] or null. Pages
   // set the same few colors over and over.
@@ -79,6 +88,7 @@
     return e;
   }
   function serializeColor(c) {
+    if (c.css) return c.css;
     const hex = (v) => v.toString(16).padStart(2, '0');
     return c[3] === 1 ? `#${hex(c[0])}${hex(c[1])}${hex(c[2])}` : `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${+c[3].toFixed(3)})`;
   }
@@ -90,9 +100,10 @@
     constructor() { ILLEGAL(); }
     addColorStop(offset, color) {
       offset = +offset;
+      if (!Number.isFinite(offset)) throw new TypeError("Failed to execute 'addColorStop' on 'CanvasGradient': The provided double value is non-finite.");
       if (!(offset >= 0 && offset <= 1)) throw domError(`Failed to execute 'addColorStop' on 'CanvasGradient': The provided value (${offset}) is outside the range (0.0, 1.0).`, 'IndexSizeError');
       const c = parseColor(color, this[S].noContext);
-      if (!c) throw new SyntaxError(`Failed to execute 'addColorStop' on 'CanvasGradient': The value provided ('${color}') could not be parsed as a color.`);
+      if (!c) throw domError(`Failed to execute 'addColorStop' on 'CanvasGradient': The value provided ('${color}') could not be parsed as a color.`, 'SyntaxError');
       const stops = this[S].stops;
       let i = stops.length;
       while (i > 0 && stops[i - 1][0] > offset) i--;
@@ -109,6 +120,9 @@
   function paintOf(style, solid) {
     if (style instanceof CanvasGradient) {
       const st = style[S];
+      // Degenerate gradients (a linear one whose points coincide, a radial
+      // one with equal circles) paint nothing.
+      if ((st.type === 'linear' && st.x0 === st.x1 && st.y0 === st.y1) || (st.type === 'radial' && st.x0 === st.x1 && st.y0 === st.y1 && st.r0 === st.r1)) return { kind: 'solid', color: F64([0, 0, 0, 0]) };
       const stops = F64(st.stops.flatMap(([o, c]) => [o, c[0], c[1], c[2], c[3]]));
       return Object.assign({}, st, { kind: st.type, stops });
     }
@@ -656,9 +670,11 @@
       markDirty(sf);
     }
     createLinearGradient(x0, y0, x1, y1) { if (!ok(x0, y0, x1, y1)) throw new TypeError("Failed to execute 'createLinearGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1, stops: [], noContext: !this[S].el }); return gr; }
-    createRadialGradient(x0, y0, r0, x1, y1, r1) { if (r0 < 0 || r1 < 0) throw domError(`The ${r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError'); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'radial', x0: +x0, y0: +y0, r0: +r0, x1: +x1, y1: +y1, r1: +r1, stops: [], noContext: !this[S].el }); return gr; }
-    createConicGradient(angle, x, y) { const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'conic', angle: +angle, x0: +x, y0: +y, stops: [], noContext: !this[S].el }); return gr; }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) { if (![x0, y0, r0, x1, y1, r1].every((v) => Number.isFinite(+v))) throw new TypeError("Failed to execute 'createRadialGradient': The provided double value is non-finite."); if (r0 < 0 || r1 < 0) throw domError(`The ${r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError'); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'radial', x0: +x0, y0: +y0, r0: +r0, x1: +x1, y1: +y1, r1: +r1, stops: [], noContext: !this[S].el }); return gr; }
+    createConicGradient(angle, x, y) { if (![angle, x, y].every((v) => Number.isFinite(+v))) throw new TypeError("Failed to execute 'createConicGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'conic', angle: +angle, x0: +x, y0: +y, stops: [], noContext: !this[S].el }); return gr; }
     createPattern(image, repetition) {
+      // A canvas with no pixels cannot be a pattern source.
+      if ((isA(image, HTMLCanvasElement) || image instanceof OffscreenCanvas) && (!image.width || !image.height)) throw domError("Failed to execute 'createPattern': The image argument is a canvas element with a width or height of 0.", 'InvalidStateError');
       const src = sourcePixels(image);
       if (!src) return null;
       repetition = repetition === null || repetition === '' ? 'repeat' : String(repetition);
