@@ -11,6 +11,7 @@ use rabbithole_style::{ComputedStyle, Display, Length, Position};
 mod alignment;
 mod grid;
 mod images;
+mod svg;
 mod shapes;
 
 /// Serialize CSS tokens back to text.
@@ -1352,6 +1353,22 @@ fn physical_property(prop: &str, mode: rabbithole_style::WritingMode, rtl: bool)
 
 /// Computed value of `prop` for a node, as a CSS string.
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
+    // SVG painting properties: declared tokens, inherited here.
+    if n.doc == 0 && svg::handles(prop) {
+        let mut chain = Vec::new();
+        let mut cur = Some(n.node);
+        while let Some(node) = cur {
+            if with_doc(0, |doc| doc.element(node).is_some()) {
+                match with_env(|env| env.computed_style(node)) {
+                    Some(s) => chain.push(s),
+                    None if chain.is_empty() => return None,
+                    None => break,
+                }
+            }
+            cur = with_doc(0, |doc| doc.flat_parent(node));
+        }
+        return svg::computed(prop, &chain);
+    }
     // Border shorthands: their sides' width, style and color, when the
     // sides agree.
     // Flow-relative border shorthands: their sides (in the element's
