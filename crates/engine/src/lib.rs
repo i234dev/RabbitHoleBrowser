@@ -124,6 +124,10 @@ pub struct Loader {
     pub device_pixel_ratio: f32,
     /// Page whose subresources are being fetched (referer / Sec-Fetch-Site).
     pub initiator: Option<Url>,
+    /// That page's referrer policy (`None`: the default policy).
+    pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
+    /// Policies of its elements' `referrerpolicy` attributes, by URL.
+    pub element_referrer_policies: Arc<HashMap<String, rabbithole_net::ReferrerPolicy>>,
     /// Fetch `<img>` and CSS background images before the page is built
     /// (otherwise the engine loads them in the background after the first
     /// layout, so the page can be shown sooner).
@@ -263,6 +267,42 @@ fn document_referrer_policy(doc: &Document) -> Option<rabbithole_net::ReferrerPo
     policy
 }
 
+/// Referrer policies of `referrerpolicy` attributes on `<img>`, `<script>`
+/// and `<link>`, by resolved URL.
+pub(crate) fn element_referrer_policies(doc: &Document, base: &Url) -> HashMap<String, rabbithole_net::ReferrerPolicy> {
+    let mut out = HashMap::new();
+    for n in doc.descendants(Document::ROOT) {
+        let Some(el) = doc.element(n) else { continue };
+        let attr = match el.tag.as_str() {
+            "img" | "script" => "src",
+            "link" => "href",
+            _ => continue,
+        };
+        let Some(policy) = el.attr("referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse) else { continue };
+        if let Some(url) = el.attr(attr).and_then(|v| base.join(v.trim())) {
+            out.insert(url.to_string(), policy);
+        }
+    }
+    out
+}
+
+impl Loader {
+    /// The referrer policy of a subresource request for `url`.
+    pub(crate) fn subresource_policy(&self, url: &Url) -> rabbithole_net::ReferrerPolicy {
+        self.element_referrer_policies.get(&url.to_string()).copied().or(self.referrer_policy).unwrap_or_default()
+    }
+
+    /// Bind to `page` for its subresource requests.
+    pub(crate) fn bound_to(&self, page: &Page) -> Loader {
+        Loader {
+            initiator: Some(page.location_url()),
+            referrer_policy: Some(page.referrer_policy),
+            element_referrer_policies: Arc::new(element_referrer_policies(&page.doc, &page.base_url)),
+            ..self.clone()
+        }
+    }
+}
+
 /// Original document resource and about base URL of a loaded srcdoc.
 struct SrcdocDocument {
     html: String,
@@ -328,6 +368,8 @@ impl Default for Loader {
             max_fonts: 24,
             device_pixel_ratio: 1.0,
             initiator: None,
+            referrer_policy: None,
+            element_referrer_policies: Arc::default(),
             prefetch_images: true,
             defer_scripts: false,
             xml_documents: false,
@@ -382,6 +424,14 @@ impl Loader {
 
     /// Turn an HTTP(-like) response into a page based on its content type.
     pub fn load_response(&self, resp: Response, viewport: Viewport) -> LoadedPage {
+        // Subresources follow the response's Referrer-Policy (a <meta
+        // name=referrer> found while loading overrides it).
+        let header_policy = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy")).filter_map(|(_, v)| rabbithole_net::ReferrerPolicy::parse(v)).last();
+        let bound = Loader { initiator: Some(resp.url.clone()), referrer_policy: header_policy, element_referrer_policies: Arc::default(), ..self.clone() };
+        bound.load_response_bound(resp, viewport)
+    }
+
+    fn load_response_bound(&self, resp: Response, viewport: Viewport) -> LoadedPage {
         let ct = resp.content_type.as_str();
         let url = resp.url.clone();
         let essence = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -461,10 +511,23 @@ impl Loader {
     }
 
     fn load_document_with_base(&self, doc: Document, url: Url, fallback_base: Option<Url>, viewport: Viewport) -> LoadedPage {
-        if self.initiator.as_ref() != Some(&url) {
-            let bound = Loader { initiator: Some(url.clone()), ..self.clone() };
-            return bound.load_document_with_base(doc, url, fallback_base, viewport);
-        }
+        // The document's referrer policy: its <meta name=referrer>, else
+        // the response's (bound by `load_response`); documents with a local
+        // scheme (about:srcdoc, about:blank, data:) inherit their creator's.
+        let same_load = self.initiator.as_ref() == Some(&url) || matches!(url.scheme.as_str(), "about" | "data" | "blob");
+        let inherited = if same_load { self.referrer_policy } else { None };
+        let fallback = fallback_base.as_ref().unwrap_or(&url);
+        let base = doc.find_element("base").and_then(|b| doc.attr(b, "href")).and_then(|h| fallback.join(h)).unwrap_or_else(|| fallback.clone());
+        let bound = Loader {
+            initiator: Some(url.clone()),
+            referrer_policy: document_referrer_policy(&doc).or(inherited),
+            element_referrer_policies: Arc::new(element_referrer_policies(&doc, &base)),
+            ..self.clone()
+        };
+        bound.load_bound_document(doc, url, fallback_base, viewport)
+    }
+
+    fn load_bound_document(&self, doc: Document, url: Url, fallback_base: Option<Url>, viewport: Viewport) -> LoadedPage {
         let title = doc.title().unwrap_or_default();
         let fallback = fallback_base.as_ref().unwrap_or(&url);
         let base_url = doc
@@ -761,7 +824,7 @@ impl Loader {
         if urls.is_empty() {
             return;
         }
-        let results = self.fetcher.fetch_many_for(urls, 6, Destination::Style, self.initiator.as_ref());
+        let results = self.fetcher.fetch_many_with_policy(urls, 6, Destination::Style, self.initiator.as_ref(), &|u| self.subresource_policy(u));
         let mut caches = self.caches.lock().unwrap();
         for (u, r) in urls.iter().zip(results) {
             let key = u.without_fragment().to_string();
@@ -961,7 +1024,7 @@ impl Loader {
         fetcher.max_body = 32 * 1024 * 1024;
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t0 = std::time::Instant::now();
-        let results = fetcher.fetch_many_for(&to_fetch, 8, Destination::Image, self.initiator.as_ref());
+        let results = fetcher.fetch_many_with_policy(&to_fetch, 8, Destination::Image, self.initiator.as_ref(), &|u| self.subresource_policy(u));
         if debug {
             eprintln!("[fetch] {} images in {:?}", to_fetch.len(), t0.elapsed());
             for (u, r) in to_fetch.iter().zip(results.iter()) {
@@ -1204,7 +1267,7 @@ impl Loader {
         if !to_fetch.is_empty() {
             let mut fetcher = self.fetcher.clone();
             fetcher.max_body = 8 * 1024 * 1024;
-            let results = fetcher.fetch_many_for(&to_fetch, 6, Destination::Font, self.initiator.as_ref());
+            let results = fetcher.fetch_many_with_policy(&to_fetch, 6, Destination::Font, self.initiator.as_ref(), &|u| self.subresource_policy(u));
             let mut caches = self.caches.lock().unwrap();
             // Fonts are fetched in CORS mode (CSS Fonts 4 §4.9): a
             // cross-origin font needs the server's permission.
@@ -1269,7 +1332,7 @@ impl Loader {
         // bundle is ~10 MB): allow as much as for documents.
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
-        let results = fetcher.fetch_many_for(&urls, 6, Destination::Script, Some(page_url));
+        let results = fetcher.fetch_many_with_policy(&urls, 6, Destination::Script, Some(page_url), &|u| self.subresource_policy(u));
         for ((idx, _), result) in external.into_iter().zip(results) {
             scripts[idx].finish_fetch(&result);
         }
@@ -1278,7 +1341,8 @@ impl Loader {
     fn fetch_async_script(&self, url: Url, initiator: &Url) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
-        fetcher.request_async(Request::get(url).with_dest(Destination::Script).with_referer(initiator.clone()))
+        let policy = self.subresource_policy(&url);
+        fetcher.request_async(Request::get(url).with_dest(Destination::Script).with_referer(initiator.clone()).with_referrer_policy(policy))
     }
 
     /// The document's scripts in order; inline ones with their source,
@@ -1668,7 +1732,8 @@ impl Engine {
         }
         let mut fetcher = self.loader.fetcher.clone();
         fetcher.max_body = 4 * 1024 * 1024;
-        let results = fetcher.fetch_many_for(&urls, 4, Destination::Style, Some(&page.url));
+        let policy = page.referrer_policy;
+        let results = fetcher.fetch_many_with_policy(&urls, 4, Destination::Style, Some(&page.url), &|_| policy);
         let mut added = false;
         for (u, r) in urls.iter().zip(results) {
             let body = r.ok().filter(|resp| resp.status == 0 || (200..300).contains(&resp.status)).map(|resp| resp.body);
@@ -1713,7 +1778,7 @@ impl Engine {
             Vec::new()
         } else if !page.resources.background {
             // Still loading: fetched at once (they delay `load`).
-            let bound = Loader { initiator: Some(page.url.clone()), ..self.loader.clone() };
+            let bound = self.loader.bound_to(page);
             let also: HashSet<String> = fresh_families.into_iter().chain(page.resources.waiting_families().cloned()).chain(page.resources.requested.iter().cloned()).collect();
             let registered = page.incr.registered_faces();
             bound.load_fonts_skipping(&page.doc, &page.styles, Some(&also), &|f| registered.contains(&face_key(f)))

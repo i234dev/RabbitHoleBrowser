@@ -958,7 +958,10 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 schedule_script_events(realm);
                 return;
             };
-            let req = with_env(|env| rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(env.document_url()));
+            let (referer, document_policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
+            let referer = crate::window::referrer_source(referer);
+            let policy = with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse)).unwrap_or(document_policy);
+            let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy);
             // Like browsers, download injected scripts without blocking the
             // inserting script; they run when the download completes.
             if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {

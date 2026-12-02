@@ -280,6 +280,11 @@ pub(crate) fn replace_active_state(state: Rc<RefCell<HostState>>) {
 }
 
 /// The active host state (inside an entry point).
+/// The active host state, if a realm is running.
+pub(crate) fn try_state() -> Option<Rc<RefCell<HostState>>> {
+    STATE.with(|s| s.try_borrow().ok().and_then(|s| s.last().cloned()))
+}
+
 pub(crate) fn state() -> Rc<RefCell<HostState>> {
     STATE.with(|s| s.borrow().last().cloned()).expect("script host: no active state")
 }
