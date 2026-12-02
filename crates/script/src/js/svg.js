@@ -273,7 +273,25 @@
     const st = list[S];
     if (st.attr) {
       const src = st.el.getAttribute(st.attr);
-      if (src !== st.src) { st.src = src; st.items = st.kind.parse(src || '', st); }
+      if (src !== st.src) {
+        st.src = src;
+        // Synchronize (SVG 2 §4.5.2): held items keep their identity and
+        // take the new values; items past the new length are detached.
+        const old = st.items;
+        const fresh = src === null ? [] : st.kind.parse(src, st);
+        for (let i = 0; i < fresh.length && i < old.length; i++) {
+          const a = old[i], b = fresh[i];
+          if (a && b && typeof a === 'object' && a[S] && b[S]) {
+            if (a[S].point) { a[S].x = b[S].x; a[S].y = b[S].y; } else { const owner = a[S].owner; Object.assign(a[S], b[S]); a[S].owner = owner; }
+            fresh[i] = a;
+          }
+        }
+        for (let i = fresh.length; i < old.length; i++) {
+          const a = old[i];
+          if (a && typeof a === 'object' && a[S]) { if (a[S].point) a[S].detached = true; else a[S].owner = null; }
+        }
+        st.items = fresh;
+      }
     }
     const n = st.items.length;
     for (let i = 0; i < n; i++) if (!Object.prototype.hasOwnProperty.call(list, i)) Object.defineProperty(list, i, { get() { return sync(this)[i]; }, set(v) { this.replaceItem(v, i); }, configurable: true, enumerable: true });
@@ -282,7 +300,7 @@
   }
   function commitState(st) {
     if (!st.attr) return;
-    st.src = st.kind.ser(st.items);
+    st.src = st.kind.ser(st.items, st);
     st.el.setAttribute(st.attr, st.src);
   }
   class SVGListBase {
@@ -320,20 +338,40 @@
     ser: (items) => items.map((n) => fmt(n[S].num)).join(' '),
     adopt(item, st) { if (!(item instanceof SVGNumber)) throw new TypeError("parameter 1 is not of type 'SVGNumber'."); if (!item[S].owner) { item[S].owner = ownerOf(st); return item; } return make(SVGNumber, { num: item[S].num, owner: ownerOf(st), ro: false }); },
   };
+  // The numbers of a points value up to the first error (SVG 1.1 §F.2):
+  // comma-wsp separated, nothing before the first number.
+  function pointNumbers(s) {
+    const re = new RegExp(`^(${NUM})`);
+    const out = [];
+    let t = String(s || '').replace(/^[\t\n\f\r ]+/, '');
+    while (t.length) {
+      const m = re.exec(t);
+      if (!m) break;
+      out.push(+m[1]);
+      t = t.slice(m[1].length);
+      const sep = /^[\t\n\f\r ]*,?[\t\n\f\r ]*/.exec(t)[0];
+      t = t.slice(sep.length);
+      if (!t.length && sep.includes(',')) break;
+    }
+    return out;
+  }
   function livePoint(x, y, st) {
     const p = new g.DOMPoint(x, y);
-    const v = { x, y };
-    for (const k of ['x', 'y']) Object.defineProperty(p, k, { get() { return v[k]; }, set(n) { if (st.ro) throw roError(); v[k] = +n; commitState(st); }, configurable: true, enumerable: true });
+    const v = { x, y, point: true, detached: false };
+    hidden(p, S, v);
+    for (const k of ['x', 'y']) Object.defineProperty(p, k, { get() { return v[k]; }, set(n) { if (st.ro && !v.detached) throw roError(); v[k] = +n; if (!v.detached) commitState(st); }, configurable: true, enumerable: true });
     return p;
   }
   const PointKind = {
-    parse: (s, st) => { const n = numbers(s); const out = []; for (let i = 0; i + 1 < n.length; i += 2) out.push(livePoint(n[i], n[i + 1], st)); return out; },
+    parse: (s, st) => { const n = pointNumbers(s); const out = []; for (let i = 0; i + 1 < n.length; i += 2) out.push(livePoint(n[i], n[i + 1], st)); return out; },
     ser: (items) => items.map((p) => fmt(p.x) + ',' + fmt(p.y)).join(' '),
     adopt(item, st) { if (!item || typeof item !== 'object') throw new TypeError("parameter 1 is not of type 'DOMPoint'."); return livePoint(+item.x || 0, +item.y || 0, st); },
   };
+  // systemLanguage is a set of comma-separated tokens; the others are
+  // space-separated.
   const StringKind = {
-    parse: (s) => String(s).trim().split(/\s+/).filter(Boolean),
-    ser: (items) => items.join(' '),
+    parse: (s, st) => st && st.attr === 'systemLanguage' ? String(s).split(',').map((t) => t.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')) : String(s).trim().split(/\s+/).filter(Boolean),
+    ser: (items, st) => items.join(st && st.attr === 'systemLanguage' ? ', ' : ' '),
     adopt: (item) => String(item),
   };
   const TransformKind = {
@@ -650,7 +688,7 @@
       }
       case 'line': return `M${len(el, 'x1', 'x')} ${len(el, 'y1', 'y')}L${len(el, 'x2', 'x')} ${len(el, 'y2', 'y')}`;
       case 'polyline': case 'polygon': {
-        const n = numbers(el.getAttribute('points'));
+        const n = pointNumbers(el.getAttribute('points'));
         if (n.length < 2) return '';
         let d = `M${n[0]} ${n[1]}`;
         for (let i = 2; i + 1 < n.length; i += 2) d += `L${n[i]} ${n[i + 1]}`;
@@ -842,7 +880,32 @@
     hidden(SG.prototype, 'getScreenCTM', function getScreenCTM() { return this.isConnected ? ctm(this, true) : null; });
     // Elements inside an <svg> have no layout boxes of their own: their
     // client rect is their bounding box in screen space.
+    // Elements in non-rendered containers or display: none subtrees
+    // generate no box (CSSOM View: no rect, an empty rect list).
+    const NON_RENDERED = ['mask', 'clipPath', 'clippath', 'marker', 'linearGradient', 'lineargradient', 'radialGradient', 'radialgradient', 'pattern', 'filter', 'symbol', 'defs'];
+    const noBox = (el) => {
+      if (!el.isConnected) return true;
+      for (let n = el; n && n.nodeType === 1; n = n.parentNode) {
+        if (n !== el && isSvg(n) && NON_RENDERED.includes(n.localName)) return true;
+        let d = '';
+        try { d = g.getComputedStyle(n).display; } catch (e) { /* none */ }
+        if (d === 'none') return true;
+        if (!isSvg(n)) break;
+      }
+      return false;
+    };
+    const nativeRects = g.Element.prototype.getClientRects;
+    if (nativeRects) {
+      hidden(SE.prototype, 'getClientRects', function getClientRects() {
+        if (isOuterSvg(this) || !noBox(this)) {
+          if (!isOuterSvg(this) && this.ownerSVGElement) return [this.getBoundingClientRect()];
+          return nativeRects.call(this);
+        }
+        return [];
+      });
+    }
     hidden(SG.prototype, 'getBoundingClientRect', function getBoundingClientRect() {
+      if (!isOuterSvg(this) && this.ownerSVGElement && noBox(this)) return new g.DOMRect(0, 0, 0, 0);
       const r = nativeRect.call(this);
       if (r.width || r.height || isOuterSvg(this) || !this.isConnected || !this.ownerSVGElement) return r;
       const b = mapRect(bbox(this), ctm(this, true));
