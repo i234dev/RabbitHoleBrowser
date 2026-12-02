@@ -15,7 +15,7 @@ const UNSUPPORTED_PROPERTIES: &[&str] = &[
     "inset-area", "position-visibility",
     "view-transition-name", "view-transition-class", "animation-timeline", "scroll-timeline", "scroll-timeline-name", "view-timeline", "view-timeline-name",
     "animation-range", "timeline-scope", "initial-letter", "-webkit-initial-letter", "math-depth", "math-shift",
-    "interpolate-size", "field-sizing", "text-box", "text-box-trim", "text-box-edge", "hanging-punctuation", "box-decoration-break", "-webkit-box-reflect",
+    "field-sizing", "text-box", "text-box-trim", "text-box-edge", "hanging-punctuation", "box-decoration-break", "-webkit-box-reflect",
     "offset", "zoom", "corner-shape", "dynamic-range-limit", "container-name-x",
 ];
 
