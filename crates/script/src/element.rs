@@ -3811,8 +3811,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(img, "naturalWidth", Some(img_natural_width), None, ACC);
     realm.define_accessor(img, "naturalHeight", Some(img_natural_height), None, ACC);
     realm.define_accessor(img, "complete", Some(img_complete), None, ACC);
-    realm.define_accessor(img, "width", Some(e_offset_width), Some(img_width_set), ACC);
-    realm.define_accessor(img, "height", Some(e_offset_height), Some(img_height_set), ACC);
+    realm.define_accessor(img, "width", Some(img_width_get), Some(img_width_set), ACC);
+    realm.define_accessor(img, "height", Some(img_height_get), Some(img_height_set), ACC);
     realm.define_method(img, "decode", 0, img_decode);
     for (p, at) in [("alt", "alt"), ("sizes", "sizes"), ("useMap", "usemap")] {
         reflect(realm, img, p, at, Reflect::Str);
@@ -4677,6 +4677,48 @@ fn ta_text_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let v = input_value_get(realm, this, &[])?;
     let s = realm.to_rust_string(v)?;
     Ok(Value::Number(s.encode_utf16().count() as f64))
+}
+
+/// `img.width` / `img.height`: the rendered content-box size when the
+/// image is being rendered; otherwise the `width` / `height` attribute when
+/// it is a valid dimension, else the (density-corrected) natural size, else 0.
+fn img_dimension(n: NodeRef, horizontal: bool) -> f64 {
+    let attr = if horizontal { "width" } else { "height" };
+    if n.doc == 0 {
+        let rendered = with_env(|env| {
+            env.ensure_layout();
+            let rect = env.node_rect(n.node)?;
+            let style = env.computed_style(n.node)?;
+            let (border, padding) = if horizontal {
+                (style.border_width.left + style.border_width.right, (style.padding.left.resolve(0.0).unwrap_or(0.0), style.padding.right.resolve(0.0).unwrap_or(0.0)))
+            } else {
+                (style.border_width.top + style.border_width.bottom, (style.padding.top.resolve(0.0).unwrap_or(0.0), style.padding.bottom.resolve(0.0).unwrap_or(0.0)))
+            };
+            let outer = if horizontal { rect.w } else { rect.h };
+            let used = env.used_box_edges(n.node).map(|(_, p)| if horizontal { p[1] + p[3] } else { p[0] + p[2] });
+            Some((outer - border - used.unwrap_or(padding.0 + padding.1)).max(0.0))
+        });
+        if let Some(v) = rendered {
+            return v.round() as f64;
+        }
+    }
+    if let Some(v) = get_attribute(n, attr).and_then(|v| crate::reflect::parse_integer(&v).filter(|v| *v >= 0)) {
+        return v as f64;
+    }
+    match img_engine_state(n) {
+        Some((w, h, _, _)) => if horizontal { w as f64 } else { h as f64 },
+        None => 0.0,
+    }
+}
+
+fn img_width_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "width")?;
+    Ok(Value::Number(img_dimension(n, true)))
+}
+
+fn img_height_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "height")?;
+    Ok(Value::Number(img_dimension(n, false)))
 }
 
 fn img_width_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {

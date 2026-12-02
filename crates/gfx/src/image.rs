@@ -49,6 +49,8 @@ pub struct Vector {
     pub height: Option<f32>,
     /// Natural aspect ratio (width / height).
     pub ratio: Option<f32>,
+    /// Natural width / height of zero (from zero-length attributes).
+    pub zero_size: (bool, bool),
     renderer: Box<dyn VectorRender>,
     cache: Mutex<Vec<((u32, u32, u32), Arc<Image>)>>,
 }
@@ -62,7 +64,7 @@ impl std::fmt::Debug for Vector {
 impl Vector {
     pub fn new(width: Option<f32>, height: Option<f32>, ratio: Option<f32>, renderer: Box<dyn VectorRender>) -> Vector {
         let ratio = ratio.filter(|r| r.is_finite() && *r > 0.0);
-        Vector { width, height, ratio, renderer, cache: Mutex::new(Vec::new()) }
+        Vector { width, height, ratio, zero_size: (false, false), renderer, cache: Mutex::new(Vec::new()) }
     }
 
     /// A rendering at concrete size `w`×`h` CSS px with `scale` pixels per

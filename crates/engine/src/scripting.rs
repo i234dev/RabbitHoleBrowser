@@ -1834,6 +1834,13 @@ impl Engine {
         // Prefetched images are already available, but their listeners
         // must run before the window and owning iframe report completion.
         out.merge(self.fire_image_events(page, true));
+        // Images inserted by scripts (or DOMContentLoaded listeners) start
+        // their requests once styled: they delay the load event too. (Frame
+        // documents are styled by their owner, which knows their visibility
+        // for lazy loading.)
+        if page.frame_depth == 0 {
+            self.restyle(page);
+        }
         if page.has_load_delaying_resource() {
             page.script.waiting_for_load = true;
             out.merge(self.settle(page, false));
