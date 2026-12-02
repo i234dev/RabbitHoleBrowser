@@ -846,7 +846,7 @@ pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, bas
         }
         let run = &chunks[i..j];
         let run_props: Vec<Props> = run.iter().map(|c| base.inherit(&c.spec, diag)).collect();
-        let run_fonts: Vec<_> = run_props.iter().map(|p| fonts.select(p.font_family, p.font_weight, p.font_italic)).collect();
+        let run_fonts: Vec<_> = run_props.iter().map(|p| p.font_family.select(fonts, p.font_weight, p.font_italic)).collect();
         let widths: Vec<f32> = run
             .iter()
             .zip(run_fonts.iter().zip(run_props.iter()))

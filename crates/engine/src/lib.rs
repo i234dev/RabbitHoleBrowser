@@ -2464,6 +2464,19 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             "display" if s.display.is_none() => Some("none".into()),
             "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
             "pointer-events" if s.pointer_events != rabbithole_style::PointerEvents::Auto => Some(s.pointer_events.as_str().into()),
+            // The page's font size where it differs from what the drawing
+            // inherits (the root starts from the renderer's 16px), so the
+            // renderer's own `font-size` attributes keep working.
+            "font-size" => {
+                let size = s.computed_font_size();
+                let inherited = if node == n { 16.0 } else { doc.parent(node).and_then(|p| styles.get(p)).map_or(16.0, |p| p.computed_font_size()) };
+                (size != inherited).then(|| format!("{size}px"))
+            }
+            // Likewise the page's font family list.
+            "font-family" => {
+                let inherited = if node == n { None } else { doc.parent(node).and_then(|p| styles.get(p)).map(|p| &p.font_family_list) };
+                (!s.font_family_list.is_empty() && inherited != Some(&s.font_family_list)).then(|| s.font_family_list.join(", "))
+            }
             "transform" => svg_transform_text(s, doc.attr(node, "transform")),
             "transform-origin" => s.transform3d.as_ref().filter(|t| t.origin_specified).map(|_| format!("{} {}", svg_length_text(&s.transform_origin.0), svg_length_text(&s.transform_origin.1))),
             "transform-box" => s.transform3d.as_ref().map(|t| t.transform_box).filter(|b| *b != rabbithole_style::TransformBox::ViewBox).map(|b| {
