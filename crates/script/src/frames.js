@@ -82,6 +82,12 @@
         const key = codec.cryptoKey.encode(v);
         if (key !== null) return { t: 'ck', id, v: key };
       }
+      // Serializable platform objects of other modules (ImageBitmap,
+      // ImageData): { kind, ... } records.
+      for (const p of codec.platform) {
+        const r = p.encode(v);
+        if (r !== null) return { t: 'pl', id, k: p.kind, v: r };
+      }
       const blob = encodeBlob(v);
       if (blob !== null) return { t: 'blob', id, v: blob };
       const tag = Object.prototype.toString.call(v).slice(8, -1);
@@ -144,6 +150,7 @@
         case 'blob': out = decodeBlob(x.v[0], x.v[1], x.v[2], x.v[3]); break;
         case 'ab': out = new Uint8Array(x.v).buffer; break;
         case 'ck': out = codec.cryptoKey ? codec.cryptoKey.decode(x.v) : undefined; break;
+        case 'pl': { const p = codec.platform.find((q) => q.kind === x.k); out = p ? p.decode(x.v) : undefined; break; }
         case 'ta': {
           const C = globalThis[x.k] || Uint8Array;
           const buf = x.b === undefined ? new Uint8Array(x.v).buffer : dec(x.b);
@@ -503,7 +510,7 @@
     }
     return { d, ports: ports.length ? ports.map(codec.movePort) : ports };
   }
-  const codec = { serialize, deserialize, pack, windowMessageTransfer, offscreen: new WeakSet(), isPort: () => false };
+  const codec = { serialize, deserialize, pack, windowMessageTransfer, offscreen: new WeakSet(), isPort: () => false, platform: [] };
   Object.defineProperty(g, '__rhClone', { value: codec, configurable: true });
 
   // structuredClone with the same algorithm as postMessage.
