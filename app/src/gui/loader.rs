@@ -83,7 +83,7 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
             let attachment = response.header("content-disposition").is_some_and(|header| header.trim_start().to_ascii_lowercase().starts_with("attachment"));
             if attachment || !rabbithole_engine::is_displayable(&response.content_type) {
                 let length = response.body.len() as u64;
-                Ok(Loaded::Download(StreamedResponse { url: response.url, status: response.status, content_type: response.content_type, charset: response.charset, headers: response.headers, content_length: Some(length), reader: Box::new(std::io::Cursor::new(response.body)) }))
+                Ok(Loaded::Download(StreamedResponse { url: response.url, status: response.status, content_type: response.content_type, charset: response.charset, headers: response.headers, status_text: response.status_text, content_length: Some(length), reader: Box::new(std::io::Cursor::new(response.body)) }))
             } else if response.status >= 400 && response.body.is_empty() {
                 Err(rabbithole_engine::EngineError::Fetch(format!("HTTP {}", response.status)))
             } else { Ok(Loaded::Page(job.loader.load_response(response, job.viewport))) }
