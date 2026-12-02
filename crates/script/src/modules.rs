@@ -60,6 +60,9 @@ pub struct ModuleState {
     pub import_map_nodes: HashSet<NodeId>,
     /// Whether the document has been scanned for import maps at least once.
     pub scanned: bool,
+    /// A module of the graph being loaded could not be fetched (an error
+    /// event at the script element, not a reported exception).
+    pub fetch_failed: bool,
     /// `import_map` normalised against a base URL (the map and base it was
     /// computed from, to notice changes): resolving a specifier must not
     /// re-parse every key of a large map.
@@ -393,6 +396,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
                 Ok(r) => format!("HTTP {}", r.status),
                 Err(e) => e,
             };
+            state().borrow_mut().modules.fetch_failed = true;
             let msg = if realm.is_dynamic_module_load() { format!("Failed to fetch dynamically imported module: {key}") } else { format!("Failed to load module script: {key}") };
             if !realm.is_dynamic_module_load() {
                 host::log("error", &format!("Failed to load module \"{specifier}\" ({key}) imported from {referrer}: {reason}"));
@@ -604,13 +608,19 @@ pub(crate) fn during_module_script<T>(run: impl FnOnce() -> T) -> T {
 /// dependencies), evaluate and drain jobs. Errors are logged.
 pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str) -> Result<(), String> {
     collect_import_maps(realm);
+    state().borrow_mut().modules.fetch_failed = false;
     let r = during_module_script(|| realm.run_module(source, url));
     realm.run_jobs();
     match r {
         Ok(_) => Ok(()),
         Err(e) => {
             let msg = realm.error_to_string(&e);
-            host::report_error(realm, &e, url);
+            // A graph that failed to fetch is not an exception to report.
+            if std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
+                host::log("error", &format!("Uncaught {msg} ({url})"));
+            } else {
+                host::report_error(realm, &e, url);
+            }
             Err(msg)
         }
     }

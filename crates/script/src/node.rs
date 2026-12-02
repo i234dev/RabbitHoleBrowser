@@ -1047,17 +1047,29 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     };
     let prev = state().borrow().current_script;
     state().borrow_mut().current_script = current_script_for(n, is_module);
+    state().borrow_mut().modules.fetch_failed = false;
     let r = if is_module {
         crate::modules::during_module_script(|| realm.eval_module(&source, &url))
     } else {
         realm.eval(&source, &url)
     };
     state().borrow_mut().current_script = prev;
-    if let Err(e) = r {
-        report_error(realm, &e, &url);
-    }
-    state().borrow_mut().pending_script_events.push((n, "load"));
+    let event = script_outcome(realm, r, is_module, &url);
+    state().borrow_mut().pending_script_events.push((n, event));
     schedule_script_events(realm);
+}
+
+/// Report a script's exception; a module graph that failed to fetch fires
+/// `error` at the element instead. The event to fire.
+fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str) -> &'static str {
+    let Err(e) = r else { return "load" };
+    if is_module && std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
+        let msg = realm.error_to_string(&e);
+        crate::host::log("error", &format!("{msg} ({url})"));
+        return "error";
+    }
+    report_error(realm, &e, url);
+    "load"
 }
 
 /// `document.currentScript` while `n` runs: the element, unless it is a
@@ -1110,6 +1122,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 }
                 // A task of its own; large bundles get time to compile.
                 realm.begin_task_with(crate::script_budget(source.len()));
+                state().borrow_mut().modules.fetch_failed = false;
                 let r = if is_module {
                     crate::modules::during_module_script(|| realm.eval_module(&source, &url))
                 } else {
@@ -1119,10 +1132,8 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
                 state().borrow_mut().current_script = prev;
-                if let Err(e) = r {
-                    report_error(realm, &e, &url);
-                }
-                state().borrow_mut().pending_script_events.push((n, "load"));
+                let event = script_outcome(realm, r, is_module, &url);
+                state().borrow_mut().pending_script_events.push((n, event));
             }
             _ => state().borrow_mut().pending_script_events.push((n, "error")),
         }
