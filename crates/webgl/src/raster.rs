@@ -414,6 +414,7 @@ impl Context {
                         self.rgba[at * 4 + k] = byte(color[k]);
                     }
                 }
+                self.samples_passed += 1;
                 if self.depth_test && self.depth_mask {
                     self.depth[at] = stored_depth;
                 }
@@ -515,6 +516,7 @@ impl Context {
                 self.rgba[at * 4 + k] = byte(color[k]);
             }
         }
+        self.samples_passed += 1;
         if self.depth_test && self.depth_mask {
             self.depth[at] = stored_depth;
         }
