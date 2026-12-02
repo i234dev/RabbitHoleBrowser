@@ -40,6 +40,13 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
     out
 }
 
+/// Would an enforced policy block a request for `url`? (No reports: for
+/// speculative requests such as module prefetches.)
+pub(crate) fn would_block(effective: &str, url: &Url) -> bool {
+    let policies = policies();
+    !policies.is_empty() && csp::check_url(&policies, effective, url, false).iter().any(|v| !v.report_only)
+}
+
 /// Check a request for `url` (`effective`: its effective directive, e.g.
 /// `script-src-elem`), reporting every violation at `target` (an element,
 /// else the document or the worker global). Returns whether an enforced
