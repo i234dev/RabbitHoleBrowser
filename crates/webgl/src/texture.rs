@@ -213,53 +213,31 @@ impl Context {
         Ok(())
     }
     pub fn uniform_i32(&mut self, location: i32, values: &[i32]) -> Result<()> {
-        if location < 0 {
-            return Ok(());
-        }
-        if values.is_empty() {
-            return Err(Error::InvalidValue);
-        }
-        if values.len() != 1 {
-            return Err(Error::InvalidOperation);
-        }
-        let u = self.uniform_mut(location)?;
-        let value = match u.ty {
-            Ty::Bool => u8::from(values[0] != 0) as f32,
-            Ty::Sampler2D => {
-                if !(0..MAX_TEXTURE_UNITS as i32).contains(&values[0]) {
-                    return Err(Error::InvalidValue);
-                }
-                values[0] as f32
-            }
-            _ => return Err(Error::InvalidOperation),
-        };
-        u.value = Value::from(u.ty, &[value]);
-        Ok(())
+        let components = 1;
+        let v: Vec<f64> = values.iter().map(|x| *x as f64).collect();
+        self.uniform_values(location, components, gl::INT, &v)
     }
     pub(super) fn validate_samplers(&self, e: &Executable) -> Result<()> {
-        for u in &e.uniforms {
-            if u.ty == Ty::Sampler2D {
-                let unit = u.value.v[0] as usize;
-                let Some(&id) = self.bound_textures.get(unit) else {
-                    return Err(Error::InvalidOperation);
-                };
-                if self.draw_color_texture() == Some(id) {
-                    return Err(Error::InvalidOperation);
-                }
-                if let Some(t) = self.textures.get(&id) {
-                    // The rasterizer does not yet calculate texture-coordinate
-                    // derivatives. Equal min/mag filters have unambiguous
-                    // sampling; mixed filters and mipmaps fail before drawing.
-                    if t.width > 0
-                        && t.height > 0
-                        && (!matches!(t.min, gl::NEAREST | gl::LINEAR) || t.min != t.mag)
-                    {
-                        return Err(Error::InvalidOperation);
-                    }
-                }
+        for (unit, _) in e.samplers() {
+            let Some(&id) = self.bound_textures.get(unit as usize) else {
+                return Err(Error::InvalidOperation);
+            };
+            if id != 0 && self.draw_color_texture() == Some(id) {
+                return Err(Error::InvalidOperation);
             }
         }
         Ok(())
+    }
+    pub(super) fn unit_size(&self, unit: u32) -> (u32, u32) {
+        self.bound_textures.get(unit as usize).and_then(|id| self.textures.get(id)).map_or((0, 0), |t| (t.width, t.height))
+    }
+    pub(super) fn fetch_texel(&self, unit: u32, x: i32, y: i32) -> [f32; 4] {
+        let Some(t) = self.bound_textures.get(unit as usize).and_then(|id| self.textures.get(id)) else { return [0.; 4] };
+        if x < 0 || y < 0 || x >= t.width as i32 || y >= t.height as i32 {
+            return [0.; 4];
+        }
+        let o = (y as usize * t.width as usize + x as usize) * 4;
+        std::array::from_fn(|i| t.pixels[o + i] as f32 / 255.)
     }
     pub(super) fn sample_texture(&self, unit: i32, uv: [f32; 2]) -> [f32; 4] {
         let black = [0., 0., 0., 1.];
@@ -281,7 +259,12 @@ impl Context {
         {
             return black;
         }
-        if t.min == gl::LINEAR {
+        // Mipmapped minification without stored mipmaps: incomplete texture.
+        if !matches!(t.min, gl::NEAREST | gl::LINEAR) {
+            return black;
+        }
+        // Without screen-space derivatives every lookup is treated as magnification.
+        if t.mag == gl::LINEAR {
             let (x0, x1, a) = linear_axis(uv[0], t.width, t.wrap_s);
             let (y0, y1, b) = linear_axis(uv[1], t.height, t.wrap_t);
             let texel = |x: u32, y: u32, channel: usize| {

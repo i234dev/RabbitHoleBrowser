@@ -1,0 +1,241 @@
+//! GLSL ES 1.00 / 3.00 compiler: preprocessing, parsing and type checking,
+//! lowering to a register-free instruction list, and an interpreter.
+//!
+//! Every variable and temporary has a static cell address (GLSL has no
+//! recursion), so an invocation is a straight run over one memory image.
+pub(crate) mod ast;
+pub(crate) mod builtins;
+pub(crate) mod codegen;
+pub(crate) mod exec;
+pub(crate) mod front;
+pub(crate) mod ir;
+pub(crate) mod lex;
+pub(crate) mod types;
+
+use ast::{Storage, Var};
+pub(crate) use exec::{Outcome, Textures};
+use types::Type;
+
+/// Implementation limits visible to shaders as gl_Max* constants.
+#[derive(Clone, Debug)]
+pub(crate) struct Limits {
+    pub vertex_attribs: u32,
+    pub vertex_uniform_vectors: u32,
+    pub fragment_uniform_vectors: u32,
+    pub varying_vectors: u32,
+    pub vertex_texture_units: u32,
+    pub texture_units: u32,
+    pub combined_texture_units: u32,
+    pub draw_buffers: u32,
+    /// Longest identifier: 256 for WebGL 1 contexts, 1024 for WebGL 2.
+    pub max_identifier: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            vertex_attribs: 16,
+            vertex_uniform_vectors: 256,
+            fragment_uniform_vectors: 224,
+            varying_vectors: 15,
+            vertex_texture_units: 16,
+            texture_units: 16,
+            combined_texture_units: 32,
+            draw_buffers: 1,
+            max_identifier: 1024,
+        }
+    }
+}
+
+/// A shader interface variable, as linking and reflection see it.
+#[derive(Clone, Debug)]
+pub(crate) struct Interface {
+    pub name: String,
+    pub ty: Type,
+    pub storage: Storage,
+    pub addr: u32,
+    pub location: Option<u32>,
+    pub precision: Option<ast::Precision>,
+    pub flat: bool,
+    pub invariant: bool,
+    /// Whether the shader's code can reach a use of this variable.
+    pub used: bool,
+}
+
+/// A compiled shader stage.
+#[derive(Clone, Debug)]
+pub(crate) struct Compiled {
+    pub version: u32,
+    pub vertex: bool,
+    pub program: ir::Program,
+    pub interface: Vec<Interface>,
+    /// Built-in variables by name (gl_Position, gl_FragCoord, …).
+    /// Built-in variables: name, address, type and whether the code uses them.
+    pub builtins: Vec<(String, u32, Type, bool)>,
+}
+
+impl Compiled {
+    pub fn find(&self, name: &str) -> Option<&Interface> {
+        self.interface.iter().find(|i| i.name == name)
+    }
+    pub fn builtin(&self, name: &str) -> Option<u32> {
+        self.builtins.iter().find(|(n, ..)| n == name).map(|(_, a, ..)| *a)
+    }
+    /// Fresh invocation memory.
+    pub fn memory(&self) -> Vec<u32> {
+        self.program.init.clone()
+    }
+    pub fn run(&self, mem: &mut [u32], tex: &dyn Textures) -> Outcome {
+        exec::run(&self.program, mem, tex, 5_000_000)
+    }
+}
+
+/// Folds a constant expression by compiling and running it.
+fn fold(vars: &[Var], e: &ast::Expr) -> Option<Vec<u32>> {
+    let (prog, at) = codegen::generate_expr(vars, e);
+    let mut mem = prog.init.clone();
+    match exec::run(&prog, &mut mem, &exec::NoTextures, 1_000_000) {
+        Outcome::Done => Some(mem[at as usize..at as usize + e.ty.cells()].to_vec()),
+        _ => None,
+    }
+}
+
+/// Compiles one shader stage. `max_version` is 100 for WebGL 1 and 300 for WebGL 2.
+pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Limits) -> Result<Compiled, String> {
+    let token_limit = if max_version >= 300 { 1024 } else { 256 };
+    let text = crate::preprocessor::preprocess(source, token_limit)?;
+    let version = if text.trim_start().starts_with("#version 300") { 300 } else { 100 };
+    if version > max_version {
+        return Err(format!("ERROR: 0:1: this context permits GLSL ES {max_version}, not {version}"));
+    }
+    let toks = lex::lex(&text, version)?;
+    let module = front::parse(&toks, version, vertex, limits, &fold)?;
+    if version >= 300 && !vertex {
+        let outs: Vec<_> = module.interface.iter().filter(|v| module.vars[**v].storage == Storage::FragOut).collect();
+        if outs.iter().any(|v| module.vars[**v].location.unwrap_or(0) > 0 || module.vars[**v].ty.is_array()) {
+            return Err("ERROR: 0:1: fragment outputs other than location 0 (multiple render targets) are not supported".into());
+        }
+        if outs.len() > 1 && outs.iter().any(|v| module.vars[**v].location.is_none()) {
+            return Err("ERROR: 0:1: multiple fragment outputs require explicit locations".into());
+        }
+    }
+    let program = codegen::generate(&module);
+    let used = used_vars(&module);
+    let interface = module
+        .interface
+        .iter()
+        .map(|id| {
+            let v = &module.vars[*id];
+            Interface {
+                name: v.name.clone(),
+                ty: v.ty.clone(),
+                storage: v.storage,
+                addr: program.var_addr[*id],
+                location: v.location,
+                precision: v.precision,
+                flat: v.flat,
+                invariant: v.invariant,
+                used: used[*id],
+            }
+        })
+        .collect();
+    let builtins = module
+        .vars
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.name.starts_with("gl_") && v.storage != Storage::Const)
+        .map(|(i, v)| (v.name.clone(), program.var_addr[i], v.ty.clone(), used[i]))
+        .collect::<Vec<_>>();
+    let written = |n: &str| builtins.iter().any(|b| b.0 == n && b.3);
+    if written("gl_FragColor") && written("gl_FragData") {
+        return Err("ERROR: 0:1: a shader cannot write both gl_FragColor and gl_FragData".into());
+    }
+    Ok(Compiled { version, vertex, program, interface, builtins })
+}
+
+/// Variables referenced from code reachable from main (static use, ESSL §7).
+fn used_vars(m: &front::Module) -> Vec<bool> {
+    use ast::{ExprKind, Stmt};
+    let mut used = vec![false; m.vars.len()];
+    let mut seen_fn = vec![false; m.funcs.len()];
+    let mut stack = vec![m.main];
+    fn expr(e: &ast::Expr, used: &mut [bool], fns: &mut Vec<usize>) {
+        match &e.kind {
+            ExprKind::Var(v) => used[*v] = true,
+            ExprKind::Lit(_) => {}
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Logical(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Comma(a, b) => {
+                expr(a, used, fns);
+                expr(b, used, fns);
+            }
+            ExprKind::Field(a, _) | ExprKind::Swizzle(a, _) | ExprKind::Unary(_, a) | ExprKind::IncDec(_, _, a) => expr(a, used, fns),
+            ExprKind::Ternary(a, b, c) => {
+                expr(a, used, fns);
+                expr(b, used, fns);
+                expr(c, used, fns);
+            }
+            ExprKind::Construct(args) | ExprKind::Builtin(_, args) => args.iter().for_each(|a| expr(a, used, fns)),
+            ExprKind::Call(f, args) => {
+                fns.push(*f);
+                args.iter().for_each(|a| expr(a, used, fns));
+            }
+        }
+    }
+    fn stmt(s: &Stmt, used: &mut [bool], fns: &mut Vec<usize>) {
+        match s {
+            Stmt::Expr(e) | Stmt::CondDecl(_, e) => expr(e, used, fns),
+            Stmt::Decl(_, Some(e)) => expr(e, used, fns),
+            Stmt::Decl(_, None) | Stmt::Break | Stmt::Continue | Stmt::Discard | Stmt::Return(None) => {}
+            Stmt::Return(Some(e)) => expr(e, used, fns),
+            Stmt::Block(b) => b.iter().for_each(|s| stmt(s, used, fns)),
+            Stmt::If(c, a, b) => {
+                expr(c, used, fns);
+                stmt(a, used, fns);
+                if let Some(b) = b {
+                    stmt(b, used, fns);
+                }
+            }
+            Stmt::For(i, c, st, b) => {
+                if let Some(i) = i {
+                    stmt(i, used, fns);
+                }
+                if let Some(c) = c {
+                    stmt(c, used, fns);
+                }
+                if let Some(st) = st {
+                    expr(st, used, fns);
+                }
+                stmt(b, used, fns);
+            }
+            Stmt::While(c, b) => {
+                stmt(c, used, fns);
+                stmt(b, used, fns);
+            }
+            Stmt::DoWhile(b, c) => {
+                stmt(b, used, fns);
+                expr(c, used, fns);
+            }
+            Stmt::Switch(sel, cases) => {
+                expr(sel, used, fns);
+                cases.iter().for_each(|(_, b)| b.iter().for_each(|s| stmt(s, used, fns)));
+            }
+        }
+    }
+    for g in &m.globals {
+        stmt(g, &mut used, &mut stack);
+    }
+    while let Some(f) = stack.pop() {
+        if seen_fn[f] {
+            continue;
+        }
+        seen_fn[f] = true;
+        if let Some(body) = &m.funcs[f].body {
+            let mut more = Vec::new();
+            body.iter().for_each(|s| stmt(s, &mut used, &mut more));
+            stack.extend(more);
+        }
+    }
+    used
+}
+
+#[cfg(test)]
+mod tests;

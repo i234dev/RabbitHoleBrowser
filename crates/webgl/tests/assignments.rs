@@ -32,7 +32,7 @@ fn compound_assignment_retains_lvalue_type_and_grammar_errors() {
     for version in [100,300] {
         let (prefix,declaration,output)=if version==300 {("#version 300 es\n","out vec4 pixel;","pixel")}else{("","","gl_FragColor")};
         let mut context=if version==300 {Context::new_webgl2(1,1).unwrap()}else{Context::new(1,1).unwrap()};
-        for body in ["float x+=1.0;", "float x=0.0;x + =1.0;", "bool x=true;x+=false;", "vec3 x=vec3(0.0);x+=vec2(1.0);", "missing+=1.0;", "gain+=1.0;", "float x=1.0;float y=(x+=1.0);"] {
+        for body in ["float x+=1.0;", "float x=0.0;x + =1.0;", "bool x=true;x+=false;", "vec3 x=vec3(0.0);x+=vec2(1.0);", "missing+=1.0;", "gain+=1.0;"] {
             let shader=compile(&mut context,FRAGMENT_SHADER,&format!("{prefix}precision highp float;uniform float gain;{declaration}void main(){{{body}{output}=vec4(1.0);}}"));
             assert!(!context.shader_compile_status(shader).unwrap(),"{body}");
         }

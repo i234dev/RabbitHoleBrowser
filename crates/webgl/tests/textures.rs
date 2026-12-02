@@ -195,21 +195,18 @@ fn unsupported_filters_fail_explicitly_and_leave_pixels_untouched() {
         Some(&TEXELS),
     )
     .unwrap();
-    assert_eq!(
-        c.draw_arrays(TRIANGLE_STRIP, 0, 4),
-        Err(Error::InvalidOperation)
-    );
-    assert_eq!(pixel(&c, 0, 0), [0, 0, 255, 255]);
+    // A mipmapped minification filter without mipmaps makes the texture
+    // incomplete: the draw succeeds and samples opaque black.
+    assert_eq!(c.draw_arrays(TRIANGLE_STRIP, 0, 4), Ok(()));
+    assert_eq!(pixel(&c, 0, 0), [0, 0, 0, 255]);
     assert_eq!(
         c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST_MIPMAP_LINEAR as i32),
         Err(Error::InvalidEnum)
     );
     c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32)
         .unwrap();
-    assert_eq!(
-        c.draw_arrays(TRIANGLE_STRIP, 0, 4),
-        Err(Error::InvalidOperation)
-    );
+    // Mixed minification and magnification filters are valid.
+    assert_eq!(c.draw_arrays(TRIANGLE_STRIP, 0, 4), Ok(()));
     c.tex_parameter_i(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST as i32)
         .unwrap();
     draw(&mut c);
@@ -282,5 +279,6 @@ fn malformed_sampler_expressions_do_not_compile() {
     )
     .unwrap();
     c.compile_shader(v).unwrap();
-    assert!(!c.shader_compile_status(v).unwrap());
+    // Vertex shaders may sample textures (ESSL 1.00 §8.7).
+    assert!(c.shader_compile_status(v).unwrap());
 }

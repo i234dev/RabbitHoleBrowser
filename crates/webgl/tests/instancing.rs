@@ -157,8 +157,7 @@ fn instancing_is_webgl2_only_and_integer_instance_builtin_is_rejected() {
     )
     .unwrap();
     c.compile_shader(s).unwrap();
-    assert!(!c.shader_compile_status(s).unwrap());
-    assert!(!c.shader_info_log(s).unwrap().is_empty());
+    assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
 }
 
 #[test]

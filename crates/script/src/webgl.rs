@@ -60,6 +60,7 @@ enum Reply {
     Bytes(Vec<u8>),
     Infos(Vec<rabbithole_webgl::ActiveInfo>),
     Values(Vec<f32>),
+    Doubles(Vec<f64>),
 }
 
 type GlResult = Result<Reply, u32>;
@@ -71,6 +72,10 @@ fn response(realm: &mut Realm, result: GlResult) -> Value {
         Ok(Reply::Bool(b)) => (0, Value::Bool(b)),
         Ok(Reply::Text(s)) => (0, Value::str(&s)),
         Ok(Reply::Bytes(b)) => (0, crate::fetch::make_array_buffer(realm, b)),
+        Ok(Reply::Doubles(values)) => (
+            0,
+            crate::fetch::make_array_buffer(realm, values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        ),
         Ok(Reply::Values(values)) => (
             0,
             crate::fetch::make_array_buffer(
@@ -259,6 +264,8 @@ enum Command {
     UniformLocation(u32, String),
     Uniform(i32, u32, Vec<f32>),
     Matrix(i32, u32, bool, Vec<f32>),
+    UniformV(i32, u32, u32, Vec<f64>),
+    MatrixV(i32, u8, u8, bool, Vec<f32>),
     CreateVertexArray,
     BindVertexArray(u32),
     DeleteVertexArray(u32),
@@ -375,6 +382,13 @@ impl Command {
             "bindAttrib" => Self::BindAttrib(u!(2), u!(3), arg_str(realm, args, 4)?),
             "uniformLocation" => Self::UniformLocation(u!(2), arg_str(realm, args, 3)?),
             "uniform" => Self::Uniform(n!(2) as i32, u!(3), floats(realm, 4)?),
+            "uniformv" => Self::UniformV(
+                n!(2) as i32,
+                u!(3),
+                u!(4),
+                byte_source(realm, &arg(args, 5))?.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect(),
+            ),
+            "matrixv" => Self::MatrixV(n!(2) as i32, u!(3) as u8, u!(4) as u8, b!(5), floats(realm, 6)?),
             "matrix2" => Self::Matrix(n!(2) as i32, 2, b!(3), floats(realm, 4)?),
             "matrix3" => Self::Matrix(n!(2) as i32, 3, b!(3), floats(realm, 4)?),
             "matrix4" => Self::Matrix(n!(2) as i32, 4, b!(3), floats(realm, 4)?),
@@ -566,6 +580,14 @@ impl Command {
                 }
                 Self::Uniform(location, components, values) => {
                     ctx.uniform_f32_components(location, components, &values)?;
+                    Reply::Void
+                }
+                Self::UniformV(location, components, kind, values) => {
+                    ctx.uniform_values(location, components, kind, &values)?;
+                    Reply::Void
+                }
+                Self::MatrixV(location, cols, rows, transpose, values) => {
+                    ctx.uniform_matrix(location, cols, rows, transpose, &values)?;
                     Reply::Void
                 }
                 Self::Matrix(location, dimension, transpose, values) => {
@@ -780,10 +802,9 @@ impl Command {
                 Self::ActiveAttribs(p) => Reply::Infos(ctx.active_attributes(p)?),
                 Self::ActiveUniforms(p) => Reply::Infos(ctx.active_uniforms(p)?),
                 Self::GetUniform(p, location) => {
-                    let values = ctx.get_uniform(p, location)?;
-                    if ctx.get_uniform_kind(p, location)? == rabbithole_webgl::gl::BOOL {
-                        Reply::Bool(values[0] != 0.)
-                    } else { Reply::Values(values) }
+                    let mut values = ctx.get_uniform_numbers(p, location)?;
+                    values.insert(0, ctx.get_uniform_kind(p, location)? as f64);
+                    Reply::Doubles(values)
                 }
                 Self::UniformI(location, values) => {
                     ctx.uniform_i32(location, &values)?;

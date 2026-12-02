@@ -46,6 +46,8 @@
       ['uniformMatrix3fv',transform,true,new Float32Array(9),gl.INVALID_VALUE],
       ['uniformMatrix3fv',transform,false,new Float32Array(18),gl.INVALID_OPERATION]
     ]) {
+      // WebGL 2 accepts transposed matrices; only WebGL 1 rejects them.
+      if(transpose&&version===2)continue;
       gl[name](location,transpose,data);check(gl.getError()===error,'Matrix error code');
       check(Array.from(gl.getUniform(p,shape)).join(',')===shapeValue.join(',')&&Array.from(gl.getUniform(p,transform)).join(',')===beforeTransform,'Atomic matrix update');
       draw();check(pixel(1)==='96,159,0,255'&&pixel(6)==='0,0,255,255','Error changed geometry');

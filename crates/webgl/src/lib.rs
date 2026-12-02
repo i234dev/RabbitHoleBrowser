@@ -5,10 +5,12 @@ mod framebuffer;
 pub mod gl;
 mod preprocessor;
 mod raster;
-mod shader;
+mod glsl;
+mod program;
 mod texture;
 mod vertex_array;
-use shader::{Qual, Shader, Ty, Value};
+use glsl::types::{Scalar, Type};
+use program::Executable;
 use std::collections::BTreeMap;
 pub use texture::MAX_TEXTURE_UNITS;
 
@@ -48,7 +50,7 @@ type Result<T> = std::result::Result<T, Error>;
 struct ShaderObject {
     kind: u32,
     source: String,
-    compiled: Option<Shader>,
+    compiled: Option<glsl::Compiled>,
     log: String,
     deleted: bool,
 }
@@ -60,21 +62,6 @@ struct Program {
     deleted: bool,
     bindings: BTreeMap<String, u32>,
     validated: bool,
-}
-#[derive(Clone, Debug)]
-struct Uniform {
-    name: String,
-    ty: Ty,
-    value: Value,
-    location: i32,
-}
-#[derive(Clone, Debug)]
-struct Executable {
-    vertex: Shader,
-    fragment: Shader,
-    attributes: BTreeMap<String, u32>,
-    varyings: Vec<(String, Ty)>,
-    uniforms: Vec<Uniform>,
 }
 #[derive(Debug, Default)]
 struct Buffer {
@@ -114,27 +101,6 @@ pub struct ActiveInfo {
     pub name: String,
     pub size: i32,
     pub kind: u32,
-}
-fn active_info(name: &str, ty: Ty) -> ActiveInfo {
-    ActiveInfo {
-        name: name.into(),
-        size: 1,
-        kind: match ty {
-            Ty::Bool => gl::BOOL,
-            Ty::BVec2 => gl::BOOL_VEC2,
-            Ty::BVec3 => gl::BOOL_VEC3,
-            Ty::BVec4 => gl::BOOL_VEC4,
-            Ty::IntLiteral => unreachable!("literal types are not interface variables"),
-            Ty::Sampler2D => gl::SAMPLER_2D,
-            Ty::Float => gl::FLOAT,
-            Ty::Vec2 => gl::FLOAT_VEC2,
-            Ty::Vec3 => gl::FLOAT_VEC3,
-            Ty::Vec4 => gl::FLOAT_VEC4,
-            Ty::Mat2 => gl::FLOAT_MAT2,
-            Ty::Mat3 => gl::FLOAT_MAT3,
-            Ty::Mat4 => gl::FLOAT_MAT4,
-        },
-    }
 }
 
 /// A context owns its resources; handles are never reused. Pixels for
@@ -472,11 +438,8 @@ impl Context {
     }
     pub fn compile_shader(&mut self, id: u32) -> Result<()> {
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
-        match shader::compile(
-            &s.source,
-            s.kind == gl::VERTEX_SHADER,
-            self.max_glsl_version,
-        ) {
+        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, draw_buffers: if self.max_glsl_version >= 300 { 4 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, ..glsl::Limits::default() };
+        match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
             Ok(c) => {
                 s.compiled = Some(c);
                 s.log.clear();
@@ -590,98 +553,8 @@ impl Context {
         }
         let vertex = vertex.ok_or("missing vertex shader")?;
         let fragment = fragment.ok_or("missing fragment shader")?;
-        if vertex.version != fragment.version {
-            return Err("vertex and fragment shader GLSL ES versions differ".into());
-        }
-        let mut attributes = BTreeMap::new();
-        let mut used = Vec::new();
-        for (name, s) in &vertex.symbols {
-            if s.qual == Qual::Attribute && vertex.reads.contains(name) {
-                if let Some(&location) = vertex.locations.get(name).or_else(|| p.bindings.get(name))
-                {
-                    if used.contains(&location) {
-                        return Err("aliased attribute locations are unsupported".into());
-                    }
-                    used.push(location);
-                    attributes.insert(name.clone(), location);
-                }
-            }
-        }
-        for (name, s) in &vertex.symbols {
-            if s.qual == Qual::Attribute
-                && vertex.reads.contains(name)
-                && !attributes.contains_key(name)
-            {
-                let i = (0..MAX_VERTEX_ATTRIBS)
-                    .find(|i| !used.contains(i))
-                    .ok_or("too many active attributes")?;
-                used.push(i);
-                attributes.insert(name.clone(), i);
-            }
-        }
-        let mut varyings = Vec::new();
-        for (name, s) in &fragment.symbols {
-            if s.qual == Qual::Varying && fragment.reads.contains(name) {
-                let v = vertex
-                    .symbols
-                    .get(name)
-                    .ok_or_else(|| format!("missing vertex varying {name}"))?;
-                if v.qual != Qual::Varying || v.ty != s.ty {
-                    return Err(format!("varying type mismatch for {name}"));
-                }
-                varyings.push((name.clone(), s.ty));
-            }
-        }
-        if varyings.len() > 8 {
-            return Err("too many varyings".into());
-        }
-        for (name, s) in &vertex.symbols {
-            if s.qual == Qual::Uniform {
-                if let Some(f) = fragment.symbols.get(name) {
-                    if f.qual == Qual::Uniform && f.ty != s.ty {
-                        return Err(format!("uniform type mismatch for {name}"));
-                    }
-                    if f.qual == Qual::Uniform
-                        && vertex.symbol_precisions.get(name) != fragment.symbol_precisions.get(name)
-                    {
-                        return Err(format!("uniform precision mismatch for {name}"));
-                    }
-                }
-            }
-        }
-        let mut uniforms = Vec::<Uniform>::new();
-        for sh in [&vertex, &fragment] {
-            for (name, s) in &sh.symbols {
-                if s.qual == Qual::Uniform && sh.reads.contains(name) {
-                    if let Some(u) = uniforms.iter().find(|u| u.name == *name) {
-                        if u.ty != s.ty {
-                            return Err(format!("uniform type mismatch for {name}"));
-                        }
-                    } else {
-                        if uniforms.len() >= 32 {
-                            return Err("too many uniforms".into());
-                        }
-                        let loc = self.next_location;
-                        self.next_location = loc
-                            .checked_add(1)
-                            .ok_or("uniform location space exhausted")?;
-                        uniforms.push(Uniform {
-                            name: name.clone(),
-                            ty: s.ty,
-                            value: Value::zero(s.ty),
-                            location: loc,
-                        });
-                    }
-                }
-            }
-        }
-        Ok(Executable {
-            vertex,
-            fragment,
-            attributes,
-            varyings,
-            uniforms,
-        })
+        let max_varyings = if self.max_glsl_version >= 300 { 15 } else { 8 };
+        program::link(vertex, fragment, &p.bindings, &mut self.next_location, max_varyings)
     }
     pub fn program_link_status(&self, id: u32) -> Result<bool> {
         Ok(self
@@ -704,18 +577,15 @@ impl Context {
         let problem = match p.executable.as_ref() {
             None => Some("program has no successfully linked executable"),
             Some(executable) => {
-                let mut count = 0;
-                let mut invalid_unit = false;
-                for uniform in &executable.uniforms {
-                    if uniform.ty == Ty::Sampler2D {
-                        count += 1;
-                        let unit = uniform.value.v[0];
-                        invalid_unit |= !unit.is_finite() || unit.fract() != 0.0
-                            || unit < 0.0 || unit >= MAX_TEXTURE_UNITS as f32;
-                    }
+                let samplers = executable.samplers();
+                let invalid_unit = samplers.iter().any(|(u, _)| *u >= MAX_TEXTURE_UNITS);
+                let mut conflict = false;
+                for (i, (u, t)) in samplers.iter().enumerate() {
+                    conflict |= samplers[..i].iter().any(|(v, s)| v == u && program::gl_kind(s) != program::gl_kind(t));
                 }
-                if count > MAX_TEXTURE_UNITS as usize { Some("active sampler count exceeds the supported texture unit limit") }
+                if samplers.len() > MAX_TEXTURE_UNITS as usize { Some("active sampler count exceeds the supported texture unit limit") }
                 else if invalid_unit { Some("sampler refers to an unsupported texture unit") }
+                else if conflict { Some("samplers of different types use the same texture unit") }
                 else { None }
             }
         };
@@ -759,138 +629,141 @@ impl Context {
         }
         Ok(())
     }
+    fn executable(&self, id: u32) -> Result<&Executable> {
+        self.programs.get(&id).and_then(|p| p.executable.as_ref()).ok_or(Error::InvalidOperation)
+    }
     pub fn get_attrib_location(&self, id: u32, name: &str) -> Result<i32> {
-        let e = self
-            .programs
-            .get(&id)
-            .and_then(|p| p.executable.as_ref())
-            .ok_or(Error::InvalidOperation)?;
-        Ok(e.attributes.get(name).map_or(-1, |i| *i as i32))
+        Ok(self.executable(id)?.attribute_location(name))
     }
     pub fn get_uniform_location(&self, id: u32, name: &str) -> Result<Option<i32>> {
-        let e = self
-            .programs
-            .get(&id)
-            .and_then(|p| p.executable.as_ref())
-            .ok_or(Error::InvalidOperation)?;
-        Ok(e.uniforms
-            .iter()
-            .find(|u| u.name == name)
-            .map(|u| u.location))
+        Ok(self.executable(id)?.uniform_location(name))
     }
     pub fn active_attributes(&self, id: u32) -> Result<Vec<ActiveInfo>> {
-        let e = self
-            .programs
-            .get(&id)
-            .and_then(|p| p.executable.as_ref())
-            .ok_or(Error::InvalidOperation)?;
-        Ok(e.attributes
-            .keys()
-            .map(|name| active_info(name, e.vertex.symbols[name].ty))
-            .collect())
+        Ok(self.executable(id)?.active_attributes())
     }
     pub fn active_uniforms(&self, id: u32) -> Result<Vec<ActiveInfo>> {
-        let e = self
-            .programs
-            .get(&id)
-            .and_then(|p| p.executable.as_ref())
-            .ok_or(Error::InvalidOperation)?;
-        Ok(e.uniforms
+        Ok(self.executable(id)?.active_uniforms())
+    }
+    /// Uniform value as numbers: floats, ints, uints and bools (0/1) by kind.
+    pub fn get_uniform(&self, id: u32, location: i32) -> Result<Vec<f32>> {
+        Ok(self.get_uniform_numbers(id, location)?.into_iter().map(|v| v as f32).collect())
+    }
+    pub fn get_uniform_numbers(&self, id: u32, location: i32) -> Result<Vec<f64>> {
+        let (cells, ty) = self.executable(id)?.read_uniform(location).ok_or(Error::InvalidOperation)?;
+        let k = ty.scalar_kind().unwrap_or(Scalar::Int);
+        Ok(cells
             .iter()
-            .map(|u| active_info(&u.name, u.ty))
+            .map(|c| match k {
+                Scalar::Float => f32::from_bits(*c) as f64,
+                Scalar::Int => *c as i32 as f64,
+                Scalar::Uint => *c as f64,
+                Scalar::Bool => (*c != 0) as u32 as f64,
+            })
             .collect())
     }
-    pub fn get_uniform(&self, id: u32, location: i32) -> Result<Vec<f32>> {
-        let u = self.uniform(id, location)?;
-        Ok(u.value.v[..u.ty.n()].to_vec())
-    }
     pub fn get_uniform_kind(&self, id: u32, location: i32) -> Result<u32> {
-        let u = self.uniform(id, location)?;
-        Ok(active_info(&u.name, u.ty).kind)
+        let (s, _) = self.executable(id)?.slot(location).ok_or(Error::InvalidOperation)?;
+        Ok(program::gl_kind(&s.ty))
     }
-    fn uniform(&self, id: u32, location: i32) -> Result<&Uniform> {
-        let e = self
-            .programs
-            .get(&id)
-            .and_then(|p| p.executable.as_ref())
-            .ok_or(Error::InvalidOperation)?;
-        e
-            .uniforms
-            .iter()
-            .find(|u| u.location == location)
-            .ok_or(Error::InvalidOperation)
-    }
-    pub fn uniform_f32(&mut self, location: i32, values: &[f32]) -> Result<()> {
-        if location < 0 {
-            return Ok(());
-        }
-        let u = self.uniform_mut(location)?;
-        if u.ty.matrix_dim().is_some() || u.ty == Ty::Sampler2D || u.ty.n() != values.len() {
-            return Err(Error::InvalidOperation);
-        }
-        u.value = if u.ty == Ty::Bool {
-            Value::from(Ty::Bool, &[u8::from(values[0] != 0.) as f32])
-        } else { Value::from(u.ty, values) };
-        Ok(())
-    }
-    pub fn uniform_f32_components(
-        &mut self,
-        location: i32,
-        components: u32,
-        values: &[f32],
-    ) -> Result<()> {
+    /// glUniform{1234}{f,i,ui}v: `kind` is FLOAT, INT or UNSIGNED_INT; `values`
+    /// holds the numbers as given (count × components).
+    pub fn uniform_values(&mut self, location: i32, components: u32, kind: u32, values: &[f64]) -> Result<()> {
         if location < 0 {
             return Ok(());
         }
         if !(1..=4).contains(&components) {
             return Err(Error::InvalidValue);
         }
-        if self.uniform_mut(location)?.ty.n() != components as usize {
+        let current = self.current_program;
+        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        let (slot, elem) = e.slot(location).ok_or(Error::InvalidOperation)?;
+        let ty = slot.ty.clone();
+        let array = slot.size > 1;
+        if ty.is_matrix() || ty.components() as u32 != components && !ty.is_sampler() || (ty.is_sampler() && components != 1) {
             return Err(Error::InvalidOperation);
         }
-        if values.len() < components as usize || values.len() % components as usize != 0 {
+        if values.is_empty() || values.len() % components as usize != 0 {
             return Err(Error::InvalidValue);
         }
-        self.uniform_f32(location, values)
+        if !array && values.len() != components as usize {
+            return Err(Error::InvalidOperation);
+        }
+        let _ = elem;
+        let k = if ty.is_sampler() { Scalar::Int } else { ty.scalar_kind().unwrap_or(Scalar::Float) };
+        let ok = match (k, kind) {
+            (Scalar::Float, gl::FLOAT) => true,
+            (Scalar::Int, gl::INT) => true,
+            (Scalar::Uint, gl::UNSIGNED_INT) => true,
+            (Scalar::Bool, _) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(Error::InvalidOperation);
+        }
+        if ty.is_sampler() && values.iter().any(|v| *v < 0.0 || *v >= MAX_TEXTURE_UNITS as f64) {
+            return Err(Error::InvalidValue);
+        }
+        let cells: Vec<u32> = values
+            .iter()
+            .map(|v| match k {
+                Scalar::Float => (*v as f32).to_bits(),
+                Scalar::Int => *v as i32 as u32,
+                Scalar::Uint => *v as u32,
+                Scalar::Bool => (*v != 0.0) as u32,
+            })
+            .collect();
+        e.write_uniform(location, &cells);
+        Ok(())
+    }
+    pub fn uniform_f32_components(&mut self, location: i32, components: u32, values: &[f32]) -> Result<()> {
+        let v: Vec<f64> = values.iter().map(|x| *x as f64).collect();
+        self.uniform_values(location, components, gl::FLOAT, &v)
+    }
+    pub fn uniform_f32(&mut self, location: i32, values: &[f32]) -> Result<()> {
+        if values.is_empty() && location >= 0 {
+            return Err(Error::InvalidOperation);
+        }
+        let n = values.len().clamp(1, 4) as u32;
+        self.uniform_f32_components(location, n, values)
     }
     pub fn uniform_matrix2fv(&mut self, location: i32, transpose: bool, values: &[f32]) -> Result<()> {
-        self.uniform_matrix_fv(location, Ty::Mat2, transpose, values)
+        self.uniform_matrix(location, 2, 2, transpose, values)
     }
     pub fn uniform_matrix3fv(&mut self, location: i32, transpose: bool, values: &[f32]) -> Result<()> {
-        self.uniform_matrix_fv(location, Ty::Mat3, transpose, values)
+        self.uniform_matrix(location, 3, 3, transpose, values)
     }
     pub fn uniform_matrix4fv(&mut self, location: i32, transpose: bool, values: &[f32]) -> Result<()> {
-        self.uniform_matrix_fv(location, Ty::Mat4, transpose, values)
+        self.uniform_matrix(location, 4, 4, transpose, values)
     }
-    fn uniform_matrix_fv(
-        &mut self,
-        location: i32,
-        ty: Ty,
-        transpose: bool,
-        values: &[f32],
-    ) -> Result<()> {
+    /// glUniformMatrix{C}x{R}fv.
+    pub fn uniform_matrix(&mut self, location: i32, cols: u8, rows: u8, transpose: bool, values: &[f32]) -> Result<()> {
         if location < 0 {
             return Ok(());
         }
-        if transpose {
+        let n = cols as usize * rows as usize;
+        if transpose && self.max_glsl_version < 300 {
             return Err(Error::InvalidValue);
         }
-        let u = self.uniform_mut(location)?;
-        if values.len() < ty.n() || values.len() % ty.n() != 0 {
+        if values.is_empty() || values.len() % n != 0 {
             return Err(Error::InvalidValue);
         }
-        if u.ty != ty || values.len() != ty.n() {
+        let current = self.current_program;
+        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        let (slot, _) = e.slot(location).ok_or(Error::InvalidOperation)?;
+        if slot.ty != Type::matrix(cols, rows) || (slot.size == 1 && values.len() != n) {
             return Err(Error::InvalidOperation);
         }
-        u.value = Value::from(u.ty, values);
+        let mut cells = Vec::with_capacity(values.len());
+        for m in values.chunks(n) {
+            for c in 0..cols as usize {
+                for r in 0..rows as usize {
+                    let v = if transpose { m[r * cols as usize + c] } else { m[c * rows as usize + r] };
+                    cells.push(v.to_bits());
+                }
+            }
+        }
+        e.write_uniform(location, &cells);
         Ok(())
-    }
-    fn uniform_mut(&mut self, location: i32) -> Result<&mut Uniform> {
-        self.programs
-            .get_mut(&self.current_program)
-            .and_then(|p| p.executable.as_mut())
-            .and_then(|e| e.uniforms.iter_mut().find(|u| u.location == location))
-            .ok_or(Error::InvalidOperation)
     }
     pub fn create_buffer(&mut self) -> u32 {
         if self.buffers.len() >= 4096 {
@@ -1193,7 +1066,26 @@ impl Context {
         }
         Ok(())
     }
-    fn attribute_value(&self, index: u32, vertex: u32, instance: u32, ty: Ty) -> Value {
+    /// Writes a vertex input's cells (matrices read one location per column).
+    fn write_attribute(&self, a: &program::Attribute, vertex: u32, instance: u32, mem: &mut [u32]) {
+        let k = a.ty.scalar_kind().unwrap_or(Scalar::Float);
+        let (cols, rows) = match a.ty.base {
+            glsl::types::Base::Matrix(c, r) => (c as u32, r as usize),
+            _ => (1, a.ty.components()),
+        };
+        for c in 0..cols {
+            let v = self.attribute_floats(a.location + c, vertex, instance);
+            for r in 0..rows {
+                mem[(a.addr + c * rows as u32) as usize + r] = match k {
+                    Scalar::Float => v[r].to_bits(),
+                    Scalar::Int => v[r] as i32 as u32,
+                    Scalar::Uint => v[r] as u32,
+                    Scalar::Bool => (v[r] != 0.0) as u32,
+                };
+            }
+        }
+    }
+    fn attribute_floats(&self, index: u32, vertex: u32, instance: u32) -> [f32; 4] {
         let a = self.attributes[index as usize];
         let mut v = self.attribute_constants[index as usize];
         if a.enabled {
@@ -1250,7 +1142,7 @@ impl Context {
                 };
             }
         }
-        Value::from(ty, &v[..ty.n()])
+        v
     }
 }
 fn scalar_size(kind: u32) -> Result<usize> {
