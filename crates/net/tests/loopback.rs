@@ -996,6 +996,17 @@ fn mixed_content_is_blocked_or_upgraded() {
     assert_eq!(srv.requests().len(), 2);
 }
 
+#[test]
+fn responses_keep_the_reason_phrase() {
+    let srv = serve(Arc::new(|_: &Req| (200, vec![("Content-Type".into(), "text/plain".into())], b"ok".to_vec())));
+    let f = Fetcher::isolated();
+    // The test server answers "HTTP/1.1 <status> X".
+    assert_eq!(f.request(&Request::get(srv.url("/a"))).unwrap().status_text.as_deref(), Some("X"));
+    let api = f.fetch_api(&Request::get(srv.url("/b")).with_mode(RequestMode::Cors, CredentialsMode::SameOrigin)).unwrap();
+    assert_eq!(api.response.status_text.as_deref(), Some("X"));
+    assert_eq!(fetch(&Url::parse_absolute("data:,x").unwrap()).unwrap().status_text, None);
+}
+
 // ----------------------------------------------------------- live tests
 
 fn live(url: &str) -> (Response, String) {

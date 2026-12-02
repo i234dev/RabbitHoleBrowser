@@ -51,6 +51,8 @@ pub struct WireRequest<'a> {
 
 pub struct WireResponse {
     pub status: u16,
+    /// HTTP/1 reason phrase ("" over HTTP/2).
+    pub reason: String,
     pub headers: Vec<(String, String)>,
     pub body: Box<dyn Read + Send>,
     /// "h2" or "http/1.1".
@@ -429,7 +431,7 @@ impl Client {
         let r = conn.send_request(req.method, &req.url.scheme, &authority, &path, &headers, req.body, Some(prio))?;
         self.stats.h2_requests.fetch_add(1, Ordering::Relaxed);
         let body_abort = cancellable.then(|| BodyAbort::new(r.body.cancel_action()));
-        Ok(WireResponse { status: r.status, headers: r.headers, body: Box::new(r.body), protocol: "h2", h1_framing: None, body_abort })
+        Ok(WireResponse { status: r.status, reason: String::new(), headers: r.headers, body: Box::new(r.body), protocol: "h2", h1_framing: None, body_abort })
     }
 
     /// HTTP/1.1 path. When `discovering`, the new connection's ALPN result
@@ -538,7 +540,7 @@ impl Client {
                 drop(slot);
             }),
         );
-        Ok(Some(WireResponse { status: head.status, headers: head.headers, body: Box::new(body), protocol: "http/1.1", h1_framing: Some(framing), body_abort }))
+        Ok(Some(WireResponse { status: head.status, reason: head.reason, headers: head.headers, body: Box::new(body), protocol: "http/1.1", h1_framing: Some(framing), body_abort }))
     }
 }
 

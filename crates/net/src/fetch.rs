@@ -28,6 +28,9 @@ pub struct Response {
     pub body: Vec<u8>,
     /// All response headers (lower-cased names) of the final response.
     pub headers: Vec<(String, String)>,
+    /// The HTTP/1 reason phrase ("" over HTTP/2); `None` when there is
+    /// none to report (cached or non-HTTP responses).
+    pub status_text: Option<String>,
 }
 
 impl Response {
@@ -63,6 +66,8 @@ pub struct StreamedResponse {
     pub headers: Vec<(String, String)>,
     pub content_length: Option<u64>,
     pub reader: Box<dyn Read + Send>,
+    /// See [`Response::status_text`].
+    pub status_text: Option<String>,
 }
 
 impl StreamedResponse {
@@ -74,7 +79,7 @@ impl StreamedResponse {
     /// Read the whole body (up to `limit` bytes) into a `Response`.
     pub fn into_response(mut self, limit: usize) -> Result<Response, FetchError> {
         let body = read_limited(&mut self.reader, limit)?;
-        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers })
+        Ok(Response { url: self.url, status: self.status, content_type: self.content_type, charset: self.charset, body, headers: self.headers, status_text: self.status_text })
     }
 
     /// Stream the body to `dest`, reporting progress; returns false from
@@ -995,6 +1000,8 @@ impl Read for CacheTee {
 /// One HTTP exchange (after cache handling).
 struct Hop {
     status: u16,
+    /// Reason phrase (`None` for cached responses).
+    reason: Option<String>,
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
@@ -1006,6 +1013,7 @@ struct Hop {
 struct Outcome {
     url: Url,
     status: u16,
+    reason: Option<String>,
     headers: Vec<(String, String)>,
     body: Box<dyn Read + Send>,
     content_length: Option<u64>,
@@ -1111,6 +1119,7 @@ impl Fetcher {
                         charset: Some("utf-8".into()),
                         body: Vec::new(),
                         headers: Vec::new(),
+                        status_text: None,
                     })
                 } else {
                     Err(FetchError::UnsupportedScheme(url.to_string()))
@@ -1157,7 +1166,7 @@ impl Fetcher {
         } else {
             native_response_headers(out.headers)
         };
-        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers })
+        Ok(Response { url: out.url, status: out.status, content_type, charset, body, headers, status_text: out.reason })
     }
 
     /// Fetch-API request (`fetch()` / `XMLHttpRequest`): `req.mode`
@@ -1195,7 +1204,7 @@ impl Fetcher {
         let body = if opaque { Vec::new() } else { read_limited(out.body, self.max_body)? };
         let redirected = out.url_list.len() > 1;
         Ok(ApiResponse {
-            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers },
+            response: Response { url: out.url, status: out.status, content_type, charset, body, headers: out.headers, status_text: out.reason },
             kind: out.kind,
             redirected,
             url_list: out.url_list,
@@ -1217,6 +1226,7 @@ impl Fetcher {
                 headers: r.headers,
                 content_length: Some(len),
                 reader: Box::new(std::io::Cursor::new(r.body)),
+                status_text: r.status_text,
             });
         }
         self.check_robots(req)?;
@@ -1234,7 +1244,7 @@ impl Fetcher {
         if let (Some(l), Some(id)) = (&self.log, id) {
             l.finish(id, out.status, &content_type, out.content_length, None);
         }
-        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body })
+        Ok(StreamedResponse { url: out.url, status: out.status, content_type, charset, headers: native_response_headers(out.headers), content_length: out.content_length, reader: out.body, status_text: out.reason })
     }
 
     /// Stream a URL to a file, reporting progress as (bytes so far, total
@@ -1260,6 +1270,7 @@ impl Fetcher {
             charset: stream.charset.clone(),
             body: Vec::new(),
             headers: stream.headers.clone(),
+            status_text: stream.status_text.clone(),
         };
         stream.save_to(dest, &mut progress)?;
         Ok(meta)
@@ -1441,7 +1452,7 @@ impl Fetcher {
             }),
             _ => decoded,
         };
-        Ok(Hop { status: resp.status, headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
+        Ok(Hop { status: resp.status, reason: Some(resp.reason), headers: resp.headers, body, content_length, h1_framing, body_abort: resp.body_abort })
     }
 
     fn revalidate_in_background(&self, url: &Url, headers: &[(String, RequestHeaderValue)], priority: Priority) {
@@ -1627,7 +1638,8 @@ impl Fetcher {
                     RedirectMode::Manual => {
                         let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
-                        return Ok(Outcome { url, status, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+                        let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
+                        return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
                     }
                     RedirectMode::Follow => {}
                 }
@@ -1690,7 +1702,8 @@ impl Fetcher {
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
             };
-            return Ok(Outcome { url, status, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
+            let reason = if kind == ResponseType::Opaque { Some(String::new()) } else { hop.reason };
+            return Ok(Outcome { url, status, reason, headers, body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort });
         }
         Err(FetchError::Other("too many redirects".into()))
     }
@@ -1806,14 +1819,14 @@ impl Fetcher {
                     return;
                 }
             };
-            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort } = outcome;
+            let Outcome { url, status, headers, mut body, content_length, h1_framing, kind, url_list, body_abort, reason } = outcome;
             let (content_type, charset) = wire_content_type(&headers);
             if let (Some(log), Some(id)) = (&fetcher.log, log_id) {
                 log.finish(id, status, &content_type, content_length, None);
             }
             let has_body = req.method != "HEAD" && !matches!(status, 0 | 101 | 103 | 204 | 205 | 304);
             let head = ApiResponse {
-                response: Response { url, status, content_type, charset, body: Vec::new(), headers },
+                response: Response { url, status, content_type, charset, body: Vec::new(), headers, status_text: reason },
                 kind,
                 redirected: url_list.len() > 1,
                 url_list,
@@ -1922,7 +1935,7 @@ fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (Stri
 
 fn hop_from_entry(e: &CacheEntry) -> Hop {
     let len = e.body.len() as u64;
-    Hop { status: e.status, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
+    Hop { status: e.status, reason: None, headers: e.headers.clone(), body: Box::new(std::io::Cursor::new(ArcBytes(e.body.clone()))), content_length: Some(len), h1_framing: None, body_abort: None }
 }
 
 /// `AsRef<[u8]>` over shared bytes (cache bodies are not copied).
@@ -1998,6 +2011,7 @@ impl Fetcher {
                 charset: Some("utf-8".into()),
                 body: html.into_bytes(),
                 headers: Vec::new(),
+                status_text: None,
             });
         }
         if meta.len() as usize > self.max_body {
@@ -2012,6 +2026,7 @@ impl Fetcher {
             charset: None,
             body,
             headers: Vec::new(),
+            status_text: None,
         })
     }
 }
@@ -2156,7 +2171,7 @@ fn fetch_data(url: &Url) -> Result<Response, FetchError> {
     let header = crate::mime::parse_and_serialize(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".into());
     let essence = header.split(';').next().unwrap_or("").to_string();
     let charset = crate::mime::charset(&header);
-    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)] })
+    Ok(Response { url: url.clone(), status: 200, content_type: essence, charset, body, headers: vec![("content-type".into(), header)], status_text: None })
 }
 
 /// `mime` without a final `;` + spaces + `base64` (ASCII case-insensitive),

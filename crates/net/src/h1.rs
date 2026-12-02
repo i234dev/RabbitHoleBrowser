@@ -85,6 +85,8 @@ pub fn write_request(conn: &mut H1Conn, method: &str, url: &Url, headers: &[(Str
 #[derive(Debug)]
 pub struct Head {
     pub status: u16,
+    /// The reason phrase of the status line.
+    pub reason: String,
     pub headers: Vec<(String, String)>,
     /// HTTP/1.0 response (no keep-alive unless asked).
     pub http10: bool,
@@ -150,6 +152,7 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad status line: {status_line:.80}")));
         }
         let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
+        let reason = parts.next().unwrap_or("").to_string();
         let mut headers: Vec<(String, String)> = Vec::new();
         loop {
             line.clear();
@@ -184,7 +187,7 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
-        return Ok(Some(Head { status, headers, http10: version == "HTTP/1.0" }));
+        return Ok(Some(Head { status, reason, headers, http10: version == "HTTP/1.0" }));
     }
 }
 
