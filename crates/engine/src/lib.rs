@@ -166,8 +166,11 @@ impl ScriptSource {
     fn finish_fetch(&mut self, result: &Result<Response, FetchError>) {
         self.fetched = true;
         match result {
-            Ok(resp) if resp.status < 400 => {
+            Ok(resp) if resp.status < 400 && !self.is_module => {
                 self.source = decode_text(&resp.body, resp.charset.as_deref());
+            }
+            Ok(resp) if resp.status < 400 && rabbithole_script::module_script_text(resp).is_some() => {
+                self.source = rabbithole_script::module_script_text(resp).unwrap_or_default();
             }
             failed => {
                 if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
@@ -1302,15 +1305,9 @@ impl Loader {
             if el.tag != "script" || !matches!(el.ns, rabbithole_dom::Namespace::Html | rabbithole_dom::Namespace::Svg) {
                 continue;
             }
-            let ty = el.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
-            let is_module = ty == "module";
-            let is_js = ty.is_empty()
-                || is_module
-                || matches!(
-                    ty.as_str(),
-                    "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "module"
-                );
-            if !is_js || el.attr("nomodule").is_some() {
+            let ty = rabbithole_script::script_block_type(el.attr("type"), el.attr("language"));
+            let is_module = ty == rabbithole_script::ScriptBlockType::Module;
+            if !(is_module || ty == rabbithole_script::ScriptBlockType::Classic) || (!is_module && el.attr("nomodule").is_some()) {
                 continue;
             }
             let idx = out.len();

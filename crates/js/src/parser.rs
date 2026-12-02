@@ -1302,7 +1302,7 @@ impl<'a> Parser<'a> {
         if let TokenKind::Str(s) = &self.tok.kind {
             decl.source = s.clone();
             self.advance()?;
-            self.skip_import_attributes()?;
+            self.parse_import_attributes(&mut decl.source)?;
             self.consume_semicolon()?;
             return Ok(Stmt { pos, kind: StmtKind::Import(decl) });
         }
@@ -1364,13 +1364,24 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.error("Expected module specifier string")),
         }
-        self.skip_import_attributes()?;
+        self.parse_import_attributes(&mut decl.source)?;
         self.consume_semicolon()?;
         Ok(Stmt { pos, kind: StmtKind::Import(decl) })
     }
 
-    /// `with { type: "json" }` / legacy `assert { ... }` — parsed and ignored.
-    fn skip_import_attributes(&mut self) -> PResult<()> {
+    /// `with { type: "json" }` / legacy `assert { ... }`: the module
+    /// specifier `source` becomes a module request carrying the `type`
+    /// attribute (see [`crate::module_request`]); other keys are ignored.
+    fn parse_import_attributes(&mut self, source: &mut String) -> PResult<()> {
+        let ty = self.skip_import_attributes()?;
+        if let Some(ty) = ty {
+            *source = crate::modules::module_request(source, Some(&ty));
+        }
+        Ok(())
+    }
+
+    fn skip_import_attributes(&mut self) -> PResult<Option<String>> {
+        let mut ty = None;
         if self.is_ident("with") || (self.is_ident("assert") && !self.tok.newline_before) {
             self.advance()?;
             self.expect_punct("{")?;
@@ -1388,8 +1399,11 @@ impl<'a> Parser<'a> {
                 keys.push(key);
                 self.advance()?;
                 self.expect_punct(":")?;
-                if !matches!(self.tok.kind, TokenKind::Str(_)) {
+                let TokenKind::Str(value) = &self.tok.kind else {
                     return Err(self.error("Import attribute values must be strings"));
+                };
+                if keys.last().is_some_and(|k| k == "type") {
+                    ty = Some(value.clone());
                 }
                 self.advance()?;
                 if !self.eat_punct(",")? {
@@ -1398,7 +1412,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct("}")?;
         }
-        Ok(())
+        Ok(ty)
     }
 
     fn parse_export(&mut self) -> PResult<Stmt> {
@@ -1439,12 +1453,12 @@ impl<'a> Parser<'a> {
                 None
             };
             self.expect_ident("from")?;
-            let source = match &self.tok.kind {
+            let mut source = match &self.tok.kind {
                 TokenKind::Str(s) => s.clone(),
                 _ => return Err(self.error("Expected module specifier string")),
             };
             self.advance()?;
-            self.skip_import_attributes()?;
+            self.parse_import_attributes(&mut source)?;
             self.consume_semicolon()?;
             StmtKind::Export(ExportDecl::All { source, namespace })
         } else if self.eat_punct("{")? {
@@ -1484,9 +1498,9 @@ impl<'a> Parser<'a> {
             let source = if self.eat_ident("from")? {
                 match &self.tok.kind {
                     TokenKind::Str(s) => {
-                        let s = s.clone();
+                        let mut s = s.clone();
                         self.advance()?;
-                        self.skip_import_attributes()?;
+                        self.parse_import_attributes(&mut s)?;
                         Some(s)
                     }
                     _ => return Err(self.error("Expected module specifier string")),

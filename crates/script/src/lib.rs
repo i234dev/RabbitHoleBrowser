@@ -5,6 +5,8 @@
 //! run scripts, dispatch events, run timers and jobs.
 
 mod agent;
+pub use node::{is_js_mime, script_block_type, ScriptBlockType};
+pub use modules::module_script_text;
 pub use agent::Agent;
 mod aria;
 mod cssom;
