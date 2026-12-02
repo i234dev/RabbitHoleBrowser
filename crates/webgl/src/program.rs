@@ -280,7 +280,7 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         position: b(&vertex, "gl_Position").unwrap_or(0),
         point_size: bu(&vertex, "gl_PointSize"),
         color,
-        frag_depth: bu(&fragment, "gl_FragDepth"),
+        frag_depth: bu(&fragment, "gl_FragDepth").or_else(|| bu(&fragment, "gl_FragDepthEXT")),
         frag_coord: bu(&fragment, "gl_FragCoord"),
         front_facing: bu(&fragment, "gl_FrontFacing"),
         point_coord: bu(&fragment, "gl_PointCoord"),
