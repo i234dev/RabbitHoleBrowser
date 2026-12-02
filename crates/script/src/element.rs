@@ -1899,8 +1899,9 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         target.or(Some(n.node)).filter(|&node| focus_target_is_rendered(node))
     } else {
         // A focusable area is being rendered (or is relevant fallback
-        // content of a rendered canvas).
-        target.filter(|&node| focus_target_is_rendered(node))
+        // content of a rendered canvas). Focusing the focused element does
+        // nothing either way: it needs no style lookup.
+        target.filter(|&node| focused == Some(node) || focus_target_is_rendered(node))
     };
     let Some(target) = target else {
         // Focusing the document element moves focus to the viewport.
