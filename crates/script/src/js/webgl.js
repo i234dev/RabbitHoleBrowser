@@ -98,7 +98,7 @@
   }
   function wrap(s, kind, id, extra = {}) {
     if (!id) { flag(s, GL.OUT_OF_MEMORY); return null; }
-    const C = { Shader: WebGLShader, Program: WebGLProgram, Buffer: WebGLBuffer, VertexArrayObject: WebGLVertexArrayObject, Sampler: WebGLSampler, Texture: WebGLTexture, Framebuffer: WebGLFramebuffer, Renderbuffer: WebGLRenderbuffer }[kind];
+    const C = { Shader: WebGLShader, Program: WebGLProgram, Buffer: WebGLBuffer, VertexArrayObject: WebGLVertexArrayObject, Sampler: WebGLSampler, TransformFeedback: WebGLTransformFeedback, Texture: WebGLTexture, Framebuffer: WebGLFramebuffer, Renderbuffer: WebGLRenderbuffer }[kind];
     const object = Object.create(C.prototype);
     objects.set(object, { context: s, kind, id, deleted: false, ...extra });
     return object;
@@ -234,6 +234,7 @@
   class WebGLVertexArrayObject extends WebGLObject { constructor() { illegal(); } }
   class WebGLSampler extends WebGLObject { constructor() { illegal(); } }
   class WebGLQuery extends WebGLObject { constructor() { illegal(); } }
+  class WebGLTransformFeedback extends WebGLObject { constructor() { illegal(); } }
   class WebGLSync extends WebGLObject { constructor() { illegal(); } }
   class WebGLUniformLocation { constructor() { illegal(); } }
   class WebGLActiveInfo { constructor() { illegal(); } }
@@ -329,6 +330,7 @@
         case GL.VALIDATE_STATUS: return call(s, 'programValidationStatus', p.id).value;
         case GL.DELETE_STATUS: return p.deleted;
         case GL.ATTACHED_SHADERS: return p.shaders.size;
+        case 0x8C83: case 0x8C7F: { if (s.version !== 2) break; const r = call(s, 'feedbackVaryingCount', p.id); if (r.error) return pname === 0x8C83 ? 0 : 0x8C8C; const v = new Float64Array(r.value); return pname === 0x8C83 ? v[0] : v[1]; }
         case GL.ACTIVE_ATTRIBUTES: { const r = call(s, 'activeAttribs', p.id); return r.error ? null : r.value.length; }
         case 0x8A36: { if (s.version !== 2) break; const r = call(s, 'uniformBlockCount', p.id); return r.error ? null : r.value; }
         case GL.ACTIVE_UNIFORMS: { const r = call(s, 'activeUniforms', p.id); return r.error ? null : r.value.length; }
@@ -679,6 +681,7 @@
   function capability(s, cap, enabled) {
     if (cap === GL.SCISSOR_TEST) { if (!call(s, 'enableScissor', enabled).error) s.scissorEnabled = enabled; return; }
     if (cap === GL.BLEND) { if (!call(s, 'enableBlend', enabled).error) s.blendEnabled = enabled; return; }
+    if (cap === 0x8C89 && s.version === 2) { if (!call(s, 'rasterizerDiscard', enabled).error) s.rasterizerDiscard = enabled; return; }
     if (cap === GL.DEPTH_TEST) { if (!call(s, 'enableDepth', enabled).error) s.depthEnabled = enabled; return; }
     flag(s, [GL.BLEND, GL.CULL_FACE, GL.STENCIL_TEST, GL.DITHER, GL.POLYGON_OFFSET_FILL, GL.SAMPLE_ALPHA_TO_COVERAGE, GL.SAMPLE_COVERAGE].includes(cap) ? GL.INVALID_OPERATION : GL.INVALID_ENUM);
   }
@@ -754,7 +757,7 @@
     hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if (args.length > maxArgs) { flag(s, GL.INVALID_OPERATION); return null; } return base.apply(this, args); });
   }
   for (const [name, value] of entries({ ...GL, VERTEX_ARRAY_BINDING: 0x85B5, MAX_ELEMENT_INDEX: 0x8D6B, VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9, READ_FRAMEBUFFER_BINDING: 0x8CAA, DRAW_FRAMEBUFFER_BINDING: 0x8CA6, BACK: 0x0405, READ_BUFFER: 0x0C02, DRAW_BUFFER0: 0x8825, MAX_DRAW_BUFFERS: 0x8824, MAX_COLOR_ATTACHMENTS: 0x8CDF })) { defineProperty(WebGL2RenderingContext, name, { value, enumerable: true }); if (!(name in WebGL2RenderingContext.prototype)) defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true }); }
-  for (const name of ['compressedTexImage3D', 'compressedTexSubImage3D', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'getInternalformatParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
+  for (const name of ['compressedTexImage3D', 'compressedTexSubImage3D', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'getInternalformatParameter', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
   {
     const gl2 = (name, fn) => hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); return fn(s, ...args); });
     gl2('vertexAttribIPointer', (s, location, size, type, stride, byteOffset) => {
@@ -802,13 +805,13 @@
       s.activeQueries = s.activeQueries || {};
       const conflict = target !== 0x8C88 ? (s.activeQueries[0x8C2F] || s.activeQueries[0x8D6A]) : s.activeQueries[target];
       if (o.context !== s || o.deleted || conflict || (o.target && o.target !== target) || Object.values(s.activeQueries).includes(q)) { flag(s, GL.INVALID_OPERATION); return; }
-      o.target = target; o.available = false; o.start = call(s, 'samplesPassed').value; s.activeQueries[target] = q;
+      o.target = target; o.available = false; o.start = call(s, target === 0x8C88 ? 'feedbackPrimitives' : 'samplesPassed').value; s.activeQueries[target] = q;
     });
     gl2('endQuery', (s, target) => {
       target >>>= 0; if (!queryTargets.includes(target)) { flag(s, GL.INVALID_ENUM); return; }
       const q = (s.activeQueries || {})[target]; if (!q) { flag(s, GL.INVALID_OPERATION); return; }
       const o = objects.get(q); s.activeQueries[target] = null;
-      o.result = target === 0x8C88 ? 0 : (call(s, 'samplesPassed').value - o.start > 0 ? 1 : 0);
+      o.result = target === 0x8C88 ? call(s, 'feedbackPrimitives').value - o.start : (call(s, 'samplesPassed').value - o.start > 0 ? 1 : 0);
       const token = o.token = {}; later(() => { if (o.token === token) o.available = true; });
     });
     gl2('getQuery', (s, target, pname) => { target >>>= 0; if (!queryTargets.includes(target) || (pname >>> 0) !== 0x8865) { flag(s, GL.INVALID_ENUM); return null; } return (s.activeQueries || {})[target] || null; });
@@ -844,6 +847,16 @@
       const r = call(s, 'activeUniformsParameter', p.id, new Float64Array(list), pname); if (r.error) return null;
       const v = Array.from(new Float64Array(r.value)); return pname === 0x8A3E ? v.map((x) => !!x) : v;
     });
+    gl2('transformFeedbackVaryings', (s, program, names, mode) => { const p = owned(s, program, 'Program'); if (p) call(s, 'feedbackVaryings', p.id, Array.from(names, String).join('\u0000'), mode >>> 0); });
+    gl2('getTransformFeedbackVarying', (s, program, index) => { const p = owned(s, program, 'Program'); if (!p) return null; const r = call(s, 'feedbackVarying', p.id, index >>> 0); if (r.error) return null; const result = Object.create(WebGLActiveInfo.prototype); for (const key of ['name', 'size', 'type']) defineProperty(result, key, { value: r.value[0][key], enumerable: true }); return result; });
+    gl2('createTransformFeedback', (s) => { const r = call(s, 'createFeedback'); return r.error ? null : wrap(s, 'TransformFeedback', r.value, { bound: false }); });
+    gl2('deleteTransformFeedback', (s, object) => { if (object === null) return; const o = owned(s, object, 'TransformFeedback', false, true); if (o && !o.deleted && !call(s, 'deleteFeedback', o.id).error) { o.deleted = true; if (s.feedback === object) s.feedback = null; } });
+    gl2('isTransformFeedback', (s, object) => { const o = objects.get(object); return !!o && o.context === s && o.kind === 'TransformFeedback' && o.bound && !o.deleted; });
+    gl2('bindTransformFeedback', (s, target, object) => { if ((target >>> 0) !== 0x8E22) { flag(s, GL.INVALID_ENUM); return; } const o = owned(s, object, 'TransformFeedback', true); if (o && !call(s, 'bindFeedback', o.id).error) { s.feedback = object; if (object) o.bound = true; } });
+    gl2('beginTransformFeedback', (s, mode) => { call(s, 'beginFeedback', mode >>> 0); });
+    gl2('endTransformFeedback', (s) => { call(s, 'endFeedback'); });
+    gl2('pauseTransformFeedback', (s) => { call(s, 'pauseFeedback', true); });
+    gl2('resumeTransformFeedback', (s) => { call(s, 'pauseFeedback', false); });
     gl2('createSampler', (s) => { const r = call(s, 'createSampler'); return r.error ? null : wrap(s, 'Sampler', r.value, {}); });
     gl2('deleteSampler', (s, object) => { if (object === null) return; const o = owned(s, object, 'Sampler', false, true); if (o && !o.deleted && !call(s, 'deleteSampler', o.id).error) o.deleted = true; });
     gl2('isSampler', (s, object) => { const o = objects.get(object); return !!o && o.context === s && o.kind === 'Sampler' && !o.deleted; });
@@ -863,7 +876,7 @@
     for (const n of [1, 2, 3, 4]) gl2('uniform' + n + 'uiv', (s, l, v, o, len) => uniform(s, l, v, n, 2, o, len));
     for (const [c, r] of [[2, 3], [3, 2], [2, 4], [4, 2], [3, 4], [4, 3]]) gl2('uniformMatrix' + c + 'x' + r + 'fv', (s, l, t, v, o, len) => matrix(s, l, t, v, c, r, o, len));
   }
-  for (const C of [WebGLObject, WebGL2RenderingContext, WebGLVertexArrayObject, WebGLSampler, WebGLQuery, WebGLSync, WebGLRenderingContext, WebGLShader, WebGLProgram, WebGLBuffer, WebGLTexture, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat, WebGLContextEvent]) { tag(C, C.name); hidden(exports, C.name, C); }
+  for (const C of [WebGLObject, WebGL2RenderingContext, WebGLVertexArrayObject, WebGLSampler, WebGLQuery, WebGLSync, WebGLTransformFeedback, WebGLRenderingContext, WebGLShader, WebGLProgram, WebGLBuffer, WebGLTexture, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat, WebGLContextEvent]) { tag(C, C.name); hidden(exports, C.name, C); }
   tag(WEBGL_debug_renderer_info, 'WebGLDebugRendererInfo');
   hidden(exports, 'makeWebGLContext', function (canvas, surface, options, version = 1) {
     if (options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('WebGL context attributes must be a dictionary');

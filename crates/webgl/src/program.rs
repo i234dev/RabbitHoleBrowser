@@ -41,6 +41,31 @@ pub(crate) struct Attribute {
     pub addr: u32,
 }
 
+/// A vertex output captured by transform feedback.
+#[derive(Clone, Debug)]
+pub(crate) struct FeedbackVarying {
+    pub name: String,
+    pub ty: Type,
+    pub addr: u32,
+    pub cells: u32,
+}
+
+/// Resolves transformFeedbackVaryings names against the vertex outputs.
+pub(crate) fn feedback_layout(e: &Executable, names: &[String]) -> Result<Vec<FeedbackVarying>, String> {
+    let mut out: Vec<FeedbackVarying> = Vec::new();
+    for n in names {
+        if out.iter().any(|v| v.name == *n) {
+            return Err(format!("transform feedback varying '{n}' is listed twice"));
+        }
+        let found = e.vertex.interface.iter().find(|i| i.storage == Storage::Varying && i.name == *n).map(|i| (i.ty.clone(), i.addr)).or_else(|| {
+            e.vertex.builtins.iter().find(|b| b.0 == *n && (b.0 == "gl_Position" || b.0 == "gl_PointSize")).map(|b| (b.2.clone(), b.1))
+        });
+        let Some((ty, addr)) = found else { return Err(format!("transform feedback varying '{n}' is not a vertex output")) };
+        out.push(FeedbackVarying { name: n.clone(), cells: ty.cells() as u32, ty, addr });
+    }
+    Ok(out)
+}
+
 /// One member leaf of a uniform block with its std140 placement.
 #[derive(Clone, Debug)]
 pub(crate) struct BlockMember {
@@ -78,6 +103,9 @@ pub(crate) struct Executable {
     pub varyings: Vec<Varying>,
     pub uniforms: Vec<UniformSlot>,
     pub blocks: Vec<UniformBlock>,
+    /// Captured vertex outputs, in transformFeedbackVaryings order.
+    pub feedback: Vec<FeedbackVarying>,
+    pub feedback_mode: u32,
     /// Location → (slot, element).
     pub locations: BTreeMap<i32, (usize, u32)>,
     /// Memory images with current uniform values.
@@ -350,6 +378,8 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         varyings,
         uniforms: slots,
         blocks,
+        feedback: Vec::new(),
+        feedback_mode: 0x8C8C,
         locations,
     })
 }

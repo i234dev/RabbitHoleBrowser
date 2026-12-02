@@ -108,6 +108,23 @@ impl Context {
             return Ok(());
         }
         let mut points: Vec<Vertex> = Vec::new();
+        // Transform feedback: per-instance captured vertex outputs.
+        let capture = {
+            let f = &self.feedbacks[&self.current_feedback];
+            f.active && !f.paused && !executable.feedback.is_empty()
+        };
+        if capture {
+            let f = &self.feedbacks[&self.current_feedback];
+            let ok = match f.mode {
+                gl::POINTS => mode == gl::POINTS,
+                gl::LINES => lines,
+                _ => matches!(mode, gl::TRIANGLES | gl::TRIANGLE_STRIP | gl::TRIANGLE_FAN),
+            };
+            if !ok {
+                return Err(Error::InvalidOperation);
+            }
+        }
+        let mut captured: Vec<Vec<u32>> = Vec::new();
         let mut segments: Vec<[Vertex; 2]> = Vec::new();
         let mut vmem = executable.vs_mem.clone();
         let mut fmem = executable.fs_mem.clone();
@@ -168,6 +185,13 @@ impl Context {
                 }
                 let point_size = executable.point_size.map_or(1.0, |a| f32::from_bits(vmem[a as usize]) as f64);
                 vertices.push(Vertex { position, varyings, point_size });
+                if capture {
+                    let mut out = Vec::new();
+                    for v in &executable.feedback {
+                        out.extend_from_slice(&vmem[v.addr as usize..(v.addr + v.cells) as usize]);
+                    }
+                    captured.push(out);
+                }
             }
             if mode == gl::POINTS {
                 points.extend(vertices);
@@ -302,6 +326,12 @@ impl Context {
         } // Prepare every instance before the first framebuffer write.
           // All array ranges, indices and resource budgets were checked
           // before the first pixel changes. Error draws leave the buffer intact.
+        if capture {
+            self.write_feedback(&executable, mode, indices.len(), instances, &captured)?;
+        }
+        if self.rasterizer_discard {
+            return Ok(());
+        }
         for triangle in triangles {
             self.rasterize(&triangle, &executable, &mut fmem);
         }
@@ -434,6 +464,67 @@ impl Context {
 }
 
 impl Context {
+    /// Writes captured vertices as independent primitives (GLES 3.0 §2.15.2).
+    fn write_feedback(&mut self, e: &Executable, mode: u32, per_instance: usize, instances: u32, captured: &[Vec<u32>]) -> Result<()> {
+        // Expand strips, fans and loops into the vertex order of independent primitives.
+        let order = |n: usize| -> Vec<usize> {
+            match mode {
+                gl::POINTS => (0..n).collect(),
+                gl::LINES => (0..n / 2 * 2).collect(),
+                gl::LINE_STRIP => (0..n.saturating_sub(1)).flat_map(|i| [i, i + 1]).collect(),
+                gl::LINE_LOOP => (0..n).flat_map(|i| [i, (i + 1) % n]).collect(),
+                gl::TRIANGLES => (0..n / 3 * 3).collect(),
+                gl::TRIANGLE_STRIP => (0..n.saturating_sub(2)).flat_map(|i| if i % 2 == 0 { [i, i + 1, i + 2] } else { [i + 1, i, i + 2] }).collect(),
+                _ => (0..n.saturating_sub(2)).flat_map(|i| [0, i + 1, i + 2]).collect(),
+            }
+        };
+        let verts_per_prim = match mode {
+            gl::POINTS => 1,
+            gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP => 2,
+            _ => 3,
+        };
+        let mut sequence: Vec<&Vec<u32>> = Vec::new();
+        for i in 0..instances as usize {
+            let base = i * per_instance;
+            for k in order(per_instance) {
+                sequence.push(&captured[base + k]);
+            }
+        }
+        let separate = e.feedback_mode == 0x8C8D;
+        let f = self.feedbacks[&self.current_feedback].clone();
+        // Check every destination range before writing anything.
+        let streams: Vec<(usize, usize, usize)> = if separate {
+            e.feedback.iter().enumerate().scan(0usize, |cell, (i, v)| {
+                let start = *cell;
+                *cell += v.cells as usize;
+                Some((i, start, v.cells as usize))
+            }).collect()
+        } else {
+            vec![(0, 0, e.feedback.iter().map(|v| v.cells as usize).sum())]
+        };
+        for &(binding, _, cells) in &streams {
+            let (id, offset, size) = f.buffers[binding];
+            let len = self.buffers.get(&id).map_or(0, |b| b.bytes.len());
+            let limit = if size == 0 { len.saturating_sub(offset) } else { size.min(len.saturating_sub(offset)) };
+            if f.written[binding] + sequence.len() * cells * 4 > limit {
+                return Err(Error::InvalidOperation);
+            }
+        }
+        for &(binding, start, cells) in &streams {
+            let (id, offset, _) = f.buffers[binding];
+            let mut at = offset + f.written[binding];
+            let bytes = &mut self.buffers.get_mut(&id).unwrap().bytes;
+            for v in &sequence {
+                for c in &v[start..start + cells] {
+                    bytes[at..at + 4].copy_from_slice(&c.to_le_bytes());
+                    at += 4;
+                }
+            }
+            self.feedbacks.get_mut(&self.current_feedback).unwrap().written[binding] += sequence.len() * cells * 4;
+        }
+        self.feedbacks.get_mut(&self.current_feedback).unwrap().primitives += (sequence.len() / verts_per_prim) as u64;
+        Ok(())
+    }
     fn depth_passes(&self, stored: f32, at: usize) -> bool {
         let old = self.depth[at];
         match self.depth_func {

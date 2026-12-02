@@ -345,6 +345,17 @@ enum Command {
     CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
     CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
     GenerateMipmap(u32),
+    FeedbackVaryings(u32, String, u32),
+    FeedbackVarying(u32, u32),
+    FeedbackVaryingCount(u32),
+    CreateFeedback,
+    DeleteFeedback(u32),
+    BindFeedback(u32),
+    BeginFeedback(u32),
+    EndFeedback,
+    PauseFeedback(bool),
+    FeedbackPrimitives,
+    RasterizerDiscard(bool),
     BindBufferRange(u32, u32, u32, f64, f64),
     IndexedParameter(u32, u32),
     UniformBlockCount(u32),
@@ -518,6 +529,17 @@ impl Command {
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
             "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
             "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "feedbackVaryings" => Self::FeedbackVaryings(u!(2), arg_str(realm, args, 3)?, u!(4)),
+            "feedbackVarying" => Self::FeedbackVarying(u!(2), u!(3)),
+            "feedbackVaryingCount" => Self::FeedbackVaryingCount(u!(2)),
+            "createFeedback" => Self::CreateFeedback,
+            "deleteFeedback" => Self::DeleteFeedback(u!(2)),
+            "bindFeedback" => Self::BindFeedback(u!(2)),
+            "beginFeedback" => Self::BeginFeedback(u!(2)),
+            "endFeedback" => Self::EndFeedback,
+            "pauseFeedback" => Self::PauseFeedback(b!(2)),
+            "feedbackPrimitives" => Self::FeedbackPrimitives,
+            "rasterizerDiscard" => Self::RasterizerDiscard(b!(2)),
             "bindBufferRange" => Self::BindBufferRange(u!(2), u!(3), u!(4), n!(5), n!(6)),
             "indexedParameter" => Self::IndexedParameter(u!(2), u!(3)),
             "uniformBlockCount" => Self::UniformBlockCount(u!(2)),
@@ -957,6 +979,42 @@ impl Command {
                 Self::ActiveUniformsParameter(p, indices, pname) => {
                     let indices: Vec<u32> = indices.into_iter().map(|i| i as u32).collect();
                     Reply::Doubles(ctx.active_uniforms_parameter(p, &indices, pname)?)
+                }
+                Self::FeedbackVaryings(p, names, mode) => {
+                    let names: Vec<String> = if names.is_empty() { Vec::new() } else { names.split('\u{0}').map(str::to_string).collect() };
+                    ctx.transform_feedback_varyings(p, names, mode)?;
+                    Reply::Void
+                }
+                Self::FeedbackVarying(p, index) => Reply::Infos(vec![ctx.transform_feedback_varying(p, index)?]),
+                Self::FeedbackVaryingCount(p) => {
+                    let (n, mode) = ctx.transform_feedback_varying_count(p)?;
+                    Reply::Doubles(vec![n as f64, mode as f64])
+                }
+                Self::CreateFeedback => Reply::Number(ctx.create_transform_feedback() as f64),
+                Self::DeleteFeedback(id) => {
+                    ctx.delete_transform_feedback(id)?;
+                    Reply::Void
+                }
+                Self::BindFeedback(id) => {
+                    ctx.bind_transform_feedback(id)?;
+                    Reply::Void
+                }
+                Self::BeginFeedback(mode) => {
+                    ctx.begin_transform_feedback(mode)?;
+                    Reply::Void
+                }
+                Self::EndFeedback => {
+                    ctx.end_transform_feedback()?;
+                    Reply::Void
+                }
+                Self::PauseFeedback(pause) => {
+                    ctx.pause_transform_feedback(pause)?;
+                    Reply::Void
+                }
+                Self::FeedbackPrimitives => Reply::Number(ctx.feedback_primitives() as f64),
+                Self::RasterizerDiscard(on) => {
+                    ctx.enable_rasterizer_discard(on);
+                    Reply::Void
                 }
                 Self::GenerateMipmap(target) => {
                     ctx.generate_mipmap(target)?;

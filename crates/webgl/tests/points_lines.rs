@@ -61,3 +61,33 @@ fn line_strips_and_loops_draw_one_pixel_wide_segments() {
     c.draw_arrays(LINE_STRIP, 0, 2).unwrap();
     c.draw_arrays(LINE_LOOP, 0, 2).unwrap();
 }
+
+#[test]
+fn transform_feedback_captures_vertex_outputs() {
+    let mut c = Context::new_webgl2(1, 1).unwrap();
+    let vs = "#version 300 es\nout float v;void main(){v=float(gl_VertexID)*2.0;gl_Position=vec4(0.0,0.0,0.0,1.0);gl_PointSize=1.0;}";
+    let fs = "#version 300 es\nprecision mediump float;in float v;out vec4 o;void main(){o=vec4(v);}";
+    let p = c.create_program();
+    for (kind, src) in [(VERTEX_SHADER, vs), (FRAGMENT_SHADER, fs)] {
+        let s = c.create_shader(kind).unwrap();
+        c.shader_source(s, src).unwrap();
+        c.compile_shader(s).unwrap();
+        c.attach_shader(p, s).unwrap();
+    }
+    c.transform_feedback_varyings(p, vec!["v".into()], 0x8C8C).unwrap();
+    c.link_program(p).unwrap();
+    assert!(c.program_link_status(p).unwrap(), "{}", c.program_info_log(p).unwrap());
+    c.use_program(p).unwrap();
+    let b = c.create_buffer();
+    c.bind_buffer(0x8C8E, b).unwrap();
+    c.buffer_data(0x8C8E, &[0u8; 12]).unwrap();
+    c.bind_buffer_range(0x8C8E, 0, b, 0, 0).unwrap();
+    c.begin_transform_feedback(POINTS).unwrap();
+    assert!(c.draw_arrays(TRIANGLES, 0, 3).is_err(), "mode must match the feedback primitive");
+    c.draw_arrays(POINTS, 0, 3).unwrap();
+    c.end_transform_feedback().unwrap();
+    let bytes = c.get_buffer_sub_data(0x8C8E, 0, 12).unwrap();
+    let values: Vec<f32> = bytes.chunks(4).map(|w| f32::from_le_bytes(w.try_into().unwrap())).collect();
+    assert_eq!(values, [0.0, 2.0, 4.0]);
+    assert_eq!(c.feedback_primitives(), 3);
+}
