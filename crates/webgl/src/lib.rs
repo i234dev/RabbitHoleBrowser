@@ -1,6 +1,7 @@
 //! Experimental, dependency-free software WebGL rendering. See README.md
 //! for the supported GLSL subset and explicit implementation limits.
 mod blend;
+mod format;
 mod framebuffer;
 pub mod gl;
 mod preprocessor;
@@ -12,7 +13,7 @@ mod vertex_array;
 use glsl::types::{Scalar, Type};
 use program::Executable;
 use std::collections::BTreeMap;
-pub use texture::MAX_TEXTURE_UNITS;
+pub use texture::{Unpack, MAX_TEXTURE_UNITS};
 
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_PIXELS: usize = 4_194_304;
@@ -144,6 +145,8 @@ pub struct Context {
     buffer_bytes: usize,
     textures: BTreeMap<u32, texture::Texture>,
     bound_textures: [u32; MAX_TEXTURE_UNITS as usize],
+    /// Cube map, 3D and 2D array bindings per unit.
+    bound_other: [[u32; 3]; MAX_TEXTURE_UNITS as usize],
     active_texture_unit: usize,
     texture_bytes: usize,
     framebuffers: BTreeMap<u32, framebuffer::Framebuffer>,
@@ -219,6 +222,7 @@ impl Context {
             buffer_bytes: 0,
             textures: BTreeMap::new(),
             bound_textures: [0; MAX_TEXTURE_UNITS as usize],
+            bound_other: [[0; 3]; MAX_TEXTURE_UNITS as usize],
             active_texture_unit: 0,
             texture_bytes: 0,
             framebuffers: BTreeMap::new(),

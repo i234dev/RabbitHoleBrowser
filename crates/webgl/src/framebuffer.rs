@@ -457,7 +457,7 @@ impl Context {
         let Some(t) = self.textures.get(&fb.color) else {
             return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         };
-        if t.width == 0 || t.height == 0 {
+        if t.width == 0 || t.height == 0 || t.pixels.len() != t.width as usize * t.height as usize * 4 {
             return gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         }
         if fb.depth != 0 {
@@ -614,6 +614,7 @@ impl Context {
         (self.alpha_channel, self.depth_test, self.depth_mask, self.color_mask) = old_state;
         self.textures.get_mut(&texture).unwrap().pixels =
             std::mem::replace(&mut self.rgba, old_rgba);
+        self.pull_texture_surface(texture);
         let target_depth = std::mem::replace(&mut self.depth, old_depth);
         if depth != 0 {
             self.renderbuffers.get_mut(&depth).unwrap().depth = target_depth;
@@ -637,7 +638,7 @@ impl Context {
             .map(|(&id, _)| id)
             .collect();
         for id in textures {
-            self.texture_bytes -= self.textures.remove(&id).unwrap().pixels.len();
+            self.texture_bytes = self.texture_bytes.saturating_sub(self.textures.remove(&id).unwrap().bytes());
         }
         let renderbuffers: Vec<u32> = self
             .renderbuffers

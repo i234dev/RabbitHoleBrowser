@@ -380,14 +380,13 @@ impl Context {
 /// Texture access for shader execution.
 pub(super) struct TexAccess<'a>(pub(super) &'a Context);
 impl glsl::Textures for TexAccess<'_> {
-    fn sample(&self, unit: u32, coord: [f32; 3], _lod: Option<f32>, _bias: f32, _offset: [i32; 3], _compare: Option<f32>) -> [u32; 4] {
-        self.0.sample_texture(unit as i32, [coord[0], coord[1]]).map(f32::to_bits)
+    fn sample(&self, unit: u32, dim: glsl::types::SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4] {
+        self.0.sample(unit, dim, coord, lod, bias, offset, compare)
     }
-    fn fetch(&self, unit: u32, coord: [i32; 3], _lod: i32, offset: [i32; 3]) -> [u32; 4] {
-        self.0.fetch_texel(unit, coord[0] + offset[0], coord[1] + offset[1]).map(f32::to_bits)
+    fn fetch(&self, unit: u32, dim: glsl::types::SamplerDim, coord: [i32; 3], lod: i32, offset: [i32; 3]) -> [u32; 4] {
+        self.0.fetch(unit, dim, [coord[0] + offset[0], coord[1] + offset[1], coord[2] + offset[2]], lod)
     }
-    fn size(&self, unit: u32, _lod: i32) -> [i32; 3] {
-        let (w, h) = self.0.unit_size(unit);
-        [w as i32, h as i32, 1]
+    fn size(&self, unit: u32, dim: glsl::types::SamplerDim, lod: i32) -> [i32; 3] {
+        self.0.unit_level_size(unit, dim, lod)
     }
 }

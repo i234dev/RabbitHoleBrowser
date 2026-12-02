@@ -333,6 +333,19 @@ enum Command {
     GetTexParameter(u32, u32),
     TexImage(u32, i32, u32, u32, u32, i32, u32, u32, Option<Vec<u8>>),
     TexSubImage(u32, i32, i32, i32, u32, u32, u32, u32, Vec<u8>),
+    /// target, level, internal, w, h, d, border, format, type, data, unpack
+    TexImageX(u32, i32, u32, i32, i32, i32, i32, u32, u32, Option<Vec<u8>>, rabbithole_webgl::Unpack),
+    /// target, level, x, y, z, w, h, d, format, type, data, unpack
+    TexSubImageX(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, Vec<u8>, rabbithole_webgl::Unpack),
+    /// target, level, internal, format, type, w, h, d, rgba, flip, premultiply
+    TexImageDom(u32, i32, u32, u32, u32, u32, u32, u32, Vec<u8>, bool, bool),
+    /// target, level, x, y, z, w, h, format, type, rgba, flip, premultiply
+    TexSubImageDom(u32, i32, i32, i32, i32, u32, u32, u32, u32, Vec<u8>, bool, bool),
+    TexStorage(u32, i32, u32, i32, i32, i32),
+    CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
+    CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
+    GenerateMipmap(u32),
+    TexParameterF(u32, u32, f64),
 }
 
 impl Command {
@@ -479,6 +492,22 @@ impl Command {
             "bindTexture" => Self::BindTexture(u!(2), u!(3)),
             "deleteTexture" => Self::DeleteTexture(u!(2)),
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
+            "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
+            "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "texStorage" => Self::TexStorage(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32),
+            "copyTexImage" => Self::CopyTexImage(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32),
+            "copyTexSubImage" => Self::CopyTexSubImage(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32, n!(10) as i32),
+            "texImageX" => {
+                let unpack = unpack_args(realm, args, 12)?;
+                Self::TexImageX(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, u!(9), u!(10),
+                    if arg(args, 11).is_nullish() { None } else { Some(byte_source(realm, &arg(args, 11))?) }, unpack)
+            }
+            "texSubImageX" | "texSubImage3" => {
+                let unpack = unpack_args(realm, args, 13)?;
+                Self::TexSubImageX(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32, u!(10), u!(11), byte_source(realm, &arg(args, 12))?, unpack)
+            }
+            "texImageDom" => Self::TexImageDom(u!(2), n!(3) as i32, u!(4), u!(5), u!(6), u!(7), u!(8), u!(9), byte_source(realm, &arg(args, 10))?, b!(11), b!(12)),
+            "texSubImageDom" => Self::TexSubImageDom(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, u!(7), u!(8), u!(9), u!(10), byte_source(realm, &arg(args, 11))?, b!(12), b!(13)),
             "getTexParameter" => Self::GetTexParameter(u!(2), u!(3)),
             "texImage" => Self::TexImage(
                 u!(2),
@@ -823,12 +852,48 @@ impl Command {
                     ctx.delete_texture(id)?;
                     Reply::Void
                 }
+                Self::TexParameterF(target, name, value) => {
+                    ctx.tex_parameter(target, name, value as f32, value as i32)?;
+                    Reply::Void
+                }
+                Self::GenerateMipmap(target) => {
+                    ctx.generate_mipmap(target)?;
+                    Reply::Void
+                }
+                Self::TexStorage(target, levels, internal, w, h, d) => {
+                    ctx.tex_storage(target, levels, internal, w, h, d)?;
+                    Reply::Void
+                }
+                Self::CopyTexImage(target, level, internal, x, y, w, h, border) => {
+                    ctx.copy_tex_image_2d(target, level, internal, x, y, w, h, border)?;
+                    Reply::Void
+                }
+                Self::CopyTexSubImage(target, level, xo, yo, zo, x, y, w, h) => {
+                    ctx.copy_tex_sub_image(target, level, xo, yo, zo, x, y, w, h)?;
+                    Reply::Void
+                }
+                Self::TexImageX(target, level, internal, w, h, d, border, format, ty, data, unpack) => {
+                    ctx.tex_image(target, level, internal, w, h, d, border, format, ty, data.as_deref(), &unpack)?;
+                    Reply::Void
+                }
+                Self::TexSubImageX(target, level, x, y, z, w, h, d, format, ty, data, unpack) => {
+                    ctx.tex_sub_image(target, level, x, y, z, w, h, d, format, ty, &data, &unpack)?;
+                    Reply::Void
+                }
+                Self::TexImageDom(target, level, internal, format, ty, w, h, d, rgba, flip, premultiply) => {
+                    ctx.tex_image_rgba8(target, level, internal, format, ty, w, h, d, &rgba, flip, premultiply)?;
+                    Reply::Void
+                }
+                Self::TexSubImageDom(target, level, x, y, z, w, h, format, ty, rgba, flip, premultiply) => {
+                    ctx.tex_sub_image_rgba8(target, level, x, y, z, w, h, format, ty, &rgba, flip, premultiply)?;
+                    Reply::Void
+                }
                 Self::TexParameter(target, name, value) => {
                     ctx.tex_parameter_i(target, name, value)?;
                     Reply::Void
                 }
                 Self::GetTexParameter(target, name) => {
-                    Reply::Number(ctx.texture_parameter(target, name)? as f64)
+                    Reply::Number(ctx.texture_parameter_value(target, name)?)
                 }
                 Self::TexImage(target, level, internal, w, h, border, format, ty, data) => {
                     ctx.tex_image_2d(
@@ -888,4 +953,20 @@ pub(crate) fn install(realm: &mut Realm, target: ObjectId) {
     realm.define_method(target, "webglCall", 2, command);
     realm.define_method(target, "webglLose", 1, lose);
     realm.define_method(target, "webglDiscard", 1, discard);
+}
+
+/// Pixel-store arguments: alignment, row length, image height, skip pixels,
+/// skip rows, skip images, flip-y, premultiply alpha.
+fn unpack_args(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<rabbithole_webgl::Unpack> {
+    let n = |realm: &mut Realm, i: usize| -> JsResult<f64> { realm.to_number(arg(args, at + i)) };
+    Ok(rabbithole_webgl::Unpack {
+        alignment: n(realm, 0)? as u32,
+        row_length: n(realm, 1)? as u32,
+        image_height: n(realm, 2)? as u32,
+        skip_pixels: n(realm, 3)? as u32,
+        skip_rows: n(realm, 4)? as u32,
+        skip_images: n(realm, 5)? as u32,
+        flip_y: realm.to_boolean(&arg(args, at + 6)),
+        premultiply: realm.to_boolean(&arg(args, at + 7)),
+    })
 }

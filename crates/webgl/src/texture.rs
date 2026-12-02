@@ -1,22 +1,75 @@
-//! Bounded RGBA8 texture storage with nearest-neighbor and bilinear sampling.
+//! Texture objects (GLES 3.0 §3.8): 2D, cube map, 3D and 2D array textures
+//! with mipmap levels in any WebGL format, and sampling for shaders.
+//!
+//! Every level keeps canonical texels (see [`crate::format`]). A level-0
+//! RGBA8 2D texture also keeps a byte mirror in `pixels`, which framebuffers
+//! render into; rendering marks the texels stale and they are rebuilt.
 use super::*;
-pub const MAX_TEXTURE_UNITS: u32 = 8;
-const MAX_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+use crate::format::{self, Format, Kind, Layout};
+use crate::glsl::types::SamplerDim;
+
+pub const MAX_TEXTURE_UNITS: u32 = 16;
+const MAX_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_3D: u32 = 256;
+const MAX_LAYERS: u32 = 256;
+
+#[derive(Clone, Debug)]
+pub(super) struct Level {
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+    pub fmt: Format,
+    pub texels: Vec<[u32; 4]>,
+}
+
+/// Pixel-store state for uploads (WebGL 1 §5.14.8, WebGL 2 §5.36).
+#[derive(Clone, Copy, Debug)]
+pub struct Unpack {
+    pub alignment: u32,
+    pub row_length: u32,
+    pub image_height: u32,
+    pub skip_pixels: u32,
+    pub skip_rows: u32,
+    pub skip_images: u32,
+    pub flip_y: bool,
+    pub premultiply: bool,
+}
+impl Default for Unpack {
+    fn default() -> Self {
+        Unpack { alignment: 4, row_length: 0, image_height: 0, skip_pixels: 0, skip_rows: 0, skip_images: 0, flip_y: false, premultiply: false }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Texture {
+    /// TEXTURE_2D, TEXTURE_CUBE_MAP, TEXTURE_3D or TEXTURE_2D_ARRAY; 0 until first bound.
+    pub(super) target: u32,
+    /// `faces[face][level]`; cube maps have six faces.
+    pub(super) faces: Vec<Vec<Option<Level>>>,
+    /// Render surface mirror of 2D level 0 (RGBA8), used by framebuffers.
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) pixels: Vec<u8>,
     pub(super) deleted: bool,
     pub(super) bound: bool,
-    min: u32,
-    mag: u32,
-    wrap_s: u32,
-    wrap_t: u32,
+    pub(super) min: u32,
+    pub(super) mag: u32,
+    pub(super) wrap_s: u32,
+    pub(super) wrap_t: u32,
+    pub(super) wrap_r: u32,
+    pub(super) base_level: u32,
+    pub(super) max_level: u32,
+    pub(super) min_lod: f32,
+    pub(super) max_lod: f32,
+    pub(super) compare_mode: u32,
+    pub(super) compare_func: u32,
+    pub(super) immutable_levels: u32,
 }
 impl Default for Texture {
     fn default() -> Self {
         Self {
+            target: 0,
+            faces: vec![Vec::new()],
             width: 0,
             height: 0,
             pixels: Vec::new(),
@@ -26,12 +79,152 @@ impl Default for Texture {
             mag: gl::LINEAR,
             wrap_s: gl::REPEAT,
             wrap_t: gl::REPEAT,
+            wrap_r: gl::REPEAT,
+            base_level: 0,
+            max_level: 1000,
+            min_lod: -1000.0,
+            max_lod: 1000.0,
+            compare_mode: gl::NONE,
+            compare_func: gl::LEQUAL,
+            immutable_levels: 0,
         }
     }
 }
+
+impl Texture {
+    pub(super) fn level(&self, face: usize, level: u32) -> Option<&Level> {
+        self.faces.get(face)?.get(level as usize)?.as_ref()
+    }
+    pub(super) fn bytes(&self) -> usize {
+        self.faces.iter().flatten().flatten().map(|l| l.texels.len() * 16).sum::<usize>() + self.pixels.len()
+    }
+    /// Rebuilds the byte mirror of level 0 for framebuffers.
+    fn refresh_surface(&mut self) {
+        let Some(l) = self.level(0, 0).cloned() else {
+            self.pixels.clear();
+            self.width = 0;
+            self.height = 0;
+            return;
+        };
+        self.width = l.w;
+        self.height = l.h;
+        let rgba8 = self.target == gl::TEXTURE_2D && l.fmt.kind == Kind::Float && !l.fmt.float && !l.fmt.signed && l.fmt.layout == Layout::Rgba && l.fmt.bits == [8; 4];
+        if !rgba8 {
+            self.pixels.clear();
+            return;
+        }
+        self.pixels = l.texels.iter().flat_map(|t| t.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+    }
+    /// Copies rendered bytes back into level 0 texels.
+    pub(super) fn pull_surface(&mut self) {
+        let pixels = std::mem::take(&mut self.pixels);
+        if let Some(Some(l)) = self.faces.get_mut(0).and_then(|f| f.get_mut(0)) {
+            for (t, p) in l.texels.iter_mut().zip(pixels.chunks_exact(4)) {
+                *t = [0, 1, 2, 3].map(|i| (p[i] as f32 / 255.0).to_bits());
+            }
+        }
+        self.pixels = pixels;
+    }
+    fn effective_max_level(&self) -> u32 {
+        if self.immutable_levels > 0 {
+            self.max_level.min(self.immutable_levels - 1)
+        } else {
+            self.max_level
+        }
+    }
+    fn min_base_filter(&self) -> u32 {
+        match self.min {
+            gl::LINEAR | gl::LINEAR_MIPMAP_NEAREST | gl::LINEAR_MIPMAP_LINEAR => gl::LINEAR,
+            _ => gl::NEAREST,
+        }
+    }
+    /// Texture completeness (GLES 3.0 §3.8.13) for the given context version.
+    fn complete(&self, webgl1: bool) -> bool {
+        let base = self.base_level;
+        let Some(b) = self.level(0, base) else { return false };
+        if b.w == 0 || b.h == 0 || b.d == 0 {
+            return false;
+        }
+        if self.target == gl::TEXTURE_CUBE_MAP {
+            for f in 0..6 {
+                match self.level(f, base) {
+                    Some(l) if l.w == b.w && l.h == b.h && l.w == l.h && l.fmt == b.fmt => {}
+                    _ => return false,
+                }
+            }
+        }
+        let mipmapped = !matches!(self.min, gl::NEAREST | gl::LINEAR);
+        let filtered = self.mag == gl::LINEAR || matches!(self.min, gl::LINEAR | gl::LINEAR_MIPMAP_LINEAR | gl::LINEAR_MIPMAP_NEAREST | gl::NEAREST_MIPMAP_LINEAR);
+        let compare = self.compare_mode == gl::COMPARE_REF_TO_TEXTURE && b.fmt.kind == Kind::Depth;
+        if filtered && !b.fmt.filterable && !compare {
+            return false;
+        }
+        if webgl1 {
+            let npot = !b.w.is_power_of_two() || !b.h.is_power_of_two();
+            if npot && (mipmapped || self.wrap_s != gl::CLAMP_TO_EDGE || self.wrap_t != gl::CLAMP_TO_EDGE) {
+                return false;
+            }
+        }
+        if mipmapped {
+            let (mut w, mut h, mut d) = (b.w, b.h, b.d);
+            let mut level = base;
+            let last = self.effective_max_level();
+            while (w > 1 || h > 1 || (d > 1 && self.target == gl::TEXTURE_3D)) && level < last {
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+                if self.target == gl::TEXTURE_3D {
+                    d = (d / 2).max(1);
+                }
+                level += 1;
+                for f in 0..self.faces.len() {
+                    match self.level(f, level) {
+                        Some(l) if l.w == w && l.h == h && l.d == d && l.fmt == b.fmt => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn target_slot(target: u32) -> Option<usize> {
+    match target {
+        gl::TEXTURE_2D => Some(0),
+        gl::TEXTURE_CUBE_MAP => Some(1),
+        gl::TEXTURE_3D => Some(2),
+        gl::TEXTURE_2D_ARRAY => Some(3),
+        _ => None,
+    }
+}
+
+/// Bytes a client image of w×h×d occupies under `unpack` (GLES 3.0 §3.7.2).
+fn image_layout(w: u32, h: u32, d: u32, format: u32, ty: u32, u: &Unpack) -> (usize, usize, usize, usize) {
+    let bpp = format::pixel_bytes(format, ty);
+    let row_pixels = if u.row_length > 0 { u.row_length } else { w } as usize;
+    let a = u.alignment.max(1) as usize;
+    let row = (row_pixels * bpp).div_ceil(a) * a;
+    let rows = if u.image_height > 0 { u.image_height } else { h } as usize;
+    let image = row * rows;
+    let start = u.skip_images as usize * image + u.skip_rows as usize * row + u.skip_pixels as usize * bpp;
+    let needed = if w == 0 || h == 0 || d == 0 { 0 } else { start + (d as usize - 1) * image + (h as usize - 1) * row + w as usize * bpp };
+    (bpp, row, image, needed.max(start))
+}
+
+fn err_from(code: u32) -> Error {
+    match code {
+        gl::INVALID_ENUM => Error::InvalidEnum,
+        gl::INVALID_VALUE => Error::InvalidValue,
+        _ => Error::InvalidOperation,
+    }
+}
+
 impl Context {
+    pub(super) fn webgl2(&self) -> bool {
+        self.max_glsl_version >= 300
+    }
     pub fn create_texture(&mut self) -> u32 {
-        if self.textures.len() >= 256 {
+        if self.textures.len() >= 4096 {
             return 0;
         }
         let id = self.id();
@@ -47,148 +240,508 @@ impl Context {
         self.active_texture_unit = (unit - gl::TEXTURE0) as usize;
         Ok(())
     }
+    fn check_target(&self, target: u32) -> Result<usize> {
+        match target_slot(target) {
+            Some(s) if s < 2 || self.webgl2() => Ok(s),
+            _ => Err(Error::InvalidEnum),
+        }
+    }
     pub fn bind_texture(&mut self, target: u32, id: u32) -> Result<()> {
-        if target != gl::TEXTURE_2D {
-            return Err(Error::InvalidEnum);
-        }
-        if id != 0 && self.textures.get(&id).is_none_or(|t| t.deleted) {
-            return Err(Error::InvalidOperation);
-        }
-        self.bound_textures[self.active_texture_unit] = id;
+        let slot = self.check_target(target)?;
         if id != 0 {
-            self.textures.get_mut(&id).unwrap().bound = true;
+            let t = self.textures.get_mut(&id).filter(|t| !t.deleted).ok_or(Error::InvalidOperation)?;
+            if t.target != 0 && t.target != target {
+                return Err(Error::InvalidOperation);
+            }
+            if t.target == 0 {
+                t.target = target;
+                if target == gl::TEXTURE_CUBE_MAP {
+                    t.faces = vec![Vec::new(); 6];
+                }
+            }
+            t.bound = true;
+        }
+        let unit = self.active_texture_unit;
+        if slot == 0 {
+            self.bound_textures[unit] = id;
+        } else {
+            self.bound_other[unit][slot - 1] = id;
         }
         Ok(())
     }
-    fn bound_texture(&self, target: u32) -> Result<u32> {
-        if target != gl::TEXTURE_2D {
-            return Err(Error::InvalidEnum);
+    fn unit_texture(&self, unit: usize, slot: usize) -> u32 {
+        if slot == 0 {
+            self.bound_textures.get(unit).copied().unwrap_or(0)
+        } else {
+            self.bound_other.get(unit).map_or(0, |b| b[slot - 1])
         }
-        let id = self.bound_textures[self.active_texture_unit];
+    }
+    /// Texture bound to the active unit for `target` (a cube face selects the cube map).
+    fn bound_texture(&self, target: u32) -> Result<(u32, usize)> {
+        let (bind, face) = match target {
+            gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A => (gl::TEXTURE_CUBE_MAP, (target - gl::TEXTURE_CUBE_MAP_POSITIVE_X) as usize),
+            _ => (target, 0),
+        };
+        let slot = self.check_target(bind)?;
+        let id = self.unit_texture(self.active_texture_unit, slot);
         if id == 0 {
             return Err(Error::InvalidOperation);
         }
-        Ok(id)
+        Ok((id, face))
     }
+    fn max_levels(&self, target: u32) -> u32 {
+        let size = if target == gl::TEXTURE_3D { MAX_3D } else { MAX_DIMENSION };
+        32 - size.leading_zeros()
+    }
+
+    /// texImage2D/texImage3D with client data (`None` allocates zeroed storage).
     #[allow(clippy::too_many_arguments)]
-    pub fn tex_image_2d(
-        &mut self,
-        target: u32,
-        level: i32,
-        internal_format: u32,
-        width: u32,
-        height: u32,
-        border: i32,
-        format: u32,
-        kind: u32,
-        pixels: Option<&[u8]>,
-    ) -> Result<()> {
-        let id = self.bound_texture(target)?;
-        if level < 0 || border != 0 {
-            return Err(Error::InvalidValue);
-        }
-        if level != 0 {
-            return Err(Error::InvalidOperation);
-        }
-        if internal_format != gl::RGBA || format != gl::RGBA || kind != gl::UNSIGNED_BYTE {
+    pub fn tex_image(&mut self, target: u32, level: i32, internal: u32, w: i32, h: i32, d: i32, border: i32, format: u32, ty: u32, data: Option<&[u8]>, unpack: &Unpack) -> Result<()> {
+        let three = matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY);
+        let face_target = matches!(target, gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A);
+        if !(face_target || target == gl::TEXTURE_2D || three) {
             return Err(Error::InvalidEnum);
         }
-        let len = dimensions(width, height)?
-            .checked_mul(4)
-            .ok_or(Error::OutOfMemory)?;
-        let old = self.textures[&id].pixels.len();
-        if self.texture_bytes - old > MAX_TEXTURE_BYTES - len {
+        let (id, face) = self.bound_texture(target)?;
+        let fmt = format::resolve(internal, format, ty, self.webgl2()).map_err(err_from)?;
+        if level < 0 || w < 0 || h < 0 || d < 0 || border != 0 || level as u32 >= self.max_levels(target) {
+            return Err(Error::InvalidValue);
+        }
+        let (w, h, d) = (w as u32, h as u32, if three { d as u32 } else { 1 });
+        let max = if target == gl::TEXTURE_3D { MAX_3D } else { MAX_DIMENSION } >> level;
+        if w > max || h > max || (target == gl::TEXTURE_3D && d > max) || (target == gl::TEXTURE_2D_ARRAY && d > MAX_LAYERS) {
+            return Err(Error::InvalidValue);
+        }
+        if face_target && w != h {
+            return Err(Error::InvalidValue);
+        }
+        if !self.webgl2() && level > 0 && (!w.is_power_of_two() || !h.is_power_of_two()) {
+            return Err(Error::InvalidValue);
+        }
+        if fmt.kind == Kind::Depth && (target == gl::TEXTURE_3D || (!self.webgl2() && data.is_some())) {
+            return Err(Error::InvalidOperation);
+        }
+        if self.textures[&id].immutable_levels > 0 {
+            return Err(Error::InvalidOperation);
+        }
+        let texels = self.decode(w, h, d, format, ty, &fmt, data, unpack)?;
+        self.store_level(id, face, level as u32, Level { w, h, d, fmt, texels })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode(&self, w: u32, h: u32, d: u32, format: u32, ty: u32, fmt: &Format, data: Option<&[u8]>, unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
+        let n = (w as usize).checked_mul(h as usize).and_then(|x| x.checked_mul(d as usize)).ok_or(Error::OutOfMemory)?;
+        if n * 16 > MAX_TEXTURE_BYTES {
             return Err(Error::OutOfMemory);
         }
-        if pixels.is_some_and(|p| p.len() < len) {
+        let zero = match fmt.kind {
+            Kind::Float => format::from_rgba([0.0; 4], fmt),
+            _ => [0; 4],
+        };
+        let mut out = filled(n, zero)?;
+        let Some(data) = data else { return Ok(out) };
+        let (bpp, row, image, needed) = image_layout(w, h, d, format, ty, unpack);
+        if data.len() < needed {
             return Err(Error::InvalidOperation);
         }
-        let mut data = filled(len, 0)?;
-        if let Some(p) = pixels {
-            data.copy_from_slice(&p[..len]);
+        let start = unpack.skip_images as usize * image + unpack.skip_rows as usize * row + unpack.skip_pixels as usize * bpp;
+        for z in 0..d as usize {
+            for y in 0..h as usize {
+                let sy = if unpack.flip_y { h as usize - 1 - y } else { y };
+                for x in 0..w as usize {
+                    let at = start + z * image + sy * row + x * bpp;
+                    let mut t = format::texel(&data[at..at + bpp], format, ty, fmt);
+                    if unpack.premultiply && fmt.kind == Kind::Float {
+                        let a = f32::from_bits(t[3]);
+                        for c in t.iter_mut().take(3) {
+                            *c = (f32::from_bits(*c) * a).to_bits();
+                        }
+                    }
+                    out[(z * h as usize + y) * w as usize + x] = t;
+                }
+            }
         }
+        Ok(out)
+    }
+
+    fn store_level(&mut self, id: u32, face: usize, level: u32, l: Level) -> Result<()> {
         let t = self.textures.get_mut(&id).unwrap();
-        t.pixels = data;
-        t.width = width;
-        t.height = height;
-        self.texture_bytes = self.texture_bytes - old + len;
+        let old = t.bytes();
+        if t.faces.len() <= face {
+            t.faces.resize(face + 1, Vec::new());
+        }
+        let levels = &mut t.faces[face];
+        if levels.len() <= level as usize {
+            levels.resize(level as usize + 1, None);
+        }
+        levels[level as usize] = Some(l);
+        t.refresh_surface();
+        let new = t.bytes();
+        self.texture_bytes = self.texture_bytes.saturating_sub(old) + new;
+        if self.texture_bytes > MAX_TEXTURE_BYTES {
+            return Err(Error::OutOfMemory);
+        }
         Ok(())
     }
+
+    /// texImage from a DOM source already decoded to straight RGBA8, row 0 at the top.
     #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_2d(
-        &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        format: u32,
-        kind: u32,
-        pixels: &[u8],
-    ) -> Result<()> {
-        let id = self.bound_texture(target)?;
-        if level != 0 || x < 0 || y < 0 {
+    pub fn tex_image_rgba8(&mut self, target: u32, level: i32, internal: u32, format: u32, ty: u32, w: u32, h: u32, d: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
+        // The first source row becomes texture row 0, as with client arrays.
+        let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
+        let fmt = format::resolve(internal, format, ty, self.webgl2()).map_err(err_from)?;
+        if fmt.kind != Kind::Float {
+            return Err(Error::InvalidOperation);
+        }
+        let (id, face) = self.bound_texture(target)?;
+        if self.textures[&id].immutable_levels > 0 {
+            return Err(Error::InvalidOperation);
+        }
+        if level < 0 || level as u32 >= self.max_levels(target) {
             return Err(Error::InvalidValue);
         }
-        if format != gl::RGBA || kind != gl::UNSIGNED_BYTE {
+        if matches!(target, gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A) && w != h {
+            return Err(Error::InvalidValue);
+        }
+        let texels = self.decode_rgba8(w, h, d, &fmt, rgba, &unpack)?;
+        self.store_level(id, face, level as u32, Level { w, h, d, fmt, texels })
+    }
+
+    fn decode_rgba8(&self, w: u32, h: u32, d: u32, fmt: &Format, rgba: &[u8], unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
+        let n = w as usize * h as usize * d as usize;
+        if rgba.len() < n * 4 {
+            return Err(Error::InvalidOperation);
+        }
+        let mut out = filled(n, [0u32; 4])?;
+        for z in 0..d as usize {
+            for y in 0..h as usize {
+                let sy = if unpack.flip_y { h as usize - 1 - y } else { y };
+                for x in 0..w as usize {
+                    let at = ((z * h as usize + sy) * w as usize + x) * 4;
+                    let mut v = format::rgba8_to_float(&rgba[at..at + 4]);
+                    if unpack.premultiply {
+                        for c in 0..3 {
+                            v[c] *= v[3];
+                        }
+                    }
+                    if fmt.layout == Layout::LuminanceAlpha {
+                        v[1] = v[3];
+                    }
+                    out[(z * h as usize + y) * w as usize + x] = format::from_rgba(v, fmt);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// texSubImage2D/3D with client data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, ty: u32, data: &[u8], unpack: &Unpack) -> Result<()> {
+        let (id, face, l) = self.sub_target(target, level, x, y, z, w, h, d)?;
+        format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
+        let texels = self.decode(w as u32, h as u32, d.max(1) as u32, format, ty, &l.fmt, Some(data), unpack)?;
+        self.write_region(id, face, level as u32, [x, y, z], [w as u32, h as u32, d.max(1) as u32], &texels);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_rgba8(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: u32, h: u32, format: u32, ty: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
+        let (id, face, l) = self.sub_target(target, level, x, y, z, w as i32, h as i32, 1)?;
+        format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
+        if l.fmt.kind != Kind::Float {
+            return Err(Error::InvalidOperation);
+        }
+        let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
+        let texels = self.decode_rgba8(w, h, 1, &l.fmt, rgba, &unpack)?;
+        self.write_region(id, face, level as u32, [x, y, z], [w, h, 1], &texels);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sub_target(&self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32) -> Result<(u32, usize, Level)> {
+        let (id, face) = self.bound_texture(target)?;
+        if level < 0 || x < 0 || y < 0 || z < 0 || w < 0 || h < 0 || d < 0 {
+            return Err(Error::InvalidValue);
+        }
+        let l = self.textures[&id].level(face, level as u32).cloned().ok_or(Error::InvalidOperation)?;
+        if x as u64 + w as u64 > l.w as u64 || y as u64 + h as u64 > l.h as u64 || z as u64 + d.max(1) as u64 > l.d as u64 {
+            return Err(Error::InvalidValue);
+        }
+        Ok((id, face, l))
+    }
+
+    fn write_region(&mut self, id: u32, face: usize, level: u32, at: [i32; 3], size: [u32; 3], texels: &[[u32; 4]]) {
+        let t = self.textures.get_mut(&id).unwrap();
+        let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) else { return };
+        for z in 0..size[2] as usize {
+            for y in 0..size[1] as usize {
+                for x in 0..size[0] as usize {
+                    let dst = ((at[2] as usize + z) * l.h as usize + at[1] as usize + y) * l.w as usize + at[0] as usize + x;
+                    l.texels[dst] = texels[(z * size[1] as usize + y) * size[0] as usize + x];
+                }
+            }
+        }
+        t.refresh_surface();
+    }
+
+    /// texStorage2D/3D (WebGL 2): immutable storage for `levels` levels.
+    pub fn tex_storage(&mut self, target: u32, levels: i32, internal: u32, w: i32, h: i32, d: i32) -> Result<()> {
+        if !self.webgl2() || !matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP | gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
             return Err(Error::InvalidEnum);
         }
-        let n = dimensions(width, height)? * 4;
-        let t = self.textures.get_mut(&id).unwrap();
-        if x as u64 + width as u64 > t.width as u64 || y as u64 + height as u64 > t.height as u64 {
+        let fmt = format::sized(internal).ok_or(Error::InvalidEnum)?;
+        if levels < 1 || w < 1 || h < 1 || d < 1 {
             return Err(Error::InvalidValue);
         }
-        if pixels.len() < n {
+        let (id, _) = self.bound_texture(target)?;
+        if self.textures[&id].immutable_levels > 0 {
             return Err(Error::InvalidOperation);
         }
-        for row in 0..height as usize {
-            let src = row * width as usize * 4;
-            let dst = ((y as usize + row) * t.width as usize + x as usize) * 4;
-            t.pixels[dst..dst + width as usize * 4]
-                .copy_from_slice(&pixels[src..src + width as usize * 4]);
+        let three = matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY);
+        let (mut w, mut h, mut d) = (w as u32, h as u32, if three { d as u32 } else { 1 });
+        let biggest = if target == gl::TEXTURE_3D { w.max(h).max(d) } else { w.max(h) };
+        if levels as u32 > 32 - biggest.leading_zeros() {
+            return Err(Error::InvalidOperation);
+        }
+        if target == gl::TEXTURE_CUBE_MAP && w != h {
+            return Err(Error::InvalidValue);
+        }
+        if fmt.kind == Kind::Depth && target == gl::TEXTURE_3D {
+            return Err(Error::InvalidOperation);
+        }
+        let faces = if target == gl::TEXTURE_CUBE_MAP { 6 } else { 1 };
+        for level in 0..levels as u32 {
+            for face in 0..faces {
+                let texels = self.decode(w, h, d, 0, 0, &fmt, None, &Unpack::default())?;
+                self.store_level(id, face, level, Level { w, h, d, fmt, texels })?;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            if target == gl::TEXTURE_3D {
+                d = (d / 2).max(1);
+            }
+        }
+        self.textures.get_mut(&id).unwrap().immutable_levels = levels as u32;
+        Ok(())
+    }
+
+    /// Reads one RGBA8 pixel of the read framebuffer in GL coordinates (zero outside).
+    fn read_framebuffer_pixel(&self, x: i64, y: i64) -> [u8; 4] {
+        let Ok((w, h, bytes, texture)) = self.read_buffer() else { return [0; 4] };
+        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+            return [0; 4];
+        }
+        let row = if texture { y } else { h as i64 - 1 - y };
+        let i = ((row * w as i64 + x) * 4) as usize;
+        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_tex_image_2d(&mut self, target: u32, level: i32, internal: u32, x: i32, y: i32, w: i32, h: i32, border: i32) -> Result<()> {
+        self.read_buffer()?;
+        if level < 0 || w < 0 || h < 0 || border != 0 {
+            return Err(Error::InvalidValue);
+        }
+        let format = format::sized(internal).map_or(internal, |f| format::client_format(&f));
+        let fmt = format::resolve(internal, format, gl::UNSIGNED_BYTE, self.webgl2()).map_err(err_from)?;
+        if fmt.kind != Kind::Float || matches!(fmt.layout, Layout::Depth | Layout::DepthStencil) {
+            return Err(Error::InvalidOperation);
+        }
+        let (id, face) = self.bound_texture(target)?;
+        if self.textures[&id].immutable_levels > 0 {
+            return Err(Error::InvalidOperation);
+        }
+        if matches!(target, gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A) && w != h {
+            return Err(Error::InvalidValue);
+        }
+        let (w, h) = (w as u32, h as u32);
+        let mut texels = filled(w as usize * h as usize, [0u32; 4])?;
+        for j in 0..h {
+            for i in 0..w {
+                let p = self.read_framebuffer_pixel(x as i64 + i as i64, y as i64 + j as i64);
+                texels[(j * w + i) as usize] = format::from_rgba(format::rgba8_to_float(&p), &fmt);
+            }
+        }
+        self.store_level(id, face, level as u32, Level { w, h, d: 1, fmt, texels })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_tex_sub_image(&mut self, target: u32, level: i32, xoff: i32, yoff: i32, zoff: i32, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        self.read_buffer()?;
+        let (id, face, l) = self.sub_target(target, level, xoff, yoff, zoff, w, h, 1)?;
+        if l.fmt.kind != Kind::Float {
+            return Err(Error::InvalidOperation);
+        }
+        let (w, h) = (w as u32, h as u32);
+        let mut texels = Vec::with_capacity(w as usize * h as usize);
+        for j in 0..h {
+            for i in 0..w {
+                let p = self.read_framebuffer_pixel(x as i64 + i as i64, y as i64 + j as i64);
+                texels.push(format::from_rgba(format::rgba8_to_float(&p), &l.fmt));
+            }
+        }
+        self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w, h, 1], &texels);
+        Ok(())
+    }
+
+    pub fn generate_mipmap(&mut self, target: u32) -> Result<()> {
+        if !matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP | gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
+            return Err(Error::InvalidEnum);
+        }
+        let (id, _) = self.bound_texture(target)?;
+        let webgl1 = !self.webgl2();
+        let t = &self.textures[&id];
+        let base = t.base_level;
+        let b = t.level(0, base).cloned().ok_or(Error::InvalidOperation)?;
+        if b.fmt.kind != Kind::Float || !b.fmt.filterable {
+            return Err(Error::InvalidOperation);
+        }
+        if webgl1 && (!b.w.is_power_of_two() || !b.h.is_power_of_two()) {
+            return Err(Error::InvalidOperation);
+        }
+        if target == gl::TEXTURE_CUBE_MAP && !(0..6).all(|f| t.level(f, base).is_some_and(|l| l.w == b.w && l.h == b.h && l.fmt == b.fmt)) {
+            return Err(Error::InvalidOperation);
+        }
+        let faces = t.faces.len();
+        let last = t.effective_max_level();
+        let three = target == gl::TEXTURE_3D;
+        for face in 0..faces {
+            let mut cur = self.textures[&id].level(face, base).cloned().unwrap();
+            let mut level = base;
+            while (cur.w > 1 || cur.h > 1 || (three && cur.d > 1)) && level < last {
+                let (w, h, d) = ((cur.w / 2).max(1), (cur.h / 2).max(1), if three { (cur.d / 2).max(1) } else { cur.d });
+                let mut texels = Vec::with_capacity((w * h * d) as usize);
+                for z in 0..d {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let mut sum = [0f32; 4];
+                            let mut n = 0.0;
+                            let zs = if three { [z * 2, (z * 2 + 1).min(cur.d - 1)] } else { [z, z] };
+                            for (i, sz) in zs.into_iter().enumerate() {
+                                if !three && i == 1 {
+                                    continue;
+                                }
+                                for sy in [y * 2, (y * 2 + 1).min(cur.h - 1)] {
+                                    for sx in [x * 2, (x * 2 + 1).min(cur.w - 1)] {
+                                        let t = cur.texels[((sz * cur.h + sy) * cur.w + sx) as usize];
+                                        for c in 0..4 {
+                                            sum[c] += f32::from_bits(t[c]);
+                                        }
+                                        n += 1.0;
+                                    }
+                                }
+                            }
+                            texels.push(sum.map(|s| (s / n).to_bits()));
+                        }
+                    }
+                }
+                level += 1;
+                let next = Level { w, h, d, fmt: cur.fmt, texels };
+                self.store_level(id, face, level, next.clone())?;
+                cur = next;
+            }
         }
         Ok(())
     }
+
     pub fn tex_parameter_i(&mut self, target: u32, pname: u32, value: i32) -> Result<()> {
-        let id = self.bound_texture(target)?;
+        self.tex_parameter(target, pname, value as f32, value)
+    }
+    pub fn tex_parameter(&mut self, target: u32, pname: u32, fvalue: f32, ivalue: i32) -> Result<()> {
+        if !matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP | gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
+            return Err(Error::InvalidEnum);
+        }
+        let webgl2 = self.webgl2();
+        let (id, _) = self.bound_texture(target)?;
         let t = self.textures.get_mut(&id).unwrap();
-        let value = value as u32;
+        let value = ivalue as u32;
+        let wrap = |v: u32| matches!(v, gl::CLAMP_TO_EDGE | gl::REPEAT | gl::MIRRORED_REPEAT);
         match pname {
-            gl::TEXTURE_MIN_FILTER | gl::TEXTURE_MAG_FILTER => {
+            gl::TEXTURE_MIN_FILTER => {
+                if !matches!(value, gl::NEAREST | gl::LINEAR | gl::NEAREST_MIPMAP_NEAREST | gl::LINEAR_MIPMAP_NEAREST | gl::NEAREST_MIPMAP_LINEAR | gl::LINEAR_MIPMAP_LINEAR) {
+                    return Err(Error::InvalidEnum);
+                }
+                t.min = value;
+            }
+            gl::TEXTURE_MAG_FILTER => {
                 if !matches!(value, gl::NEAREST | gl::LINEAR) {
                     return Err(Error::InvalidEnum);
                 }
-                if pname == gl::TEXTURE_MIN_FILTER {
-                    t.min = value;
-                } else {
-                    t.mag = value;
-                }
+                t.mag = value;
             }
             gl::TEXTURE_WRAP_S | gl::TEXTURE_WRAP_T => {
-                if !matches!(value, gl::CLAMP_TO_EDGE | gl::REPEAT | gl::MIRRORED_REPEAT) {
+                if !wrap(value) {
                     return Err(Error::InvalidEnum);
                 }
                 if pname == gl::TEXTURE_WRAP_S {
-                    t.wrap_s = value;
+                    t.wrap_s = value
                 } else {
-                    t.wrap_t = value;
+                    t.wrap_t = value
                 }
+            }
+            gl::TEXTURE_WRAP_R if webgl2 => {
+                if !wrap(value) {
+                    return Err(Error::InvalidEnum);
+                }
+                t.wrap_r = value;
+            }
+            gl::TEXTURE_BASE_LEVEL if webgl2 => {
+                if ivalue < 0 {
+                    return Err(Error::InvalidValue);
+                }
+                t.base_level = ivalue as u32;
+            }
+            gl::TEXTURE_MAX_LEVEL if webgl2 => {
+                if ivalue < 0 {
+                    return Err(Error::InvalidValue);
+                }
+                t.max_level = ivalue as u32;
+            }
+            gl::TEXTURE_MIN_LOD if webgl2 => t.min_lod = fvalue,
+            gl::TEXTURE_MAX_LOD if webgl2 => t.max_lod = fvalue,
+            gl::TEXTURE_COMPARE_MODE if webgl2 => {
+                if !matches!(value, gl::NONE | gl::COMPARE_REF_TO_TEXTURE) {
+                    return Err(Error::InvalidEnum);
+                }
+                t.compare_mode = value;
+            }
+            gl::TEXTURE_COMPARE_FUNC if webgl2 => {
+                if !(gl::NEVER..=gl::ALWAYS).contains(&value) {
+                    return Err(Error::InvalidEnum);
+                }
+                t.compare_func = value;
             }
             _ => return Err(Error::InvalidEnum),
         }
         Ok(())
     }
     pub fn texture_parameter(&self, target: u32, pname: u32) -> Result<i32> {
-        let id = self.bound_texture(target)?;
+        self.texture_parameter_value(target, pname).map(|v| v as i32)
+    }
+    /// getTexParameter; float parameters come back unrounded.
+    pub fn texture_parameter_value(&self, target: u32, pname: u32) -> Result<f64> {
+        if !matches!(target, gl::TEXTURE_2D | gl::TEXTURE_CUBE_MAP | gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
+            return Err(Error::InvalidEnum);
+        }
+        let webgl2 = self.webgl2();
+        let (id, _) = self.bound_texture(target)?;
         let t = &self.textures[&id];
         Ok(match pname {
-            gl::TEXTURE_MIN_FILTER => t.min,
-            gl::TEXTURE_MAG_FILTER => t.mag,
-            gl::TEXTURE_WRAP_S => t.wrap_s,
-            gl::TEXTURE_WRAP_T => t.wrap_t,
+            gl::TEXTURE_MIN_FILTER => t.min as f64,
+            gl::TEXTURE_MAG_FILTER => t.mag as f64,
+            gl::TEXTURE_WRAP_S => t.wrap_s as f64,
+            gl::TEXTURE_WRAP_T => t.wrap_t as f64,
+            gl::TEXTURE_WRAP_R if webgl2 => t.wrap_r as f64,
+            gl::TEXTURE_BASE_LEVEL if webgl2 => t.base_level as f64,
+            gl::TEXTURE_MAX_LEVEL if webgl2 => t.max_level as f64,
+            gl::TEXTURE_MIN_LOD if webgl2 => t.min_lod as f64,
+            gl::TEXTURE_MAX_LOD if webgl2 => t.max_lod as f64,
+            gl::TEXTURE_COMPARE_MODE if webgl2 => t.compare_mode as f64,
+            gl::TEXTURE_COMPARE_FUNC if webgl2 => t.compare_func as f64,
+            gl::TEXTURE_IMMUTABLE_FORMAT if webgl2 => (t.immutable_levels > 0) as u32 as f64,
+            gl::TEXTURE_IMMUTABLE_LEVELS if webgl2 => t.immutable_levels as f64,
             _ => return Err(Error::InvalidEnum),
-        } as i32)
+        })
     }
     pub fn texture_dimensions(&self, id: u32) -> Result<(u32, u32)> {
         let t = self.textures.get(&id).ok_or(Error::InvalidValue)?;
@@ -203,7 +756,7 @@ impl Context {
             return Ok(());
         }
         t.deleted = true;
-        for bound in &mut self.bound_textures {
+        for bound in self.bound_textures.iter_mut().chain(self.bound_other.iter_mut().flatten()) {
             if *bound == id {
                 *bound = 0;
             }
@@ -213,115 +766,229 @@ impl Context {
         Ok(())
     }
     pub fn uniform_i32(&mut self, location: i32, values: &[i32]) -> Result<()> {
-        let components = 1;
         let v: Vec<f64> = values.iter().map(|x| *x as f64).collect();
-        self.uniform_values(location, components, gl::INT, &v)
+        self.uniform_values(location, 1, gl::INT, &v)
     }
     pub(super) fn validate_samplers(&self, e: &Executable) -> Result<()> {
-        for (unit, _) in e.samplers() {
-            let Some(&id) = self.bound_textures.get(unit as usize) else {
-                return Err(Error::InvalidOperation);
-            };
+        // A texture that is both sampled and the draw target is a feedback loop.
+        for (unit, ty) in e.samplers() {
+            let slot = sampler_slot(&ty);
+            let id = self.unit_texture(unit as usize, slot);
             if id != 0 && self.draw_color_texture() == Some(id) {
                 return Err(Error::InvalidOperation);
             }
         }
         Ok(())
     }
-    pub(super) fn unit_size(&self, unit: u32) -> (u32, u32) {
-        self.bound_textures.get(unit as usize).and_then(|id| self.textures.get(id)).map_or((0, 0), |t| (t.width, t.height))
+    /// Size of level `lod` of the texture a sampler of `dim` reads on `unit`.
+    pub(super) fn unit_level_size(&self, unit: u32, dim: SamplerDim, lod: i32) -> [i32; 3] {
+        let id = self.unit_texture(unit as usize, dim_slot(dim));
+        let Some(t) = self.textures.get(&id) else { return [0; 3] };
+        let level = t.base_level as i32 + lod;
+        if level < 0 {
+            return [0; 3];
+        }
+        t.level(0, level as u32).map_or([0; 3], |l| [l.w as i32, l.h as i32, l.d as i32])
     }
-    pub(super) fn fetch_texel(&self, unit: u32, x: i32, y: i32) -> [f32; 4] {
-        let Some(t) = self.bound_textures.get(unit as usize).and_then(|id| self.textures.get(id)) else { return [0.; 4] };
-        if x < 0 || y < 0 || x >= t.width as i32 || y >= t.height as i32 {
-            return [0.; 4];
+    /// texelFetch: no filtering or wrapping; out of range reads zero.
+    pub(super) fn fetch(&self, unit: u32, dim: SamplerDim, p: [i32; 3], lod: i32) -> [u32; 4] {
+        let id = self.unit_texture(unit as usize, dim_slot(dim));
+        let Some(t) = self.textures.get(&id) else { return [0; 4] };
+        if !t.complete(!self.webgl2()) {
+            return [0; 4];
         }
-        let o = (y as usize * t.width as usize + x as usize) * 4;
-        std::array::from_fn(|i| t.pixels[o + i] as f32 / 255.)
+        let level = t.base_level as i32 + lod;
+        let Some(l) = (level >= 0).then(|| t.level(0, level as u32)).flatten() else { return [0; 4] };
+        if p[0] < 0 || p[1] < 0 || p[2] < 0 || p[0] >= l.w as i32 || p[1] >= l.h as i32 || p[2] >= l.d as i32 {
+            return [0; 4];
+        }
+        decode_texel(l, l.texels[((p[2] as u32 * l.h + p[1] as u32) * l.w + p[0] as u32) as usize])
     }
-    pub(super) fn sample_texture(&self, unit: i32, uv: [f32; 2]) -> [f32; 4] {
-        let black = [0., 0., 0., 1.];
-        if uv.iter().any(|v| !v.is_finite()) {
-            return black;
-        }
-        let Some(&id) = self.bound_textures.get(unit as usize) else {
-            return black;
-        };
-        let Some(t) = self.textures.get(&id) else {
-            return black;
-        };
-        if t.width == 0 || t.height == 0 {
-            return black;
-        }
-        if self.context_version == 1
-            && (!t.width.is_power_of_two() || !t.height.is_power_of_two())
-            && (t.wrap_s != gl::CLAMP_TO_EDGE || t.wrap_t != gl::CLAMP_TO_EDGE)
-        {
-            return black;
-        }
-        // Mipmapped minification without stored mipmaps: incomplete texture.
-        if !matches!(t.min, gl::NEAREST | gl::LINEAR) {
-            return black;
-        }
-        // Without screen-space derivatives every lookup is treated as magnification.
-        if t.mag == gl::LINEAR {
-            let (x0, x1, a) = linear_axis(uv[0], t.width, t.wrap_s);
-            let (y0, y1, b) = linear_axis(uv[1], t.height, t.wrap_t);
-            let texel = |x: u32, y: u32, channel: usize| {
-                t.pixels[(y as usize * t.width as usize + x as usize) * 4 + channel] as f32
+
+    /// Filtered lookup for a sampler of `dim` on `unit`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4] {
+        let black = [0, 0, 0, 1f32.to_bits()];
+        let id = self.unit_texture(unit as usize, dim_slot(dim));
+        let Some(t) = self.textures.get(&id) else { return black };
+        if !t.complete(!self.webgl2()) {
+            return match t.level(0, t.base_level).map(|l| l.fmt.kind) {
+                Some(Kind::Int | Kind::Uint) => [0, 0, 0, 1],
+                _ => black,
             };
-            return std::array::from_fn(|i| {
-                let bottom = texel(x0, y0, i) * (1. - a) + texel(x1, y0, i) * a;
-                let top = texel(x0, y1, i) * (1. - a) + texel(x1, y1, i) * a;
-                (bottom * (1. - b) + top * b) / 255.
-            });
         }
-        let x = coordinate(uv[0], t.width, t.wrap_s);
-        let y = coordinate(uv[1], t.height, t.wrap_t);
-        let offset = (y as usize * t.width as usize + x as usize) * 4;
-        std::array::from_fn(|i| t.pixels[offset + i] as f32 / 255.)
+        if coord.iter().any(|v| v.is_nan()) {
+            return black;
+        }
+        let (face, uv) = if dim == SamplerDim::Cube { cube_face(coord) } else { (0, coord) };
+        // Without screen-space derivatives the implicit level of detail is the bias.
+        let lambda = (lod.unwrap_or(0.0) + bias).clamp(t.min_lod, t.max_lod);
+        let base = t.base_level;
+        let max = t.effective_max_level();
+        let mipmapped = !matches!(t.min, gl::NEAREST | gl::LINEAR);
+        let (filter, levels): (u32, [(u32, f32); 2]) = if lambda <= 0.0 || !mipmapped {
+            (if lambda <= 0.0 { t.mag } else { t.min_base_filter() }, [(base, 1.0), (base, 0.0)])
+        } else {
+            let last_defined = (base..=max.min(base + 32)).take_while(|l| t.level(face, *l).is_some()).last().unwrap_or(base);
+            let lmax = last_defined as f32;
+            match t.min {
+                gl::NEAREST_MIPMAP_NEAREST | gl::LINEAR_MIPMAP_NEAREST => {
+                    let level = (base as f32 + (lambda + 0.5).ceil() - 1.0).min(lmax) as u32;
+                    (if t.min == gl::LINEAR_MIPMAP_NEAREST { gl::LINEAR } else { gl::NEAREST }, [(level, 1.0), (level, 0.0)])
+                }
+                _ => {
+                    let l0 = (base as f32 + lambda.floor()).min(lmax) as u32;
+                    let l1 = (l0 + 1).min(lmax as u32);
+                    let frac = lambda.fract();
+                    (if t.min == gl::LINEAR_MIPMAP_LINEAR { gl::LINEAR } else { gl::NEAREST }, [(l0, 1.0 - frac), (l1, frac)])
+                }
+            }
+        };
+        let mut out = [0f32; 4];
+        for (level, weight) in levels {
+            if weight == 0.0 {
+                continue;
+            }
+            let Some(l) = t.level(face, level) else { continue };
+            let v = sample_level(t, l, dim, uv, filter, offset, compare);
+            if matches!(l.fmt.kind, Kind::Int | Kind::Uint) {
+                return v;
+            }
+            for c in 0..4 {
+                out[c] += f32::from_bits(v[c]) * weight;
+            }
+        }
+        out.map(f32::to_bits)
+    }
+    /// Legacy WebGL 1 typed-array upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_image_2d(&mut self, target: u32, level: i32, internal_format: u32, width: u32, height: u32, border: i32, format: u32, kind: u32, pixels: Option<&[u8]>) -> Result<()> {
+        self.tex_image(target, level, internal_format, width as i32, height as i32, 1, border, format, kind, pixels, &Unpack { alignment: 1, ..Unpack::default() })
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_2d(&mut self, target: u32, level: i32, x: i32, y: i32, width: u32, height: u32, format: u32, kind: u32, pixels: &[u8]) -> Result<()> {
+        self.tex_sub_image(target, level, x, y, 0, width as i32, height as i32, 1, format, kind, pixels, &Unpack { alignment: 1, ..Unpack::default() })
+    }
+    /// Rebuilds the texels of a texture that was rendered into.
+    pub(super) fn pull_texture_surface(&mut self, id: u32) {
+        if let Some(t) = self.textures.get_mut(&id) {
+            t.pull_surface();
+        }
     }
 }
-// Normalized coordinates address texel centers at (i + 0.5) / size.
-// Fold coordinates before multiplying to avoid overflow for large finite UVs.
-// Mirrored repeat reflects at texel edges; after folding, clamping the two
-// taps repeats the edge texel across each reflection, including negative UVs.
-fn linear_axis(v: f32, size: u32, wrap: u32) -> (u32, u32, f32) {
-    let c = match wrap {
-        gl::REPEAT => v.rem_euclid(1.),
-        gl::MIRRORED_REPEAT => {
-            let v = v.rem_euclid(2.);
-            if v > 1. {
-                2. - v
-            } else {
-                v
-            }
-        }
-        _ => v.clamp(0., 1.),
-    };
-    let position = c * size as f32 - 0.5;
-    let low = position.floor();
-    let index = |i: i32| {
-        if wrap == gl::REPEAT {
-            i.rem_euclid(size as i32) as u32
-        } else {
-            i.clamp(0, size as i32 - 1) as u32
-        }
-    };
-    (index(low as i32), index(low as i32 + 1), position - low)
+
+fn dim_slot(dim: SamplerDim) -> usize {
+    match dim {
+        SamplerDim::D2 => 0,
+        SamplerDim::Cube => 1,
+        SamplerDim::D3 => 2,
+        SamplerDim::D2Array => 3,
+    }
 }
-fn coordinate(v: f32, size: u32, wrap: u32) -> u32 {
-    let c = match wrap {
-        gl::REPEAT => v.rem_euclid(1.),
+fn sampler_slot(t: &crate::glsl::types::Type) -> usize {
+    match t.base {
+        crate::glsl::types::Base::Sampler { dim, .. } => dim_slot(dim),
+        _ => 0,
+    }
+}
+
+/// Selects the cube face and its (s, t) for a direction (GLES 3.0 Table 3.21).
+fn cube_face(c: [f32; 3]) -> (usize, [f32; 3]) {
+    let [x, y, z] = c;
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let (face, sc, tc, ma) = if ax >= ay && ax >= az {
+        if x >= 0.0 { (0, -z, -y, ax) } else { (1, z, -y, ax) }
+    } else if ay >= az {
+        if y >= 0.0 { (2, x, z, ay) } else { (3, x, -z, ay) }
+    } else if z >= 0.0 {
+        (4, x, -y, az)
+    } else {
+        (5, -x, -y, az)
+    };
+    if ma == 0.0 {
+        return (0, [0.5, 0.5, 0.0]);
+    }
+    (face, [(sc / ma + 1.0) / 2.0, (tc / ma + 1.0) / 2.0, 0.0])
+}
+
+fn wrap_coord(i: i64, size: u32, wrap: u32) -> u32 {
+    let s = size as i64;
+    match wrap {
+        gl::REPEAT => i.rem_euclid(s) as u32,
         gl::MIRRORED_REPEAT => {
-            let v = v.rem_euclid(2.);
-            if v > 1. {
-                2. - v
-            } else {
-                v
+            let m = i.rem_euclid(2 * s);
+            (if m >= s { 2 * s - 1 - m } else { m }) as u32
+        }
+        _ => i.clamp(0, s - 1) as u32,
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Applies sRGB decoding to a stored texel.
+fn decode_texel(l: &Level, t: [u32; 4]) -> [u32; 4] {
+    if !l.fmt.srgb {
+        return t;
+    }
+    [srgb_to_linear(f32::from_bits(t[0])).to_bits(), srgb_to_linear(f32::from_bits(t[1])).to_bits(), srgb_to_linear(f32::from_bits(t[2])).to_bits(), t[3]]
+}
+
+fn compare_depth(func: u32, r: f32, d: f32) -> f32 {
+    let pass = match func {
+        gl::LEQUAL => r <= d,
+        gl::GEQUAL => r >= d,
+        gl::LESS => r < d,
+        gl::GREATER => r > d,
+        gl::EQUAL => r == d,
+        gl::NOTEQUAL => r != d,
+        gl::ALWAYS => true,
+        _ => false,
+    };
+    pass as u32 as f32
+}
+
+fn sample_level(t: &Texture, l: &Level, dim: SamplerDim, uv: [f32; 3], filter: u32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4] {
+    let integer = matches!(l.fmt.kind, Kind::Int | Kind::Uint);
+    let filter = if integer { gl::NEAREST } else { filter };
+    let (wrap_s, wrap_t) = if dim == SamplerDim::Cube { (gl::CLAMP_TO_EDGE, gl::CLAMP_TO_EDGE) } else { (t.wrap_s, t.wrap_t) };
+    let layer = if dim == SamplerDim::D2Array { (uv[2] + 0.5).floor().clamp(0.0, l.d as f32 - 1.0) as u32 } else { 0 };
+    let shadow = compare.is_some() && t.compare_mode == gl::COMPARE_REF_TO_TEXTURE && l.fmt.kind == Kind::Depth;
+    // Raw texel at integer coordinates (bits; float formats hold f32 bits).
+    let fetch = |x: i64, y: i64, z: i64| -> [u32; 4] {
+        let (x, y) = (wrap_coord(x, l.w, wrap_s), wrap_coord(y, l.h, wrap_t));
+        let z = if dim == SamplerDim::D3 { wrap_coord(z, l.d, t.wrap_r) } else { layer };
+        let texel = decode_texel(l, l.texels[((z * l.h + y) * l.w + x) as usize]);
+        if shadow {
+            let v = compare_depth(t.compare_func, compare.unwrap().clamp(0.0, 1.0), f32::from_bits(texel[0]));
+            return [v.to_bits(), 0, 0, 1f32.to_bits()];
+        }
+        if l.fmt.kind == Kind::Depth {
+            return [texel[0], 0, 0, 1f32.to_bits()];
+        }
+        texel
+    };
+    // Bound huge coordinates so integer texel arithmetic cannot overflow.
+    let lim = |x: f32| x.clamp(-1.0e8, 1.0e8);
+    let (u, v, w) = (lim(uv[0] * l.w as f32), lim(uv[1] * l.h as f32), lim(uv[2] * l.d as f32));
+    if filter == gl::NEAREST {
+        return fetch(u.floor() as i64 + offset[0] as i64, v.floor() as i64 + offset[1] as i64, w.floor() as i64 + offset[2] as i64);
+    }
+    let (fu, fv, fw) = (u - 0.5, v - 0.5, w - 0.5);
+    let (x0, y0, z0) = (fu.floor() as i64 + offset[0] as i64, fv.floor() as i64 + offset[1] as i64, fw.floor() as i64 + offset[2] as i64);
+    let (a, b, c) = (fu - fu.floor(), fv - fv.floor(), fw - fw.floor());
+    let mut out = [0f32; 4];
+    let zs: &[(i64, f32)] = if dim == SamplerDim::D3 { &[(z0, 1.0 - c), (z0 + 1, c)] } else { &[(0, 1.0)] };
+    for &(z, wz) in zs {
+        for (y, wy) in [(y0, 1.0 - b), (y0 + 1, b)] {
+            for (x, wx) in [(x0, 1.0 - a), (x0 + 1, a)] {
+                let s = fetch(x, y, z);
+                for k in 0..4 {
+                    out[k] += f32::from_bits(s[k]) * wx * wy * wz;
+                }
             }
         }
-        _ => v.clamp(0., 1.),
-    };
-    ((c * size as f32).floor() as u32).min(size - 1)
+    }
+    out.map(f32::to_bits)
 }

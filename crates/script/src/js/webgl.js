@@ -414,13 +414,18 @@
     deleteTexture(object) { required('deleteTexture', 1, arguments); const s = state(this); if (object === null) return; const t = owned(s, object, 'Texture', false, true); if (t && !t.deleted && !call(s, 'deleteTexture', t.id).error) { t.deleted = true; for (let i = 0; i < s.textures.length; i++) if (s.textures[i] === object) s.textures[i] = null; detachBoundAttachment(s, object, GL.COLOR_ATTACHMENT0); } }
     isTexture(object) { required('isTexture', 1, arguments); const s = state(this), t = objects.get(object); return !!t && t.context === s && t.kind === 'Texture' && t.bound && !t.deleted && !s.lost; }
     texParameteri(target, pname, value) { required('texParameteri', 3, arguments); call(state(this), 'texParameter', target >>> 0, pname >>> 0, value | 0); }
-    texParameterf(target, pname, value) { required('texParameterf', 3, arguments); const s = state(this); value = +(value); if (!Number.isInteger(value)) { flag(s, GL.INVALID_ENUM); return; } call(s, 'texParameter', target >>> 0, pname >>> 0, value); }
-    getTexParameter(target, pname) { required('getTexParameter', 2, arguments); return call(state(this), 'getTexParameter', target >>> 0, pname >>> 0).value; }
+    texParameterf(target, pname, value) { required('texParameterf', 3, arguments); const s = state(this); value = Math.fround(+(value)); call(s, 'texParameterF', target >>> 0, pname >>> 0, value); }
+    getTexParameter(target, pname) { required('getTexParameter', 2, arguments); pname >>>= 0; const r = call(state(this), 'getTexParameter', target >>> 0, pname); if (r.error) return null; return pname === 0x912F ? !!r.value : r.value; }
+    generateMipmap(target) { required('generateMipmap', 1, arguments); call(state(this), 'generateMipmap', target >>> 0); }
+    copyTexImage2D(target, level, internal, x, y, width, height, border) { required('copyTexImage2D', 8, arguments); call(state(this), 'copyTexImage', target >>> 0, level | 0, internal >>> 0, x | 0, y | 0, width | 0, height | 0, border | 0); }
+    copyTexSubImage2D(target, level, xoff, yoff, x, y, width, height) { required('copyTexSubImage2D', 8, arguments); call(state(this), 'copyTexSubImage', target >>> 0, level | 0, xoff | 0, yoff | 0, 0, x | 0, y | 0, width | 0, height | 0); }
     texImage2D(...args) { uploadTexture(state(this), false, args); }
     texSubImage2D(...args) { uploadTexture(state(this), true, args); }
     pixelStorei(pname, value) {
       required('pixelStorei', 2, arguments); const s = state(this); pname >>>= 0;
       if (pname === GL.PACK_ALIGNMENT || pname === GL.UNPACK_ALIGNMENT) { value |= 0; if (![1, 2, 4, 8].includes(value)) { flag(s, GL.INVALID_VALUE); return; } if (pname === GL.PACK_ALIGNMENT) s.packAlignment = value; else s.unpackAlignment = value; return; }
+      const unpack2 = { 0x0CF2: 'unpackRowLength', 0x0CF3: 'unpackSkipRows', 0x0CF4: 'unpackSkipPixels', 0x806E: 'unpackImageHeight', 0x806D: 'unpackSkipImages', 0x0D02: 'packRowLength', 0x0D03: 'packSkipRows', 0x0D04: 'packSkipPixels' }[pname];
+      if (unpack2 && s.version === 2) { value |= 0; if (value < 0) { flag(s, GL.INVALID_VALUE); return; } s[unpack2] = value; return; }
       if (pname === GL.UNPACK_FLIP_Y_WEBGL) { s.flipY = !!value; return; } if (pname === GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL) { s.unpackPremultiplied = !!value; return; }
       if (pname === GL.UNPACK_COLORSPACE_CONVERSION_WEBGL) { value >>>= 0; if (value !== GL.NONE && value !== GL.BROWSER_DEFAULT_WEBGL) { flag(s, GL.INVALID_VALUE); return; } s.unpackColorspace = value; return; }
       flag(s, GL.INVALID_ENUM);
@@ -460,6 +465,7 @@
         case GL.CURRENT_PROGRAM: return s.program;
         case GL.ARRAY_BUFFER_BINDING: return s.bindings[GL.ARRAY_BUFFER] || null; case GL.ELEMENT_ARRAY_BUFFER_BINDING: return s.bindings[GL.ELEMENT_ARRAY_BUFFER] || null;
         case GL.PACK_ALIGNMENT: return s.packAlignment; case GL.UNPACK_ALIGNMENT: return s.unpackAlignment;
+        case 0x0CF2: case 0x0CF3: case 0x0CF4: case 0x806E: case 0x806D: case 0x0D02: case 0x0D03: case 0x0D04: if (s.version === 2) return s[{ 0x0CF2: 'unpackRowLength', 0x0CF3: 'unpackSkipRows', 0x0CF4: 'unpackSkipPixels', 0x806E: 'unpackImageHeight', 0x806D: 'unpackSkipImages', 0x0D02: 'packRowLength', 0x0D03: 'packSkipRows', 0x0D04: 'packSkipPixels' }[pname]] || 0; break;
         case GL.UNPACK_FLIP_Y_WEBGL: return s.flipY; case GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL: return s.unpackPremultiplied; case GL.UNPACK_COLORSPACE_CONVERSION_WEBGL: return s.unpackColorspace;
         case GL.IMPLEMENTATION_COLOR_READ_FORMAT: case GL.IMPLEMENTATION_COLOR_READ_TYPE: {
           if (s.version === 2 && (call(s, 'checkFramebuffer', 0x8CA8).value !== GL.FRAMEBUFFER_COMPLETE || call(s, 'bufferSelection', true).value === GL.NONE)) { flag(s, GL.INVALID_OPERATION); return null; }
@@ -529,42 +535,77 @@
     for (const key of ['name', 'size', 'type']) defineProperty(result, key, { value: item[key], enumerable: true });
     return result;
   }
-  function uploadTexture(s, sub, args) {
-    const typed = args.length === 9;
-    const sourced = sub ? args.length === 7 : args.length === 6;
-    if (!typed && !sourced) throw new TypeError('No matching texImage2D/texSubImage2D overload');
-    const target = args[0] >>> 0, level = args[1] | 0;
-    let width, height, border = 0, internal, format, type, pixels, bitmap = false;
-    const x = sub ? args[2] | 0 : 0, y = sub ? args[3] | 0 : 0;
-    if (typed) {
-      width = args[sub ? 4 : 3] | 0; height = args[sub ? 5 : 4] | 0; border = sub ? 0 : args[5] | 0;
-      internal = sub ? 0 : args[2] >>> 0; format = args[6] >>> 0; type = args[7] >>> 0; pixels = args[8];
-      if (pixels != null && !ArrayBuffer.isView(pixels)) throw new TypeError('Expected an ArrayBufferView');
-      if (pixels != null && !(pixels instanceof Uint8Array) && !(pixels instanceof Uint8ClampedArray)) { flag(s, GL.INVALID_OPERATION); return; }
-    } else {
-      internal = sub ? 0 : args[2] >>> 0; format = args[sub ? 4 : 3] >>> 0; type = args[sub ? 5 : 4] >>> 0;
-      const source = args[sub ? 6 : 5]; bitmap = source instanceof g.ImageBitmap;
-      const image = N.canvasSourcePixels(source); if (!image) { flag(s, GL.INVALID_VALUE); return; }
-      if (source.colorSpace && source.colorSpace !== 'srgb' && s.unpackColorspace !== GL.NONE) { flag(s, GL.INVALID_OPERATION); return; }
-      width = image.width; height = image.height; pixels = image.data;
+  // Typed array class a texImage `type` requires (WebGL 1 §5.14.8, WebGL 2 §5.36).
+  function typedArrayOk(pixels, type) {
+    switch (type) {
+      case GL.UNSIGNED_BYTE: return pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray;
+      case 0x1400: return pixels instanceof Int8Array;
+      case 0x1403: case 0x8363: case 0x8033: case 0x8034: case 0x140B: case 0x8D61: return pixels instanceof Uint16Array;
+      case 0x1402: return pixels instanceof Int16Array;
+      case 0x1405: case 0x8368: case 0x8C3B: case 0x8C3E: case 0x84FA: return pixels instanceof Uint32Array;
+      case 0x1404: return pixels instanceof Int32Array;
+      case GL.FLOAT: return pixels instanceof Float32Array;
+      default: return false;
     }
-    if (width < 0 || height < 0 || border !== 0 || (sub && (x < 0 || y < 0))) { flag(s, GL.INVALID_VALUE); return; }
-    if (width > limits.maxDimension || height > limits.maxDimension || width * height > limits.maxPixels) { flag(s, GL.OUT_OF_MEMORY); return; }
-    if (format !== GL.RGBA || type !== GL.UNSIGNED_BYTE || (!sub && internal !== GL.RGBA)) { flag(s, GL.INVALID_ENUM); return; }
+  }
+  function unpackArgs(s) { return [s.unpackAlignment, s.unpackRowLength || 0, s.unpackImageHeight || 0, s.unpackSkipPixels || 0, s.unpackSkipRows || 0, s.unpackSkipImages || 0, !!s.flipY, !!s.unpackPremultiplied]; }
+  function isSource(v) { return v !== null && typeof v === 'object' && !ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer); }
+  // Shared texImage/texSubImage 2D/3D path. `dims` is 2 or 3.
+  function uploadTexture(s, sub, args, dims = 2) {
+    const target = args[0] >>> 0, level = args[1] | 0;
+    let i = 2, x = 0, y = 0, z = 0, internal = 0, width, height, depth = 1, border = 0;
+    if (sub) { x = args[i++] | 0; y = args[i++] | 0; if (dims === 3) z = args[i++] | 0; } else internal = args[i++] >>> 0;
+    const sizedForm = s.version === 2 || dims === 3 || args.length >= (sub ? 9 : 9);
+    let source;
+    if (dims === 2 && args.length === (sub ? 7 : 6)) {
+      // (… format, type, source): size comes from the source.
+      const format = args[i++] >>> 0, type = args[i++] >>> 0; source = args[i];
+      return uploadSource(s, sub, target, level, internal, x, y, z, null, null, 1, format, type, source);
+    }
+    if (!sizedForm) throw new TypeError('No matching texImage2D/texSubImage2D overload');
+    width = args[i++] | 0; height = args[i++] | 0; if (dims === 3) depth = args[i++] | 0; if (!sub) border = args[i++] | 0;
+    const format = args[i++] >>> 0, type = args[i++] >>> 0; source = args[i++]; const srcOffset = args[i];
+    if (args.length < i) throw new TypeError('Not enough arguments');
+    if (width < 0 || height < 0 || depth < 0) { flag(s, GL.INVALID_VALUE); return; }
+    if (typeof source === 'number') { flag(s, GL.INVALID_OPERATION); return; } // pixel unpack buffers are not supported
+    if (isSource(source)) return uploadSource(s, sub, target, level, internal, x, y, z, width, height, depth, format, type, source, border);
     let bytes = null;
-    if (pixels != null) {
-      const source = dataView(pixels), row = width * 4, stride = typed ? Math.ceil(row / s.unpackAlignment) * s.unpackAlignment : row;
-      const length = height ? (height - 1) * stride + row : 0;
-      if (length > source.byteLength) { flag(s, GL.INVALID_OPERATION); return; }
-      bytes = new Uint8Array(width * height * 4);
-      for (let iy = 0; iy < height; iy++) {
-        const from = (!bitmap && s.flipY ? height - iy - 1 : iy) * stride;
-        bytes.set(source.subarray(from, from + row), iy * row);
+    if (source != null) {
+      if (!ArrayBuffer.isView(source)) throw new TypeError('Expected an ArrayBufferView');
+      if (!typedArrayOk(source, type)) { flag(s, GL.INVALID_OPERATION); return; }
+      let view = dataView(source);
+      if (srcOffset !== undefined) {
+        const off = (srcOffset >>> 0) * (source.BYTES_PER_ELEMENT || 1);
+        if (off > view.byteLength) { flag(s, GL.INVALID_VALUE); return; }
+        view = view.subarray(off);
       }
-      if (!bitmap && s.unpackPremultiplied) for (let i = 0; i < bytes.length; i += 4) for (let c = 0; c < 3; c++) bytes[i + c] = Math.round(bytes[i + c] * bytes[i + 3] / 255);
-    } else if (sub) { flag(s, GL.INVALID_VALUE); return; }
-    if (sub) call(s, 'texSubImage', target, level, x, y, width, height, format, type, bytes);
-    else call(s, 'texImage', target, level, internal, width, height, border, format, type, bytes);
+      if (dims === 3 && (s.flipY || s.unpackPremultiplied)) { flag(s, GL.INVALID_OPERATION); return; }
+      bytes = view;
+    } else if (sub) { throw new TypeError('Expected pixel data'); }
+    if (sub) call(s, dims === 3 ? 'texSubImage3' : 'texSubImageX', target, level, x, y, z, width, height, depth, format, type, bytes, ...unpackArgs(s));
+    else call(s, 'texImageX', target, level, internal, width, height, depth, border, format, type, bytes, ...unpackArgs(s));
+  }
+  function uploadSource(s, sub, target, level, internal, x, y, z, width, height, depth, format, type, source, border = 0) {
+    const bitmap = source instanceof g.ImageBitmap;
+    const image = N.canvasSourcePixels(source); if (!image) { flag(s, GL.INVALID_VALUE); return; }
+    if (source.colorSpace && source.colorSpace !== 'srgb' && s.unpackColorspace !== GL.NONE) { flag(s, GL.INVALID_OPERATION); return; }
+    if (border !== 0) { flag(s, GL.INVALID_VALUE); return; }
+    const w = width === null ? image.width : width, h = height === null ? image.height : height;
+    if (w > limits.maxDimension || h > limits.maxDimension || w * h * depth > limits.maxPixels) { flag(s, GL.OUT_OF_MEMORY); return; }
+    // Take the w×(h·depth) rectangle at UNPACK_SKIP_PIXELS/ROWS from the source image.
+    const sx = s.unpackSkipPixels || 0, sy = s.unpackSkipRows || 0, rows = h * depth;
+    let data = image.data;
+    if (w !== image.width || rows !== image.height || sx || sy) {
+      data = new Uint8Array(w * rows * 4);
+      for (let r = 0; r < rows; r++) for (let c = 0; c < w; c++) {
+        const ix = sx + c, iy = sy + r; if (ix >= image.width || iy >= image.height) continue;
+        const from = (iy * image.width + ix) * 4, to = (r * w + c) * 4;
+        for (let k = 0; k < 4; k++) data[to + k] = image.data[from + k];
+      }
+    }
+    const flip = !bitmap && !!s.flipY, premult = !bitmap && !!s.unpackPremultiplied;
+    if (sub) call(s, 'texSubImageDom', target, level, x, y, z, w, h, format, type, data, flip, premult);
+    else call(s, 'texImageDom', target, level, internal, format, type, w, h, depth, data, flip, premult);
   }
 
   function capability(s, cap, enabled) {
@@ -583,7 +624,7 @@
   }
   // These operations are deliberately unavailable until their rendering
   // semantics exist. Libraries get an observable GL error, never fake IDs.
-  for (const name of ['generateMipmap', 'compressedTexImage2D', 'compressedTexSubImage2D', 'copyTexImage2D', 'copyTexSubImage2D', 'cullFace', 'polygonOffset', 'sampleCoverage', 'stencilFunc', 'stencilFuncSeparate', 'stencilMask', 'stencilMaskSeparate', 'stencilOp', 'stencilOpSeparate', 'clearStencil', 'depthRange', 'lineWidth', 'detachShader']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
+  for (const name of ['compressedTexImage2D', 'compressedTexSubImage2D', 'cullFace', 'polygonOffset', 'sampleCoverage', 'stencilFunc', 'stencilFuncSeparate', 'stencilMask', 'stencilMaskSeparate', 'stencilOp', 'stencilOpSeparate', 'clearStencil', 'depthRange', 'lineWidth', 'detachShader']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
   for (const [name, value] of entries(GL)) {
     defineProperty(WebGLRenderingContext, name, { value, enumerable: true });
     defineProperty(WebGLRenderingContext.prototype, name, { value, enumerable: true });
@@ -645,9 +686,14 @@
     hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if (args.length > maxArgs) { flag(s, GL.INVALID_OPERATION); return null; } return base.apply(this, args); });
   }
   for (const [name, value] of entries({ ...GL, VERTEX_ARRAY_BINDING: 0x85B5, MAX_ELEMENT_INDEX: 0x8D6B, VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9, READ_FRAMEBUFFER_BINDING: 0x8CAA, DRAW_FRAMEBUFFER_BINDING: 0x8CA6, BACK: 0x0405, READ_BUFFER: 0x0C02, DRAW_BUFFER0: 0x8825, MAX_DRAW_BUFFERS: 0x8824, MAX_COLOR_ATTACHMENTS: 0x8CDF })) { defineProperty(WebGL2RenderingContext, name, { value, enumerable: true }); if (!(name in WebGL2RenderingContext.prototype)) defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true }); }
-  for (const name of ['drawRangeElements', 'vertexAttribIPointer', 'vertexAttribI4i', 'vertexAttribI4ui', 'vertexAttribI4iv', 'vertexAttribI4uiv', 'texImage3D', 'texSubImage3D', 'copyTexSubImage3D', 'compressedTexImage3D', 'compressedTexSubImage3D', 'texStorage2D', 'texStorage3D', 'invalidateFramebuffer', 'invalidateSubFramebuffer', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'copyBufferSubData', 'getBufferSubData', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createQuery', 'deleteQuery', 'isQuery', 'beginQuery', 'endQuery', 'getQuery', 'getQueryParameter', 'createSampler', 'deleteSampler', 'isSampler', 'bindSampler', 'samplerParameteri', 'samplerParameterf', 'getSamplerParameter', 'fenceSync', 'isSync', 'deleteSync', 'clientWaitSync', 'waitSync', 'getSyncParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'getFragDataLocation', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfv', 'clearBufferfi', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
+  for (const name of ['drawRangeElements', 'vertexAttribIPointer', 'vertexAttribI4i', 'vertexAttribI4ui', 'vertexAttribI4iv', 'vertexAttribI4uiv', 'compressedTexImage3D', 'compressedTexSubImage3D', 'invalidateFramebuffer', 'invalidateSubFramebuffer', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'copyBufferSubData', 'getBufferSubData', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createQuery', 'deleteQuery', 'isQuery', 'beginQuery', 'endQuery', 'getQuery', 'getQueryParameter', 'createSampler', 'deleteSampler', 'isSampler', 'bindSampler', 'samplerParameteri', 'samplerParameterf', 'getSamplerParameter', 'fenceSync', 'isSync', 'deleteSync', 'clientWaitSync', 'waitSync', 'getSyncParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'getFragDataLocation', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfv', 'clearBufferfi', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
   {
     const gl2 = (name, fn) => hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); return fn(s, ...args); });
+    gl2('texImage3D', (s, ...a) => { if (a.length < 10) throw new TypeError('Not enough arguments'); uploadTexture(s, false, a, 3); });
+    gl2('texSubImage3D', (s, ...a) => { if (a.length < 11) throw new TypeError('Not enough arguments'); uploadTexture(s, true, a, 3); });
+    gl2('texStorage2D', (s, target, levels, internal, w, h) => { call(s, 'texStorage', target >>> 0, levels | 0, internal >>> 0, w | 0, h | 0, 1); });
+    gl2('texStorage3D', (s, target, levels, internal, w, h, d) => { call(s, 'texStorage', target >>> 0, levels | 0, internal >>> 0, w | 0, h | 0, d | 0); });
+    gl2('copyTexSubImage3D', (s, target, level, xo, yo, zo, x, y, w, h) => { call(s, 'copyTexSubImage', target >>> 0, level | 0, xo | 0, yo | 0, zo | 0, x | 0, y | 0, w | 0, h | 0); });
     gl2('uniform1ui', (s, l, x) => uniformScalars(s, l, [x], 1, 2));
     gl2('uniform2ui', (s, l, x, y) => uniformScalars(s, l, [x, y], 2, 2));
     gl2('uniform3ui', (s, l, x, y, z) => uniformScalars(s, l, [x, y, z], 3, 2));
