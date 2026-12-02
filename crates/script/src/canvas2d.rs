@@ -520,9 +520,17 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
         let mh = mask.height as i32 + 2 * pad;
         if mw > 0 && mh > 0 && (mw as i64) * (mh as i64) < 64_000_000 {
             let mut data = vec![0u8; (mw * mh) as usize];
+            // The shadow's opacity is the coverage times the source's alpha
+            // (transparent gradients and patterns cast no shadow).
+            let solid = matches!(src, Src::Solid(_));
             for y in 0..mask.height as i32 {
                 for x in 0..mask.width as i32 {
-                    data[((y + pad) * mw + x + pad) as usize] = mask.data[(y * mask.width as i32 + x) as usize];
+                    let mut v = mask.data[(y * mask.width as i32 + x) as usize];
+                    if !solid && v > 0 {
+                        let a = src.at(mask.x0 + x, mask.y0 + y)[3];
+                        v = (v as f32 * a.clamp(0.0, 1.0)).round() as u8;
+                    }
+                    data[((y + pad) * mw + x + pad) as usize] = v;
                 }
             }
             let r = rabbithole_gfx::raster::blur_radius_for_sigma((blur / 2.0) as f32);
@@ -561,12 +569,25 @@ fn limit(s: &Surface) -> (i32, i32, i32, i32) {
     (0, 0, s.width as i32, s.height as i32)
 }
 
+/// The area to rasterize a shape in: the canvas, extended to where parts
+/// of the shape outside it cast their shadow onto it.
+fn limit_with_shadow(s: &Surface, p: &DrawParams) -> (i32, i32, i32, i32) {
+    let (x0, y0, x1, y1) = limit(s);
+    let Some((_, blur, ox, oy)) = p.shadow else { return (x0, y0, x1, y1) };
+    if !(ox.abs() < 16384.0 && oy.abs() < 16384.0 && blur < 1024.0) {
+        return (x0, y0, x1, y1);
+    }
+    let pad = (blur * 1.5).ceil() as i32 + 2;
+    let (ox, oy) = (ox.round() as i32, oy.round() as i32);
+    (x0.min(x0 - ox - pad), y0.min(y0 - oy - pad), x1.max(x1 - ox + pad), y1.max(y1 - oy + pad))
+}
+
 /// Do one recorded drawing call.
 fn draw(s: &mut Surface, op: Op) {
     match op {
         Op::Fill { segs, even, src, p } => {
             let p = p.resolve(s);
-            let mask = rasterize(&fill_polys(&segs), if even { FillRule::EvenOdd } else { FillRule::NonZero }, limit(s));
+            let mask = rasterize(&fill_polys(&segs), if even { FillRule::EvenOdd } else { FillRule::NonZero }, limit_with_shadow(s, &p));
             paint_mask(s, &mask, &src, &p);
         }
         Op::Stroke { segs, style, m, src, p } => {
@@ -592,7 +613,7 @@ fn draw(s: &mut Surface, op: Op) {
                 let pts = c.points.iter().map(|pt| map(pt, &m)).collect();
                 dev.contours.push(rabbithole_gfx::path::Contour { points: pts, closed: true });
             }
-            let mask = rasterize(&dev, FillRule::NonZero, limit(s));
+            let mask = rasterize(&dev, FillRule::NonZero, limit_with_shadow(s, &p));
             paint_mask(s, &mask, &src, &p);
         }
         Op::Clip { id, segs, even, prev } => {
