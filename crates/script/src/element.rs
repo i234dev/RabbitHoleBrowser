@@ -1880,7 +1880,9 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     } else if shown_dialog {
         target.or(Some(n.node)).filter(|&node| focus_target_is_rendered(node))
     } else {
-        target
+        // A focusable area is being rendered (or is relevant fallback
+        // content of a rendered canvas).
+        target.filter(|&node| focus_target_is_rendered(node))
     };
     let Some(target) = target else {
         // Focusing the document element moves focus to the viewport.
