@@ -1031,9 +1031,10 @@ fn might_use_anchor(value: &str) -> bool {
     value.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"anchor"))
 }
 
-/// Whether a value may contain a math function (CSS Values 4 §10).
+/// Whether a value may contain a math function (CSS Values 4 §10) or a
+/// URL request modifier: values the specified-value walker rewrites.
 fn might_use_math(value: &str) -> bool {
-    const NAMES: [&str; 25] = ["calc(", "calc-size(", "calc-mix(", "min(", "max(", "clamp(", "round(", "mod(", "rem(", "abs(", "sign(", "sin(", "cos(", "tan(",
+    const NAMES: [&str; 28] = ["cross-origin(", "integrity(", "referrer-policy(", "calc(", "calc-size(", "calc-mix(", "min(", "max(", "clamp(", "round(", "mod(", "rem(", "abs(", "sign(", "sin(", "cos(", "tan(",
         "asin(", "acos(", "atan(", "atan2(", "pow(", "sqrt(", "hypot(", "log(", "exp(", "progress(", "-webkit-calc("];
     value.contains('(') && {
         let lower = value.to_ascii_lowercase();
