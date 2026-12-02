@@ -8,6 +8,19 @@
 // __rhNative.setSheetText / setAdoptedStyles.
 (function () {
   'use strict';
+  // A canonical array index string ("0", "17"; not "01"): a char loop,
+  // not a regular expression (proxy traps run on every property access).
+  const isIndexKey = (k) => {
+    if (typeof k !== 'string' || k.length === 0 || k.length > 10 || (k.length > 1 && k.charCodeAt(0) === 48)) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
+  // Only ASCII digits (leading zeros allowed).
+  const isDigits = (k) => {
+    if (typeof k !== 'string' || k.length === 0) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -266,7 +279,7 @@
         if (k === 'length') return st.decls.length;
         if (k === 'parentRule') return st.rule || null;
         if (k === 'cssFloat' && !allowed) return get('float');
-        if (/^\d+$/.test(k)) return methods.item(+k);
+        if (isDigits(k)) return methods.item(+k);
         if (k in Object.prototype || k === 'constructor') return t[k];
         if (allowed && !allowed.has(kebab(k))) return t[k];
         return get(kebab(k));
@@ -281,7 +294,7 @@
       has(t, k) { return typeof k === 'string' && !allowed ? true : k in t; },
       ownKeys() { return st.decls.map((_, i) => String(i)); },
       getOwnPropertyDescriptor(t, k) {
-        if (typeof k === 'string' && /^\d+$/.test(k) && +k < st.decls.length) return { value: st.decls[+k][0], enumerable: true, configurable: true, writable: false };
+        if (isDigits(k) && +k < st.decls.length) return { value: st.decls[+k][0], enumerable: true, configurable: true, writable: false };
         return Object.getOwnPropertyDescriptor(t, k);
       },
     });
@@ -309,7 +322,7 @@
   function makeMediaList(text, changed) {
     const m = Object.create(MediaList.prototype);
     hidden(m, S, { list: String(text || '').split(',').map((s) => s.trim()).filter(Boolean), changed: changed || (() => {}) });
-    return new Proxy(m, { get(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? t.item(+k) : Reflect.get(t, k, t); } });
+    return new Proxy(m, { get(t, k) { return isDigits(k) ? t.item(+k) : Reflect.get(t, k, t); } });
   }
 
   // --------------------------------------------------------- CSSRuleList
@@ -325,11 +338,11 @@
     const l = Object.create(CSSRuleList.prototype);
     hidden(l, S, getter);
     return new Proxy(l, {
-      get(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? (getter()[+k] ?? undefined) : Reflect.get(t, k, t); },
-      has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < getter().length : k in t; },
+      get(t, k) { return isDigits(k) ? (getter()[+k] ?? undefined) : Reflect.get(t, k, t); },
+      has(t, k) { return isDigits(k) ? +k < getter().length : k in t; },
       ownKeys(t) { return getter().map((_, i) => String(i)); },
       getOwnPropertyDescriptor(t, k) {
-        if (typeof k === 'string' && /^\d+$/.test(k) && +k < getter().length) return { value: getter()[+k], enumerable: true, configurable: true, writable: false };
+        if (isDigits(k) && +k < getter().length) return { value: getter()[+k], enumerable: true, configurable: true, writable: false };
         return Object.getOwnPropertyDescriptor(t, k);
       },
     });
@@ -1001,14 +1014,14 @@
     const l = Object.create(StyleSheetList.prototype);
     hidden(l, S, getter);
     return new Proxy(l, {
-      get(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? getter()[+k] : Reflect.get(t, k, t); },
-      has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < getter().length : k in t; },
+      get(t, k) { return isDigits(k) ? getter()[+k] : Reflect.get(t, k, t); },
+      has(t, k) { return isDigits(k) ? +k < getter().length : k in t; },
       getOwnPropertyDescriptor(t, k) {
-        if (typeof k === 'string' && /^\d+$/.test(k)) { const v = getter()[+k]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; }
+        if (isDigits(k)) { const v = getter()[+k]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; }
         return Reflect.getOwnPropertyDescriptor(t, k);
       },
       ownKeys(t) { return [...getter().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
-      defineProperty(t, k, d) { if (typeof k === 'string' && /^\d+$/.test(k)) return false; return Reflect.defineProperty(t, k, d); },
+      defineProperty(t, k, d) { if (isDigits(k)) return false; return Reflect.defineProperty(t, k, d); },
     });
   }
   const sheetsIn = (root) => {
@@ -1047,7 +1060,7 @@
     // An observable array: index writes / push / splice resync the sheets.
     return new Proxy(rec, {
       set(t, k, v) {
-        if (typeof k === 'string' && /^\d+$/.test(k) && !(v instanceof CSSStyleSheet)) throw new TypeError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Failed to convert value to 'CSSStyleSheet'.");
+        if (isDigits(k) && !(v instanceof CSSStyleSheet)) throw new TypeError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Failed to convert value to 'CSSStyleSheet'.");
         const old = t[k];
         t[k] = v;
         if (old instanceof CSSStyleSheet && !t.includes(old)) old[S].adopters.delete(target);
