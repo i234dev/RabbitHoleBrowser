@@ -80,6 +80,8 @@ struct Attribute {
     stride: u32,
     offset: usize,
     divisor: u32,
+    /// Set by vertexAttribIPointer: values are read as integers, unconverted.
+    integer: bool,
 }
 impl Default for Attribute {
     fn default() -> Self {
@@ -92,6 +94,7 @@ impl Default for Attribute {
             stride: 0,
             offset: 0,
             divisor: 0,
+            integer: false,
         }
     }
 }
@@ -133,12 +136,15 @@ pub struct Context {
     current_vertex_array: u32,
     vertex_arrays: BTreeMap<u32, vertex_array::VertexArray>,
     attribute_constants: [[f32; 4]; MAX_VERTEX_ATTRIBS as usize],
+    attribute_int_constants: [Option<([u32; 4], bool)>; MAX_VERTEX_ATTRIBS as usize],
     next_id: u32,
     next_location: i32,
     shaders: BTreeMap<u32, ShaderObject>,
     programs: BTreeMap<u32, Program>,
     buffers: BTreeMap<u32, Buffer>,
     array_buffer: u32,
+    /// WebGL 2 generic binding points (copy, uniform, transform feedback, pixel buffers).
+    other_buffers: BTreeMap<u32, u32>,
     element_buffer: u32,
     current_program: u32,
     attributes: [Attribute; MAX_VERTEX_ATTRIBS as usize],
@@ -210,12 +216,14 @@ impl Context {
             current_vertex_array: 0,
             vertex_arrays: BTreeMap::from([(0, vertex_array::VertexArray::default())]),
             attribute_constants: [[0., 0., 0., 1.]; MAX_VERTEX_ATTRIBS as usize],
+            attribute_int_constants: [None; MAX_VERTEX_ATTRIBS as usize],
             next_id: 1,
             next_location: 0,
             shaders: BTreeMap::new(),
             programs: BTreeMap::new(),
             buffers: BTreeMap::new(),
             array_buffer: 0,
+            other_buffers: BTreeMap::new(),
             element_buffer: 0,
             current_program: 0,
             attributes: [Attribute::default(); MAX_VERTEX_ATTRIBS as usize],
@@ -779,21 +787,34 @@ impl Context {
         }
         id
     }
+    fn generic_target(&self, target: u32) -> bool {
+        self.max_glsl_version >= 300 && matches!(target, 0x8F36 | 0x8F37 | 0x8A11 | 0x8C8E | 0x88EB | 0x88EC)
+    }
     pub fn bind_buffer(&mut self, target: u32, id: u32) -> Result<()> {
-        if !matches!(target, gl::ARRAY_BUFFER | gl::ELEMENT_ARRAY_BUFFER) {
+        if !matches!(target, gl::ARRAY_BUFFER | gl::ELEMENT_ARRAY_BUFFER) && !self.generic_target(target) {
             return Err(Error::InvalidEnum);
         }
         if id != 0 {
             let b = self.buffers.get_mut(&id).ok_or(Error::InvalidOperation)?;
-            if b.deleted || b.target.is_some_and(|t| t != target) {
+            if b.deleted {
                 return Err(Error::InvalidOperation);
             }
-            b.target = Some(target);
+            // Element array buffers and other buffers cannot be interchanged;
+            // copy targets accept either (WebGL 2 §5.1).
+            let copy = matches!(target, 0x8F36 | 0x8F37);
+            let element = target == gl::ELEMENT_ARRAY_BUFFER;
+            match b.target {
+                Some(t) if !copy && (t == gl::ELEMENT_ARRAY_BUFFER) != element => return Err(Error::InvalidOperation),
+                None if !copy => b.target = Some(if element { gl::ELEMENT_ARRAY_BUFFER } else { gl::ARRAY_BUFFER }),
+                _ => {}
+            }
         }
-        if target == gl::ARRAY_BUFFER {
-            self.array_buffer = id;
-        } else {
-            self.element_buffer = id;
+        match target {
+            gl::ARRAY_BUFFER => self.array_buffer = id,
+            gl::ELEMENT_ARRAY_BUFFER => self.element_buffer = id,
+            _ => {
+                self.other_buffers.insert(target, id);
+            }
         }
         self.collect_deleted_buffers();
         Ok(())
@@ -802,12 +823,88 @@ impl Context {
         let id = match target {
             gl::ARRAY_BUFFER => self.array_buffer,
             gl::ELEMENT_ARRAY_BUFFER => self.element_buffer,
+            _ if self.generic_target(target) => self.other_buffers.get(&target).copied().unwrap_or(0),
             _ => return Err(Error::InvalidEnum),
         };
         if id == 0 {
             return Err(Error::InvalidOperation);
         }
         Ok(id)
+    }
+    /// copyBufferSubData (WebGL 2).
+    pub fn copy_buffer_sub_data(&mut self, read: u32, write: u32, from: i64, to: i64, size: i64) -> Result<()> {
+        let (r, w) = (self.bound_buffer(read)?, self.bound_buffer(write)?);
+        if from < 0 || to < 0 || size < 0 {
+            return Err(Error::InvalidValue);
+        }
+        let (from, to, size) = (from as usize, to as usize, size as usize);
+        let src_len = self.buffers[&r].bytes.len();
+        let dst_len = self.buffers[&w].bytes.len();
+        if from + size > src_len || to + size > dst_len {
+            return Err(Error::InvalidValue);
+        }
+        if r == w && from < to + size && to < from + size {
+            return Err(Error::InvalidValue);
+        }
+        let chunk = self.buffers[&r].bytes[from..from + size].to_vec();
+        self.buffers.get_mut(&w).unwrap().bytes[to..to + size].copy_from_slice(&chunk);
+        Ok(())
+    }
+    /// getBufferSubData (WebGL 2).
+    pub fn get_buffer_sub_data(&self, target: u32, offset: i64, len: usize) -> Result<Vec<u8>> {
+        let id = self.bound_buffer(target)?;
+        if offset < 0 {
+            return Err(Error::InvalidValue);
+        }
+        let b = &self.buffers[&id].bytes;
+        let off = offset as usize;
+        if off + len > b.len() {
+            return Err(Error::InvalidValue);
+        }
+        Ok(b[off..off + len].to_vec())
+    }
+    /// getFragDataLocation (WebGL 2).
+    pub fn frag_data_location(&self, id: u32, name: &str) -> Result<i32> {
+        let e = self.programs.get(&id).and_then(|p| p.executable.as_ref()).ok_or(Error::InvalidOperation)?;
+        if e.fragment.version < 300 {
+            return Ok(-1);
+        }
+        Ok(e.fragment.interface.iter().find(|i| i.name == name && i.storage == glsl::ast::Storage::FragOut).map_or(-1, |i| i.location.unwrap_or(0) as i32))
+    }
+    /// clearBuffer{fv,iv,uiv,fi} for draw buffer 0 and the depth buffer.
+    pub fn clear_buffer(&mut self, buffer: u32, drawbuffer: i32, values: &[f64], depth: f32) -> Result<()> {
+        match buffer {
+            gl::COLOR => {
+                if drawbuffer < 0 {
+                    return Err(Error::InvalidValue);
+                }
+                if drawbuffer > 0 {
+                    return Ok(());
+                }
+                let saved = self.clear_color;
+                self.clear_color = [values[0] as f32, values[1] as f32, values[2] as f32, values[3] as f32];
+                let r = self.clear(gl::COLOR_BUFFER_BIT);
+                self.clear_color = saved;
+                r
+            }
+            gl::DEPTH | gl::DEPTH_STENCIL => {
+                if drawbuffer != 0 {
+                    return Err(Error::InvalidValue);
+                }
+                let saved = self.clear_depth;
+                self.clear_depth = depth;
+                let r = self.clear(gl::DEPTH_BUFFER_BIT);
+                self.clear_depth = saved;
+                r
+            }
+            gl::STENCIL => {
+                if drawbuffer != 0 {
+                    return Err(Error::InvalidValue);
+                }
+                Ok(())
+            }
+            _ => Err(Error::InvalidEnum),
+        }
     }
     pub fn buffer_data(&mut self, target: u32, bytes: &[u8]) -> Result<()> {
         self.set_buffer_data(target, bytes.len(), Some(bytes))
@@ -851,6 +948,7 @@ impl Context {
         if self.element_buffer == id {
             self.element_buffer = 0;
         }
+        self.other_buffers.retain(|_, b| *b != id);
         for a in &mut self.attributes {
             if a.buffer == id {
                 a.buffer = 0;
@@ -869,6 +967,9 @@ impl Context {
         offset: usize,
     ) -> Result<()> {
         let bytes = scalar_size(kind)?;
+        if self.max_glsl_version < 300 && matches!(kind, gl::INT | gl::UNSIGNED_INT | gl::HALF_FLOAT) {
+            return Err(Error::InvalidEnum);
+        }
         if index >= MAX_VERTEX_ATTRIBS || !(1..=4).contains(&size) || stride > 255 {
             return Err(Error::InvalidValue);
         }
@@ -882,7 +983,28 @@ impl Context {
         a.normalized = normalized;
         a.stride = stride;
         a.offset = offset;
+        a.integer = false;
         self.collect_deleted_buffers();
+        Ok(())
+    }
+    /// vertexAttribIPointer (WebGL 2).
+    pub fn vertex_attrib_i_pointer(&mut self, index: u32, size: u32, kind: u32, stride: u32, offset: usize) -> Result<()> {
+        if self.max_glsl_version < 300 {
+            return Err(Error::InvalidOperation);
+        }
+        if !matches!(kind, gl::BYTE | gl::UNSIGNED_BYTE | gl::SHORT | gl::UNSIGNED_SHORT | gl::INT | gl::UNSIGNED_INT) {
+            return Err(Error::InvalidEnum);
+        }
+        self.vertex_attrib_pointer(index, size, kind, false, stride, offset)?;
+        self.attributes[index as usize].integer = true;
+        Ok(())
+    }
+    /// vertexAttribI4i / vertexAttribI4ui (WebGL 2): integer current values.
+    pub fn vertex_attrib_int(&mut self, index: u32, value: [u32; 4], signed: bool) -> Result<()> {
+        if index >= MAX_VERTEX_ATTRIBS {
+            return Err(Error::InvalidValue);
+        }
+        self.attribute_int_constants[index as usize] = Some((value, signed));
         Ok(())
     }
     pub fn enable_vertex_attrib_array(&mut self, index: u32, enabled: bool) -> Result<()> {
@@ -897,6 +1019,7 @@ impl Context {
             .attribute_constants
             .get_mut(index as usize)
             .ok_or(Error::InvalidValue)? = value;
+        self.attribute_int_constants[index as usize] = None;
         Ok(())
     }
     pub fn vertex_attrib_divisor(&mut self, index: u32, divisor: u32) -> Result<()> {
@@ -1077,6 +1200,13 @@ impl Context {
             glsl::types::Base::Matrix(c, r) => (c as u32, r as usize),
             _ => (1, a.ty.components()),
         };
+        if matches!(k, Scalar::Int | Scalar::Uint) {
+            let raw = self.attribute_ints(a.location, vertex, instance);
+            for r in 0..rows {
+                mem[a.addr as usize + r] = raw[r];
+            }
+            return;
+        }
         for c in 0..cols {
             let v = self.attribute_floats(a.location + c, vertex, instance);
             for r in 0..rows {
@@ -1088,6 +1218,36 @@ impl Context {
                 };
             }
         }
+    }
+    /// Integer vertex input: raw values from an integer pointer, the integer
+    /// current value, or float data converted.
+    fn attribute_ints(&self, index: u32, vertex: u32, instance: u32) -> [u32; 4] {
+        let a = self.attributes[index as usize];
+        if a.enabled && a.integer {
+            let unit = scalar_size(a.kind).unwrap();
+            let stride = if a.stride == 0 { a.size as usize * unit } else { a.stride as usize };
+            let element = if a.divisor == 0 { vertex } else { instance / a.divisor };
+            let offset = a.offset + element as usize * stride;
+            let b = &self.buffers[&a.buffer].bytes;
+            let mut v = [0, 0, 0, 1];
+            for (i, slot) in v.iter_mut().enumerate().take(a.size as usize) {
+                let p = offset + i * unit;
+                *slot = match a.kind {
+                    gl::BYTE => b[p] as i8 as i32 as u32,
+                    gl::UNSIGNED_BYTE => b[p] as u32,
+                    gl::SHORT => i16::from_le_bytes([b[p], b[p + 1]]) as i32 as u32,
+                    gl::UNSIGNED_SHORT => u16::from_le_bytes([b[p], b[p + 1]]) as u32,
+                    _ => u32::from_le_bytes(b[p..p + 4].try_into().unwrap()),
+                };
+            }
+            return v;
+        }
+        if !a.enabled {
+            if let Some((v, _)) = self.attribute_int_constants[index as usize] {
+                return v;
+            }
+        }
+        self.attribute_floats(index, vertex, instance).map(|f| f as i32 as u32)
     }
     fn attribute_floats(&self, index: u32, vertex: u32, instance: u32) -> [f32; 4] {
         let a = self.attributes[index as usize];
@@ -1142,7 +1302,16 @@ impl Context {
                             n as f32
                         }
                     }
-                    _ => unreachable!(),
+                    gl::HALF_FLOAT => glsl::builtins::half_to_f32(u16::from_le_bytes([b[p], b[p + 1]])),
+                    gl::INT => {
+                        let n = i32::from_le_bytes(b[p..p + 4].try_into().unwrap());
+                        if a.normalized { (n as f64 / i32::MAX as f64).max(-1.) as f32 } else { n as f32 }
+                    }
+                    gl::UNSIGNED_INT => {
+                        let n = u32::from_le_bytes(b[p..p + 4].try_into().unwrap());
+                        if a.normalized { (n as f64 / u32::MAX as f64) as f32 } else { n as f32 }
+                    }
+                    _ => 0.,
                 };
             }
         }
@@ -1153,7 +1322,8 @@ fn scalar_size(kind: u32) -> Result<usize> {
     match kind {
         gl::FLOAT => Ok(4),
         gl::BYTE | gl::UNSIGNED_BYTE => Ok(1),
-        gl::SHORT | gl::UNSIGNED_SHORT => Ok(2),
+        gl::SHORT | gl::UNSIGNED_SHORT | gl::HALF_FLOAT => Ok(2),
+        gl::INT | gl::UNSIGNED_INT => Ok(4),
         _ => Err(Error::InvalidEnum),
     }
 }

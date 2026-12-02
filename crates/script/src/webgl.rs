@@ -345,6 +345,12 @@ enum Command {
     CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
     CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
     GenerateMipmap(u32),
+    AttribIPointer(u32, u32, u32, u32, usize),
+    AttribI(u32, [u32; 4], bool),
+    FragDataLocation(u32, String),
+    ClearBuffer(u32, i32, f64, [f64; 4]),
+    CopyBufferSubData(u32, u32, f64, f64, f64),
+    GetBufferSubData(u32, f64, f64),
     TexParameterF(u32, u32, f64),
 }
 
@@ -421,6 +427,8 @@ impl Command {
                 Self::AttribPointer(u!(2), u!(3), u!(4), b!(5), u!(6), n!(7) as usize)
             }
             "enableAttrib" => Self::EnableAttrib(u!(2), b!(3)),
+            "attribIPointer" => Self::AttribIPointer(u!(2), u!(3), u!(4), u!(5), n!(6) as usize),
+            "attribI" => Self::AttribI(u!(2), [n!(3) as i64 as u32, n!(4) as i64 as u32, n!(5) as i64 as u32, n!(6) as i64 as u32], b!(7)),
             "attrib" => Self::Attrib(
                 u!(2),
                 [n!(3) as f32, n!(4) as f32, n!(5) as f32, n!(6) as f32],
@@ -494,6 +502,10 @@ impl Command {
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
             "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
             "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "fragDataLocation" => Self::FragDataLocation(u!(2), arg_str(realm, args, 3)?),
+            "clearBuffer" => Self::ClearBuffer(u!(2), n!(3) as i32, n!(4), [n!(5), n!(6), n!(7), n!(8)]),
+            "copyBufferSubData" => Self::CopyBufferSubData(u!(2), u!(3), n!(4), n!(5), n!(6)),
+            "getBufferSubData" => Self::GetBufferSubData(u!(2), n!(3), n!(4)),
             "texStorage" => Self::TexStorage(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32),
             "copyTexImage" => Self::CopyTexImage(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32),
             "copyTexSubImage" => Self::CopyTexSubImage(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32, n!(10) as i32),
@@ -661,6 +673,14 @@ impl Command {
                 }
                 Self::AttribPointer(index, size, ty, normalize, stride, offset) => {
                     ctx.vertex_attrib_pointer(index, size, ty, normalize, stride, offset)?;
+                    Reply::Void
+                }
+                Self::AttribIPointer(index, size, ty, stride, offset) => {
+                    ctx.vertex_attrib_i_pointer(index, size, ty, stride, offset)?;
+                    Reply::Void
+                }
+                Self::AttribI(index, value, signed) => {
+                    ctx.vertex_attrib_int(index, value, signed)?;
                     Reply::Void
                 }
                 Self::EnableAttrib(index, enabled) => {
@@ -856,6 +876,16 @@ impl Command {
                     ctx.tex_parameter(target, name, value as f32, value as i32)?;
                     Reply::Void
                 }
+                Self::FragDataLocation(p, name) => Reply::Number(ctx.frag_data_location(p, &name)? as f64),
+                Self::ClearBuffer(buffer, drawbuffer, depth, values) => {
+                    ctx.clear_buffer(buffer, drawbuffer, &values, depth as f32)?;
+                    Reply::Void
+                }
+                Self::CopyBufferSubData(read, write, from, to, size) => {
+                    ctx.copy_buffer_sub_data(read, write, from as i64, to as i64, size as i64)?;
+                    Reply::Void
+                }
+                Self::GetBufferSubData(target, offset, len) => Reply::Bytes(ctx.get_buffer_sub_data(target, offset as i64, len as usize)?),
                 Self::GenerateMipmap(target) => {
                     ctx.generate_mipmap(target)?;
                     Reply::Void
