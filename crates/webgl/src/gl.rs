@@ -226,3 +226,7 @@ pub const UNPACK_SKIP_ROWS: u32 = 0x0CF3;
 pub const UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
 pub const UNPACK_IMAGE_HEIGHT: u32 = 0x806E;
 pub const UNPACK_SKIP_IMAGES: u32 = 0x806D;
+pub const POINTS: u32 = 0x0000;
+pub const LINES: u32 = 0x0001;
+pub const LINE_LOOP: u32 = 0x0002;
+pub const LINE_STRIP: u32 = 0x0003;

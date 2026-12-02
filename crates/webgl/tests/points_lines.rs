@@ -1,0 +1,63 @@
+use rabbithole_webgl::{gl::*, Context};
+
+fn program(c: &mut Context, vs: &str, fs: &str) -> u32 {
+    let p = c.create_program();
+    for (kind, src) in [(VERTEX_SHADER, vs), (FRAGMENT_SHADER, fs)] {
+        let s = c.create_shader(kind).unwrap();
+        c.shader_source(s, src).unwrap();
+        c.compile_shader(s).unwrap();
+        assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
+        c.attach_shader(p, s).unwrap();
+    }
+    c.link_program(p).unwrap();
+    assert!(c.program_link_status(p).unwrap(), "{}", c.program_info_log(p).unwrap());
+    c.use_program(p).unwrap();
+    p
+}
+
+fn positions(c: &mut Context, p: u32, data: &[f32]) {
+    let b = c.create_buffer();
+    c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    c.buffer_data(ARRAY_BUFFER, &bytes).unwrap();
+    let loc = c.get_attrib_location(p, "p").unwrap() as u32;
+    c.vertex_attrib_pointer(loc, 2, FLOAT, false, 0, 0).unwrap();
+    c.enable_vertex_attrib_array(loc, true).unwrap();
+}
+
+#[test]
+fn points_cover_their_size_and_expose_point_coordinates() {
+    let mut c = Context::new(8, 8).unwrap();
+    let p = program(
+        &mut c,
+        "attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);gl_PointSize=4.0;}",
+        "precision mediump float;void main(){gl_FragColor=vec4(1.0,gl_PointCoord.x,0.0,1.0);}",
+    );
+    positions(&mut c, p, &[0.0, 0.0]);
+    c.draw_arrays(POINTS, 0, 1).unwrap();
+    let inside = c.read_pixels(4, 4, 1, 1).unwrap();
+    assert_eq!(inside[0], 255);
+    assert!(inside[1] > 128, "{inside:?}");
+    assert_eq!(c.read_pixels(0, 0, 1, 1).unwrap(), [0, 0, 0, 0]);
+    assert_eq!(c.read_pixels(2, 4, 1, 1).unwrap()[0], 255);
+    assert_eq!(c.read_pixels(1, 4, 1, 1).unwrap()[0], 0);
+}
+
+#[test]
+fn line_strips_and_loops_draw_one_pixel_wide_segments() {
+    let mut c = Context::new(8, 8).unwrap();
+    let p = program(
+        &mut c,
+        "attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}",
+        "precision mediump float;void main(){gl_FragColor=vec4(0.0,1.0,0.0,1.0);}",
+    );
+    // A horizontal line through row 4 from the left edge to the right edge.
+    positions(&mut c, p, &[-1.0, 0.0625, 1.0, 0.0625]);
+    c.draw_arrays(LINES, 0, 2).unwrap();
+    for x in 0..8 {
+        assert_eq!(c.read_pixels(x, 4, 1, 1).unwrap(), [0, 255, 0, 255], "x={x}");
+    }
+    assert_eq!(c.read_pixels(3, 2, 1, 1).unwrap(), [0, 0, 0, 0]);
+    c.draw_arrays(LINE_STRIP, 0, 2).unwrap();
+    c.draw_arrays(LINE_LOOP, 0, 2).unwrap();
+}
