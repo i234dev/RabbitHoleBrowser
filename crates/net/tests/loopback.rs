@@ -953,6 +953,20 @@ fn script_destinations_refuse_media_and_csv_types() {
     }
 }
 
+#[test]
+fn fetch_metadata_only_reaches_trustworthy_urls() {
+    let srv = serve(Arc::new(|_: &Req| (200, vec![], b"ok".to_vec())));
+    let f = Fetcher::isolated();
+    f.request(&Request::get(srv.url("/a")).with_dest(Destination::Image)).unwrap();
+    assert_eq!(srv.requests().pop().unwrap().header("sec-fetch-dest"), Some("image"));
+    let ext = Url::parse_absolute("http://example.test/").unwrap();
+    let h = browser_headers(Destination::Image, "GET", &ext, None, "en");
+    assert!(!h.iter().any(|(k, _)| k.starts_with("Sec-Fetch")), "{h:?}");
+    let secure = Url::parse_absolute("https://example.test/").unwrap();
+    let h = browser_headers(Destination::Image, "GET", &secure, None, "en");
+    assert!(h.iter().any(|(k, v)| k == "Sec-Fetch-Dest" && v == "image"), "{h:?}");
+}
+
 // ----------------------------------------------------------- live tests
 
 fn live(url: &str) -> (Response, String) {
