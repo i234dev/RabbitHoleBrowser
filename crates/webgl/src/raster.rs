@@ -142,7 +142,7 @@ impl Context {
                 if let Some(at) = executable.instance_id {
                     vmem[at as usize] = instance;
                 }
-                if executable.vertex.run(&mut vmem, &TexAccess(self)) == glsl::Outcome::Aborted {
+                if executable.vertex.run(&mut vmem, &TexAccess(self, None)) == glsl::Outcome::Aborted {
                     return Err(Error::OutOfMemory);
                 }
                 let p = executable.position as usize;
@@ -304,6 +304,7 @@ impl Context {
         Ok(())
     }
     fn rasterize(&mut self, t: &Triangle, e: &Executable, fmem: &mut [u32]) {
+        let derivs = std::cell::RefCell::new(Derivs::default());
         let v = &t.vertices;
         let inc = [
             inclusive(&v[1], &v[2]),
@@ -380,7 +381,12 @@ impl Context {
                 if let Some(a) = e.front_facing {
                     fmem[a as usize] = t.front_facing as u32;
                 }
-                if e.fragment.run(fmem, &TexAccess(self)) != glsl::Outcome::Done {
+                {
+                    let mut d = derivs.borrow_mut();
+                    d.x = x;
+                    d.y = y;
+                }
+                if e.fragment.run(fmem, &TexAccess(self, Some(&derivs))) != glsl::Outcome::Done {
                     continue;
                 }
                 let Some((color_at, _kind)) = e.color else { continue };
@@ -461,7 +467,7 @@ impl Context {
             fmem[a as usize] = pc[0].to_bits();
             fmem[a as usize + 1] = pc[1].to_bits();
         }
-        if e.fragment.run(fmem, &TexAccess(self)) != glsl::Outcome::Done {
+        if e.fragment.run(fmem, &TexAccess(self, None)) != glsl::Outcome::Done {
             return;
         }
         let Some((color_at, _)) = e.color else { return };
@@ -561,16 +567,50 @@ impl Context {
     }
 }
 
+/// Per-primitive record of values at each derivative site, for finite differences.
+#[derive(Default)]
+pub(super) struct Derivs {
+    pub(super) x: i64,
+    pub(super) y: i64,
+    /// site -> (x, y, value) of the most recent fragment.
+    last: std::collections::HashMap<u32, (i64, i64, [f32; 4], [f32; 4])>,
+    /// (site, x) -> (y, value) from the previous rows.
+    rows: std::collections::HashMap<(u32, i64), (i64, [f32; 4])>,
+    /// site -> last (dx, dy) estimate, reused at primitive edges.
+    est: std::collections::HashMap<u32, ([f32; 4], [f32; 4])>,
+}
+
 /// Texture access for shader execution.
-pub(super) struct TexAccess<'a>(pub(super) &'a Context);
+pub(super) struct TexAccess<'a>(pub(super) &'a Context, pub(super) Option<&'a std::cell::RefCell<Derivs>>);
 impl glsl::Textures for TexAccess<'_> {
-    fn sample(&self, unit: u32, dim: glsl::types::SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4] {
-        self.0.sample(unit, dim, coord, lod, bias, offset, compare)
+    fn sample(&self, unit: u32, dim: glsl::types::SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>, grad: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
+        self.0.sample(unit, dim, coord, lod, bias, offset, compare, grad)
     }
     fn fetch(&self, unit: u32, dim: glsl::types::SamplerDim, coord: [i32; 3], lod: i32, offset: [i32; 3]) -> [u32; 4] {
         self.0.fetch(unit, dim, [coord[0] + offset[0], coord[1] + offset[1], coord[2] + offset[2]], lod)
     }
     fn size(&self, unit: u32, dim: glsl::types::SamplerDim, lod: i32) -> [i32; 3] {
         self.0.unit_level_size(unit, dim, lod)
+    }
+    fn derivative(&self, site: u32, v: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        let Some(cell) = self.1 else { return ([0.0; 4], [0.0; 4]) };
+        let mut d = cell.borrow_mut();
+        let (x, y) = (d.x, d.y);
+        let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        let (mut dx, mut dy) = d.est.get(&site).copied().unwrap_or(([0.0; 4], [0.0; 4]));
+        if let Some(&(px, py, pv, _)) = d.last.get(&site) {
+            if py == y && px == x - 1 {
+                dx = sub(v, pv);
+            }
+        }
+        if let Some(&(py, pv)) = d.rows.get(&(site, x)) {
+            if py == y - 1 {
+                dy = sub(v, pv);
+            }
+        }
+        d.last.insert(site, (x, y, v, dx));
+        d.rows.insert((site, x), (y, v));
+        d.est.insert(site, (dx, dy));
+        (dx, dy)
     }
 }

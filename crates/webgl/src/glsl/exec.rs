@@ -9,14 +9,19 @@ pub(crate) trait Textures {
     /// s,t[,r or layer]; `compare` is the shadow reference; `lod` an explicit
     /// level or `None` for implicit (base level plus `bias`).
     #[allow(clippy::too_many_arguments)]
-    fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4];
+    fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>, grad: Option<([f32; 3], [f32; 3])>) -> [u32; 4];
+    /// Screen-space derivatives (d/dx, d/dy) of the value `v` computed at instruction `site`
+    /// for the current fragment; zero outside fragment shading.
+    fn derivative(&self, _site: u32, _v: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        ([0.0; 4], [0.0; 4])
+    }
     fn fetch(&self, unit: u32, dim: SamplerDim, coord: [i32; 3], lod: i32, offset: [i32; 3]) -> [u32; 4];
     fn size(&self, unit: u32, dim: SamplerDim, lod: i32) -> [i32; 3];
 }
 
 pub(crate) struct NoTextures;
 impl Textures for NoTextures {
-    fn sample(&self, _: u32, _: SamplerDim, _: [f32; 3], _: Option<f32>, _: f32, _: [i32; 3], _: Option<f32>) -> [u32; 4] {
+    fn sample(&self, _: u32, _: SamplerDim, _: [f32; 3], _: Option<f32>, _: f32, _: [i32; 3], _: Option<f32>, _: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
         [0, 0, 0, 1f32.to_bits()]
     }
     fn fetch(&self, _: u32, _: SamplerDim, _: [i32; 3], _: i32, _: [i32; 3]) -> [u32; 4] {
@@ -238,11 +243,26 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                 let views: Vec<(&[u32], &Type)> = args.iter().enumerate().map(|(i, (_, t))| (&buf[spans[i].0..spans[i].0 + spans[i].1], t)).collect();
                 let n = ret.cells();
                 let mut out = [0u32; 16];
-                builtins::eval(*b, &views, ret, &mut out[..n]);
+                if matches!(b, Builtin::Dfdx | Builtin::Dfdy | Builtin::Fwidth) {
+                    let mut v = [0f32; 4];
+                    for (i, c) in views[0].0.iter().enumerate().take(4) {
+                        v[i] = f(*c);
+                    }
+                    let (dx, dy) = tex.derivative((pc - 1) as u32, v);
+                    for i in 0..n {
+                        out[i] = fb(match b {
+                            Builtin::Dfdx => dx[i],
+                            Builtin::Dfdy => dy[i],
+                            _ => dx[i].abs() + dy[i].abs(),
+                        });
+                    }
+                } else {
+                    builtins::eval(*b, &views, ret, &mut out[..n]);
+                }
                 mem[*dst as usize..*dst as usize + n].copy_from_slice(&out[..n]);
             }
             Op::Tex { t, b, dst, args, result, shadow } => {
-                let v = texture(*t, *b, args, mem, tex, *result, *shadow);
+                let v = texture(*t, *b, args, mem, tex, *result, *shadow, (pc - 1) as u32);
                 let n = if *shadow && *b != Builtin::TextureSize { 1 } else if *b == Builtin::TextureSize { args_size_len(args) } else { 4 };
                 mem[*dst as usize..*dst as usize + n].copy_from_slice(&v[..n]);
             }
@@ -318,7 +338,8 @@ fn args_size_len(args: &[(Addr, Type)]) -> usize {
     }
 }
 
-fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Textures, _result: Scalar, shadow: bool) -> [u32; 4] {
+#[allow(clippy::too_many_arguments)]
+fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Textures, _result: Scalar, shadow: bool, site: u32) -> [u32; 4] {
     let unit = mem[args[0].0 as usize];
     let dim = match args[0].1.base {
         Base::Sampler { dim, .. } => dim,
@@ -370,11 +391,14 @@ fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Tex
         lod = Some(f(mem[args[i].0 as usize]));
         i += 1;
     }
+    let mut grad = None;
     if t.grad {
-        // Level of detail from the explicit gradients (assuming a unit-sized base level is
-        // refined by the sampler, which knows the texture size).
+        let g = |k: usize| -> [f32; 3] {
+            let c = cells(k);
+            [c.first().map_or(0.0, |v| f(*v)), c.get(1).map_or(0.0, |v| f(*v)), c.get(2).map_or(0.0, |v| f(*v))]
+        };
+        grad = Some((g(i), g(i + 1)));
         i += 2;
-        lod = Some(0.0);
     }
     let offset = if t.offset {
         let o = ints(i);
@@ -386,7 +410,12 @@ fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Tex
     if t.bias {
         bias = f(mem[args[i].0 as usize]);
     }
-    let v = tex.sample(unit, dim, coord, lod, bias, offset, compare);
+    if lod.is_none() && grad.is_none() {
+        // Implicit level of detail from the coordinate's screen-space derivatives.
+        let (dx, dy) = tex.derivative(site, [coord[0], coord[1], coord[2], 0.0]);
+        grad = Some(([dx[0], dx[1], dx[2]], [dy[0], dy[1], dy[2]]));
+    }
+    let v = tex.sample(unit, dim, coord, lod, bias, offset, compare, grad);
     if shadow {
         return [v[0], 0, 0, 0];
     }
