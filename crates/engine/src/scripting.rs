@@ -647,6 +647,13 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.with_frame_layout(frame, read).unwrap_or(false)
     }
+    fn style_chain_without_flush(&mut self, node: NodeId) -> Option<Vec<(NodeId, Rc<ComputedStyle>)>> {
+        // (Clean styles are read from the last flush.)
+        if !self.page.script.dom_dirty || self.page.anim.script.is_some() {
+            return None;
+        }
+        self.engine.style_chain_without_flush(self.page, node)
+    }
     fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>> {
         let r = if self.page.script.dom_dirty {
             // Scripts often interleave style writes and reads. Flush the

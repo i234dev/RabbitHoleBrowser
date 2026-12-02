@@ -1809,6 +1809,24 @@ fn shadow_including_ancestor(doc: &rabbithole_dom::Document, n: NodeId, of: Node
 fn focus_target_is_rendered(node: NodeId) -> bool {
     use rabbithole_style::{Display, Visibility};
     with_env(|env| {
+        // Pending DOM changes are resolved along the ancestor chain alone
+        // when they can be: focus() does not flush the document's styles.
+        if let Some(chain) = env.style_chain_without_flush(node) {
+            let Some(((last, style), ancestors)) = chain.split_last() else { return false };
+            if *last != node || matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible {
+                return false;
+            }
+            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden) {
+                return false;
+            }
+            let doc = env.doc();
+            return !ancestors.iter().any(|&(parent, _)| {
+                doc.is_element(parent, "details") && doc.attr(parent, "open").is_none() && {
+                    let summary = doc.child_elements(parent).find(|&child| doc.is_element(child, "summary"));
+                    !summary.is_some_and(|summary| doc.is_shadow_including_inclusive_ancestor(summary, node))
+                }
+            });
+        }
         if env.computed_style(node).is_some_and(|style| {
             matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible
         }) {

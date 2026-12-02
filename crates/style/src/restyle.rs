@@ -2174,6 +2174,45 @@ impl StyleEngine {
     /// [`StyleEngine::style_chain`] starting below the nearest ancestor
     /// whose style is stored in `tree` (the up-to-date styles this engine
     /// computed), so only the unrendered part of the chain is computed.
+    /// The styles of `target` and its flat-tree element ancestors, from
+    /// the root element down, computed from the current tree without the
+    /// stored styles (None: `target` is not connected).
+    pub fn style_chain_all(&self, doc: &Document, opts: &StyleOptions, target: NodeId) -> Option<Vec<(NodeId, Rc<ComputedStyle>)>> {
+        let html = doc.html_element()?;
+        let mut chain = Vec::new();
+        let mut cur = Some(target);
+        while let Some(n) = cur {
+            if doc.element(n).is_some() {
+                chain.push(n);
+            }
+            if n == html {
+                break;
+            }
+            cur = doc.flat_parent(n);
+        }
+        if chain.last() != Some(&html) {
+            return None;
+        }
+        chain.reverse();
+        let mut candidates = Vec::new();
+        let mut matched: Vec<Matched> = Vec::new();
+        let mut decls = DeclCache::default();
+        let (mut parent, mut vars, mut root_fs) = (Rc::new(ComputedStyle::initial()), Vars::empty(), 16.0);
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: None };
+        let mut out_styles = Vec::with_capacity(chain.len());
+        for &node in &chain {
+            let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
+            if node == html {
+                root_fs = out.style.font_size;
+            }
+            vars = out.vars;
+            parent = out.style;
+            out_styles.push((node, parent.clone()));
+        }
+        Some(out_styles)
+    }
+
     pub fn style_chain_from(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<Rc<ComputedStyle>> {
         let html = doc.html_element()?;
         let mut chain = Vec::new();
