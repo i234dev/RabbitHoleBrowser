@@ -1636,6 +1636,22 @@ pub(crate) fn log(level: &str, msg: &str) {
 
 /// Report an uncaught exception.
 pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
+    // "Report the exception": an ErrorEvent at the global (which logs it
+    // unless canceled). Exceptions while reporting are only logged.
+    thread_local! {
+        static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !REPORTING.with(|r| r.get()) {
+        let report = state().borrow().factories.get("reportException").cloned();
+        if let Some(report) = report {
+            REPORTING.with(|r| r.set(true));
+            let reported = realm.call(report, Value::Undefined, std::slice::from_ref(e)).is_ok();
+            REPORTING.with(|r| r.set(false));
+            if reported {
+                return;
+            }
+        }
+    }
     let msg = realm.error_to_string(e);
     let text = if context.is_empty() { format!("Uncaught {msg}") } else { format!("Uncaught {msg} ({context})") };
     log("error", &text);

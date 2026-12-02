@@ -610,7 +610,7 @@ pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str) -> R
         Ok(_) => Ok(()),
         Err(e) => {
             let msg = realm.error_to_string(&e);
-            host::log("error", &format!("Uncaught {msg} ({url})"));
+            host::report_error(realm, &e, url);
             Err(msg)
         }
     }
