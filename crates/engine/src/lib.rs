@@ -327,6 +327,9 @@ pub struct LoadedPage {
     pub viewport: Viewport,
     /// The response's `Referrer-Policy` header, if any.
     pub referrer_policy: Option<rabbithole_net::ReferrerPolicy>,
+    /// The response's `Content-Security-Policy` (false) and
+    /// `Content-Security-Policy-Report-Only` (true) header values.
+    pub csp_headers: Vec<(String, bool)>,
 }
 
 const MAX_IMPORT_DEPTH: usize = 4;
@@ -477,6 +480,15 @@ impl Loader {
         };
         page.status = resp.status;
         page.referrer_policy = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy")).filter_map(|(_, v)| rabbithole_net::ReferrerPolicy::parse(v)).last();
+        page.csp_headers = resp.headers.iter().filter_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("content-security-policy") {
+                Some((v.clone(), false))
+            } else if k.eq_ignore_ascii_case("content-security-policy-report-only") {
+                Some((v.clone(), true))
+            } else {
+                None
+            }
+        }).collect();
         let essence = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !essence.is_empty() && (essence.starts_with("text/html") || essence.contains("xml")) {
             page.doc.content_type = essence;
@@ -628,6 +640,7 @@ impl Loader {
             scripts,
             viewport,
             referrer_policy: None,
+            csp_headers: Vec::new(),
         }
     }
 
@@ -1456,6 +1469,9 @@ pub struct Page {
     /// The document's referrer policy (`Referrer-Policy` header, then
     /// `<meta name=referrer>`), for the navigations it starts.
     pub referrer_policy: rabbithole_net::ReferrerPolicy,
+    /// Content Security Policy header values of the document's response
+    /// (`true`: report-only).
+    pub csp_headers: Vec<(String, bool)>,
     /// Document-local web-font aliases/fallback over the Engine's shared store.
     pub fonts: Rc<FontContext>,
     pub url: Url,
@@ -1880,6 +1896,7 @@ impl Engine {
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let mut page = Page {
             referrer_policy,
+            csp_headers: loaded.csp_headers,
             fonts,
             url: loaded.url,
             base_url: loaded.base_url,

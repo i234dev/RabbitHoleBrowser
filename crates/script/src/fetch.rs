@@ -2044,6 +2044,9 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
                 return Err(realm.throw_type_error("Failed to fetch"));
             }
         }
+        if navigation.is_none() && crate::csp::blocks(realm, "connect-src", &req.url, false, None) {
+            return Err(realm.throw_type_error("Failed to fetch"));
+        }
         let option = |realm: &mut Realm, name: &str| -> JsResult<Option<(String, bool)>> {
             let mut v = if init.as_object().is_some() { realm.get_str(init.clone(), name)? } else { Value::Undefined };
             let explicit = !v.is_undefined();
@@ -3427,7 +3430,13 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         d.sent_at = started;
         (d.is_async, d.generation)
     };
-    let request = xhr_request(realm, o, body.as_deref());
+    let mut request = xhr_request(realm, o, body.as_deref());
+    if let Ok(r) = &request {
+        let url = r.url.clone();
+        if crate::csp::blocks(realm, "connect-src", &url, false, None) {
+            request = Err(format!("Refused to connect to '{url}' because it violates the Content Security Policy"));
+        }
+    }
     if is_async {
         fire_xhr_progress(realm, o, "loadstart", 0, None);
         if !xhr_generation(realm, o, generation) {

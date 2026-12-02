@@ -336,6 +336,23 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         let request = module_request(&url, referer);
         with_env(|env| env.fetch(request))
     };
+    // Content Security Policy for the module request: JSON modules are
+    // connect-src requests, CSS modules style-src-elem ones.
+    if let Ok(r) = &resp {
+        let effective = match module_kind(&url, &r.content_type) {
+            ModuleKind::JavaScript => "script-src-elem",
+            ModuleKind::Json => "connect-src",
+            ModuleKind::Css => "style-src-elem",
+        };
+        let redirected = r.url.without_fragment() != url.without_fragment();
+        if crate::csp::blocks(realm, effective, &url, false, None) || (redirected && crate::csp::blocks(realm, effective, &r.url, true, None)) {
+            let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
+            if !realm.is_dynamic_module_load() {
+                host::log("error", &msg);
+            }
+            return Err(realm.throw_type_error(&msg));
+        }
+    }
     let (text, kind) = match resp {
         Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), module_kind(&url, &r.content_type)),
         other => {

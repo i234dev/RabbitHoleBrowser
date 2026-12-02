@@ -45,6 +45,7 @@ mod serialization;
 mod shadow;
 mod templates;
 mod window;
+mod csp;
 mod windows;
 pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
 mod workers;
@@ -225,6 +226,12 @@ pub(crate) trait PanicFallback {
 
 impl PanicFallback for () {
     fn after_panic(_: &str) {}
+}
+
+impl PanicFallback for (Vec<rabbithole_net::csp::Policy>, bool) {
+    fn after_panic(_: &str) -> Self {
+        (Vec::new(), false)
+    }
 }
 
 impl PanicFallback for bool {
@@ -521,6 +528,7 @@ impl ScriptHost {
             canvases: Default::default(),
             workers: Default::default(),
             worker_info: worker.clone(),
+            worker_csp: None,
             service_worker: service_context,
             live_freed: Default::default(),
             doc_parsers: HashMap::default(),
@@ -1297,6 +1305,22 @@ impl ScriptHost {
     /// `pushState`), when it differs from the loaded one.
     pub fn location_override(&self) -> Option<String> {
         self.state.try_borrow().ok().and_then(|s| s.location_override.clone())
+    }
+
+    /// Content Security Policy for a parser-inserted script about to run:
+    /// `url` for an external one (`script-src-elem`), else its inline
+    /// `source`. Reports violations; returns whether it must not run.
+    pub fn csp_blocks_script(&mut self, env: &mut dyn HostEnv, node: NodeId, url: Option<&Url>, source: &str) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| match url {
+            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, false),
+            None => crate::csp::blocks_inline_script(realm, n, source, true),
+        })
+    }
+
+    /// Set the Content Security Policy list of a worker realm.
+    pub(crate) fn set_worker_csp(&self, policies: Vec<rabbithole_net::csp::Policy>) {
+        self.state.borrow_mut().worker_csp = Some(policies);
     }
 
     /// `document_url` as a request's referrer source: the URL scripts moved

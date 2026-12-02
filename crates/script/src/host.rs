@@ -223,6 +223,8 @@ pub struct HostState {
     pub workers: crate::workers::WorkerState,
     /// Set in worker realms: (name, shared, id).
     pub worker_info: Option<(String, bool, u32)>,
+    /// A worker realm's Content Security Policy list (see [`crate::csp`]).
+    pub worker_csp: Option<Vec<rabbithole_net::csp::Policy>>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
     pub canvases: crate::canvas2d::CanvasStore,

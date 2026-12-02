@@ -4859,3 +4859,43 @@ fn url_pattern_matches_and_canonicalizes() {
     "#);
     assert_eq!(out, "'https|example.com||/books/:id(\\d+)/*|q=:q|true|12|x/y|rust|false|{:sub.}?xn--caf-dma.com|true|4'");
 }
+
+/// Content Security Policy from <meta>: script-src blocks a cross-origin
+/// script element and connect-src a fetch, each with a
+/// securitypolicyviolation event; same-origin requests are not reported.
+#[test]
+fn csp_blocks_script_elements_and_fetches_with_violation_events() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline'; connect-src 'none'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.effectiveDirective, e.blockedURI, e.disposition, e.target === s].join(' ')));
+        var s = document.createElement('script');
+        s.src = 'https://evil.test/x.js';
+        document.head.appendChild(s);
+        let rejected = false;
+        fetch('/same-origin-but-none').catch(() => { rejected = true; });
+        window.result = log;
+        Promise.resolve().then(() => { log.push('rejected ' + rejected); });
+    "#);
+    assert_eq!(out, "'script-src-elem https://evil.test/x.js enforce true,connect-src https://example.test/same-origin-but-none enforce false,rejected true'");
+}
+
+/// Inline scripts inserted by script follow script-src nonces and hashes.
+#[test]
+fn csp_inline_scripts_need_a_nonce_or_hash() {
+    // sha256 of "window.h = 1;"
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n1' 'sha256-3QpaH9n7M/t0Xuw85rzo6xq962ifUybgyW9GVqYsD4g='\"></head>";
+    let out = result_of(html, r#"
+        window.a = 0; window.b = 0; window.h = 0;
+        let violations = 0;
+        document.addEventListener('securitypolicyviolation', e => { if (e.blockedURI === 'inline') violations++; });
+        for (const [text, nonce] of [['window.a = 1;', 'n1'], ['window.b = 1;', 'other'], ['window.h = 1;', '']]) {
+            const s = document.createElement('script');
+            if (nonce) s.setAttribute('nonce', nonce);
+            s.textContent = text;
+            document.head.appendChild(s);
+        }
+        window.result = [a, b, h, violations].join();
+    "#);
+    assert_eq!(out, "'1,0,1,1'");
+}
