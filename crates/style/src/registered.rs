@@ -261,7 +261,12 @@ fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -
             if matches!(l, LengthValue::Tree(_)) {
                 return Some(value.to_vec());
             }
+            let has_percent = c.iter().any(|t| matches!(t, Token::Percentage(_)));
             match l.resolve(ctx) {
+                // (A zero percentage still makes a calc() of a percentage.)
+                crate::Length::Px(v) if has_percent && matches!(c, [Token::Function(..), ..]) => {
+                    rabbithole_css::Tokenizer::tokenize(&format!("calc(0% + {}px)", crate::color_calc::fmt_number(f64::from(v))))
+                }
                 crate::Length::Px(v) => vec![px(v)],
                 crate::Length::Percent(p) => vec![Token::Percentage(p)],
                 crate::Length::Calc(v, p) => rabbithole_css::Tokenizer::tokenize(&format!(
