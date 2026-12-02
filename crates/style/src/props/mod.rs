@@ -89,6 +89,9 @@ pub fn px_signed(c: &[Token], ctx: &LengthContext) -> Option<f32> {
 /// Angle in radians from `deg`/`rad`/`grad`/`turn` dimensions (or `0`).
 pub fn angle(c: &[Token]) -> Option<f32> {
     if let Some(Token::Function(_)) = c.first() {
+        if let Some(deg) = values::math(c, crate::color_calc::Ty::ANGLE) {
+            return Some(if deg.is_nan() { 0.0 } else { deg.to_radians() as f32 });
+        }
         return math_value(c, &|t| angle_unit(t, None));
     }
     angle_unit(c.first()?, None).filter(|_| c.len() == 1)
@@ -230,6 +233,7 @@ pub fn math_value(c: &[Token], leaf: &dyn Fn(&Token) -> Option<f32>) -> Option<f
 /// Time in seconds from `s`/`ms` dimensions.
 pub fn seconds(c: &[Token]) -> Option<f32> {
     match c {
+        [Token::Function(_), ..] => values::math(c, crate::color_calc::Ty::TIME).map(|s| if s.is_nan() { 0.0 } else { s as f32 }),
         [Token::Dimension(v, u)] => match u.as_str() {
             "s" => Some(*v),
             "ms" => Some(v / 1000.0),

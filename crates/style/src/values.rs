@@ -41,6 +41,45 @@ thread_local! {
     static LINE_RECENT: std::cell::RefCell<Vec<(Vec<String>, u8, u16, bool, (u64, u64), rabbithole_gfx::LineMetrics)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The units of the element being styled, for math functions
+    /// evaluated while parsing (`sign(1em - 10px)`).
+    static CALC_CONTEXT: std::cell::Cell<LengthContext> = const { std::cell::Cell::new(LengthContext {
+        font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2,
+    }) };
+}
+
+/// Set the units math functions resolve against while styling an element.
+pub fn set_calc_context(ctx: LengthContext) {
+    CALC_CONTEXT.with(|c| c.set(ctx));
+}
+
+/// A relative length in px in the current calc context.
+fn calc_relative_px(v: f64, unit: &str) -> Option<f64> {
+    let ctx = CALC_CONTEXT.with(|c| c.get());
+    let lv = dimension(v as f32, unit)?;
+    Some(f64::from(lin_of(&lv)?.px_part(&ctx)))
+}
+
+/// Evaluate a math function without percentages to a value of type
+/// `want`, in its canonical unit (px, deg, s, hz, dppx); relative lengths
+/// resolve in the current calc context. NaN is returned as is.
+pub fn math(c: &[Token], want: crate::color_calc::Ty) -> Option<f64> {
+    let node = crate::color_calc::parse_tree(c)?;
+    if node.has_percentage() || node.ty_with(crate::color_calc::Ty::PERCENT)? != want {
+        return None;
+    }
+    node.eval(&|_| None, &calc_relative_px)
+}
+
+/// Whether a math function uses functions beyond sums and products
+/// (`min()`, `max()`, `clamp()` and `calc()` keep their own evaluation).
+fn nonlinear_math(c: &[Token]) -> bool {
+    c.iter().any(|t| matches!(t, Token::Function(f) if crate::color_calc::is_math_function(f)
+        && !["calc", "-webkit-calc", "min", "max", "clamp"].iter().any(|n| f.eq_ignore_ascii_case(n))))
+        || c.iter().any(|t| matches!(t, Token::Ident(k) if k.eq_ignore_ascii_case("nan")))
+}
+
 struct RecentUnits {
     families: Vec<String>,
     generic: u8,
@@ -641,6 +680,14 @@ pub fn is_ident(c: &[Token], name: &str) -> bool {
 }
 
 pub fn number(c: &[Token]) -> Option<f32> {
+    if let [Token::Function(f), ..] = c {
+        if crate::color_calc::is_math_function(f) {
+            if let Some(v) = math(c, crate::color_calc::Ty::NUMBER) {
+                // (NaN at the top of a calculation computes to 0.)
+                return Some(if v.is_nan() { 0.0 } else { v as f32 });
+            }
+        }
+    }
     match c {
         [Token::Number(n)] => Some(*n),
         // A unitless `calc()` (with the `infinity` constant).
@@ -713,6 +760,16 @@ pub fn parse_length_opts(c: &[Token], allow_unitless: bool) -> Option<LengthValu
         }
         [Token::Ident(s)] if s.eq_ignore_ascii_case("auto") => Some(LengthValue::Auto),
         [Token::Function(f), ..] => {
+            if crate::color_calc::is_math_function(f) && nonlinear_math(c) {
+                // Functions other than sums, products and comparisons: the
+                // full calculation, resolved now (percentages aside).
+                let v = math(c, crate::color_calc::Ty::LENGTH)
+                    .or_else(|| if allow_unitless { math(c, crate::color_calc::Ty::NUMBER) } else { None });
+                if let Some(v) = v {
+                    let v = if v.is_nan() { 0.0 } else { v.clamp(-1e9, 1e9) };
+                    return Some(LengthValue::Px(v as f32));
+                }
+            }
             let lf = f.to_ascii_lowercase();
             match lf.as_str() {
                 "calc" | "-webkit-calc" | "-moz-calc" => {

@@ -1398,6 +1398,7 @@ fn apply_declarations(
     // keyword: both depend on the final family, see below.)
     let mut size_declared = false;
     let mut size_keyword = None;
+    crate::values::set_calc_context(parent_ctx);
     for (matched, value) in &resolved {
         match matched.decl.name.as_str() {
             "font-size" => {
@@ -1490,6 +1491,7 @@ fn apply_declarations(
     crate::values::set_current_color(Some(parent.color));
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
+    crate::values::set_calc_context(len);
     for (matched, value) in &resolved {
         let name = matched.decl.name.as_str();
         if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
@@ -1511,6 +1513,12 @@ fn apply_declarations(
         if matches!(name, "animation" | "animation-name") && wide_keyword(value).is_none() {
             let scope = custom_functions::declaration_scope(doc, node, matched.tree);
             crate::props::misc::apply_animation_names(name, &values::components(value), &mut style, scope);
+        } else if name.starts_with("font") {
+            // (Font-relative units in font properties are the parent's.)
+            crate::values::set_calc_context(parent_ctx);
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property(name, value, &mut style, parent, &ctx);
+            crate::values::set_calc_context(len);
         } else {
             let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut style, parent, &ctx);
@@ -1722,6 +1730,7 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
     let len = LengthContext { font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
     let keep = |_: &str, raw: &str| Some(raw.to_string());
     let ctx = ApplyCtx { len, pseudo: false, base: None, document_base: "", resolve: &keep };
+    crate::values::set_calc_context(len);
     for d in decls {
         if d.name.starts_with("--") || d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
             continue;

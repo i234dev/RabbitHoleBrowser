@@ -1,30 +1,55 @@
-//! Typed math expressions (CSS Values 4 §10) as color components take them:
-//! numbers, percentages, angles and lengths, with the channel keywords of
-//! relative colors (`r`, `h`, `alpha`, ...) as unresolved `<number>`s.
-//! Expressions are kept as trees so specified values serialize in their
-//! simplified form and computed values evaluate them.
+//! Typed math expressions (CSS Values 4 §10): numbers, percentages and
+//! dimensions (lengths, angles, times, frequencies, resolutions, flexes),
+//! with the channel keywords of relative colors (`r`, `h`, `alpha`, ...) as
+//! unresolved `<number>`s. Expressions are kept as trees so specified values
+//! serialize in their simplified form and computed values evaluate them.
 
 use crate::values::components;
 use rabbithole_css::Token;
 
-/// The dimensions of a value: exponents of angle, length and percentage.
+/// The dimensions of a value: exponents of each base type (CSS Typed OM
+/// "type" of a calculation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Ty {
     pub angle: i8,
     pub length: i8,
     pub percent: i8,
+    pub time: i8,
+    pub frequency: i8,
+    pub resolution: i8,
+    pub flex: i8,
 }
 
 impl Ty {
-    pub const NUMBER: Ty = Ty { angle: 0, length: 0, percent: 0 };
-    pub const ANGLE: Ty = Ty { angle: 1, length: 0, percent: 0 };
-    pub const PERCENT: Ty = Ty { angle: 0, length: 0, percent: 1 };
-    pub const LENGTH: Ty = Ty { angle: 0, length: 1, percent: 0 };
+    pub const NUMBER: Ty = Ty { angle: 0, length: 0, percent: 0, time: 0, frequency: 0, resolution: 0, flex: 0 };
+    pub const ANGLE: Ty = Ty { angle: 1, ..Ty::NUMBER };
+    pub const PERCENT: Ty = Ty { percent: 1, ..Ty::NUMBER };
+    pub const LENGTH: Ty = Ty { length: 1, ..Ty::NUMBER };
+    pub const TIME: Ty = Ty { time: 1, ..Ty::NUMBER };
+    pub const FREQUENCY: Ty = Ty { frequency: 1, ..Ty::NUMBER };
+    pub const RESOLUTION: Ty = Ty { resolution: 1, ..Ty::NUMBER };
+    pub const FLEX: Ty = Ty { flex: 1, ..Ty::NUMBER };
+    fn zip(self, o: Ty, f: impl Fn(i8, i8) -> i8) -> Ty {
+        Ty {
+            angle: f(self.angle, o.angle),
+            length: f(self.length, o.length),
+            percent: f(self.percent, o.percent),
+            time: f(self.time, o.time),
+            frequency: f(self.frequency, o.frequency),
+            resolution: f(self.resolution, o.resolution),
+            flex: f(self.flex, o.flex),
+        }
+    }
     fn mul(self, o: Ty) -> Ty {
-        Ty { angle: self.angle + o.angle, length: self.length + o.length, percent: self.percent + o.percent }
+        self.zip(o, |a, b| a.saturating_add(b))
     }
     fn inv(self) -> Ty {
-        Ty { angle: -self.angle, length: -self.length, percent: -self.percent }
+        self.zip(Ty::NUMBER, |a, _| -a)
+    }
+    /// A number, a percentage or a single dimension (what a property
+    /// value can be).
+    pub fn is_base(self) -> bool {
+        [Ty::NUMBER, Ty::PERCENT, Ty::LENGTH, Ty::ANGLE, Ty::TIME, Ty::FREQUENCY, Ty::RESOLUTION, Ty::FLEX].contains(&self)
     }
 }
 
@@ -45,9 +70,9 @@ pub enum Calc {
     Func(String, Vec<Calc>),
 }
 
-const MATH_FUNCTIONS: [&str; 22] = [
+const MATH_FUNCTIONS: [&str; 23] = [
     "calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow",
-    "sqrt", "hypot", "log", "exp", "-webkit-calc",
+    "sqrt", "hypot", "log", "exp", "-webkit-calc", "progress",
 ];
 
 pub fn is_math_function(name: &str) -> bool {
@@ -85,11 +110,64 @@ fn is_length_unit(unit: &str) -> bool {
         || matches!(unit, "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")
 }
 
+/// Times in seconds.
+fn time_s(v: f64, unit: &str) -> Option<f64> {
+    Some(match unit {
+        "s" => v,
+        "ms" => v / 1000.0,
+        _ => return None,
+    })
+}
+
+/// Frequencies in hertz.
+fn frequency_hz(v: f64, unit: &str) -> Option<f64> {
+    Some(match unit {
+        "hz" => v,
+        "khz" => v * 1000.0,
+        _ => return None,
+    })
+}
+
+/// Resolutions in dots per pixel.
+fn resolution_dppx(v: f64, unit: &str) -> Option<f64> {
+    Some(match unit {
+        "dppx" | "x" => v,
+        "dpi" => v / 96.0,
+        "dpcm" => v * 2.54 / 96.0,
+        _ => return None,
+    })
+}
+
+/// The value of an absolute dimension in its type's canonical unit.
+fn canonical_value(v: f64, unit: &str) -> Option<(f64, &'static str)> {
+    if let Some(d) = angle_deg(v, unit) {
+        Some((d, "deg"))
+    } else if let Some(p) = absolute_px(v, unit) {
+        Some((p, "px"))
+    } else if let Some(s) = time_s(v, unit) {
+        Some((s, "s"))
+    } else if let Some(h) = frequency_hz(v, unit) {
+        Some((h, "hz"))
+    } else if let Some(r) = resolution_dppx(v, unit) {
+        Some((r, "dppx"))
+    } else {
+        None
+    }
+}
+
 fn unit_ty(unit: &str) -> Option<Ty> {
     if angle_deg(1.0, unit).is_some() {
         Some(Ty::ANGLE)
     } else if is_length_unit(unit) {
         Some(Ty::LENGTH)
+    } else if time_s(1.0, unit).is_some() {
+        Some(Ty::TIME)
+    } else if frequency_hz(1.0, unit).is_some() {
+        Some(Ty::FREQUENCY)
+    } else if resolution_dppx(1.0, unit).is_some() {
+        Some(Ty::RESOLUTION)
+    } else if unit == "fr" {
+        Some(Ty::FLEX)
     } else {
         None
     }
@@ -101,6 +179,11 @@ pub fn parse(c: &[Token], keywords: &[&str]) -> Option<Calc> {
     let node = parse_value(c, keywords, true)?;
     node.ty()?;
     Some(node)
+}
+
+/// A math function as a tree, before any type check.
+pub fn parse_tree(c: &[Token]) -> Option<Calc> {
+    parse_value(c, &[], true)
 }
 
 /// A math function that is a `<length-percentage>`.
@@ -163,8 +246,9 @@ fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
                 "min" | "max" | "hypot" if !args.is_empty() => Calc::Func(name, all()?),
                 "clamp" if args.len() == 3 => {
                     let mut v = Vec::new();
-                    for a in &args {
-                        if matches!(components(a).as_slice(), [k] if crate::values::is_ident(k, "none")) {
+                    for (i, a) in args.iter().enumerate() {
+                        // (Only the bounds may be `none`.)
+                        if i != 1 && matches!(components(a).as_slice(), [k] if crate::values::is_ident(k, "none")) {
                             v.push(Calc::Key("none".into()));
                         } else {
                             v.push(parse_sum(a, keywords)?);
@@ -192,6 +276,20 @@ fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
                     Calc::Func(name.into(), v?)
                 }
                 "mod" | "rem" | "atan2" | "pow" if args.len() == 2 => Calc::Func(name, all()?),
+                "progress" if args.len() == 3 => {
+                    // `no-clamp` keeps the progress outside [0, 1].
+                    let first = args[0];
+                    let start = first.iter().position(|t| !matches!(t, Token::Whitespace)).unwrap_or(0);
+                    match first.get(start) {
+                        Some(Token::Ident(k)) if k.eq_ignore_ascii_case("no-clamp") => {
+                            let mut v = vec![parse_sum(&first[start + 1..], keywords)?];
+                            v.push(arg(1)?);
+                            v.push(arg(2)?);
+                            Calc::Func("progress-no-clamp".into(), v)
+                        }
+                        _ => Calc::Func(name, all()?),
+                    }
+                }
                 "log" if (1..=2).contains(&args.len()) => Calc::Func(name, all()?),
                 "abs" | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sqrt" | "exp" if args.len() == 1 => Calc::Func(name, all()?),
                 _ => return None,
@@ -337,7 +435,9 @@ impl Calc {
                 };
                 match name.as_str() {
                     "min" | "max" | "clamp" | "hypot" | "mod" | "rem" | "abs" => same(),
-                    n if n.starts_with("round") => same(),
+                    // (The step of `round()` may only be omitted for numbers.)
+                    n if n.starts_with("round") => same().filter(|t| args.len() == 2 || *t == Ty::NUMBER),
+                    "progress" | "progress-no-clamp" => same().map(|_| Ty::NUMBER),
                     "sign" => {
                         args[0].ty_with(pct)?;
                         Some(Ty::NUMBER)
@@ -383,7 +483,11 @@ impl Calc {
         Some(match self {
             Calc::Num(n) => *n,
             Calc::Pct(n) => *n,
-            Calc::Dim(n, u) => angle_deg(*n, u).or_else(|| absolute_px(*n, u)).or_else(|| length(*n, u))?,
+            Calc::Dim(n, u) => match canonical_value(*n, u) {
+                Some((v, _)) => v,
+                None if u == "fr" => *n,
+                None => length(*n, u)?,
+            },
             Calc::Key(k) => key(k)?,
             Calc::Sum(v) => v.iter().try_fold(0.0, |acc, c| Some(acc + c.eval(key, length)?))?,
             Calc::Prod(v) => v.iter().try_fold(1.0, |acc, c| Some(acc * c.eval(key, length)?))?,
@@ -441,36 +545,18 @@ impl Calc {
                             _ => v.ln(),
                         }
                     }
-                    "mod" | "rem" => {
-                        let (x, y) = (a(0)?, a(1)?);
-                        if y == 0.0 || x.is_infinite() {
-                            f64::NAN
-                        } else if name == "mod" {
-                            if y.is_infinite() {
-                                if x == 0.0 || x.signum() == y.signum() { x } else { f64::NAN }
-                            } else {
-                                x - y * (x / y).floor()
-                            }
-                        } else if y.is_infinite() {
-                            x
-                        } else {
-                            x % y
-                        }
+                    "mod" | "rem" => modulo(name == "mod", a(0)?, a(1)?),
+                    "progress" | "progress-no-clamp" => {
+                        let (v, from, to) = (a(0)?, a(1)?, a(2)?);
+                        let p = (v - from) / (to - from);
+                        // (A zero-length range gives 0 rather than NaN.)
+                        let p = if p.is_nan() { 0.0 } else { p };
+                        if name == "progress" { p.clamp(0.0, 1.0) } else { p }
                     }
                     n => {
                         let x = a(0)?;
                         let step = if args.len() == 2 { a(1)? } else { 1.0 };
-                        if step == 0.0 {
-                            return Some(f64::NAN);
-                        }
-                        let q = x / step;
-                        let r = match n {
-                            "round-up" => q.ceil(),
-                            "round-down" => q.floor(),
-                            "round-to-zero" => q.trunc(),
-                            _ => (q + 0.5).floor(),
-                        };
-                        r * step
+                        round(n, x, step)
                     }
                 }
             }
@@ -494,19 +580,14 @@ impl Calc {
         }
     }
 
-    /// Canonical unit for combining: angles become degrees, absolute
-    /// lengths px; other units are kept.
+    /// Canonical unit for combining: absolute dimensions take their type's
+    /// canonical unit (px, deg, s, hz, dppx); other units are kept.
     fn canonical(self) -> Calc {
         match self {
-            Calc::Dim(v, u) => {
-                if let Some(d) = angle_deg(v, &u).filter(|_| u != "deg") {
-                    Calc::Dim(d, "deg".into())
-                } else if let Some(p) = absolute_px(v, &u).filter(|_| u != "px") {
-                    Calc::Dim(p, "px".into())
-                } else {
-                    Calc::Dim(v, u)
-                }
-            }
+            Calc::Dim(v, u) => match canonical_value(v, &u) {
+                Some((c, cu)) if cu != u => Calc::Dim(c, cu.into()),
+                _ => Calc::Dim(v, u),
+            },
             c => c,
         }
     }
@@ -514,15 +595,25 @@ impl Calc {
     /// Simplify per CSS Values 4 §10.10 (numeric folding, sorting sums,
     /// numeric coefficients first in products).
     pub fn simplify(self) -> Calc {
+        self.simplify_in(true)
+    }
+
+    /// Simplify where percentages either compare as plain values
+    /// (`resolved_percentages`) or stand for a length whose base is not
+    /// known yet (functions of them do not fold).
+    pub fn simplify_in(self, resolved_percentages: bool) -> Calc {
+        let p = resolved_percentages;
         match self {
-            Calc::Neg(c) => match c.simplify() {
+            Calc::Neg(c) => match c.simplify_in(p) {
                 Calc::Num(n) => Calc::Num(-n),
                 Calc::Pct(n) => Calc::Pct(-n),
                 Calc::Dim(n, u) => Calc::Dim(-n, u),
                 Calc::Neg(inner) => *inner,
+                // (Negating a sum negates its terms.)
+                Calc::Sum(v) => Calc::Sum(v.into_iter().map(|c| Calc::Neg(Box::new(c))).collect()).simplify_in(p),
                 other => Calc::Neg(Box::new(other)),
             },
-            Calc::Inv(c) => match c.simplify() {
+            Calc::Inv(c) => match c.simplify_in(p) {
                 Calc::Num(n) => Calc::Num(1.0 / n),
                 Calc::Inv(inner) => *inner,
                 other => Calc::Inv(Box::new(other)),
@@ -530,7 +621,7 @@ impl Calc {
             Calc::Sum(v) => {
                 let mut flat = Vec::new();
                 for c in v {
-                    match c.simplify() {
+                    match c.simplify_in(p) {
                         Calc::Sum(inner) => flat.extend(inner),
                         c => flat.push(c.canonical()),
                     }
@@ -563,10 +654,37 @@ impl Calc {
             Calc::Prod(v) => {
                 let mut flat = Vec::new();
                 for c in v {
-                    match c.simplify() {
+                    match c.simplify_in(p) {
                         Calc::Prod(inner) => flat.extend(inner),
+                        Calc::Inv(inner) => match *inner {
+                            // 1 / (a * b) = (1 / a) * (1 / b)
+                            Calc::Prod(parts) => flat.extend(parts.into_iter().map(|part| Calc::Inv(Box::new(part)).simplify_in(p))),
+                            Calc::Dim(n, u) => flat.push(Calc::Inv(Box::new(Calc::Dim(n, u).canonical()))),
+                            other => flat.push(Calc::Inv(Box::new(other))),
+                        },
                         c => flat.push(c.canonical()),
                     }
+                }
+                // A dimension divided by one of the same unit is a number.
+                let mut i = 0;
+                while i < flat.len() {
+                    let unit = match &flat[i] {
+                        Calc::Dim(_, u) => Some(u.clone()),
+                        Calc::Pct(_) => Some("%".to_string()),
+                        _ => None,
+                    };
+                    let pair = unit.and_then(|u| flat.iter().position(|c| matches!(c, Calc::Inv(d) if d.numeric().is_some_and(|(_, du)| du == u))));
+                    if let Some(j) = pair {
+                        let (a, _) = flat[i].numeric().unwrap_or((1.0, ""));
+                        let b = match &flat[j] {
+                            Calc::Inv(d) => d.numeric().map_or(1.0, |x| x.0),
+                            _ => 1.0,
+                        };
+                        flat[i] = Calc::Num(a / b);
+                        flat.remove(j);
+                        continue;
+                    }
+                    i += 1;
                 }
                 let mut coef = 1.0;
                 let mut has_coef = false;
@@ -590,6 +708,14 @@ impl Calc {
                 if rest.is_empty() {
                     return Calc::Num(coef);
                 }
+                // A number times a sum of numeric values multiplies each term.
+                if rest.len() == 1 && has_coef {
+                    if let Calc::Sum(terms) = &rest[0] {
+                        if terms.iter().all(|t| t.numeric().is_some()) {
+                            return Calc::Sum(terms.iter().map(|t| t.with_value(t.numeric().map_or(0.0, |x| x.0) * coef)).collect()).simplify_in(p);
+                        }
+                    }
+                }
                 // A coefficient folds into the one numeric leaf with a unit,
                 // and numeric factors come first.
                 let mut out = Vec::new();
@@ -605,26 +731,92 @@ impl Calc {
                 if out.len() == 1 { out.pop().unwrap_or(Calc::Num(0.0)) } else { Calc::Prod(out) }
             }
             Calc::Func(name, args) => {
-                let args: Vec<Calc> = args.into_iter().map(|a| a.simplify().canonical()).collect();
-                let units: Vec<Option<(f64, String)>> = args.iter().map(|a| a.numeric().map(|(v, u)| (v, u.to_string()))).collect();
-                let resolvable = units.iter().all(|u| u.as_ref().is_some_and(|(_, u)| u.is_empty() || u == "%" || u == "deg" || u == "px"));
-                let same_unit = units.windows(2).all(|w| w[0].as_ref().map(|x| &x.1) == w[1].as_ref().map(|x| &x.1));
-                let node = Calc::Func(name.clone(), args.clone());
-                if resolvable && (same_unit || matches!(name.as_str(), "sign" | "sin" | "cos" | "tan" | "atan2")) {
-                    let no_key = |_: &str| None;
-                    let no_len = |_: f64, _: &str| None;
-                    if let Some(v) = node.eval(&no_key, &no_len) {
-                        let ty = node.ty();
-                        return match ty {
-                            Some(t) if t == Ty::NUMBER => Calc::Num(v),
-                            Some(t) if t == Ty::PERCENT => Calc::Pct(v),
-                            Some(t) if t == Ty::ANGLE => Calc::Dim(v, "deg".into()),
-                            Some(t) if t == Ty::LENGTH => Calc::Dim(v, "px".into()),
-                            _ => node,
-                        };
+                let mut args: Vec<Calc> = args.into_iter().map(|a| a.simplify_in(p).canonical()).collect();
+                let none = |c: &Calc| matches!(c, Calc::Key(k) if k == "none");
+                // A `clamp()` without a lower or upper bound is a `max()` or
+                // a `min()`.
+                let name = if name == "clamp" && args.len() == 3 && (none(&args[0]) || none(&args[2])) {
+                    let hi = args.pop().filter(|c| !none(c));
+                    let lo = Some(args.remove(0)).filter(|c| !none(c));
+                    let v = args.pop().unwrap_or(Calc::Num(0.0));
+                    match (lo, hi) {
+                        (None, None) => return v,
+                        (Some(lo), None) => {
+                            args = vec![lo, v];
+                            "max".to_string()
+                        }
+                        (None, Some(hi)) => {
+                            args = vec![v, hi];
+                            "min".to_string()
+                        }
+                        (Some(lo), Some(hi)) => {
+                            args = vec![lo, v, hi];
+                            name
+                        }
                     }
+                } else {
+                    name
+                };
+                if matches!(name.as_str(), "min" | "max") {
+                    // Partially simplify: compare the numeric arguments of
+                    // each unit among themselves.
+                    let max = name == "max";
+                    let mut out: Vec<Calc> = Vec::new();
+                    for c in args {
+                        if let Some((n, u)) = c.numeric().filter(|(_, u)| p || *u != "%") {
+                            if let Some(e) = out.iter_mut().find(|e| e.numeric().is_some_and(|(_, eu)| eu == u)) {
+                                let (m, _) = e.numeric().unwrap_or((0.0, ""));
+                                let v = if n.is_nan() || m.is_nan() { f64::NAN } else if max { m.max(n) } else { m.min(n) };
+                                *e = e.with_value(v);
+                                continue;
+                            }
+                        }
+                        out.push(c);
+                    }
+                    if out.len() == 1 {
+                        return out.pop().unwrap_or(Calc::Num(0.0));
+                    }
+                    args = out;
                 }
-                node
+                let units: Vec<Option<String>> = args.iter().map(|a| a.numeric().map(|(_, u)| u.to_string())).collect();
+                let all_numeric = units.iter().all(Option::is_some);
+                let absolute = |u: &str| matches!(u, "" | "deg" | "px" | "s" | "hz" | "dppx");
+                let same_unit = all_numeric && units.windows(2).all(|w| w[0] == w[1]);
+                let node = Calc::Func(name.clone(), args);
+                if !all_numeric {
+                    return node;
+                }
+                let unit_of = |u: &str| -> Calc {
+                    match u {
+                        "" => Calc::Num(0.0),
+                        "%" => Calc::Pct(0.0),
+                        u => Calc::Dim(0.0, u.into()),
+                    }
+                };
+                // (Percentages resolve like absolute values when all the
+                // arguments are percentages.)
+                let all_absolute = units.iter().all(|u| u.as_deref().is_some_and(absolute)) || (p && units.iter().all(|u| u.as_deref() == Some("%")));
+                // Functions whose result has the unit of their arguments.
+                let keeps_unit = matches!(name.as_str(), "min" | "max" | "clamp" | "hypot" | "abs" | "mod" | "rem") || name.starts_with("round");
+                // Functions of one same unit fold without resolving it; others
+                // need absolute units.
+                let same_unit = same_unit && (p || units.first().cloned().flatten().as_deref() != Some("%"));
+                if !(all_absolute || (same_unit && (keeps_unit || matches!(name.as_str(), "atan2" | "progress" | "progress-no-clamp")))) {
+                    return node;
+                }
+                let value = if all_absolute {
+                    node.eval(&|_| None, &|_, _| None)
+                } else {
+                    let Calc::Func(_, args) = &node else { return node };
+                    Calc::Func(name.clone(), args.iter().map(|a| Calc::Num(a.numeric().map_or(0.0, |x| x.0))).collect()).eval(&|_| None, &|_, _| None)
+                };
+                let Some(v) = value else { return node };
+                let unit = units.first().cloned().flatten().unwrap_or_default();
+                match name.as_str() {
+                    "asin" | "acos" | "atan" | "atan2" => Calc::Dim(v, "deg".into()),
+                    _ if keeps_unit => unit_of(&unit).with_value(v),
+                    _ => Calc::Num(v),
+                }
             }
             c => c,
         }
@@ -638,10 +830,39 @@ impl Calc {
         }
     }
 
+    /// Serialize a simplified tree written as the math function `outer`:
+    /// a `calc()` keeps wrapping a remaining function other than a
+    /// comparison one.
+    pub fn to_css_as(&self, outer: &str) -> String {
+        match self {
+            Calc::Func(name, _) if outer.eq_ignore_ascii_case("calc") && !matches!(name.as_str(), "min" | "max" | "clamp") => {
+                format!("calc({})", self.node_css(true))
+            }
+            _ => self.to_css(),
+        }
+    }
+
+    /// Whether a percentage appears anywhere in the tree.
+    pub fn has_percentage(&self) -> bool {
+        match self {
+            Calc::Pct(_) => true,
+            Calc::Sum(v) | Calc::Prod(v) | Calc::Func(_, v) => v.iter().any(Calc::has_percentage),
+            Calc::Neg(c) | Calc::Inv(c) => c.has_percentage(),
+            _ => false,
+        }
+    }
+
     fn node_css(&self, top: bool) -> String {
+        // Infinite and NaN dimensions serialize as a product with 1 unit.
+        let special = |n: f64, unit: &str| -> String {
+            let s = format!("{} * 1{unit}", fmt_number(n));
+            if top { s } else { format!("({s})") }
+        };
         match self {
             Calc::Num(n) => fmt_number(*n),
+            Calc::Pct(n) if !n.is_finite() => special(*n, "%"),
             Calc::Pct(n) => format!("{}%", fmt_number(*n)),
+            Calc::Dim(n, u) if !n.is_finite() => special(*n, u),
             Calc::Dim(n, u) => format!("{}{u}", fmt_number(*n)),
             Calc::Key(k) => k.clone(),
             Calc::Sum(v) => {
@@ -697,11 +918,62 @@ impl Calc {
                     "round-up" => format!("round(up, {})", args.join(", ")),
                     "round-down" => format!("round(down, {})", args.join(", ")),
                     "round-to-zero" => format!("round(to-zero, {})", args.join(", ")),
+                    "progress-no-clamp" => format!("progress(no-clamp {})", args.join(", ")),
                     n => format!("{n}({})", args.join(", ")),
                 }
             }
         }
     }
+}
+
+/// `mod()` (`floor`) and `rem()` with the special cases of CSS Values 4
+/// §10.4.
+fn modulo(floor: bool, x: f64, y: f64) -> f64 {
+    if y == 0.0 || x.is_infinite() || x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if y.is_infinite() {
+        if !floor || x == 0.0 || x.is_sign_negative() == y.is_sign_negative() { x } else { f64::NAN }
+    } else if floor {
+        let r = x - y * (x / y).floor();
+        // The result takes the sign of the divisor (zero included).
+        if r == 0.0 { 0.0_f64.copysign(y) } else { r }
+    } else {
+        let r = x % y;
+        if r == 0.0 { 0.0_f64.copysign(x) } else { r }
+    }
+}
+
+/// `round()` with a strategy name (`round`, `round-up`, ...) and its
+/// infinite and zero cases (CSS Values 4 §10.4.1).
+fn round(strategy: &str, x: f64, step: f64) -> f64 {
+    if step == 0.0 || x.is_nan() || step.is_nan() || (x.is_infinite() && step.is_infinite()) {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return x;
+    }
+    if step.is_infinite() {
+        return match strategy {
+            "round-up" if x > 0.0 => f64::INFINITY,
+            "round-down" if x < 0.0 => f64::NEG_INFINITY,
+            _ => 0.0_f64.copysign(x),
+        };
+    }
+    let step = step.abs();
+    let q = x / step;
+    let r = match strategy {
+        "round-up" => q.ceil(),
+        "round-down" => q.floor(),
+        "round-to-zero" => q.trunc(),
+        // Halfway values round up (towards +infinity).
+        _ => {
+            let lo = q.floor();
+            if q - lo >= 0.5 { lo + 1.0 } else { lo }
+        }
+    };
+    // Keep the sign of zero results.
+    let v = r * step;
+    if v == 0.0 { 0.0_f64.copysign(x) } else { v }
 }
 
 /// A number as CSS serializes it: up to six decimals, no exponent.
