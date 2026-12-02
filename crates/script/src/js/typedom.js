@@ -9,6 +9,7 @@
 (function () {
   'use strict';
   const g = globalThis;
+  const N = g.__rhNative;
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
@@ -545,7 +546,8 @@
     if (sums.some((s) => !s)) return null;
     try {
       switch (f.name) {
-        case 'calc': case '-webkit-calc': return sums.length === 1 ? sums[0] : null;
+        // (A calc() is a sum, even of one value.)
+        case 'calc': case '-webkit-calc': return sums.length === 1 ? (sums[0] instanceof CSSUnitValue ? new CSSMathSum(sums[0]) : sums[0]) : null;
         case 'min': return new CSSMathMin(...sums);
         case 'max': return new CSSMathMax(...sums);
         case 'clamp': return sums.length === 3 ? new CSSMathClamp(...sums) : null;
@@ -1063,10 +1065,14 @@
       }
       let text = String(v);
       if (v instanceof CSSUnparsedValue) return text;
-      if (!g.CSS.supports(property, text)) {
+      if (v instanceof CSSKeywordValue) {
+        if (WIDE.has(text.toLowerCase()) || g.CSS.supports(property, text)) return text;
+        throw new TypeError(`'${text}' is not a valid value for '${property}'`);
+      }
+      if (!N.cssomTypedValid(property, text)) {
         // Out-of-range numeric values are wrapped in calc().
         const wrapped = v instanceof CSSUnitValue ? `calc(${text})` : null;
-        if (wrapped && g.CSS.supports(property, wrapped)) text = wrapped;
+        if (wrapped && N.cssomTypedValid(property, wrapped)) text = wrapped;
         else throw new TypeError(`'${text}' is not a valid value for '${property}'`);
       }
       return text;
@@ -1136,7 +1142,9 @@
         const el = this;
         const map = new StylePropertyMapReadOnly(INTERNAL);
         map[S] = {
-          read: (p) => g.getComputedStyle(el).getPropertyValue(p),
+          // (Properties without a computed serialization fall back to the
+          // declared value.)
+          read: (p) => g.getComputedStyle(el).getPropertyValue(p) || el.style.getPropertyValue(p),
           names: () => {
             const cs = g.getComputedStyle(el);
             const names = [];
