@@ -19,6 +19,7 @@ mod vars;
 mod color_spaces;
 pub mod color_calc;
 pub mod specified_math;
+pub mod registered;
 pub mod color_model;
 pub mod color_profile;
 

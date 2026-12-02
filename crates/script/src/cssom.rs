@@ -518,6 +518,59 @@ pub(crate) fn cssom_function_declarations(realm: &mut Realm, _: Value, args: &[V
     Ok(realm.new_array_value(out))
 }
 
+/// A CSS string literal.
+fn css_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\{:x} ", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `cssomPropertyRule(prelude, block)`: an `@property` rule as
+/// `[name, syntax, inherits, initialValue | null, cssText]`, or null when
+/// its name or descriptors are invalid.
+pub(crate) fn cssom_property_rule(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let prelude = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 0)?);
+    let [Token::Ident(name)] = rabbithole_css::function::trim(&prelude) else { return Ok(Value::Null) };
+    if !name.starts_with("--") || name.len() < 3 {
+        return Ok(Value::Null);
+    }
+    let decls = parse_declaration_list(&arg_str(realm, args, 1)?);
+    if rabbithole_style::registered::from_descriptors(&decls).is_none() {
+        return Ok(Value::Null);
+    }
+    let find = |n: &str| decls.iter().rev().find(|d| d.name == n).map(|d| rabbithole_css::function::trim(&d.value).to_vec());
+    let syntax = match find("syntax").as_deref() {
+        Some([Token::String(s)]) => s.clone(),
+        _ => return Ok(Value::Null),
+    };
+    let inherits = matches!(find("inherits").as_deref(), Some([Token::Ident(k)]) if k.eq_ignore_ascii_case("true"));
+    let initial = find("initial-value").map(|v| tokens_to_css(&v));
+    let mut text = String::from("@property ");
+    push_escaped_ident(&mut text, name);
+    text.push_str(&format!(" {{ syntax: {}; inherits: {inherits};", css_string(&syntax)));
+    if let Some(v) = &initial {
+        text.push_str(&format!(" initial-value: {v};"));
+    }
+    text.push_str(" }");
+    Ok(realm.new_array_value(vec![
+        Value::str(name),
+        Value::str(&syntax),
+        Value::Bool(inherits),
+        initial.as_deref().map_or(Value::Null, Value::str),
+        Value::str(&text),
+    ]))
+}
+
 pub(crate) fn cssom_try_name(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let tokens = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 0)?);
     Ok(rabbithole_css::position_try::name(&tokens).map_or(Value::Null,Value::str))
@@ -1709,6 +1762,71 @@ fn css_supports(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     Ok(Value::Bool(matches))
 }
 
+/// `CSS.registerProperty({name, syntax, inherits, initialValue})`: the
+/// registration becomes an `@property` rule of the document's script
+/// registrations (which take precedence over the style sheets' rules).
+fn css_register_property(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let def = arg(args, 0);
+    if !def.is_object() {
+        return Err(realm.throw_type_error("Failed to execute 'registerProperty' on 'CSS': parameter 1 is not of type 'PropertyDefinition'."));
+    }
+    let name = realm.get_str(def.clone(), "name")?;
+    if name.is_undefined() {
+        return Err(realm.throw_type_error("Failed to execute 'registerProperty' on 'CSS': required member name is undefined."));
+    }
+    let name = realm.to_rust_string(name)?;
+    let syntax = realm.get_str(def.clone(), "syntax")?;
+    let syntax = if syntax.is_undefined() { "*".to_string() } else { realm.to_rust_string(syntax)? };
+    let inherits = realm.get_str(def.clone(), "inherits")?;
+    if inherits.is_undefined() {
+        return Err(realm.throw_type_error("Failed to execute 'registerProperty' on 'CSS': required member inherits is undefined."));
+    }
+    let inherits = realm.to_boolean(&inherits);
+    let initial = realm.get_str(def, "initialValue")?;
+    let initial = if initial.is_undefined() { None } else { Some(realm.to_rust_string(initial)?) };
+    if !name.starts_with("--") || name.len() < 3 {
+        return Err(crate::misc::dom_exception(realm, "SyntaxError", "The name provided is not a valid custom property name."));
+    }
+    let Some(parsed) = rabbithole_css::function::Syntax::parse_string(&syntax) else {
+        return Err(crate::misc::dom_exception(realm, "SyntaxError", "The syntax provided is not a valid custom property syntax."));
+    };
+    let initial_tokens = initial.as_deref().map(rabbithole_css::Tokenizer::tokenize);
+    let valid = match &initial_tokens {
+        Some(t) => rabbithole_style::registered::initial_value(&parsed, t).is_some(),
+        None => parsed.is_universal(),
+    };
+    if !valid {
+        return Err(crate::misc::dom_exception(realm, "SyntaxError", "The initial value provided does not parse for the given syntax."));
+    }
+    let mut rule = String::from("@property ");
+    push_escaped_ident(&mut rule, &name);
+    rule.push_str(" { syntax: \"");
+    rule.push_str(&syntax.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " "));
+    rule.push_str(&format!("\"; inherits: {inherits};"));
+    if let Some(v) = &initial {
+        rule.push_str(" initial-value: ");
+        rule.push_str(v);
+        rule.push(';');
+    }
+    rule.push_str(" }");
+    let head = format!("{} {{", rule.split(" {").next().unwrap_or_default());
+    let added = crate::host::with_doc(0, |doc| {
+        let key = rabbithole_dom::Document::SCRIPT_PROPERTIES;
+        let mut list = doc.adopted_styles.get(&key).cloned().unwrap_or_default();
+        if list.iter().any(|r| r.starts_with(&head)) {
+            return false;
+        }
+        list.push(rule);
+        doc.adopted_styles.insert(key, list);
+        true
+    });
+    if !added {
+        return Err(crate::misc::dom_exception(realm, "InvalidModificationError", "The name provided has already been registered."));
+    }
+    crate::host::mark_dirty();
+    Ok(Value::Undefined)
+}
+
 /// Append a custom property name, escaping what an identifier cannot hold.
 fn push_escaped_ident(out: &mut String, name: &str) {
     for c in name.chars() {
@@ -1764,6 +1882,7 @@ pub(crate) fn install(realm: &mut Realm) {
     let css = realm.new_object();
     realm.define_method(css, "supports", 1, css_supports);
     realm.define_method(css, "escape", 1, css_escape);
+    realm.define_method(css, "registerProperty", 1, css_register_property);
     realm.define_global("CSS", Value::Object(css));
     define_class(realm, "CSSStyleSheet", None, css_style_sheet_ctor);
     define_class(realm, "StyleSheet", None, illegal_ctor);

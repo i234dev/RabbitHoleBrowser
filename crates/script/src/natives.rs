@@ -820,6 +820,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setFactory", 2, set_factory);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
     realm.define_method(o, "cssomTryName", 1, crate::cssom::cssom_try_name);
+    realm.define_method(o, "cssomPropertyRule", 2, crate::cssom::cssom_property_rule);
     realm.define_method(o, "cssomTryDescriptors", 0, crate::cssom::cssom_try_descriptors);
     realm.define_method(o, "cssomSerializeSelector", 3, crate::cssom::cssom_serialize_selector);
     realm.define_method(o, "cssomKeyframeSelector", 1, crate::cssom::cssom_keyframe_selector);

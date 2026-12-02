@@ -540,10 +540,10 @@
   class CSSFontFeatureValuesRule extends CSSRule { get fontFamily() { return this[S].condition; } }
   tag(CSSFontFeatureValuesRule, 'CSSFontFeatureValuesRule');
   class CSSPropertyRule extends CSSRule {
-    get name() { return this[S].condition; }
-    get syntax() { return unq(this[S].style.getPropertyValue('syntax')); }
-    get inherits() { return this[S].style.getPropertyValue('inherits').trim() === 'true'; }
-    get initialValue() { const v = this[S].style.getPropertyValue('initial-value'); return v === '' ? null : v; }
+    get name() { return this[S].info[0]; }
+    get syntax() { return this[S].info[1]; }
+    get inherits() { return this[S].info[2]; }
+    get initialValue() { return this[S].info[3]; }
   }
   tag(CSSPropertyRule, 'CSSPropertyRule');
   const unq = (s) => String(s).trim().replace(/^["']|["']$/g, '');
@@ -670,11 +670,16 @@
           r[S].text = () => `@page ${r[S].selector ? r[S].selector + ' ' : ''}{ ${r[S].style.cssText} }`;
           break;
         }
-        case 'property':
-          r = newRule(CSSPropertyRule, 0, { condition: rest });
+        case 'property': {
+          // [name, syntax, inherits, initial value or null, cssText]; null
+          // for an invalid rule (dropped).
+          const info = N.cssomPropertyRule(rest, block);
+          if (!info) return null;
+          r = newRule(CSSPropertyRule, 0, { condition: info[0], info });
           r[S].style = makeDecl(r, block);
-          r[S].text = () => `@property ${r[S].condition} { ${r[S].style.cssText} }`;
+          r[S].text = () => info[4];
           break;
+        }
         case 'counter-style':
           r = newRule(CSSCounterStyleRule, TYPES.COUNTER_STYLE_RULE, { condition: rest });
           r[S].style = makeDecl(r, block);

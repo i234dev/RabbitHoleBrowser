@@ -180,6 +180,38 @@ impl Signature {
 }
 
 impl Syntax {
+    /// The `syntax` of a registered custom property (the text of its
+    /// string: `*`, or `|`-separated components).
+    pub fn parse_string(text: &str) -> Option<Self> {
+        let tokens = crate::Tokenizer::tokenize(text);
+        let tokens = trim(&tokens);
+        if tokens == [Token::Delim('*')] {
+            return Some(Self::default());
+        }
+        // A multiplier follows its component directly, and a type name is
+        // written without inner spaces.
+        for (i, t) in tokens.iter().enumerate() {
+            if matches!(t, Token::Delim('+' | '#')) && matches!(tokens.get(i.wrapping_sub(1)), Some(Token::Whitespace) | None) {
+                return None;
+            }
+            if matches!(t, Token::Delim('<')) && matches!(tokens.get(i + 1), Some(Token::Whitespace)) {
+                return None;
+            }
+            if matches!(t, Token::Delim('>')) && matches!(tokens.get(i.wrapping_sub(1)), Some(Token::Whitespace)) {
+                return None;
+            }
+        }
+        if tokens.is_empty() || tokens.iter().any(|t| !matches!(t, Token::Whitespace | Token::Ident(_) | Token::Delim('<' | '>' | '|' | '+' | '#'))) {
+            return None;
+        }
+        Self::parse_terms(tokens, true)
+    }
+
+    /// The components: (type or keyword name, typed, multiplier).
+    pub fn components(&self) -> impl Iterator<Item = (&str, bool, Option<char>)> {
+        self.0.iter().map(|c| (c.name.as_str(), c.typed, c.repeat))
+    }
+
     fn parse(tokens: &[Token]) -> Option<Self> {
         let grouped = matches!(tokens.first(), Some(Token::Function(name)) if name.eq_ignore_ascii_case("type"));
         let tokens = if grouped {
@@ -192,13 +224,17 @@ impl Syntax {
         if grouped && tokens == [Token::Delim('*')] {
             return Some(Self::default());
         }
+        Self::parse_terms(tokens, grouped)
+    }
+
+    fn parse_terms(tokens: &[Token], grouped: bool) -> Option<Self> {
         let terms = split_on(tokens, &Token::Delim('|'));
         if !grouped && terms.len() > 1 { return None; }
         let parsed = terms.into_iter().map(|term| {
             let tokens: Vec<_> = term.iter().filter(|t| **t != Token::Whitespace).collect();
             let (name, typed, tail) = match tokens.as_slice() {
                 [Token::Delim('<'), Token::Ident(name), Token::Delim('>'), tail @ ..] if TYPES.contains(&name.as_str()) => (name, true, tail),
-                [Token::Ident(name), tail @ ..] if wide_keyword(term).is_none() => (name, false, tail),
+                [Token::Ident(name), tail @ ..] if wide_keyword(&[Token::Ident(name.clone())]).is_none() && !name.eq_ignore_ascii_case("default") => (name, false, tail),
                 _ => return None,
             };
             let repeat = match tail {

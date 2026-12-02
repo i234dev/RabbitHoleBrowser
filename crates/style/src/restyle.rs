@@ -2031,6 +2031,7 @@ impl StyleEngine {
             let (style, vars) = if recompute {
                 recomputed += 1;
                 let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+                crate::registered::activate(&self.index.registrations);
                 let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: Some(&bloom), style_source: Some(&so_far) };
                 let out: ElementOut = compute_element(doc, node, &parent, &pvars, root_fs, &cx, &mut decls, Some(&mut share), &mut candidates, &mut matched, Some(&mut self.vars_memo[node]));
                 self.inherit_dep[node] = out.inherit_dep;
@@ -2209,6 +2210,7 @@ impl StyleEngine {
         };
         let matcher = SelectorMatcher::new(doc, opts.state);
         let so_far = tree.map(|t| crate::cascade::StyledSoFar { styles: &t.styles, vars: &self.vars });
+        crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx {
             scopes: &self.index,
             env: &self.env,
@@ -2280,6 +2282,7 @@ impl StyleEngine {
     pub fn author_white_space(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId) -> bool {
         let matcher = SelectorMatcher::new(doc, opts.state);
         let styles = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&styles) };
         crate::cascade::editing_origin::author_white_space(doc, node, &cx)
     }
@@ -2300,6 +2303,7 @@ impl StyleEngine {
         out.any = true;
         let matcher = SelectorMatcher::new(doc, opts.state);
         let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
         let empty_vars: Rc<Vars> = Vars::empty();
         let initial = Rc::new(ComputedStyle::initial());

@@ -341,6 +341,8 @@ pub(crate) struct ScopeIndex {
     groups: HashMap<Vec<u64>, usize>,
     has_functions: bool,
     pub(crate) has_size_query_functions: bool,
+    /// Registered custom properties of the document-level `@property` rules.
+    pub(crate) registrations: crate::registered::Registry,
 }
 
 impl ScopeIndex {
@@ -374,7 +376,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_sheet(&ua_rules, true, None, &layers, 0);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -946,6 +948,86 @@ pub(crate) struct VarsMemo {
 /// previous restyle the previous map is returned as is, so neither a copy
 /// of the map nor a deep comparison with the old one is needed.
 fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
+    custom_properties_registered(local, parent_vars, memo, functions, pseudo).0
+}
+
+/// The custom properties of an element with the registered ones
+/// (`@property`) validated against their syntax, inherited or not, and
+/// defaulted to their initial values. Also returns the registered
+/// properties the element declares, whose values still need computing
+/// against its own units ([`compute_registered`]).
+fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
+    let vars = custom_properties_unregistered(local, parent_vars, memo, functions, pseudo);
+    let registry = crate::registered::active();
+    if registry.is_empty() {
+        return (vars, Vec::new());
+    }
+    let mut layer: Option<Vars> = None;
+    let mut pending = Vec::new();
+    for (name, reg) in registry.iter() {
+        let current = vars.get(name);
+        let parent = parent_vars.get(name);
+        let fallback = |inherit: bool| -> Option<Rc<[Token]>> {
+            match parent.filter(|_| inherit) {
+                Some(p) => Some(Rc::from(p)),
+                None => reg.initial.clone(),
+            }
+        };
+        let target = if local.iter().any(|m| m.decl.name == *name) {
+            let raw = current.unwrap_or(&[]);
+            match wide_keyword(rabbithole_css::function::trim(raw)) {
+                Some(Wide::Inherit) => fallback(true),
+                Some(Wide::Initial) => fallback(false),
+                Some(Wide::Unset) => fallback(reg.inherits),
+                None => match substitute_vars(raw, &vars, 0) {
+                    Some(v) if crate::registered::matches(&reg.syntax, &v) => {
+                        pending.push(name.clone());
+                        Some(Rc::from(rabbithole_css::function::trim(&v)))
+                    }
+                    // Invalid at computed-value time: unset.
+                    _ => fallback(reg.inherits),
+                },
+            }
+        } else if reg.inherits {
+            match current {
+                Some(_) => continue,
+                None => reg.initial.clone(),
+            }
+        } else {
+            reg.initial.clone()
+        };
+        if current == target.as_deref() {
+            continue;
+        }
+        let layer = layer.get_or_insert_with(|| Vars::child_of(&vars));
+        match target {
+            Some(v) => layer.insert(name, v),
+            None => layer.remove(name),
+        }
+    }
+    (layer.map_or(vars, Rc::new), pending)
+}
+
+/// Compute the registered properties an element declares (`pending`)
+/// against its own units.
+fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
+    let registry = crate::registered::active();
+    let (ch, ex, ic) = crate::values::font_units(style);
+    let ctx = LengthContext { font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
+    crate::values::set_calc_context(ctx);
+    let mut out = Vars::child_of(&vars);
+    for name in pending {
+        let (Some(reg), Some(value)) = (registry.get(name), vars.get(name)) else { continue };
+        if let Some(computed) = crate::registered::compute(&reg.syntax, value, &ctx) {
+            if computed[..] != *value {
+                out.insert(name, Rc::from(computed));
+            }
+        }
+    }
+    Rc::new(out)
+}
+
+fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
     let mut own = local.iter().filter(|m| m.decl.name.starts_with("--")).peekable();
     if own.peek().is_none() {
         return parent_vars.clone();
@@ -1126,9 +1208,14 @@ fn cascade_matched(
     }
 
     // Custom properties.
-    let vars = custom_properties(&local, parent_vars, memo, functions, false);
+    let (vars, pending) = custom_properties_registered(&local, parent_vars, memo, functions, false);
 
     let style = Rc::new(apply_declarations(doc, node, &local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
+    let vars = if pending.is_empty() {
+        vars
+    } else {
+        compute_registered(vars, &pending, &style, if is_root { style.font_size } else { root_font_size }, env)
+    };
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
     let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
@@ -5104,6 +5191,41 @@ mod tests {
         let p = doc.find_element("p").unwrap();
         assert_eq!(narrow.get(p).unwrap().color, Color::rgb(255, 0, 0));
         assert_eq!(wide.get(p).unwrap().color, Color::rgb(0, 0, 255));
+    }
+
+    /// Inline `if()` evaluates its style queries (with boolean logic and
+    /// ranges) against the element's custom properties.
+    #[test]
+    fn inline_if_conditions() {
+        let (doc, t) = styled(
+            "<div><p>x</p></div>",
+            "p { --x: 3; --y: 12px; width: if(style(--x: 3): 10px; else: 20px); height: if(style((--x: 4) or (not (--z))): 5px; else: 6px); \
+             margin-left: if(style(--y > 1em): 7px; else: 8px); margin-right: if(style(--x: 4): 1px) }",
+        );
+        let p = style_of(&doc, &t, "p");
+        assert_eq!(p.width, Length::Px(10.0));
+        assert_eq!(p.height, Length::Px(5.0));
+        assert_eq!(p.margin.left, Length::Px(8.0));
+        assert_eq!(p.margin.right, Length::Px(0.0));
+    }
+
+    /// Registered custom properties: syntax checks (invalid values are
+    /// unset), initial values, inheritance and computed lengths.
+    #[test]
+    fn registered_custom_properties() {
+        let (doc, t) = styled(
+            "<div><p>x</p></div>",
+            "@property --len { syntax: '<length>'; inherits: false; initial-value: 3px } \
+             @property --n { syntax: '<number>'; inherits: true; initial-value: 1 } \
+             @property --bad { syntax: '<length>'; inherits: false } \
+             div { --len: 2em; --n: foo; font-size: 10px; width: var(--len) } p { width: var(--len); height: calc(var(--n) * 10px); --bad: 4px; margin-left: var(--bad) }",
+        );
+        let div = style_of(&doc, &t, "div");
+        assert_eq!(div.width, Length::Px(20.0));
+        let p = style_of(&doc, &t, "p");
+        assert_eq!(p.width, Length::Px(3.0));
+        assert_eq!(p.height, Length::Px(10.0));
+        assert_eq!(p.margin.left, Length::Px(4.0));
     }
 
     #[test]
