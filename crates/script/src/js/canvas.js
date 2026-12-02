@@ -40,6 +40,10 @@
       if (h.length !== 6 && h.length !== 8) return null;
       return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
     }
+    // The common legacy form `rgb(r, g, b)` / `rgba(r, g, b, a)` with
+    // integer channels and a plain decimal alpha, parsed here (charts set
+    // many distinct ones); everything else goes to the CSS parser.
+    if (s.charCodeAt(0) === 114) { const f = legacyRgb(s); if (f) return f; }
     // Every other CSS color (functions, named, Color 4/5), gamut mapped.
     const r = N.canvasColor(s, !!noContext);
     if (!r) return null;
@@ -51,6 +55,34 @@
       Object.defineProperty(c, 'css', { value: `color(srgb ${num(r[5])} ${num(r[6])} ${num(r[7])}${c[3] < 1 ? ' / ' + num(c[3]) : ''})` });
     }
     return c;
+  }
+  // `rgb(` / `rgba(` with comma-separated unsigned integers and an optional
+  // unsigned decimal alpha (no exponents, signs or percentages), else null.
+  function legacyRgb(s) {
+    const open = s.startsWith('rgba(') ? 5 : s.startsWith('rgb(') ? 4 : 0;
+    if (!open || s.charCodeAt(s.length - 1) !== 41) return null;
+    const out = [0, 0, 0, 1];
+    let k = 0, i = open;
+    const end = s.length - 1;
+    while (true) {
+      while (i < end && s.charCodeAt(i) === 32) i++;
+      const start = i;
+      let v = 0, digits = 0, dot = false, fracDigits = 0;
+      for (; i < end; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 48 && c <= 57) { if (dot) fracDigits++; else v = v * 10 + (c - 48); digits++; }
+        else if (c === 46 && !dot && k === 3) dot = true;
+        else break;
+      }
+      if (!digits || (dot && !fracDigits)) return null;
+      out[k] = k < 3 ? Math.min(255, v) : Math.min(1, dot ? parseFloat(s.slice(start, i)) : v);
+      k++;
+      while (i < end && s.charCodeAt(i) === 32) i++;
+      if (i === end) break;
+      if (s.charCodeAt(i) !== 44 || k === 4) return null;
+      i++;
+    }
+    return k === 3 || k === 4 ? out : null;
   }
   // Parsed colors by source text: [serialization, rgba] or null. Pages
   // set the same few colors over and over.
@@ -107,7 +139,7 @@
       offset = +offset;
       if (!Number.isFinite(offset)) throw new TypeError("Failed to execute 'addColorStop' on 'CanvasGradient': The provided double value is non-finite.");
       if (!(offset >= 0 && offset <= 1)) throw domError(`Failed to execute 'addColorStop' on 'CanvasGradient': The provided value (${offset}) is outside the range (0.0, 1.0).`, 'IndexSizeError');
-      const c = parseColor(color, this[S].noContext);
+      const e = parseColorCached(color, this[S].noContext), c = e && e[1];
       if (!c) throw domError(`Failed to execute 'addColorStop' on 'CanvasGradient': The value provided ('${color}') could not be parsed as a color.`, 'SyntaxError');
       const stops = this[S].stops;
       let i = stops.length;
@@ -145,7 +177,8 @@
   const IDENT = [1, 0, 0, 1, 0, 0];
   function newPathState(map) { return { ops: [], map: map || null, last: null, start: null }; }
   function mapPt(st, x, y) { const m = st.map ? st.map() : IDENT; return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
-  const ok = (...v) => v.every(Number.isFinite);
+  // (No rest array or callback per call.)
+  function ok() { for (let i = 0; i < arguments.length; i++) if (!Number.isFinite(arguments[i])) return false; return true; }
   // Fixed-arity forms for the hot operations (no rest array per call).
   const fin = Number.isFinite;
   const ok2 = (a, b) => fin(a) && fin(b);
@@ -680,8 +713,8 @@
       markDirty(sf);
     }
     createLinearGradient(x0, y0, x1, y1) { if (!ok(x0, y0, x1, y1)) throw new TypeError("Failed to execute 'createLinearGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1, stops: [], noContext: !this[S].el }); return gr; }
-    createRadialGradient(x0, y0, r0, x1, y1, r1) { if (![x0, y0, r0, x1, y1, r1].every((v) => Number.isFinite(+v))) throw new TypeError("Failed to execute 'createRadialGradient': The provided double value is non-finite."); if (r0 < 0 || r1 < 0) throw domError(`The ${r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError'); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'radial', x0: +x0, y0: +y0, r0: +r0, x1: +x1, y1: +y1, r1: +r1, stops: [], noContext: !this[S].el }); return gr; }
-    createConicGradient(angle, x, y) { if (![angle, x, y].every((v) => Number.isFinite(+v))) throw new TypeError("Failed to execute 'createConicGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'conic', angle: +angle, x0: +x, y0: +y, stops: [], noContext: !this[S].el }); return gr; }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) { if (!ok6(+x0, +y0, +r0, +x1, +y1, +r1)) throw new TypeError("Failed to execute 'createRadialGradient': The provided double value is non-finite."); if (r0 < 0 || r1 < 0) throw domError(`The ${r0 < 0 ? 'r0' : 'r1'} provided is less than 0.`, 'IndexSizeError'); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'radial', x0: +x0, y0: +y0, r0: +r0, x1: +x1, y1: +y1, r1: +r1, stops: [], noContext: !this[S].el }); return gr; }
+    createConicGradient(angle, x, y) { if (!(fin(+angle) && fin(+x) && fin(+y))) throw new TypeError("Failed to execute 'createConicGradient': The provided double value is non-finite."); const gr = Object.create(CanvasGradient.prototype); hidden(gr, S, { type: 'conic', angle: +angle, x0: +x, y0: +y, stops: [], noContext: !this[S].el }); return gr; }
     createPattern(image, repetition) {
       // A canvas with no pixels cannot be a pattern source.
       if ((isA(image, HTMLCanvasElement) || image instanceof OffscreenCanvas) && (!image.width || !image.height)) throw domError("Failed to execute 'createPattern': The image argument is a canvas element with a width or height of 0.", 'InvalidStateError');
@@ -784,15 +817,13 @@
     const st = ctx[S].state;
     st.inheritedRtl = false;
     if (st.direction !== 'inherit' || !ctx[S].el) return;
-    try {
-      for (let e = ctx[S].canvas; e; e = e.parentElement) {
-        const d = e.getAttribute('dir');
-        if (d !== null) { st.inheritedRtl = d.trim().toLowerCase() === 'rtl'; return; }
-      }
-    } catch (e) {}
+    st.inheritedRtl = N.canvasInheritedRtl(ctx[S].canvas);
   }
+  // (Built once: a literal in the function makes a new RegExp per call.)
+  const TEXT_SPACE = /[\t\n\f\r]/, TEXT_SPACE_ALL = /[\t\n\f\r]/g;
   function drawText(ctx, text, x, y, maxWidth, stroke) {
-    text = String(text).replace(/[\t\n\f\r]/g, ' ');
+    text = String(text);
+    if (TEXT_SPACE.test(text)) text = text.replace(TEXT_SPACE_ALL, ' ');
     if (!ok(x, y)) return;
     // A maxWidth of zero, a negative one or NaN draws nothing.
     if (maxWidth !== undefined && !(+maxWidth > 0)) return;
@@ -858,8 +889,15 @@
     Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
       get() { return this[S].state[k]; },
       set(v) {
-        const st = this[S].state;
-        if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
+        const c = this[S], st = c.state;
+        // Fast path: a cached color string in an sRGB canvas (no
+        // `currentcolor`, which depends on the element's style).
+        if (typeof v === 'string') {
+          if ((v.length < 12 || !isCurrentColor(v)) && !(c.surface && c.surface.colorSpace && c.surface.colorSpace !== 'srgb')) {
+            const e = colorCache.get(c.el ? v : '\u0001' + v);
+            if (e !== undefined) { if (e) { st[k] = e[0]; st[slot] = e[1]; } return; }
+          }
+        } else if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
           st[k] = v;
           // An origin-unclean pattern taints the canvas.
           if (v instanceof CanvasPattern && v[S].originClean === false) surf(this).originClean = false;

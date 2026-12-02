@@ -4,6 +4,19 @@
 // collections), tables, media elements, templates, DOMStringMap, misc.
 (function () {
   'use strict';
+  // A canonical array index string ("0", "17"; not "01"): a char loop,
+  // not a regular expression (proxy traps run on every property access).
+  const isIndexKey = (k) => {
+    if (typeof k !== 'string' || k.length === 0 || k.length > 10 || (k.length > 1 && k.charCodeAt(0) === 48)) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
+  // Only ASCII digits (leading zeros allowed).
+  const isDigits = (k) => {
+    if (typeof k !== 'string' || k.length === 0) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -985,7 +998,7 @@
     own('keys', () => read().keys());
     own('values', () => read().values());
     own(Symbol.iterator, () => read()[Symbol.iterator]());
-    const index = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1;
+    const index = (k) => isIndexKey(k) ? +k : -1;
     return new Proxy(target, {
       get(t, k, r) { const i = index(k); return i >= 0 ? read()[i] : Reflect.get(t, k, r); },
       has(t, k) { const i = index(k); return i >= 0 ? i < read().length : Reflect.has(t, k); },
@@ -1003,7 +1016,7 @@
     own('item', (i) => read()[i >>> 0] ?? null);
     own('namedItem', (name) => { name = String(name); return name === '' ? null : read().find((e) => e.id === name || (e.namespaceURI === 'http://www.w3.org/1999/xhtml' && e.getAttribute('name') === name)) || null; });
     own(Symbol.iterator, () => read()[Symbol.iterator]());
-    const index = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1;
+    const index = (k) => isIndexKey(k) ? +k : -1;
     return new Proxy(target, {
       get(t, k, r) { const i = index(k); return i >= 0 ? read()[i] : Reflect.get(t, k, r); },
       has(t, k) { const i = index(k); return i >= 0 ? i < read().length : Reflect.has(t, k); },
@@ -1152,7 +1165,7 @@
   const cueList = (arr) => {
     const l = Object.create(TextTrackCueList.prototype);
     hidden(l, S, arr);
-    const index = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1;
+    const index = (k) => isIndexKey(k) ? +k : -1;
     return new Proxy(l, {
       get(t, k) { const i = index(k); return i >= 0 ? arr[i] : Reflect.get(t, k, t); },
       set(t, k, v) { if (index(k) >= 0) return false; return Reflect.set(t, k, v); },

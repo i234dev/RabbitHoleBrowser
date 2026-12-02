@@ -1114,6 +1114,24 @@ fn serialize_family(name: &str) -> String {
 /// `canvasSerializeFont(font, basePx)`: the serialized computed font of a
 /// valid canvas font shorthand (style, small-caps, weight, width, size in
 /// px and families; no line-height), or null when invalid.
+/// `canvasInheritedRtl(canvas)`: whether the nearest `dir` attribute on
+/// the element or an ancestor says `rtl` (one native call per text
+/// operation instead of a script walk over the ancestors).
+fn canvas_inherited_rtl(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    let rtl = with_doc(n.doc, |doc| {
+        let mut cur = Some(n.node);
+        while let Some(node) = cur {
+            if let Some(d) = doc.attr(node, "dir") {
+                return d.trim_matches(|c: char| c.is_ascii_whitespace()).eq_ignore_ascii_case("rtl");
+            }
+            cur = doc.parent(node);
+        }
+        false
+    });
+    Ok(Value::Bool(rtl))
+}
+
 fn canvas_serialize_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     use rabbithole_style::cascade::FontFamilyName;
     let font = arg_str(realm, args, 0)?;
@@ -1347,6 +1365,7 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasDrawImage", 9, canvas_draw_image);
     realm.define_method(o, "canvasValidFont", 1, canvas_valid_font);
     realm.define_method(o, "canvasMeasureText", 2, canvas_measure);
+    realm.define_method(o, "canvasInheritedRtl", 1, canvas_inherited_rtl);
     realm.define_method(o, "canvasSerializeFont", 2, canvas_serialize_font);
     realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 9, canvas_fill_text);

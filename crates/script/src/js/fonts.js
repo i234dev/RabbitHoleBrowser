@@ -6,6 +6,19 @@
 // for the style engine.
 (function () {
   'use strict';
+  // A canonical array index string ("0", "17"; not "01"): a char loop,
+  // not a regular expression (proxy traps run on every property access).
+  const isIndexKey = (k) => {
+    if (typeof k !== 'string' || k.length === 0 || k.length > 10 || (k.length > 1 && k.charCodeAt(0) === 48)) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
+  // Only ASCII digits (leading zeros allowed).
+  const isDigits = (k) => {
+    if (typeof k !== 'string' || k.length === 0) return false;
+    for (let i = 0; i < k.length; i++) { const c = k.charCodeAt(i); if (c < 48 || c > 57) return false; }
+    return true;
+  };
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -218,7 +231,7 @@
     const st = face[S];
     if (!st.binary || st.registered || !N.canvasAddFont) return;
     st.registered = true;
-    const w = /^\d+$/.test(st.weight) ? +st.weight : st.weight === 'bold' ? 700 : 400;
+    const w = isDigits(st.weight) ? +st.weight : st.weight === 'bold' ? 700 : 400;
     N.canvasAddFont(st.family.replace(/^['"]|['"]$/g, ''), w, st.style === 'italic' || st.style === 'oblique', st.binary);
   }
   // Script-added faces as @font-face rules for the style engine.
