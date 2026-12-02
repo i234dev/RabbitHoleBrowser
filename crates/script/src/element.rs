@@ -105,6 +105,9 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), value);
+    if value.is_some() && matches!(name.as_ref(), "src" | "href" | "xlink:href") {
+        crate::node::script_reference_changed(realm, n, &name);
+    }
     crate::media::note_attribute(n, &name);
     if let Some(ty) = name.strip_prefix("on") {
         // A new content attribute value replaces the compiled (or
