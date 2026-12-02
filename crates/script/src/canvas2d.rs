@@ -1008,13 +1008,20 @@ impl ImageSrc {
 
 /// Parse a CSS `font` shorthand: (size px, family, weight, italic).
 fn parse_font(font: &str) -> Option<rabbithole_style::cascade::ResolvedFontShorthand> {
-    // Match the existing Canvas base: em/% use 16px, rem uses 16px and
-    // viewport units have no viewport here. Element-relative font resolution
-    // is a separate feature; do not borrow another document's unit TLS.
-    let parent = rabbithole_style::ComputedStyle::initial();
+    parse_font_with_base(font, 16.0)
+}
+
+/// Parse a CSS font shorthand for canvas with relative sizes (em, %)
+/// resolved against `base` px (the canvas element's font size, else the
+/// default 10px).
+fn parse_font_with_base(font: &str, base: f32) -> Option<rabbithole_style::cascade::ResolvedFontShorthand> {
+    // Viewport units have no viewport here. Do not borrow another
+    // document's unit TLS.
+    let mut parent = rabbithole_style::ComputedStyle::initial();
+    parent.font_size = base;
     let context = rabbithole_style::values::LengthContext {
-        font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0,
-        ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2,
+        font_size: base, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0,
+        ch: 0.5, ex: 0.5, ic: 1.0, lh: base * 1.2,
     };
     let tokens = rabbithole_css::Tokenizer::tokenize(font);
     rabbithole_style::cascade::resolve_font_shorthand(&tokens, &parent, &context)
@@ -1048,13 +1055,86 @@ fn canvas_valid_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
     Ok(Value::Bool(parse_font(&font).is_some()))
 }
 
+/// CSS serialization of a family name: an identifier sequence when it
+/// can be one, else a string.
+fn serialize_family(name: &str) -> String {
+    let ident = |w: &str| {
+        let mut chars = w.chars();
+        let first_ok = match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' || !c.is_ascii() => true,
+            Some('-') => w.chars().nth(1).is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '-' || !c.is_ascii()),
+            _ => false,
+        };
+        first_ok && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
+    };
+    let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "emoji", "math", "fangsong", "inherit", "initial", "unset", "default"];
+    let words: Vec<&str> = name.split(' ').collect();
+    if !name.is_empty() && words.iter().all(|w| ident(w)) && !generic.iter().any(|g| g.eq_ignore_ascii_case(name)) {
+        return name.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\{:x} ", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `canvasSerializeFont(font, basePx)`: the serialized computed font of a
+/// valid canvas font shorthand (style, small-caps, weight, width, size in
+/// px and families; no line-height), or null when invalid.
+fn canvas_serialize_font(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    use rabbithole_style::cascade::FontFamilyName;
+    let font = arg_str(realm, args, 0)?;
+    let base = match arg(args, 1).v() {
+        V::Undefined => 10.0,
+        _ => realm.to_number(arg(args, 1))? as f32,
+    };
+    let base = if base.is_finite() && base > 0.0 { base } else { 10.0 };
+    let Some(f) = parse_font_with_base(font.trim(), base) else { return Ok(Value::Null) };
+    let mut parts: Vec<String> = Vec::new();
+    if f.italic {
+        parts.push("italic".into());
+    }
+    if f.small_caps {
+        parts.push("small-caps".into());
+    }
+    if f.weight != 400 {
+        parts.push(f.weight.to_string());
+    }
+    if let Some(stretch) = f.stretch.filter(|s| *s != 100) {
+        let kw = match stretch {
+            50 => "ultra-condensed", 62 => "extra-condensed", 75 => "condensed", 87 => "semi-condensed",
+            112 => "semi-expanded", 125 => "expanded", 150 => "extra-expanded", 200 => "ultra-expanded",
+            _ => "",
+        };
+        if !kw.is_empty() {
+            parts.push(kw.into());
+        }
+    }
+    parts.push(format!("{}px", rabbithole_js::value::number_to_string(f.size as f64)));
+    let families: Vec<String> = f.families.iter().map(|fam| match fam {
+        FontFamilyName::Named(n) => serialize_family(n),
+        FontFamilyName::Generic(g) => g.to_ascii_lowercase(),
+    }).collect();
+    Ok(Value::str(&format!("{} {}", parts.join(" "), families.join(", "))))
+}
+
 /// `canvasMeasureText(text, font)` → { width, ascent, descent, fontAscent, fontDescent }.
 fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let font = arg_str(realm, args, 1)?;
+    let (letter, word) = (num(realm, args, 2).unwrap_or(0.0) as f32, num(realm, args, 3).unwrap_or(0.0) as f32);
     let fc = fonts();
     let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
-    let glyphs = fc.shape(fid, size, &text, 0.0);
+    let glyphs = spaced_glyphs(&fc, fid, size, &text, letter, word);
     let width = glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
     let lm = fc.metrics(fid, size);
     let (mut asc, mut desc) = (0.0f32, 0.0f32);
@@ -1064,6 +1144,25 @@ fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
         desc = desc.max(b.height as f32 - b.top as f32);
     }
     Ok(object_from(realm, vec![("width", Value::Number(width as f64)), ("ascent", Value::Number(asc as f64)), ("descent", Value::Number(desc as f64)), ("fontAscent", Value::Number(lm.ascent as f64)), ("fontDescent", Value::Number(lm.descent as f64))]))
+}
+
+/// Shape `text` with CSS letter-spacing (after every character) and
+/// word-spacing (after every space), in px at `size`.
+fn spaced_glyphs(fc: &FontContext, fid: rabbithole_gfx::FontId, size: f32, text: &str, letter: f32, word: f32) -> Vec<rabbithole_gfx::ShapedGlyph> {
+    let letter = if letter.is_finite() { letter } else { 0.0 };
+    let word = if word.is_finite() { word } else { 0.0 };
+    let mut glyphs = fc.shape(fid, size, text, letter);
+    if word != 0.0 {
+        let mut extra = 0.0;
+        for g in glyphs.iter_mut() {
+            g.x += extra;
+            if text[g.byte_index..].starts_with(' ') {
+                g.advance += word;
+                extra += word;
+            }
+        }
+    }
+    glyphs
 }
 
 /// `canvasFillText(id, text, x, y, font, paint, matrix, params, strokeWidth)`
@@ -1079,7 +1178,8 @@ fn canvas_fill_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
     let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt().max(0.01);
     let dev_size = (size as f64 * scale) as f32;
-    let glyphs = fc.shape(fid, dev_size, &text, 0.0);
+    let (letter, word) = (num(realm, args, 9).unwrap_or(0.0) * scale, num(realm, args, 10).unwrap_or(0.0) * scale);
+    let glyphs = spaced_glyphs(&fc, fid, dev_size, &text, letter as f32, word as f32);
     with_surface(realm, &arg(args, 0), |realm, s| {
         let p = read_params(realm, &arg(args, 7))?;
         let (ox, oy) = apply(&m, x, y);
@@ -1209,6 +1309,7 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasDrawImage", 9, canvas_draw_image);
     realm.define_method(o, "canvasValidFont", 1, canvas_valid_font);
     realm.define_method(o, "canvasMeasureText", 2, canvas_measure);
+    realm.define_method(o, "canvasSerializeFont", 2, canvas_serialize_font);
     realm.define_method(o, "canvasAddFont", 4, canvas_add_font);
     realm.define_method(o, "canvasFillText", 9, canvas_fill_text);
     realm.define_method(o, "canvasPresent", 2, canvas_present);

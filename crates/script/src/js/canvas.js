@@ -657,7 +657,9 @@
     fillText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, false); }
     strokeText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, true); }
     measureText(text) {
-      const r = N.canvasMeasureText(String(text), this[S].state.font);
+      const sp = spacingPx(this[S].state);
+      resolveDirection(this);
+      const r = N.canvasMeasureText(String(text), this[S].state.font, sp[0], sp[1]);
       const tm = Object.create(TextMetrics.prototype);
       const align = alignOffset(this[S].state, r.width);
       const base = baselineOffset(this[S].state.textBaseline, r);
@@ -679,7 +681,7 @@
   }
   // Horizontal offset of the text start from x for textAlign.
   function alignOffset(st, width) {
-    const rtl = st.direction === 'rtl';
+    const rtl = st.direction === 'rtl' || (st.direction === 'inherit' && st.inheritedRtl === true);
     switch (st.textAlign) {
       case 'center': return width / 2;
       case 'right': return width;
@@ -698,11 +700,58 @@
       default: return 0;
     }
   }
+  // letterSpacing / wordSpacing: a CSS <length> serialized in lower case;
+  // in px, font-relative units against the current font size.
+  const SPACING = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|ex|rex|ch|rch|ic|ric|cap|rcap|lh|rlh|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax)\s*$/i;
+  function parseSpacing(v) {
+    const m = SPACING.exec(String(v));
+    if (!m || !Number.isFinite(+m[1])) return null;
+    return String(+m[1]) + m[2].toLowerCase();
+  }
+  function spacingPx(st) {
+    const size = parseFloat(/(\d*\.?\d+(?:e[+-]?\d+)?)px/.exec(st.font)?.[1] || '10');
+    const px = (v) => {
+      const m = SPACING.exec(v);
+      if (!m) return 0;
+      const n = +m[1];
+      switch (m[2].toLowerCase()) {
+        case 'px': return n;
+        case 'em': case 'lh': case 'ic': return n * size;
+        case 'rem': case 'rlh': case 'ric': return n * 10;
+        case 'ex': case 'ch': case 'cap': return n * size / 2;
+        case 'rex': case 'rch': case 'rcap': return n * 5;
+        case 'cm': return n * 96 / 2.54;
+        case 'mm': return n * 96 / 25.4;
+        case 'q': return n * 96 / 101.6;
+        case 'in': return n * 96;
+        case 'pt': return n * 96 / 72;
+        case 'pc': return n * 16;
+        default: return 0;
+      }
+    };
+    return [px(st.letterSpacing), px(st.wordSpacing)];
+  }
+  // direction "inherit": the canvas element's directionality (from the
+  // nearest dir attribute; a cheap walk, unlike a style computation per
+  // text call).
+  function resolveDirection(ctx) {
+    const st = ctx[S].state;
+    st.inheritedRtl = false;
+    if (st.direction !== 'inherit' || !ctx[S].el) return;
+    try {
+      const d = ctx[S].canvas.closest('[dir]');
+      st.inheritedRtl = !!d && d.getAttribute('dir').trim().toLowerCase() === 'rtl';
+    } catch (e) {}
+  }
   function drawText(ctx, text, x, y, maxWidth, stroke) {
     text = String(text).replace(/[\t\n\f\r]/g, ' ');
     if (!ok(x, y)) return;
+    // A maxWidth of zero, a negative one or NaN draws nothing.
+    if (maxWidth !== undefined && !(+maxWidth > 0)) return;
     const st = ctx[S].state, sf = surf(ctx);
-    const r = N.canvasMeasureText(text, st.font);
+    resolveDirection(ctx);
+    const sp = spacingPx(st);
+    const r = N.canvasMeasureText(text, st.font, sp[0], sp[1]);
     let m = st.m;
     if (maxWidth !== undefined && r.width > maxWidth && maxWidth > 0) {
       // Condense horizontally to fit.
@@ -711,7 +760,7 @@
     }
     const tx = x - alignOffset(st, r.width), ty = y + baselineOffset(st.textBaseline, r);
     const paint = stroke ? paintOf(st.strokeStyle, st.stroke) : paintOf(st.fillStyle, st.fill);
-    N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0);
+    N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1]);
     markDirty(sf);
   }
   const STYLE_PROPS = ['globalAlpha', 'globalCompositeOperation', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset', 'font', 'textAlign', 'textBaseline', 'direction', 'letterSpacing', 'wordSpacing', 'fontKerning', 'fontStretch', 'fontVariantCaps', 'textRendering', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'filter', 'imageSmoothingEnabled', 'imageSmoothingQuality', 'lang'];
@@ -728,7 +777,17 @@
         if (k === 'lineDashOffset' || k === 'shadowOffsetX' || k === 'shadowOffsetY') { v = +v; if (isFinite(v)) st[k] = v; return; }
         if (k === 'imageSmoothingEnabled') { st[k] = !!v; return; }
         if (k === 'shadowColor') { const e = contextColor(this, v); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
-        if (k === 'font') { v = String(v).trim(); if (N.canvasValidFont(v)) st[k] = v; return; }
+        if (k === 'letterSpacing' || k === 'wordSpacing') { const p = parseSpacing(v); if (p !== null) st[k] = p; return; }
+        if (k === 'font') {
+          // Stored as the serialized computed font: relative sizes resolve
+          // against the canvas element's font size, else 10px.
+          let base = 10;
+          const c = this[S].canvas;
+          if (this[S].el && c.isConnected && g.getComputedStyle) { try { const fs = parseFloat(g.getComputedStyle(c).fontSize); if (fs > 0) base = fs; } catch (e) {} }
+          const ser = N.canvasSerializeFont(String(v), base);
+          if (ser !== null) st[k] = ser;
+          return;
+        }
         st[k] = String(v);
       },
       configurable: true, enumerable: true,
