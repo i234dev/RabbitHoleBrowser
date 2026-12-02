@@ -331,15 +331,20 @@ impl<'a> Builder<'a> {
             }
         }
         // 3. page CSS
+        let mut from_page: Vec<&str> = Vec::new();
         for prop in PRESENTATION_ATTRS {
             if let Some(v) = (self.style_of)(n, prop) {
                 spec.apply(prop, &v);
+                from_page.push(prop);
             }
         }
-        // 4. inline style attribute
+        // 4. inline style attribute (which the page's values, animated
+        // ones included, already account for)
         if let Some(style) = self.attr(n, "style") {
             for d in rabbithole_css::parse_declaration_list(style) {
-                spec.apply(&d.name, &tokens_to_string(&d.value));
+                if !from_page.contains(&d.name.as_str()) {
+                    spec.apply(&d.name, &tokens_to_string(&d.value));
+                }
             }
         }
         for (k, v) in important {

@@ -48,7 +48,7 @@ pub struct Specified {
     pub color: Option<Color>,
     pub opacity: Option<f32>,
     pub font_size: Option<Length>,
-    pub font_family: Option<Family>,
+    pub font_family: Option<FontFamily>,
     pub font_weight: Option<u16>,
     pub font_italic: Option<bool>,
     pub text_anchor: Option<TextAnchor>,
@@ -88,7 +88,7 @@ pub struct Props {
     pub stroke_dashoffset: f32,
     pub color: Color,
     pub font_size: f32,
-    pub font_family: Family,
+    pub font_family: FontFamily,
     pub font_weight: u16,
     pub font_italic: bool,
     pub text_anchor: TextAnchor,
@@ -114,7 +114,7 @@ impl Default for Props {
             stroke_dashoffset: 0.0,
             color: Color::BLACK,
             font_size: 16.0,
-            font_family: Family::Sans,
+            font_family: FontFamily::default(),
             font_weight: 400,
             font_italic: false,
             text_anchor: TextAnchor::Start,
@@ -174,8 +174,8 @@ impl Props {
             }
             .max(0.0);
         }
-        if let Some(v) = spec.font_family {
-            p.font_family = v;
+        if let Some(v) = &spec.font_family {
+            p.font_family = v.clone();
         }
         if let Some(v) = spec.font_weight {
             p.font_weight = v;
@@ -252,7 +252,35 @@ fn parse_opacity(s: &str) -> Option<f32> {
     parse_number(s).map(|v| v.clamp(0.0, 1.0))
 }
 
-fn parse_font_family(s: &str) -> Family {
+/// A `font-family` list and the bundled generic family it falls back to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFamily {
+    pub names: std::sync::Arc<[String]>,
+    pub generic: Family,
+}
+
+impl Default for FontFamily {
+    fn default() -> Self {
+        FontFamily { names: std::sync::Arc::from(Vec::new()), generic: Family::Sans }
+    }
+}
+
+impl FontFamily {
+    pub fn select(&self, fonts: &rabbithole_gfx::FontContext, weight: u16, italic: bool) -> rabbithole_gfx::FontId {
+        if self.names.is_empty() {
+            fonts.select(self.generic, weight, italic)
+        } else {
+            fonts.select_family(&self.names, self.generic, weight, italic)
+        }
+    }
+}
+
+fn parse_font_family(s: &str) -> FontFamily {
+    let names: Vec<String> = s.split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
+    FontFamily { names: std::sync::Arc::from(names), generic: generic_family(s) }
+}
+
+fn generic_family(s: &str) -> Family {
     for fam in s.split(',') {
         let f = fam.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
         if f.is_empty() {
