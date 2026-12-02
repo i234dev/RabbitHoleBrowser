@@ -1317,17 +1317,15 @@ fn physical_property(prop: &str, mode: rabbithole_style::WritingMode, rtl: bool)
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
     // Border shorthands: their sides' width, style and color, when the
     // sides agree.
-    if let Some(sides) = border_sides(prop) {
-        let mut first: Option<Vec<String>> = None;
-        for side in sides {
-            let parts: Vec<String> = side.iter().map(|l| computed_value(n, l)).collect::<Option<_>>()?;
-            match &first {
-                None => first = Some(parts),
-                Some(f) if *f == parts => {}
-                Some(_) => return Some(String::new()),
+    // Flow-relative border shorthands: their sides (in the element's
+    // writing mode) when they agree.
+    if prop.starts_with("border-block") || prop.starts_with("border-inline") {
+        if let Some(sides) = border_sides(prop) {
+            let parts: Option<Vec<Vec<String>>> = sides.iter().map(|side| side.iter().map(|l| computed_value(n, l)).collect()).collect();
+            if let Some(parts) = parts {
+                return Some(if parts.windows(2).all(|w| w[0] == w[1]) { parts[0].join(" ") } else { String::new() });
             }
         }
-        return first.map(|p| p.join(" "));
     }
     // Flow-relative box shorthands combine their longhands.
     if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline")) {
@@ -1529,6 +1527,12 @@ fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbi
 /// A computed value from the style (and the border box `r` and the
 /// containing block `cb`, for values that depend on layout).
 fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, cb: rabbithole_gfx::Rect) -> String {
+    // Border shorthands: their sides' width, style and color, when the
+    // sides agree.
+    if let Some(sides) = border_sides(prop) {
+        let parts: Vec<Vec<String>> = sides.iter().map(|side| side.iter().map(|l| computed_from_style(s, l, r, cb)).collect()).collect();
+        return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
+    }
     if let Some(value) = alignment::computed(s, prop) { return value; }
     match prop {
         "grid-template-columns" => grid::computed(&s.grid_template_columns),
