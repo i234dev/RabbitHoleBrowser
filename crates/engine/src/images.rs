@@ -35,60 +35,125 @@ pub struct SrcCandidate {
 /// Parse a `srcset` attribute (HTML "parse a srcset attribute": URLs may
 /// contain commas; descriptors end at a comma outside parentheses).
 pub fn parse_srcset(input: &str) -> Vec<SrcCandidate> {
-    let s = input.as_bytes();
+    let chars: Vec<char> = input.chars().collect();
+    let ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r');
     let mut i = 0;
     let mut out = Vec::new();
-    while i < s.len() {
-        while i < s.len() && (s[i].is_ascii_whitespace() || s[i] == b',') {
+    loop {
+        // Splitting loop: skip whitespace and commas, then the URL.
+        while i < chars.len() && (ws(chars[i]) || chars[i] == ',') {
             i += 1;
         }
-        if i >= s.len() {
-            break;
+        if i >= chars.len() {
+            return out;
         }
         let start = i;
-        while i < s.len() && !s[i].is_ascii_whitespace() {
+        while i < chars.len() && !ws(chars[i]) {
             i += 1;
         }
-        let mut url = &input[start..i];
-        let mut descriptors = String::new();
+        let mut url: String = chars[start..i].iter().collect();
+        let mut descriptors: Vec<String> = Vec::new();
         if url.ends_with(',') {
-            url = url.trim_end_matches(',');
+            url = url.trim_end_matches(',').to_string();
         } else {
-            let mut depth = 0;
-            while i < s.len() {
-                let c = s[i];
-                if c == b'(' {
-                    depth += 1;
-                } else if c == b')' {
-                    depth -= 1;
-                } else if c == b',' && depth <= 0 {
-                    i += 1;
-                    break;
+            // Descriptor tokenizer.
+            while i < chars.len() && ws(chars[i]) {
+                i += 1;
+            }
+            #[derive(PartialEq)]
+            enum St { In, Parens, After }
+            let mut state = St::In;
+            let mut current = String::new();
+            loop {
+                let c = chars.get(i).copied();
+                match state {
+                    St::In => match c {
+                        Some(c) if ws(c) => {
+                            if !current.is_empty() {
+                                descriptors.push(std::mem::take(&mut current));
+                                state = St::After;
+                            }
+                        }
+                        Some(',') => {
+                            i += 1;
+                            if !current.is_empty() {
+                                descriptors.push(std::mem::take(&mut current));
+                            }
+                            break;
+                        }
+                        Some('(') => {
+                            current.push('(');
+                            state = St::Parens;
+                        }
+                        None => {
+                            if !current.is_empty() {
+                                descriptors.push(std::mem::take(&mut current));
+                            }
+                            break;
+                        }
+                        Some(c) => current.push(c),
+                    },
+                    St::Parens => match c {
+                        Some(')') => {
+                            current.push(')');
+                            state = St::In;
+                        }
+                        None => {
+                            descriptors.push(std::mem::take(&mut current));
+                            break;
+                        }
+                        Some(c) => current.push(c),
+                    },
+                    St::After => match c {
+                        Some(c) if ws(c) => {}
+                        None => break,
+                        Some(_) => {
+                            state = St::In;
+                            continue;
+                        }
+                    },
                 }
-                descriptors.push(c as char);
                 i += 1;
             }
         }
         if url.is_empty() {
             continue;
         }
-        let mut cand = SrcCandidate { url: url.to_string(), width: None, density: None };
-        let mut bad = false;
-        for d in descriptors.split_ascii_whitespace() {
-            let (num, unit) = d.split_at(d.len() - 1);
-            let v: Option<f32> = num.parse().ok();
-            match (unit, v) {
-                ("w" | "W", Some(v)) if v > 0.0 && cand.width.is_none() && cand.density.is_none() => cand.width = Some(v),
-                ("x" | "X", Some(v)) if v > 0.0 && cand.width.is_none() && cand.density.is_none() => cand.density = Some(v),
-                ("h" | "H", Some(_)) => {}
-                _ => bad = true,
+        // Descriptor parser.
+        let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+        let (mut width, mut density, mut height): (Option<f32>, Option<f32>, Option<f32>) = (None, None, None);
+        let mut error = false;
+        for d in &descriptors {
+            let Some(last) = d.chars().last() else { error = true; break };
+            let value = &d[..d.len() - last.len_utf8()];
+            match last {
+                'w' if width.is_none() && density.is_none() && digits(value) => match value.parse::<f32>() {
+                    Ok(v) if v > 0.0 && v.is_finite() => width = Some(v),
+                    _ => error = true,
+                },
+                'x' if width.is_none() && density.is_none() && height.is_none() && rabbithole_dom::input_value::is_valid_float(value) => {
+                    match rabbithole_dom::input_value::parse_float(value) {
+                        Some(v) if v >= 0.0 => density = Some(v as f32),
+                        _ => error = true,
+                    }
+                }
+                'h' if height.is_none() && density.is_none() && digits(value) => match value.parse::<f32>() {
+                    Ok(v) if v > 0.0 && v.is_finite() => height = Some(v),
+                    _ => error = true,
+                },
+                _ => error = true,
+            }
+            if error {
+                break;
             }
         }
-        if !bad {
-            out.push(cand);
+        if height.is_some() && width.is_none() {
+            error = true;
+        }
+        if !error {
+            out.push(SrcCandidate { url, width, density });
         }
     }
-    out
 }
 
 /// Evaluate a media query list with device-pixel-ratio support
