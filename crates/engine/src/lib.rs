@@ -292,10 +292,21 @@ impl Loader {
         self.element_referrer_policies.get(&url.to_string()).copied().or(self.referrer_policy).unwrap_or_default()
     }
 
+    /// Bind to `page` for loading its frames' documents: the initiator
+    /// and referrer policy only (no element attributes to collect; each
+    /// new document binds its own).
+    pub(crate) fn bound_to_frames_of(&self, page: &Page) -> Loader {
+        let initiator = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).unwrap_or_else(|| page.location_url());
+        Loader { initiator: Some(initiator), referrer_policy: Some(page.referrer_policy), element_referrer_policies: Arc::default(), ..self.clone() }
+    }
+
     /// Bind to `page` for its subresource requests.
     pub(crate) fn bound_to(&self, page: &Page) -> Loader {
+        // An iframe srcdoc document's requests come from its creator: its
+        // fallback base URL stands for the parent document.
+        let initiator = page.srcdoc.as_ref().map(|s| s.fallback_base.clone()).unwrap_or_else(|| page.location_url());
         Loader {
-            initiator: Some(page.location_url()),
+            initiator: Some(initiator),
             referrer_policy: Some(page.referrer_policy),
             element_referrer_policies: Arc::new(element_referrer_policies(&page.doc, &page.base_url)),
             ..self.clone()
