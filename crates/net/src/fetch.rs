@@ -1689,6 +1689,12 @@ impl Fetcher {
     /// The same URL listed several times (a font shared by several
     /// `@font-face` rules, an image used twice…) is fetched once.
     pub fn fetch_many_for(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>) -> Vec<Result<Response, FetchError>> {
+        self.fetch_many_with_policy(urls, parallelism, dest, initiator, &|_| ReferrerPolicy::default())
+    }
+
+    /// [`Fetcher::fetch_many_for`] with the referrer policy of each URL's
+    /// request (the document's, or its element's `referrerpolicy`).
+    pub fn fetch_many_with_policy(&self, urls: &[Url], parallelism: usize, dest: Destination, initiator: Option<&Url>, policy: &dyn Fn(&Url) -> ReferrerPolicy) -> Vec<Result<Response, FetchError>> {
         let mut unique: Vec<&Url> = Vec::with_capacity(urls.len());
         let mut index: Vec<usize> = Vec::with_capacity(urls.len());
         let mut seen: HashMap<String, usize> = HashMap::new();
@@ -1702,7 +1708,7 @@ impl Fetcher {
         let reqs: Vec<Request> = unique
             .iter()
             .map(|u| {
-                let mut r = Request::get((*u).clone()).with_dest(dest);
+                let mut r = Request::get((*u).clone()).with_dest(dest).with_referrer_policy(policy(u));
                 r.referer = initiator.cloned();
                 r
             })

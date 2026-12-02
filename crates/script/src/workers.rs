@@ -432,7 +432,7 @@ impl ScriptHost {
             let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
             let request = Request::get(start.url.clone())
                 .with_dest(destination)
-                .with_referer(env.document_url())
+                .with_referer(crate::window::referrer_source(env.document_url()))
                 .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
             match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
                 Ok(Some((reply, cancellation))) => {

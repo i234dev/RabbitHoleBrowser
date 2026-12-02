@@ -125,7 +125,7 @@ impl ResourceLoads {
 
 impl Engine {
     fn resource_loader(&self, page: &Page) -> Loader {
-        Loader { initiator: Some(page.url.clone()), ..self.loader.clone() }
+        self.loader.bound_to(page)
     }
 
     fn now_ms(&self) -> f64 {

@@ -332,7 +332,8 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
     } else if let Some(r) = wait_prefetched(realm, &key) {
         r
     } else {
-        with_env(|env| env.fetch(module_request(&url, env.document_url())))
+        let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
+        with_env(|env| env.fetch(module_request(&url, referer)))
     };
     let (text, kind) = match resp {
         Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), module_kind(&url, &r.content_type)),

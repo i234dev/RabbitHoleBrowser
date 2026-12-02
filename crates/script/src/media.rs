@@ -211,7 +211,7 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         }
     } else {
         let fetcher = with_env(|env| env.media_fetcher()).unwrap_or_else(rabbithole_net::Fetcher::isolated);
-        let referer = with_env(|env| env.document_url());
+        let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         PlayerSource::Url { url, fetcher: Arc::new(NetFetcher { fetcher, referer }) as Arc<dyn ByteFetcher> }
     };
     let player = Player::new(source);

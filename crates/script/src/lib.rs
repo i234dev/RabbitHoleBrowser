@@ -1296,7 +1296,7 @@ impl ScriptHost {
     /// The URL scripts moved the document to (fragment navigation,
     /// `pushState`), when it differs from the loaded one.
     pub fn location_override(&self) -> Option<String> {
-        self.state.borrow().location_override.clone()
+        self.state.try_borrow().ok().and_then(|s| s.location_override.clone())
     }
 
     /// The location `href` as scripts see it (after pushState).
