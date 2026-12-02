@@ -457,8 +457,7 @@ impl DeclList {
                 if emitted { continue; }
             }
             if let Some(shorthand) = box_shorthand_of(property) {
-                if let Some((v,imp)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
-                    let _ = imp;
+                if let Some((v,_)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                     done.extend(box_longhands(shorthand).unwrap_or(&[]).iter().copied());
                     property = shorthand;
                     text = v;

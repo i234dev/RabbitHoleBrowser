@@ -523,7 +523,7 @@ fn computed_calc(c: &crate::color_calc::Calc, ctx: &LengthContext) -> crate::col
 pub fn parse_calc_size(c: &[Token]) -> Option<(CalcSizeSpec, crate::color_calc::Calc)> {
     use crate::color_calc::{parse_sum_tokens, parse_tree, Ty};
     let args = function_args(c);
-    let [basis, expr] = args.as_slice() else { return None };
+    let [basis, _] = args.as_slice() else { return None };
     let basis = match basis.as_slice() {
         [b] => *b,
         _ => return None,
@@ -573,7 +573,6 @@ pub fn parse_calc_size(c: &[Token]) -> Option<(CalcSizeSpec, crate::color_calc::
         }
         at?
     };
-    let _ = expr;
     let keywords: &[&str] = if matches!(spec, CalcSizeSpec::Any) { &[] } else { &["size"] };
     let node = parse_sum_tokens(&inner[start..], keywords)?;
     if node.ty_with(Ty::LENGTH)? != Ty::LENGTH {
