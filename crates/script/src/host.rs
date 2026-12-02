@@ -231,6 +231,9 @@ pub struct HostState {
     /// `referrerpolicy` attributes of the script elements that loaded
     /// these script URLs (their imports use the same policy).
     pub script_referrer_policies: HashMap<String, rabbithole_net::ReferrerPolicy>,
+    /// Nonces of scripts by script URL (`#inline` names for inline ones):
+    /// their module imports are fetched with the same nonce.
+    pub script_nonces: HashMap<String, String>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
     pub canvases: crate::canvas2d::CanvasStore,

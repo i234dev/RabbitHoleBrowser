@@ -323,12 +323,17 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         ModuleKind::Json => "connect-src",
         ModuleKind::Css => "style-src-elem",
     };
-    if url.scheme != "blob" && crate::csp::blocks(realm, guessed, &url, false, None) {
+    // Imports carry the nonce of the script that imports them.
+    let nonce = state().borrow().script_nonces.get(referrer).cloned();
+    if url.scheme != "blob" && crate::csp::blocks_module(realm, guessed, &url, nonce.as_deref(), false) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
         if !realm.is_dynamic_module_load() {
             host::log("error", &msg);
         }
         return Err(realm.throw_type_error(&msg));
+    }
+    if let Some(n) = &nonce {
+        state().borrow_mut().script_nonces.insert(key.clone(), n.clone());
     }
     // Fetching and compiling a dependency is not script execution: the
     // time it takes (network, size of the graph) moves the running
@@ -363,7 +368,7 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
             ModuleKind::Css => "style-src-elem",
         };
         let redirected = r.url.without_fragment() != url.without_fragment();
-        if (effective != guessed && crate::csp::blocks(realm, effective, &url, false, None)) || (redirected && crate::csp::blocks(realm, effective, &r.url, true, None)) {
+        if (effective != guessed && crate::csp::blocks_module(realm, effective, &url, nonce.as_deref(), false)) || (redirected && crate::csp::blocks_module(realm, effective, &r.url, nonce.as_deref(), true)) {
             let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
             if !realm.is_dynamic_module_load() {
                 host::log("error", &msg);
@@ -453,7 +458,8 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
     let doc_url = with_env(|env| env.document_url());
     for spec in specs {
         let Ok(url) = resolve_from(&referrer, &spec) else { continue };
-        if !url.is_http() || crate::csp::would_block("script-src-elem", &url) {
+        let nonce = state().borrow().script_nonces.get(&referrer).cloned();
+        if !url.is_http() || crate::csp::would_block_module(&url, nonce.as_deref()) {
             continue;
         }
         let key = url.to_string();

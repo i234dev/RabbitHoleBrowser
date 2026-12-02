@@ -1751,6 +1751,9 @@ impl Engine {
             }
         }
         if !script.failed {
+            if script.node != Document::ROOT {
+                host.note_script_nonce(&name, script.node, &env.page.doc);
+            }
             let _ = host.run_script(env, &script.source, &name, script.is_module);
         }
         host.set_current_script(None);
