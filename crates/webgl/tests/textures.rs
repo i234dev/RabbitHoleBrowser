@@ -201,7 +201,7 @@ fn unsupported_filters_fail_explicitly_and_leave_pixels_untouched() {
     assert_eq!(pixel(&c, 0, 0), [0, 0, 0, 255]);
     assert_eq!(
         c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST_MIPMAP_LINEAR as i32),
-        Err(Error::InvalidEnum)
+        Ok(())
     );
     c.tex_parameter_i(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32)
         .unwrap();
@@ -251,11 +251,12 @@ fn texture_limits_short_uploads_and_unbound_targets_are_checked() {
             UNSIGNED_BYTE,
             None
         ),
-        Err(Error::OutOfMemory)
+        Err(Error::InvalidValue)
     );
+    // Mipmap levels are supported.
     assert_eq!(
         c.tex_image_2d(TEXTURE_2D, 1, RGBA, 1, 1, 0, RGBA, UNSIGNED_BYTE, None),
-        Err(Error::InvalidOperation)
+        Ok(())
     );
     assert_eq!(
         c.tex_image_2d(TEXTURE_2D, 0, RGBA, 1, 1, 1, RGBA, UNSIGNED_BYTE, None),

@@ -191,6 +191,8 @@ fn linear_mixed_filters_and_mipmaps_fail_before_touching_pixels() {
         assert_eq!(c.draw_arrays(TRIANGLES, 0, 3), Ok(()));
         c.tex_parameter_i(TEXTURE_2D, name, LINEAR as i32).unwrap();
         for value in [0, -1, NEAREST_MIPMAP_LINEAR as i32] {
+            // Mipmapped filters are valid for minification only.
+            if value == NEAREST_MIPMAP_LINEAR as i32 && name == TEXTURE_MIN_FILTER { continue; }
             assert_eq!(
                 c.tex_parameter_i(TEXTURE_2D, name, value),
                 Err(Error::InvalidEnum)

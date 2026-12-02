@@ -1,27 +1,28 @@
 //! Interpreter for [`ir::Program`].
 use super::builtins::{self, Builtin, Tex};
 use super::ir::*;
-use super::types::{Scalar, Type};
+use super::types::{Base, SamplerDim, Scalar, Type};
 
 /// Texture access supplied by the pipeline.
 pub(crate) trait Textures {
     /// Filtered lookup. `coord` holds the (already projected) coordinates:
     /// s,t[,r or layer]; `compare` is the shadow reference; `lod` an explicit
     /// level or `None` for implicit (base level plus `bias`).
-    fn sample(&self, unit: u32, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4];
-    fn fetch(&self, unit: u32, coord: [i32; 3], lod: i32, offset: [i32; 3]) -> [u32; 4];
-    fn size(&self, unit: u32, lod: i32) -> [i32; 3];
+    #[allow(clippy::too_many_arguments)]
+    fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>) -> [u32; 4];
+    fn fetch(&self, unit: u32, dim: SamplerDim, coord: [i32; 3], lod: i32, offset: [i32; 3]) -> [u32; 4];
+    fn size(&self, unit: u32, dim: SamplerDim, lod: i32) -> [i32; 3];
 }
 
 pub(crate) struct NoTextures;
 impl Textures for NoTextures {
-    fn sample(&self, _: u32, _: [f32; 3], _: Option<f32>, _: f32, _: [i32; 3], _: Option<f32>) -> [u32; 4] {
+    fn sample(&self, _: u32, _: SamplerDim, _: [f32; 3], _: Option<f32>, _: f32, _: [i32; 3], _: Option<f32>) -> [u32; 4] {
         [0, 0, 0, 1f32.to_bits()]
     }
-    fn fetch(&self, _: u32, _: [i32; 3], _: i32, _: [i32; 3]) -> [u32; 4] {
+    fn fetch(&self, _: u32, _: SamplerDim, _: [i32; 3], _: i32, _: [i32; 3]) -> [u32; 4] {
         [0; 4]
     }
-    fn size(&self, _: u32, _: i32) -> [i32; 3] {
+    fn size(&self, _: u32, _: SamplerDim, _: i32) -> [i32; 3] {
         [0; 3]
     }
 }
@@ -319,6 +320,10 @@ fn args_size_len(args: &[(Addr, Type)]) -> usize {
 
 fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Textures, _result: Scalar, shadow: bool) -> [u32; 4] {
     let unit = mem[args[0].0 as usize];
+    let dim = match args[0].1.base {
+        Base::Sampler { dim, .. } => dim,
+        _ => SamplerDim::D2,
+    };
     let cells = |i: usize| -> &[u32] {
         let (a, ty) = &args[i];
         &mem[*a as usize..*a as usize + ty.cells()]
@@ -330,21 +335,18 @@ fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Tex
     match b {
         Builtin::TextureSize => {
             let lod = mem[args[1].0 as usize] as i32;
-            let s = tex.size(unit, lod);
+            let s = tex.size(unit, dim, lod);
             return [s[0] as u32, s[1] as u32, s[2] as u32, 0];
         }
         Builtin::TexelFetch | Builtin::TexelFetchOffset => {
             let lod = mem[args[2].0 as usize] as i32;
             let off = if b == Builtin::TexelFetchOffset { ints(3) } else { [0; 3] };
-            return tex.fetch(unit, ints(1), lod, off);
+            return tex.fetch(unit, dim, ints(1), lod, off);
         }
         _ => {}
     }
     let c: Vec<f32> = cells(1).iter().map(|x| f(*x)).collect();
-    let dims = match &args[0].1.base {
-        super::types::Base::Sampler { dim: super::types::SamplerDim::D2, .. } => 2,
-        _ => 3,
-    };
+    let dims = if dim == SamplerDim::D2 { 2 } else { 3 };
     let mut coord = [0f32; 3];
     let mut compare = None;
     if t.proj {
@@ -384,7 +386,7 @@ fn texture(t: Tex, b: Builtin, args: &[(Addr, Type)], mem: &[u32], tex: &dyn Tex
     if t.bias {
         bias = f(mem[args[i].0 as usize]);
     }
-    let v = tex.sample(unit, coord, lod, bias, offset, compare);
+    let v = tex.sample(unit, dim, coord, lod, bias, offset, compare);
     if shadow {
         return [v[0], 0, 0, 0];
     }
