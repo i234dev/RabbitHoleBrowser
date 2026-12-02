@@ -552,6 +552,49 @@
     ['stitchTiles', enumeration('stitchTiles', ['', 'stitch', 'noStitch'], 2)], ['type', enumeration('type', ['', 'fractalNoise', 'turbulence'], 2)]],
     { SVG_TURBULENCE_TYPE_UNKNOWN: 0, SVG_TURBULENCE_TYPE_FRACTALNOISE: 1, SVG_TURBULENCE_TYPE_TURBULENCE: 2, SVG_STITCHTYPE_UNKNOWN: 0, SVG_STITCHTYPE_STITCH: 1, SVG_STITCHTYPE_NOSTITCH: 2 });
   props(R('SVGMPathElement'), [['href', href]]);
+  // ------------------------------------------------------ SMIL interfaces
+  // (No SMIL timing: elements expose their interface; no interval starts.)
+  const AE = R('SVGAnimationElement');
+  if (AE) {
+    const handler = (type) => [function () { return this[S + type] || null; }, function (v) {
+      const old = this[S + type];
+      if (old) this.removeEventListener(type, old);
+      const fn = typeof v === 'function' || (typeof v === 'object' && v !== null) ? v : null;
+      hidden(this, S + type, fn);
+      if (fn) this.addEventListener(type, fn);
+    }];
+    props(AE, [
+      ['targetElement', function () {
+        const h = this.getAttribute('href') ?? this.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? this.getAttribute('xlink:href');
+        const t = h !== null ? (h.trim().startsWith('#') ? this.ownerDocument.getElementById(h.trim().slice(1)) : null) : this.parentElement;
+        return t instanceof g.SVGElement ? t : null;
+      }],
+      ['onbegin', ...handler('begin')], ['onend', ...handler('end')], ['onrepeat', ...handler('repeat')],
+      ['requiredExtensions', stringList('requiredExtensions')], ['systemLanguage', stringList('systemLanguage')],
+    ]);
+    const num = (v, name, m) => { const x = Math.fround(+v); if (!Number.isFinite(x)) throw new TypeError(`Failed to execute '${m}' on 'SVGAnimationElement': The provided float value is non-finite.`); return x; };
+    hidden(AE.prototype, 'getStartTime', function getStartTime() { throw domError("Failed to execute 'getStartTime' on 'SVGAnimationElement': No current interval.", 'InvalidStateError'); });
+    hidden(AE.prototype, 'getCurrentTime', function getCurrentTime() { return Math.fround((g.document.timeline && g.document.timeline.currentTime || 0) / 1000); });
+    hidden(AE.prototype, 'getSimpleDuration', function getSimpleDuration() {
+      const m = /^\s*(\d+(?:\.\d+)?)(ms|s|min|h)?\s*$/.exec(this.getAttribute('dur') || '');
+      if (!m) throw domError("Failed to execute 'getSimpleDuration' on 'SVGAnimationElement': No simple duration defined.", 'NotSupportedError');
+      return Math.fround(+m[1] * ({ ms: 0.001, min: 60, h: 3600 }[m[2]] || 1));
+    });
+    hidden(AE.prototype, 'beginElement', function beginElement() {});
+    hidden(AE.prototype, 'beginElementAt', function beginElementAt(offset) { if (!arguments.length) throw new TypeError("Failed to execute 'beginElementAt' on 'SVGAnimationElement': 1 argument required, but only 0 present."); num(offset, 'offset', 'beginElementAt'); });
+    hidden(AE.prototype, 'endElement', function endElement() {});
+    hidden(AE.prototype, 'endElementAt', function endElementAt(offset) { if (!arguments.length) throw new TypeError("Failed to execute 'endElementAt' on 'SVGAnimationElement': 1 argument required, but only 0 present."); num(offset, 'offset', 'endElementAt'); });
+  }
+  if (g.Event && !g.TimeEvent) {
+    const TE = class TimeEvent extends g.Event {
+      constructor() { ILLEGAL(); super(''); }
+      get view() { return this[S] ? this[S].view : null; }
+      get detail() { return this[S] ? this[S].detail : 0; }
+      initTimeEvent(type, view = null, detail = 0) { hidden(this, S, { view, detail: detail | 0 }); }
+    };
+    tag(TE, 'TimeEvent');
+    define('TimeEvent', TE);
+  }
   // Marker orientation: 'auto' | 'auto-start-reverse' | <angle>.
   const MK = R('SVGMarkerElement');
   if (MK) {
