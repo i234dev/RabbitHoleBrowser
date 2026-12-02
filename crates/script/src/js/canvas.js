@@ -549,6 +549,7 @@
     getImageData(sx, sy, sw, sh, settings) {
       sx = sx | 0; sy = sy | 0; sw = sw | 0; sh = sh | 0;
       if (!sw || !sh) throw domError(`Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${!sw ? 'width' : 'height'} is 0.`, 'IndexSizeError');
+      checkReadable(surf(this), 'getImageData');
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
       return new ImageData(new Uint8ClampedArray(N.canvasGetImageData(surf(this).id, sx, sy, sw, sh)), sw, sh, settings);
@@ -575,6 +576,7 @@
       if (dh < 0) { dy += dh; dh = -dh; }
       if (!sw || !sh || !dw || !dh || !ok(sx, sy, sw, sh, dx, dy, dw, dh)) return;
       const st = this[S].state, sf = surf(this);
+      if (!sourceOriginClean(image)) sf.originClean = false;
       N.canvasDrawImage(sf.id, src.data, src.width, src.height, F64([sx, sy, sw, sh]), F64([dx, dy, dw, dh]), F64(st.m), params(this), st.imageSmoothingEnabled);
       markDirty(sf);
     }
@@ -587,7 +589,7 @@
       repetition = repetition === null || repetition === '' ? 'repeat' : String(repetition);
       if (!['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].includes(repetition)) throw new SyntaxError(`Failed to execute 'createPattern': The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
       const p = Object.create(CanvasPattern.prototype);
-      hidden(p, S, { src: { width: src.width, height: src.height, data: new Uint8ClampedArray(src.data) }, repetition, matrix: null });
+      hidden(p, S, { src: { width: src.width, height: src.height, data: new Uint8ClampedArray(src.data) }, repetition, matrix: null, originClean: sourceOriginClean(image) });
       return p;
     }
     fillText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, false); }
@@ -675,12 +677,45 @@
       get() { return this[S].state[k]; },
       set(v) {
         const st = this[S].state;
-        if (v instanceof CanvasGradient || v instanceof CanvasPattern) { st[k] = v; return; }
+        if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
+          st[k] = v;
+          // An origin-unclean pattern taints the canvas.
+          if (v instanceof CanvasPattern && v[S].originClean === false) surf(this).originClean = false;
+          return;
+        }
         const e = contextColor(this, v);
         if (e) { st[k] = e[0]; st[slot] = e[1]; }
       },
       configurable: true, enumerable: true,
     });
+  }
+  // HTML "origin-clean": whether a CanvasImageSource's pixels may be read
+  // back by this origin. Images and videos from another origin are not
+  // (unless requested with CORS); canvases and bitmaps carry their flag.
+  function sameOriginURL(u) {
+    if (!u) return true;
+    try {
+      const url = new URL(u, g.location && g.location.href);
+      if (url.protocol === 'data:' || url.protocol === 'blob:' || url.protocol === 'about:') return true;
+      return url.origin === g.location.origin;
+    } catch (e) { return true; }
+  }
+  function sourceOriginClean(image) {
+    if (isA(image, HTMLCanvasElement)) return surfaceOf(image).originClean !== false;
+    if (image instanceof OffscreenCanvas) return image[S].surface.originClean !== false;
+    if (image instanceof ImageBitmap) return image[S].originClean !== false;
+    if (isA(image, HTMLImageElement) || isA(image, HTMLVideoElement)) {
+      if (image.hasAttribute('crossorigin')) return true;
+      return sameOriginURL(image.currentSrc || image.src);
+    }
+    if (g.SVGImageElement && isA(image, g.SVGImageElement)) {
+      const href = image.href && image.href.baseVal;
+      return sameOriginURL(href);
+    }
+    return true;
+  }
+  function checkReadable(surface, what) {
+    if (surface && surface.originClean === false) throw domError(`Failed to execute '${what}': Tainted canvases may not be exported.`, 'SecurityError');
   }
   // Pixels of a CanvasImageSource: { width, height, data }.
   function sourcePixels(image) {
@@ -770,11 +805,13 @@
   }
   hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) {
     const s = surfaceOf(this);
+    checkReadable(s, 'toDataURL');
     const bytes = encode(s, type, quality);
     return bytes ? `data:${mimeOf(type)};base64,${b64(bytes)}` : 'data:,';
   });
   hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) {
     if (typeof cb !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
+    checkReadable(surfaceOf(this), 'toBlob');
     const bytes = encode(surfaceOf(this), type, quality);
     const blob = bytes ? new g.Blob([bytes], { type: mimeOf(type) }) : null;
     setTimeout(() => cb(blob), 0);
@@ -806,9 +843,10 @@
       if (type === 'webgl' || type === 'webgl2') { const c = N.makeWebGLContext(this, this[S].surface, attrs === null ? {} : attrs, type === 'webgl2' ? 2 : 1); if (c) { this[S].ctx = c; this[S].type = type; } return c; }
       return null;
     }
-    transferToImageBitmap() { requireAttached(this); const s = this[S].surface; const bm = makeBitmap(s.width, s.height, pixelsOf(s)); N.canvasResize(s.id, s.width, s.height); return bm; }
+    transferToImageBitmap() { requireAttached(this); const s = this[S].surface; const bm = makeBitmap(s.width, s.height, pixelsOf(s)); bm[S].originClean = s.originClean !== false; N.canvasResize(s.id, s.width, s.height); return bm; }
     convertToBlob(options = {}) {
       if (this[S].detached) return Promise.reject(domError('The OffscreenCanvas has been transferred.', 'InvalidStateError'));
+      if (this[S].surface.originClean === false) return Promise.reject(domError("Failed to execute 'convertToBlob' on 'OffscreenCanvas': Tainted OffscreenCanvas may not be exported.", 'SecurityError'));
       const bytes = encode(this[S].surface, options.type, options.quality);
       return bytes ? Promise.resolve(new g.Blob([bytes], { type: mimeOf(options.type) })) : Promise.reject(domError('The image is empty.', 'IndexSizeError'));
     }
@@ -893,8 +931,12 @@
           if (ix < 0 || iy < 0 || ix >= px.width || iy >= px.height) continue;
           out.set(px.data.subarray((iy * px.width + ix) * 4, (iy * px.width + ix) * 4 + 4), (y * sw + x) * 4);
         }
-        resolve(makeBitmap(sw, sh, out));
+        const bm = makeBitmap(sw, sh, out);
+        bm[S].originClean = clean;
+        resolve(bm);
       };
+      let clean = true;
+      try { clean = source instanceof g.Blob || source instanceof ImageData || sourceOriginClean(source); } catch (e) {}
       try {
         if (source instanceof g.Blob) {
           source.arrayBuffer().then((buf) => {
