@@ -777,7 +777,15 @@ pub(crate) fn make_weak(realm: &mut Realm, index: u16, state: &Rc<RefCell<HostSt
     drop(st);
     realm.extra_roots.retain(|v| !v.as_object().is_some_and(|o| own.contains(&o)));
     realm.set_realm_weak(index, own.into_iter().collect());
+    // What the realm keeps outside the heap until it is collected (its
+    // retired document, styles, layout and frame state): counted towards
+    // the next collection, so pages dropping frames in a loop collect them.
+    realm.note_external_bytes(WEAK_REALM_HOST_BYTES);
 }
+
+/// Estimate of the host memory a dropped frame's realm keeps (measured at
+/// about 10 MB for a small same-origin frame).
+const WEAK_REALM_HOST_BYTES: isize = 8 << 20;
 
 /// `Realm::on_realm_collected`: nothing can run a realm's code any more;
 /// drop its host state.
