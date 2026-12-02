@@ -704,7 +704,7 @@ fn might_use_anchor(value: &str) -> bool {
 
 /// Whether a value may contain a math function (CSS Values 4 §10).
 fn might_use_math(value: &str) -> bool {
-    const NAMES: [&str; 23] = ["calc(", "min(", "max(", "clamp(", "round(", "mod(", "rem(", "abs(", "sign(", "sin(", "cos(", "tan(",
+    const NAMES: [&str; 24] = ["calc(", "calc-size(", "min(", "max(", "clamp(", "round(", "mod(", "rem(", "abs(", "sign(", "sin(", "cos(", "tan(",
         "asin(", "acos(", "atan(", "atan2(", "pow(", "sqrt(", "hypot(", "log(", "exp(", "progress(", "-webkit-calc("];
     value.contains('(') && {
         let lower = value.to_ascii_lowercase();

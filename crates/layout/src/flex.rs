@@ -100,6 +100,15 @@ pub(crate) fn resolve_size(l: Length, avail: Option<f32>, border_box: bool, pb: 
     Some(if border_box { (v - pb).max(0.0) } else { v.max(0.0) })
 }
 
+/// The definite size of an item's main size property (None for `auto`
+/// and intrinsic sizes).
+fn basis_of_size_prop(l: Length, avail: Option<f32>, border_box: bool, pb: f32) -> Option<f32> {
+    if rabbithole_style::is_calc_size(l) {
+        return None;
+    }
+    resolve_size(l, avail, border_box, pb)
+}
+
 /// Distribute free space between `n` items according to a content
 /// distribution keyword. Returns (leading offset, spacing between items).
 pub(crate) fn distribute(kind: ContentDistribution, free: f32, n: usize) -> (f32, f32) {
@@ -769,6 +778,22 @@ impl<'a> Layouter<'a> {
         };
         let max = resolve_size(max_prop, avail_main, bb, pb_main).or_else(|| keyword(max_prop)).unwrap_or(f32::INFINITY);
         let base = match used_basis {
+            // `calc-size()`: its expression of the basis' size.
+            l if rabbithole_style::is_calc_size(l) => {
+                let fit = avail_main.map(|space| content_max.min((space - pb_main - edges.margin_sum(axis)).max(0.0)).max(content_min)).unwrap_or(content_max);
+                let intrinsic = match rabbithole_style::calc_size_of(l).as_deref() {
+                    Some(rabbithole_style::MathNode::CalcSize(c)) => match &c.0 {
+                        rabbithole_style::CalcSizeBasis::Keyword("min-content") => content_min,
+                        rabbithole_style::CalcSizeBasis::Keyword("fit-content") => fit,
+                        rabbithole_style::CalcSizeBasis::Keyword("auto") => basis_of_size_prop(size_prop, avail_main, bb, pb_main).unwrap_or(content_max),
+                        _ => content_max,
+                    },
+                    _ => content_max,
+                };
+                let intrinsic = if bb { intrinsic + pb_main } else { intrinsic };
+                let v = rabbithole_style::resolve_calc_size(l, avail_main, Some(intrinsic)).unwrap_or(intrinsic);
+                if bb { v - pb_main } else { v }
+            }
             Length::MinContent => content_min,
             Length::MaxContent => content_max,
             Length::FitContent => {

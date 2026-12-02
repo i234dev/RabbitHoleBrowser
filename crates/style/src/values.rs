@@ -383,6 +383,8 @@ pub enum LengthValue {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Leaf(Lin),
+    /// `calc-size(basis, expression)` before its units resolve.
+    CalcSize(Box<(CalcSizeSpec, crate::color_calc::Calc)>),
     Anchor(crate::props::anchor_length::Query),
     Sum(Vec<Expr>),
     Scale(Box<Expr>, f32),
@@ -403,7 +405,7 @@ impl Expr {
                 Some(acc)
             }
             Expr::Scale(e, f) => Some(e.to_lin()?.scale(*f)),
-            Expr::Fn(..) | Expr::Anchor(_) => None,
+            Expr::Fn(..) | Expr::Anchor(_) | Expr::CalcSize(_) => None,
         }
     }
     fn is_number(&self) -> Option<f32> {
@@ -424,8 +426,106 @@ impl Expr {
             Expr::Fn(MathFn::Max, v) => MathNode::Max(v.iter().map(|e| e.compute(ctx)).collect()),
             Expr::Fn(MathFn::Clamp, v) if v.len() == 3 => MathNode::Clamp(Box::new([v[0].compute(ctx), v[1].compute(ctx), v[2].compute(ctx)])),
             Expr::Fn(MathFn::Clamp, v) => v.first().map(|e| e.compute(ctx)).unwrap_or(MathNode::Leaf(0.0, 0.0)),
+            Expr::CalcSize(c) => {
+                use crate::computed::CalcSizeBasis;
+                let basis = match &c.0 {
+                    CalcSizeSpec::Any => CalcSizeBasis::Any,
+                    CalcSizeSpec::Keyword(k) => CalcSizeBasis::Keyword(*k),
+                    CalcSizeSpec::Length(l) => CalcSizeBasis::Length(computed_calc(l, ctx)),
+                    CalcSizeSpec::Nested(e) => CalcSizeBasis::Nested(Box::new(e.compute(ctx))),
+                };
+                MathNode::CalcSize(Box::new((basis, computed_calc(&c.1, ctx))))
+            }
         }
     }
+}
+
+/// The basis of a specified `calc-size()`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalcSizeSpec {
+    Any,
+    Keyword(&'static str),
+    Length(crate::color_calc::Calc),
+    Nested(Box<Expr>),
+}
+
+/// A calculation with its relative lengths in px and percentages as the
+/// `%` key (times the base / 100), for layout to evaluate.
+fn computed_calc(c: &crate::color_calc::Calc, ctx: &LengthContext) -> crate::color_calc::Calc {
+    use crate::color_calc::Calc;
+    c.map_leaves(&|leaf| match leaf {
+        Calc::Pct(p) => Some(Calc::Prod(vec![Calc::Num(p / 100.0), Calc::Key("%".into())])),
+        Calc::Dim(v, u) => {
+            let lv = dimension(*v as f32, u)?;
+            Some(Calc::Dim(f64::from(lin_of(&lv)?.px_part(ctx)), "px".into()))
+        }
+        _ => None,
+    })
+}
+
+/// `calc-size(basis, expression)`: the basis is a sizing keyword, `any`,
+/// a nested `calc-size()` or a `<length-percentage>`; the expression a
+/// length calculation that may use `size` (not with `any`).
+pub fn parse_calc_size(c: &[Token]) -> Option<(CalcSizeSpec, crate::color_calc::Calc)> {
+    use crate::color_calc::{parse_sum_tokens, parse_tree, Ty};
+    let args = function_args(c);
+    let [basis, expr] = args.as_slice() else { return None };
+    let basis = match basis.as_slice() {
+        [b] => *b,
+        _ => return None,
+    };
+    let spec = match basis {
+        [Token::Ident(k)] => match k.to_ascii_lowercase().as_str() {
+            "any" => CalcSizeSpec::Any,
+            "auto" => CalcSizeSpec::Keyword("auto"),
+            "min-content" => CalcSizeSpec::Keyword("min-content"),
+            "max-content" => CalcSizeSpec::Keyword("max-content"),
+            "fit-content" => CalcSizeSpec::Keyword("fit-content"),
+            "content" => CalcSizeSpec::Keyword("content"),
+            "stretch" => CalcSizeSpec::Keyword("stretch"),
+            _ => return None,
+        },
+        [Token::Function(f), ..] if f.eq_ignore_ascii_case("calc-size") => {
+            let (b, e) = parse_calc_size(basis)?;
+            CalcSizeSpec::Nested(Box::new(Expr::CalcSize(Box::new((b, e)))))
+        }
+        _ => {
+            let node = match basis {
+                [Token::Function(_), ..] => parse_tree(basis)?,
+                _ => parse_sum_tokens(basis, &[])?,
+            };
+            if node.ty_with(Ty::LENGTH)? != Ty::LENGTH {
+                return None;
+            }
+            CalcSizeSpec::Length(node)
+        }
+    };
+    // The expression: the argument's tokens (a calc-sum).
+    let inner = strip_function(c);
+    let start = {
+        // Skip the basis and its comma at depth 0.
+        let mut depth = 0i32;
+        let mut at = None;
+        for (i, t) in inner.iter().enumerate() {
+            match t {
+                Token::Function(_) | Token::OpenParen => depth += 1,
+                Token::CloseParen => depth -= 1,
+                Token::Comma if depth == 0 => {
+                    at = Some(i + 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        at?
+    };
+    let _ = expr;
+    let keywords: &[&str] = if matches!(spec, CalcSizeSpec::Any) { &[] } else { &["size"] };
+    let node = parse_sum_tokens(&inner[start..], keywords)?;
+    if node.ty_with(Ty::LENGTH)? != Ty::LENGTH {
+        return None;
+    }
+    Some((spec, node))
 }
 
 type AnchorParser<'a> = Option<&'a dyn Fn(&[Token]) -> Option<crate::props::anchor_length::Query>>;
@@ -441,6 +541,7 @@ pub(crate) fn anchor_math(c: &[Token], ctx: &LengthContext,
             Expr::Anchor(_) => true,
             Expr::Sum(parts) | Expr::Fn(_,parts) => parts.iter().all(dimensional),
             Expr::Scale(e,f) => f.is_finite() && dimensional(e),
+            Expr::CalcSize(_) => false,
         }
     }
     let expression = sum_with(&[c],Some(query))?;
@@ -583,7 +684,8 @@ impl LengthValue {
             }
             LengthValue::Tree(e) => {
                 let n = e.compute(ctx);
-                if n.has_percent() {
+                // (A calc-size() always waits for layout.)
+                if n.has_percent() || matches!(n, crate::computed::MathNode::CalcSize(_)) {
                     Length::Math(crate::computed::intern_math(n))
                 } else {
                     Length::Px(n.eval(0.0))
@@ -818,6 +920,7 @@ pub fn parse_length_opts(c: &[Token], allow_unitless: bool) -> Option<LengthValu
                     Some(LengthValue::Math(f, lins))
                 }
                 "var" | "env" => None,
+                "calc-size" => Some(LengthValue::Tree(Box::new(Expr::CalcSize(Box::new(parse_calc_size(c)?))))),
                 _ if is_math_fn(&lf) => {
                     let lin = eval_math_fn(c)?;
                     if lin.is_number && !(lin.num == 0.0 || allow_unitless) {
