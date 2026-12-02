@@ -418,6 +418,7 @@ fn composite(d: &mut [u8], s: [f32; 4], cov: f32, op: &str) {
         "destination-out" => (0.0, 1.0 - sa, None),
         "destination-atop" => (1.0 - da, sa, None),
         "copy" => (1.0, 0.0, None),
+        "clear" => (0.0, 0.0, None),
         "xor" => (1.0 - da, 1.0 - sa, None),
         "lighter" => (1.0, 1.0, None),
         "multiply" => (1.0, 1.0 - sa, Some(|cb, cs| cb * cs)),
@@ -697,18 +698,41 @@ fn draw(s: &mut Surface, op: Op) {
                 [inv[0] * ax, inv[1] * ay, inv[2] * ax, inv[3] * ay, (inv[4] - dx) * ax + sx, (inv[5] - dy) * ay + sy]
             };
             let src = ImageSrc { inv: full, w: iw, h: ih, rgba: img, smooth, bounds: (sx, sy, sx + sw, sy + sh) };
+            let ub = unbounded(&p.op);
+            // The image's shadow: its alpha over the destination quad
+            // (including parts outside the canvas that cast it inside).
+            if p.shadow.is_some() && !ub {
+                let shape = rasterize(&poly, FillRule::NonZero, limit_with_shadow(s, &p));
+                let mut data = shape.data.clone();
+                for yy in 0..shape.height as i32 {
+                    for xx in 0..shape.width as i32 {
+                        let k = (yy * shape.width as i32 + xx) as usize;
+                        if data[k] > 0 {
+                            let a = src.at(shape.x0 + xx, shape.y0 + yy)[3];
+                            data[k] = (data[k] as f32 * a.clamp(0.0, 1.0)).round() as u8;
+                        }
+                    }
+                }
+                let alpha_mask = Mask { x0: shape.x0, y0: shape.y0, width: shape.width, height: shape.height, data };
+                paint_mask(s, &alpha_mask, &Src::Solid([0.0, 0.0, 0.0, 0.0]), &p);
+            }
             let w = s.width as i32;
-            for y in mask.y0.max(0)..(mask.y0 + mask.height as i32).min(s.height as i32) {
-                for x in mask.x0.max(0)..(mask.x0 + mask.width as i32).min(w) {
+            let (x0, y0, x1, y1) = if ub { (0, 0, w, s.height as i32) } else { (mask.x0.max(0), mask.y0.max(0), (mask.x0 + mask.width as i32).min(w), (mask.y0 + mask.height as i32).min(s.height as i32)) };
+            for y in y0..y1 {
+                for x in x0..x1 {
                     let i = (y * w + x) as usize;
                     let mut cov = mask.get(x, y) as f32 / 255.0;
                     if let Some(c) = &p.clip {
+                        if c[i] == 0 {
+                            continue;
+                        }
                         cov *= c[i] as f32 / 255.0;
                     }
-                    if cov <= 0.0 {
+                    if cov <= 0.0 && !ub {
                         continue;
                     }
-                    let mut c = src.at(x, y);
+                    // (Unbounded operators clear what the image does not cover.)
+                    let mut c = if cov > 0.0 { src.at(x, y) } else { [0.0; 4] };
                     c[3] *= p.alpha;
                     composite(&mut s.rgba[i * 4..i * 4 + 4], c, cov, &p.op);
                 }
