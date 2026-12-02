@@ -160,6 +160,8 @@ pub struct HostState {
     /// Text controls whose selection changed: `selectionchange` is queued
     /// for them (once per control until it fires).
     pub selection_changes: Vec<NodeRef>,
+    /// Text controls with a queued `select` event (one task each, in order).
+    pub select_events: std::collections::VecDeque<NodeRef>,
     /// Frames of this document inserted with scripts whose post-connection
     /// setup has not run yet: no content window / document until then.
     pub frames_pending_setup: Vec<NodeId>,

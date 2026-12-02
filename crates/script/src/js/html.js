@@ -489,14 +489,23 @@
         f.valueMissing = !group.some((r) => r.checked);
       } else if (type === 'file') f.valueMissing = !(el.files && el.files.length);
       else if (name === 'select') f.valueMissing = el.selectedIndex < 0 || (el.options[el.selectedIndex] && el.options[el.selectedIndex].value === '' && !el.multiple && el.options[el.selectedIndex].index === 0);
-      else f.valueMissing = value === '';
+      // Value-mode inputs and textareas are only missing a value while
+      // mutable (not disabled, not read-only).
+      else f.valueMissing = value === '' && !el.disabled && !el.hasAttribute('readonly');
     }
     if (value !== '') {
       if (type === 'email') f.typeMismatch = !(el.multiple ? value.split(',').every((v) => EMAIL.test(v.trim())) : EMAIL.test(value));
       if (type === 'url') f.typeMismatch = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value) || (() => { try { new URL(value); return false; } catch (e) { return true; } })();
       const pattern = el.getAttribute && el.getAttribute('pattern');
       if (pattern !== null && pattern !== undefined && ['text', 'search', 'tel', 'url', 'email', 'password'].includes(type)) {
-        try { f.patternMismatch = !new RegExp('^(?:' + pattern + ')$', 'v').test(value); } catch (e) { try { f.patternMismatch = !new RegExp('^(?:' + pattern + ')$', 'u').test(value); } catch (e2) {} }
+        // Compiled with the `v` flag; an invalid pattern is ignored. Each
+        // value of an `<input type=email multiple>` must match.
+        let re = null;
+        try { re = new RegExp('^(?:' + pattern + ')$', 'v'); } catch (e) {}
+        if (re) {
+          const values = type === 'email' && el.multiple ? value.split(',').map((v) => v.trim()) : [value];
+          f.patternMismatch = !values.every((v) => re.test(v));
+        }
       }
       const len = value.length;
       const maxL = parseInt(el.getAttribute('maxlength'), 10), minL = parseInt(el.getAttribute('minlength'), 10);
@@ -507,8 +516,13 @@
         if (Number.isNaN(n)) f.badInput = type === 'number' ? false : false;
         else {
           const min = numValue(type, el.getAttribute('min') || ''), max = numValue(type, el.getAttribute('max') || '');
-          if (!Number.isNaN(min) && n < min) f.rangeUnderflow = true;
-          if (!Number.isNaN(max) && n > max) f.rangeOverflow = true;
+          if (type === 'time' && !Number.isNaN(min) && !Number.isNaN(max) && min > max) {
+            // A reversed range (times wrap around midnight).
+            if (n > max && n < min) f.rangeUnderflow = f.rangeOverflow = true;
+          } else {
+            if (!Number.isNaN(min) && n < min) f.rangeUnderflow = true;
+            if (!Number.isNaN(max) && n > max) f.rangeOverflow = true;
+          }
           const stepAttr = (el.getAttribute('step') || '').toLowerCase();
           if (stepAttr !== 'any') {
             const unit = type === 'time' || type === 'datetime-local' ? 1000 : type === 'date' ? 86400000 : type === 'week' ? 604800000 : 1;
