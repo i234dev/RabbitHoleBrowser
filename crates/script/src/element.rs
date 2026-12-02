@@ -3243,6 +3243,30 @@ fn img_current_src(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
     }
 }
 
+/// An img's crossorigin or referrerpolicy attribute changed: a change of
+/// its state is a relevant mutation (the image data is updated again).
+pub(crate) fn img_fetch_attribute_changed(n: NodeRef, name: &str, old: Option<&str>, new: Option<&str>) {
+    // (Lazy images whose load is deferred stay deferred.)
+    let is_img = with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|e| {
+        e.tag == "img" && e.ns == rabbithole_dom::Namespace::Html && !e.attr("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
+    }));
+    if !is_img {
+        return;
+    }
+    let state = |v: Option<&str>| -> String {
+        match (name, v) {
+            ("crossorigin", None) => "none".into(),
+            ("crossorigin", Some(v)) if v.eq_ignore_ascii_case("use-credentials") => "use-credentials".into(),
+            ("crossorigin", Some(_)) => "anonymous".into(),
+            (_, Some(v)) if ["no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"].iter().any(|k| k.eq_ignore_ascii_case(v)) => v.to_ascii_lowercase(),
+            _ => String::new(),
+        }
+    };
+    if state(old) != state(new) {
+        with_env(|env| env.image_src_changed(n.node));
+    }
+}
+
 /// `srcset`/`sizes` setters: reflect, then let the engine reselect.
 fn img_srcset_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "srcset")?;

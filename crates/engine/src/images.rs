@@ -773,7 +773,9 @@ impl Engine {
             let key = url.to_string();
             let existing = page.image_state.reqs.get(&n);
             if let Some(r) = existing {
-                if r.url == key && r.status != Status::Deferred {
+                // (A relevant mutation by script, even to the same URL,
+                // updates the image data again and fires load again.)
+                if r.url == key && r.status != Status::Deferred && !(script_nodes.contains(&n) && matches!(r.status, Status::Loaded | Status::Failed)) {
                     page.image_state.environment_reqs.remove(&n);
                     continue;
                 }
