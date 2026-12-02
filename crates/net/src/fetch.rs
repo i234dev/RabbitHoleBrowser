@@ -374,7 +374,7 @@ impl Request {
         let context = CookieContext::new(initiator, &self.url, true, "GET");
         let same_site_chain = self.navigation_redirect.as_ref().is_none_or(|c| c.same_site_chain) && context.same_site_chain && context.is_same_site(target);
         self.navigation_redirect = Some(NavigationRedirectContext { site: worse_site(site, fetch_site(initiator, target)), same_site_chain });
-        if let Some(policy) = response.headers.iter().filter(|(name,_)| name.eq_ignore_ascii_case("referrer-policy")).filter_map(|(_,value)| ReferrerPolicy::parse(value)).last() { self.referrer_policy = policy; }
+        if let Some(policy) = ReferrerPolicy::from_headers(&response.headers) { self.referrer_policy = policy; }
         self.url = target.clone();
     }
 
@@ -1662,7 +1662,7 @@ impl Fetcher {
                         if redirect_headers.strip_authorization || redirect_headers.strip_body {
                             author_headers.retain(|(name, _)| redirect_headers.keeps(name));
                         }
-                        if let Some(p) = hop.headers.iter().find(|(k, _)| k == "referrer-policy").and_then(|(_, v)| ReferrerPolicy::parse(v)) {
+                        if let Some(p) = ReferrerPolicy::from_headers(&hop.headers) {
                             policy = p;
                         }
                         let next = next.without_fragment();

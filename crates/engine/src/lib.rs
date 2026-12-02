@@ -429,7 +429,7 @@ impl Loader {
     pub fn load_response(&self, resp: Response, viewport: Viewport) -> LoadedPage {
         // Subresources follow the response's Referrer-Policy (a <meta
         // name=referrer> found while loading overrides it).
-        let header_policy = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy")).filter_map(|(_, v)| rabbithole_net::ReferrerPolicy::parse(v)).last();
+        let header_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         let bound = Loader { initiator: Some(resp.url.clone()), referrer_policy: header_policy, element_referrer_policies: Arc::default(), ..self.clone() };
         bound.load_response_bound(resp, viewport)
     }
@@ -479,7 +479,7 @@ impl Loader {
             self.load_html(&html, url, viewport)
         };
         page.status = resp.status;
-        page.referrer_policy = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("referrer-policy")).filter_map(|(_, v)| rabbithole_net::ReferrerPolicy::parse(v)).last();
+        page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         page.csp_headers = resp.headers.iter().filter_map(|(k, v)| {
             if k.eq_ignore_ascii_case("content-security-policy") {
                 Some((v.clone(), false))
