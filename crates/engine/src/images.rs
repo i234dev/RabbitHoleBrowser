@@ -290,70 +290,12 @@ impl LenParser<'_> {
 /// Evaluate a `sizes` attribute to a CSS pixel width (`auto` uses
 /// `layout_width` when known). Defaults to `100vw`.
 pub fn eval_sizes(sizes: &str, vp: Viewport, dpr: f32, layout_width: Option<f32>) -> f32 {
-    for item in split_top_level(sizes, ',') {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        // The size is the last top-level component; the rest is a media
-        // condition.
-        let (cond, len) = match last_component(item) {
-            Some(i) => (item[..i].trim(), item[i..].trim()),
-            None => ("", item),
-        };
-        if len.eq_ignore_ascii_case("auto") {
-            if cond.is_empty() || media_matches(cond, vp, dpr, true) {
-                if let Some(w) = layout_width.filter(|w| *w > 0.0) {
-                    return w;
-                }
-            }
-            continue;
-        }
-        if !cond.is_empty() && !media_matches(cond, vp, dpr, true) {
-            continue;
-        }
-        if let Some(v) = eval_length(len, vp) {
-            if v >= 0.0 {
-                return v;
-            }
-        }
+    let layout_width = layout_width.filter(|w| *w > 0.0);
+    match crate::sizes::source_size(sizes, vp, dpr, layout_width.is_some()) {
+        Some(crate::sizes::SourceSize::Px(v)) => v,
+        Some(crate::sizes::SourceSize::Auto) => layout_width.unwrap_or(vp.width),
+        None => vp.width,
     }
-    vp.width
-}
-
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            c if c == sep && depth <= 0 => {
-                out.push(&s[start..i]);
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(&s[start..]);
-    out
-}
-
-/// Byte index where the last top-level whitespace-separated component
-/// starts (None when the item is a single component).
-fn last_component(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    let mut depth = 0i32;
-    for i in (0..b.len()).rev() {
-        match b[i] {
-            b')' => depth += 1,
-            b'(' => depth -= 1,
-            c if c.is_ascii_whitespace() && depth == 0 => return Some(i + 1),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// The resource an element should show.
@@ -511,6 +453,30 @@ fn embed_image_url<'d>(doc: &'d Document, n: NodeId) -> Option<&'d str> {
 }
 
 /// Give an image the natural size implied by its `srcset` density.
+/// The natural size reported for a vector image (`naturalWidth`): its
+/// natural dimensions (from `width`/`height`, or one of them and the
+/// ratio) corrected for the source's density, and the default object size
+/// (300×150, or 300 wide with the ratio) for missing ones, uncorrected.
+fn vector_natural_size(v: &rabbithole_gfx::image::Vector, density: f32) -> (u32, u32) {
+    let density = if density > 0.0 { density } else { 1.0 };
+    let (mut w, mut h) = (v.width.or(v.zero_size.0.then_some(0.0)), v.height.or(v.zero_size.1.then_some(0.0)));
+    match (w, h, v.ratio) {
+        (Some(nw), None, Some(r)) => h = Some(nw / r),
+        (None, Some(nh), Some(r)) => w = Some(nh * r),
+        _ => {}
+    }
+    let px = |x: f32| x.max(0.0).round() as u32;
+    match (w, h) {
+        (Some(w), Some(h)) => (px(w / density), px(h / density)),
+        (Some(w), None) => (px(w / density), 150),
+        (None, Some(h)) => (300, px(h / density)),
+        (None, None) => match v.ratio {
+            Some(r) => (300, px(300.0 / r)),
+            None => (300, 150),
+        },
+    }
+}
+
 pub(crate) fn apply_density(img: Arc<Image>, density: f32) -> Arc<Image> {
     if (density - 1.0).abs() < 1e-3 || density <= 0.0 || img.broken {
         return img;
@@ -691,9 +657,16 @@ impl Page {
             Some(Status::Loading) | Some(Status::Deferred) => false,
             None => img.is_some() || !has_src,
         };
+        let (natural_width, natural_height) = match img {
+            Some(i) => match &i.vector {
+                Some(v) => vector_natural_size(v, req.map(|r| r.density).unwrap_or(1.0)),
+                None => (i.natural_width, i.natural_height),
+            },
+            None => (0, 0),
+        };
         ImageInfo {
-            natural_width: img.map(|i| i.natural_width).unwrap_or(0),
-            natural_height: img.map(|i| i.natural_height).unwrap_or(0),
+            natural_width,
+            natural_height,
             complete,
             current_src: req.map(|r| r.url.clone()).unwrap_or_default(),
         }

@@ -26,6 +26,7 @@ mod present;
 pub mod reftest;
 pub mod scripting;
 pub mod select;
+mod sizes;
 mod text;
 
 pub use select::{SelectStart, TextRun};
@@ -2234,7 +2235,9 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
             (Some(_), Some(_)) => None,
             _ => viewbox.filter(|v| v.w > 0.0 && v.h > 0.0).map(|v| v.w / v.h),
         };
-        img.vector = Some(Arc::new(rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text, fragment }))));
+        let mut vector = rabbithole_gfx::image::Vector::new(iw, ih, ratio, Box::new(SvgImageRender { text, fragment }));
+        vector.zero_size = tree.zero_size();
+        img.vector = Some(Arc::new(vector));
         return Some(img);
     }
     Image::decode(bytes)
