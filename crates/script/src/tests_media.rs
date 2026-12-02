@@ -66,7 +66,10 @@ fn audio_element_plays_blob_wav_with_spec_events() {
     assert_eq!(state, "true,true,4,1,true,0.60,1", "{out}");
     let ev: Vec<&str> = events.split(',').collect();
     let pos = |e: &str| ev.iter().position(|x| *x == e).unwrap_or_else(|| panic!("missing {e} in {events}"));
-    assert!(pos("volumechange") < pos("loadstart") || pos("loadstart") < pos("loadedmetadata"));
+    // Setting src runs the load algorithm, which drops the volumechange
+    // queued by the muted change.
+    assert!(!ev.contains(&"volumechange"), "{events}");
+    assert!(pos("loadstart") < pos("loadedmetadata"));
     assert!(pos("play") < pos("playing"));
     assert!(pos("loadstart") < pos("durationchange") && pos("durationchange") < pos("loadedmetadata"));
     assert!(pos("loadedmetadata") < pos("loadeddata") && pos("loadeddata") < pos("canplay"));

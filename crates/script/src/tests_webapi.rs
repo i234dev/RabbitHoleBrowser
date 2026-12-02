@@ -733,7 +733,7 @@ fn window_onerror_receives_error_event_fields_and_cancels_on_true() {
         "idl 1 true true true 55296 4294967295 true",
         "missing true",
         "brand true",
-        "handler true 5 sentinel  0 0 true",
+        "handler true 5 sentinel https://example.test/dir/page.html?q=1#frag 0 0 true",
         "listener true",
         "handler true 5 detail script.js 10 20 true",
         "listener true",
@@ -2856,8 +2856,8 @@ fn canvas_2d_text_strokes_compositing_and_shadows() {
             "pattern 255,0,0,255 0,0,255,255 255,0,0,255",
             "radial+transform true 255,255,0,255",
             "encode true true",
-            "roundtrip 3 3",
             "blob image/png true",
+            "roundtrip 3 3",
         ]
     );
 }
