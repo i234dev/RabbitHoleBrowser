@@ -758,7 +758,7 @@ impl Engine {
             // (Dangling markup: not fetched.)
             let choice = select_image(&page.doc, n, vp, dpr, scripting, layout_w)
                 .filter(|c| !is_dangling_fetch(&c.url))
-                .and_then(|c| page.base_url.join(&c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
+                .and_then(|c| crate::encoding_join(&page.doc, &page.base_url, &c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
             let Some((url, density)) = choice else {
                 page.image_state.environment_reqs.remove(&n);
                 if page.image_state.reqs.remove(&n).is_some() || page.images.contains_key(&n) {

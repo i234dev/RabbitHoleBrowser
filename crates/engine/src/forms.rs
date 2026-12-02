@@ -255,6 +255,24 @@ pub(crate) fn submit_request_with_entries(
         form_data_set(doc, form, submitter, files)
     };
 
+    // The form's encoding: accept-charset, else the document's.
+    use rabbithole_net::encoding::{percent_encode_after_encoding, Encoding};
+    use rabbithole_net::url::{in_set, EncodeSet};
+    let enc = doc
+        .attr(form, "accept-charset")
+        .and_then(|v| v.split_ascii_whitespace().find_map(Encoding::for_label))
+        .or_else(|| Encoding::for_label(&doc.character_set))
+        .unwrap_or(Encoding::UTF_8)
+        .output_encoding();
+    let urlencode = |s: &str| percent_encode_after_encoding(enc, s, |b| in_set(EncodeSet::FormUrlencoded, b), true);
+    // Outside multipart/form-data, files are submitted as their names.
+    let (fields, file_parts) = if enctype != "multipart/form-data" && !file_parts.is_empty() {
+        let mut fields = fields;
+        fields.extend(file_parts.iter().map(|(name, filename, _, _)| (name.clone(), filename.clone())));
+        (fields, Vec::new())
+    } else {
+        (fields, file_parts)
+    };
     let req = match method.as_str() {
         "post" if url.is_http() => {
             let body = if let Some(entries) = entries.filter(|_| enctype == "multipart/form-data") {
@@ -270,25 +288,17 @@ pub(crate) fn submit_request_with_entries(
                 Body::multipart(&fields, &file_parts)
             } else if enctype == "text/plain" {
                 let text = fields.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect::<String>();
-                Body::text("text/plain", &text)
+                Body { content_type: "text/plain".into(), data: enc.encode_html(&text) }
             } else {
-                Body::form(&fields)
+                let data = fields.iter().map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v))).collect::<Vec<_>>().join("&");
+                Body { content_type: "application/x-www-form-urlencoded".into(), data: data.into_bytes() }
             };
             Request::post(url, body)
         }
         _ => {
             // GET: replace the query with the urlencoded data set, in the
             // form's encoding (accept-charset, else the document's).
-            use rabbithole_net::encoding::{percent_encode_after_encoding, Encoding};
-            use rabbithole_net::url::{in_set, EncodeSet};
-            let enc = doc
-                .attr(form, "accept-charset")
-                .and_then(|v| v.split_ascii_whitespace().find_map(Encoding::for_label))
-                .or_else(|| Encoding::for_label(&doc.character_set))
-                .unwrap_or(Encoding::UTF_8)
-                .output_encoding();
-            let encode = |s: &str| percent_encode_after_encoding(enc, s, |b| in_set(EncodeSet::FormUrlencoded, b), true);
-            let query = fields.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect::<Vec<_>>().join("&");
+            let query = fields.iter().map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v))).collect::<Vec<_>>().join("&");
             url.query = Some(query);
             url.fragment = None;
             Request::get(url)
