@@ -1871,6 +1871,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "border-image-width" => "1".into(),
         "border-image-outset" => "0".into(),
         "border-image-repeat" => "stretch".into(),
+        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref().copied().unwrap_or_default().get(prop).unwrap_or(Length::Px(0.0)) {
+            Length::Auto => "auto".into(),
+            Length::Percent(p) => format!("{}%", images::number(p)),
+            Length::Calc(v, p) if p == 0.0 => px(v),
+            Length::Calc(v, p) if v == 0.0 => format!("{}%", images::number(p)),
+            Length::Calc(v, p) => format!("calc({}% + {})", images::number(p), px(v)),
+            l => length_css(&l, 0.0),
+        },
         "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
             mask_border_css(s.mask_border.as_deref().cloned().unwrap_or_default(), prop)
         }

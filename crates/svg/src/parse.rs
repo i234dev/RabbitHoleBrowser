@@ -282,6 +282,12 @@ impl<'a> Builder<'a> {
         attr_ci(self.doc, n, name)
     }
 
+    /// A geometry property (`x`, `cx`, `r`, ...): the page's computed
+    /// value (CSS or the attribute), else the attribute.
+    fn geo(&self, n: NodeId, name: &str) -> Option<String> {
+        (self.style_of)(n, name).or_else(|| self.attr(n, name).map(str::to_string))
+    }
+
     fn href(&self, n: NodeId) -> Option<String> {
         self.attr(n, "href")
             .or_else(|| self.attr(n, "xlink:href"))
@@ -486,34 +492,34 @@ impl<'a> Builder<'a> {
                 mk(Kind::Shape(path), Vec::new())
             }
             "rect" => {
-                let x = length_or(self.attr(n, "x"), vw, 0.0);
-                let y = length_or(self.attr(n, "y"), vh, 0.0);
+                let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
+                let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
                 let w = length_or(self.attr(n, "width"), vw, 0.0);
                 let h = length_or(self.attr(n, "height"), vh, 0.0);
                 if w <= 0.0 || h <= 0.0 {
                     return None;
                 }
-                let rx_attr = self.attr(n, "rx").and_then(parse_length).map(|l| l.resolve(vw));
-                let ry_attr = self.attr(n, "ry").and_then(parse_length).map(|l| l.resolve(vh));
+                let rx_attr = self.geo(n, "rx").as_deref().and_then(parse_length).map(|l| l.resolve(vw));
+                let ry_attr = self.geo(n, "ry").as_deref().and_then(parse_length).map(|l| l.resolve(vh));
                 let rx = rx_attr.or(ry_attr).unwrap_or(0.0).clamp(0.0, w / 2.0);
                 let ry = ry_attr.or(rx_attr).unwrap_or(0.0).clamp(0.0, h / 2.0);
                 let path = rect_path(Rect::new(x, y, w, h), rx, ry);
                 mk(Kind::Shape(path), Vec::new())
             }
             "circle" => {
-                let cx = length_or(self.attr(n, "cx"), vw, 0.0);
-                let cy = length_or(self.attr(n, "cy"), vh, 0.0);
-                let r = length_or(self.attr(n, "r"), diag, 0.0);
+                let cx = length_or(self.geo(n, "cx").as_deref(), vw, 0.0);
+                let cy = length_or(self.geo(n, "cy").as_deref(), vh, 0.0);
+                let r = length_or(self.geo(n, "r").as_deref(), diag, 0.0);
                 if r <= 0.0 {
                     return None;
                 }
                 mk(Kind::Shape(ellipse(cx, cy, r, r)), Vec::new())
             }
             "ellipse" => {
-                let cx = length_or(self.attr(n, "cx"), vw, 0.0);
-                let cy = length_or(self.attr(n, "cy"), vh, 0.0);
-                let rx_attr = self.attr(n, "rx").and_then(parse_length).map(|l| l.resolve(vw));
-                let ry_attr = self.attr(n, "ry").and_then(parse_length).map(|l| l.resolve(vh));
+                let cx = length_or(self.geo(n, "cx").as_deref(), vw, 0.0);
+                let cy = length_or(self.geo(n, "cy").as_deref(), vh, 0.0);
+                let rx_attr = self.geo(n, "rx").as_deref().and_then(parse_length).map(|l| l.resolve(vw));
+                let ry_attr = self.geo(n, "ry").as_deref().and_then(parse_length).map(|l| l.resolve(vh));
                 let rx = rx_attr.or(ry_attr).unwrap_or(0.0);
                 let ry = ry_attr.or(rx_attr).unwrap_or(0.0);
                 if rx <= 0.0 || ry <= 0.0 {
@@ -554,8 +560,8 @@ impl<'a> Builder<'a> {
             "image" => {
                 let href = self.href(n)?;
                 let image = decode_data_url(&href)?;
-                let x = length_or(self.attr(n, "x"), vw, 0.0);
-                let y = length_or(self.attr(n, "y"), vh, 0.0);
+                let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
+                let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
                 let w = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.width as f32);
                 let h = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.height as f32);
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));

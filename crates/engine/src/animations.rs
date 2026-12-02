@@ -134,6 +134,13 @@ enum Prop {
     MaskBorderSlice,
     MaskBorderWidth,
     MaskBorderOutset,
+    Cx,
+    Cy,
+    R,
+    Rx,
+    Ry,
+    X,
+    Y,
 }
 
 const ALL: &[Prop] = &[
@@ -240,6 +247,13 @@ const ALL: &[Prop] = &[
     Prop::MaskBorderSlice,
     Prop::MaskBorderWidth,
     Prop::MaskBorderOutset,
+    Prop::Cx,
+    Prop::Cy,
+    Prop::R,
+    Prop::Rx,
+    Prop::Ry,
+    Prop::X,
+    Prop::Y,
 ];
 
 impl Prop {
@@ -348,6 +362,13 @@ impl Prop {
             Prop::MaskBorderSlice => "mask-border-slice",
             Prop::MaskBorderWidth => "mask-border-width",
             Prop::MaskBorderOutset => "mask-border-outset",
+            Prop::Cx => "cx",
+            Prop::Cy => "cy",
+            Prop::R => "r",
+            Prop::Rx => "rx",
+            Prop::Ry => "ry",
+            Prop::X => "x",
+            Prop::Y => "y",
         }
     }
 
@@ -600,6 +621,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
                 _ => Val::Biw(mb.image.outset),
             }
         }
+        Cx | Cy | R | Rx | Ry | X | Y => Val::L(s.svg_geometry.as_deref().copied().unwrap_or_default().get(p.name()).unwrap_or(Length::Px(0.0))),
     }
 }
 
@@ -799,6 +821,12 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.text_indent_flags = *flags;
         }
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
+        (Cx | Cy | R | Rx | Ry | X | Y, Val::L(l)) => {
+            let mut g = s.svg_geometry.as_deref().copied().unwrap_or_default();
+            // (Radii are not negative.)
+            g.set(p.name(), if matches!(p, R | Rx | Ry) { clamp_lp(*l) } else { *l });
+            s.svg_geometry = if g == rabbithole_style::SvgGeometry::default() { None } else { Some(Box::new(g)) };
+        }
         (MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset, v) => {
             let mut mb = s.mask_border.as_deref().cloned().unwrap_or_default();
             // (Slices, widths and outsets are not negative.)

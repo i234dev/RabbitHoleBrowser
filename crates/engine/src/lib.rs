@@ -2472,6 +2472,12 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
                 let inherited = if node == n { 16.0 } else { doc.parent(node).and_then(|p| styles.get(p)).map_or(16.0, |p| p.computed_font_size()) };
                 (size != inherited).then(|| format!("{size}px"))
             }
+            // Geometry properties: the computed value (the attribute or CSS).
+            "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref()?.get(prop)? {
+                rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
+                rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
+                _ => None,
+            },
             // Likewise the page's font family list.
             "font-family" => {
                 let inherited = if node == n { None } else { doc.parent(node).and_then(|p| styles.get(p)).map(|p| &p.font_family_list) };

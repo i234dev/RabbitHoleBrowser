@@ -2480,6 +2480,51 @@ pub fn lang_code(tag: &str) -> u8 {
     }
 }
 
+/// SVG presentation attributes that set the property of the same name on
+/// every SVG element (SVG 2 §6.6; geometry properties are only mapped for
+/// the elements they apply to).
+const SVG_PRESENTATION: &[&str] = &[
+    "alignment-baseline", "baseline-shift", "clip-path", "clip-rule", "color", "color-interpolation",
+    "color-interpolation-filters", "cursor", "direction", "display", "dominant-baseline", "fill", "fill-opacity",
+    "fill-rule", "filter", "flood-color", "flood-opacity", "font-family", "font-size", "font-size-adjust",
+    "font-stretch", "font-style", "font-variant", "font-weight", "glyph-orientation-vertical", "image-rendering",
+    "letter-spacing", "lighting-color", "marker-end", "marker-mid", "marker-start", "mask", "mask-type", "opacity",
+    "overflow", "paint-order", "pointer-events", "shape-rendering", "stop-color", "stop-opacity", "stroke",
+    "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+    "stroke-opacity", "stroke-width", "text-anchor", "text-decoration", "text-overflow", "text-rendering",
+    "transform-origin", "unicode-bidi", "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode",
+];
+
+/// The presentation attributes of an SVG element as declarations.
+fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
+    let tag = el.tag.as_str();
+    // (The animation elements' `fill` is their own attribute.)
+    let animation = matches!(tag, "animate" | "animateMotion" | "animateTransform" | "animatemotion" | "animatetransform" | "set");
+    // (Geometry attributes, which differ from element to element, are not
+    // mapped: every shape would get its own declarations and no shared
+    // style. The renderer reads them, and CSS geometry properties, itself.)
+    for (name, value) in &el.attrs {
+        let name = name.as_str();
+        let mapped = SVG_PRESENTATION.contains(&name) && !(animation && name == "fill");
+        // (A value cannot add other declarations.)
+        if !mapped || value.contains([';', '{', '}', '!']) || value.trim().is_empty() {
+            continue;
+        }
+        if matches!(name, "font-size" | "letter-spacing" | "word-spacing" | "baseline-shift") {
+            // Unitless SVG lengths are px.
+            let v = value.trim();
+            if v.parse::<f32>().is_ok() {
+                css.push_str(&format!("{name}:{v}px;"));
+                continue;
+            }
+        }
+        css.push_str(name);
+        css.push(':');
+        css.push_str(value);
+        css.push(';');
+    }
+}
+
 fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
     let el = doc.element(node)?;
     let mut css = String::new();
@@ -2509,6 +2554,9 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
             }
         }
         _ => {}
+    }
+    if el.ns == rabbithole_dom::Namespace::Svg {
+        svg_presentation_css(el, &mut css);
     }
     if let Some(c) = el.attr("bgcolor") {
         css.push_str(&format!("background-color:{};", legacy_color(c)));
@@ -3190,6 +3238,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 _ => bi.repeat = src.repeat,
             }
             to.border_image = Some(Box::new(bi));
+        }
+        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => {
+            let v = from.svg_geometry.as_deref().copied().unwrap_or_default().get(prop).unwrap_or(Length::Px(0.0));
+            let mut g = to.svg_geometry.as_deref().copied().unwrap_or_default();
+            g.set(prop, v);
+            to.svg_geometry = if g == SvgGeometry::default() { None } else { Some(Box::new(g)) };
         }
         "mask-border" => to.mask_border = from.mask_border.clone(),
         "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
