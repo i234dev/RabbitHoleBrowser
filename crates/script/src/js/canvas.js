@@ -677,7 +677,10 @@
       const tm = Object.create(TextMetrics.prototype);
       const align = alignOffset(this[S].state, r.width);
       const base = baselineOffset(this[S].state.textBaseline, r);
-      hidden(tm, S, { width: r.width, actualBoundingBoxLeft: align, actualBoundingBoxRight: r.width - align, fontBoundingBoxAscent: r.fontAscent - base, fontBoundingBoxDescent: r.fontDescent + base, actualBoundingBoxAscent: r.ascent - base, actualBoundingBoxDescent: r.descent + base, emHeightAscent: r.fontAscent - base, emHeightDescent: r.fontDescent + base, hangingBaseline: r.fontAscent * 0.8 - base, alphabeticBaseline: -base, ideographicBaseline: -r.fontDescent - base });
+      // The em square split in the font's ascent : descent proportion.
+      const asc = r.fontAscent, desc = r.fontDescent, em = r.size || (asc + desc);
+      const emAscent = asc + desc > 0 ? em * asc / (asc + desc) : em;
+      hidden(tm, S, { width: r.width, actualBoundingBoxLeft: align - r.inkLeft, actualBoundingBoxRight: r.inkRight - align, fontBoundingBoxAscent: asc - base, fontBoundingBoxDescent: desc + base, actualBoundingBoxAscent: r.ascent - base, actualBoundingBoxDescent: r.descent + base, emHeightAscent: emAscent - base, emHeightDescent: em - emAscent + base, hangingBaseline: asc * 0.8 - base, alphabeticBaseline: -base, ideographicBaseline: -desc - base });
       return tm;
     }
     setLineDash(segments) { const s = Array.from(segments).map(Number); if (s.some((v) => !(v >= 0) || !isFinite(v))) return; this[S].state.lineDash = s.length % 2 ? s.concat(s) : s; }
