@@ -531,6 +531,7 @@ impl ScriptHost {
             worker_csp: None,
             worker_referrer_policy: None,
             script_referrer_policies: HashMap::default(),
+            script_nonces: HashMap::default(),
             service_worker: service_context,
             live_freed: Default::default(),
             doc_parsers: HashMap::default(),
@@ -1324,6 +1325,14 @@ impl ScriptHost {
     /// else the document's.
     pub(crate) fn request_referrer_policy(&self, env: &dyn HostEnv) -> rabbithole_net::ReferrerPolicy {
         self.state.borrow().worker_referrer_policy.unwrap_or_else(|| env.referrer_policy())
+    }
+
+    /// Remember the nonce of the script element `node` run as `name`, for
+    /// the module imports it makes.
+    pub fn note_script_nonce(&mut self, name: &str, node: NodeId, doc: &Document) {
+        if let Some(nonce) = doc.attr(node, "nonce").filter(|n| !n.is_empty()) {
+            self.state.borrow_mut().script_nonces.insert(name.to_string(), nonce.to_string());
+        }
     }
 
     /// Set the referrer policy of a worker realm.

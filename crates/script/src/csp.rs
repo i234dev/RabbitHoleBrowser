@@ -40,11 +40,31 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
     out
 }
 
-/// Would an enforced policy block a request for `url`? (No reports: for
-/// speculative requests such as module prefetches.)
-pub(crate) fn would_block(effective: &str, url: &Url) -> bool {
+/// Would an enforced policy block a module request for `url` whose
+/// importing script had `nonce`? (No reports: for speculative requests
+/// such as module prefetches.)
+pub(crate) fn would_block_module(url: &Url, nonce: Option<&str>) -> bool {
     let policies = policies();
-    !policies.is_empty() && csp::check_url(&policies, effective, url, false).iter().any(|v| !v.report_only)
+    !policies.is_empty() && csp::check_script_element(&policies, url, nonce, None, false, false).iter().any(|v| !v.report_only)
+}
+
+/// Check a module request: script modules as script elements that are not
+/// parser-inserted, with the nonce of the script that imports them; JSON
+/// and CSS modules by their own directive.
+pub(crate) fn blocks_module(realm: &mut Realm, effective: &str, url: &Url, nonce: Option<&str>, redirected: bool) -> bool {
+    if effective != "script-src-elem" {
+        return blocks(realm, effective, url, redirected, None);
+    }
+    let policies = policies();
+    if policies.is_empty() {
+        return false;
+    }
+    let violations = csp::check_script_element(&policies, url, nonce, None, false, redirected);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report(realm, v, url, None);
+    }
+    blocked
 }
 
 /// Check a request for `url` (`effective`: its effective directive, e.g.
