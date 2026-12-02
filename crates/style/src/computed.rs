@@ -1218,6 +1218,53 @@ impl Default for BorderImage {
     }
 }
 
+/// The SVG geometry properties (SVG 2 §9.1): `cx`, `cy`, `r`, `rx`, `ry`,
+/// `x` and `y` (`Auto` for `rx` / `ry` is `auto`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgGeometry {
+    pub cx: Length,
+    pub cy: Length,
+    pub r: Length,
+    pub rx: Length,
+    pub ry: Length,
+    pub x: Length,
+    pub y: Length,
+}
+
+impl Default for SvgGeometry {
+    fn default() -> Self {
+        SvgGeometry { cx: Length::Px(0.0), cy: Length::Px(0.0), r: Length::Px(0.0), rx: Length::Auto, ry: Length::Auto, x: Length::Px(0.0), y: Length::Px(0.0) }
+    }
+}
+
+impl SvgGeometry {
+    pub fn get(&self, name: &str) -> Option<Length> {
+        Some(match name {
+            "cx" => self.cx,
+            "cy" => self.cy,
+            "r" => self.r,
+            "rx" => self.rx,
+            "ry" => self.ry,
+            "x" => self.x,
+            "y" => self.y,
+            _ => return None,
+        })
+    }
+
+    pub fn set(&mut self, name: &str, v: Length) {
+        match name {
+            "cx" => self.cx = v,
+            "cy" => self.cy = v,
+            "r" => self.r = v,
+            "rx" => self.rx = v,
+            "ry" => self.ry = v,
+            "x" => self.x = v,
+            "y" => self.y = v,
+            _ => {}
+        }
+    }
+}
+
 /// The `mask-border` longhands (CSS Masking 1 §8): the `border-image`
 /// model with its own initial values, and `mask-border-mode`.
 #[derive(Debug, Clone, PartialEq)]
@@ -2096,6 +2143,8 @@ pub struct ComputedStyle {
     pub border_image: Option<Box<BorderImage>>,
     /// `mask-border-*` (None: all initial).
     pub mask_border: Option<Box<MaskBorder>>,
+    /// SVG geometry properties (None: all initial).
+    pub svg_geometry: Option<Box<SvgGeometry>>,
     /// Corner radii (top-left, top-right, bottom-right, bottom-left), each
     /// (horizontal, vertical). `border_radius` keeps the largest for
     /// compatibility with older code paths.
@@ -2525,6 +2574,7 @@ impl ComputedStyle {
             mask_layers: Vec::new(),
             border_image: None,
             mask_border: None,
+            svg_geometry: None,
             border_radii: [(Length::ZERO, Length::ZERO); 4],
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),
