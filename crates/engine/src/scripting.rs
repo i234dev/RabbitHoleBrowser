@@ -800,8 +800,15 @@ impl HostEnv for EngineEnv<'_> {
     fn open_event_source(&mut self, url: Url, with_credentials: bool) -> Option<Result<rabbithole_net::EventSource, String>> {
         Some(rabbithole_net::EventSource::connect(&self.engine.loader.fetcher, &url, with_credentials, Some(&self.page.url), None))
     }
-    fn image_pixels(&mut self, node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
-        self.page.images.get(&node).filter(|img| !img.broken).map(|img| (img.width, img.height, img.pixels().to_vec()))
+    fn image_pixels(&mut self, node: NodeId, honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
+        let img = self.page.images.get(&node).filter(|img| !img.broken)?.clone();
+        // Only images turned by their EXIF orientation look at the style.
+        if let Some(raw) = img.unoriented.as_ref().filter(|_| honor_orientation) {
+            if self.computed_style(node).is_some_and(|s| s.image_orientation_none) {
+                return Some((raw.width, raw.height, raw.pixels().to_vec()));
+            }
+        }
+        Some((img.width, img.height, img.pixels().to_vec()))
     }
     fn set_canvas_surface(&mut self, node: NodeId, surface: u32, width: u32, height: u32) -> bool {
         crate::present::canvas_surface_shown(self.page, node, surface, width, height);

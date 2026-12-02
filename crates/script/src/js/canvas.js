@@ -653,7 +653,7 @@
       markDirty(sf);
     }
     drawImage(image, ...a) {
-      const src = sourcePixels(image);
+      const src = sourcePixels(image, true);
       if (!src) return;
       let sx = 0, sy = 0, sw = src.width, sh = src.height, dx, dy, dw, dh;
       if (a.length === 2) { [dx, dy] = a; dw = sw; dh = sh; }
@@ -685,7 +685,7 @@
     createPattern(image, repetition) {
       // A canvas with no pixels cannot be a pattern source.
       if ((isA(image, HTMLCanvasElement) || image instanceof OffscreenCanvas) && (!image.width || !image.height)) throw domError("Failed to execute 'createPattern': The image argument is a canvas element with a width or height of 0.", 'InvalidStateError');
-      const src = sourcePixels(image);
+      const src = sourcePixels(image, true);
       if (!src) return null;
       repetition = repetition === null || repetition === '' ? 'repeat' : String(repetition);
       if (!['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].includes(repetition)) throw new SyntaxError(`Failed to execute 'createPattern': The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
@@ -908,13 +908,15 @@
     if (surface && surface.originClean === false) throw domError(`Failed to execute '${what}': Tainted canvases may not be exported.`, 'SecurityError');
   }
   // Pixels of a CanvasImageSource: { width, height, data }.
-  function sourcePixels(image) {
+  // (`forDrawing`: drawImage and createPattern draw a same-origin image
+  // as stored under `image-orientation: none`.)
+  function sourcePixels(image, forDrawing) {
     if (isA(image, HTMLCanvasElement)) { const s = surfaceOf(image); if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
     if (image instanceof OffscreenCanvas) { const s = image[S].surface; if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
     if (image instanceof ImageBitmap) { if (image[S].closed) throw domError('The image source is detached.', 'InvalidStateError'); return image[S]; }
     if (image instanceof ImageData) return { width: image.width, height: image.height, data: image.data };
     if (isA(image, HTMLImageElement) || isA(image, g.SVGImageElement)) {
-      const p = N.imagePixels(image);
+      const p = N.imagePixels(image, !!forDrawing && isA(image, HTMLImageElement) && sourceOriginClean(image));
       if (!p) { if (image.complete && image.naturalWidth === 0 && image.getAttribute('src')) throw domError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError'); return null; }
       return { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data) };
     }
