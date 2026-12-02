@@ -561,6 +561,11 @@
     // realm's documents) keeps its state, and its media element algorithms,
     // in its own realm.
     if (N.realmGlobalOf(el) !== g) return;
+    // <track> elements: the text track processing model (js/html.js).
+    if (what === 'tracksrc' || what === 'trackinserted' || what === 'trackremoved') {
+      if (N.trackMutation) N.trackMutation(el, what);
+      return;
+    }
     const s = st(el);
     if (what === 'src') {
       if (el.hasAttribute('src') || s.networkState !== NETWORK_EMPTY) loadAlgorithm(el);
