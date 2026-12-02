@@ -611,6 +611,9 @@ impl Loader {
                     }
                 }
                 match el.tag.as_str() {
+                    // (A type other than text/css makes a style element
+                    // hold no style sheet.)
+                    "style" if el.attr("type").is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css")) => {}
                     "style" => {
                         let media = el.attr("media").map(|m| m.to_string());
                         sources.push((Src::Inline(doc.text_content(n), media), scope));
@@ -2888,6 +2891,7 @@ fn stylesheet_signature(doc: &Document) -> u64 {
             "style" => {
                 0u8.hash(&mut h);
                 el.attr("media").hash(&mut h);
+                el.attr("type").hash(&mut h);
                 for c in doc.children(n) {
                     if let Some(t) = doc.text(c) {
                         t.hash(&mut h);

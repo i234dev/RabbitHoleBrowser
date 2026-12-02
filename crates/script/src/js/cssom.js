@@ -956,6 +956,10 @@
       if (!rel.includes('stylesheet') || !el.getAttribute('href')) return null;
     }
     if (!el.isConnected) return null;
+    if (!isLink && el.hasAttribute('type')) {
+      const t = el.getAttribute('type');
+      if (t !== '' && t.toLowerCase() !== 'text/css') return null;
+    }
     const source = isLink ? el.href : el.textContent;
     const children = isLink ? null : el.childNodes;
     let rec = ownerSheets.get(el);
