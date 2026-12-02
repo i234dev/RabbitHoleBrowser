@@ -159,7 +159,12 @@
         P.bezierCurveTo(st, ps[0] + k * ds[0], ps[1] + k * ds[1], pe[0] - k * de[0], pe[1] - k * de[1], pe[0], pe[1]);
       }
     },
-    arc(st, x, y, r, a0, a1, ccw = false) { if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError'); P.ellipse(st, x, y, r, r, 0, a0, a1, ccw); },
+    arc(st, x, y, r, a0, a1, ccw = false) {
+      // Non-finite arguments are ignored before the radius is checked.
+      if (![x, y, r, a0, a1].every((v) => Number.isFinite(+v))) return;
+      if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError');
+      P.ellipse(st, x, y, r, r, 0, a0, a1, ccw);
+    },
     arcTo(st, x1, y1, x2, y2, r) {
       if (!ok(x1, y1, x2, y2, r)) return;
       if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError');
@@ -207,7 +212,8 @@
       if (w < 0) { [ul, ur] = [ur, ul]; [ll, lr] = [lr, ll]; }
       if (h < 0) { [ul, ll] = [ll, ul]; [ur, lr] = [lr, ur]; }
       const top = ul[0] + ur[0], right = ur[1] + lr[1], bottom = lr[0] + ll[0], left = ul[1] + ll[1];
-      const f = Math.min(1, Math.abs(w) / (top || Infinity), Math.abs(h) / (right || Infinity), Math.abs(w) / (bottom || Infinity), Math.abs(h) / (left || Infinity));
+      const fit = (len, sum) => (sum > 0 ? Math.abs(len) / sum : Infinity);
+      const f = Math.min(1, fit(w, top), fit(h, right), fit(w, bottom), fit(h, left));
       [ul, ur, lr, ll] = [ul, ur, lr, ll].map((r) => [r[0] * f, r[1] * f]);
       const sx = w < 0 ? -1 : 1, sy = h < 0 ? -1 : 1;
       const corner = (cx, cy, r, fromX, fromY, toX, toY) => {
