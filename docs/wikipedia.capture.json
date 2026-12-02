@@ -1,10 +1,10 @@
 {
-  "browser_version": "0.2.58",
-  "source_revision_before_documentation_commit": "5251fa7ed17e5d5a51572bcdea4182705a991785",
-  "binary": "CI artifact browser-ubuntu-latest-5251fa7ed17e5d5a51572bcdea4182705a991785 (run 46741706713) on Dell WSL2 x86-64",
+  "browser_version": "0.2.59",
+  "source_revision_before_documentation_commit": "cd170b57755188469b2518aef381edc5b0357473",
+  "binary": "CI artifact browser-ubuntu-latest-cd170b57755188469b2518aef381edc5b0357473 (run 46947522979) on Dell WSL2 x86-64",
   "profile": "release",
   "jit": "on (default)",
-  "binary_sha256": "971c57d5b437b82750cfae29bc5931fc07fb418d2d57456d37526950cf6ad08b",
+  "binary_sha256": "0daf5bfa30ecb004f3a5d1709f4bfa731fae47a2d0fd0342965b61f8cc64bac3",
   "performance_measurement": false,
   "url": "https://en.wikipedia.org/wiki/Web_browser",
   "title": "Web browser - Wikipedia",
@@ -14,6 +14,6 @@
     1100,
     800
   ],
-  "captured_utc": "2026-12-01T21:19:21+00:00",
+  "captured_utc": "2026-12-02T19:48:17+00:00",
   "png_sha256": "78a1be10cddf8d4c58e1f544d9b580c5e3dd6184a351b18885198f5d05554bb1"
 }
