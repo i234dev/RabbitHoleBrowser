@@ -456,7 +456,10 @@ fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     if n.doc != 0 {
         return Ok(Value::Null);
     }
-    match with_env(|env| env.image_pixels(n.node)) {
+    // (Second argument: honor `image-orientation: none`, for canvas
+    // drawing from same-origin images.)
+    let honor_orientation = arg(args, 1).truthy();
+    match with_env(|env| env.image_pixels(n.node, honor_orientation)) {
         Some((w, h, rgba)) => {
             let ab = crate::fetch::make_array_buffer(realm, rgba);
             Ok(object_from(realm, vec![("width", Value::Number(w as f64)), ("height", Value::Number(h as f64)), ("data", ab)]))

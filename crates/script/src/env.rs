@@ -174,7 +174,10 @@ pub trait HostEnv {
         }
     }
     /// Decoded pixels of a loaded image element: (width, height, RGBA).
-    fn image_pixels(&mut self, _node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
+    /// With `honor_orientation`, an element whose computed
+    /// `image-orientation` is `none` gives its pixels as stored, without
+    /// the EXIF orientation.
+    fn image_pixels(&mut self, _node: NodeId, _honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
     /// A canvas bitmap to render for `node` (straight RGBA), or `None`.
