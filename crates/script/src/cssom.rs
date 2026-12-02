@@ -137,6 +137,85 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
     }
 }
 
+/// The longhands of a box shorthand: four sides (top, right, bottom,
+/// left) or two flow-relative ones (start, end).
+fn box_longhands(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
+        "padding" => &["padding-top", "padding-right", "padding-bottom", "padding-left"],
+        "inset" => &["top", "right", "bottom", "left"],
+        "border-width" => &["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
+        "border-style" => &["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
+        "border-color" => &["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
+        "margin-block" => &["margin-block-start", "margin-block-end"],
+        "margin-inline" => &["margin-inline-start", "margin-inline-end"],
+        "padding-block" => &["padding-block-start", "padding-block-end"],
+        "padding-inline" => &["padding-inline-start", "padding-inline-end"],
+        "inset-block" => &["inset-block-start", "inset-block-end"],
+        "inset-inline" => &["inset-inline-start", "inset-inline-end"],
+        "border-block-width" => &["border-block-start-width", "border-block-end-width"],
+        "border-block-style" => &["border-block-start-style", "border-block-end-style"],
+        "border-block-color" => &["border-block-start-color", "border-block-end-color"],
+        "border-inline-width" => &["border-inline-start-width", "border-inline-end-width"],
+        "border-inline-style" => &["border-inline-start-style", "border-inline-end-style"],
+        "border-inline-color" => &["border-inline-start-color", "border-inline-end-color"],
+        _ => return None,
+    })
+}
+
+/// The box shorthand a longhand belongs to (the first listed).
+fn box_shorthand_of(longhand: &str) -> Option<&'static str> {
+    const SHORTHANDS: [&str; 18] = ["margin", "padding", "inset", "border-width", "border-style", "border-color", "margin-block", "margin-inline",
+        "padding-block", "padding-inline", "inset-block", "inset-inline", "border-block-width", "border-block-style", "border-block-color",
+        "border-inline-width", "border-inline-style", "border-inline-color"];
+    SHORTHANDS.into_iter().find(|s| box_longhands(s).is_some_and(|l| l.contains(&longhand)))
+}
+
+/// The longhand values of a box shorthand (1-4 side values, or 1-2
+/// flow-relative ones; CSS-wide keywords apply to all). None for values
+/// left as written (variable references, wrong counts).
+fn expand_box(name: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
+    let longhands = box_longhands(name)?;
+    if css_wide(value) {
+        return Some(longhands.iter().map(|l| (*l, value.to_string())).collect());
+    }
+    let tokens = rabbithole_css::Tokenizer::tokenize(value);
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if", "inherit"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        return None;
+    }
+    let parts: Vec<String> = rabbithole_style::values::components(&tokens).iter().map(|c| tokens_to_css(c)).collect();
+    if parts.iter().any(|p| css_wide(p)) {
+        return None;
+    }
+    let values: Vec<String> = match (longhands.len(), parts.as_slice()) {
+        (4, [a]) => vec![a.clone(), a.clone(), a.clone(), a.clone()],
+        (4, [a, b]) => vec![a.clone(), b.clone(), a.clone(), b.clone()],
+        (4, [a, b, c]) => vec![a.clone(), b.clone(), c.clone(), b.clone()],
+        (4, [a, b, c, d]) => vec![a.clone(), b.clone(), c.clone(), d.clone()],
+        (2, [a]) => vec![a.clone(), a.clone()],
+        (2, [a, b]) => vec![a.clone(), b.clone()],
+        _ => return None,
+    };
+    Some(longhands.iter().copied().zip(values).collect())
+}
+
+/// A box shorthand's value from its longhands' values (the shortest
+/// form).
+fn combine_box(values: &[&str]) -> Option<String> {
+    if values.iter().any(|v| css_wide(v)) {
+        return values.iter().all(|v| *v == values[0]).then(|| values[0].to_string());
+    }
+    Some(match values {
+        [a, b] if a == b => a.to_string(),
+        [a, b] => format!("{a} {b}"),
+        [t, r, b, l] if t == r && r == b && b == l => t.to_string(),
+        [t, r, b, l] if t == b && r == l => format!("{t} {r}"),
+        [t, r, b, l] if r == l => format!("{t} {r} {b}"),
+        [t, r, b, l] => format!("{t} {r} {b} {l}"),
+        _ => return None,
+    })
+}
+
 fn css_wide(value: &str) -> bool { matches!(value,"inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule") }
 
 fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
@@ -172,6 +251,11 @@ impl DeclList {
     fn push(&mut self, name: String, value: String, important: bool) {
         if let Some(longhands) = expand_place(&name,&value) {
             self.items.extend(longhands.into_iter().map(|(k,v)| (k.into(),v,important)));
+        } else if let Some(longhands) = expand_box(&name,&value) {
+            for (k,v) in longhands {
+                self.items.retain(|(n,_,_)| n != k);
+                self.items.push((k.into(),v,important));
+            }
         } else if let Some(longhands) = expand_grid(&name,&value) {
             for (k,v) in longhands {
                 self.items.retain(|(n,_,_)| n != k);
@@ -195,6 +279,16 @@ impl DeclList {
         rabbithole_style::props::grid_css::shorthand(prop, &get).map(|v| (v,important))
     }
 
+    /// A box shorthand from its longhands, when they can form one.
+    fn box_shorthand(&self, prop: &str) -> Option<(String,bool)> {
+        let longhands = box_longhands(prop)?;
+        let values: Vec<(&str,bool)> = longhands.iter().map(|l| self.direct(l)).collect::<Option<_>>()?;
+        let important = values[0].1;
+        if values.iter().any(|(_,imp)| *imp != important) { return None; }
+        let texts: Vec<&str> = values.iter().map(|(v,_)| *v).collect();
+        combine_box(&texts).map(|v| (v,important))
+    }
+
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
@@ -211,6 +305,9 @@ impl DeclList {
         if rabbithole_style::props::grid_css::longhands(prop).is_some() {
             return self.grid_shorthand(prop).unwrap_or_default();
         }
+        if let Some(shorthand) = self.box_shorthand(prop) {
+            return shorthand;
+        }
         if let Some([a,b]) = paired_longhands(prop) {
             if let (Some((a,pa)),Some((b,pb))) = (self.direct(a),self.direct(b)) {
                 if pa==pb {
@@ -226,9 +323,28 @@ impl DeclList {
     fn css_text(&self) -> String {
         let mut out = String::new();
         let mut items = self.items.iter().peekable();
+        // Longhands already serialized through their box shorthand.
+        let mut done: Vec<&str> = Vec::new();
         while let Some((name,value,important)) = items.next() {
             let mut property = name.as_str();
             let mut text = value.clone();
+            if done.contains(&property) {
+                continue;
+            }
+            if let Some(shorthand) = box_shorthand_of(property) {
+                if let Some((v,imp)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
+                    let _ = imp;
+                    done.extend(box_longhands(shorthand).unwrap_or(&[]).iter().copied());
+                    property = shorthand;
+                    text = v;
+                    if !out.is_empty() { out.push(' '); }
+                    out.push_str(property);
+                    out.push_str(": "); out.push_str(&text);
+                    if *important { out.push_str(" !important"); }
+                    out.push(';');
+                    continue;
+                }
+            }
             if let Some((next,other,priority)) = items.peek() {
                 let shorthand = match (property,next.as_str()) {
                     ("position-try-order","position-try-fallbacks") => Some("position-try"),
@@ -256,8 +372,9 @@ impl DeclList {
     fn remove(&mut self, prop: &str) {
         let longhands = paired_longhands(prop);
         let grid = rabbithole_style::props::grid_css::longhands(prop);
+        let sides = box_longhands(prop);
         self.items.retain(|(k,_,_)| k != prop && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
-            && !grid.is_some_and(|l| l.contains(&k.as_str())));
+            && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str())));
     }
 }
 
@@ -926,8 +1043,77 @@ fn anchor_style(node: NodeRef, prop: &str, frame: Option<u64>, style: std::rc::R
     style
 }
 
+/// The physical property a flow-relative (logical) one maps to in the
+/// element's writing mode and direction (CSS Logical 1 §4), or None.
+fn physical_property(prop: &str, mode: rabbithole_style::WritingMode, rtl: bool) -> Option<String> {
+    use rabbithole_style::WritingMode;
+    let vertical = mode != WritingMode::HorizontalTb;
+    let (block_start, block_end) = match mode {
+        WritingMode::HorizontalTb => ("top", "bottom"),
+        WritingMode::VerticalRl => ("right", "left"),
+        WritingMode::VerticalLr | WritingMode::SidewaysLr => ("left", "right"),
+    };
+    let (inline_start, inline_end) = match (mode, rtl) {
+        (WritingMode::HorizontalTb, false) => ("left", "right"),
+        (WritingMode::HorizontalTb, true) => ("right", "left"),
+        (WritingMode::SidewaysLr, false) => ("bottom", "top"),
+        (WritingMode::SidewaysLr, true) => ("top", "bottom"),
+        (_, false) => ("top", "bottom"),
+        (_, true) => ("bottom", "top"),
+    };
+    let (inline_dim, block_dim) = if vertical { ("height", "width") } else { ("width", "height") };
+    match prop {
+        "inline-size" => return Some(inline_dim.into()),
+        "block-size" => return Some(block_dim.into()),
+        "min-inline-size" => return Some(format!("min-{inline_dim}")),
+        "min-block-size" => return Some(format!("min-{block_dim}")),
+        "max-inline-size" => return Some(format!("max-{inline_dim}")),
+        "max-block-size" => return Some(format!("max-{block_dim}")),
+        _ => {}
+    }
+    // Corners: border-<block>-<inline>-radius.
+    let corner = |b: &str, i: &str| {
+        let v = if b == "start" { block_start } else { block_end };
+        let h = if i == "start" { inline_start } else { inline_end };
+        // The physical corner names its vertical side first.
+        let (y, x) = if matches!(v, "top" | "bottom") { (v, h) } else { (h, v) };
+        format!("border-{y}-{x}-radius")
+    };
+    for (b, i) in [("start", "start"), ("start", "end"), ("end", "start"), ("end", "end")] {
+        if prop == format!("border-{b}-{i}-radius") {
+            return Some(corner(b, i));
+        }
+    }
+    let side = |s: &str| match s {
+        "block-start" => Some(block_start),
+        "block-end" => Some(block_end),
+        "inline-start" => Some(inline_start),
+        "inline-end" => Some(inline_end),
+        _ => None,
+    };
+    for (prefix, suffix) in [("margin-", ""), ("padding-", ""), ("inset-", ""), ("border-", "-width"), ("border-", "-style"), ("border-", "-color")] {
+        let Some(rest) = prop.strip_prefix(prefix) else { continue };
+        let Some(logical) = rest.strip_suffix(suffix).filter(|_| !suffix.is_empty() || !rest.contains("-width") && !rest.contains("-style") && !rest.contains("-color")) else { continue };
+        if let Some(physical) = side(logical) {
+            return Some(if prefix == "inset-" { physical.to_string() } else { format!("{prefix}{physical}{suffix}") });
+        }
+    }
+    None
+}
+
 /// Computed value of `prop` for a node, as a CSS string.
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
+    // Flow-relative properties read their physical associates.
+    if prop.contains("inline") || prop.contains("block") || prop.starts_with("border-start-") || prop.starts_with("border-end-") {
+        let style = match frame_id_of(n.doc) {
+            Some(frame) => with_env(|env| env.frame_computed_style(frame, n.node)),
+            None if n.doc == 0 => with_env(|env| env.computed_style(n.node)),
+            None => None,
+        };
+        if let Some(physical) = style.and_then(|s| physical_property(prop, s.writing_mode, s.direction == rabbithole_style::Direction::Rtl)) {
+            return computed_value(n, &physical);
+        }
+    }
     if let Some(frame) = frame_id_of(n.doc) {
         // A same-origin frame's document. Grid templates have a dedicated
         // final-layout query; the other existing frame values use style.
@@ -1359,8 +1545,13 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                     if *z != 0.0 { format!("{x} {y} {z}px") } else if y != "0px" { format!("{x} {y}") } else { x }
                 }
                 Some(rabbithole_style::TransformOp::Rotate3d(x, y, z, a)) => {
-                    // (Six decimals at most: radians round-trip with noise.)
-                    let deg = rabbithole_style::color_calc::fmt_number(f64::from(a.to_degrees()));
+                    // (Six significant digits: radians round-trip with noise.)
+                    let deg = {
+                        let v = f64::from(a.to_degrees());
+                        let scale = if v == 0.0 || !v.is_finite() { 0 } else { (5 - v.abs().log10().floor() as i32).clamp(0, 6) };
+                        let f = 10f64.powi(scale);
+                        rabbithole_style::color_calc::fmt_number((v * f).round() / f)
+                    };
                     match (*x, *y, *z) {
                         (x, y, z) if x == 0.0 && y == 0.0 && z > 0.0 => format!("{deg}deg"),
                         (x, y, z) if y == 0.0 && z == 0.0 && x > 0.0 => format!("x {deg}deg"),
