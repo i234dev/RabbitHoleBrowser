@@ -70,9 +70,9 @@ pub enum Calc {
     Func(String, Vec<Calc>),
 }
 
-const MATH_FUNCTIONS: [&str; 23] = [
+const MATH_FUNCTIONS: [&str; 24] = [
     "calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow",
-    "sqrt", "hypot", "log", "exp", "-webkit-calc", "progress",
+    "sqrt", "hypot", "log", "exp", "-webkit-calc", "progress", "calc-mix",
 ];
 
 pub fn is_math_function(name: &str) -> bool {
@@ -291,6 +291,44 @@ fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
                     Calc::Func(name.into(), v?)
                 }
                 "mod" | "rem" | "atan2" | "pow" if args.len() == 2 => Calc::Func(name, all()?),
+                "calc-mix" => {
+                    // `<calc-sum> <percentage>?` items: the weights left out
+                    // share what remains of 100%, and weights adding up to
+                    // more than 100% are scaled down to it.
+                    let mut items: Vec<(Calc, Option<f64>)> = Vec::new();
+                    for a in &args {
+                        let at = a.iter().rposition(|t| !matches!(t, Token::Whitespace))?;
+                        let weighted = matches!(a[at], Token::Percentage(_)) && a[..at].iter().any(|t| !matches!(t, Token::Whitespace))
+                            && matches!(a.get(at.wrapping_sub(1)), Some(Token::Whitespace));
+                        if weighted {
+                            let Token::Percentage(w) = a[at] else { return None };
+                            let w = wide(w);
+                            if !(0.0..=100.0).contains(&w) {
+                                return None;
+                            }
+                            items.push((parse_sum(&a[..at], keywords)?, Some(w)));
+                        } else {
+                            items.push((parse_sum(a, keywords)?, None));
+                        }
+                    }
+                    if items.is_empty() {
+                        return None;
+                    }
+                    let given: f64 = items.iter().filter_map(|i| i.1).sum();
+                    let missing = items.iter().filter(|i| i.1.is_none()).count();
+                    let share = if missing > 0 { ((100.0 - given).max(0.0)) / missing as f64 } else { 0.0 };
+                    let mut weights: Vec<f64> = items.iter().map(|i| i.1.unwrap_or(share)).collect();
+                    let total: f64 = weights.iter().sum();
+                    if total > 100.0 {
+                        weights.iter_mut().for_each(|w| *w *= 100.0 / total);
+                    }
+                    let mut v = Vec::new();
+                    for ((c, _), w) in items.into_iter().zip(weights) {
+                        v.push(c);
+                        v.push(Calc::Num(w / 100.0));
+                    }
+                    Calc::Func(name, v)
+                }
                 "progress" if args.len() == 3 => {
                     // `no-clamp` keeps the progress outside [0, 1].
                     let first = args[0];
@@ -455,6 +493,17 @@ impl Calc {
                     // (The step of `round()` may only be omitted for numbers.)
                     n if n.starts_with("round") => same().filter(|t| args.len() == 2 || *t == Ty::NUMBER),
                     "progress" | "progress-no-clamp" => same().map(|_| Ty::NUMBER),
+                    "calc-mix" => {
+                        let mut t = None;
+                        for a in args.iter().step_by(2) {
+                            let at = a.ty_with(pct)?;
+                            if t.is_some_and(|t| t != at) {
+                                return None;
+                            }
+                            t = Some(at);
+                        }
+                        t
+                    }
                     "sign" => {
                         args[0].ty_with(pct)?;
                         Some(Ty::NUMBER)
@@ -563,6 +612,13 @@ impl Calc {
                         }
                     }
                     "mod" | "rem" => modulo(name == "mod", a(0)?, a(1)?),
+                    "calc-mix" => {
+                        let mut sum = 0.0;
+                        for pair in args.chunks(2) {
+                            sum += pair[0].eval(key, length)? * pair.get(1)?.eval(key, length)?;
+                        }
+                        sum
+                    }
                     "progress" | "progress-no-clamp" => {
                         let (v, from, to) = (a(0)?, a(1)?, a(2)?);
                         let p = (v - from) / (to - from);
@@ -748,6 +804,26 @@ impl Calc {
                 }
                 out.extend(rest);
                 if out.len() == 1 { out.pop().unwrap_or(Calc::Num(0.0)) } else { Calc::Prod(out) }
+            }
+            Calc::Func(name, args) if name == "calc-mix" => {
+                // Zero weights drop out; one item of 100% is its value; all
+                // numeric items of one unit fold.
+                let mut pairs: Vec<(Calc, f64)> = args.chunks(2)
+                    .map(|c| (c[0].clone().simplify_in(p).canonical(), match c.get(1) { Some(Calc::Num(w)) => *w, _ => 0.0 }))
+                    .collect();
+                if pairs.iter().all(|(_, w)| *w == 0.0) {
+                    let first = pairs.swap_remove(0).0;
+                    return Calc::Prod(vec![Calc::Num(0.0), first]).simplify_in(p);
+                }
+                pairs.retain(|(_, w)| *w != 0.0);
+                let units: Vec<Option<String>> = pairs.iter().map(|(c, _)| c.numeric().map(|(_, u)| u.to_string())).collect();
+                let same = units.iter().all(|u| u.is_some()) && units.windows(2).all(|w| w[0] == w[1])
+                    && (p || units.first().cloned().flatten().as_deref() != Some("%"));
+                if same || (pairs.len() == 1 && pairs[0].1 == 1.0) {
+                    let sum = Calc::Sum(pairs.into_iter().map(|(c, w)| Calc::Prod(vec![Calc::Num(w), c])).collect());
+                    return sum.simplify_in(p);
+                }
+                Calc::Func(name, pairs.into_iter().flat_map(|(c, w)| [c, Calc::Num(w)]).collect())
             }
             Calc::Func(name, args) => {
                 let mut args: Vec<Calc> = args.into_iter().map(|a| a.simplify_in(p).canonical()).collect();
@@ -956,6 +1032,10 @@ impl Calc {
                     "round-down" => format!("round(down, {})", args.join(", ")),
                     "round-to-zero" => format!("round(to-zero, {})", args.join(", ")),
                     "progress-no-clamp" => format!("progress(no-clamp {})", args.join(", ")),
+                    "calc-mix" => {
+                        let items: Vec<String> = args.chunks(2).map(|p| format!("{} {}%", p[0], p.get(1).map_or("0".to_string(), |w| fmt_number(w.parse::<f64>().unwrap_or(0.0) * 100.0)))).collect();
+                        format!("calc-mix({})", items.join(", "))
+                    }
                     n => format!("{n}({})", args.join(", ")),
                 }
             }

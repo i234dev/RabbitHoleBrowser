@@ -102,7 +102,7 @@
     ['place-content',['align-content','justify-content']]
   ]);
   const cssWide = new Set(['initial','inherit','unset','revert','revert-layer','revert-rule']);
-  const typedValue = (value) => /anchor(?:-size)?\(|--[\w-]+\(|(?:calc|calc-size|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|progress)\(/i.test(value);
+  const typedValue = (value) => /anchor(?:-size)?\(|--[\w-]+\(|(?:calc|calc-size|calc-mix|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|progress)\(/i.test(value);
   const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name;
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
