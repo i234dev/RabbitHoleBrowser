@@ -27,7 +27,21 @@ pub struct AttrSelector {
     pub op: AttrOp,
     pub value: String,
     pub case_insensitive: bool,
+    /// No `i`/`s` flag and an attribute whose value HTML compares without
+    /// ASCII case on HTML elements in HTML documents (HTML "case-sensitivity
+    /// of selectors").
+    pub html_case_insensitive: bool,
 }
+
+/// Attributes whose values selectors match ASCII case-insensitively on
+/// HTML elements in HTML documents.
+const HTML_CASE_INSENSITIVE_ATTRS: &[&str] = &[
+    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked", "clear", "codetype",
+    "color", "compact", "declare", "defer", "dir", "direction", "disabled", "enctype", "face", "frame",
+    "hreflang", "http-equiv", "lang", "language", "link", "media", "method", "multiple", "nohref", "noresize",
+    "noshade", "nowrap", "readonly", "rel", "rev", "rules", "scope", "scrolling", "selected", "shape",
+    "target", "text", "type", "valign", "valuetype", "vlink",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pseudo {
@@ -634,7 +648,7 @@ impl<'a> SelectorParser<'a> {
         self.skip_ws();
         let op = match self.peek() {
             None if self.eof_closes => {
-                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false });
+                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false, html_case_insensitive: false });
             }
             Some(Token::CloseBracket) => {
                 self.pos += 1;
@@ -644,6 +658,7 @@ impl<'a> SelectorParser<'a> {
                     op: AttrOp::Exists,
                     value: String::new(),
                     case_insensitive: false,
+                    html_case_insensitive: false,
                 });
             }
             Some(Token::Delim('=')) => {
@@ -674,7 +689,9 @@ impl<'a> SelectorParser<'a> {
         };
         self.skip_ws();
         let mut ci = false;
+        let mut flag_given = false;
         if let Some(Token::Ident(flag)) = self.peek() {
+            flag_given = true;
             ci = flag.eq_ignore_ascii_case("i");
             if !ci && !flag.eq_ignore_ascii_case("s") { return None; }
             self.pos += 1;
@@ -686,10 +703,12 @@ impl<'a> SelectorParser<'a> {
             None if eof_closes => {}
             _ => return None,
         }
+        let html_case_insensitive = !flag_given && namespace.is_none() && HTML_CASE_INSENSITIVE_ATTRS.iter().any(|a| a.eq_ignore_ascii_case(&name));
         Some(AttrSelector {
             any_namespace, namespace,
             name,
             op,
+            html_case_insensitive,
             value,
             case_insensitive: ci,
         })
@@ -1723,7 +1742,7 @@ fn child_index(doc: &Document, node: NodeId, of_type: bool, from_end: bool) -> i
 pub fn attr_value_matches(a: &AttrSelector, v: Option<&str>) -> bool {
     let Some(v) = v else { return false };
     a.op == AttrOp::Exists
-        || if a.case_insensitive {
+        || if a.case_insensitive || a.html_case_insensitive {
             attr_op_matches(&a.op, &v.to_ascii_lowercase(), &a.value.to_ascii_lowercase())
         } else {
             attr_op_matches(&a.op, v, &a.value)
@@ -1787,7 +1806,8 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
         }
     }
     for a in &c.attrs {
-        let matches_value = |v: &str| a.op == AttrOp::Exists || if a.case_insensitive {
+        let ci = a.case_insensitive || (a.html_case_insensitive && doc.is_html && el.ns == rabbithole_dom::Namespace::Html);
+        let matches_value = |v: &str| a.op == AttrOp::Exists || if ci {
             attr_op_matches(&a.op, &v.to_ascii_lowercase(), &a.value.to_ascii_lowercase())
         } else {
             attr_op_matches(&a.op, v, &a.value)
