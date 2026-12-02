@@ -907,7 +907,7 @@ fn webgl2_interfaces_queries_and_context_selection_are_independent() {
  console.log(gl instanceof WebGL2RenderingContext,gl instanceof WebGLRenderingContext,Object.prototype.toString.call(gl),gl===c.getContext('webgl2'),c.getContext('webgl')===null,c.getContext('2d')===null);
  console.log(gl.getParameter(gl.VERSION).startsWith('WebGL 2.0'),gl.getParameter(gl.SHADING_LANGUAGE_VERSION).includes('3.00'),gl.getParameter(gl.VERTEX_ARRAY_BINDING)===null,gl.getParameter(gl.MAX_ELEMENT_INDEX));
  console.log(typeof one.createVertexArray,one.getParameter(0x85B5)===null,one.getError()===one.INVALID_ENUM);
- console.log(gl.createQuery()===null,gl.getError()===gl.INVALID_OPERATION,gl.createSampler()===null,gl.getError()===gl.INVALID_OPERATION);
+ console.log(gl.createQuery() instanceof WebGLQuery,gl.getError()===gl.NO_ERROR,gl.createSampler() instanceof WebGLSampler,gl.getError()===gl.NO_ERROR);
  gl.getParameter(0x8A2F);console.log(gl.getError()===gl.INVALID_ENUM);
  const off=new OffscreenCanvas(2,2),other=off.getContext('webgl2');off.width=4;console.log(other instanceof WebGL2RenderingContext,other.drawingBufferWidth,off.getContext('webgl')===null);
  "#,
