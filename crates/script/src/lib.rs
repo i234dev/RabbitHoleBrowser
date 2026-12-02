@@ -1299,6 +1299,15 @@ impl ScriptHost {
         self.state.try_borrow().ok().and_then(|s| s.location_override.clone())
     }
 
+    /// `document_url` as a request's referrer source: the URL scripts moved
+    /// the document to (same origin), else `document_url`.
+    pub(crate) fn referrer_source(&self, document_url: rabbithole_net::Url) -> rabbithole_net::Url {
+        self.location_override()
+            .and_then(|href| rabbithole_net::Url::parse_absolute(&href))
+            .filter(|url| url.origin() == document_url.origin())
+            .unwrap_or(document_url)
+    }
+
     /// The location `href` as scripts see it (after pushState).
     pub fn location_href(&self, env: &mut dyn HostEnv) -> String {
         match &self.state.borrow().location_override {

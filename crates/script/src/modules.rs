@@ -333,7 +333,8 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
         r
     } else {
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
-        with_env(|env| env.fetch(module_request(&url, referer)))
+        let request = module_request(&url, referer);
+        with_env(|env| env.fetch(request))
     };
     let (text, kind) = match resp {
         Ok(r) if r.status < 400 => (rabbithole_net::decode_text(&r.body, r.charset.as_deref()), module_kind(&url, &r.content_type)),
@@ -384,8 +385,10 @@ fn load_module(realm: &mut Realm, referrer: &str, specifier: &str) -> Result<Mod
     Ok(id)
 }
 
+/// A module script request with the document's referrer policy.
 fn module_request(url: &Url, referer: Url) -> rabbithole_net::Request {
-    rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer)
+    let policy = with_env(|env| env.referrer_policy());
+    rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy)
 }
 
 /// Start background requests for the dependencies of the module at
@@ -427,7 +430,8 @@ fn prefetch_requests(realm: &mut Realm, id: ModuleId) {
                 continue;
             }
         }
-        if let Some(rx) = with_env(|env| env.fetch_background(module_request(&url, doc_url.clone()))) {
+        let request = module_request(&url, doc_url.clone());
+        if let Some(rx) = with_env(|env| env.fetch_background(request)) {
             state().borrow_mut().modules.prefetch.in_flight.insert(key, rx);
         }
     }
