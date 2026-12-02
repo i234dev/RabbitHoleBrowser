@@ -1432,8 +1432,14 @@ pub fn interpolate(a: &Abs, b: &Abs, t: f64, method: cs::HueMethod) -> Abs {
 /// lightness and hue until the clipped color is within a just-noticeable
 /// difference.
 pub fn gamut_map_srgb(c: &Abs) -> V3 {
+    gamut_map_to(c, Space::Srgb)
+}
+
+/// CSS Color 4 gamut mapping of `c` into the RGB space `space` (sRGB or
+/// Display P3): reduce OKLCh chroma until clipping is imperceptible.
+pub fn gamut_map_to(c: &Abs, space: Space) -> V3 {
     // (Missing components are zero for painting: no carrying forward.)
-    let srgb = from_linear(Space::Srgb, c.linear());
+    let srgb = from_linear(space, c.linear());
     let inside = |v: &V3| v.iter().all(|x| (-1e-6..=1.0 + 1e-6).contains(x));
     if inside(&srgb) {
         return srgb.map(|v| v.clamp(0.0, 1.0));
@@ -1449,9 +1455,9 @@ pub fn gamut_map_srgb(c: &Abs) -> V3 {
     const JND: f64 = 0.02;
     const EPSILON: f64 = 0.0001;
     let clip = |v: V3| v.map(|x| x.clamp(0.0, 1.0));
-    let to_srgb = |l: V3| from_linear(Space::Srgb, to_linear(Space::Oklch, l));
+    let to_srgb = |l: V3| from_linear(space, to_linear(Space::Oklch, l));
     let delta_eok = |a: V3, b: V3| {
-        let (x, y) = (cs::linear_to_oklab(decode(a)), cs::linear_to_oklab(decode(b)));
+        let (x, y) = (cs::linear_to_oklab(to_linear(space, a)), cs::linear_to_oklab(to_linear(space, b)));
         ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2)).sqrt()
     };
     let clipped = clip(srgb);
