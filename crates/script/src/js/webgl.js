@@ -97,7 +97,8 @@
   }
   function buffer(s, target) {
     target >>>= 0;
-    if (target !== GL.ARRAY_BUFFER && target !== GL.ELEMENT_ARRAY_BUFFER) { flag(s, GL.INVALID_ENUM); return null; }
+    const generic = s.version === 2 && [0x8F36, 0x8F37, 0x8A11, 0x8C8E, 0x88EB, 0x88EC].includes(target);
+    if (target !== GL.ARRAY_BUFFER && target !== GL.ELEMENT_ARRAY_BUFFER && !generic) { flag(s, GL.INVALID_ENUM); return null; }
     const object = s.bindings[target];
     if (!object) { flag(s, GL.INVALID_OPERATION); return null; }
     return objects.get(object);
@@ -330,7 +331,7 @@
     }
     bufferData(target, data, usage) {
       required('bufferData', 3, arguments); const s = state(this); target >>>= 0; const b = buffer(s, target); if (!b) return;
-      usage >>>= 0; if (![GL.STATIC_DRAW, GL.DYNAMIC_DRAW, GL.STREAM_DRAW].includes(usage)) { flag(s, GL.INVALID_ENUM); return; }
+      usage >>>= 0; if (![GL.STATIC_DRAW, GL.DYNAMIC_DRAW, GL.STREAM_DRAW].includes(usage) && !(s.version === 2 && [0x88E1, 0x88E2, 0x88E5, 0x88E6, 0x88E9, 0x88EA].includes(usage))) { flag(s, GL.INVALID_ENUM); return; }
       let r, size;
       if (typeof data === 'number') { size = offset(s, data); if (size === null) return; if (size > limits.maxUploadBytes) { flag(s, GL.OUT_OF_MEMORY); return; } r = call(s, 'bufferSize', target, size); }
       else { const bytes = data === null ? new Uint8Array(0) : dataView(data); size = bytes.byteLength; if (size > limits.maxUploadBytes) { flag(s, GL.OUT_OF_MEMORY); return; } r = call(s, 'bufferData', target, bytes); }
@@ -686,9 +687,41 @@
     hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if (args.length > maxArgs) { flag(s, GL.INVALID_OPERATION); return null; } return base.apply(this, args); });
   }
   for (const [name, value] of entries({ ...GL, VERTEX_ARRAY_BINDING: 0x85B5, MAX_ELEMENT_INDEX: 0x8D6B, VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9, READ_FRAMEBUFFER_BINDING: 0x8CAA, DRAW_FRAMEBUFFER_BINDING: 0x8CA6, BACK: 0x0405, READ_BUFFER: 0x0C02, DRAW_BUFFER0: 0x8825, MAX_DRAW_BUFFERS: 0x8824, MAX_COLOR_ATTACHMENTS: 0x8CDF })) { defineProperty(WebGL2RenderingContext, name, { value, enumerable: true }); if (!(name in WebGL2RenderingContext.prototype)) defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true }); }
-  for (const name of ['drawRangeElements', 'vertexAttribIPointer', 'vertexAttribI4i', 'vertexAttribI4ui', 'vertexAttribI4iv', 'vertexAttribI4uiv', 'compressedTexImage3D', 'compressedTexSubImage3D', 'invalidateFramebuffer', 'invalidateSubFramebuffer', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'copyBufferSubData', 'getBufferSubData', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createQuery', 'deleteQuery', 'isQuery', 'beginQuery', 'endQuery', 'getQuery', 'getQueryParameter', 'createSampler', 'deleteSampler', 'isSampler', 'bindSampler', 'samplerParameteri', 'samplerParameterf', 'getSamplerParameter', 'fenceSync', 'isSync', 'deleteSync', 'clientWaitSync', 'waitSync', 'getSyncParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'getFragDataLocation', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfv', 'clearBufferfi', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
+  for (const name of ['compressedTexImage3D', 'compressedTexSubImage3D', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createQuery', 'deleteQuery', 'isQuery', 'beginQuery', 'endQuery', 'getQuery', 'getQueryParameter', 'createSampler', 'deleteSampler', 'isSampler', 'bindSampler', 'samplerParameteri', 'samplerParameterf', 'getSamplerParameter', 'fenceSync', 'isSync', 'deleteSync', 'clientWaitSync', 'waitSync', 'getSyncParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
   {
     const gl2 = (name, fn) => hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); return fn(s, ...args); });
+    gl2('vertexAttribIPointer', (s, location, size, type, stride, byteOffset) => {
+      const i = index(s, location); if (i === null) return; size |= 0; stride |= 0; byteOffset = offset(s, byteOffset); if (byteOffset === null) return;
+      if (size < 1 || size > 4 || stride < 0 || stride > 255) { flag(s, GL.INVALID_VALUE); return; }
+      if (!call(s, 'attribIPointer', i, size, type >>> 0, stride, byteOffset).error) Object.assign(s.attribs[i], { size, type: type >>> 0, normalized: false, integer: true, stride, offset: byteOffset, buffer: s.bindings[GL.ARRAY_BUFFER] || null });
+    });
+    gl2('vertexAttribI4i', (s, location, x, y, z, w) => { const i = index(s, location); if (i !== null) call(s, 'attribI', i, x | 0, y | 0, z | 0, w | 0, true); });
+    gl2('vertexAttribI4ui', (s, location, x, y, z, w) => { const i = index(s, location); if (i !== null) call(s, 'attribI', i, x >>> 0, y >>> 0, z >>> 0, w >>> 0, false); });
+    gl2('vertexAttribI4iv', (s, location, v) => { const i = index(s, location); const a = Array.from(v); if (a.length < 4) { flag(s, GL.INVALID_VALUE); return; } if (i !== null) call(s, 'attribI', i, a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0, true); });
+    gl2('vertexAttribI4uiv', (s, location, v) => { const i = index(s, location); const a = Array.from(v); if (a.length < 4) { flag(s, GL.INVALID_VALUE); return; } if (i !== null) call(s, 'attribI', i, a[0] >>> 0, a[1] >>> 0, a[2] >>> 0, a[3] >>> 0, false); });
+    hidden(WebGL2RenderingContext.prototype, 'drawRangeElements', function (mode, start, end, count, type, off) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if ((end >>> 0) < (start >>> 0)) { flag(s, GL.INVALID_VALUE); return; } this.drawElements(mode, count, type, off); });
+    gl2('getFragDataLocation', (s, program, name) => { const p = owned(s, program, 'Program'); if (!p) return -1; const r = call(s, 'fragDataLocation', p.id, String(name)); return r.error ? -1 : r.value; });
+    gl2('invalidateFramebuffer', (s, target) => { target >>>= 0; if (![0x8D40, 0x8CA8, 0x8CA9].includes(target)) flag(s, GL.INVALID_ENUM); });
+    gl2('invalidateSubFramebuffer', (s, target) => { target >>>= 0; if (![0x8D40, 0x8CA8, 0x8CA9].includes(target)) flag(s, GL.INVALID_ENUM); });
+    const clearBuffer = (kind) => (s, buffer, drawbuffer, values, srcOffset = 0) => {
+      buffer >>>= 0; const list = Array.from(values); const need = buffer === 0x1800 ? 4 : 1; const off = srcOffset >>> 0;
+      if (list.length - off < need) { flag(s, GL.INVALID_VALUE); return; }
+      const v = list.slice(off, off + 4).map((x) => kind === 0 ? Math.fround(+x) : kind === 1 ? x | 0 : x >>> 0);
+      if (kind !== 0 && buffer !== 0x1800 && buffer !== 0x1802) { flag(s, GL.INVALID_ENUM); return; }
+      if (kind === 0 && buffer === 0x1802) { flag(s, GL.INVALID_ENUM); return; }
+      changed(s, call(s, 'clearBuffer', buffer, drawbuffer | 0, kind === 0 ? v[0] : 0, v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0));
+    };
+    gl2('clearBufferfv', clearBuffer(0)); gl2('clearBufferiv', clearBuffer(1)); gl2('clearBufferuiv', clearBuffer(2));
+    gl2('clearBufferfi', (s, buffer, drawbuffer, depth, stencil) => { buffer >>>= 0; if (buffer !== 0x84F9) { flag(s, GL.INVALID_ENUM); return; } changed(s, call(s, 'clearBuffer', buffer, drawbuffer | 0, Math.fround(+depth), 0, 0, 0, 0)); });
+    gl2('copyBufferSubData', (s, read, write, ro, wo, size) => { call(s, 'copyBufferSubData', read >>> 0, write >>> 0, +ro, +wo, +size); });
+    gl2('getBufferSubData', (s, target, srcByteOffset, dst, dstOffset = 0, length = 0) => {
+      if (!ArrayBuffer.isView(dst)) throw new TypeError('Expected an ArrayBufferView');
+      const view = dataView(dst), unit = dst.BYTES_PER_ELEMENT || 1, start = (dstOffset >>> 0) * unit;
+      const bytes = length ? (length >>> 0) * unit : view.byteLength - start;
+      if (start > view.byteLength || start + bytes > view.byteLength) { flag(s, GL.INVALID_VALUE); return; }
+      const r = call(s, 'getBufferSubData', target >>> 0, +srcByteOffset, bytes); if (r.error) return;
+      view.set(new Uint8Array(r.value), start);
+    });
     gl2('texImage3D', (s, ...a) => { if (a.length < 10) throw new TypeError('Not enough arguments'); uploadTexture(s, false, a, 3); });
     gl2('texSubImage3D', (s, ...a) => { if (a.length < 11) throw new TypeError('Not enough arguments'); uploadTexture(s, true, a, 3); });
     gl2('texStorage2D', (s, target, levels, internal, w, h) => { call(s, 'texStorage', target >>> 0, levels | 0, internal >>> 0, w | 0, h | 0, 1); });

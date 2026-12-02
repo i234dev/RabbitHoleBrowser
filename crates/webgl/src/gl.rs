@@ -230,3 +230,6 @@ pub const POINTS: u32 = 0x0000;
 pub const LINES: u32 = 0x0001;
 pub const LINE_LOOP: u32 = 0x0002;
 pub const LINE_STRIP: u32 = 0x0003;
+pub const COLOR: u32 = 0x1800;
+pub const DEPTH: u32 = 0x1801;
+pub const STENCIL: u32 = 0x1802;
