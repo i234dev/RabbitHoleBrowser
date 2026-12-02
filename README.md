@@ -20,7 +20,7 @@ _Both images were produced by RabbitHole's renderer: every pixel comes from its 
 
 ## Status (v0.2.59)
 
-[Download RabbitHole 0.2.58 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.58).
+[Download RabbitHole 0.2.59 for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/tag/v0.2.59).
 
 RabbitHole is young but already runs real, heavy sites: Google search,
 YouTube (playback with sound and AV1/VP9 video), Wikipedia,
