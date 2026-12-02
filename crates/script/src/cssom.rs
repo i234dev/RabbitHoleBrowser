@@ -275,7 +275,7 @@ fn border_parts(value: &str) -> Option<[String; 3]> {
 fn border_side_css(parts: [&str; 3]) -> String {
     let initial = ["medium", "none", "currentcolor"];
     let kept: Vec<&str> = parts.iter().zip(initial).filter(|(v, i)| **v != *i).map(|(v, _)| *v).collect();
-    if kept.is_empty() { "medium".into() } else { kept.join(" ") }
+    if kept.is_empty() { "none".into() } else { kept.join(" ") }
 }
 
 fn css_wide(value: &str) -> bool { matches!(value,"inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule") }

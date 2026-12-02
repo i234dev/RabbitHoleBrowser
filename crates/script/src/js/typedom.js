@@ -103,13 +103,24 @@
 
   // ------------------------------------------------------------ CSSStyleValue
 
+  // (Operations check their receiver, and their argument count.)
+  const brand = (o, C) => {
+    if (o === null || typeof o !== 'object' || !(o instanceof C) || !o[S]) throw new TypeError('Illegal invocation');
+  };
+  const needs = (args, n, name) => {
+    if (args.length < n) throw new TypeError(`${name} requires ${n} argument(s)`);
+  };
+
   class CSSStyleValue {
-    constructor(token) {
+    constructor(token = undefined) {
       if (token !== INTERNAL) ILLEGAL();
     }
-    toString() { return this[S]?.text ?? ''; }
-    static parse(property, cssText) { return parseValue(property, cssText, false)[0]; }
-    static parseAll(property, cssText) { return parseValue(property, cssText, true); }
+    toString() {
+      brand(this, CSSStyleValue);
+      return this[S].text ?? '';
+    }
+    static parse(property, cssText) { needs(arguments, 2, 'parse'); return parseValue(property, cssText, false)[0]; }
+    static parseAll(property, cssText) { needs(arguments, 2, 'parseAll'); return parseValue(property, cssText, true); }
   }
   tag(CSSStyleValue, 'CSSStyleValue');
   // An opaque value of `property` (not representable by a subclass).
@@ -132,7 +143,7 @@
   };
 
   class CSSNumericValue extends CSSStyleValue {
-    constructor(token) {
+    constructor(token = undefined) {
       if (token !== INTERNAL) ILLEGAL();
       super(INTERNAL);
     }
@@ -164,6 +175,8 @@
     max(...values) { return minmax(this, values.map(rectify), true); }
     equals(...values) { return values.map(rectify).every((v) => equalValues(this, v)); }
     to(unit) {
+      brand(this, CSSNumericValue);
+      needs(arguments, 1, 'to');
       const u = unitName(unit);
       if (!u) throw syntaxError(`Invalid unit '${unit}'`);
       const sum = sumValue(this);
@@ -173,6 +186,7 @@
       return new CSSUnitValue(converted, u);
     }
     toSum(...units) {
+      brand(this, CSSNumericValue);
       const wanted = units.map((u) => {
         const n = unitName(u);
         if (!n) throw syntaxError(`Invalid unit '${u}'`);
@@ -193,6 +207,7 @@
       return new CSSMathSum(...out.map((o) => new CSSUnitValue(o.value, o.unit)));
     }
     static parse(cssText) {
+      needs(arguments, 1, 'parse');
       const tokens = tokenize(String(cssText)).filter((t) => t.type !== 'ws');
       const node = parseNumeric(tokens);
       if (!node) throw syntaxError(`'${cssText}' is not a numeric value`);
@@ -316,7 +331,7 @@
   tag(CSSUnitValue, 'CSSUnitValue');
 
   class CSSMathValue extends CSSNumericValue {
-    constructor(token) {
+    constructor(token = undefined) {
       if (token !== INTERNAL) ILLEGAL();
       super(INTERNAL);
     }
@@ -326,7 +341,7 @@
   tag(CSSMathValue, 'CSSMathValue');
 
   class CSSNumericArray {
-    constructor(token, items) {
+    constructor(token = undefined, items = []) {
       if (token !== INTERNAL) ILLEGAL();
       this[S] = items;
       items.forEach((v, i) => Object.defineProperty(this, i, { value: v, enumerable: true }));
@@ -736,7 +751,7 @@
   }
 
   class CSSImageValue extends CSSStyleValue {
-    constructor(token) {
+    constructor(token = undefined) {
       if (token !== INTERNAL) ILLEGAL();
       super(INTERNAL);
     }
@@ -751,7 +766,7 @@
   const isNumber = (v) => v instanceof CSSNumericValue && sameExponents(v[S].type, emptyType());
 
   class CSSTransformComponent {
-    constructor(token) { if (token !== INTERNAL) ILLEGAL(); }
+    constructor(token = undefined) { if (token !== INTERNAL) ILLEGAL(); }
     get is2D() { return this[S].is2D; }
     set is2D(v) { this[S].is2D = !!v; }
     toMatrix() {
@@ -762,7 +777,7 @@
   tag(CSSTransformComponent, 'CSSTransformComponent');
   const numberish = (v) => (typeof v === 'number' ? new CSSUnitValue(v, 'number') : v);
   class CSSTranslate extends CSSTransformComponent {
-    constructor(x, y, z) {
+    constructor(x, y, z = undefined) {
       super(INTERNAL);
       if (!isLengthish(x) || !isLengthish(y) || (z !== undefined && !isLength(z))) throw new TypeError('CSSTranslate needs lengths');
       this[S] = { x, y, z: z === undefined ? new CSSUnitValue(0, 'px') : z, is2D: z === undefined };
@@ -774,7 +789,8 @@
   }
   tag(CSSTranslate, 'CSSTranslate');
   class CSSRotate extends CSSTransformComponent {
-    constructor(...args) {
+    constructor(first, ...rest) {
+      const args = [first, ...rest];
       super(INTERNAL);
       if (args.length === 1) {
         if (!isAngle(args[0])) throw new TypeError('CSSRotate needs an angle');
@@ -793,7 +809,7 @@
   }
   tag(CSSRotate, 'CSSRotate');
   class CSSScale extends CSSTransformComponent {
-    constructor(x, y, z) {
+    constructor(x, y, z = undefined) {
       super(INTERNAL);
       [x, y] = [x, y].map(numberish);
       if (z !== undefined) z = numberish(z);
@@ -905,9 +921,18 @@
       }
       if (j > start) args.push(tokens.slice(start, j));
       i = j + 1;
-      const v = args.map(parseNumeric);
-      if (v.some((x) => !x)) return null;
+      const raw = args.map(parseNumeric);
+      if (raw.some((x) => !x)) return null;
       const zero = (u) => new CSSUnitValue(0, u);
+      // (A unitless zero is a length or an angle where those are taken.)
+      const lengthArgs = ['translate', 'translatex', 'translatey', 'translatez', 'translate3d', 'perspective'];
+      const angleArgs = ['rotate', 'rotatex', 'rotatey', 'rotatez', 'skew', 'skewx', 'skewy'];
+      const v = raw.map((x, i) => {
+        if (!(x instanceof CSSUnitValue) || x.unit !== 'number' || x.value !== 0) return x;
+        if (lengthArgs.includes(f.name)) return zero('px');
+        if (angleArgs.includes(f.name) || (f.name === 'rotate3d' && i === 3)) return zero('deg');
+        return x;
+      });
       try {
         switch (f.name) {
           case 'translate': out.push(new CSSTranslate(v[0], v[1] || zero('px'))); break;
@@ -1043,7 +1068,7 @@
   const knownProperty = (p) => p.startsWith('--') || g.CSS.supports(p, 'initial');
 
   class StylePropertyMapReadOnly {
-    constructor(token) { if (token !== INTERNAL) ILLEGAL(); }
+    constructor(token = undefined) { if (token !== INTERNAL) ILLEGAL(); }
     get(property) {
       property = normalizeProperty(property);
       if (!knownProperty(property)) throw new TypeError(`Unknown property '${property}'`);
@@ -1211,6 +1236,15 @@
       Object.defineProperty(g.CSS, name, { value: factory(u), writable: true, configurable: true, enumerable: true });
     }
   }
+
+  // Value iterators are the Array ones (Web IDL iterable<T>).
+  for (const C of [CSSUnparsedValue, CSSNumericArray, CSSTransformValue]) {
+    for (const k of ['entries', 'keys', 'values', 'forEach']) {
+      Object.defineProperty(C.prototype, k, { value: Array.prototype[k], writable: true, enumerable: true, configurable: true });
+    }
+    Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  }
+  Object.defineProperty(StylePropertyMapReadOnly.prototype.forEach, 'length', { value: 1 });
 
   define('CSSStyleValue', CSSStyleValue);
   define('CSSNumericValue', CSSNumericValue);
