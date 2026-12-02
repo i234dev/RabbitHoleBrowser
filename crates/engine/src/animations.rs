@@ -435,6 +435,9 @@ enum Val {
     /// A color that is not a legacy sRGB color (CSS Color 4 §12.1).
     Cw(rabbithole_style::color_model::Abs),
     L(Length),
+    /// `text-indent`: the length and its `each-line` / `hanging` flags
+    /// (which only interpolate when equal).
+    Indent(Length, u8),
     T(Vec<TransformOp>),
     /// `visibility`, and whether it is `collapse` (then `Hidden`).
     V(Visibility, bool),
@@ -559,7 +562,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         OutlineWidth => Val::F(s.outline_width),
         OutlineOffset => Val::F(s.outline_offset),
         WordSpacing => Val::F(s.word_spacing),
-        TextIndent => Val::L(s.text_indent),
+        TextIndent => Val::Indent(s.text_indent, s.text_indent_flags),
         FlexGrow => Val::F(s.flex_grow),
         FlexShrink => Val::F(s.flex_shrink),
         BorderTopLeftRadius => Val::Radius(s.border_radii[0]),
@@ -762,7 +765,10 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
-        (TextIndent, Val::L(l)) => s.text_indent = *l,
+        (TextIndent, Val::Indent(l, flags)) => {
+            s.text_indent = *l;
+            s.text_indent_flags = *flags;
+        }
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
         (FlexShrink, Val::F(g)) => s.flex_shrink = g.max(0.0),
         (Filter, Val::Fl(f)) => {
@@ -1646,6 +1652,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::OptPx(Some(x)), Val::OptPx(Some(y))) => Val::OptPx(Some(lerp(*x, *y, t).max(0.0))),
         (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) => interpolate_colors(a, b, t),
         (Val::L(x), Val::L(y)) => lerp_lp(x, y, t).map(Val::L).unwrap_or_else(discrete),
+        (Val::Indent(x, f), Val::Indent(y, g)) if f == g => lerp_lp(x, y, t).map(|l| Val::Indent(l, *f)).unwrap_or_else(discrete),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, t).map(Val::T).unwrap_or_else(discrete),
         (Val::Fl(x), Val::Fl(y)) => {
             // Filter Effects §8: a missing list is the identity of the other;
@@ -2778,6 +2785,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::Tolerance(Some(a)), Val::Tolerance(Some(b))) => add_lp(*a, *b).map(|l| Val::Tolerance(Some(l))).unwrap_or_else(|| v.clone()),
         (Val::OptPx(Some(a)), Val::OptPx(Some(b))) => Val::OptPx(Some(a + b)),
         (Val::L(a), Val::L(b)) => add_lp(*a, *b).or_else(|| combine_calc_size(a, b, None)).map(Val::L).unwrap_or_else(|| v.clone()),
+        (Val::Indent(a, f), Val::Indent(b, g)) if f == g => add_lp(*a, *b).map(|l| Val::Indent(l, *f)).unwrap_or_else(|| v.clone()),
         (Val::T(a), Val::T(b)) => Val::T(a.iter().chain(b.iter()).cloned().collect()),
         (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) => {
             let gfx = |v: &Val| match v { Val::Cw(c) => c.to_gfx(), Val::C(c) => *c, _ => Color::TRANSPARENT };
@@ -2880,6 +2888,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(0.5).tracks(x, y).is_some(),
         (Val::Tolerance(Some(x)), Val::Tolerance(Some(y))) => lerp_lp(x, y, 0.5).is_some() && !matches!(x, Length::Px(v) if v.is_infinite()) && !matches!(y, Length::Px(v) if v.is_infinite()),
         (Val::L(x), Val::L(y)) => lerp_lp(x, y, 0.5).is_some(),
+        (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
         _ => false,
