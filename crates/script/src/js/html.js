@@ -971,10 +971,56 @@
       return d && d.contentType === 'image/svg+xml' ? d : null;
     });
   }
-  function labelsFor(el) {
+  // A live NodeList over `read()` (indexed access, length, item(),
+  // forEach() and iteration recompute it).
+  function liveNodeList(read) {
+    const target = Object.create(g.NodeList.prototype);
+    const own = (k, v) => Object.defineProperty(target, k, { value: v, configurable: true });
+    Object.defineProperty(target, 'length', { get: () => read().length, configurable: true });
+    own('item', (i) => read()[i >>> 0] ?? null);
+    own('forEach', function (cb, thisArg) { read().forEach((n, i) => cb.call(thisArg, n, i, this)); });
+    own('entries', () => read().entries());
+    own('keys', () => read().keys());
+    own('values', () => read().values());
+    own(Symbol.iterator, () => read()[Symbol.iterator]());
+    const index = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1;
+    return new Proxy(target, {
+      get(t, k, r) { const i = index(k); return i >= 0 ? read()[i] : Reflect.get(t, k, r); },
+      has(t, k) { const i = index(k); return i >= 0 ? i < read().length : Reflect.has(t, k); },
+      set(t, k, v) { return index(k) >= 0 ? false : Reflect.set(t, k, v); },
+      getOwnPropertyDescriptor(t, k) { const i = index(k); if (i >= 0) { const v = read()[i]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; } return Reflect.getOwnPropertyDescriptor(t, k); },
+      ownKeys(t) { return [...read().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+    });
+  }
+  // `labels`: the same live NodeList for an element (null when it is not
+  // labelable, as an <input type=hidden>).
+  const labelLists = new WeakMap();
+  for (const C of [g.HTMLInputElement, g.HTMLButtonElement, g.HTMLSelectElement, g.HTMLTextAreaElement]) {
+    if (!C) continue;
+    const d = Object.getOwnPropertyDescriptor(C.prototype, 'labels');
+    const native = d && d.get;
+    if (!native) continue;
+    Object.defineProperty(C.prototype, 'labels', {
+      get: N.branded(C, function () {
+        if (native.call(this) === null) return null;
+        let l = labelLists.get(this);
+        if (!l) { const el = this; l = liveNodeList(() => Array.from(native.call(el) || [])); labelLists.set(this, l); }
+        return l;
+      }, 'get', 'labels'),
+      configurable: true, enumerable: true,
+    });
+  }
+  function labelsNow(el) {
     const out = [];
-    for (const l of document.querySelectorAll('label')) if (l.control === el) out.push(l);
-    return Object.setPrototypeOf(out, g.NodeList.prototype);
+    const root = el.getRootNode();
+    const labels = root.querySelectorAll ? root.querySelectorAll('label') : [];
+    for (const l of labels) if (l.control === el) out.push(l);
+    return out;
+  }
+  function labelsFor(el) {
+    let l = labelLists.get(el);
+    if (!l) { l = liveNodeList(() => labelsNow(el)); labelLists.set(el, l); }
+    return l;
   }
 
   // ------------------------------------------------------------- tables

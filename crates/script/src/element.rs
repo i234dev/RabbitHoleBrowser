@@ -2539,14 +2539,22 @@ pub(crate) fn form_control_disabled(realm: &mut Realm, _this: Value, args: &[Val
 
 fn input_labels(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "labels")?;
-    let id = get_attribute(n, "id");
-    let labels: Vec<NodeRef> = with_doc(n.doc, |doc| {
-        doc.descendants(Document::ROOT)
-            .filter(|&d| doc.is_element(d, "label") && ((id.is_some() && doc.attr(d, "for") == id.as_deref()) || doc.is_ancestor(d, n.node)))
+    // The labels in the element's tree whose labeled control it is (null
+    // for non-labelable elements such as hidden inputs).
+    let labels: Option<Vec<NodeRef>> = with_doc(n.doc, |doc| {
+        if !is_labelable(doc, n.node) {
+            return None;
+        }
+        let root = tree_root(doc, n.node);
+        Some(doc.descendants(root)
+            .filter(|&d| doc.element(d).is_some_and(|e| e.tag == "label" && e.ns == rabbithole_dom::Namespace::Html) && labeled_control(doc, d) == Some(n.node))
             .map(|d| NodeRef { doc: n.doc, node: d })
-            .collect()
+            .collect())
     });
-    Ok(node::node_list(realm, labels))
+    match labels {
+        Some(labels) => Ok(node::node_list(realm, labels)),
+        None => Ok(Value::Null),
+    }
 }
 
 fn input_select(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -3449,12 +3457,45 @@ fn iframe_content_document(realm: &mut Realm, this: Value, _: &[Value]) -> JsRes
     Ok(crate::frames::frame_document_value(realm, id))
 }
 
+/// HTML "labelable elements" (form-associated custom elements aside).
+fn is_labelable(doc: &Document, n: NodeId) -> bool {
+    doc.element(n).is_some_and(|e| {
+        e.ns == rabbithole_dom::Namespace::Html
+            && match e.tag.as_str() {
+                "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+                "input" => !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+                _ => false,
+            }
+    })
+}
+
+/// The root of `n`'s tree (its document, shadow root or detached subtree).
+fn tree_root(doc: &Document, n: NodeId) -> NodeId {
+    let mut cur = n;
+    while let Some(p) = doc.parent(cur) {
+        cur = p;
+    }
+    cur
+}
+
+/// A label's labeled control: the labelable element whose ID is its `for`
+/// attribute (first in tree order in its tree), else its first labelable
+/// descendant.
+fn labeled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
+    match doc.attr(label, "for") {
+        Some("") => None,
+        Some(id) => {
+            let root = tree_root(doc, label);
+            let target = doc.descendants(root).find(|&d| doc.element(d).is_some_and(|e| e.id() == Some(id)))?;
+            is_labelable(doc, target).then_some(target)
+        }
+        None => doc.descendants(label).skip(1).find(|&d| is_labelable(doc, d)),
+    }
+}
+
 fn label_control(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "control")?;
-    let target = match get_attribute(n, "for") {
-        Some(id) => with_doc(n.doc, |doc| doc.element_by_id(&id)),
-        None => with_doc(n.doc, |doc| doc.descendants(n.node).skip(1).find(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea" | "button")))),
-    };
+    let target = with_doc(n.doc, |doc| labeled_control(doc, n.node));
     Ok(wrap_opt(realm, n.doc, target))
 }
 
