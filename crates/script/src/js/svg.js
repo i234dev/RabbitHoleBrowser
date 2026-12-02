@@ -381,9 +381,33 @@
     get() { const st = this[S]; return st.get ? st.get() : st.el.getAttribute(st.attr) ?? ''; },
     set(v) { const st = this[S]; st.el.setAttribute(st.attr, String(v)); },
   });
+  // <number> attributes (CSS syntax, whitespace around allowed); a pair
+  // ('<number-optional-number>') gives its second number, else the first.
+  const STRICT_NUM = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+  function parseNumbers(s, pair) {
+    if (s === null || s === undefined) return null;
+    const t = String(s).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+    const parts = pair ? t.split(/[\t\n\f\r ]*,[\t\n\f\r ]*|[\t\n\f\r ]+/) : [t];
+    if (!parts.length || parts.length > (pair ? 2 : 1) || !parts.every((p) => STRICT_NUM.test(p))) return null;
+    return parts.map(Number);
+  }
   const SVGAnimatedNumber = animatedClass('SVGAnimatedNumber', {
-    get() { const st = this[S]; const n = numbers(st.el.getAttribute(st.attr)); return n.length ? n[st.index || 0] ?? st.def : st.def; },
-    set(v) { const st = this[S]; st.el.setAttribute(st.attr, fmt(+v)); },
+    get() {
+      const st = this[S];
+      const raw = st.el.getAttribute(st.attr);
+      if (st.percent && raw !== null && /^\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)%\s*$/.test(raw)) return parseFloat(raw) / 100;
+      const n = parseNumbers(raw, st.pair);
+      if (!n) return st.def;
+      return n[Math.min(st.index || 0, n.length - 1)];
+    },
+    set(v) {
+      const st = this[S];
+      if (!st.pair) { st.el.setAttribute(st.attr, fmt(+v)); return; }
+      const n = parseNumbers(st.el.getAttribute(st.attr), true) || [st.def];
+      const out = [n[0], n[n.length - 1]];
+      out[st.index || 0] = +v;
+      st.el.setAttribute(st.attr, out[0] === out[1] ? fmt(out[0]) : fmt(out[0]) + ' ' + fmt(out[1]));
+    },
   });
   const SVGAnimatedInteger = animatedClass('SVGAnimatedInteger', {
     get() { const st = this[S]; const n = numbers(st.el.getAttribute(st.attr)); return n.length ? Math.trunc(n[st.index || 0] ?? st.def) : st.def; },
@@ -394,7 +418,7 @@
     set(v) { const st = this[S]; st.el.setAttribute(st.attr, v ? 'true' : 'false'); },
   });
   const SVGAnimatedEnumeration = animatedClass('SVGAnimatedEnumeration', {
-    get() { const st = this[S]; const v = st.el.getAttribute(st.attr); if (v === null) return st.def; const i = st.values.indexOf(v.trim()); return i > 0 ? i : st.unknown ? st.unknown(v) : 0; },
+    get() { const st = this[S]; const v = st.el.getAttribute(st.attr); if (v === null) return st.def; const i = st.values.indexOf(v.trim()); return i > 0 ? i : (st.unknown && st.unknown(v)) || st.def; },
     set(v) { const st = this[S]; v = v & 0xffff; if (!v || !st.values[v]) throw new TypeError(`Failed to set the 'baseVal' property on 'SVGAnimatedEnumeration': The enumeration value provided (${v}) is larger than the largest allowed value.`); st.el.setAttribute(st.attr, st.values[v]); },
   });
   const SVGAnimatedRect = animatedClass('SVGAnimatedRect', { get() { return rectFor(this[S].el, this[S].attr, false); }, anim() { return rectFor(this[S].el, this[S].attr, true); } });
@@ -425,6 +449,9 @@
   const transformList = (attr) => function () { return cached(this, 'TL' + attr, () => make(SVGAnimatedTransformList, { base: newList(SVGTransformList, this, attr, false), anim: newList(SVGTransformList, this, attr, true) })); };
   const stringList = (attr) => function () { return cached(this, 'SL' + attr, () => newList(SVGStringList, this, attr, false)); };
   const number = (attr, def = 0) => function () { return cached(this, 'N' + attr, () => make(SVGAnimatedNumber, { el: this, attr, def })); };
+  const numberOf = (attr, index, def = 0) => function () { return cached(this, 'N' + attr + index, () => make(SVGAnimatedNumber, { el: this, attr, def, pair: true, index })); };
+  const integer = (attr, def = 0, index, pair) => function () { return cached(this, 'I' + attr + (index || 0), () => make(SVGAnimatedInteger, { el: this, attr, def, index, pair })); };
+  const boolean = (attr) => function () { return cached(this, 'B' + attr, () => make(SVGAnimatedBoolean, { el: this, attr })); };
   const string = (attr) => function () { return cached(this, 'S' + attr, () => make(SVGAnimatedString, { el: this, attr })); };
   const href = function () { return cached(this, 'href', () => make(SVGAnimatedString, { el: this, attr: 'href', get: () => this.getAttribute('href') ?? this.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? this.getAttribute('xlink:href') ?? '' })); };
   const enumeration = (attr, values, def, unknown) => function () { return cached(this, 'E' + attr, () => make(SVGAnimatedEnumeration, { el: this, attr, values, def, unknown })); };
@@ -461,7 +488,70 @@
   props(R('SVGLinearGradientElement'), [['x1', length('x1', 'x', PCT(0))], ['y1', length('y1', 'y', PCT(0))], ['x2', length('x2', 'x', PCT(100))], ['y2', length('y2', 'y', PCT(0))]]);
   props(R('SVGRadialGradientElement'), [['cx', length('cx', 'x', PCT(50))], ['cy', length('cy', 'y', PCT(50))], ['r', length('r', 'o', PCT(50))], ['fx', function () { return cached(this, 'Lfx', () => { const d = () => parseLength(this.getAttribute('cx')) || PCT(50); const mk = (ro) => make(SVGLength, { el: this, attr: 'fx', dir: 'x', get def() { return d(); }, ro }); return make(SVGAnimatedLength, { base: mk(false), anim: mk(true) }); }); }], ['fy', function () { return cached(this, 'Lfy', () => { const d = () => parseLength(this.getAttribute('cy')) || PCT(50); const mk = (ro) => make(SVGLength, { el: this, attr: 'fy', dir: 'y', get def() { return d(); }, ro }); return make(SVGAnimatedLength, { base: mk(false), anim: mk(true) }); }); }], ['fr', length('fr', 'o', PCT(0))]]);
   props(R('SVGPatternElement'), box.concat([['patternUnits', enumeration('patternUnits', UNITS, 2)], ['patternContentUnits', enumeration('patternContentUnits', UNITS, 1)], ['patternTransform', transformList('patternTransform')], ['viewBox', viewBox], ['preserveAspectRatio', par], ['href', href]]));
-  props(R('SVGStopElement'), [['offset', function () { return cached(this, 'offset', () => make(SVGAnimatedNumber, { el: this, attr: 'offset', def: 0 })); }]]);
+  props(R('SVGStopElement'), [['offset', function () { return cached(this, 'offset', () => make(SVGAnimatedNumber, { el: this, attr: 'offset', def: 0, percent: true })); }]]);
+  // ------------------------------------------------------- filter effects
+  const PCTM10 = PCT(-10), PCT120 = PCT(120);
+  props(R('SVGFilterElement'), [['filterUnits', enumeration('filterUnits', UNITS, 2)], ['primitiveUnits', enumeration('primitiveUnits', UNITS, 1)],
+    ['x', length('x', 'x', PCTM10)], ['y', length('y', 'y', PCTM10)], ['width', length('width', 'x', PCT120)], ['height', length('height', 'y', PCT120)], ['href', href]]);
+  props(R('SVGMaskElement'), [['maskUnits', enumeration('maskUnits', UNITS, 2)], ['maskContentUnits', enumeration('maskContentUnits', UNITS, 1)],
+    ['x', length('x', 'x', PCTM10)], ['y', length('y', 'y', PCTM10)], ['width', length('width', 'x', PCT120)], ['height', length('height', 'y', PCT120)]]);
+  props(R('SVGClipPathElement'), [['clipPathUnits', enumeration('clipPathUnits', UNITS, 1)], ['transform', transformList('transform')]]);
+  const in1 = ['in1', string('in')];
+  const primitive = [['x', length('x', 'x', PCT(0))], ['y', length('y', 'y', PCT(0))], ['width', length('width', 'x', PCT(100))], ['height', length('height', 'y', PCT(100))], ['result', string('result')]];
+  const fe = (name, list, constants) => {
+    const C = R(name);
+    if (!C) return;
+    props(C, primitive.concat(list));
+    if (constants) consts(C, constants);
+  };
+  const BLEND = ['', 'normal', 'multiply', 'screen', 'darken', 'lighten', 'overlay', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'];
+  fe('SVGFEBlendElement', [in1, ['in2', string('in2')], ['mode', enumeration('mode', BLEND, 1)]],
+    Object.fromEntries(BLEND.map((m, i) => ['SVG_FEBLEND_MODE_' + (m || 'unknown').replace('-', '_').toUpperCase(), i])));
+  fe('SVGFEColorMatrixElement', [in1, ['type', enumeration('type', ['', 'matrix', 'saturate', 'hueRotate', 'luminanceToAlpha'], 1)], ['values', numberList('values')]],
+    { SVG_FECOLORMATRIX_TYPE_UNKNOWN: 0, SVG_FECOLORMATRIX_TYPE_MATRIX: 1, SVG_FECOLORMATRIX_TYPE_SATURATE: 2, SVG_FECOLORMATRIX_TYPE_HUEROTATE: 3, SVG_FECOLORMATRIX_TYPE_LUMINANCETOALPHA: 4 });
+  fe('SVGFEComponentTransferElement', [in1]);
+  const CTF = R('SVGComponentTransferFunctionElement');
+  if (CTF) {
+    props(CTF, [['type', enumeration('type', ['', 'identity', 'table', 'discrete', 'linear', 'gamma'], 1)], ['tableValues', numberList('tableValues')],
+      ['slope', number('slope', 1)], ['intercept', number('intercept', 0)], ['amplitude', number('amplitude', 1)], ['exponent', number('exponent', 1)], ['offset', number('offset', 0)]]);
+    consts(CTF, { SVG_FECOMPONENTTRANSFER_TYPE_UNKNOWN: 0, SVG_FECOMPONENTTRANSFER_TYPE_IDENTITY: 1, SVG_FECOMPONENTTRANSFER_TYPE_TABLE: 2, SVG_FECOMPONENTTRANSFER_TYPE_DISCRETE: 3, SVG_FECOMPONENTTRANSFER_TYPE_LINEAR: 4, SVG_FECOMPONENTTRANSFER_TYPE_GAMMA: 5 });
+  }
+  fe('SVGFECompositeElement', [in1, ['in2', string('in2')], ['operator', enumeration('operator', ['', 'over', 'in', 'out', 'atop', 'xor', 'arithmetic'], 1)],
+    ['k1', number('k1')], ['k2', number('k2')], ['k3', number('k3')], ['k4', number('k4')]],
+    { SVG_FECOMPOSITE_OPERATOR_UNKNOWN: 0, SVG_FECOMPOSITE_OPERATOR_OVER: 1, SVG_FECOMPOSITE_OPERATOR_IN: 2, SVG_FECOMPOSITE_OPERATOR_OUT: 3, SVG_FECOMPOSITE_OPERATOR_ATOP: 4, SVG_FECOMPOSITE_OPERATOR_XOR: 5, SVG_FECOMPOSITE_OPERATOR_ARITHMETIC: 6 });
+  const EDGE = { SVG_EDGEMODE_UNKNOWN: 0, SVG_EDGEMODE_DUPLICATE: 1, SVG_EDGEMODE_WRAP: 2, SVG_EDGEMODE_NONE: 3 };
+  const EDGES = ['', 'duplicate', 'wrap', 'none'];
+  fe('SVGFEConvolveMatrixElement', [in1, ['orderX', integer('order', 3, 0, true)], ['orderY', integer('order', 3, 1, true)], ['kernelMatrix', numberList('kernelMatrix')],
+    ['divisor', number('divisor', 1)], ['bias', number('bias')], ['targetX', integer('targetX')], ['targetY', integer('targetY')], ['edgeMode', enumeration('edgeMode', EDGES, 1)],
+    ['kernelUnitLengthX', numberOf('kernelUnitLength', 0)], ['kernelUnitLengthY', numberOf('kernelUnitLength', 1)], ['preserveAlpha', boolean('preserveAlpha')]], EDGE);
+  fe('SVGFEDiffuseLightingElement', [in1, ['surfaceScale', number('surfaceScale', 1)], ['diffuseConstant', number('diffuseConstant', 1)],
+    ['kernelUnitLengthX', numberOf('kernelUnitLength', 0)], ['kernelUnitLengthY', numberOf('kernelUnitLength', 1)]]);
+  props(R('SVGFEDistantLightElement'), [['azimuth', number('azimuth')], ['elevation', number('elevation')]]);
+  props(R('SVGFEPointLightElement'), [['x', number('x')], ['y', number('y')], ['z', number('z')]]);
+  props(R('SVGFESpotLightElement'), [['x', number('x')], ['y', number('y')], ['z', number('z')], ['pointsAtX', number('pointsAtX')], ['pointsAtY', number('pointsAtY')], ['pointsAtZ', number('pointsAtZ')],
+    ['specularExponent', number('specularExponent', 1)], ['limitingConeAngle', number('limitingConeAngle')]]);
+  const CHANNELS = ['', 'R', 'G', 'B', 'A'];
+  fe('SVGFEDisplacementMapElement', [in1, ['in2', string('in2')], ['scale', number('scale')], ['xChannelSelector', enumeration('xChannelSelector', CHANNELS, 4)], ['yChannelSelector', enumeration('yChannelSelector', CHANNELS, 4)]],
+    { SVG_CHANNEL_UNKNOWN: 0, SVG_CHANNEL_R: 1, SVG_CHANNEL_G: 2, SVG_CHANNEL_B: 3, SVG_CHANNEL_A: 4 });
+  const setStdDeviation = function setStdDeviation(x, y) { this.setAttribute('stdDeviation', fmt(+x) + ' ' + fmt(+y)); };
+  fe('SVGFEDropShadowElement', [in1, ['dx', number('dx', 2)], ['dy', number('dy', 2)], ['stdDeviationX', numberOf('stdDeviation', 0, 2)], ['stdDeviationY', numberOf('stdDeviation', 1, 2)]]);
+  if (R('SVGFEDropShadowElement')) hidden(g.SVGFEDropShadowElement.prototype, 'setStdDeviation', setStdDeviation);
+  fe('SVGFEFloodElement', []);
+  fe('SVGFEGaussianBlurElement', [in1, ['stdDeviationX', numberOf('stdDeviation', 0)], ['stdDeviationY', numberOf('stdDeviation', 1)], ['edgeMode', enumeration('edgeMode', EDGES, 3)]], EDGE);
+  if (R('SVGFEGaussianBlurElement')) hidden(g.SVGFEGaussianBlurElement.prototype, 'setStdDeviation', setStdDeviation);
+  fe('SVGFEImageElement', [['preserveAspectRatio', par], ['href', href], ['crossOrigin', ...crossOrigin]]);
+  fe('SVGFEMergeElement', []);
+  props(R('SVGFEMergeNodeElement'), [in1]);
+  fe('SVGFEMorphologyElement', [in1, ['operator', enumeration('operator', ['', 'erode', 'dilate'], 1)], ['radiusX', numberOf('radius', 0)], ['radiusY', numberOf('radius', 1)]],
+    { SVG_MORPHOLOGY_OPERATOR_UNKNOWN: 0, SVG_MORPHOLOGY_OPERATOR_ERODE: 1, SVG_MORPHOLOGY_OPERATOR_DILATE: 2 });
+  fe('SVGFEOffsetElement', [in1, ['dx', number('dx')], ['dy', number('dy')]]);
+  fe('SVGFESpecularLightingElement', [in1, ['surfaceScale', number('surfaceScale', 1)], ['specularConstant', number('specularConstant', 1)], ['specularExponent', number('specularExponent', 1)],
+    ['kernelUnitLengthX', numberOf('kernelUnitLength', 0)], ['kernelUnitLengthY', numberOf('kernelUnitLength', 1)]]);
+  fe('SVGFETileElement', [in1]);
+  fe('SVGFETurbulenceElement', [['baseFrequencyX', numberOf('baseFrequency', 0)], ['baseFrequencyY', numberOf('baseFrequency', 1)], ['numOctaves', integer('numOctaves', 1)], ['seed', number('seed')],
+    ['stitchTiles', enumeration('stitchTiles', ['', 'stitch', 'noStitch'], 2)], ['type', enumeration('type', ['', 'fractalNoise', 'turbulence'], 2)]],
+    { SVG_TURBULENCE_TYPE_UNKNOWN: 0, SVG_TURBULENCE_TYPE_FRACTALNOISE: 1, SVG_TURBULENCE_TYPE_TURBULENCE: 2, SVG_STITCHTYPE_UNKNOWN: 0, SVG_STITCHTYPE_STITCH: 1, SVG_STITCHTYPE_NOSTITCH: 2 });
+  props(R('SVGMPathElement'), [['href', href]]);
   // Marker orientation: 'auto' | 'auto-start-reverse' | <angle>.
   const MK = R('SVGMarkerElement');
   if (MK) {
