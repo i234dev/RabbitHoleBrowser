@@ -992,6 +992,40 @@
       ownKeys(t) { return [...read().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
     });
   }
+  // A live HTMLCollection over `read()` (indices, length, item(),
+  // namedItem() and iteration recompute it).
+  function liveHTMLCollection(read) {
+    const target = Object.create(g.HTMLCollection.prototype);
+    const own = (k, v) => Object.defineProperty(target, k, { value: v, configurable: true });
+    Object.defineProperty(target, 'length', { get: () => read().length, configurable: true });
+    own('item', (i) => read()[i >>> 0] ?? null);
+    own('namedItem', (name) => { name = String(name); return name === '' ? null : read().find((e) => e.id === name || (e.namespaceURI === 'http://www.w3.org/1999/xhtml' && e.getAttribute('name') === name)) || null; });
+    own(Symbol.iterator, () => read()[Symbol.iterator]());
+    const index = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? +k : -1;
+    return new Proxy(target, {
+      get(t, k, r) { const i = index(k); return i >= 0 ? read()[i] : Reflect.get(t, k, r); },
+      has(t, k) { const i = index(k); return i >= 0 ? i < read().length : Reflect.has(t, k); },
+      set(t, k, v) { return index(k) >= 0 ? false : Reflect.set(t, k, v); },
+      getOwnPropertyDescriptor(t, k) { const i = index(k); if (i >= 0) { const v = read()[i]; return v === undefined ? undefined : { value: v, writable: false, enumerable: true, configurable: true }; } return Reflect.getOwnPropertyDescriptor(t, k); },
+      ownKeys(t) { return [...read().map((_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+    });
+  }
+  // select.selectedOptions: the same live collection.
+  if (g.HTMLSelectElement) {
+    const d = Object.getOwnPropertyDescriptor(g.HTMLSelectElement.prototype, 'selectedOptions');
+    const native = d && d.get;
+    if (native) {
+      const lists = new WeakMap();
+      Object.defineProperty(g.HTMLSelectElement.prototype, 'selectedOptions', {
+        get: N.branded(g.HTMLSelectElement, function () {
+          let l = lists.get(this);
+          if (!l) { const el = this; l = liveHTMLCollection(() => Array.from(native.call(el))); lists.set(this, l); }
+          return l;
+        }, 'get', 'selectedOptions'),
+        configurable: true, enumerable: true,
+      });
+    }
+  }
   // `labels`: the same live NodeList for an element (null when it is not
   // labelable, as an <input type=hidden>).
   const labelLists = new WeakMap();
