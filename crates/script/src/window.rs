@@ -17,6 +17,13 @@ pub(crate) fn current_href() -> String {
     with_env(|env| env.document_url().to_string())
 }
 
+/// The referrer policy of requests from the running realm: a worker's own
+/// (see `HostState::worker_referrer_policy`), else the document's.
+pub(crate) fn request_referrer_policy() -> rabbithole_net::ReferrerPolicy {
+    let worker = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.worker_referrer_policy));
+    worker.unwrap_or_else(|| with_env(|env| env.referrer_policy()))
+}
+
 /// The document URL as a request's referrer source: where `pushState` or
 /// a fragment navigation moved it, else the URL it was loaded from (the
 /// referrer is the client's current URL, which can exceed the 4 KB limit
