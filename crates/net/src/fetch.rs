@@ -1264,7 +1264,7 @@ impl Fetcher {
     /// Build the request headers in Chrome's order. `origin_header` is the
     /// `Origin` value to send, if any.
     #[allow(clippy::too_many_arguments)]
-    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: &'static str, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, RequestHeaderValue)> {
+    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: Option<&'static str>, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, RequestHeaderValue)> {
         let mut h: Vec<(String, RequestHeaderValue)> = Vec::with_capacity(20);
         let mode = req.mode.map(|m| m.as_str()).unwrap_or(default_mode(req.dest));
         if self.header_profile == HeaderProfile::Browser {
@@ -1290,12 +1290,15 @@ impl Fetcher {
         }
         h.push(("User-Agent".into(), self.user_agent.clone().into()));
         h.push(("Accept".into(), default_accept(req.dest).into()));
-        h.push(("Sec-Fetch-Site".into(), site.into()));
-        h.push(("Sec-Fetch-Mode".into(), mode.into()));
-        if req.dest == Destination::Document && mode == "navigate" {
-            h.push(("Sec-Fetch-User".into(), "?1".into()));
+        // Fetch Metadata goes only to potentially trustworthy URLs.
+        if let Some(site) = site {
+            h.push(("Sec-Fetch-Site".into(), site.into()));
+            h.push(("Sec-Fetch-Mode".into(), mode.into()));
+            if req.dest == Destination::Document && mode == "navigate" {
+                h.push(("Sec-Fetch-User".into(), "?1".into()));
+            }
+            h.push(("Sec-Fetch-Dest".into(), dest_name(req.dest).into()));
         }
-        h.push(("Sec-Fetch-Dest".into(), dest_name(req.dest).into()));
         if let Some(r) = referer {
             h.push(("Referer".into(), r.into()));
         }
@@ -1478,9 +1481,11 @@ impl Fetcher {
         }
         h.push(("Origin".into(), origin.into()));
         h.push(("User-Agent".into(), self.user_agent.clone().into()));
-        h.push(("Sec-Fetch-Mode".into(), "cors".into()));
-        h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), url)).into()));
-        h.push(("Sec-Fetch-Dest".into(), "empty".into()));
+        if sends_fetch_metadata(url) {
+            h.push(("Sec-Fetch-Mode".into(), "cors".into()));
+            h.push(("Sec-Fetch-Site".into(), worse_site(req.navigation_redirect.as_ref().map(|context| context.site).unwrap_or("none"), fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), url)).into()));
+            h.push(("Sec-Fetch-Dest".into(), "empty".into()));
+        }
         // Preflight shares the current hop's already-filtered referrer. Never
         // reconstruct it from the original request after an earlier redirect.
         if let Some(r) = referer {
@@ -1588,7 +1593,8 @@ impl Fetcher {
             } else {
                 None
             };
-            let headers = self.build_headers(req, &redirect_headers, site, origin_header, referer, body.as_ref(), cookie);
+            let metadata_site = sends_fetch_metadata(&url).then_some(site);
+            let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie);
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
             if include_creds {
                 if let Some(jar) = &self.cookies {
@@ -2078,12 +2084,14 @@ pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Op
     }
     push("Accept", accept);
     let site = fetch_site(initiator, url);
-    push("Sec-Fetch-Site", site);
-    push("Sec-Fetch-Mode", mode);
-    if dest == Destination::Document {
-        push("Sec-Fetch-User", "?1");
+    if sends_fetch_metadata(url) {
+        push("Sec-Fetch-Site", site);
+        push("Sec-Fetch-Mode", mode);
+        if dest == Destination::Document {
+            push("Sec-Fetch-User", "?1");
+        }
+        push("Sec-Fetch-Dest", dest_name(dest));
     }
-    push("Sec-Fetch-Dest", dest_name(dest));
     if mode == "cors" && (site != "same-origin" || method != "GET") {
         if let Some(i) = initiator.filter(|i| i.is_http()) {
             push("Origin", &i.origin());
