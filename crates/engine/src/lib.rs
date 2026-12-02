@@ -1862,6 +1862,12 @@ impl Engine {
         for key in initial_web_fonts {
             page.incr.register_web_font(key);
         }
+        if page.frame_depth != 0 {
+            // Only the top-level document runs the autofocus steps. A nested
+            // document would otherwise collect candidates forever and walk
+            // every inserted subtree for them.
+            page.doc.stop_document_autofocus();
+        }
         if page.frame_depth == 0 {
             if let Some(context) = &self.window_context {
                 if page.url.scheme == "about" && page.url.path == "blank" {
