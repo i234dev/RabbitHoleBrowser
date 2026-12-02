@@ -208,3 +208,54 @@ pub(crate) fn worker_policies(url: &Url, headers: &[(String, String)], creator: 
         .flatten()
         .collect()
 }
+
+// ------------------------------------------------------------ nonces
+
+/// Nonces of the scripts each realm ran, by script name, and the latest
+/// one: module imports are fetched with the nonce of the script that
+/// imports them. Keyed by agent and realm index, not by the host state
+/// that happens to be active, because same-origin frames share one agent
+/// and its job queue.
+#[derive(Default)]
+struct RealmNonces {
+    by_script: std::collections::HashMap<String, String>,
+    latest: Option<String>,
+}
+
+thread_local! {
+    static NONCES: std::cell::RefCell<std::collections::HashMap<(usize, u16), RealmNonces>> = Default::default();
+}
+
+fn realm_key(agent: *const Realm, index: u16) -> (usize, u16) {
+    (agent as usize, index)
+}
+
+/// Remember that realm `index` of `agent` ran script `name` with `nonce`.
+pub(crate) fn note_nonce(agent: *const Realm, index: u16, name: &str, nonce: &str) {
+    NONCES.with(|n| {
+        let mut n = n.borrow_mut();
+        let entry = n.entry(realm_key(agent, index)).or_default();
+        entry.by_script.insert(name.to_string(), nonce.to_string());
+        entry.latest = Some(nonce.to_string());
+    });
+}
+
+/// Forget a realm's nonces (its index is being given to a new realm).
+pub(crate) fn forget_nonces(agent: *const Realm, index: u16) {
+    NONCES.with(|n| n.borrow_mut().remove(&realm_key(agent, index)));
+}
+
+/// The nonce for an import made by `referrer` in the running realm: the
+/// nonce of that script, or, for code without a script URL of its own
+/// (`new Function`, `eval`), of the latest nonced script of the realm.
+pub(crate) fn nonce_for(realm: &Realm, referrer: &str) -> Option<String> {
+    NONCES.with(|n| {
+        let n = n.borrow();
+        let entry = n.get(&realm_key(realm as *const Realm, realm.current_realm))?;
+        if let Some(nonce) = entry.by_script.get(referrer) {
+            return Some(nonce.clone());
+        }
+        let has_url = Url::parse_absolute(referrer.strip_suffix("#inline").unwrap_or(referrer)).is_some();
+        if has_url { None } else { entry.latest.clone() }
+    })
+}

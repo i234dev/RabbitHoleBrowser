@@ -1015,7 +1015,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     let prev = state().borrow().current_script;
     state().borrow_mut().current_script = current_script_for(n, is_module);
     if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
-        state().borrow_mut().script_nonces.insert(url.clone(), nonce);
+        crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
     }
     let r = if is_module {
         crate::modules::during_module_script(|| realm.eval_module(&source, &url))
@@ -1072,7 +1072,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
             Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) => {
                 let source = rabbithole_net::decode_text(&resp.body, resp.charset.as_deref());
                 if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
-                    state().borrow_mut().script_nonces.insert(url.clone(), nonce);
+                    crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
                 }
                 let prev = state().borrow().current_script;
                 state().borrow_mut().current_script = current_script_for(n, is_module);
