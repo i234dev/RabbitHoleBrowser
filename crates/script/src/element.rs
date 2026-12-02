@@ -1813,7 +1813,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
         // when they can be: focus() does not flush the document's styles.
         if let Some(chain) = env.style_chain_without_flush(node) {
             let Some(((last, style), ancestors)) = chain.split_last() else { return false };
-            if *last != node || matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible {
+            if *last != node || style.display == Display::None || style.visibility != Visibility::Visible {
                 return false;
             }
             if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden) {
@@ -1828,7 +1828,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
             });
         }
         if env.computed_style(node).is_some_and(|style| {
-            matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible
+            style.display == Display::None || style.visibility != Visibility::Visible
         }) {
             return false;
         }
