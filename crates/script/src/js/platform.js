@@ -581,6 +581,9 @@
   define('UserActivation', UserActivation);
   const ua = make(UserActivation, { been: false, expiresAt: 0 });
   setNav('userActivation', ua);
+  // For APIs gated on transient activation (showPicker(), ...).
+  N.hasTransientActivation = () => ua[S].expiresAt > activationNow();
+  N.consumeUserActivation = () => { ua[S].expiresAt = 0; };
   for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (e.isTrusted) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; } }, true);
 
   // ------------------------------------------------------------------ Origin

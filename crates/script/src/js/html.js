@@ -887,8 +887,21 @@
       get: options, configurable: true, enumerable: true,
     });
   }
-  method(g.HTMLSelectElement, 'showPicker', function () {});
-  method(g.HTMLInputElement, 'showPicker', function () {});
+  // showPicker(): mutable controls, transient activation (consumed), and
+  // same-origin with the top-level document except for file and color.
+  const NO_READONLY = ['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'];
+  function showPickerChecks(el, iface, readonlyApplies) {
+    if (el.matches(':disabled') || (readonlyApplies && el.hasAttribute('readonly'))) throw domError(`Failed to execute 'showPicker' on '${iface}': ${iface === 'HTMLSelectElement' ? 'Select' : 'Input'} element is disabled or readonly.`, 'InvalidStateError');
+    if (!(iface === 'HTMLInputElement' && (el.type === 'file' || el.type === 'color'))) {
+      let crossOrigin = false;
+      try { void g.top.document; } catch (e) { crossOrigin = true; }
+      if (crossOrigin) throw domError(`Failed to execute 'showPicker' on '${iface}': showPicker() called from cross-origin iframe.`, 'SecurityError');
+    }
+    if (!(N.hasTransientActivation && N.hasTransientActivation())) throw domError(`Failed to execute 'showPicker' on '${iface}': showPicker() requires a user gesture.`, 'NotAllowedError');
+    N.consumeUserActivation();
+  }
+  method(g.HTMLSelectElement, 'showPicker', function () { showPickerChecks(this, 'HTMLSelectElement', false); }, true);
+  method(g.HTMLInputElement, 'showPicker', function () { showPickerChecks(this, 'HTMLInputElement', !NO_READONLY.includes(this.type)); }, true);
   // valueAsDate: dates, weeks and times are time values (valueAsNumber);
   // months count months since 1970 and map to the first of the month.
   acc(g.HTMLInputElement, 'valueAsDate', function () {
