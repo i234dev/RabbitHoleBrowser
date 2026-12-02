@@ -990,12 +990,16 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
             }
         } else if reg.inherits {
             match current {
-                Some(_) => continue,
-                None => reg.initial.clone(),
+                Some(_) if !(reg.initial_relative && parent.is_none()) => continue,
+                _ => reg.initial.clone(),
             }
         } else {
             reg.initial.clone()
         };
+        // (Initial values with viewport units compute for each element.)
+        if reg.initial_relative && target.is_some() && target == reg.initial {
+            pending.push(name.clone());
+        }
         if current == target.as_deref() {
             continue;
         }
@@ -1015,6 +1019,8 @@ fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle,
     let (ch, ex, ic) = crate::values::font_units(style);
     let ctx = LengthContext { font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
     crate::values::set_calc_context(ctx);
+    let previous_color = crate::values::current_color();
+    crate::values::set_current_color(Some(style.color));
     let mut out = Vars::child_of(&vars);
     for name in pending {
         let (Some(reg), Some(value)) = (registry.get(name), vars.get(name)) else { continue };
@@ -1024,6 +1030,7 @@ fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle,
             }
         }
     }
+    crate::values::set_current_color(previous_color);
     Rc::new(out)
 }
 

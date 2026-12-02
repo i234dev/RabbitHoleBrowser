@@ -17,6 +17,8 @@ pub struct Registration {
     /// The initial value (computed), `None` for a universal syntax
     /// without one (the guaranteed-invalid value).
     pub initial: Option<Rc<[Token]>>,
+    /// The initial value has viewport units, computed for each element.
+    pub initial_relative: bool,
 }
 
 pub type Registry = Rc<HashMap<String, Registration>>;
@@ -76,7 +78,8 @@ pub fn from_descriptors(declarations: &[Declaration]) -> Option<Registration> {
         None if syntax.is_universal() => None,
         None => return None,
     };
-    Some(Registration { syntax, inherits, initial })
+    let initial_relative = !syntax.is_universal() && initial.as_deref().is_some_and(has_viewport_units);
+    Some(Registration { syntax, inherits, initial, initial_relative })
 }
 
 /// Check an initial value: it matches the syntax and is computationally
@@ -89,8 +92,19 @@ pub fn initial_value(syntax: &Syntax, value: &[Token]) -> Option<Rc<[Token]>> {
     if value.is_empty() || !independent(value) || !matches(syntax, value) {
         return None;
     }
+    // (Viewport units stay: elements compute them.)
+    if has_viewport_units(value) {
+        return Some(Rc::from(value.to_vec()));
+    }
     let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 0.0 };
     compute(syntax, value, &ctx).map(Rc::from)
+}
+
+fn has_viewport_units(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Dimension(_, u) if {
+        let u = u.to_ascii_lowercase();
+        ["vw", "vh", "vi", "vb", "vmin", "vmax"].iter().any(|v| u.ends_with(v))
+    }))
 }
 
 /// A declaration value: balanced blocks, no bad strings or URLs, and no
@@ -288,8 +302,12 @@ fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -
             _ => vec![Token::Dimension(values::math(c, Ty::RESOLUTION)? as f32, "dppx".into())],
         },
         "color" => match values::parse_color_component(c) {
-            Some(values::ColorValue::CurrentColor) => vec![Token::Ident("currentcolor".into())],
-            other => match crate::color_model::Spec::parse(c).and_then(|s| s.resolve(None)) {
+            // (currentcolor computes to the element's color.)
+            Some(values::ColorValue::CurrentColor) => match values::current_color() {
+                Some(col) => rabbithole_css::Tokenizer::tokenize(&color_text(col)),
+                None => vec![Token::Ident("currentcolor".into())],
+            },
+            other => match crate::color_model::resolve_tokens(c).map(|(_, abs)| abs) {
                 Some(abs) => rabbithole_css::Tokenizer::tokenize(&abs.to_css()),
                 None => match other {
                     Some(values::ColorValue::Color(col)) => rabbithole_css::Tokenizer::tokenize(&color_text(col)),
