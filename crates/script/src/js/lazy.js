@@ -57,7 +57,7 @@
   }
   register('urlpattern', 'URLPattern');
   register('idb', 'IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBRecord indexedDB');
-  register('webgl', 'WebGLObject WebGL2RenderingContext WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLRenderingContext WebGLShader WebGLProgram WebGLBuffer WebGLTexture WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent',
+  register('webgl', 'WebGLObject WebGL2RenderingContext WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback WebGLRenderingContext WebGLShader WebGLProgram WebGLBuffer WebGLTexture WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent',
     'makeWebGLContext resizeWebGLSurface webglSurfacePresented');
   if (N.waVoiceCreate)
     register('webaudio', 'AudioBuffer AudioParam AudioNode AudioDestinationNode GainNode AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode BaseAudioContext AudioContext OfflineAudioContext webkitAudioContext');

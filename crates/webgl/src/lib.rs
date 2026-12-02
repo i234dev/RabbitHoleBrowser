@@ -63,6 +63,21 @@ struct Program {
     deleted: bool,
     bindings: BTreeMap<String, u32>,
     validated: bool,
+    /// transformFeedbackVaryings: names and INTERLEAVED/SEPARATE mode.
+    feedback: (Vec<String>, u32),
+}
+/// Transform feedback object state (GLES 3.0 §2.15).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Feedback {
+    /// Indexed TRANSFORM_FEEDBACK_BUFFER bindings: (buffer, offset, size; 0 = whole buffer).
+    pub buffers: [(u32, usize, usize); 4],
+    pub active: bool,
+    pub paused: bool,
+    pub mode: u32,
+    /// Bytes written per binding since begin.
+    pub written: [usize; 4],
+    pub primitives: u64,
+    pub program: u32,
 }
 #[derive(Debug, Default)]
 struct Buffer {
@@ -132,6 +147,10 @@ pub struct Context {
     depth_func: u32,
     front_face: u32,
     context_version: u32,
+    /// Transform feedback objects; 0 is the default one.
+    feedbacks: BTreeMap<u32, Feedback>,
+    current_feedback: u32,
+    rasterizer_discard: bool,
     /// Fragments that passed the depth test, for occlusion queries.
     samples_passed: u64,
     /// WebGL extensions enabled through getExtension.
@@ -220,6 +239,9 @@ impl Context {
             depth_func: gl::LESS,
             front_face: gl::CCW,
             context_version: 1,
+            feedbacks: BTreeMap::from([(0, Feedback::default())]),
+            current_feedback: 0,
+            rasterizer_discard: false,
             samples_passed: 0,
             extensions: std::collections::BTreeSet::new(),
             max_glsl_version: 100,
@@ -589,7 +611,13 @@ impl Context {
         let vertex = vertex.ok_or("missing vertex shader")?;
         let fragment = fragment.ok_or("missing fragment shader")?;
         let max_varyings = if self.max_glsl_version >= 300 { 15 } else { 8 };
-        program::link(vertex, fragment, &p.bindings, &mut self.next_location, max_varyings)
+        let mut e = program::link(vertex, fragment, &p.bindings, &mut self.next_location, max_varyings)?;
+        e.feedback = program::feedback_layout(&e, &p.feedback.0)?;
+        e.feedback_mode = p.feedback.1;
+        if e.feedback_mode == 0x8C8D && e.feedback.len() > 4 {
+            return Err("too many separate transform feedback varyings".into());
+        }
+        Ok(e)
     }
     pub fn program_link_status(&self, id: u32) -> Result<bool> {
         Ok(self
@@ -875,12 +903,119 @@ impl Context {
         self.bind_buffer(target, id)?;
         if target == 0x8A11 {
             self.uniform_bindings[index as usize] = (id, offset as usize, size as usize);
+        } else {
+            if offset % 4 != 0 || size % 4 != 0 {
+                return Err(Error::InvalidValue);
+            }
+            let f = self.feedbacks.get_mut(&self.current_feedback).unwrap();
+            if f.active {
+                return Err(Error::InvalidOperation);
+            }
+            f.buffers[index as usize] = (id, offset as usize, size as usize);
         }
         Ok(())
+    }
+    pub fn transform_feedback_varyings(&mut self, program: u32, names: Vec<String>, mode: u32) -> Result<()> {
+        if !matches!(mode, 0x8C8C | 0x8C8D) {
+            return Err(Error::InvalidEnum);
+        }
+        if mode == 0x8C8D && names.len() > 4 {
+            return Err(Error::InvalidValue);
+        }
+        self.programs.get_mut(&program).ok_or(Error::InvalidOperation)?.feedback = (names, mode);
+        Ok(())
+    }
+    pub fn transform_feedback_varying(&self, program: u32, index: u32) -> Result<ActiveInfo> {
+        let e = self.executable(program)?;
+        let v = e.feedback.get(index as usize).ok_or(Error::InvalidValue)?;
+        Ok(ActiveInfo { name: v.name.clone(), size: v.ty.array.unwrap_or(1) as i32, kind: program::gl_kind(&v.ty.element()) })
+    }
+    pub fn transform_feedback_varying_count(&self, program: u32) -> Result<(u32, u32)> {
+        let e = self.executable(program)?;
+        Ok((e.feedback.len() as u32, e.feedback_mode))
+    }
+    pub fn create_transform_feedback(&mut self) -> u32 {
+        let id = self.id();
+        if id != 0 {
+            self.feedbacks.insert(id, Feedback::default());
+        }
+        id
+    }
+    pub fn delete_transform_feedback(&mut self, id: u32) -> Result<()> {
+        if self.feedbacks.get(&id).is_some_and(|f| f.active) {
+            return Err(Error::InvalidOperation);
+        }
+        self.feedbacks.remove(&id);
+        if self.current_feedback == id {
+            self.current_feedback = 0;
+        }
+        Ok(())
+    }
+    pub fn is_transform_feedback(&self, id: u32) -> bool {
+        id != 0 && self.feedbacks.contains_key(&id)
+    }
+    pub fn bind_transform_feedback(&mut self, id: u32) -> Result<()> {
+        let cur = &self.feedbacks[&self.current_feedback];
+        if cur.active && !cur.paused {
+            return Err(Error::InvalidOperation);
+        }
+        if !self.feedbacks.contains_key(&id) {
+            return Err(Error::InvalidOperation);
+        }
+        self.current_feedback = id;
+        Ok(())
+    }
+    pub fn begin_transform_feedback(&mut self, mode: u32) -> Result<()> {
+        if !matches!(mode, gl::POINTS | gl::LINES | gl::TRIANGLES) {
+            return Err(Error::InvalidEnum);
+        }
+        let program = self.current_program;
+        let e = self.programs.get(&program).and_then(|p| p.executable.as_ref()).ok_or(Error::InvalidOperation)?;
+        let needed = if e.feedback_mode == 0x8C8D { e.feedback.len() } else { 1 };
+        let empty = e.feedback.is_empty();
+        let f = self.feedbacks.get_mut(&self.current_feedback).unwrap();
+        if f.active || empty || (0..needed).any(|i| f.buffers[i].0 == 0) {
+            return Err(Error::InvalidOperation);
+        }
+        f.active = true;
+        f.paused = false;
+        f.mode = mode;
+        f.written = [0; 4];
+        f.primitives = 0;
+        f.program = program;
+        Ok(())
+    }
+    pub fn end_transform_feedback(&mut self) -> Result<()> {
+        let f = self.feedbacks.get_mut(&self.current_feedback).unwrap();
+        if !f.active {
+            return Err(Error::InvalidOperation);
+        }
+        f.active = false;
+        f.paused = false;
+        Ok(())
+    }
+    pub fn pause_transform_feedback(&mut self, pause: bool) -> Result<()> {
+        let f = self.feedbacks.get_mut(&self.current_feedback).unwrap();
+        if !f.active || f.paused == pause {
+            return Err(Error::InvalidOperation);
+        }
+        f.paused = pause;
+        Ok(())
+    }
+    pub fn feedback_primitives(&self) -> u64 {
+        self.feedbacks[&self.current_feedback].primitives
+    }
+    pub fn enable_rasterizer_discard(&mut self, on: bool) {
+        self.rasterizer_discard = on;
     }
     /// getIndexedParameter for UNIFORM_BUFFER_BINDING/START/SIZE.
     pub fn indexed_parameter(&self, pname: u32, index: u32) -> Result<f64> {
         let b = self.uniform_bindings.get(index as usize).ok_or(Error::InvalidValue)?;
+        if matches!(pname, 0x8C8F | 0x8C84 | 0x8C85) {
+            let f = &self.feedbacks[&self.current_feedback];
+            let b = f.buffers.get(index as usize).ok_or(Error::InvalidValue)?;
+            return Ok(match pname { 0x8C8F => b.0 as f64, 0x8C84 => b.1 as f64, _ => b.2 as f64 });
+        }
         Ok(match pname {
             0x8A28 => b.0 as f64,
             0x8A29 => b.1 as f64,
