@@ -362,6 +362,37 @@ fn touches_sheets(doc: &Document, m: &Mutation) -> bool {
 }
 
 impl Engine {
+    /// The styles of `node` and its element ancestors for the current tree
+    /// without a style flush, when the pending changes can be resolved
+    /// along that chain alone: the sheets, the media environment and the
+    /// dynamic state are those of the last flush. None: flush instead.
+    pub fn style_chain_without_flush(&self, page: &Page, node: NodeId) -> Option<Vec<(NodeId, std::rc::Rc<rabbithole_style::ComputedStyle>)>> {
+        // (Bounded: a long log is cheaper to apply with a flush.)
+        const MAX_SCANNED: usize = 512;
+        let se = page.incr.style.as_ref()?;
+        let log = page.doc.mutations();
+        if !page.doc.is_tracking_mutations() || log.overflow || log.entries.len() > MAX_SCANNED || page.resources.sheets_arrived {
+            return None;
+        }
+        if page.incr.fonts_seen != Some(page.fonts.selection_generation()) || side_sheet_signature(&page.doc) != page.incr.side_sheets {
+            return None;
+        }
+        if !se.env_matches(&media_env(page.viewport, self.scripting)) || se_state_differs(se, &page.state) || se.has_pending(&page.doc) {
+            return None;
+        }
+        if log.entries.iter().any(|m| touches_sheets(&page.doc, m)) {
+            return None;
+        }
+        let base_str = page.base_url.to_string();
+        let opts = StyleOptions {
+            state: &page.state,
+            resolve_url: &|base, raw| resolve_url(base, raw),
+            document_base: &base_str,
+        };
+        let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        se.style_chain_all(&page.doc, &opts, node)
+    }
+
     /// Computed style of an element that has no stored style because it
     /// is not rendered (inside a `display: none` subtree): computed along
     /// its ancestor chain. Styles must be flushed first.

@@ -95,6 +95,12 @@ pub trait HostEnv {
     fn write_edit_clipboard(&mut self, _text: String, _html: Option<String>) {}
     fn author_white_space(&mut self, _frame: Option<u64>, _node: NodeId) -> bool { false }
     fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>>;
+    /// The current styles of `node` and its flat-tree element ancestors
+    /// (root first) when they can be resolved without a style flush; None
+    /// when a flush is needed (then use [`HostEnv::computed_style`]).
+    fn style_chain_without_flush(&mut self, _node: NodeId) -> Option<Vec<(NodeId, Rc<ComputedStyle>)>> {
+        None
+    }
     /// The x-height (in px) of the first available font of a node's
     /// computed style (what `1ex` is worth on it).
     fn ex_height(&mut self, _node: NodeId) -> Option<f32> { None }
