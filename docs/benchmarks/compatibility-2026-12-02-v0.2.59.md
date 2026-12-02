@@ -9,11 +9,21 @@ full WPT run. The full-run totals in the README remain those of the
 
 ## Workspace suites
 
-On WSL2 x86-64 (`ci` profile), the `js`, `script`, `css`, `style` and `dom`
-library tests and the engine library and integration tests passed on
-`4c1251e1`, including `csp_nonce_imports`, `shared_realms`, `focus`, `images`,
-`form_submission` and `regressions`. The release branch runs the complete
-default test targets in both JIT modes on Linux, macOS and Windows in CI.
+All runs used the `ci` profile, `RH_GC_STRESS=inc` and the default test target
+selection, once with `RABBITHOLE_JIT=off` and once with `RABBITHOLE_JIT=on
+RABBITHOLE_JIT_THRESHOLD=0`. Both modes had to record identical outcomes.
+
+| Date (Europe/Madrid) | Revision | Platform | Result per mode |
+| --- | --- | --- | --- |
+| 2026-12-02 | `cd170b57` | macOS ARM64, MacBook Air M5 | 2,885 passed, 14 ignored |
+| 2026-12-02 | `cd170b57` | GitHub Actions `ubuntu-latest` and `windows-latest`, run 46947522979 | Passed, identical outcomes |
+
+The macOS run also built the workspace with the `release` profile and rendered
+`about:home` headless. The GitHub macOS runner was not acquired for run
+46947522979, so the local M5 run supplies the macOS evidence. The first CI run
+on `799aff3c` failed to compile the desktop application, which the targeted
+validation had not built; `cd170b57` passes the new response status text to
+downloads and labels audio and video requests in the network view.
 
 Integration changed one regression expectation:
 `media_text_tracks_include_track_children` now reads a default text track as
