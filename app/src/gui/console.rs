@@ -111,6 +111,7 @@ pub fn resource_type(ev: &rabbithole_engine::net::NetEvent) -> &'static str {
         D::SharedWorker => "sharedworker",
         D::Font => "font",
         D::Image => "image",
+        D::Audio | D::Video => "media",
         D::Empty => {
             if ct.contains("json") {
                 "fetch/json"
