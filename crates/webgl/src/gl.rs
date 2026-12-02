@@ -16,6 +16,7 @@ pub const FLOAT: u32 = 0x1406;
 pub const BYTE: u32 = 0x1400;
 pub const UNSIGNED_BYTE: u32 = 0x1401;
 pub const SHORT: u32 = 0x1402;
+pub const INT: u32 = 0x1404;
 pub const UNSIGNED_SHORT: u32 = 0x1403;
 pub const TRIANGLES: u32 = 0x0004;
 pub const TRIANGLE_STRIP: u32 = 0x0005;

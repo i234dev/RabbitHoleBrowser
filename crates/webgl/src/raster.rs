@@ -103,16 +103,14 @@ impl Context {
         if indices.len() < 3 || instances == 0 {
             return Ok(());
         }
-        let mut uniforms = BTreeMap::new();
-        for u in &executable.uniforms {
-            uniforms.insert(u.name.clone(), u.value);
-        }
+        let mut vmem = executable.vs_mem.clone();
+        let mut fmem = executable.fs_mem.clone();
         let vertex_work = indices
             .len()
             .checked_mul(instances as usize)
             .ok_or(Error::OutOfMemory)?;
         let mut work = vertex_work
-            .checked_mul(executable.vertex.cost.max(1))
+            .checked_mul(executable.vertex.program.code.len().max(1))
             .ok_or(Error::OutOfMemory)?;
         if instances > MAX_INSTANCES || vertex_work > MAX_INSTANCE_VERTICES || work > MAX_WORK {
             return Err(Error::OutOfMemory);
@@ -129,20 +127,28 @@ impl Context {
                 .try_reserve_exact(indices.len())
                 .map_err(|_| Error::OutOfMemory)?;
             for &index in indices {
-                let mut env = uniforms.clone();
-                for (name, &location) in &executable.attributes {
-                    let ty = executable.vertex.symbols[name].ty;
-                    env.insert(
-                        name.clone(),
-                        self.attribute_value(location, index, instance, ty),
-                    );
+                for a in &executable.attributes {
+                    self.write_attribute(a, index, instance, &mut vmem);
                 }
-                let env = executable.vertex.run(env);
-                let value = env["gl_Position"];
-                let position = std::array::from_fn(|i| value.v[i] as f64);
+                if let Some(at) = executable.vertex_id {
+                    vmem[at as usize] = index;
+                }
+                if let Some(at) = executable.instance_id {
+                    vmem[at as usize] = instance;
+                }
+                if executable.vertex.run(&mut vmem, &TexAccess(self)) == glsl::Outcome::Aborted {
+                    return Err(Error::OutOfMemory);
+                }
+                let p = executable.position as usize;
+                let position = std::array::from_fn(|i| f32::from_bits(vmem[p + i]) as f64);
                 let mut varyings = Vec::new();
-                for (name, ty) in &executable.varyings {
-                    varyings.extend(env[name].v[..ty.n()].iter().map(|v| *v as f64));
+                for v in &executable.varyings {
+                    let cells = &vmem[v.vs as usize..(v.vs + v.cells) as usize];
+                    if v.float {
+                        varyings.extend(cells.iter().map(|c| f32::from_bits(*c) as f64));
+                    } else {
+                        varyings.extend(cells.iter().map(|c| *c as f64));
+                    }
                 }
                 vertices.push(Vertex { position, varyings });
             }
@@ -235,7 +241,7 @@ impl Context {
                     work = work
                         .checked_add(
                             samples
-                                .saturating_mul(executable.fragment.cost + v[0].varyings.len() + 1),
+                                .saturating_mul(executable.fragment.program.code.len() / 4 + v[0].varyings.len() + 1),
                         )
                         .ok_or(Error::OutOfMemory)?;
                     if work > MAX_WORK {
@@ -264,11 +270,11 @@ impl Context {
           // All array ranges, indices and resource budgets were checked
           // before the first pixel changes. Error draws leave the buffer intact.
         for triangle in triangles {
-            self.rasterize(&triangle, &executable, &uniforms);
+            self.rasterize(&triangle, &executable, &mut fmem);
         }
         Ok(())
     }
-    fn rasterize(&mut self, t: &Triangle, e: &Executable, uniforms: &BTreeMap<String, Value>) {
+    fn rasterize(&mut self, t: &Triangle, e: &Executable, fmem: &mut [u32]) {
         let v = &t.vertices;
         let inc = [
             inclusive(&v[1], &v[2]),
@@ -325,32 +331,34 @@ impl Context {
                 if iw <= 0. || !iw.is_finite() {
                     continue;
                 }
-                let mut env = uniforms.clone();
                 let mut offset = 0;
-                for (name, ty) in &e.varyings {
-                    let mut value = Value::zero(*ty);
-                    for j in 0..ty.n() {
-                        value.v[j] = (bary
-                            .iter()
-                            .zip(v)
-                            .map(|(b, v)| b * v.varyings[offset + j] * v.inverse_w)
-                            .sum::<f64>()
-                            / iw) as f32;
+                for var in &e.varyings {
+                    for j in 0..var.cells as usize {
+                        let cell = if var.flat || !var.float {
+                            let raw = v[0].varyings[offset + j];
+                            if var.float { (raw as f32).to_bits() } else { raw as u32 }
+                        } else {
+                            ((bary.iter().zip(v).map(|(b, v)| b * v.varyings[offset + j] * v.inverse_w).sum::<f64>() / iw) as f32).to_bits()
+                        };
+                        fmem[var.fs as usize + j] = cell;
                     }
-                    offset += ty.n();
-                    env.insert(name.clone(), value);
+                    offset += var.cells as usize;
                 }
-                env.insert(
-                    "gl_FragCoord".into(),
-                    Value::from(Ty::Vec4, &[px as f32, py as f32, depth, iw as f32]),
-                );
-                env.insert("gl_FrontFacing".into(), Value::from(Ty::Bool, &[u8::from(t.front_facing) as f32]));
-                let out = e
-                    .fragment
-                    .run_with_sampler(env, &|unit, uv| self.sample_texture(unit, uv));
+                if let Some(a) = e.frag_coord {
+                    let a = a as usize;
+                    fmem[a..a + 4].copy_from_slice(&[(px as f32).to_bits(), (py as f32).to_bits(), depth.to_bits(), (iw as f32).to_bits()]);
+                }
+                if let Some(a) = e.front_facing {
+                    fmem[a as usize] = t.front_facing as u32;
+                }
+                if e.fragment.run(fmem, &TexAccess(self)) != glsl::Outcome::Done {
+                    continue;
+                }
+                let Some((color_at, _kind)) = e.color else { continue };
+                let c = color_at as usize;
                 // Blend normalized source and destination before applying write masks.
                 // Buffer bytes stay raw RGBA; canvas premultiplication is separate.
-                let source = std::array::from_fn(|k| clamp(out[&e.fragment.output].v[k]));
+                let source = std::array::from_fn(|k| clamp(f32::from_bits(fmem[c + k])));
                 let destination = std::array::from_fn(|k| self.rgba[at * 4 + k] as f32 / 255.);
                 let mut color = self.blend.apply(source, destination);
                 if !self.alpha_channel {
@@ -366,5 +374,20 @@ impl Context {
                 }
             }
         }
+    }
+}
+
+/// Texture access for shader execution.
+pub(super) struct TexAccess<'a>(pub(super) &'a Context);
+impl glsl::Textures for TexAccess<'_> {
+    fn sample(&self, unit: u32, coord: [f32; 3], _lod: Option<f32>, _bias: f32, _offset: [i32; 3], _compare: Option<f32>) -> [u32; 4] {
+        self.0.sample_texture(unit as i32, [coord[0], coord[1]]).map(f32::to_bits)
+    }
+    fn fetch(&self, unit: u32, coord: [i32; 3], _lod: i32, offset: [i32; 3]) -> [u32; 4] {
+        self.0.fetch_texel(unit, coord[0] + offset[0], coord[1] + offset[1]).map(f32::to_bits)
+    }
+    fn size(&self, unit: u32, _lod: i32) -> [i32; 3] {
+        let (w, h) = self.0.unit_size(unit);
+        [w as i32, h as i32, 1]
     }
 }

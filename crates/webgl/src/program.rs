@@ -1,0 +1,377 @@
+//! Program linking, reflection and uniform storage over [`crate::glsl`] shaders
+//! (GLES 2.0 §2.10, GLES 3.0 §2.12, WebGL 1/2 linking rules).
+use std::collections::BTreeMap;
+
+use crate::glsl::ast::{Precision, Storage};
+use crate::glsl::types::{Base, SamplerDim, Scalar, Type};
+use crate::glsl::{Compiled, Interface};
+use crate::{gl, ActiveInfo, MAX_VERTEX_ATTRIBS};
+
+/// One active uniform: a non-struct, non-array-of-struct leaf, possibly an array of basic type.
+#[derive(Clone, Debug)]
+pub(crate) struct UniformSlot {
+    /// Reported name; arrays use the `name[0]` form.
+    pub name: String,
+    /// Name without the trailing `[0]`.
+    pub base_name: String,
+    /// Element type (never an array).
+    pub ty: Type,
+    pub size: u32,
+    pub vs: Option<u32>,
+    pub fs: Option<u32>,
+    /// First location; element `i` has location `first + i`.
+    pub first: i32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Varying {
+    pub vs: u32,
+    pub fs: u32,
+    pub cells: u32,
+    pub flat: bool,
+    /// Scalar kind of every cell (ints are not interpolated).
+    pub float: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Attribute {
+    pub name: String,
+    pub location: u32,
+    pub ty: Type,
+    pub addr: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Executable {
+    pub vertex: Compiled,
+    pub fragment: Compiled,
+    pub attributes: Vec<Attribute>,
+    pub varyings: Vec<Varying>,
+    pub uniforms: Vec<UniformSlot>,
+    /// Location → (slot, element).
+    pub locations: BTreeMap<i32, (usize, u32)>,
+    /// Memory images with current uniform values.
+    pub vs_mem: Vec<u32>,
+    pub fs_mem: Vec<u32>,
+    pub position: u32,
+    pub point_size: Option<u32>,
+    /// Fragment colour output address and whether it holds floats, ints or uints.
+    pub color: Option<(u32, Scalar)>,
+    pub frag_depth: Option<u32>,
+    pub frag_coord: Option<u32>,
+    pub front_facing: Option<u32>,
+    pub point_coord: Option<u32>,
+    pub vertex_id: Option<u32>,
+    pub instance_id: Option<u32>,
+}
+
+pub(crate) fn gl_kind(t: &Type) -> u32 {
+    match &t.base {
+        Base::Vector(Scalar::Float, n) => [gl::FLOAT, 0x8B50, 0x8B51, 0x8B52][*n as usize - 1],
+        Base::Vector(Scalar::Int, n) => [gl::INT, 0x8B53, 0x8B54, 0x8B55][*n as usize - 1],
+        Base::Vector(Scalar::Uint, n) => [gl::UNSIGNED_INT, 0x8DC6, 0x8DC7, 0x8DC8][*n as usize - 1],
+        Base::Vector(Scalar::Bool, n) => [gl::BOOL, 0x8B57, 0x8B58, 0x8B59][*n as usize - 1],
+        Base::Matrix(c, r) => match (c, r) {
+            (2, 2) => 0x8B5A,
+            (3, 3) => 0x8B5B,
+            (4, 4) => 0x8B5C,
+            (2, 3) => 0x8B65,
+            (2, 4) => 0x8B66,
+            (3, 2) => 0x8B67,
+            (3, 4) => 0x8B68,
+            (4, 2) => 0x8B69,
+            _ => 0x8B6A,
+        },
+        Base::Sampler { dim, shadow, result } => match (dim, shadow, result) {
+            (SamplerDim::D2, false, Scalar::Float) => 0x8B5E,
+            (SamplerDim::D3, false, Scalar::Float) => 0x8B5F,
+            (SamplerDim::Cube, false, Scalar::Float) => 0x8B60,
+            (SamplerDim::D2, true, _) => 0x8B62,
+            (SamplerDim::D2Array, false, Scalar::Float) => 0x8DC1,
+            (SamplerDim::D2Array, true, _) => 0x8DC4,
+            (SamplerDim::Cube, true, _) => 0x8DC5,
+            (SamplerDim::D2, _, Scalar::Int) => 0x8DCA,
+            (SamplerDim::D3, _, Scalar::Int) => 0x8DCB,
+            (SamplerDim::Cube, _, Scalar::Int) => 0x8DCC,
+            (SamplerDim::D2Array, _, Scalar::Int) => 0x8DCF,
+            (SamplerDim::D2, _, _) => 0x8DD2,
+            (SamplerDim::D3, _, _) => 0x8DD3,
+            (SamplerDim::Cube, _, _) => 0x8DD4,
+            (SamplerDim::D2Array, _, _) => 0x8DD7,
+        },
+        _ => 0,
+    }
+}
+
+/// Number of attribute locations a vertex input occupies.
+fn attribute_slots(t: &Type) -> u32 {
+    match t.base {
+        Base::Matrix(c, _) => c as u32,
+        _ => 1,
+    }
+}
+
+/// Expands a uniform variable into its leaves (GLES 3.0 §2.12.6).
+fn leaves(name: &str, t: &Type, addr: u32, out: &mut Vec<(String, String, Type, u32, u32)>) {
+    match (&t.base, t.array) {
+        (Base::Struct(_), Some(n)) => {
+            let stride = t.element().cells() as u32;
+            for i in 0..n {
+                leaves(&format!("{name}[{i}]"), &t.element(), addr + i * stride, out);
+            }
+        }
+        (Base::Struct(s), None) => {
+            let mut off = 0;
+            for (f, ft) in &s.fields {
+                leaves(&format!("{name}.{f}"), ft, addr + off, out);
+                off += ft.cells() as u32;
+            }
+        }
+        (_, Some(n)) => out.push((format!("{name}[0]"), name.to_string(), t.element(), n, addr)),
+        (_, None) => out.push((name.to_string(), name.to_string(), t.clone(), 1, addr)),
+    }
+}
+
+fn used<'a>(c: &'a Compiled, storage: Storage) -> impl Iterator<Item = &'a Interface> {
+    c.interface.iter().filter(move |i| i.storage == storage)
+}
+
+/// Links two compiled stages. `bindings` are bindAttribLocation requests.
+pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<String, u32>, next_location: &mut i32, max_varying_vectors: u32) -> Result<Executable, String> {
+    if vertex.version != fragment.version {
+        return Err("shader versions differ between the vertex and fragment shaders".into());
+    }
+    let es3 = vertex.version >= 300;
+    // Varyings: every fragment input that is statically used must be written by the vertex shader.
+    let mut varyings = Vec::new();
+    let mut packed = 0u32;
+    for fi in used(&fragment, Storage::Varying) {
+        let Some(vi) = vertex.find(&fi.name).filter(|v| v.storage == Storage::Varying) else {
+            if fi.used {
+                return Err(format!("fragment input '{}' is not written by the vertex shader", fi.name));
+            }
+            continue;
+        };
+        if vi.ty != fi.ty {
+            return Err(format!("varying '{}' has different types in the two shaders", fi.name));
+        }
+        if es3 && vi.flat != fi.flat {
+            return Err(format!("varying '{}' has different interpolation qualifiers", fi.name));
+        }
+        if !es3 && vi.invariant != fi.invariant {
+            return Err(format!("varying '{}' has different invariance", fi.name));
+        }
+        if !es3 && fi.used && vi.precision != fi.precision {
+            // WebGL 1 allows differing varying precisions; only types must match.
+        }
+        let rows = match fi.ty.base {
+            Base::Matrix(c, _) => c as u32,
+            _ => 1,
+        } * fi.ty.array.unwrap_or(1);
+        packed += rows;
+        varyings.push(Varying {
+            vs: vi.addr,
+            fs: fi.addr,
+            cells: fi.ty.cells() as u32,
+            flat: fi.flat,
+            float: matches!(fi.ty.scalar_kind(), Some(Scalar::Float)) || fi.ty.is_matrix() || fi.ty.array.is_some() && fi.ty.element().scalar_kind() == Some(Scalar::Float),
+        });
+    }
+    if packed > max_varying_vectors {
+        return Err("too many varyings".into());
+    }
+    // gl_FragCoord/gl_PointCoord/gl_FrontFacing invariance must match gl_Position in ESSL 1.00.
+    // Uniforms: same name must have the same type and precision in both stages.
+    let mut slots: Vec<UniformSlot> = Vec::new();
+    for (stage, c) in [(0, &vertex), (1, &fragment)] {
+        for u in used(c, Storage::Uniform) {
+            let other = if stage == 0 { &fragment } else { &vertex };
+            if let Some(o) = other.find(&u.name).filter(|o| o.storage == Storage::Uniform) {
+                if o.ty != u.ty {
+                    return Err(format!("uniform type mismatch for '{}'", u.name));
+                }
+                if o.precision != u.precision && precision_matters(&u.ty) {
+                    return Err(format!("uniform precision mismatch for '{}'", u.name));
+                }
+            }
+            if !u.used {
+                continue;
+            }
+            let mut l = Vec::new();
+            leaves(&u.name, &u.ty, u.addr, &mut l);
+            for (name, base_name, ty, size, addr) in l {
+                match slots.iter_mut().find(|s| s.name == name) {
+                    Some(s) => {
+                        if stage == 0 { s.vs = Some(addr) } else { s.fs = Some(addr) }
+                    }
+                    None => slots.push(UniformSlot {
+                        name,
+                        base_name,
+                        ty,
+                        size,
+                        vs: (stage == 0).then_some(addr),
+                        fs: (stage == 1).then_some(addr),
+                        first: 0,
+                    }),
+                }
+            }
+        }
+    }
+    let mut locations = BTreeMap::new();
+    for (i, s) in slots.iter_mut().enumerate() {
+        s.first = *next_location;
+        for e in 0..s.size {
+            locations.insert(*next_location, (i, e));
+            *next_location = next_location.checked_add(1).ok_or("uniform location space exhausted")?;
+        }
+    }
+    // Attributes: explicit layout, then bindAttribLocation, then first free.
+    let mut attributes: Vec<Attribute> = Vec::new();
+    let mut taken = vec![false; MAX_VERTEX_ATTRIBS as usize];
+    let inputs: Vec<&Interface> = used(&vertex, Storage::VertexIn).filter(|i| i.used).collect();
+    let place = |loc: u32, a: &Interface, attributes: &mut Vec<Attribute>, taken: &mut Vec<bool>| -> Result<(), String> {
+        let n = attribute_slots(&a.ty);
+        if loc + n > MAX_VERTEX_ATTRIBS {
+            return Err(format!("attribute '{}' location out of range", a.name));
+        }
+        for k in loc..loc + n {
+            if taken[k as usize] {
+                return Err(format!("attribute '{}' is aliased with another attribute", a.name));
+            }
+            taken[k as usize] = true;
+        }
+        attributes.push(Attribute { name: a.name.clone(), location: loc, ty: a.ty.clone(), addr: a.addr });
+        Ok(())
+    };
+    for a in &inputs {
+        if let Some(loc) = a.location {
+            place(loc, a, &mut attributes, &mut taken)?;
+        }
+    }
+    for a in &inputs {
+        if a.location.is_none() {
+            if let Some(&loc) = bindings.get(&a.name) {
+                place(loc, a, &mut attributes, &mut taken)?;
+            }
+        }
+    }
+    for a in &inputs {
+        if a.location.is_none() && !bindings.contains_key(&a.name) {
+            let n = attribute_slots(&a.ty) as usize;
+            let loc = (0..=MAX_VERTEX_ATTRIBS as usize - n).find(|&s| taken[s..s + n].iter().all(|t| !t)).ok_or("too many active attributes")?;
+            place(loc as u32, a, &mut attributes, &mut taken)?;
+        }
+    }
+    // Fragment output.
+    let color = if es3 {
+        let outs: Vec<&Interface> = used(&fragment, Storage::FragOut).collect();
+        outs.iter()
+            .find(|o| o.location.unwrap_or(0) == 0)
+            .map(|o| (o.addr, o.ty.scalar_kind().or_else(|| o.ty.element().scalar_kind()).unwrap_or(Scalar::Float)))
+    } else {
+        let written = |n: &str| fragment.builtins.iter().find(|b| b.0 == n).filter(|b| b.3).map(|b| b.1);
+        written("gl_FragColor").or_else(|| written("gl_FragData")).map(|a| (a, Scalar::Float))
+    };
+    let b = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n).map(|x| x.1);
+    let bu = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n && x.3).map(|x| x.1);
+    Ok(Executable {
+        vs_mem: vertex.memory(),
+        fs_mem: fragment.memory(),
+        position: b(&vertex, "gl_Position").unwrap_or(0),
+        point_size: bu(&vertex, "gl_PointSize"),
+        color,
+        frag_depth: bu(&fragment, "gl_FragDepth"),
+        frag_coord: bu(&fragment, "gl_FragCoord"),
+        front_facing: bu(&fragment, "gl_FrontFacing"),
+        point_coord: bu(&fragment, "gl_PointCoord"),
+        vertex_id: bu(&vertex, "gl_VertexID"),
+        instance_id: bu(&vertex, "gl_InstanceID"),
+        vertex,
+        fragment,
+        attributes,
+        varyings,
+        uniforms: slots,
+        locations,
+    })
+}
+
+fn precision_matters(t: &Type) -> bool {
+    !matches!(t.base, Base::Vector(Scalar::Bool, _) | Base::Struct(_))
+}
+
+impl Executable {
+    pub fn attribute_location(&self, name: &str) -> i32 {
+        self.attributes.iter().find(|a| a.name == name).map_or(-1, |a| a.location as i32)
+    }
+    /// Resolves `name`, `name[i]`, `s.f`, `a[2].f[1]` to a location.
+    pub fn uniform_location(&self, name: &str) -> Option<i32> {
+        if let Some(s) = self.uniforms.iter().find(|s| s.name == name || (s.size >= 1 && s.base_name == name)) {
+            return Some(s.first);
+        }
+        // Trailing array index on an array-of-basic-type leaf.
+        let open = name.rfind('[')?;
+        if !name.ends_with(']') {
+            return None;
+        }
+        let idx: u32 = name[open + 1..name.len() - 1].parse().ok()?;
+        if name[open + 1..name.len() - 1].starts_with('+') || (name[open + 1..name.len() - 1].len() > 1 && name[open + 1..].starts_with('0')) {
+            return None;
+        }
+        let base = &name[..open];
+        let s = self.uniforms.iter().find(|s| s.base_name == base && s.name != s.base_name)?;
+        (idx < s.size).then(|| s.first + idx as i32)
+    }
+    pub fn active_uniforms(&self) -> Vec<ActiveInfo> {
+        self.uniforms.iter().map(|s| ActiveInfo { name: s.name.clone(), size: s.size as i32, kind: gl_kind(&s.ty) }).collect()
+    }
+    pub fn active_attributes(&self) -> Vec<ActiveInfo> {
+        self.attributes.iter().map(|a| ActiveInfo { name: a.name.clone(), size: 1, kind: gl_kind(&a.ty) }).collect()
+    }
+    pub fn slot(&self, location: i32) -> Option<(&UniformSlot, u32)> {
+        let (i, e) = *self.locations.get(&location)?;
+        Some((&self.uniforms[i], e))
+    }
+    /// Writes `cells` for consecutive elements starting at `location`.
+    pub fn write_uniform(&mut self, location: i32, cells: &[u32]) {
+        let Some(&(i, e)) = self.locations.get(&location) else { return };
+        let s = &self.uniforms[i];
+        let stride = s.ty.cells() as u32;
+        let max = ((s.size - e) * stride) as usize;
+        let cells = &cells[..cells.len().min(max)];
+        let off = e * stride;
+        for (mem, addr) in [(&mut self.vs_mem, s.vs), (&mut self.fs_mem, s.fs)] {
+            if let Some(a) = addr {
+                let a = (a + off) as usize;
+                mem[a..a + cells.len()].copy_from_slice(cells);
+            }
+        }
+    }
+    pub fn read_uniform(&self, location: i32) -> Option<(Vec<u32>, Type)> {
+        let (s, e) = self.slot(location)?;
+        let stride = s.ty.cells() as u32;
+        let (mem, a) = match (s.vs, s.fs) {
+            (Some(a), _) => (&self.vs_mem, a),
+            (None, Some(a)) => (&self.fs_mem, a),
+            _ => return None,
+        };
+        let a = (a + e * stride) as usize;
+        Some((mem[a..a + stride as usize].to_vec(), s.ty.clone()))
+    }
+    /// Texture units referenced by active samplers, with their sampler types.
+    pub fn samplers(&self) -> Vec<(u32, Type)> {
+        let mut out = Vec::new();
+        for s in &self.uniforms {
+            if s.ty.is_sampler() {
+                for e in 0..s.size {
+                    if let Some((cells, _)) = self.read_uniform(s.first + e as i32) {
+                        out.push((cells[0], s.ty.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub fn uniform_precision(&self) -> Option<Precision> {
+        None
+    }
+}

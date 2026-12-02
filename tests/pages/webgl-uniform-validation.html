@@ -48,7 +48,8 @@
         if(width>1){rejected(data(width-1),gl.INVALID_VALUE);rejected(data(width+1),gl.INVALID_VALUE);}
         rejected(data(width*2),gl.INVALID_OPERATION);
       }
-      if(matrix)rejected(initial,gl.INVALID_VALUE,true);
+      // WebGL 2 accepts transposed matrices.
+      if(matrix&&version===1)rejected(initial,gl.INVALID_VALUE,true);
       if(matrix){gl.uniform4fv(location,[0,0,0,0]);check(gl.getError()===gl.INVALID_OPERATION);unchanged();}
       else if(!integer){gl.uniform1iv(location,[0]);check(gl.getError()===gl.INVALID_OPERATION);unchanged();}
       const hiddenLength=new (integer?Int32Array:Float32Array)(initial);

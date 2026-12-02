@@ -779,8 +779,9 @@ fn webgl_linear_texture_filtering_reads_interpolated_pixels() {
             "128,128,128,255",
             "0,0,255,255",
             "0 true true",
-            "true",
-            "128,128,128,255"
+            // Mixed filters are valid; NEAREST magnification picks one texel.
+            "false",
+            "255,255,255,255"
         ]
     );
 }

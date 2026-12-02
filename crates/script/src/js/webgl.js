@@ -151,66 +151,67 @@
     if (!locations.has(value)) throw new TypeError('Expected WebGLUniformLocation');
     return value;
   }
-  function uniformValues(value, integer = false) {
-    const ArrayType = integer ? UniformInts : UniformFloats;
-    if (value instanceof ArrayType) return { data: value, length: invoke(uniformLength, value, []) };
+  // Converts a uniform argument to numbers. `kind` 0: float, 1: int, 2: uint.
+  function uniformValues(value, kind = 0) {
+    const convert = kind === 1 ? (n) => n | 0 : kind === 2 ? (n) => n >>> 0 : (n) => Math.fround(n);
+    if (kind === 0 ? value instanceof UniformFloats : kind === 1 ? value instanceof UniformInts : value instanceof Uint32Array) {
+      const length = invoke(uniformLength, value, []);
+      const data = new Float64Array(length);
+      for (let i = 0; i < length; ++i) data[i] = convert(value[i]);
+      return { data, length };
+    }
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) throw new TypeError('Expected a typed array or a sequence of numbers');
     const iterate = value[Symbol.iterator];
     if (typeof iterate !== 'function') throw new TypeError('Expected a typed array or a sequence of numbers');
     const iterator = invoke(iterate, value, []);
     if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) throw new TypeError('Expected an iterator');
     const next = iterator.next;
-    const head = new ArrayType(16);
-    let length = 0;
-    // Web IDL consumes the whole sequence before validating GL state, including
-    // null locations. Retain at most one largest supported matrix, but count all
-    // elements. Sequence conversion does not IteratorClose on an element error.
+    const items = [];
+    // Web IDL consumes the whole sequence before validating GL state.
     while (true) {
       const item = invoke(next, iterator, []);
       if (item === null || (typeof item !== 'object' && typeof item !== 'function')) throw new TypeError('Expected an iterator result');
       if (item.done) break;
-      const number = +item.value, converted = integer ? number | 0 : number;
-      if (length < 16) head[length] = converted;
-      ++length;
+      items.push(convert(+item.value));
     }
-    const storedLength = length < 16 ? length : 16;
-    const data = new ArrayType(storedLength);
-    for (let i = 0; i < storedLength; ++i) data[i] = head[i];
-    return { data, length };
+    return { data: new Float64Array(items), length: items.length };
   }
-  function matrix(s, location, transpose, data, dimension) {
+  function subarray(values, srcOffset, srcLength) {
+    if (srcOffset === undefined && srcLength === undefined) return values;
+    const offset = srcOffset === undefined ? 0 : srcOffset >>> 0, length = srcLength === undefined || srcLength === 0 ? values.length - offset : srcLength >>> 0;
+    if (offset > values.length || offset + length > values.length) return null;
+    return { data: values.data.subarray(offset, offset + length), length };
+  }
+  function matrix(s, location, transpose, data, cols, rows, srcOffset, srcLength) {
     location = uniformArgument(location);
-    const values = uniformValues(data);
+    let values = uniformValues(data);
+    values = subarray(values, srcOffset, srcLength);
+    if (!values) { flag(s, GL.INVALID_VALUE); return; }
     const loc = uniformLocation(s, location);
     if (!loc) return;
-    if (transpose) { flag(s, GL.INVALID_VALUE); return; }
-    const elements = dimension * dimension;
-    if (values.length < elements || values.length % elements !== 0) { flag(s, GL.INVALID_VALUE); return; }
-    if (values.length !== elements) { flag(s, GL.INVALID_OPERATION); return; }
-    call(s, 'matrix' + dimension, loc.id, false, values.data);
+    call(s, 'matrixv', loc.id, cols, rows, !!transpose, new Float32Array(values.data));
   }
-  function uniform(s, location, data, components, integer = false) {
+  function uniform(s, location, data, components, kind = 0, srcOffset, srcLength) {
     location = uniformArgument(location);
-    const values = uniformValues(data, integer);
-    setUniform(s, location, values, components, integer);
+    let values = uniformValues(data, kind);
+    values = subarray(values, srcOffset, srcLength);
+    if (!values) { flag(s, GL.INVALID_VALUE); return; }
+    setUniform(s, location, values, components, kind);
   }
-  function uniformScalars(s, location, data, components, integer = false) {
+  function uniformScalars(s, location, data, components, kind = 0) {
     location = uniformArgument(location);
-    const converted = new (integer ? UniformInts : UniformFloats)(components);
+    const converted = new Float64Array(components);
     for (let i = 0; i < components; ++i) {
       const number = +data[i];
-      converted[i] = integer ? number | 0 : number;
+      converted[i] = kind === 1 ? number | 0 : kind === 2 ? number >>> 0 : Math.fround(number);
     }
-    setUniform(s, location, { data: converted, length: components }, components, integer);
+    setUniform(s, location, { data: converted, length: components }, components, kind);
   }
-  function setUniform(s, location, values, components, integer) {
+  function setUniform(s, location, values, components, kind) {
     const loc = uniformLocation(s, location);
     if (!loc) return;
-    if (values.length < components || values.length % components !== 0) { flag(s, GL.INVALID_VALUE); return; }
-    // Uniform arrays and integer vectors are not supported by the shader subset.
-    if (values.length !== components || (integer && components !== 1)) { flag(s, GL.INVALID_OPERATION); return; }
-    if (integer) call(s, 'uniformI', loc.id, values.data);
-    else call(s, 'uniform', loc.id, components, values.data);
+    if (values.length === 0 || values.length % components !== 0) { flag(s, GL.INVALID_VALUE); return; }
+    call(s, 'uniformv', loc.id, components, kind === 1 ? GL.INT : kind === 2 ? 0x1405 : GL.FLOAT, values.data);
   }
   function changed(s, result) { if (!result.error && !s.drawFramebuffer) N.canvasMarkDirty(s.surface); }
 
@@ -295,25 +296,33 @@
       const loc = locations.get(location); if (!loc) throw new TypeError('Expected WebGLUniformLocation');
       if (loc.context !== s || loc.program !== program || loc.generation !== p.generation) { flag(s, GL.INVALID_OPERATION); return null; }
       const r = call(s, 'getUniform', p.id, loc.id); if (r.error) return null;
-      if (typeof r.value === 'boolean') return r.value;
-      const values = new Float32Array(r.value); return values.length === 1 ? values[0] : values;
+      const all = new Float64Array(r.value), kind = all[0], v = all.subarray(1);
+      if (kind === 0x8B56) return v[0] !== 0;
+      if (kind >= 0x8B57 && kind <= 0x8B59) return Array.from(v, (x) => x !== 0);
+      if (kind >= 0x8B53 && kind <= 0x8B55) return new Int32Array(v);
+      if (kind >= 0x8DC6 && kind <= 0x8DC8) return new Uint32Array(v);
+      if (kind === 0x1404 || kind === 0x1405 || (kind >= 0x8B5E && kind <= 0x8B62) || (kind >= 0x8DC1 && kind <= 0x8DD7)) return v[0];
+      return v.length === 1 ? v[0] : new Float32Array(v);
     }
-    uniform1i(location, value) { required('uniform1i', 2, arguments); uniformScalars(state(this), location, [value], 1, true); }
-    uniform1iv(location, values) { required('uniform1iv', 2, arguments); uniform(state(this), location, values, 1, true); }
-    uniform2iv(location, values) { required('uniform2iv', 2, arguments); uniform(state(this), location, values, 2, true); }
-    uniform3iv(location, values) { required('uniform3iv', 2, arguments); uniform(state(this), location, values, 3, true); }
-    uniform4iv(location, values) { required('uniform4iv', 2, arguments); uniform(state(this), location, values, 4, true); }
+    uniform1i(location, value) { required('uniform1i', 2, arguments); uniformScalars(state(this), location, [value], 1, 1); }
+    uniform2i(location, x, y) { required('uniform2i', 3, arguments); uniformScalars(state(this), location, [x, y], 2, 1); }
+    uniform3i(location, x, y, z) { required('uniform3i', 4, arguments); uniformScalars(state(this), location, [x, y, z], 3, 1); }
+    uniform4i(location, x, y, z, w) { required('uniform4i', 5, arguments); uniformScalars(state(this), location, [x, y, z, w], 4, 1); }
+    uniform1iv(location, values, srcOffset, srcLength) { required('uniform1iv', 2, arguments); uniform(state(this), location, values, 1, 1, srcOffset, srcLength); }
+    uniform2iv(location, values, srcOffset, srcLength) { required('uniform2iv', 2, arguments); uniform(state(this), location, values, 2, 1, srcOffset, srcLength); }
+    uniform3iv(location, values, srcOffset, srcLength) { required('uniform3iv', 2, arguments); uniform(state(this), location, values, 3, 1, srcOffset, srcLength); }
+    uniform4iv(location, values, srcOffset, srcLength) { required('uniform4iv', 2, arguments); uniform(state(this), location, values, 4, 1, srcOffset, srcLength); }
     uniform1f(location, x) { required('uniform1f', 2, arguments); uniformScalars(state(this), location, [x], 1); }
     uniform2f(location, x, y) { required('uniform2f', 3, arguments); uniformScalars(state(this), location, [x, y], 2); }
     uniform3f(location, x, y, z) { required('uniform3f', 4, arguments); uniformScalars(state(this), location, [x, y, z], 3); }
     uniform4f(location, x, y, z, w) { required('uniform4f', 5, arguments); uniformScalars(state(this), location, [x, y, z, w], 4); }
-    uniform1fv(location, value) { required('uniform1fv', 2, arguments); uniform(state(this), location, value, 1); }
-    uniform2fv(location, value) { required('uniform2fv', 2, arguments); uniform(state(this), location, value, 2); }
-    uniform3fv(location, value) { required('uniform3fv', 2, arguments); uniform(state(this), location, value, 3); }
-    uniform4fv(location, value) { required('uniform4fv', 2, arguments); uniform(state(this), location, value, 4); }
-    uniformMatrix2fv(location, transpose, value) { required('uniformMatrix2fv', 3, arguments); matrix(state(this), location, !!transpose, value, 2); }
-    uniformMatrix3fv(location, transpose, value) { required('uniformMatrix3fv', 3, arguments); matrix(state(this), location, !!transpose, value, 3); }
-    uniformMatrix4fv(location, transpose, value) { required('uniformMatrix4fv', 3, arguments); matrix(state(this), location, !!transpose, value, 4); }
+    uniform1fv(location, value, srcOffset, srcLength) { required('uniform1fv', 2, arguments); uniform(state(this), location, value, 1, 0, srcOffset, srcLength); }
+    uniform2fv(location, value, srcOffset, srcLength) { required('uniform2fv', 2, arguments); uniform(state(this), location, value, 2, 0, srcOffset, srcLength); }
+    uniform3fv(location, value, srcOffset, srcLength) { required('uniform3fv', 2, arguments); uniform(state(this), location, value, 3, 0, srcOffset, srcLength); }
+    uniform4fv(location, value, srcOffset, srcLength) { required('uniform4fv', 2, arguments); uniform(state(this), location, value, 4, 0, srcOffset, srcLength); }
+    uniformMatrix2fv(location, transpose, value, srcOffset, srcLength) { required('uniformMatrix2fv', 3, arguments); matrix(state(this), location, !!transpose, value, 2, 2, srcOffset, srcLength); }
+    uniformMatrix3fv(location, transpose, value, srcOffset, srcLength) { required('uniformMatrix3fv', 3, arguments); matrix(state(this), location, !!transpose, value, 3, 3, srcOffset, srcLength); }
+    uniformMatrix4fv(location, transpose, value, srcOffset, srcLength) { required('uniformMatrix4fv', 3, arguments); matrix(state(this), location, !!transpose, value, 4, 4, srcOffset, srcLength); }
     createBuffer() { const s = state(this), r = call(s, 'createBuffer'); return r.error ? null : wrap(s, 'Buffer', r.value, { target: null, size: 0, usage: GL.STATIC_DRAW }); }
     bindBuffer(target, object) {
       required('bindBuffer', 2, arguments); const s = state(this), b = owned(s, object, 'Buffer', true); target >>>= 0;
@@ -574,7 +583,7 @@
   }
   // These operations are deliberately unavailable until their rendering
   // semantics exist. Libraries get an observable GL error, never fake IDs.
-  for (const name of ['generateMipmap', 'compressedTexImage2D', 'compressedTexSubImage2D', 'copyTexImage2D', 'copyTexSubImage2D', 'cullFace', 'polygonOffset', 'sampleCoverage', 'stencilFunc', 'stencilFuncSeparate', 'stencilMask', 'stencilMaskSeparate', 'stencilOp', 'stencilOpSeparate', 'clearStencil', 'depthRange', 'lineWidth', 'detachShader', 'uniform2i', 'uniform3i', 'uniform4i']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
+  for (const name of ['generateMipmap', 'compressedTexImage2D', 'compressedTexSubImage2D', 'copyTexImage2D', 'copyTexSubImage2D', 'cullFace', 'polygonOffset', 'sampleCoverage', 'stencilFunc', 'stencilFuncSeparate', 'stencilMask', 'stencilMaskSeparate', 'stencilOp', 'stencilOpSeparate', 'clearStencil', 'depthRange', 'lineWidth', 'detachShader']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
   for (const [name, value] of entries(GL)) {
     defineProperty(WebGLRenderingContext, name, { value, enumerable: true });
     defineProperty(WebGLRenderingContext.prototype, name, { value, enumerable: true });
@@ -637,6 +646,15 @@
   }
   for (const [name, value] of entries({ ...GL, VERTEX_ARRAY_BINDING: 0x85B5, MAX_ELEMENT_INDEX: 0x8D6B, VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9, READ_FRAMEBUFFER_BINDING: 0x8CAA, DRAW_FRAMEBUFFER_BINDING: 0x8CA6, BACK: 0x0405, READ_BUFFER: 0x0C02, DRAW_BUFFER0: 0x8825, MAX_DRAW_BUFFERS: 0x8824, MAX_COLOR_ATTACHMENTS: 0x8CDF })) { defineProperty(WebGL2RenderingContext, name, { value, enumerable: true }); if (!(name in WebGL2RenderingContext.prototype)) defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true }); }
   for (const name of ['drawRangeElements', 'vertexAttribIPointer', 'vertexAttribI4i', 'vertexAttribI4ui', 'vertexAttribI4iv', 'vertexAttribI4uiv', 'texImage3D', 'texSubImage3D', 'copyTexSubImage3D', 'compressedTexImage3D', 'compressedTexSubImage3D', 'texStorage2D', 'texStorage3D', 'invalidateFramebuffer', 'invalidateSubFramebuffer', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'copyBufferSubData', 'getBufferSubData', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createQuery', 'deleteQuery', 'isQuery', 'beginQuery', 'endQuery', 'getQuery', 'getQueryParameter', 'createSampler', 'deleteSampler', 'isSampler', 'bindSampler', 'samplerParameteri', 'samplerParameterf', 'getSamplerParameter', 'fenceSync', 'isSync', 'deleteSync', 'clientWaitSync', 'waitSync', 'getSyncParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'getFragDataLocation', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfv', 'clearBufferfi', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
+  {
+    const gl2 = (name, fn) => hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); return fn(s, ...args); });
+    gl2('uniform1ui', (s, l, x) => uniformScalars(s, l, [x], 1, 2));
+    gl2('uniform2ui', (s, l, x, y) => uniformScalars(s, l, [x, y], 2, 2));
+    gl2('uniform3ui', (s, l, x, y, z) => uniformScalars(s, l, [x, y, z], 3, 2));
+    gl2('uniform4ui', (s, l, x, y, z, w) => uniformScalars(s, l, [x, y, z, w], 4, 2));
+    for (const n of [1, 2, 3, 4]) gl2('uniform' + n + 'uiv', (s, l, v, o, len) => uniform(s, l, v, n, 2, o, len));
+    for (const [c, r] of [[2, 3], [3, 2], [2, 4], [4, 2], [3, 4], [4, 3]]) gl2('uniformMatrix' + c + 'x' + r + 'fv', (s, l, t, v, o, len) => matrix(s, l, t, v, c, r, o, len));
+  }
   for (const C of [WebGLObject, WebGL2RenderingContext, WebGLVertexArrayObject, WebGLRenderingContext, WebGLShader, WebGLProgram, WebGLBuffer, WebGLTexture, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat, WebGLContextEvent]) { tag(C, C.name); hidden(exports, C.name, C); }
   tag(WEBGL_debug_renderer_info, 'WebGLDebugRendererInfo');
   hidden(exports, 'makeWebGLContext', function (canvas, surface, options, version = 1) {

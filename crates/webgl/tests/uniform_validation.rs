@@ -106,6 +106,7 @@ fn square_matrix_lengths_and_transpose_preserve_uniforms_and_pixels() {
                 (false, vec![0.; dim * dim * 2], Error::InvalidOperation),
                 (true, initial.clone(), Error::InvalidValue),
             ] {
+            if transpose && version == 2 { continue; } // WebGL 2 accepts transposed matrices.
                 assert_eq!(matrix(&mut c, loc, dim, transpose, &values), Err(error));
                 assert_eq!(c.get_uniform(p, loc).unwrap(), initial);
                 assert_eq!(pixel(&mut c), expected);

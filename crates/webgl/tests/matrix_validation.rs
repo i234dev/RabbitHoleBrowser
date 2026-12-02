@@ -44,6 +44,7 @@ fn matrix4_invalid_lengths_and_transpose_preserve_readback_and_pixels() {
             (false, vec![0.; 32], Error::InvalidOperation),
             (true, vec![0.; 16], Error::InvalidValue),
         ] {
+            if transpose && version == 300 { continue; } // WebGL 2 accepts transposed matrices.
             assert_eq!(c.uniform_matrix4fv(matrix, transpose, &values), Err(expected));
             assert_eq!(c.get_uniform(p, matrix).unwrap(), good);
             c.draw_arrays(TRIANGLES, 0, 3).unwrap();
