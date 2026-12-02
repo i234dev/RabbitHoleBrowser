@@ -1158,7 +1158,7 @@ fn scalar_size(kind: u32) -> Result<usize> {
     }
 }
 fn validate_mode(mode: u32) -> Result<()> {
-    if matches!(mode, gl::TRIANGLES | gl::TRIANGLE_STRIP | gl::TRIANGLE_FAN) {
+    if matches!(mode, gl::POINTS | gl::LINES | gl::LINE_LOOP | gl::LINE_STRIP | gl::TRIANGLES | gl::TRIANGLE_STRIP | gl::TRIANGLE_FAN) {
         Ok(())
     } else {
         Err(Error::InvalidEnum)

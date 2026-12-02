@@ -8,6 +8,7 @@ const MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
 struct Vertex {
     position: [f64; 4],
     varyings: Vec<f64>,
+    point_size: f64,
 }
 impl Vertex {
     fn lerp(&self, b: &Self, t: f64) -> Self {
@@ -17,6 +18,7 @@ impl Vertex {
         }
         Self {
             position,
+            point_size: self.point_size,
             varyings: self
                 .varyings
                 .iter()
@@ -100,9 +102,13 @@ impl Context {
             .clone();
         self.validate_arrays_for_instances(indices.iter().copied().max(), instances)?;
         self.validate_samplers(&executable)?;
-        if indices.len() < 3 || instances == 0 {
+        let lines = matches!(mode, gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP);
+        let minimum = if mode == gl::POINTS { 1 } else if lines { 2 } else { 3 };
+        if indices.len() < minimum || instances == 0 {
             return Ok(());
         }
+        let mut points: Vec<Vertex> = Vec::new();
+        let mut segments: Vec<[Vertex; 2]> = Vec::new();
         let mut vmem = executable.vs_mem.clone();
         let mut fmem = executable.fs_mem.clone();
         let vertex_work = indices
@@ -150,7 +156,24 @@ impl Context {
                         varyings.extend(cells.iter().map(|c| *c as f64));
                     }
                 }
-                vertices.push(Vertex { position, varyings });
+                let point_size = executable.point_size.map_or(1.0, |a| f32::from_bits(vmem[a as usize]) as f64);
+                vertices.push(Vertex { position, varyings, point_size });
+            }
+            if mode == gl::POINTS {
+                points.extend(vertices);
+                continue;
+            }
+            if lines {
+                let n = vertices.len();
+                let pairs: Vec<(usize, usize)> = match mode {
+                    gl::LINES => (0..n / 2).map(|i| (2 * i, 2 * i + 1)).collect(),
+                    gl::LINE_STRIP => (0..n - 1).map(|i| (i, i + 1)).collect(),
+                    _ => (0..n).map(|i| (i, (i + 1) % n)).collect(),
+                };
+                for (a, b) in pairs {
+                    segments.push([vertices[a].clone(), vertices[b].clone()]);
+                }
+                continue;
             }
             let count = if mode == gl::TRIANGLES {
                 vertices.len() / 3
@@ -272,6 +295,12 @@ impl Context {
         for triangle in triangles {
             self.rasterize(&triangle, &executable, &mut fmem);
         }
+        for p in &points {
+            self.rasterize_point(p, &executable, &mut fmem);
+        }
+        for s in &segments {
+            self.rasterize_line(s, &executable, &mut fmem);
+        }
         Ok(())
     }
     fn rasterize(&mut self, t: &Triangle, e: &Executable, fmem: &mut [u32]) {
@@ -373,6 +402,161 @@ impl Context {
                     self.depth[at] = stored_depth;
                 }
             }
+        }
+    }
+}
+
+impl Context {
+    fn to_window(&self, p: &[f64; 4]) -> Option<[f64; 4]> {
+        if p[3] <= 0.0 || !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let iw = 1.0 / p[3];
+        Some([
+            self.viewport[0] as f64 + (p[0] * iw + 1.0) * 0.5 * self.viewport[2] as f64,
+            self.viewport[1] as f64 + (p[1] * iw + 1.0) * 0.5 * self.viewport[3] as f64,
+            (p[2] * iw * 0.5 + 0.5).clamp(0.0, 1.0),
+            iw,
+        ])
+    }
+    /// Shades one fragment with ready varying cells; applies depth test, blending and masks.
+    #[allow(clippy::too_many_arguments)]
+    fn shade(&mut self, e: &Executable, fmem: &mut [u32], x: i64, y: i64, depth: f32, iw: f64, cells: &[u32], point_coord: Option<[f32; 2]>) {
+        let rect = self.clip_rect(true);
+        if x < rect[0] || y < rect[1] || x >= rect[2] || y >= rect[3] {
+            return;
+        }
+        let at = self.pixel_index(x, y);
+        let stored_depth = self.stored_depth(depth);
+        if self.depth_test {
+            let old = self.depth[at];
+            let pass = match self.depth_func {
+                gl::NEVER => false,
+                gl::LESS => stored_depth < old,
+                gl::EQUAL => stored_depth == old,
+                gl::LEQUAL => stored_depth <= old,
+                gl::GREATER => stored_depth > old,
+                gl::NOTEQUAL => stored_depth != old,
+                gl::GEQUAL => stored_depth >= old,
+                _ => true,
+            };
+            if !pass {
+                return;
+            }
+        }
+        let mut offset = 0;
+        for var in &e.varyings {
+            let n = var.cells as usize;
+            fmem[var.fs as usize..var.fs as usize + n].copy_from_slice(&cells[offset..offset + n]);
+            offset += n;
+        }
+        if let Some(a) = e.frag_coord {
+            let a = a as usize;
+            fmem[a..a + 4].copy_from_slice(&[(x as f32 + 0.5).to_bits(), (y as f32 + 0.5).to_bits(), depth.to_bits(), (iw as f32).to_bits()]);
+        }
+        if let Some(a) = e.front_facing {
+            fmem[a as usize] = 1;
+        }
+        if let (Some(a), Some(pc)) = (e.point_coord, point_coord) {
+            fmem[a as usize] = pc[0].to_bits();
+            fmem[a as usize + 1] = pc[1].to_bits();
+        }
+        if e.fragment.run(fmem, &TexAccess(self)) != glsl::Outcome::Done {
+            return;
+        }
+        let Some((color_at, _)) = e.color else { return };
+        let c = color_at as usize;
+        let source = std::array::from_fn(|k| clamp(f32::from_bits(fmem[c + k])));
+        let destination = std::array::from_fn(|k| self.rgba[at * 4 + k] as f32 / 255.);
+        let mut color = self.blend.apply(source, destination);
+        if !self.alpha_channel {
+            color[3] = 1.;
+        }
+        for k in 0..4 {
+            if self.color_mask[k] {
+                self.rgba[at * 4 + k] = byte(color[k]);
+            }
+        }
+        if self.depth_test && self.depth_mask {
+            self.depth[at] = stored_depth;
+        }
+    }
+    fn cells(e: &Executable, varyings: &[f64]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(varyings.len());
+        let mut offset = 0;
+        for var in &e.varyings {
+            for j in 0..var.cells as usize {
+                let raw = varyings[offset + j];
+                out.push(if var.float { (raw as f32).to_bits() } else { raw as u32 });
+            }
+            offset += var.cells as usize;
+        }
+        out
+    }
+    /// Points are squares of gl_PointSize pixels around the vertex (GLES 3.0 §3.4).
+    fn rasterize_point(&mut self, v: &Vertex, e: &Executable, fmem: &mut [u32]) {
+        let p = &v.position;
+        if (0..3).any(|i| p[i] < -p[3] || p[i] > p[3]) {
+            return;
+        }
+        let Some(w) = self.to_window(p) else { return };
+        let size = v.point_size.clamp(1.0, 64.0);
+        let cells = Self::cells(e, &v.varyings);
+        let (x0, x1) = ((w[0] - size / 2.0).round() as i64, (w[0] + size / 2.0).round() as i64);
+        let (y0, y1) = ((w[1] - size / 2.0).round() as i64, (w[1] + size / 2.0).round() as i64);
+        for y in y0..y1.max(y0 + 1) {
+            for x in x0..x1.max(x0 + 1) {
+                let s = ((x as f64 + 0.5 - (w[0] - size / 2.0)) / size) as f32;
+                let t = (0.5 - (y as f64 + 0.5 - w[1]) / size) as f32;
+                self.shade(e, fmem, x, y, w[2] as f32, w[3], &cells, Some([s, t]));
+            }
+        }
+    }
+    /// One-pixel-wide lines with perspective-correct varyings (GLES 3.0 §3.5).
+    fn rasterize_line(&mut self, seg: &[Vertex; 2], e: &Executable, fmem: &mut [u32]) {
+        // Clip against the view volume (Liang–Barsky in homogeneous space).
+        let (a, b) = (&seg[0], &seg[1]);
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for plane in 0..6 {
+            let da = distance(a, plane);
+            let db = distance(b, plane);
+            if da < 0.0 && db < 0.0 {
+                return;
+            }
+            if da < 0.0 {
+                t0 = t0.max(da / (da - db));
+            } else if db < 0.0 {
+                t1 = t1.min(da / (da - db));
+            }
+        }
+        if t0 > t1 {
+            return;
+        }
+        let (a, b) = (a.lerp(b, t0), a.lerp(b, t1));
+        let (Some(wa), Some(wb)) = (self.to_window(&a.position), self.to_window(&b.position)) else { return };
+        let (dx, dy) = (wb[0] - wa[0], wb[1] - wa[1]);
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i64;
+        let flat_cells = Self::cells(e, &b.varyings);
+        for i in 0..steps {
+            let t = (i as f64 + 0.5) / steps as f64;
+            let (x, y) = ((wa[0] + dx * t).floor() as i64, (wa[1] + dy * t).floor() as i64);
+            let iw = wa[3] + (wb[3] - wa[3]) * t;
+            let depth = (wa[2] + (wb[2] - wa[2]) * t) as f32;
+            let mut cells = Vec::with_capacity(flat_cells.len());
+            let mut offset = 0;
+            for var in &e.varyings {
+                for j in 0..var.cells as usize {
+                    let k = offset + j;
+                    cells.push(if var.flat || !var.float {
+                        flat_cells[k]
+                    } else {
+                        let v = (a.varyings[k] * wa[3] * (1.0 - t) + b.varyings[k] * wb[3] * t) / iw;
+                        (v as f32).to_bits()
+                    });
+                }
+                offset += var.cells as usize;
+            }
+            self.shade(e, fmem, x, y, depth, iw, &cells, None);
         }
     }
 }
