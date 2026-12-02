@@ -1074,42 +1074,82 @@
   }
   tag(ImageBitmap, 'ImageBitmap');
   function makeBitmap(w, h, data) { const b = Object.create(ImageBitmap.prototype); hidden(b, S, { width: w, height: h, data, closed: false }); return b; }
+  // createImageBitmap(image[, sx, sy, sw, sh][, options]) (HTML §8.10):
+  // argument errors reject at once; the bitmap is cropped (negative sizes
+  // flip the rect), resized, optionally flipped and resolved in a task.
+  const RESIZE_QUALITY = ['pixelated', 'low', 'medium', 'high'];
   hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) {
-    return new Promise((resolve, reject) => {
-      const done = (px) => {
-        let [sx, sy, sw, sh] = rest.length >= 4 ? rest : [0, 0, px.width, px.height];
-        sx |= 0; sy |= 0; sw |= 0; sh |= 0;
-        if (!sw || !sh) { reject(domError('The crop rect width or height is 0.', 'IndexSizeError')); return; }
-        const out = new Uint8ClampedArray(Math.abs(sw * sh) * 4);
-        for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
-          const ix = sx + x, iy = sy + y;
-          if (ix < 0 || iy < 0 || ix >= px.width || iy >= px.height) continue;
-          out.set(px.data.subarray((iy * px.width + ix) * 4, (iy * px.width + ix) * 4 + 4), (y * sw + x) * 4);
+    let crop = null, options = undefined;
+    if (rest.length >= 4) { crop = rest.slice(0, 4).map((v) => Number(v) | 0); options = rest[4]; }
+    else if (rest.length >= 1) {
+      if (rest.length > 1) return Promise.reject(new TypeError(`Failed to execute 'createImageBitmap': Valid arities are: [1, 2, 5, 6], but ${rest.length + 1} arguments provided.`));
+      options = rest[0];
+    }
+    const opt = options == null ? {} : options;
+    if (typeof opt !== 'object') return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type 'ImageBitmapOptions'."));
+    const enumOpt = (k, values, dflt) => { const v = opt[k]; if (v === undefined) return dflt; const s2 = String(v); if (!values.includes(s2)) throw new TypeError(`Failed to read the '${k}' property from 'ImageBitmapOptions': The provided value '${s2}' is not a valid enum value.`); return s2; };
+    let orientation, premultiply, conversion, quality;
+    try {
+      orientation = enumOpt('imageOrientation', ['from-image', 'flipY', 'none'], 'from-image');
+      premultiply = enumOpt('premultiplyAlpha', ['none', 'premultiply', 'default'], 'default');
+      conversion = enumOpt('colorSpaceConversion', ['none', 'default'], 'default');
+      quality = enumOpt('resizeQuality', RESIZE_QUALITY, 'low');
+    } catch (e) { return Promise.reject(e); }
+    const rw = opt.resizeWidth === undefined ? undefined : Number(opt.resizeWidth) >>> 0;
+    const rh = opt.resizeHeight === undefined ? undefined : Number(opt.resizeHeight) >>> 0;
+    if (crop && (crop[2] === 0 || crop[3] === 0)) return Promise.reject(new RangeError(`The crop rect ${crop[2] === 0 ? 'width' : 'height'} is 0.`));
+    if (rw === 0 || rh === 0) return Promise.reject(domError(`The resize ${rw === 0 ? 'width' : 'height'} is 0.`, 'InvalidStateError'));
+    if (source instanceof ImageBitmap && source[S].closed) return Promise.reject(domError('The image source is detached.', 'InvalidStateError'));
+    if (source === null || source === undefined || typeof source !== 'object') return Promise.reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'."));
+    let clean = true;
+    try { clean = source instanceof g.Blob || source instanceof ImageData || sourceOriginClean(source); } catch (e) {}
+    const build = (px, space) => {
+      let [sx, sy, sw, sh] = crop || [0, 0, px.width, px.height];
+      if (sw < 0) { sx += sw; sw = -sw; }
+      if (sh < 0) { sy += sh; sh = -sh; }
+      if (sw * sh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
+      // Output size: both resize sizes, or one with the crop's aspect ratio.
+      let ow = sw, oh = sh;
+      if (rw !== undefined && rh !== undefined) { ow = rw; oh = rh; }
+      else if (rw !== undefined) { ow = rw; oh = Math.ceil(sh * rw / sw); }
+      else if (rh !== undefined) { oh = rh; ow = Math.ceil(sw * rh / sh); }
+      if (ow * oh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
+      const id = N.canvasNew(ow, oh);
+      try {
+        // Pixels outside the source are transparent black.
+        const m = orientation === 'flipY' ? [1, 0, 0, -1, 0, oh] : [1, 0, 0, 1, 0, 0];
+        const ix0 = Math.max(0, sx), iy0 = Math.max(0, sy), ix1 = Math.min(px.width, sx + sw), iy1 = Math.min(px.height, sy + sh);
+        if (ix1 > ix0 && iy1 > iy0) {
+          const fx = ow / sw, fy = oh / sh;
+          const dr = [(ix0 - sx) * fx, (iy0 - sy) * fy, (ix1 - ix0) * fx, (iy1 - iy0) * fy];
+          N.canvasDrawImage(id, px.data, px.width, px.height, F64([ix0, iy0, ix1 - ix0, iy1 - iy0]), F64(dr), F64(m), { alpha: 1, op: 'source-over', clip: null, shadowColor: null, shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0 }, quality !== 'pixelated');
         }
-        const bm = makeBitmap(sw, sh, out);
+        const data = new Uint8ClampedArray(N.canvasGetImageData(id, 0, 0, ow, oh));
+        const bm = makeBitmap(ow, oh, data);
         bm[S].originClean = clean;
-        try { bm[S].colorSpace = source instanceof g.Blob ? 'srgb' : sourceSpace(source); } catch (e) {}
-        resolve(bm);
-      };
-      let clean = true;
-      try { clean = source instanceof g.Blob || source instanceof ImageData || sourceOriginClean(source); } catch (e) {}
+        bm[S].colorSpace = space;
+        return bm;
+      } finally { N.canvasFree(id); }
+    };
+    return new Promise((resolve, reject) => {
+      const finish = (px, space) => setTimeout(() => { try { resolve(build(px, space)); } catch (e) { reject(e); } }, 0);
       try {
         if (source instanceof g.Blob) {
           source.arrayBuffer().then((buf) => {
             const d = N.decodeImage(new Uint8Array(buf));
             if (!d) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-            done({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) });
+            finish({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) }, 'srgb');
           }, reject);
           return;
         }
         if (isA(source, HTMLImageElement) && !source.complete) {
-          source.addEventListener('load', () => { try { done(sourcePixels(source)); } catch (e) { reject(e); } }, { once: true });
+          source.addEventListener('load', () => { try { finish(sourcePixels(source), 'srgb'); } catch (e) { reject(e); } }, { once: true });
           source.addEventListener('error', () => reject(domError('The image element contains no image data.', 'InvalidStateError')), { once: true });
           return;
         }
         const px = sourcePixels(source);
         if (!px) { reject(domError('The source image could not be decoded.', 'InvalidStateError')); return; }
-        done(px);
+        finish(px, sourceSpace(source));
       } catch (e) { reject(e); }
     });
   });
