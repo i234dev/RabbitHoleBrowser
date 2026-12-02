@@ -715,7 +715,13 @@ pub(crate) fn elements_at_point(realm: &mut Realm, context: NodeRef, args: &[Val
     let (vw, vh) = with_env(|env| env.viewport());
     let mut targets = Vec::new();
     if context.doc == 0 && x >= 0.0 && y >= 0.0 && x <= vw as f64 && y <= vh as f64 {
-        let hits = hit_test_all(x as f32, y as f32);
+        let mut hits = hit_test_all(x as f32, y as f32);
+        // An image with an image map is hit through its areas.
+        for hit in hits.iter_mut() {
+            if let Some(area) = image_map_area_at(*hit, x as f32, y as f32) {
+                *hit = area;
+            }
+        }
         targets = with_doc(0, |doc| {
             let mut targets = Vec::new();
             for node in hits {
@@ -741,6 +747,90 @@ pub(crate) fn elements_at_point(realm: &mut Realm, context: NodeRef, args: &[Val
     } else {
         Ok(wrap_opt(realm, context.doc, targets.first().copied()))
     }
+}
+
+/// The `<map>` an image's `usemap` names (HTML "rules for parsing a
+/// hash-name reference"): the first map in tree order whose id or name is
+/// the part after the first `#`.
+fn image_map_of(doc: &Document, img: NodeId) -> Option<NodeId> {
+    let usemap = doc.attr(img, "usemap")?;
+    let (_, name) = usemap.split_once('#')?;
+    if name.is_empty() {
+        return None;
+    }
+    let root = doc.containing_shadow_root(img).unwrap_or(Document::ROOT);
+    doc.descendants(root).find(|&n| {
+        doc.element(n).is_some_and(|e| e.tag == "map" && e.ns == rabbithole_dom::Namespace::Html)
+            && (doc.attr(n, "id") == Some(name) || doc.attr(n, "name") == Some(name))
+    })
+}
+
+/// HTML "rules for parsing a list of floating-point numbers" (coords).
+fn parse_coords(s: &str) -> Vec<f32> {
+    let sep = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r' | ',' | ';');
+    s.split(sep).filter(|t| !t.is_empty()).map(|t| {
+        // Leading number of the token (garbage after it is ignored).
+        let end = t.char_indices().find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || (i == 0 && c == '-') || c == 'e' || c == 'E')).map(|(i, _)| i).unwrap_or(t.len());
+        t[..end].parse::<f32>().unwrap_or(0.0)
+    }).collect()
+}
+
+/// Does `area`'s shape contain the point (in the image's coordinates)?
+fn area_contains(doc: &Document, area: NodeId, px: f32, py: f32) -> bool {
+    let shape = doc.attr(area, "shape").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| "rect".into());
+    let c = parse_coords(doc.attr(area, "coords").unwrap_or(""));
+    match shape.as_str() {
+        "default" => true,
+        "circle" | "circ" => c.len() >= 3 && c[2] > 0.0 && (px - c[0]).powi(2) + (py - c[1]).powi(2) <= c[2] * c[2],
+        "poly" | "polygon" => {
+            if c.len() < 6 {
+                return false;
+            }
+            let pts: Vec<(f32, f32)> = c.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+            let mut inside = false;
+            let mut j = pts.len() - 1;
+            for i in 0..pts.len() {
+                let (xi, yi) = pts[i];
+                let (xj, yj) = pts[j];
+                if (yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        }
+        "rect" | "rectangle" => {
+            if c.len() < 4 {
+                return false;
+            }
+            let (x0, x1) = (c[0].min(c[2]), c[0].max(c[2]));
+            let (y0, y1) = (c[1].min(c[3]), c[1].max(c[3]));
+            px >= x0 && px < x1 && py >= y0 && py < y1
+        }
+        _ => false,
+    }
+}
+
+/// The `<area>` of an `<img usemap>` at viewport point (x, y), if any.
+fn image_map_area_at(node: NodeId, x: f32, y: f32) -> Option<NodeId> {
+    let map = with_doc(0, |doc| {
+        if !doc.element(node).is_some_and(|e| e.tag == "img" && e.ns == rabbithole_dom::Namespace::Html) {
+            return None;
+        }
+        image_map_of(doc, node)
+    })?;
+    // The point relative to the image's content box.
+    let (px, py) = with_env(|env| {
+        env.ensure_layout();
+        let rect = env.node_rect(node)?;
+        let (sx, sy) = env.scroll();
+        let style = env.computed_style(node)?;
+        let pad = env.used_box_edges(node).map(|(_, p)| (p[3], p[0])).unwrap_or((0.0, 0.0));
+        Some((x + sx - rect.x - style.border_width.left - pad.0, y + sy - rect.y - style.border_width.top - pad.1))
+    })?;
+    with_doc(0, |doc| {
+        doc.descendants(map).find(|&a| doc.element(a).is_some_and(|e| e.tag == "area" && e.ns == rabbithole_dom::Namespace::Html) && area_contains(doc, a, px, py))
+    })
 }
 
 fn hit_test_all(x: f32, y: f32) -> Vec<NodeId> {
