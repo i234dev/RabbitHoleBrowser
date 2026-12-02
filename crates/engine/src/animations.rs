@@ -23,7 +23,7 @@ use std::rc::Rc;
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::Color;
 use rabbithole_script::{EventDetail, EventInit};
-use rabbithole_style::{AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
+use rabbithole_style::{BorderImageWidth, AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
 
 use crate::scripting::ScriptOutcome;
 use crate::{Engine, Page};
@@ -130,6 +130,10 @@ enum Prop {
     BorderBottomLeftRadius,
     BoxShadow,
     TextShadow,
+    MaskBorderSource,
+    MaskBorderSlice,
+    MaskBorderWidth,
+    MaskBorderOutset,
 }
 
 const ALL: &[Prop] = &[
@@ -232,6 +236,10 @@ const ALL: &[Prop] = &[
     Prop::BorderBottomLeftRadius,
     Prop::BoxShadow,
     Prop::TextShadow,
+    Prop::MaskBorderSource,
+    Prop::MaskBorderSlice,
+    Prop::MaskBorderWidth,
+    Prop::MaskBorderOutset,
 ];
 
 impl Prop {
@@ -336,6 +344,10 @@ impl Prop {
             Prop::BorderBottomLeftRadius => "border-bottom-left-radius",
             Prop::BoxShadow => "box-shadow",
             Prop::TextShadow => "text-shadow",
+            Prop::MaskBorderSource => "mask-border-source",
+            Prop::MaskBorderSlice => "mask-border-slice",
+            Prop::MaskBorderWidth => "mask-border-width",
+            Prop::MaskBorderOutset => "mask-border-outset",
         }
     }
 
@@ -373,6 +385,7 @@ impl Prop {
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => self == OutlineWidth,
             "flex" => matches!(self, FlexGrow | FlexShrink),
+            "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset),
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => self == BackgroundColor,
             "font" => matches!(self, FontSize | LineHeight),
@@ -459,6 +472,13 @@ enum Val {
     Radius((Length, Length)),
     /// `box-shadow` / `text-shadow`.
     Sh(Vec<rabbithole_style::Shadow>),
+    /// An image (discrete).
+    Img(rabbithole_style::BackgroundImage),
+    /// A border image slice: (top, right, bottom, left) numbers (`Px`) or
+    /// percentages, and `fill`.
+    Slice([Length; 4], bool),
+    /// Border image widths or outsets (top, right, bottom, left).
+    Biw([BorderImageWidth; 4]),
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -571,6 +591,15 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BorderBottomLeftRadius => Val::Radius(s.border_radii[3]),
         BoxShadow => Val::Sh(s.box_shadow.clone()),
         TextShadow => Val::Sh(s.text_shadow.clone()),
+        MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset => {
+            let mb = s.mask_border.as_deref().cloned().unwrap_or_default();
+            match p {
+                MaskBorderSource => Val::Img(mb.image.source),
+                MaskBorderSlice => Val::Slice(mb.image.slice, mb.image.fill),
+                MaskBorderWidth => Val::Biw(mb.image.width),
+                _ => Val::Biw(mb.image.outset),
+            }
+        }
     }
 }
 
@@ -770,6 +799,26 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.text_indent_flags = *flags;
         }
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
+        (MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset, v) => {
+            let mut mb = s.mask_border.as_deref().cloned().unwrap_or_default();
+            // (Slices, widths and outsets are not negative.)
+            let clamp = |w: &[BorderImageWidth; 4]| w.map(|w| match w {
+                BorderImageWidth::Number(n) => BorderImageWidth::Number(n.max(0.0)),
+                BorderImageWidth::Length(l) => BorderImageWidth::Length(clamp_lp(l)),
+                BorderImageWidth::Auto => BorderImageWidth::Auto,
+            });
+            match (p, v) {
+                (MaskBorderSource, Val::Img(i)) => mb.image.source = i.clone(),
+                (MaskBorderSlice, Val::Slice(v, fill)) => {
+                    mb.image.slice = v.map(clamp_lp);
+                    mb.image.fill = *fill;
+                }
+                (MaskBorderWidth, Val::Biw(w)) => mb.image.width = clamp(w),
+                (MaskBorderOutset, Val::Biw(w)) => mb.image.outset = clamp(w),
+                _ => return,
+            }
+            s.mask_border = if mb == rabbithole_style::MaskBorder::default() { None } else { Some(Box::new(mb)) };
+        }
         (FlexShrink, Val::F(g)) => s.flex_shrink = g.max(0.0),
         (Filter, Val::Fl(f)) => {
             s.filters = f.clone();
@@ -1620,6 +1669,45 @@ fn interpolate_colors(a: &Val, b: &Val, t: f32) -> Val {
     Val::Cw(mixed)
 }
 
+/// A length-percentage clamped at zero.
+fn clamp_lp(l: Length) -> Length {
+    match l {
+        Length::Px(v) => Length::Px(v.max(0.0)),
+        Length::Percent(v) => Length::Percent(v.max(0.0)),
+        l => l,
+    }
+}
+
+/// Border image slices interpolate side by side when each side keeps its
+/// type (number or percentage).
+fn lerp_slices(a: &[Length; 4], b: &[Length; 4], t: f32) -> Option<[Length; 4]> {
+    let mut out = *a;
+    for i in 0..4 {
+        out[i] = match (a[i], b[i]) {
+            (Length::Px(x), Length::Px(y)) => Length::Px(lerp(x, y, t)),
+            (Length::Percent(x), Length::Percent(y)) => Length::Percent(lerp(x, y, t)),
+            _ => return None,
+        };
+    }
+    Some(out)
+}
+
+/// Border image widths / outsets interpolate side by side: numbers with
+/// numbers, length-percentages with length-percentages, `auto` with
+/// `auto` (unchanged).
+fn lerp_widths(a: &[BorderImageWidth; 4], b: &[BorderImageWidth; 4], t: f32) -> Option<[BorderImageWidth; 4]> {
+    let mut out = *a;
+    for i in 0..4 {
+        out[i] = match (a[i], b[i]) {
+            (BorderImageWidth::Number(x), BorderImageWidth::Number(y)) => BorderImageWidth::Number(lerp(x, y, t)),
+            (BorderImageWidth::Length(x), BorderImageWidth::Length(y)) => BorderImageWidth::Length(lerp_lp(&x, &y, t)?),
+            (BorderImageWidth::Auto, BorderImageWidth::Auto) => BorderImageWidth::Auto,
+            _ => return None,
+        };
+    }
+    Some(out)
+}
+
 fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
     let discrete = || if t < 0.5 { a.clone() } else { b.clone() };
     match (a, b) {
@@ -1647,6 +1735,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
+        (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
+        (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
         // Integers interpolate rounded to the nearest (CSS Values 4 §3.1).
         (Val::Count(Some(x)), Val::Count(Some(y))) => Val::Count(Some((lerp(*x as f32, *y as f32, t) + 0.5 + 1e-4).floor().max(1.0) as u32)),
         (Val::OptPx(Some(x)), Val::OptPx(Some(y))) => Val::OptPx(Some(lerp(*x, *y, t).max(0.0))),
@@ -2794,6 +2884,22 @@ fn add_values(under: &Val, v: &Val) -> Val {
             Val::C(Color { r: ch(a.r, b.r), g: ch(a.g, b.g), b: ch(a.b, b.b), a: ch(a.a, b.a) })
         }
         (Val::Fl(a), Val::Fl(b)) => Val::Fl(a.iter().chain(b.iter()).cloned().collect()),
+        (Val::Slice(a, f), Val::Slice(b, _)) => {
+            let sum: Option<Vec<Length>> = a.iter().zip(b).map(|(a, b)| match (a, b) {
+                (Length::Px(x), Length::Px(y)) => Some(Length::Px(x + y)),
+                (Length::Percent(x), Length::Percent(y)) => Some(Length::Percent(x + y)),
+                _ => None,
+            }).collect();
+            sum.map_or_else(|| v.clone(), |s| Val::Slice([s[0], s[1], s[2], s[3]], *f))
+        }
+        (Val::Biw(a), Val::Biw(b)) => {
+            let sum: Option<Vec<BorderImageWidth>> = a.iter().zip(b).map(|(a, b)| match (a, b) {
+                (BorderImageWidth::Number(x), BorderImageWidth::Number(y)) => Some(BorderImageWidth::Number(x + y)),
+                (BorderImageWidth::Length(x), BorderImageWidth::Length(y)) => add_lp(*x, *y).map(BorderImageWidth::Length),
+                _ => None,
+            }).collect();
+            sum.map_or_else(|| v.clone(), |s| Val::Biw([s[0], s[1], s[2], s[3]]))
+        }
         _ => v.clone(),
     }
 }
@@ -2891,6 +2997,8 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
+        (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
+        (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
         _ => false,
     }
 }
