@@ -990,6 +990,13 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     if !(is_module || ty == ScriptBlockType::Classic) || (nomodule && !is_module) {
         return;
     }
+    let external = src.is_some();
+    // A src attribute that is the empty string: an error event (queued).
+    if !external && with_doc(0, |doc| doc.attr(n.node, "src").is_some()) {
+        state().borrow_mut().pending_script_events.push((n, "error"));
+        schedule_script_events(realm);
+        return;
+    }
     let (source, url) = match src {
         Some(s) if s.starts_with("blob:") => match crate::fetch::do_fetch(&s, "GET", &[], &[]) {
             Ok(r) => (String::from_utf8_lossy(&r.body).into_owned(), s),
@@ -1055,8 +1062,11 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     };
     state().borrow_mut().current_script = prev;
     let event = script_outcome(realm, r, is_module, &url);
-    state().borrow_mut().pending_script_events.push((n, event));
-    schedule_script_events(realm);
+    // Only scripts from an external file fire load (any can fire error).
+    if external || event == "error" {
+        state().borrow_mut().pending_script_events.push((n, event));
+        schedule_script_events(realm);
+    }
 }
 
 /// Report a script's exception; a module graph that failed to fetch fires
