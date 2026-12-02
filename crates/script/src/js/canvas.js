@@ -460,6 +460,7 @@
       let data, w, h, settings;
       if (a instanceof Uint8ClampedArray) {
         data = a; w = b >>> 0;
+        if (!data.length || data.length % 4) throw domError("Failed to construct 'ImageData': The input data length is zero or not a multiple of 4.", 'InvalidStateError');
         if (!w || data.length % (4 * w)) throw domError("Failed to construct 'ImageData': The input data length is not a multiple of (4 * width).", 'IndexSizeError');
         h = c === undefined ? data.length / 4 / w : c >>> 0;
         if (data.length !== w * h * 4) throw domError("Failed to construct 'ImageData': The input data length is not equal to (4 * width * height).", 'IndexSizeError');
@@ -622,9 +623,13 @@
     }
     createImageData(a, b, settings) {
       if (a instanceof ImageData) return new ImageData(a.width, a.height, { colorSpace: a.colorSpace });
+      // ([EnforceRange] long sw, sh; an ImageData otherwise.)
+      if (b === undefined) throw new TypeError("Failed to execute 'createImageData': parameter 1 is not of type 'ImageData'.");
+      if (!Number.isFinite(+a) || !Number.isFinite(+b)) throw new TypeError("Failed to execute 'createImageData': Value is not of type 'long'.");
       return new ImageData(Math.abs(a >> 0), Math.abs(b >> 0), { colorSpace: colorSpaceOf(settings, surfaceSpace(surf(this)), 'ImageDataSettings') });
     }
     getImageData(sx, sy, sw, sh, settings) {
+      if (![sx, sy, sw, sh].every((v) => Number.isFinite(+v))) throw new TypeError("Failed to execute 'getImageData': Value is not of type 'long'.");
       sx = sx | 0; sy = sy | 0; sw = sw | 0; sh = sh | 0;
       if (!sw || !sh) throw domError(`Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${!sw ? 'width' : 'height'} is 0.`, 'IndexSizeError');
       checkReadable(surf(this), 'getImageData');
@@ -797,7 +802,7 @@
     markDirty(sf);
   }
   const STYLE_PROPS = ['globalAlpha', 'globalCompositeOperation', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset', 'font', 'textAlign', 'textBaseline', 'direction', 'letterSpacing', 'wordSpacing', 'fontKerning', 'fontStretch', 'fontVariantCaps', 'textRendering', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'filter', 'imageSmoothingEnabled', 'imageSmoothingQuality', 'lang'];
-  const ENUMS = { lineCap: ['butt', 'round', 'square'], lineJoin: ['round', 'bevel', 'miter'], textAlign: ['start', 'end', 'left', 'right', 'center'], textBaseline: ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'], direction: ['ltr', 'rtl', 'inherit'], globalCompositeOperation: ['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'], imageSmoothingQuality: ['low', 'medium', 'high'], fontKerning: ['auto', 'normal', 'none'], fontStretch: ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'], fontVariantCaps: ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'], textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'] };
+  const ENUMS = { lineCap: ['butt', 'round', 'square'], lineJoin: ['round', 'bevel', 'miter'], textAlign: ['start', 'end', 'left', 'right', 'center'], textBaseline: ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'], direction: ['ltr', 'rtl', 'inherit'], globalCompositeOperation: ['clear', 'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'], imageSmoothingQuality: ['low', 'medium', 'high'], fontKerning: ['auto', 'normal', 'none'], fontStretch: ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'], fontVariantCaps: ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'], textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'] };
   for (const k of STYLE_PROPS) {
     Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
       get() { return this[S].state[k]; },
@@ -962,6 +967,13 @@
         if (surface && surface.mode === 'webgl') {
           surface.width = this.width >>> 0; surface.height = this.height >>> 0;
           N.resizeWebGLSurface(surface, surface.width, surface.height);
+          markDirty(surface);
+        } else if (surface && surface.width === this.width >>> 0 && surface.height === this.height >>> 0) {
+          // A 2D bitmap is cleared and its context reset even when the
+          // size does not change (a new size is applied, lazily, by
+          // surfaceOf()).
+          N.canvasResize(surface.id, surface.width, surface.height);
+          if (surface.ctx) resetState(surface.ctx);
           markDirty(surface);
         }
       },
