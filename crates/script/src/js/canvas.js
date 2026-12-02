@@ -57,10 +57,15 @@
   const colorCache = new Map();
   // A color for a 2D context: `currentcolor` is the canvas element's
   // computed color when it has one (black otherwise).
+  // (Without a regular expression or a lower-cased copy per color set.)
+  function isCurrentColor(text) {
+    if (text.length < 12 || text.length > 64 || text.indexOf('(') >= 0) return false;
+    return text.trim().toLowerCase() === 'currentcolor';
+  }
   function contextColor(ctx, v) {
     const el = ctx[S].el;
     let e, text = String(v);
-    if (el && /^\s*currentcolor\s*$/i.test(text)) {
+    if (el && isCurrentColor(text)) {
       let c = null;
       try { if (el.isConnected && g.getComputedStyle) c = g.getComputedStyle(el).color; } catch (e2) {}
       text = c || 'black';
@@ -153,7 +158,7 @@
     bezierCurveTo(st, a, b, c, d, x, y) { if (!ok6(a, b, c, d, x, y)) return; if (!st.last) P.moveTo(st, a, b); const c1 = mapPt(st, a, b), c2 = mapPt(st, c, d), p = mapPt(st, x, y); st.ops.push(3, c1[0], c1[1], c2[0], c2[1], p[0], p[1]); st.last = [x, y]; },
     closePath(st) { if (!st.last) return; st.ops.push(4); st.last = st.start; },
     ellipse(st, x, y, rx, ry, rot, a0, a1, ccw = false) {
-      if (!ok(x, y, rx, ry, rot, a0, a1)) return;
+      if (!(ok4(x, y, rx, ry) && fin(rot) && fin(a0) && fin(a1))) return;
       if (rx < 0 || ry < 0) throw domError(`The ${rx < 0 ? 'major' : 'minor'}-axis radius provided (${rx < 0 ? rx : ry}) is negative.`, 'IndexSizeError');
       const TAU = Math.PI * 2;
       let sweep = a1 - a0;
@@ -175,7 +180,7 @@
     },
     arc(st, x, y, r, a0, a1, ccw = false) {
       // Non-finite arguments are ignored before the radius is checked.
-      if (![x, y, r, a0, a1].every((v) => Number.isFinite(+v))) return;
+      if (!(fin(+x) && fin(+y) && fin(+r) && fin(+a0) && fin(+a1))) return;
       if (r < 0) throw domError(`The radius provided (${r}) is negative.`, 'IndexSizeError');
       P.ellipse(st, x, y, r, r, 0, a0, a1, ccw);
     },
@@ -629,7 +634,7 @@
       return new ImageData(Math.abs(a >> 0), Math.abs(b >> 0), { colorSpace: colorSpaceOf(settings, surfaceSpace(surf(this)), 'ImageDataSettings') });
     }
     getImageData(sx, sy, sw, sh, settings) {
-      if (![sx, sy, sw, sh].every((v) => Number.isFinite(+v))) throw new TypeError("Failed to execute 'getImageData': Value is not of type 'long'.");
+      if (!ok4(+sx, +sy, +sw, +sh)) throw new TypeError("Failed to execute 'getImageData': Value is not of type 'long'.");
       sx = sx | 0; sy = sy | 0; sw = sw | 0; sh = sh | 0;
       if (!sw || !sh) throw domError(`Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${!sw ? 'width' : 'height'} is 0.`, 'IndexSizeError');
       checkReadable(surf(this), 'getImageData');
@@ -746,8 +751,11 @@
     if (!m || !Number.isFinite(+m[1])) return null;
     return String(+m[1]) + m[2].toLowerCase();
   }
+  const NO_SPACING = [0, 0];
+  const FONT_PX = /(\d*\.?\d+(?:e[+-]?\d+)?)px/;
   function spacingPx(st) {
-    const size = parseFloat(/(\d*\.?\d+(?:e[+-]?\d+)?)px/.exec(st.font)?.[1] || '10');
+    if (st.letterSpacing === '0px' && st.wordSpacing === '0px') return NO_SPACING;
+    const size = parseFloat(FONT_PX.exec(st.font)?.[1] || '10');
     const px = (v) => {
       const m = SPACING.exec(v);
       if (!m) return 0;
@@ -777,8 +785,10 @@
     st.inheritedRtl = false;
     if (st.direction !== 'inherit' || !ctx[S].el) return;
     try {
-      const d = ctx[S].canvas.closest('[dir]');
-      st.inheritedRtl = !!d && d.getAttribute('dir').trim().toLowerCase() === 'rtl';
+      for (let e = ctx[S].canvas; e; e = e.parentElement) {
+        const d = e.getAttribute('dir');
+        if (d !== null) { st.inheritedRtl = d.trim().toLowerCase() === 'rtl'; return; }
+      }
     } catch (e) {}
   }
   function drawText(ctx, text, x, y, maxWidth, stroke) {
@@ -801,6 +811,8 @@
     N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1]);
     markDirty(sf);
   }
+  // Serialized fonts by source text; false: the size is relative.
+  const fontCache = new Map();
   const STYLE_PROPS = ['globalAlpha', 'globalCompositeOperation', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset', 'font', 'textAlign', 'textBaseline', 'direction', 'letterSpacing', 'wordSpacing', 'fontKerning', 'fontStretch', 'fontVariantCaps', 'textRendering', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'filter', 'imageSmoothingEnabled', 'imageSmoothingQuality', 'lang'];
   const ENUMS = { lineCap: ['butt', 'round', 'square'], lineJoin: ['round', 'bevel', 'miter'], textAlign: ['start', 'end', 'left', 'right', 'center'], textBaseline: ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'], direction: ['ltr', 'rtl', 'inherit'], globalCompositeOperation: ['clear', 'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'], imageSmoothingQuality: ['low', 'medium', 'high'], fontKerning: ['auto', 'normal', 'none'], fontStretch: ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'], fontVariantCaps: ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'], textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'] };
   for (const k of STYLE_PROPS) {
@@ -819,10 +831,21 @@
         if (k === 'font') {
           // Stored as the serialized computed font: relative sizes resolve
           // against the canvas element's font size, else 10px.
-          let base = 10;
-          const c = this[S].canvas;
-          if (this[S].el && c.isConnected && g.getComputedStyle) { try { const fs = parseFloat(g.getComputedStyle(c).fontSize); if (fs > 0) base = fs; } catch (e) {} }
-          const ser = N.canvasSerializeFont(String(v), base);
+          // (Fonts without relative sizes are cached: no style lookup.)
+          const text = String(v);
+          let ser = fontCache.get(text);
+          if (ser === undefined) {
+            const a = N.canvasSerializeFont(text, 10);
+            ser = a !== null && a === N.canvasSerializeFont(text, 20) ? a : false;
+            if (fontCache.size >= 256) fontCache.clear();
+            fontCache.set(text, ser);
+          }
+          if (ser === false) {
+            let base = 10;
+            const c = this[S].canvas;
+            if (this[S].el && c.isConnected && g.getComputedStyle) { try { const fs = parseFloat(g.getComputedStyle(c).fontSize); if (fs > 0) base = fs; } catch (e) {} }
+            ser = N.canvasSerializeFont(text, base);
+          }
           if (ser !== null) st[k] = ser;
           return;
         }

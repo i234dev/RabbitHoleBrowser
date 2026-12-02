@@ -1743,13 +1743,28 @@ pub fn attr_value_matches(a: &AttrSelector, v: Option<&str>) -> bool {
     let Some(v) = v else { return false };
     a.op == AttrOp::Exists
         || if a.case_insensitive || a.html_case_insensitive {
-            attr_op_matches(&a.op, &v.to_ascii_lowercase(), &a.value.to_ascii_lowercase())
+            attr_op_matches_ci(&a.op, v, &a.value)
         } else {
             attr_op_matches(&a.op, v, &a.value)
         }
 }
 
 /// Compare an attribute value `v` with a selector's `want` by `op`.
+/// [`attr_op_matches`] ignoring ASCII case, without lower-cased copies.
+fn attr_op_matches_ci(op: &AttrOp, v: &str, want: &str) -> bool {
+    let (vb, wb) = (v.as_bytes(), want.as_bytes());
+    let starts = |s: &[u8]| s.len() >= wb.len() && s[..wb.len()].eq_ignore_ascii_case(wb);
+    match op {
+        AttrOp::Exists => true,
+        AttrOp::Equals => vb.eq_ignore_ascii_case(wb),
+        AttrOp::Includes => v.split_ascii_whitespace().any(|x| x.eq_ignore_ascii_case(want)),
+        AttrOp::DashMatch => vb.eq_ignore_ascii_case(wb) || (starts(vb) && vb.get(wb.len()) == Some(&b'-')),
+        AttrOp::Prefix => !wb.is_empty() && starts(vb),
+        AttrOp::Suffix => !wb.is_empty() && vb.len() >= wb.len() && vb[vb.len() - wb.len()..].eq_ignore_ascii_case(wb),
+        AttrOp::Substring => !wb.is_empty() && vb.len() >= wb.len() && vb.windows(wb.len()).any(|w| w.eq_ignore_ascii_case(wb)),
+    }
+}
+
 fn attr_op_matches(op: &AttrOp, v: &str, want: &str) -> bool {
     match op {
         AttrOp::Exists => true,
@@ -1808,7 +1823,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
     for a in &c.attrs {
         let ci = a.case_insensitive || (a.html_case_insensitive && doc.is_html && el.ns == rabbithole_dom::Namespace::Html);
         let matches_value = |v: &str| a.op == AttrOp::Exists || if ci {
-            attr_op_matches(&a.op, &v.to_ascii_lowercase(), &a.value.to_ascii_lowercase())
+            attr_op_matches_ci(&a.op, v, &a.value)
         } else {
             attr_op_matches(&a.op, v, &a.value)
         };
