@@ -418,6 +418,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             return rabbithole_style::props::flex::specified_alignment(name, &parts);
         }
     }
+    if let Some(result) = rabbithole_style::specified_math::specified(name, tokens, &tokens_to_css) {
+        return result;
+    }
     // (Invalid values, such as unitless lengths, which only some properties
     // accept in quirks mode, are dropped.)
     if multicol_property(name) {
@@ -535,7 +538,7 @@ pub(crate) fn cssom_namespace(realm: &mut Realm, _: Value, args: &[Value]) -> Js
 pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let value = arg_str(realm, args, 1)?;
-    if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) { return Ok(Value::str(&value)); }
+    if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) && !might_use_math(&value) { return Ok(Value::str(&value)); }
     let tokens = rabbithole_css::Tokenizer::tokenize(&value);
     Ok(specified_value(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
 }
@@ -615,6 +618,16 @@ fn might_use_anchor(value: &str) -> bool {
     value.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"anchor"))
 }
 
+/// Whether a value may contain a math function (CSS Values 4 §10).
+fn might_use_math(value: &str) -> bool {
+    const NAMES: [&str; 23] = ["calc(", "min(", "max(", "clamp(", "round(", "mod(", "rem(", "abs(", "sign(", "sin(", "cos(", "tan(",
+        "asin(", "acos(", "atan(", "atan2(", "pow(", "sqrt(", "hypot(", "log(", "exp(", "progress(", "-webkit-calc("];
+    value.contains('(') && {
+        let lower = value.to_ascii_lowercase();
+        NAMES.iter().any(|n| lower.contains(n))
+    }
+}
+
 fn might_use_custom_function(value: &str) -> bool {
     value.split("--").skip(1).any(|suffix| {
         let end = suffix.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'));
@@ -625,7 +638,7 @@ fn might_use_custom_function(value: &str) -> bool {
 fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool) {
     let value = value.trim();
     let serialized;
-    let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value)) {
+    let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value) || might_use_math(value)) {
         let Some(v) = specified_value(prop, &rabbithole_css::Tokenizer::tokenize(value)) else { return };
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
         serialized.as_str()
@@ -1262,7 +1275,8 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                     if *z != 0.0 { format!("{x} {y} {z}px") } else if y != "0px" { format!("{x} {y}") } else { x }
                 }
                 Some(rabbithole_style::TransformOp::Rotate3d(x, y, z, a)) => {
-                    let deg = a.to_degrees();
+                    // (Six decimals at most: radians round-trip with noise.)
+                    let deg = rabbithole_style::color_calc::fmt_number(f64::from(a.to_degrees()));
                     match (*x, *y, *z) {
                         (x, y, z) if x == 0.0 && y == 0.0 && z > 0.0 => format!("{deg}deg"),
                         (x, y, z) if y == 0.0 && z == 0.0 && x > 0.0 => format!("x {deg}deg"),

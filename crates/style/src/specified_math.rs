@@ -1,0 +1,224 @@
+//! Specified values with math functions (CSS Values 4 §10): each math
+//! function of a declaration is parsed, type-checked against what its
+//! position in the property's grammar accepts, and serialized in its
+//! simplified form; an invalid one makes the declaration invalid.
+
+use crate::color_calc::{is_math_function, parse_tree, Calc, Ty};
+use rabbithole_css::Token;
+
+/// What a math function may resolve to at some position of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// Any single type (positions whose grammar is not known here).
+    Any,
+    Number,
+    Percentage,
+    NumberPercentage,
+    Length,
+    LengthPercentage,
+    Angle,
+    Time,
+    Resolution,
+}
+
+impl Expect {
+    /// Whether a calculation fits.
+    pub fn accepts(self, node: &Calc) -> bool {
+        // Percentages need a context that takes them (even inside
+        // functions resolving to another type, like `sign()`).
+        if !self.takes_percentages() && node.has_percentage() {
+            return false;
+        }
+        let with = |hint: Ty| node.ty_with(hint);
+        match self {
+            Expect::Any => [Ty::PERCENT, Ty::LENGTH].iter().any(|h| with(*h).is_some_and(Ty::is_base)),
+            Expect::Number => with(Ty::PERCENT) == Some(Ty::NUMBER),
+            Expect::Percentage => with(Ty::PERCENT) == Some(Ty::PERCENT),
+            Expect::NumberPercentage => matches!(with(Ty::PERCENT), Some(t) if t == Ty::NUMBER || t == Ty::PERCENT),
+            Expect::Length => with(Ty::PERCENT) == Some(Ty::LENGTH),
+            Expect::LengthPercentage => with(Ty::LENGTH) == Some(Ty::LENGTH),
+            Expect::Angle => with(Ty::PERCENT) == Some(Ty::ANGLE),
+            Expect::Time => with(Ty::PERCENT) == Some(Ty::TIME),
+            Expect::Resolution => with(Ty::PERCENT) == Some(Ty::RESOLUTION),
+        }
+    }
+}
+
+impl Expect {
+    fn takes_percentages(self) -> bool {
+        matches!(self, Expect::Any | Expect::Percentage | Expect::NumberPercentage | Expect::LengthPercentage)
+    }
+
+    /// Whether percentages are plain values here (rather than standing
+    /// for a length).
+    fn resolves_percentages(self) -> bool {
+        matches!(self, Expect::Percentage | Expect::NumberPercentage)
+    }
+}
+
+/// The type of the math functions written directly in a property value
+/// (each of its components where the grammar repeats one type).
+pub fn property_expect(name: &str, components: usize) -> Expect {
+    use Expect::*;
+    match name {
+        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "inline-size" | "block-size"
+        | "min-inline-size" | "min-block-size" | "max-inline-size" | "max-block-size" | "margin" | "margin-top"
+        | "margin-right" | "margin-bottom" | "margin-left" | "margin-block" | "margin-inline" | "margin-block-start"
+        | "margin-block-end" | "margin-inline-start" | "margin-inline-end" | "padding" | "padding-top" | "padding-right"
+        | "padding-bottom" | "padding-left" | "padding-block" | "padding-inline" | "padding-block-start"
+        | "padding-block-end" | "padding-inline-start" | "padding-inline-end" | "top" | "right" | "bottom" | "left"
+        | "inset" | "inset-block" | "inset-inline" | "inset-block-start" | "inset-block-end" | "inset-inline-start"
+        | "inset-inline-end" | "flex-basis" | "text-indent" | "gap" | "row-gap" | "column-gap" | "grid-gap"
+        | "grid-row-gap" | "grid-column-gap" | "vertical-align" | "border-top-left-radius" | "border-top-right-radius"
+        | "border-bottom-left-radius" | "border-bottom-right-radius" | "border-start-start-radius"
+        | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" | "border-radius"
+        | "background-position-x" | "background-position-y" | "translate" | "font-size" | "letter-spacing"
+        | "word-spacing" | "shape-margin" | "offset-distance" | "text-decoration-thickness" | "text-underline-offset"
+        | "scroll-padding" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom"
+        | "scroll-padding-left" | "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" => LengthPercentage,
+        "border-width" | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "border-block-width" | "border-inline-width" | "border-block-start-width" | "border-block-end-width"
+        | "border-inline-start-width" | "border-inline-end-width" | "outline-width" | "outline-offset"
+        | "column-width" | "column-rule-width" | "perspective" | "border-spacing" | "scroll-margin"
+        | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
+        | "-webkit-text-stroke-width" => Length,
+        "opacity" | "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity" | "scale" | "zoom" => NumberPercentage,
+        "z-index" | "order" | "flex-grow" | "flex-shrink" | "orphans" | "widows" | "column-count" | "font-weight"
+        | "animation-iteration-count" | "-webkit-line-clamp" | "math-depth" => Number,
+        "rotate" if components == 1 => Angle,
+        "font-style" => Angle,
+        "transition-delay" | "transition-duration" | "animation-delay" | "animation-duration" => Time,
+        "image-resolution" => Resolution,
+        _ => Any,
+    }
+}
+
+/// What the math functions directly inside a function accept.
+fn function_expect(name: &str) -> Expect {
+    use Expect::*;
+    match name.to_ascii_lowercase().as_str() {
+        "rotate" | "rotatex" | "rotatey" | "rotatez" | "skew" | "skewx" | "skewy" | "hue-rotate" => Angle,
+        "scale" | "scalex" | "scaley" | "scalez" | "scale3d" | "brightness" | "contrast" | "grayscale" | "invert"
+        | "opacity" | "saturate" | "sepia" => NumberPercentage,
+        "matrix" | "matrix3d" => Number,
+        "translate" | "translatex" | "translatey" => LengthPercentage,
+        "translatez" | "perspective" | "blur" => Length,
+        _ => Any,
+    }
+}
+
+/// Functions whose arguments are left as written: colors (with their own
+/// math), and values only known once substituted.
+fn opaque_function(name: &str) -> bool {
+    const COLORS: [&str; 16] = [
+        "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix", "light-dark",
+        "contrast-color", "alpha", "device-cmyk", "color-layers",
+    ];
+    // (Sizing and mixing functions not parsed here keep their text.)
+    if name.eq_ignore_ascii_case("calc-size") || name.eq_ignore_ascii_case("calc-mix") {
+        return true;
+    }
+    COLORS.iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Functions substituted at computed-value time: values using them keep
+/// their text.
+fn substitution_function(name: &str) -> bool {
+    const SUBSTITUTED: [&str; 10] =
+        ["var", "env", "attr", "if", "inherit", "random", "random-item", "sibling-index", "sibling-count", "ident"];
+    name.starts_with("--") || SUBSTITUTED.iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// The specified value of a declaration with math functions: `None` when
+/// the value has none (or depends on substitutions), `Some(None)` when one
+/// of them is invalid there, else its serialization.
+pub fn specified(name: &str, tokens: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<Option<String>> {
+    let mut math = false;
+    for t in tokens {
+        if let Token::Function(f) = t {
+            if substitution_function(f) {
+                return None;
+            }
+            math |= is_math_function(f);
+        }
+    }
+    if !math || name.starts_with("--") {
+        return None;
+    }
+    let components = crate::values::components(tokens).iter().filter(|c| !matches!(c, [Token::Comma] | [Token::Delim('/')])).count();
+    let mut out = String::new();
+    if walk(tokens, property_expect(name, components), &mut out, css).is_none() {
+        return Some(None);
+    }
+    Some(Some(out.trim().to_string()))
+}
+
+/// Index just past the parenthesis closing the block that opens at `start`.
+fn block_end(tokens: &[Token], start: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, t) in tokens.iter().enumerate().skip(start) {
+        match t {
+            Token::Function(_) | Token::OpenParen => depth += 1,
+            Token::CloseParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+fn walk(tokens: &[Token], expect: Expect, out: &mut String, css: &dyn Fn(&[Token]) -> String) -> Option<()> {
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Token::Function(f) => {
+                let end = block_end(tokens, i);
+                let block = &tokens[i..end];
+                if is_math_function(f) {
+                    out.push_str(&serialize(block, expect)?);
+                } else if opaque_function(f) {
+                    out.push_str(&css(block));
+                } else {
+                    out.push_str(f);
+                    out.push('(');
+                    let closed = matches!(block.last(), Some(Token::CloseParen)) && block.len() > 1;
+                    let inner = if closed { &block[1..block.len() - 1] } else { &block[1..] };
+                    let mut inner_out = String::new();
+                    walk(inner, function_expect(f), &mut inner_out, css)?;
+                    out.push_str(inner_out.trim());
+                    out.push(')');
+                }
+                i = end;
+            }
+            Token::Whitespace => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            t => {
+                out.push_str(&css(std::slice::from_ref(t)));
+                i += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+/// One math function: its simplified serialization when it is valid for
+/// `expect`.
+pub fn serialize(block: &[Token], expect: Expect) -> Option<String> {
+    let node = parse_tree(block)?;
+    if !expect.accepts(&node) {
+        return None;
+    }
+    let outer = match block.first() {
+        Some(Token::Function(f)) => f.as_str(),
+        _ => "calc",
+    };
+    Some(node.simplify_in(expect.resolves_percentages()).to_css_as(outer))
+}
