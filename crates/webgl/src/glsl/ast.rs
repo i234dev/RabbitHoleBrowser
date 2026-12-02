@@ -51,6 +51,20 @@ pub(crate) struct Var {
     /// Read-only built-ins (gl_FragCoord, gl_VertexID, …).
     pub read_only: bool,
     pub global: bool,
+    /// Uniform block this variable stands for (index into the module's blocks).
+    pub block: Option<usize>,
+}
+
+/// A uniform block (ESSL 3.00 §4.3.7).
+#[derive(Clone, Debug)]
+pub(crate) struct Block {
+    pub name: String,
+    /// Instance name, if the block was declared with one.
+    pub instance: Option<String>,
+    /// Variable holding the members as a structure (or an array of them).
+    pub var: VarId,
+    /// Whether each member is laid out row-major.
+    pub row_major: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -111,6 +111,16 @@ impl Context {
         let mut segments: Vec<[Vertex; 2]> = Vec::new();
         let mut vmem = executable.vs_mem.clone();
         let mut fmem = executable.fs_mem.clone();
+        // Uniform blocks read their bound buffer ranges; a missing or short one is an error.
+        for b in &executable.blocks {
+            for i in 0..b.instances {
+                match self.uniform_range(b.binding + i) {
+                    Some(bytes) if bytes.len() as u32 >= b.data_size => {}
+                    _ => return Err(Error::InvalidOperation),
+                }
+            }
+        }
+        executable.load_blocks(&mut vmem, &mut fmem, &|binding| self.uniform_range(binding));
         let vertex_work = indices
             .len()
             .checked_mul(instances as usize)

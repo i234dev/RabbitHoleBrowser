@@ -71,6 +71,19 @@ pub(crate) struct Interface {
     pub invariant: bool,
     /// Whether the shader's code can reach a use of this variable.
     pub used: bool,
+    /// Uniform block index, for block variables.
+    pub block: Option<usize>,
+}
+
+/// A uniform block as linking sees it.
+#[derive(Clone, Debug)]
+pub(crate) struct BlockInfo {
+    pub name: String,
+    pub instance: Option<String>,
+    pub ty: Type,
+    pub addr: u32,
+    pub row_major: Vec<bool>,
+    pub used: bool,
 }
 
 /// A compiled shader stage.
@@ -81,6 +94,7 @@ pub(crate) struct Compiled {
     pub program: ir::Program,
     pub interface: Vec<Interface>,
     /// Built-in variables by name (gl_Position, gl_FragCoord, …).
+    pub blocks: Vec<BlockInfo>,
     /// Built-in variables: name, address, type and whether the code uses them.
     pub builtins: Vec<(String, u32, Type, bool)>,
 }
@@ -167,6 +181,7 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
                 flat: v.flat,
                 invariant: v.invariant,
                 used: used[*id],
+                block: v.block,
             }
         })
         .collect();
@@ -181,7 +196,12 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
     if written("gl_FragColor") && written("gl_FragData") {
         return Err("ERROR: 0:1: a shader cannot write both gl_FragColor and gl_FragData".into());
     }
-    Ok(Compiled { version, vertex, program, interface, builtins })
+    let blocks = module
+        .blocks
+        .iter()
+        .map(|b| BlockInfo { name: b.name.clone(), instance: b.instance.clone(), ty: module.vars[b.var].ty.clone(), addr: program.var_addr[b.var], row_major: b.row_major.clone(), used: used[b.var] })
+        .collect();
+    Ok(Compiled { version, vertex, program, interface, blocks, builtins })
 }
 
 /// Variables referenced from code reachable from main (static use, ESSL §7).

@@ -345,6 +345,15 @@ enum Command {
     CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
     CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
     GenerateMipmap(u32),
+    BindBufferRange(u32, u32, u32, f64, f64),
+    IndexedParameter(u32, u32),
+    UniformBlockCount(u32),
+    UniformBlockIndex(u32, String),
+    UniformBlockName(u32, u32),
+    UniformBlockParameter(u32, u32, u32),
+    UniformBlockBinding(u32, u32, u32),
+    UniformIndices(u32, String),
+    ActiveUniformsParameter(u32, Vec<f64>, u32),
     SamplesPassed,
     CreateSampler,
     DeleteSampler(u32),
@@ -509,6 +518,15 @@ impl Command {
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
             "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
             "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "bindBufferRange" => Self::BindBufferRange(u!(2), u!(3), u!(4), n!(5), n!(6)),
+            "indexedParameter" => Self::IndexedParameter(u!(2), u!(3)),
+            "uniformBlockCount" => Self::UniformBlockCount(u!(2)),
+            "uniformBlockIndex" => Self::UniformBlockIndex(u!(2), arg_str(realm, args, 3)?),
+            "uniformBlockName" => Self::UniformBlockName(u!(2), u!(3)),
+            "uniformBlockParameter" => Self::UniformBlockParameter(u!(2), u!(3), u!(4)),
+            "uniformBlockBinding" => Self::UniformBlockBinding(u!(2), u!(3), u!(4)),
+            "uniformIndices" => Self::UniformIndices(u!(2), arg_str(realm, args, 3)?),
+            "activeUniformsParameter" => Self::ActiveUniformsParameter(u!(2), byte_source(realm, &arg(args, 3))?.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect(), u!(4)),
             "samplesPassed" => Self::SamplesPassed,
             "createSampler" => Self::CreateSampler,
             "deleteSampler" => Self::DeleteSampler(u!(2)),
@@ -919,6 +937,27 @@ impl Command {
                 }
                 Self::GetSamplerParameter(id, pname) => Reply::Number(ctx.sampler_parameter_value(id, pname)?),
                 Self::SamplesPassed => Reply::Number(ctx.samples_passed() as f64),
+                Self::BindBufferRange(target, index, id, offset, size) => {
+                    ctx.bind_buffer_range(target, index, id, offset as i64, size as i64)?;
+                    Reply::Void
+                }
+                Self::IndexedParameter(pname, index) => Reply::Number(ctx.indexed_parameter(pname, index)?),
+                Self::UniformBlockCount(p) => Reply::Number(ctx.active_uniform_block_count(p)? as f64),
+                Self::UniformBlockIndex(p, name) => Reply::Number(ctx.uniform_block_index(p, &name)? as f64),
+                Self::UniformBlockName(p, index) => Reply::Text(ctx.active_uniform_block_name(p, index)?),
+                Self::UniformBlockParameter(p, index, pname) => Reply::Doubles(ctx.active_uniform_block_parameter(p, index, pname)?),
+                Self::UniformBlockBinding(p, index, binding) => {
+                    ctx.uniform_block_binding(p, index, binding)?;
+                    Reply::Void
+                }
+                Self::UniformIndices(p, names) => {
+                    let names: Vec<String> = names.split('\u{0}').map(str::to_string).collect();
+                    Reply::Doubles(ctx.uniform_indices(p, &names)?.into_iter().map(|i| i as f64).collect())
+                }
+                Self::ActiveUniformsParameter(p, indices, pname) => {
+                    let indices: Vec<u32> = indices.into_iter().map(|i| i as u32).collect();
+                    Reply::Doubles(ctx.active_uniforms_parameter(p, &indices, pname)?)
+                }
                 Self::GenerateMipmap(target) => {
                     ctx.generate_mipmap(target)?;
                     Reply::Void

@@ -55,3 +55,26 @@ fn screen_space_derivatives_of_linear_values() {
     c.draw_arrays(TRIANGLE_STRIP, 0, 4).unwrap();
     assert_eq!(c.read_pixels(5, 5, 1, 1).unwrap(), [255, 255, 128, 255]);
 }
+
+#[test]
+fn uniform_blocks_read_std140_buffer_data() {
+    let fs = "#version 300 es\nprecision highp float;layout(std140) uniform Params { float gain; vec3 tint; mat2 m; } p;in vec2 uv;out vec4 o;void main(){o=vec4(p.tint*p.gain,(p.m*vec2(1.0,0.0)).y);}";
+    let (mut c, prog) = setup(2, 300, fs);
+    let index = c.uniform_block_index(prog, "Params").unwrap();
+    assert_eq!(index, 0);
+    assert_eq!(c.active_uniform_block_parameter(prog, 0, 0x8A40).unwrap(), [64.0]);
+    // gain at 0, tint at 16, m columns at 32 and 48.
+    let mut data = [0f32; 16];
+    data[0] = 0.5;
+    data[4..7].copy_from_slice(&[1.0, 0.5, 0.0]);
+    data[8..10].copy_from_slice(&[0.0, 1.0]);
+    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b = c.create_buffer();
+    c.bind_buffer(0x8A11, b).unwrap();
+    c.buffer_data(0x8A11, &bytes).unwrap();
+    c.uniform_block_binding(prog, 0, 3).unwrap();
+    assert!(c.draw_arrays(TRIANGLE_STRIP, 0, 4).is_err(), "unbound block must fail the draw");
+    c.bind_buffer_range(0x8A11, 3, b, 0, 0).unwrap();
+    c.draw_arrays(TRIANGLE_STRIP, 0, 4).unwrap();
+    assert_eq!(c.read_pixels(1, 1, 1, 1).unwrap(), [128, 64, 0, 255]);
+}

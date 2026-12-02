@@ -41,6 +41,35 @@ pub(crate) struct Attribute {
     pub addr: u32,
 }
 
+/// One member leaf of a uniform block with its std140 placement.
+#[derive(Clone, Debug)]
+pub(crate) struct BlockMember {
+    /// Reported name (`Block.member` with an instance name, else `member`; arrays end in `[0]`).
+    pub name: String,
+    pub ty: Type,
+    pub size: u32,
+    pub offset: u32,
+    pub array_stride: u32,
+    pub matrix_stride: u32,
+    pub row_major: bool,
+    /// Cell offset of the leaf inside the block variable.
+    pub cell: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UniformBlock {
+    pub name: String,
+    pub members: Vec<BlockMember>,
+    pub data_size: u32,
+    pub binding: u32,
+    pub vs: Option<u32>,
+    pub fs: Option<u32>,
+    /// Cells of the whole block variable (all instances of an array).
+    pub cells: u32,
+    /// For block arrays: the number of instances (each instance is a block).
+    pub instances: u32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Executable {
     pub vertex: Compiled,
@@ -48,6 +77,7 @@ pub(crate) struct Executable {
     pub attributes: Vec<Attribute>,
     pub varyings: Vec<Varying>,
     pub uniforms: Vec<UniformSlot>,
+    pub blocks: Vec<UniformBlock>,
     /// Location → (slot, element).
     pub locations: BTreeMap<i32, (usize, u32)>,
     /// Memory images with current uniform values.
@@ -184,7 +214,7 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
     // Uniforms: same name must have the same type and precision in both stages.
     let mut slots: Vec<UniformSlot> = Vec::new();
     for (stage, c) in [(0, &vertex), (1, &fragment)] {
-        for u in used(c, Storage::Uniform) {
+        for u in used(c, Storage::Uniform).filter(|u| u.block.is_none()) {
             let other = if stage == 0 { &fragment } else { &vertex };
             if let Some(o) = other.find(&u.name).filter(|o| o.storage == Storage::Uniform) {
                 if o.ty != u.ty {
@@ -215,6 +245,34 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
                     }),
                 }
             }
+        }
+    }
+    let mut blocks: Vec<UniformBlock> = Vec::new();
+    for (stage, c) in [(0, &vertex), (1, &fragment)] {
+        for b in &c.blocks {
+            if let Some(existing) = blocks.iter_mut().find(|x| x.name == b.name) {
+                if layout_signature(b) != existing.members.iter().map(|m| (m.name.clone(), m.ty.clone())).collect::<Vec<_>>() {
+                    return Err(format!("uniform block '{}' differs between the shaders", b.name));
+                }
+                if stage == 1 && b.used { existing.fs = Some(b.addr) }
+                continue;
+            }
+            let (members, data_size) = std140_block(b);
+            let instances = b.ty.array.unwrap_or(1);
+            let block = UniformBlock {
+                name: b.name.clone(),
+                members,
+                data_size,
+                binding: 0,
+                vs: (stage == 0 && b.used).then_some(b.addr),
+                fs: (stage == 1 && b.used).then_some(b.addr),
+                cells: b.ty.cells() as u32,
+                instances,
+            };
+            if !b.used {
+                continue;
+            }
+            blocks.push(block);
         }
     }
     let mut locations = BTreeMap::new();
@@ -291,6 +349,7 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         attributes,
         varyings,
         uniforms: slots,
+        blocks,
         locations,
     })
 }
@@ -374,4 +433,154 @@ impl Executable {
     pub fn uniform_precision(&self) -> Option<Precision> {
         None
     }
+}
+
+fn layout_signature(b: &crate::glsl::BlockInfo) -> Vec<(String, Type)> {
+    std140_block(b).0.into_iter().map(|m| (m.name, m.ty)).collect()
+}
+
+fn round(x: u32, a: u32) -> u32 {
+    x.div_ceil(a) * a
+}
+
+/// std140 base alignment and size of a type (GLES 3.0 §2.12.6.4).
+fn std140(t: &Type, row_major: bool) -> (u32, u32) {
+    if let Some(n) = t.array {
+        let (a, s) = std140(&t.element(), row_major);
+        let stride = round(s, 16.max(a));
+        return (round(a, 16), stride * n);
+    }
+    match &t.base {
+        Base::Vector(_, 1) => (4, 4),
+        Base::Vector(_, 2) => (8, 8),
+        Base::Vector(_, n) => (16, 4 * *n as u32),
+        Base::Matrix(c, r) => {
+            let (vectors, _) = if row_major { (*r, *c) } else { (*c, *r) };
+            (16, 16 * vectors as u32)
+        }
+        Base::Struct(s) => {
+            let mut off = 0;
+            let mut align = 16;
+            for (_, f) in &s.fields {
+                let (a, sz) = std140(f, row_major);
+                align = align.max(a);
+                off = round(off, a) + sz;
+            }
+            (round(align, 16), round(off, 16))
+        }
+        _ => (4, 4),
+    }
+}
+
+/// Flattens a block into member leaves with offsets and cell positions.
+fn std140_block(b: &crate::glsl::BlockInfo) -> (Vec<BlockMember>, u32) {
+    let element = b.ty.element();
+    let Base::Struct(s) = &element.base else { return (Vec::new(), 0) };
+    let mut out = Vec::new();
+    let mut off = 0u32;
+    let mut cell = 0u32;
+    let prefix = |f: &str| match &b.instance { Some(_) => format!("{}.{f}", b.name), None => f.to_string() };
+    for (k, (f, t)) in s.fields.iter().enumerate() {
+        let rm = b.row_major.get(k).copied().unwrap_or(false);
+        let (a, size) = std140(t, rm);
+        off = round(off, a);
+        leaves140(&prefix(f), t, off, cell, rm, &mut out);
+        off += size;
+        cell += t.cells() as u32;
+    }
+    let (_, total) = std140(&element, false);
+    (out, total.max(round(off, 16)))
+}
+
+fn leaves140(name: &str, t: &Type, offset: u32, cell: u32, row_major: bool, out: &mut Vec<BlockMember>) {
+    match (&t.base, t.array) {
+        (Base::Struct(_), Some(n)) => {
+            let (a, size) = std140(&t.element(), row_major);
+            let stride = round(size / 1.max(1), 16.max(a));
+            let cells = t.element().cells() as u32;
+            for i in 0..n {
+                leaves140(&format!("{name}[{i}]"), &t.element(), offset + i * stride, cell + i * cells, row_major, out);
+            }
+        }
+        (Base::Struct(s), None) => {
+            let mut off = offset;
+            let mut c = cell;
+            for (f, ft) in &s.fields {
+                let (a, size) = std140(ft, row_major);
+                off = round(off, a);
+                leaves140(&format!("{name}.{f}"), ft, off, c, row_major, out);
+                off += size;
+                c += ft.cells() as u32;
+            }
+        }
+        (_, n) => {
+            let elem = t.element();
+            let (a, size) = std140(&elem, row_major);
+            let array_stride = if n.is_some() { round(size, 16.max(a)) } else { 0 };
+            let matrix_stride = if elem.is_matrix() { 16 } else { 0 };
+            out.push(BlockMember {
+                name: if n.is_some() { format!("{name}[0]") } else { name.to_string() },
+                ty: elem,
+                size: n.unwrap_or(1),
+                offset,
+                array_stride,
+                matrix_stride,
+                row_major: row_major && t.is_matrix() || row_major && t.element().is_matrix(),
+                cell,
+            });
+        }
+    }
+}
+
+impl Executable {
+    /// Copies uniform buffer contents into the stage memories (std140 decode).
+    pub fn load_blocks(&self, vs: &mut [u32], fs: &mut [u32], data: &dyn Fn(u32) -> Option<Vec<u8>>) {
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let _ = bi;
+            for instance in 0..b.instances {
+                let Some(bytes) = data(b.binding + instance) else { continue };
+                let per = b.cells / b.instances;
+                for m in &b.members {
+                    let elem_cells = m.ty.cells() as u32;
+                    for e in 0..m.size {
+                        let base = m.offset + e * m.array_stride;
+                        let cells = elem_cells as usize;
+                        let mut vals = vec![0u32; cells];
+                        match m.ty.base {
+                            Base::Matrix(c, r) => {
+                                for col in 0..c as u32 {
+                                    for row in 0..r as u32 {
+                                        let at = if m.row_major { base + row * 16 + col * 4 } else { base + col * 16 + row * 4 };
+                                        vals[(col * r as u32 + row) as usize] = word(&bytes, at);
+                                    }
+                                }
+                            }
+                            _ => {
+                                for (i, v) in vals.iter_mut().enumerate() {
+                                    *v = word(&bytes, base + i as u32 * 4);
+                                }
+                            }
+                        }
+                        if m.ty.scalar_kind() == Some(Scalar::Bool) {
+                            for v in vals.iter_mut() {
+                                *v = (*v != 0) as u32;
+                            }
+                        }
+                        let dst = instance * per + m.cell + e * elem_cells;
+                        for (mem, addr) in [(&mut *vs, b.vs), (&mut *fs, b.fs)] {
+                            if let Some(a) = addr {
+                                let a = (a + dst) as usize;
+                                mem[a..a + cells].copy_from_slice(&vals);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn word(bytes: &[u8], at: u32) -> u32 {
+    let a = at as usize;
+    bytes.get(a..a + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
 }

@@ -330,6 +330,7 @@
         case GL.DELETE_STATUS: return p.deleted;
         case GL.ATTACHED_SHADERS: return p.shaders.size;
         case GL.ACTIVE_ATTRIBUTES: { const r = call(s, 'activeAttribs', p.id); return r.error ? null : r.value.length; }
+        case 0x8A36: { if (s.version !== 2) break; const r = call(s, 'uniformBlockCount', p.id); return r.error ? null : r.value; }
         case GL.ACTIVE_UNIFORMS: { const r = call(s, 'activeUniforms', p.id); return r.error ? null : r.value.length; }
         default: flag(s, GL.INVALID_ENUM); return null;
       }
@@ -753,7 +754,7 @@
     hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if (args.length > maxArgs) { flag(s, GL.INVALID_OPERATION); return null; } return base.apply(this, args); });
   }
   for (const [name, value] of entries({ ...GL, VERTEX_ARRAY_BINDING: 0x85B5, MAX_ELEMENT_INDEX: 0x8D6B, VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88FE, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9, READ_FRAMEBUFFER_BINDING: 0x8CAA, DRAW_FRAMEBUFFER_BINDING: 0x8CA6, BACK: 0x0405, READ_BUFFER: 0x0C02, DRAW_BUFFER0: 0x8825, MAX_DRAW_BUFFERS: 0x8824, MAX_COLOR_ATTACHMENTS: 0x8CDF })) { defineProperty(WebGL2RenderingContext, name, { value, enumerable: true }); if (!(name in WebGL2RenderingContext.prototype)) defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true }); }
-  for (const name of ['compressedTexImage3D', 'compressedTexSubImage3D', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'bindBufferBase', 'bindBufferRange', 'getIndexedParameter', 'getInternalformatParameter', 'getUniformIndices', 'getActiveUniforms', 'getUniformBlockIndex', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'uniformBlockBinding', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
+  for (const name of ['compressedTexImage3D', 'compressedTexSubImage3D', 'framebufferTextureLayer', 'renderbufferStorageMultisample', 'getInternalformatParameter', 'createTransformFeedback', 'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings', 'getTransformFeedbackVarying', 'pauseTransformFeedback', 'resumeTransformFeedback', 'uniform1ui', 'uniform2ui', 'uniform3ui', 'uniform4ui', 'uniform1uiv', 'uniform2uiv', 'uniform3uiv', 'uniform4uiv', 'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv', 'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv']) hidden(WebGL2RenderingContext.prototype, name, function () { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); flag(s, GL.INVALID_OPERATION); return null; });
   {
     const gl2 = (name, fn) => hidden(WebGL2RenderingContext.prototype, name, function (...args) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); return fn(s, ...args); });
     gl2('vertexAttribIPointer', (s, location, size, type, stride, byteOffset) => {
@@ -825,6 +826,24 @@
     gl2('clientWaitSync', (s, y, flags, timeout) => { const o = sync(s, y); if (!o) return 0x911D; if ((flags >>> 0) & ~1) { flag(s, GL.INVALID_VALUE); return 0x911D; } return o.signaled ? 0x911A : 0x911B; });
     gl2('waitSync', (s, y, flags, timeout) => { const o = sync(s, y); if (!o) return; if ((flags >>> 0) !== 0 || timeout !== -1) flag(s, GL.INVALID_VALUE); });
     gl2('getSyncParameter', (s, y, pname) => { const o = sync(s, y); if (!o) return null; switch (pname >>> 0) { case 0x9112: return 0x9116; case 0x9113: return 0x9117; case 0x9114: return o.signaled ? 0x9119 : 0x9118; case 0x9115: return 0; } flag(s, GL.INVALID_ENUM); return null; });
+    const indexed = (s, target, index, object) => { s.indexedBuffers = s.indexedBuffers || {}; (s.indexedBuffers[target] = s.indexedBuffers[target] || [])[index] = object; };
+    gl2('bindBufferBase', (s, target, index, object) => { const b = owned(s, object, 'Buffer', true); if (b && !call(s, 'bindBufferRange', target >>> 0, index >>> 0, b.id, 0, 0).error) { s.bindings[target >>> 0] = object; indexed(s, target >>> 0, index >>> 0, object); if (object) b.target = target >>> 0; } });
+    gl2('bindBufferRange', (s, target, index, object, offset, size) => { const b = owned(s, object, 'Buffer', true); if (!b) return; if (object && (+size) <= 0) { flag(s, GL.INVALID_VALUE); return; } if (!call(s, 'bindBufferRange', target >>> 0, index >>> 0, b.id, +offset, +size).error) { s.bindings[target >>> 0] = object; indexed(s, target >>> 0, index >>> 0, object); if (object) b.target = target >>> 0; } });
+    gl2('getIndexedParameter', (s, pname, index) => { pname >>>= 0; const r = call(s, 'indexedParameter', pname, index >>> 0); if (r.error) return null; if (pname === 0x8A28) return ((s.indexedBuffers || {})[0x8A11] || [])[index >>> 0] || null; return r.value; });
+    gl2('getUniformBlockIndex', (s, program, name) => { const p = owned(s, program, 'Program'); if (!p) return 0xFFFFFFFF; const r = call(s, 'uniformBlockIndex', p.id, String(name)); return r.error ? 0xFFFFFFFF : r.value; });
+    gl2('getActiveUniformBlockName', (s, program, index) => { const p = owned(s, program, 'Program'); if (!p) return null; const r = call(s, 'uniformBlockName', p.id, index >>> 0); return r.error ? null : r.value; });
+    gl2('getActiveUniformBlockParameter', (s, program, index, pname) => {
+      const p = owned(s, program, 'Program'); if (!p) return null; pname >>>= 0; const r = call(s, 'uniformBlockParameter', p.id, index >>> 0, pname); if (r.error) return null;
+      const v = Array.from(new Float64Array(r.value));
+      if (pname === 0x8A43) return new Uint32Array(v); if (pname === 0x8A44 || pname === 0x8A46) return !!v[0]; return v[0];
+    });
+    gl2('uniformBlockBinding', (s, program, index, binding) => { const p = owned(s, program, 'Program'); if (p) call(s, 'uniformBlockBinding', p.id, index >>> 0, binding >>> 0); });
+    gl2('getUniformIndices', (s, program, names) => { const p = owned(s, program, 'Program'); if (!p) return null; const list = Array.from(names, String); const r = call(s, 'uniformIndices', p.id, list.join('\u0000')); return r.error ? null : Array.from(new Float64Array(r.value)); });
+    gl2('getActiveUniforms', (s, program, indices, pname) => {
+      const p = owned(s, program, 'Program'); if (!p) return null; pname >>>= 0; const list = Array.from(indices, (x) => x >>> 0);
+      const r = call(s, 'activeUniformsParameter', p.id, new Float64Array(list), pname); if (r.error) return null;
+      const v = Array.from(new Float64Array(r.value)); return pname === 0x8A3E ? v.map((x) => !!x) : v;
+    });
     gl2('createSampler', (s) => { const r = call(s, 'createSampler'); return r.error ? null : wrap(s, 'Sampler', r.value, {}); });
     gl2('deleteSampler', (s, object) => { if (object === null) return; const o = owned(s, object, 'Sampler', false, true); if (o && !o.deleted && !call(s, 'deleteSampler', o.id).error) o.deleted = true; });
     gl2('isSampler', (s, object) => { const o = objects.get(object); return !!o && o.context === s && o.kind === 'Sampler' && !o.deleted; });
