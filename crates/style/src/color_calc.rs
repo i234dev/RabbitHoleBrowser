@@ -186,6 +186,12 @@ pub fn parse_tree(c: &[Token]) -> Option<Calc> {
     parse_value(c, &[], true)
 }
 
+/// A `<calc-sum>` (the inside of a math function) as a tree, with
+/// `keywords` as unresolved values.
+pub fn parse_sum_tokens(toks: &[Token], keywords: &[&str]) -> Option<Calc> {
+    parse_sum(toks, keywords)
+}
+
 /// A math function that is a `<length-percentage>`.
 pub fn parse_length_percentage(c: &[Token]) -> Option<Calc> {
     let node = parse_value(c, &[], true)?;
@@ -403,6 +409,8 @@ impl Calc {
     /// resolve against one).
     pub fn ty_with(&self, pct: Ty) -> Option<Ty> {
         match self {
+            // (The `size` of a `calc-size()` is a length.)
+            Calc::Key(k) if k == "size" => Some(Ty::LENGTH),
             Calc::Num(_) | Calc::Key(_) => Some(Ty::NUMBER),
             Calc::Pct(_) => Some(pct),
             Calc::Dim(_, u) => unit_ty(u),
@@ -830,6 +838,12 @@ impl Calc {
         }
     }
 
+    /// Serialize a simplified tree as an argument of a function (no
+    /// `calc()` around a single value).
+    pub fn to_css_bare(&self) -> String {
+        self.node_css(true)
+    }
+
     /// Serialize a simplified tree written as the math function `outer`:
     /// a `calc()` keeps wrapping a remaining function other than a
     /// comparison one.
@@ -839,6 +853,18 @@ impl Calc {
                 format!("calc({})", self.node_css(true))
             }
             _ => self.to_css(),
+        }
+    }
+
+    /// The tree with each leaf replaced by `f(leaf)` when it gives one.
+    pub fn map_leaves(&self, f: &dyn Fn(&Calc) -> Option<Calc>) -> Calc {
+        match self {
+            Calc::Sum(v) => Calc::Sum(v.iter().map(|c| c.map_leaves(f)).collect()),
+            Calc::Prod(v) => Calc::Prod(v.iter().map(|c| c.map_leaves(f)).collect()),
+            Calc::Func(n, v) => Calc::Func(n.clone(), v.iter().map(|c| c.map_leaves(f)).collect()),
+            Calc::Neg(c) => Calc::Neg(Box::new(c.map_leaves(f))),
+            Calc::Inv(c) => Calc::Inv(Box::new(c.map_leaves(f))),
+            leaf => f(leaf).unwrap_or_else(|| leaf.clone()),
         }
     }
 

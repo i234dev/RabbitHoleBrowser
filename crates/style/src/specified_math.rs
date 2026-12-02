@@ -115,7 +115,7 @@ fn opaque_function(name: &str) -> bool {
         "contrast-color", "alpha", "device-cmyk", "color-layers",
     ];
     // (Sizing and mixing functions not parsed here keep their text.)
-    if name.eq_ignore_ascii_case("calc-size") || name.eq_ignore_ascii_case("calc-mix") {
+    if name.eq_ignore_ascii_case("calc-mix") {
         return true;
     }
     COLORS.iter().any(|f| name.eq_ignore_ascii_case(f))
@@ -142,7 +142,18 @@ pub fn specified(name: &str, tokens: &[Token], css: &dyn Fn(&[Token]) -> String)
             math |= is_math_function(f);
         }
     }
-    if !math || name.starts_with("--") {
+    if name.starts_with("--") {
+        return None;
+    }
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("calc-size"))) {
+        // Only a whole sizing value can be a calc-size().
+        let parts = crate::values::components(tokens);
+        return Some(match parts.as_slice() {
+            [c @ [Token::Function(f), ..]] if f.eq_ignore_ascii_case("calc-size") => calc_size_css(c, name),
+            _ => None,
+        });
+    }
+    if !math {
         return None;
     }
     let components = crate::values::components(tokens).iter().filter(|c| !matches!(c, [Token::Comma] | [Token::Delim('/')])).count();
@@ -207,6 +218,32 @@ fn walk(tokens: &[Token], expect: Expect, out: &mut String, css: &dyn Fn(&[Token
         }
     }
     Some(())
+}
+
+/// A `calc-size()` value of the sizing property `name`, serialized.
+fn calc_size_css(c: &[Token], name: &str) -> Option<String> {
+    let sizing = matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "inline-size"
+        | "block-size" | "min-inline-size" | "min-block-size" | "max-inline-size" | "max-block-size" | "flex-basis");
+    if !sizing {
+        return None;
+    }
+    fn css(spec: &crate::values::CalcSizeSpec, expr: &Calc, name: &str) -> Option<String> {
+        use crate::values::CalcSizeSpec;
+        let basis = match spec {
+            CalcSizeSpec::Any => "any".to_string(),
+            CalcSizeSpec::Keyword("auto") if name.starts_with("max-") => return None,
+            CalcSizeSpec::Keyword("content") if name != "flex-basis" => return None,
+            CalcSizeSpec::Keyword(k) => k.to_string(),
+            CalcSizeSpec::Length(l) => l.clone().simplify_in(false).to_css_bare(),
+            CalcSizeSpec::Nested(e) => match &**e {
+                crate::values::Expr::CalcSize(inner) => css(&inner.0, &inner.1, name)?,
+                _ => return None,
+            },
+        };
+        Some(format!("calc-size({basis}, {})", expr.clone().simplify_in(false).to_css_bare()))
+    }
+    let (spec, expr) = crate::values::parse_calc_size(c)?;
+    css(&spec, &expr, name)
 }
 
 /// One math function: its simplified serialization when it is valid for

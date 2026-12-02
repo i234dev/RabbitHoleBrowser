@@ -1117,6 +1117,15 @@ impl<'a> Layouter<'a> {
                 h = style.line_height.unwrap_or_else(|| self.ctx.fonts.normal_line_height(font, style.font_size));
             }
         }
+        // `height: calc-size(<intrinsic>, expression)`: the expression of
+        // the content height.
+        if explicit_h.is_none() && rabbithole_style::is_calc_size(style.height) {
+            let border_box = style.box_sizing == BoxSizing::BorderBox;
+            let intrinsic = if border_box { h + pb_v } else { h };
+            if let Some(v) = rabbithole_style::resolve_calc_size(style.height, cb.height, Some(intrinsic)) {
+                h = if border_box { (v - pb_v).max(0.0) } else { v.max(0.0) };
+            }
+        }
         h = self.clamp_height(&style, h, cb.height, pb_v);
         b.rect.h = h + pb_v;
         b.content_rect.h = h;
@@ -1548,7 +1557,7 @@ impl<'a> Layouter<'a> {
     #[inline(always)]
     pub(crate) fn compute_width(&mut self, b: &mut LayoutBox, cbw: f32, cb_h: Option<f32>, pb_h: f32, ml: Option<f32>, mr: Option<f32>, mode: WidthMode) -> (f32, f32, f32) {
         let intrinsic_limit = |l: Length| l.is_intrinsic() || rabbithole_style::is_fit_content_fn(l);
-        if !intrinsic_limit(b.style.min_width) && !intrinsic_limit(b.style.max_width) && !rabbithole_style::is_fit_content_fn(b.style.width) {
+        if !intrinsic_limit(b.style.min_width) && !intrinsic_limit(b.style.max_width) && !rabbithole_style::is_fit_content_fn(b.style.width) && !rabbithole_style::is_calc_size(b.style.width) {
             return self.compute_width_inner(b, cbw, cb_h, pb_h, ml, mr, mode);
         }
         self.compute_width_with_limits(b, cbw, cb_h, pb_h, ml, mr, mode)
@@ -1605,6 +1614,36 @@ impl<'a> Layouter<'a> {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn compute_sizing_keyword_width(&mut self, style: &ComputedStyle, cbw: f32, pb_h: f32, ml: Option<f32>, mr: Option<f32>, mode: WidthMode) -> Option<(f32, f32, f32)> {
+        // `width: calc-size(basis, expression)`: the expression with the
+        // basis' width as its `size` (in the box-sizing box).
+        if let Some(node) = rabbithole_style::calc_size_of(style.width) {
+            let border_box = style.box_sizing == BoxSizing::BorderBox;
+            let (l, r) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
+            let avail = (cbw - l - r - pb_h).max(0.0);
+            let (mn, mx) = self.width_intrinsic.unwrap_or((avail, avail));
+            let basis_keyword = match &*node {
+                rabbithole_style::MathNode::CalcSize(c) => innermost_keyword(&c.0),
+                _ => None,
+            };
+            let content = match basis_keyword {
+                Some("min-content") => mn,
+                Some("max-content") => mx,
+                Some("fit-content") => mx.min(avail.max(mn)),
+                // (`auto` shrinks to fit where an auto width would.)
+                Some("auto") if matches!(mode, WidthMode::ShrinkToFit) => mx.min(avail.max(mn)),
+                _ => avail,
+            };
+            let intrinsic = if border_box { content + pb_h } else { content };
+            let w = rabbithole_style::resolve_calc_size(style.width, Some(cbw), Some(intrinsic))?;
+            let w = if border_box { (w - pb_h).max(0.0) } else { w.max(0.0) };
+            let w = self.clamp_width(style, w, cbw, pb_h);
+            let rem = cbw - w - pb_h;
+            return Some(match (ml, mr) {
+                (None, None) if matches!(mode, WidthMode::Fill) && rem > 0.0 => (w, rem / 2.0, rem / 2.0),
+                (None, Some(r)) if matches!(mode, WidthMode::Fill) => (w, (rem - r).max(0.0), r),
+                (l, r) => (w, l.unwrap_or(0.0), r.unwrap_or(0.0)),
+            });
+        }
         // `width: stretch`: the margin box fills the containing block
         // (auto margins count as zero).
         if rabbithole_style::is_stretch(style.width) {
@@ -1848,6 +1887,13 @@ impl<'a> Layouter<'a> {
 
     fn resolve_height(&self, style: &ComputedStyle, cb_h: Option<f32>, pb_v: f32) -> Option<f32> {
         let adj = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb_v).max(0.0) } else { v };
+        if rabbithole_style::is_calc_size(style.height) {
+            // (A calc-size() of the intrinsic height waits for the contents.)
+            if rabbithole_style::calc_size_needs_intrinsic(style.height, cb_h) {
+                return None;
+            }
+            return rabbithole_style::resolve_calc_size(style.height, cb_h, None).map(|v| adj(v.max(0.0)));
+        }
         match style.height {
             Length::Px(v) => Some(adj(v.max(0.0))),
             Length::Percent(p) => cb_h.map(|h| adj(h * p / 100.0)),
@@ -2979,4 +3025,17 @@ fn bounds(b: &LayoutBox) -> (f32, f32) {
         if !clip_y { btm = btm.max(cb); }
     }
     (r, btm)
+}
+
+/// The sizing keyword at the root of a `calc-size()` basis (through
+/// nested `calc-size()`s).
+fn innermost_keyword(basis: &rabbithole_style::CalcSizeBasis) -> Option<&'static str> {
+    match basis {
+        rabbithole_style::CalcSizeBasis::Keyword(k) => Some(k),
+        rabbithole_style::CalcSizeBasis::Nested(n) => match &**n {
+            rabbithole_style::MathNode::CalcSize(c) => innermost_keyword(&c.0),
+            _ => None,
+        },
+        _ => None,
+    }
 }

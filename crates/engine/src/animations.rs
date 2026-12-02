@@ -434,6 +434,14 @@ enum Val {
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
+    get_as(s, p, s.interpolate_size_keywords)
+}
+
+/// The value of `p` in `s`, sizing keywords interpolating as with
+/// `interpolate-size: allow-keywords` when `keywords` (the value of the
+/// element's own style: keyframes and before-change styles do not
+/// decide).
+fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
     use Prop::*;
     match p {
         Opacity => Val::F(s.opacity),
@@ -443,12 +451,12 @@ fn get(s: &ComputedStyle, p: Prop) -> Val {
         BorderRightColor => Val::C(s.border_color.right),
         BorderBottomColor => Val::C(s.border_color.bottom),
         BorderLeftColor => Val::C(s.border_color.left),
-        Width => Val::L(s.width),
-        Height => Val::L(s.height),
-        MinWidth => Val::L(s.min_width),
-        MaxWidth => Val::L(s.max_width),
-        MinHeight => Val::L(s.min_height),
-        MaxHeight => Val::L(s.max_height),
+        Width => Val::L(keyword_size(keywords, s.width, false)),
+        Height => Val::L(keyword_size(keywords, s.height, false)),
+        MinWidth => Val::L(keyword_size(keywords, s.min_width, false)),
+        MaxWidth => Val::L(keyword_size(keywords, s.max_width, true)),
+        MinHeight => Val::L(keyword_size(keywords, s.min_height, false)),
+        MaxHeight => Val::L(keyword_size(keywords, s.max_height, true)),
         Top => Val::L(s.inset.top),
         Right => Val::L(s.inset.right),
         Bottom => Val::L(s.inset.bottom),
@@ -650,12 +658,12 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::C(c)) => {
             rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), *c);
         }
-        (Width, Val::L(l)) => s.width = *l,
-        (Height, Val::L(l)) => s.height = *l,
-        (MinWidth, Val::L(l)) => s.min_width = *l,
-        (MaxWidth, Val::L(l)) => s.max_width = *l,
-        (MinHeight, Val::L(l)) => s.min_height = *l,
-        (MaxHeight, Val::L(l)) => s.max_height = *l,
+        (Width, Val::L(l)) => s.width = unkeyword_size(*l),
+        (Height, Val::L(l)) => s.height = unkeyword_size(*l),
+        (MinWidth, Val::L(l)) => s.min_width = unkeyword_size(*l),
+        (MaxWidth, Val::L(l)) => s.max_width = unkeyword_size(*l),
+        (MinHeight, Val::L(l)) => s.min_height = unkeyword_size(*l),
+        (MaxHeight, Val::L(l)) => s.max_height = unkeyword_size(*l),
         (Top, Val::L(l)) => s.inset.top = *l,
         (Right, Val::L(l)) => s.inset.right = *l,
         (Bottom, Val::L(l)) => s.inset.bottom = *l,
@@ -785,6 +793,111 @@ fn lerp_len(a: &Length, b: &Length, t: f32) -> Option<Length> {
     }
 }
 
+/// A sizing keyword as `calc-size(<keyword>, size)`, so that it can
+/// interpolate with `calc-size()`s of that basis. Without
+/// `interpolate-size: allow-keywords` the keyword is "soft" (`~auto`):
+/// it does not interpolate with plain lengths. (`none` of max sizes is
+/// not a sizing keyword.)
+fn keyword_size(keywords: bool, l: Length, max: bool) -> Length {
+    let keyword = match l {
+        Length::Auto if !max => 0,
+        Length::MinContent => 1,
+        Length::MaxContent => 2,
+        Length::FitContent => 3,
+        l if rabbithole_style::is_stretch(l) => 4,
+        _ => return l,
+    };
+    const HARD: [&str; 5] = ["auto", "min-content", "max-content", "fit-content", "stretch"];
+    const SOFT: [&str; 5] = ["~auto", "~min-content", "~max-content", "~fit-content", "~stretch"];
+    thread_local! {
+        static CACHE: std::cell::RefCell<[Option<Length>; 10]> = const { std::cell::RefCell::new([None; 10]) };
+    }
+    let slot = keyword + if keywords { 0 } else { 5 };
+    CACHE.with(|c| {
+        *c.borrow_mut()[slot].get_or_insert_with(|| {
+            let name = if slot < 5 { HARD[keyword] } else { SOFT[keyword] };
+            let node = rabbithole_style::MathNode::CalcSize(Box::new((rabbithole_style::CalcSizeBasis::Keyword(name), rabbithole_style::color_calc::Calc::Key("size".into()))));
+            Length::Math(rabbithole_style::intern_math(node))
+        })
+    })
+}
+
+/// `calc-size(<keyword>, size)` back as the keyword (the ends of an
+/// interpolation and discrete steps keep their keywords).
+fn unkeyword_size(l: Length) -> Length {
+    let Some(node) = rabbithole_style::calc_size_of(l) else { return l };
+    let rabbithole_style::MathNode::CalcSize(c) = &*node else { return l };
+    if !matches!(&c.1, rabbithole_style::color_calc::Calc::Key(k) if k == "size") {
+        return l;
+    }
+    match c.0 {
+        rabbithole_style::CalcSizeBasis::Keyword("auto" | "~auto") => Length::Auto,
+        rabbithole_style::CalcSizeBasis::Keyword("min-content" | "~min-content") => Length::MinContent,
+        rabbithole_style::CalcSizeBasis::Keyword("max-content" | "~max-content") => Length::MaxContent,
+        rabbithole_style::CalcSizeBasis::Keyword("fit-content" | "~fit-content") => Length::FitContent,
+        rabbithole_style::CalcSizeBasis::Keyword("stretch" | "~stretch") => rabbithole_style::stretch_length(),
+        _ => l,
+    }
+}
+
+/// A length as the basis and expression of a `calc-size()` (other
+/// lengths as `calc-size(any, <length>)`).
+fn calc_size_parts(l: &Length) -> Option<(rabbithole_style::CalcSizeBasis, rabbithole_style::color_calc::Calc)> {
+    use rabbithole_style::color_calc::Calc;
+    if let Some(node) = rabbithole_style::calc_size_of(*l) {
+        return match &*node {
+            rabbithole_style::MathNode::CalcSize(c) => Some((**c).clone()),
+            _ => None,
+        };
+    }
+    let (px, pct) = len_parts(l)?;
+    let expr = Calc::Sum(vec![Calc::Dim(f64::from(px), "px".into()), Calc::Prod(vec![Calc::Num(f64::from(pct) / 100.0), Calc::Key("%".into())])]);
+    Some((rabbithole_style::CalcSizeBasis::Any, expr))
+}
+
+/// Interpolate lengths of which one at least is a `calc-size()`: their
+/// bases must agree (`any` takes the other's).
+fn lerp_calc_size(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    combine_calc_size(a, b, Some(t))
+}
+
+/// Interpolate (`Some(progress)`) or add (`None`) lengths of which one at
+/// least is a `calc-size()`.
+fn combine_calc_size(a: &Length, b: &Length, t: Option<f32>) -> Option<Length> {
+    use rabbithole_style::color_calc::Calc;
+    use rabbithole_style::CalcSizeBasis;
+    if !rabbithole_style::is_calc_size(*a) && !rabbithole_style::is_calc_size(*b) {
+        return None;
+    }
+    let ((ba, ea), (bb, eb)) = (calc_size_parts(a)?, calc_size_parts(b)?);
+    // A soft keyword (no `interpolate-size: allow-keywords`) only
+    // combines with an authored calc-size() of its basis.
+    let soft = |b: &CalcSizeBasis| matches!(b, CalcSizeBasis::Keyword(k) if k.starts_with('~'));
+    let harden = |b: CalcSizeBasis| match b {
+        CalcSizeBasis::Keyword(k) => CalcSizeBasis::Keyword(k.trim_start_matches('~')),
+        b => b,
+    };
+    let authored = |l: &Length, b: &CalcSizeBasis| rabbithole_style::is_calc_size(*l) && !soft(b);
+    if (soft(&ba) && !authored(b, &bb)) || (soft(&bb) && !authored(a, &ba)) {
+        return None;
+    }
+    let (ba, bb) = (harden(ba), harden(bb));
+    let basis = match (ba, bb) {
+        (CalcSizeBasis::Any, x) | (x, CalcSizeBasis::Any) => x,
+        (x, y) if x == y => x,
+        _ => return None,
+    };
+    let expr = match t {
+        Some(t) => {
+            // (The progress is quantized: interned expressions are kept.)
+            let t = (f64::from(t) * 1e4).round() / 1e4;
+            Calc::Sum(vec![Calc::Prod(vec![Calc::Num(1.0 - t), ea]), Calc::Prod(vec![Calc::Num(t), eb])])
+        }
+        None => Calc::Sum(vec![ea, eb]),
+    };
+    Some(Length::Math(rabbithole_style::intern_math(rabbithole_style::MathNode::CalcSize(Box::new((basis, expr))))))
+}
+
 /// A length-percentage as (px, percent), for interpolating mixed units.
 fn len_parts(l: &Length) -> Option<(f32, f32)> {
     match *l {
@@ -799,6 +912,9 @@ fn len_parts(l: &Length) -> Option<(f32, f32)> {
 fn lerp_lp(a: &Length, b: &Length, t: f32) -> Option<Length> {
     if let Some(l) = lerp_len(a, b, t) {
         return Some(l);
+    }
+    if matches!(a, Length::Math(_)) || matches!(b, Length::Math(_)) {
+        return lerp_calc_size(a, b, t);
     }
     let ((ax, ap), (bx, bp)) = (len_parts(a)?, len_parts(b)?);
     Some(Length::Calc(lerp(ax, bx, t), lerp(ap, bp, t)))
@@ -1907,7 +2023,7 @@ impl Engine {
             let to = get(after, p);
             let from = match running {
                 Some(i) if !page.anim.transitions[i].clock.idle() => page.anim.transitions[i].value_at(now),
-                _ => get(before, p),
+                _ => get_as(before, p, after.interpolate_size_keywords),
             };
             if let Some(i) = running {
                 if page.anim.transitions[i].to == to {
@@ -1993,7 +2109,7 @@ impl Engine {
                 let styled = rabbithole_style::cascade::apply_over(after, &parent, &decls, root_fs, viewport);
                 let declared: Vec<Prop> = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).collect();
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
-                let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get(&styled, p))).collect();
+                let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, after.interpolate_size_keywords))).collect();
                 for &o in offsets {
                     let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
                         .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
@@ -2161,7 +2277,7 @@ impl Engine {
                 let text: String = f.decls.iter().filter(|(p, _)| !p.starts_with("--")).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
                 let styled = rabbithole_style::cascade::apply_over(base, &parent, &decls, root_fs, viewport);
-                let values = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).map(|p| (p, get(&styled, p))).collect();
+                let values = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
             .collect()
@@ -2528,7 +2644,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
         },
         (Val::Tolerance(Some(a)), Val::Tolerance(Some(b))) => add_lp(*a, *b).map(|l| Val::Tolerance(Some(l))).unwrap_or_else(|| v.clone()),
         (Val::OptPx(Some(a)), Val::OptPx(Some(b))) => Val::OptPx(Some(a + b)),
-        (Val::L(a), Val::L(b)) => add_lp(*a, *b).map(Val::L).unwrap_or_else(|| v.clone()),
+        (Val::L(a), Val::L(b)) => add_lp(*a, *b).or_else(|| combine_calc_size(a, b, None)).map(Val::L).unwrap_or_else(|| v.clone()),
         (Val::T(a), Val::T(b)) => Val::T(a.iter().chain(b.iter()).cloned().collect()),
         (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) => {
             let gfx = |v: &Val| match v { Val::Cw(c) => c.to_gfx(), Val::C(c) => *c, _ => Color::TRANSPARENT };

@@ -88,6 +88,65 @@ pub enum MathNode {
     /// The `stretch` sizing keyword: layout fills the containing block
     /// with the margin box; elsewhere it evaluates to 100%.
     Stretch,
+    /// `calc-size(basis, expression)` (CSS Values 5): the expression's
+    /// `size` key is the size of the basis, and percentages are the
+    /// `%` key times the base / 100.
+    CalcSize(Box<(CalcSizeBasis, crate::color_calc::Calc)>),
+}
+
+/// The basis of a `calc-size()`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalcSizeBasis {
+    Any,
+    /// A sizing keyword (`auto`, `min-content`, `max-content`,
+    /// `fit-content`, `content`, `stretch`): the intrinsic size layout
+    /// computes for the box.
+    Keyword(&'static str),
+    /// A `<length-percentage>` (as a calculation like the expression).
+    Length(crate::color_calc::Calc),
+    /// A nested `calc-size()`.
+    Nested(Box<MathNode>),
+}
+
+/// Evaluate a computed calculation (`size` and `%` keys).
+fn eval_size_calc(c: &crate::color_calc::Calc, base: f32, size: f32) -> f32 {
+    let key = |k: &str| match k {
+        "size" => Some(f64::from(size)),
+        "%" => Some(f64::from(base)),
+        _ => None,
+    };
+    c.eval(&key, &|_, _| None).map_or(0.0, |v| if v.is_nan() { 0.0 } else { v as f32 })
+}
+
+/// The value of a `calc-size()` against `base` (None: indefinite) when
+/// the intrinsic size of the box is `intrinsic`. None when the size
+/// depends on an unknown intrinsic size.
+pub fn calc_size_value(node: &(CalcSizeBasis, crate::color_calc::Calc), base: Option<f32>, intrinsic: Option<f32>) -> Option<f32> {
+    let (basis, expr) = node;
+    let size = match basis {
+        CalcSizeBasis::Any => 0.0,
+        CalcSizeBasis::Keyword("stretch") => base.or(intrinsic)?,
+        CalcSizeBasis::Keyword(_) => intrinsic?,
+        CalcSizeBasis::Length(c) if c.has_keywords() && base.is_none() => intrinsic?,
+        CalcSizeBasis::Length(c) => eval_size_calc(c, base.unwrap_or(0.0), 0.0),
+        CalcSizeBasis::Nested(n) => match &**n {
+            MathNode::CalcSize(inner) => calc_size_value(inner, base, intrinsic)?,
+            other => other.eval(base.unwrap_or(0.0)),
+        },
+    };
+    // (Percentages of an indefinite base are zero.)
+    Some(eval_size_calc(expr, base.unwrap_or(0.0), size))
+}
+
+/// Whether a `calc-size()` needs the intrinsic size of the box.
+fn calc_size_intrinsic(node: &(CalcSizeBasis, crate::color_calc::Calc), base: Option<f32>) -> bool {
+    match &node.0 {
+        CalcSizeBasis::Any => false,
+        CalcSizeBasis::Keyword("stretch") => base.is_none(),
+        CalcSizeBasis::Keyword(_) => true,
+        CalcSizeBasis::Length(c) => c.has_keywords() && base.is_none(),
+        CalcSizeBasis::Nested(n) => matches!(&**n, MathNode::CalcSize(inner) if calc_size_intrinsic(inner, base)),
+    }
 }
 
 impl MathNode {
@@ -105,6 +164,7 @@ impl MathNode {
             }
             MathNode::FitContent(a) => a.eval(base),
             MathNode::Stretch => base,
+            MathNode::CalcSize(c) => calc_size_value(c, Some(base), Some(0.0)).unwrap_or(0.0),
         }
     }
     pub fn has_anchor(&self) -> bool {
@@ -129,6 +189,7 @@ impl MathNode {
             Self::Clamp(a) => Some(ev(&a[1])?.min(ev(&a[2])?).max(ev(&a[0])?)),
             Self::FitContent(n) => ev(n),
             Self::Stretch => Some(base),
+            Self::CalcSize(_) => Some(self.eval(base)),
         }
     }
 
@@ -142,6 +203,7 @@ impl MathNode {
             MathNode::Clamp(a) => a.iter().any(|n| n.has_percent()),
             MathNode::FitContent(a) => a.has_percent(),
             MathNode::Stretch => true,
+            MathNode::CalcSize(_) => true,
         }
     }
     /// CSS serialisation (`min(100%, 500px)`, `calc(100% - 20px)`).
@@ -181,6 +243,15 @@ impl MathNode {
             MathNode::Clamp(a) => format!("clamp({})", list(&a[..])),
             MathNode::FitContent(a) => format!("fit-content({})", a.to_css()),
             MathNode::Stretch => "stretch".to_string(),
+            MathNode::CalcSize(c) => {
+                let basis = match &c.0 {
+                    CalcSizeBasis::Any => "any".to_string(),
+                    CalcSizeBasis::Keyword(k) => k.to_string(),
+                    CalcSizeBasis::Length(l) => l.to_css(),
+                    CalcSizeBasis::Nested(n) => n.to_css(),
+                };
+                format!("calc-size({basis}, {})", c.1.to_css())
+            }
             MathNode::Leaf(px, p) if *p == 0.0 => format!("{}px", num(*px)),
             MathNode::Leaf(px, p) if *px == 0.0 => format!("{}%", num(*p)),
             other => format!("calc({})", inner(other)),
@@ -200,13 +271,46 @@ static MATH_TABLE: std::sync::LazyLock<std::sync::RwLock<MathTable>> = std::sync
 pub fn intern_math(n: MathNode) -> u32 {
     // Sizing keywords carry a tag bit so layout can tell them from plain
     // math lengths without a table lookup.
-    let tag = if matches!(n, MathNode::FitContent(_) | MathNode::Stretch) { SIZING_TAG } else if n.has_anchor() { ANCHOR_TAG } else { 0 };
+    let tag = if matches!(n, MathNode::FitContent(_) | MathNode::Stretch) { SIZING_TAG } else if matches!(n, MathNode::CalcSize(_)) { CALC_SIZE_TAG } else if n.has_anchor() { ANCHOR_TAG } else { 0 };
     intern_math_untagged(n) | tag
 }
 
 /// Tag bit of [`Length::Math`] ids of `fit-content()` / `stretch`.
 const SIZING_TAG: u32 = 1 << 31;
 const ANCHOR_TAG: u32 = 1 << 30;
+/// Tag bit of [`Length::Math`] ids of `calc-size()`.
+const CALC_SIZE_TAG: u32 = 1 << 29;
+
+/// The `calc-size()` of a length, if it is one.
+pub fn calc_size_of(l: Length) -> Option<std::sync::Arc<MathNode>> {
+    match l {
+        Length::Math(id) if id & CALC_SIZE_TAG != 0 => math_node(id),
+        _ => None,
+    }
+}
+
+/// Whether `l` is a `calc-size()` (cheap check).
+#[inline]
+pub fn is_calc_size(l: Length) -> bool {
+    matches!(l, Length::Math(id) if id & CALC_SIZE_TAG != 0)
+}
+
+/// Resolve a `calc-size()` length against `base` (None: indefinite) and
+/// the box's `intrinsic` size; None when it needs an intrinsic size that
+/// is not given.
+pub fn resolve_calc_size(l: Length, base: Option<f32>, intrinsic: Option<f32>) -> Option<f32> {
+    let node = calc_size_of(l)?;
+    match &*node {
+        MathNode::CalcSize(c) => calc_size_value(c, base, intrinsic),
+        _ => None,
+    }
+}
+
+/// Whether a `calc-size()` length depends on the box's intrinsic size
+/// (with `base` as its percentage base).
+pub fn calc_size_needs_intrinsic(l: Length, base: Option<f32>) -> bool {
+    calc_size_of(l).is_some_and(|n| matches!(&*n, MathNode::CalcSize(c) if calc_size_intrinsic(c, base)))
+}
 
 impl Length {
     pub fn is_anchor_query(self) -> bool {
@@ -231,7 +335,7 @@ fn intern_math_untagged(n: MathNode) -> u32 {
 
 /// The interned expression `id`.
 pub fn math_node(id: u32) -> Option<std::sync::Arc<MathNode>> {
-    MATH_TABLE.read().unwrap_or_else(|e| e.into_inner()).nodes.get((id & !(SIZING_TAG | ANCHOR_TAG)) as usize).cloned()
+    MATH_TABLE.read().unwrap_or_else(|e| e.into_inner()).nodes.get((id & !(SIZING_TAG | ANCHOR_TAG | CALC_SIZE_TAG)) as usize).cloned()
 }
 
 /// The `stretch` sizing keyword as a length.
@@ -2192,6 +2296,9 @@ pub struct ComputedStyle {
     /// "appearance-disabling properties"), even when the values equal the
     /// UA's.
     pub author_widget_style: bool,
+    /// `interpolate-size: allow-keywords` (inherited): sizing keywords
+    /// interpolate as `calc-size(<keyword>, size)`.
+    pub interpolate_size_keywords: bool,
     pub transitions: Vec<Transition>,
     pub animations: Vec<Animation>,
     pub animation_composition: Option<std::rc::Rc<[AnimationComposition]>>,
@@ -2466,6 +2573,7 @@ impl ComputedStyle {
             resize: Resize::None,
             appearance: Appearance::Auto,
             author_widget_style: false,
+            interpolate_size_keywords: false,
             transitions: Vec::new(),
             animations: Vec::new(),
             animation_composition: None,
@@ -2579,6 +2687,7 @@ impl ComputedStyle {
             empty_cells_hide: parent.empty_cells_hide,
             orphans: parent.orphans,
             widows: parent.widows,
+            interpolate_size_keywords: parent.interpolate_size_keywords,
             ..ComputedStyle::initial()
         }
     }
