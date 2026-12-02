@@ -1,13 +1,15 @@
 //! Web-platform-tests runner for RabbitHole: a loopback wptserve subset
 //! ([`server`]), test discovery ([`discover`]), per-test child processes
 //! that load pages in the engine ([`runner`]) and pass-rate reports with a
-//! committed baseline ([`report`]).
+//! committed baseline ([`report`]). With `--wptserve` the tests are served
+//! by the checkout's own Python wptserve instead ([`wptserve`]).
 
 pub mod discover;
 pub mod handlers;
 pub mod report;
 pub mod runner;
 pub mod server;
+pub mod wptserve;
 
 /// Directories run by default (relative to the checkout root).
 pub const DEFAULT_DIRS: &[&str] = &[

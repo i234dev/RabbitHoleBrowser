@@ -47,8 +47,28 @@ pub fn install_loopback_ca(pem: &[u8]) -> io::Result<()> {
     LOOPBACK_TLS.set(make_configs(roots)).map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "loopback authority already configured"))
 }
 
+/// Domains (with their subdomains) that a test runner maps to the
+/// loopback interface, like the `web-platform.test` hosts entries that
+/// wptserve expects. Empty unless a runner installs them.
+static TEST_HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Resolve `domains` and all their subdomains to 127.0.0.1 in this
+/// process, without DNS (for test runners such as `rh-wpt --wptserve`;
+/// normal browsing never installs any). Can be set once.
+pub fn install_test_hosts(domains: &[&str]) -> io::Result<()> {
+    let list: Vec<String> = domains.iter().map(|d| d.trim_end_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty()).collect();
+    TEST_HOSTS.set(list).map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "test hosts already configured"))
+}
+
+/// Is `host` one of the installed test domains or a subdomain of one?
+pub fn is_test_host(host: &str) -> bool {
+    let Some(domains) = TEST_HOSTS.get() else { return false };
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    domains.iter().any(|d| h == *d || h.strip_suffix(d.as_str()).is_some_and(|rest| rest.ends_with('.')))
+}
+
 fn local_tls_endpoint(host: &str, peer: SocketAddr) -> bool {
-    peer.ip().is_loopback() && crate::cookies::is_loopback_host(host)
+    peer.ip().is_loopback() && (crate::cookies::is_loopback_host(host) || is_test_host(host))
 }
 
 fn tls_config(host: &str, peer: SocketAddr, alpn: Alpn) -> Arc<ClientConfig> {
@@ -86,6 +106,9 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     // and Firefox do). Local multi-site setups and tests rely on it.
     if lower == "localhost" || lower.ends_with(".localhost") {
         return Ok(vec![SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port), SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port)]);
+    }
+    if is_test_host(&lower) {
+        return Ok(vec![SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port)]);
     }
     let key = (lower, port);
     if let Some((addrs, t)) = dns_cache().lock().unwrap().get(&key) {
@@ -173,7 +196,7 @@ pub fn proxy_for(scheme: &str, host: &str) -> Option<Proxy> {
             }
         }
     }
-    if crate::cookies::is_loopback_host(host) {
+    if crate::cookies::is_loopback_host(host) || is_test_host(host) {
         return None;
     }
     let rest = raw.trim();
@@ -502,6 +525,15 @@ mod tests {
         assert!(!local_tls_endpoint("one.localhost.example", local));
         assert!(!local_tls_endpoint("localhost", remote));
         assert!(install_loopback_ca(b"invalid PEM").is_err());
+        assert!(!local_tls_endpoint("web-platform.test", local));
+        install_test_hosts(&["web-platform.test", "not-web-platform.test."]).unwrap();
+        assert!(local_tls_endpoint("www1.WEB-platform.test.", local));
+        assert!(local_tls_endpoint("not-web-platform.test", local));
+        assert!(!local_tls_endpoint("web-platform.test", remote));
+        assert!(!is_test_host("evil-web-platform.test"));
+        assert!(!is_test_host("web-platform.test.example"));
+        let addrs = resolve("xn--lve-6lad.web-platform.test", 8443).unwrap();
+        assert_eq!(addrs, vec![SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 8443)]);
     }
 
     #[test]
