@@ -663,26 +663,31 @@ fn logical_validation(name: &str) -> Option<(&'static str, usize)> {
     })
 }
 
-/// `palette-mix(<color-interpolation-method>, [<palette> && <percentage>?]#{2})`
-/// with percentages in [0%, 100%] (not both zero).
+/// `palette-mix([<color-interpolation-method>,]? [<palette> && <percentage>?]#)`
+/// with percentages in [0%, 100%].
 fn palette_mix_valid(c: &[Token]) -> bool {
     use rabbithole_style::values::{components, ident, split_commas};
     let [Token::Function(_), inner @ .., Token::CloseParen] = c else { return false };
     let parts = components(inner);
     let groups = split_commas(&parts);
-    let [method, a, b] = groups.as_slice() else { return false };
-    // `in <space> [<hue-method> hue]?`
-    let words: Vec<String> = method.iter().map(|m| ident(m)).collect::<Option<_>>().unwrap_or_default();
-    let polar = |s: &str| matches!(s, "hsl" | "hwb" | "lch" | "oklch");
-    let rect = |s: &str| matches!(s, "srgb" | "srgb-linear" | "display-p3" | "a98-rgb" | "prophoto-rgb" | "rec2020" | "lab" | "oklab" | "xyz" | "xyz-d50" | "xyz-d65");
-    let ok = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["in", s] => polar(s) || rect(s),
-        ["in", s, h, "hue"] => polar(s) && matches!(*h, "shorter" | "longer" | "increasing" | "decreasing"),
-        _ => false,
+    // `[in <space> [<hue-method> hue]?]?` first, then one or more palettes.
+    let Some(first) = groups.first() else { return false };
+    let words: Vec<String> = first.iter().map(|m| ident(m)).collect::<Option<_>>().unwrap_or_default();
+    let palettes = if words.first().is_some_and(|w| w == "in") {
+        let polar = |s: &str| matches!(s, "hsl" | "hwb" | "lch" | "oklch");
+        let rect = |s: &str| matches!(s, "srgb" | "srgb-linear" | "display-p3" | "display-p3-linear" | "a98-rgb" | "prophoto-rgb" | "rec2020" | "lab" | "oklab" | "xyz" | "xyz-d50" | "xyz-d65");
+        let ok = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["in", s] => polar(s) || rect(s),
+            ["in", s, h, "hue"] => polar(s) && matches!(*h, "shorter" | "longer" | "increasing" | "decreasing"),
+            _ => false,
+        };
+        if !ok || words.len() != first.len() {
+            return false;
+        }
+        &groups[1..]
+    } else {
+        &groups[..]
     };
-    if !ok || words.len() != method.len() {
-        return false;
-    }
     let palette = |g: &Vec<&[Token]>| -> Option<f32> {
         let mut pct = None;
         let mut name = false;
@@ -697,10 +702,7 @@ fn palette_mix_valid(c: &[Token]) -> bool {
         }
         name.then(|| pct.unwrap_or(-1.0))
     };
-    match (palette(a), palette(b)) {
-        (Some(x), Some(y)) => !(x == 0.0 && y == 0.0),
-        _ => false,
-    }
+    !palettes.is_empty() && palettes.iter().all(|g| palette(g).is_some())
 }
 
 /// `hyphenate-limit-chars` values, shortest form.
