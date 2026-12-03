@@ -2500,6 +2500,45 @@ const SVG_PRESENTATION: &[&str] = &[
     "transform-origin", "unicode-bidi", "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode",
 ];
 
+/// The matrix of an SVG `transform` attribute (`None`: empty or invalid).
+fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
+    let mul = |a: [f64; 6], b: [f64; 6]| [
+        a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
+    ];
+    let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut rest = text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    if rest.trim().is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let close = rest.find(')')?;
+        let args: Vec<f64> = rest[open + 1..close].split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|a| !a.is_empty()).map(str::parse).collect::<Result<_, _>>().ok()?;
+        let rad = |d: f64| d.to_radians();
+        let t = match (name, args.as_slice()) {
+            ("matrix", [a, b, c, d, e, f]) => [*a, *b, *c, *d, *e, *f],
+            ("translate", [x]) => [1.0, 0.0, 0.0, 1.0, *x, 0.0],
+            ("translate", [x, y]) => [1.0, 0.0, 0.0, 1.0, *x, *y],
+            ("scale", [s]) => [*s, 0.0, 0.0, *s, 0.0, 0.0],
+            ("scale", [x, y]) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
+            ("rotate", [a]) => { let (s, c) = rad(*a).sin_cos(); [c, s, -s, c, 0.0, 0.0] }
+            ("rotate", [a, cx, cy]) => {
+                let (s, c) = rad(*a).sin_cos();
+                mul(mul([1.0, 0.0, 0.0, 1.0, *cx, *cy], [c, s, -s, c, 0.0, 0.0]), [1.0, 0.0, 0.0, 1.0, -cx, -cy])
+            }
+            ("skewX", [a]) => [1.0, 0.0, rad(*a).tan(), 1.0, 0.0, 0.0],
+            ("skewY", [a]) => [1.0, rad(*a).tan(), 0.0, 1.0, 0.0, 0.0],
+            _ => return None,
+        };
+        m = mul(m, t);
+        rest = rest[close + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    }
+    Some(m)
+}
+
 /// The presentation attributes of an SVG element as declarations.
 fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
     let tag = el.tag.as_str();
@@ -2562,6 +2601,14 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
     }
     if el.ns == rabbithole_dom::Namespace::Svg {
         svg_presentation_css(el, &mut css);
+        // The transform attribute of an outermost <svg> transforms its CSS
+        // box (as a matrix: the attribute's grammar differs from CSS).
+        if tag == "svg" && !doc.parent(node).and_then(|p| doc.element(p)).is_some_and(|p| p.ns == rabbithole_dom::Namespace::Svg) {
+            if let Some(m) = el.attr("transform").and_then(svg_transform_matrix) {
+                let r = |v: f64| (v * 1e6).round() / 1e6;
+                css.push_str(&format!("transform:matrix({}, {}, {}, {}, {}, {});", r(m[0]), r(m[1]), r(m[2]), r(m[3]), r(m[4]), r(m[5])));
+            }
+        }
     }
     if let Some(c) = el.attr("bgcolor") {
         css.push_str(&format!("background-color:{};", legacy_color(c)));
