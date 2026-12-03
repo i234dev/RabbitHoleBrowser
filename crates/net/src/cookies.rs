@@ -249,18 +249,15 @@ impl Cookie {
     /// (RFC 6265bis §5.6 and the storage requirements of §5.7 that only
     /// depend on the cookie and the request URL).
     pub fn parse(header: &str, url: &Url) -> Option<Cookie> {
-        // A CR, LF or NUL truncates the line; other controls void it.
-        let header = match header.find(['\r', '\n', '\0']) {
-            Some(i) => &header[..i],
-            None => header,
-        };
+        // RFC 6265bis §5.7: a control character other than HTAB anywhere
+        // (attributes included) voids the whole line.
+        if has_forbidden_ctl(header) {
+            return None;
+        }
         let (nv, attrs) = match header.find(';') {
             Some(i) => (&header[..i], &header[i + 1..]),
             None => (header, ""),
         };
-        if has_forbidden_ctl(nv) {
-            return None;
-        }
         // A pair without `=` is a nameless cookie (the whole text is the
         // value), as in RFC 6265bis and browsers.
         let (name, value) = match nv.find('=') {
@@ -1060,9 +1057,11 @@ mod tests {
         assert_eq!(c.pair(), "justvalue");
         assert!(Cookie::parse("=", &u).is_none());
         assert!(Cookie::parse("__Host-x", &u).is_none(), "nameless value with a prefix");
-        // Controls: CR/LF truncate, others void the cookie.
-        assert_eq!(Cookie::parse("a=1\r\nSet-Cookie: b=2", &u).unwrap().value, "1");
+        // Controls other than HTAB void the cookie, in attributes too.
+        assert!(Cookie::parse("a=1\r\nSet-Cookie: b=2", &u).is_none());
         assert!(Cookie::parse("a=1\x01", &u).is_none());
+        assert!(Cookie::parse("a=1; Path=/x\x00", &u).is_none());
+        assert_eq!(Cookie::parse("a=1\t; Path=/", &u).unwrap().value, "1");
         // Size limits.
         assert!(Cookie::parse(&format!("a={}", "v".repeat(4096)), &u).is_none());
         assert!(Cookie::parse(&format!("a={}", "v".repeat(4095)), &u).is_some());
