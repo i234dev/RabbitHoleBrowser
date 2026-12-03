@@ -1065,7 +1065,9 @@
   // Hidden by markup: display none (attribute or inline style), failed
   // conditions, or a <switch> child that is not the first passing one.
   const hiddenByMarkup = (n) => {
-    if (n.getAttribute('display') === 'none' || (n.style && n.style.display === 'none') || !conditionsPass(n)) return true;
+    // (The style attribute's text, not n.style: no declaration object per call.)
+    const st = n.getAttribute('style');
+    if (n.getAttribute('display') === 'none' || (st !== null && /display\s*:\s*none/i.test(st)) || !conditionsPass(n)) return true;
     const p = n.parentNode;
     if (p && p.localName === 'switch' && isSvg(p)) {
       for (const c of p.children) if (conditionsPass(c)) return c !== n;
