@@ -823,17 +823,45 @@ impl Context {
     }
 }
 
+/// Multiplicative hash for the small integer keys of derivative sites; these
+/// maps are updated for every fragment, where SipHash dominated.
+#[derive(Default, Clone, Copy)]
+pub(super) struct SiteHash(u64);
+impl std::hash::Hasher for SiteHash {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type SiteMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<SiteHash>>;
+
 /// Per-primitive record of values at each derivative site, for finite differences.
 #[derive(Default)]
 pub(super) struct Derivs {
     pub(super) x: i64,
     pub(super) y: i64,
     /// site -> (x, y, value) of the most recent fragment.
-    last: std::collections::HashMap<u32, (i64, i64, [f32; 4], [f32; 4])>,
+    last: SiteMap<u32, (i64, i64, [f32; 4], [f32; 4])>,
     /// (site, x) -> (y, value) from the previous rows.
-    rows: std::collections::HashMap<(u32, i64), (i64, [f32; 4])>,
+    rows: SiteMap<(u32, i64), (i64, [f32; 4])>,
     /// site -> last (dx, dy) estimate, reused at primitive edges.
-    est: std::collections::HashMap<u32, ([f32; 4], [f32; 4])>,
+    est: SiteMap<u32, ([f32; 4], [f32; 4])>,
 }
 
 /// Texture access for shader execution.
