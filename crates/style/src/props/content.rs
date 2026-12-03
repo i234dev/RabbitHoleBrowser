@@ -130,10 +130,18 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             if comps.len() == 1 {
                 if values::is_ident(comps[0], "none") {
                     style.quotes = Vec::new();
+                    style.rare_mut().quotes = 1;
                     return true;
                 }
                 if values::is_ident(comps[0], "auto") {
                     style.quotes = vec![("\u{201C}".into(), "\u{201D}".into()), ("\u{2018}".into(), "\u{2019}".into())];
+                    if style.rare.is_some() {
+                        style.rare_mut().quotes = 0;
+                    }
+                    return true;
+                }
+                if values::is_ident(comps[0], "match-parent") {
+                    style.rare_mut().quotes = 2;
                     return true;
                 }
             }
@@ -146,6 +154,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 .collect();
             if strs.len() == comps.len() && strs.len() % 2 == 0 {
                 style.quotes = strs.chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect();
+                style.rare_mut().quotes = 3;
             }
         }
         _ => return false,

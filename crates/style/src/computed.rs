@@ -1279,6 +1279,56 @@ impl Default for BackgroundLayer {
     }
 }
 
+// ------------------------------------------------------- rare properties
+
+/// Rarely used properties, kept out of [`ComputedStyle`] itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RareProps {
+    /// `caret-color` (inherited; `None` = `auto`).
+    pub caret_color: Option<Color>,
+    /// `will-change` as written (not inherited; `None` = `auto`).
+    pub will_change: Option<std::rc::Rc<str>>,
+    /// `quotes` (inherited): 0 `auto`, 1 `none`, 2 `match-parent`, 3 the
+    /// strings in `ComputedStyle::quotes`.
+    pub quotes: u8,
+    /// `font-synthesis-weight` / `-position` are `auto` (inherited).
+    pub font_synthesis_weight: bool,
+    pub font_synthesis_position: bool,
+}
+
+impl Default for RareProps {
+    fn default() -> Self {
+        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true }
+    }
+}
+
+impl RareProps {
+    /// The inherited part of `rare` (`None` when all initial).
+    pub fn inherited(rare: Option<&std::rc::Rc<RareProps>>) -> Option<std::rc::Rc<RareProps>> {
+        let r = rare?;
+        if r.will_change.is_none() {
+            return Some(r.clone());
+        }
+        let own = RareProps { will_change: None, ..(**r).clone() };
+        (own != RareProps::default()).then(|| std::rc::Rc::new(own))
+    }
+}
+
+impl ComputedStyle {
+    /// The rare properties, all initial when unset.
+    pub fn rare(&self) -> std::borrow::Cow<'_, RareProps> {
+        match &self.rare {
+            Some(r) => std::borrow::Cow::Borrowed(r),
+            None => std::borrow::Cow::Owned(RareProps::default()),
+        }
+    }
+
+    /// Change the rare properties (copied when shared).
+    pub fn rare_mut(&mut self) -> &mut RareProps {
+        std::rc::Rc::make_mut(self.rare.get_or_insert_with(Default::default))
+    }
+}
+
 // ------------------------------------------------------- shadows / transforms
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2295,6 +2345,8 @@ pub struct ComputedStyle {
     pub counter_reset: Vec<(String, i32)>,
     pub counter_increment: Vec<(String, i32)>,
     pub quotes: Vec<(String, String)>,
+    /// Rarely used properties (`None`: all initial), shared between styles.
+    pub rare: Option<std::rc::Rc<RareProps>>,
 
     // ---- interaction / misc
     pub pointer_events: PointerEvents,
@@ -2578,6 +2630,7 @@ impl ComputedStyle {
             counter_reset: Vec::new(),
             counter_increment: Vec::new(),
             quotes: Vec::new(),
+            rare: None,
             pointer_events: PointerEvents::Auto,
             user_select: UserSelect::Auto,
             resize: Resize::None,
@@ -2689,6 +2742,7 @@ impl ComputedStyle {
             accent_color: parent.accent_color,
             color_scheme_dark: parent.color_scheme_dark,
             quotes: parent.quotes.clone(),
+            rare: RareProps::inherited(parent.rare.as_ref()),
             pointer_events: parent.pointer_events,
             user_select: parent.user_select,
             border_collapse: parent.border_collapse,
@@ -2789,6 +2843,7 @@ impl ComputedStyle {
             && self.accent_color == o.accent_color
             && self.color_scheme_dark == o.color_scheme_dark
             && self.quotes == o.quotes
+            && RareProps::inherited(self.rare.as_ref()) == RareProps::inherited(o.rare.as_ref())
             && self.pointer_events == o.pointer_events
             && self.user_select == o.user_select
             && self.border_collapse == o.border_collapse

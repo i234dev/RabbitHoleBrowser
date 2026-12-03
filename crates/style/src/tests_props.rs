@@ -347,6 +347,21 @@ fn hover_state_matching() {
 }
 
 #[test]
+fn rare_properties_inherit_except_will_change() {
+    let (doc, t) = styled(
+        "<div><p>x</p></div><span>y</span>",
+        "div { caret-color: red; will-change: Transform, top; quotes: none; font-synthesis: style } span { font-synthesis-position: none }",
+    );
+    let (div, p, span) = (style_of(&doc, &t, "div"), style_of(&doc, &t, "p"), style_of(&doc, &t, "span"));
+    assert_eq!(div.rare().will_change.as_deref(), Some("Transform, top"));
+    assert_eq!(p.rare().will_change, None);
+    assert_eq!(p.rare().caret_color, Some(Color::rgb(255, 0, 0)));
+    assert_eq!((p.rare().quotes, p.rare().font_synthesis_weight, p.rare().font_synthesis_position), (1, false, false));
+    assert!(!span.rare().font_synthesis_position && span.rare().font_synthesis_weight);
+    assert!(style_of(&doc, &t, "body").rare.is_none(), "untouched styles keep no rare group");
+}
+
+#[test]
 fn font_stretch_property_and_shorthand() {
     let (doc, t) = styled(
         "<p>x</p><span>y</span><b>z</b><i>w</i>",
