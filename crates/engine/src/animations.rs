@@ -142,6 +142,7 @@ enum Prop {
     RowGap,
     FlexBasis,
     BackgroundPosition,
+    AccentColor,
     /// A property that only animates discretely (one of [`DISCRETE`]):
     /// its value is copied from the computed style of a keyframe.
     Discrete(&'static str),
@@ -315,6 +316,7 @@ const ALL: &[Prop] = &[
     Prop::RowGap,
     Prop::FlexBasis,
     Prop::BackgroundPosition,
+    Prop::AccentColor,
 ];
 
 impl Prop {
@@ -431,6 +433,7 @@ impl Prop {
             Prop::RowGap => "row-gap",
             Prop::FlexBasis => "flex-basis",
             Prop::BackgroundPosition => "background-position",
+            Prop::AccentColor => "accent-color",
             Prop::Discrete(name) => name,
         }
     }
@@ -584,6 +587,8 @@ enum Val {
     Basis(Length, bool),
     /// A list of positions (`background-position`).
     Positions(Vec<(Length, Length)>),
+    /// A color or `auto` (`None`, discrete).
+    OptColor(Option<Color>),
 }
 
 /// Combine two lists repeated to their least common length (CSS Values 4
@@ -737,6 +742,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FontVariationSettings => Val::Axes(axes_of(&s.font_variation_settings)),
         RowGap => Val::Tolerance((!s.row_gap_normal).then_some(s.row_gap)),
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
+        AccentColor => Val::OptColor(s.accent_color),
         BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
             vec![(Length::Percent(0.0), Length::Percent(0.0))]
         } else {
@@ -832,6 +838,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 other => other,
             };
         }
+        (AccentColor, Val::OptColor(c)) => s.accent_color = *c,
         (BackgroundPosition, Val::Positions(list)) if !list.is_empty() => {
             if s.background_layers.is_empty() {
                 s.background_layers.push(rabbithole_style::BackgroundLayer::default());
@@ -2098,6 +2105,11 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, t).map(|l| Val::Basis(l, false)).unwrap_or_else(discrete),
         (Val::Positions(x), Val::Positions(y)) => zip_lists(x, y, |p, q| lerp_pair(p, q, t)).map(Val::Positions).unwrap_or_else(discrete),
+        (Val::OptColor(Some(x)), Val::OptColor(Some(y))) => match interpolate_colors(&Val::C(*x), &Val::C(*y), t) {
+            Val::C(c) => Val::OptColor(Some(c)),
+            Val::Cw(c) => Val::OptColor(Some(c.to_gfx())),
+            _ => discrete(),
+        },
         (Val::Adjust(Some((m, Some(x)))), Val::Adjust(Some((n, Some(y))))) if m == n => Val::Adjust(Some((*m, Some(lerp(*x, *y, t))))),
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
         (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
@@ -3368,6 +3380,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),
         (Val::Positions(x), Val::Positions(y)) => zip_lists(x, y, |p, q| lerp_pair(p, q, 0.5)).is_some(),
+        (Val::OptColor(Some(_)), Val::OptColor(Some(_))) => true,
         (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, _| p).is_some(),
         (Val::Origin(x, _), Val::Origin(y, _)) => lerp_pair(x, y, 0.5).is_some(),

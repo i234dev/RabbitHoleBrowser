@@ -81,6 +81,20 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "hyphens" => ["none", "manual", "auto"].get(usize::from(s.hyphens)).copied().unwrap_or("manual").into(),
         "text-justify" => ["auto", "none", "inter-word", "inter-character"].get(usize::from(s.text_justify)).copied().unwrap_or("auto").into(),
         "text-align-last" => s.text_align_last.map_or("auto", text_align).into(),
+        "accent-color" => s.accent_color.map_or_else(|| "auto".into(), color_css),
+        "overflow-clip-margin" => {
+            let (area, offset) = s.overflow_clip_margin;
+            let name = match area {
+                rabbithole_style::BoxArea::BorderBox => "border-box",
+                rabbithole_style::BoxArea::ContentBox => "content-box",
+                rabbithole_style::BoxArea::PaddingBox => "",
+            };
+            match (name, offset == 0.0) {
+                ("", _) => super::px(offset),
+                (n, true) => n.into(),
+                (n, false) => format!("{n} {}", super::px(offset)),
+            }
+        }
         "image-orientation" => if s.image_orientation_none { "none" } else { "from-image" }.into(),
         "flex-flow" => {
             let wrap = computed(s, "flex-wrap").unwrap_or_default();
