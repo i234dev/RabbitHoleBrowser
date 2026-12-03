@@ -123,7 +123,6 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:platform.js", include_str!("js/platform.js")),
     ("rabbithole:editing.js", include_str!("js/editing.js")),
     ("rabbithole:crypto.js", include_str!("js/crypto.js")),
-    ("rabbithole:canvas.js", include_str!("js/canvas.js")),
     ("rabbithole:lazy.js", include_str!("js/lazy.js")),
     ("rabbithole:navigation.js", include_str!("js/navigation.js")),
     ("rabbithole:animations.js", include_str!("js/animations.js")),
