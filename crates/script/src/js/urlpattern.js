@@ -257,7 +257,7 @@
     } catch (e) {
       throw typeError('Invalid regular expression in pattern');
     }
-    return { pattern: generatePatternString(parts, options), regexp, names, hasRegExpGroups: parts.some((p) => p.type === 'regexp') };
+    return { pattern: generatePatternString(parts, options), regexp, names, hasRegExpGroups: parts.some((p) => p.type === 'regexp'), parts, encode, options };
   }
 
   const DEFAULT_OPTIONS = { delimiter: '', prefix: '', ignoreCase: false };
@@ -316,8 +316,11 @@
   function canonicalizeOpaquePathname(value) {
     if (value === '') return value;
     let url;
-    try { url = new URLC('data:' + value); } catch (e) { throw typeError('Invalid pathname'); }
-    return url.pathname;
+    // Sentinels keep the parser from stripping leading and trailing spaces
+    // (the URL Standard runs the opaque path state with a state override).
+    const wrap = !/[?#]/.test(value);
+    try { url = new URLC(wrap ? 'data:x' + value + 'x' : 'data:' + value); } catch (e) { throw typeError('Invalid pathname'); }
+    return wrap ? url.pathname.slice(1, -1) : url.pathname;
   }
   function canonicalizeSearch(value) {
     if (value === '') return value;
@@ -602,6 +605,57 @@
       const c = components(this);
       return COMPONENTS.some((k) => c[k].hasRegExpGroups);
     }
+
+    // Tentative (Chromium): the URL a component's pattern produces with
+    // the given group values. Only fixed text and unmodified named segment
+    // wildcards can be generated.
+    generate(component, groups) {
+      const c = components(this)[componentName(component)];
+      if (groups === null || (typeof groups !== 'object' && typeof groups !== 'function')) throw typeError('Invalid groups');
+      const values = Object.create(null);
+      for (const key of Reflect.ownKeys(groups)) {
+        if (typeof key !== 'string') continue;
+        const desc = Reflect.getOwnPropertyDescriptor(groups, key);
+        if (desc && desc.enumerable) values[toUSV(key)] = toUSV(groups[key]);
+      }
+      const segment = new RegExpC('^(?:' + segmentWildcard(c.options) + ')$', 'v');
+      let result = '';
+      for (const part of c.parts) {
+        if (part.modifier !== 'none') throw typeError('Cannot generate a part with a modifier');
+        if (part.type === 'fixed-text') { result += part.value; continue; }
+        if (part.type !== 'segment-wildcard' || /^[0-9]/.test(part.name)) throw typeError('Cannot generate a wildcard or regular expression part');
+        if (!(part.name in values)) throw typeError('Missing group ' + part.name);
+        const value = c.encode(values[part.name]);
+        if (!segment.test(value)) throw typeError('Group ' + part.name + ' does not match its segment');
+        result += part.prefix + value + part.suffix;
+      }
+      return result;
+    }
+
+    // Tentative (Chromium): order two patterns' component by specificity.
+    static compareComponent(component, left, right) {
+      const name = componentName(component);
+      const a = components(left)[name].parts, b = components(right)[name].parts;
+      const n = Math.max(a.length, b.length);
+      for (let i = 0; i < n; i++) {
+        const r = comparePart(a[i] || EMPTY_PART, b[i] || EMPTY_PART);
+        if (r) return r;
+      }
+      return 0;
+    }
+  }
+  const EMPTY_PART = { type: 'fixed-text', value: '', modifier: 'none', prefix: '', suffix: '' };
+  const TYPE_ORDER = { 'full-wildcard': 0, 'regexp': 1, 'segment-wildcard': 2, 'fixed-text': 3 };
+  const MODIFIER_ORDER = { 'zero-or-more': 0, 'optional': 1, 'one-or-more': 2, 'none': 3 };
+  const compareStrings = (x, y) => x < y ? -1 : x > y ? 1 : 0;
+  function comparePart(x, y) {
+    return Math.sign(TYPE_ORDER[x.type] - TYPE_ORDER[y.type]) || Math.sign(MODIFIER_ORDER[x.modifier] - MODIFIER_ORDER[y.modifier])
+      || compareStrings(x.prefix, y.prefix) || compareStrings(x.value, y.value) || compareStrings(x.suffix, y.suffix);
+  }
+  function componentName(value) {
+    const name = String(value);
+    if (!COMPONENTS.includes(name)) throw typeError("The provided value '" + name + "' is not a valid enum value of type URLPatternComponent.");
+    return name;
   }
   function components(pattern) {
     const c = pattern !== null && typeof pattern === 'object' ? pattern[P] : undefined;
@@ -617,6 +671,8 @@
   defineProperty(URLPattern.prototype, 'hasRegExpGroups', { enumerable: true });
   defineProperty(URLPattern.prototype, 'test', { enumerable: true });
   defineProperty(URLPattern.prototype, 'exec', { enumerable: true });
+  defineProperty(URLPattern.prototype, 'generate', { enumerable: true });
+  defineProperty(URLPattern, 'compareComponent', { enumerable: true });
   defineProperty(URLPattern.prototype, Symbol.toStringTag, { value: 'URLPattern', configurable: true });
 
   function match(pattern, input, baseURL, hasBase) {
