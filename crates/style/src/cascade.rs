@@ -2897,7 +2897,7 @@ fn is_inherited(name: &str) -> bool {
             | "text-emphasis-color" | "text-emphasis-position" | "ruby-position" | "line-break" | "text-wrap-style" | "text-autospace"
             | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
             | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
-            | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing" | "font-width"
+            | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing"
             | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
 }

@@ -341,6 +341,7 @@ fn lerp_svg(a: &SvgVal, b: &SvgVal, t: f32) -> Option<SvgVal> {
         }
         _ => return None,
     })
+}
 
 /// Discretely animated properties without a dedicated [`Prop`]. They take
 /// part in transitions only with `transition-behavior: allow-discrete`.
