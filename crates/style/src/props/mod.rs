@@ -9,6 +9,7 @@ pub mod clip_path;
 pub mod content;
 pub mod effects;
 pub mod flex;
+pub mod gaps;
 pub mod grid;
 pub mod grid_css;
 pub mod misc;
@@ -58,6 +59,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         || text::apply(name, comps, value, style, parent, ctx)
         || content::apply(name, comps, style, ctx)
         || misc::apply(name, comps, style, ctx)
+        || (name.contains("rule") && gaps::handles(name, comps) && gaps::apply(name, comps, style, ctx))
         // (Last: other properties do not pay for its name match.)
         || multicol::apply(name, comps, style, ctx)
 }

@@ -2910,6 +2910,9 @@ pub fn copy_computed_property(prop: &str, from: &ComputedStyle, to: &mut Compute
 }
 
 fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
+    if matches!(prop.as_bytes().first(), Some(b'c' | b'r' | b'-')) && prop.contains("rule") && props::gaps::copy(prop.strip_prefix("-webkit-").or_else(|| prop.strip_prefix("-moz-")).unwrap_or(prop), from, to) {
+        return;
+    }
     match prop {
         "display" => {
             to.display = from.display;
@@ -5135,6 +5138,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         // (Kept as tokens for the SVG renderer too: validate here.)
         let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(props::clip_path::parse_clip_path(&values::components(value), &ctx).is_some());
+    }
+    if props::gaps::property(name).is_some() {
+        return Some(props::gaps::valid(name, &values::components(value)));
     }
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));

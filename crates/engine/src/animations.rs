@@ -164,6 +164,11 @@ enum Prop {
     BackgroundPosition,
     AccentColor,
     CaretColor,
+    RowRuleWidth,
+    RowRuleColor,
+    /// A `*-rule-inset-*` longhand: row (else column), and 0 cap-start,
+    /// 1 cap-end, 2 junction-start, 3 junction-end.
+    RuleInset(bool, u8),
     /// A property that only animates discretely (one of [`DISCRETE`]):
     /// its value is copied from the computed style of a keyframe.
     Discrete(&'static str),
@@ -356,7 +361,8 @@ const DISCRETE: &[&str] = &[
     "font-language-override", "counter-reset", "counter-increment", "image-orientation", "quotes",
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
     "text-underline-position", "text-emphasis-position", "hyphenate-character", "text-decoration-skip-ink", "line-break",
-    "text-wrap-style",
+    "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
+    "row-rule-visibility-items", "rule-overlap",
 ];
 
 /// The properties a declaration of `name` animates.
@@ -470,6 +476,16 @@ const ALL: &[Prop] = &[
     Prop::ColumnWidth,
     Prop::ColumnRuleWidth,
     Prop::ColumnRuleColor,
+    Prop::RowRuleWidth,
+    Prop::RowRuleColor,
+    Prop::RuleInset(false, 0),
+    Prop::RuleInset(false, 1),
+    Prop::RuleInset(false, 2),
+    Prop::RuleInset(false, 3),
+    Prop::RuleInset(true, 0),
+    Prop::RuleInset(true, 1),
+    Prop::RuleInset(true, 2),
+    Prop::RuleInset(true, 3),
     Prop::ColumnRuleStyle,
     Prop::ColumnFill,
     Prop::BorderSpacing,
@@ -675,6 +691,13 @@ impl Prop {
             Prop::BackgroundPosition => "background-position",
             Prop::AccentColor => "accent-color",
             Prop::CaretColor => "caret-color",
+            Prop::RowRuleWidth => "row-rule-width",
+            Prop::RowRuleColor => "row-rule-color",
+            Prop::RuleInset(row, i) => {
+                const NAMES: [&str; 8] = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end",
+                    "row-rule-inset-cap-start", "row-rule-inset-cap-end", "row-rule-inset-junction-start", "row-rule-inset-junction-end"];
+                NAMES[row as usize * 4 + (i as usize & 3)]
+            }
             Prop::Discrete(name) => name,
         }
     }
@@ -738,6 +761,9 @@ impl Prop {
             "page-break-after" => self == BreakAfter,
             "page-break-inside" => self == BreakInside,
             "column-rule" => matches!(self, ColumnRuleWidth | ColumnRuleColor | ColumnRuleStyle),
+            n if n.contains("rule") && matches!(self, ColumnRuleWidth | ColumnRuleColor | ColumnRuleStyle | RowRuleWidth | RowRuleColor | RuleInset(..)) => {
+                rabbithole_style::props::gaps::longhands(n).is_some_and(|l| l.contains(&self.name()))
+            }
             // Flow-relative properties, as in horizontal-tb, ltr text.
             "inline-size" => self == Width,
             "block-size" => self == Height,
@@ -844,6 +870,90 @@ enum Val {
     Basis(Length, bool),
     /// A color or `auto` (`None`, discrete).
     OptColor(Option<Color>),
+    /// A gap decoration width list (CSS Gaps 1).
+    GapW(Vec<rabbithole_style::GapEntry<f32>>),
+    /// A gap decoration color list.
+    GapC(Vec<rabbithole_style::GapEntry<Color>>),
+    /// A `*-rule-inset-*` value.
+    Inset(rabbithole_style::GapInset),
+}
+
+/// A color list with currentcolor resolved.
+fn gap_colors(s: &ComputedStyle, list: &[rabbithole_style::GapEntry<Option<Color>>]) -> Vec<rabbithole_style::GapEntry<Color>> {
+    rabbithole_style::props::gaps::map_list(list, |c| c.unwrap_or(s.color))
+}
+
+/// Expand the integer repeats of gap list entries.
+fn expand_gap_entries<T: Clone>(list: &[rabbithole_style::GapEntry<T>]) -> Option<Vec<T>> {
+    use rabbithole_style::GapEntry;
+    let mut out = Vec::new();
+    for e in list {
+        match e {
+            GapEntry::One(v) => out.push(v.clone()),
+            GapEntry::Repeat(Some(n), v) => {
+                if out.len() + *n as usize * v.len() > 1000 {
+                    return None;
+                }
+                for _ in 0..*n {
+                    out.extend(v.iter().cloned());
+                }
+            }
+            GapEntry::Repeat(None, _) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Combine two gap lists value by value (CSS Gaps 1 §4.3): integer
+/// repeats expand; with an auto repeat in both, the values before it and
+/// after it must pair up, and the auto repeats combine to their least
+/// common length.
+fn combine_gap_lists<T: Clone>(a: &[rabbithole_style::GapEntry<T>], b: &[rabbithole_style::GapEntry<T>], f: impl Fn(&T, &T) -> Option<T>) -> Option<Vec<rabbithole_style::GapEntry<T>>> {
+    use rabbithole_style::GapEntry;
+    let auto = |l: &[GapEntry<T>]| l.iter().position(|e| matches!(e, GapEntry::Repeat(None, _)));
+    match (auto(a), auto(b)) {
+        (None, None) => Some(zip_lists(&expand_gap_entries(a)?, &expand_gap_entries(b)?, f)?.into_iter().map(GapEntry::One).collect()),
+        (Some(i), Some(j)) => {
+            let (la, lb) = (expand_gap_entries(&a[..i])?, expand_gap_entries(&b[..j])?);
+            let (ta, tb) = (expand_gap_entries(&a[i + 1..])?, expand_gap_entries(&b[j + 1..])?);
+            if la.len() != lb.len() || ta.len() != tb.len() {
+                return None;
+            }
+            let (GapEntry::Repeat(None, ra), GapEntry::Repeat(None, rb)) = (&a[i], &b[j]) else { return None };
+            let mut out: Vec<GapEntry<T>> = la.iter().zip(&lb).map(|(x, y)| f(x, y).map(GapEntry::One)).collect::<Option<_>>()?;
+            out.push(GapEntry::Repeat(None, zip_lists(ra, rb, &f)?));
+            for (x, y) in ta.iter().zip(&tb) {
+                out.push(GapEntry::One(f(x, y)?));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// A gap width list of a value.
+fn gap_widths(v: &Val) -> Option<std::borrow::Cow<'_, [rabbithole_style::GapEntry<f32>]>> {
+    match v {
+        Val::GapW(l) => Some(std::borrow::Cow::Borrowed(l)),
+        Val::F(w) => Some(std::borrow::Cow::Owned(vec![rabbithole_style::GapEntry::One(*w)])),
+        _ => None,
+    }
+}
+
+/// A gap color list of a value.
+fn gap_color_list(v: &Val) -> Option<std::borrow::Cow<'_, [rabbithole_style::GapEntry<Color>]>> {
+    match v {
+        Val::GapC(l) => Some(std::borrow::Cow::Borrowed(l)),
+        Val::C(c) => Some(std::borrow::Cow::Owned(vec![rabbithole_style::GapEntry::One(*c)])),
+        Val::Cw(c) => Some(std::borrow::Cow::Owned(vec![rabbithole_style::GapEntry::One(c.to_gfx())])),
+        _ => None,
+    }
+}
+
+/// Gap widths snap down to whole pixels and are never negative.
+fn snap_gap_width(v: f32) -> f32 {
+    let v = v.max(0.0);
+    if v > 0.0 && v < 1.0 { 1.0 } else { (v + 0.001).floor() }
 }
 
 /// Combine two lists repeated to their least common length (CSS Values 4
@@ -951,8 +1061,21 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FitTolerance => Val::Tolerance(s.fit_tolerance),
         ColumnCount => Val::Count(s.column_count),
         ColumnWidth => Val::OptPx(s.column_width),
+        ColumnRuleWidth if s.column_rule_list & 1 != 0 => Val::GapW(rabbithole_style::props::gaps::column_lists(s).0),
         ColumnRuleWidth => Val::F(s.column_rule_width),
+        ColumnRuleColor if s.column_rule_list & 4 != 0 => Val::GapC(gap_colors(s, &rabbithole_style::props::gaps::column_lists(s).2)),
         ColumnRuleColor => Val::C(s.column_rule_color.unwrap_or(s.color)),
+        RowRuleWidth => match rabbithole_style::props::gaps::row_width(s) {
+            None => Val::F(3.0),
+            Some([rabbithole_style::GapEntry::One(w)]) => Val::F(*w),
+            Some(list) => Val::GapW(list.to_vec()),
+        },
+        RowRuleColor => match rabbithole_style::props::gaps::row_color(s) {
+            None => Val::C(s.color),
+            Some([rabbithole_style::GapEntry::One(c)]) => Val::C(c.unwrap_or(s.color)),
+            Some(list) => Val::GapC(gap_colors(s, list)),
+        },
+        RuleInset(row, i) => Val::Inset(rabbithole_style::props::gaps::inset_of(s, !row, i as usize)),
         ColumnRuleStyle => Val::Keyword(s.column_rule_style_kw),
         ColumnFill => Val::Keyword(s.column_fill_auto as u8),
         // (Horizontal and vertical spacing interpolate as a pair.)
@@ -1076,7 +1199,22 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.column_width = w.map(|w| w.max(0.0));
             s.multicol = s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some();
         }
-        (ColumnRuleWidth, Val::F(w)) => s.column_rule_width = w.max(0.0),
+        (ColumnRuleWidth, Val::F(w)) => {
+            if s.column_rule_list & 1 != 0 {
+                rabbithole_style::props::gaps::set_width_list(s, true, vec![rabbithole_style::GapEntry::One(w.max(0.0))]);
+            }
+            s.column_rule_width = w.max(0.0)
+        }
+        (ColumnRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, true, l.clone()),
+        (RowRuleWidth, Val::F(w)) => rabbithole_style::props::gaps::set_width_list(s, false, vec![rabbithole_style::GapEntry::One(w.max(0.0))]),
+        (RowRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, false, l.clone()),
+        (ColumnRuleColor | RowRuleColor, Val::GapC(l)) => {
+            let list = rabbithole_style::props::gaps::map_list(l, |c| Some(*c));
+            rabbithole_style::props::gaps::set_color_list(s, p == ColumnRuleColor, list);
+        }
+        (RowRuleColor, Val::C(c)) => rabbithole_style::props::gaps::set_color_list(s, false, vec![rabbithole_style::GapEntry::One(Some(*c))]),
+        (RowRuleColor, Val::Cw(c)) => rabbithole_style::props::gaps::set_color_list(s, false, vec![rabbithole_style::GapEntry::One(Some(c.to_gfx()))]),
+        (RuleInset(row, i), Val::Inset(v)) => rabbithole_style::props::gaps::set_inset(s, !row, i as usize, *v),
         (ColumnRuleColor, Val::C(c)) => s.column_rule_color = Some(*c),
         (ColumnRuleColor, Val::Cw(c)) => s.column_rule_color = Some(c.to_gfx()),
         (ColumnRuleStyle, Val::Keyword(k)) => {
@@ -2450,6 +2588,21 @@ fn lerp_widths(a: &[BorderImageWidth; 4], b: &[BorderImageWidth; 4], t: f32) -> 
 fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
     let discrete = || if t < 0.5 { a.clone() } else { b.clone() };
     match (a, b) {
+        (Val::GapW(_), Val::GapW(_) | Val::F(_)) | (Val::F(_), Val::GapW(_)) => match (gap_widths(a), gap_widths(b)) {
+            (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| Some(snap_gap_width(lerp(*p, *q, t)))).map(Val::GapW).unwrap_or_else(discrete),
+            _ => discrete(),
+        },
+        (Val::GapC(_), Val::GapC(_) | Val::C(_) | Val::Cw(_)) | (Val::C(_) | Val::Cw(_), Val::GapC(_)) => match (gap_color_list(a), gap_color_list(b)) {
+            (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| match interpolate_colors(&Val::C(*p), &Val::C(*q), t) {
+                Val::C(c) => Some(c),
+                Val::Cw(c) => Some(c.to_gfx()),
+                _ => None,
+            }).map(Val::GapC).unwrap_or_else(discrete),
+            _ => discrete(),
+        },
+        (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => {
+            lerp_lp(x, y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
+        }
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(t).tracks(x, y).map(Val::Tracks).unwrap_or_else(discrete),
         // Finite tolerances interpolate as non-negative lengths.
         (Val::Tolerance(Some(x)), Val::Tolerance(Some(y))) if !matches!(x, Length::Px(v) if v.is_infinite()) && !matches!(y, Length::Px(v) if v.is_infinite()) => {
@@ -3663,6 +3816,20 @@ fn accumulate_values(under: &Val, v: &Val) -> Val {
 /// `under` composited with `v` (`add`).
 fn add_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
+        (Val::GapW(_), Val::GapW(_) | Val::F(_)) | (Val::F(_), Val::GapW(_)) => match (gap_widths(under), gap_widths(v)) {
+            (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| Some(p + q)).map(Val::GapW).unwrap_or_else(|| v.clone()),
+            _ => v.clone(),
+        },
+        (Val::GapC(_), Val::GapC(_) | Val::C(_) | Val::Cw(_)) | (Val::C(_) | Val::Cw(_), Val::GapC(_)) => match (gap_color_list(under), gap_color_list(v)) {
+            (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| match add_values(&Val::C(*p), &Val::C(*q)) {
+                Val::C(c) => Some(c),
+                _ => None,
+            }).map(Val::GapC).unwrap_or_else(|| v.clone()),
+            _ => v.clone(),
+        },
+        (Val::Inset(rabbithole_style::GapInset::Len(a)), Val::Inset(rabbithole_style::GapInset::Len(b))) => {
+            add_lp(*a, *b).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(|| v.clone())
+        }
         (Val::Tracks(a), Val::Tracks(b)) => GridOperation::Add.tracks(a, b).map(Val::Tracks).unwrap_or_else(|| v.clone()),
         (Val::F(a), Val::F(b)) => Val::F(a + b),
         (Val::Count(Some(a)), Val::Count(Some(b))) => Val::Count(Some(a + b)),
@@ -3820,6 +3987,13 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         // `collapse` are discrete.)
         (Val::V(x, _), Val::V(y, _)) => *x == rabbithole_style::Visibility::Visible || *y == rabbithole_style::Visibility::Visible,
         (Val::F(_), Val::F(_)) | (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) => true,
+        (Val::GapW(_), Val::GapW(_) | Val::F(_)) | (Val::F(_), Val::GapW(_)) => {
+            matches!((gap_widths(a), gap_widths(b)), (Some(x), Some(y)) if combine_gap_lists(&x, &y, |p, _| Some(*p)).is_some())
+        }
+        (Val::GapC(_), Val::GapC(_) | Val::C(_) | Val::Cw(_)) | (Val::C(_) | Val::Cw(_), Val::GapC(_)) => {
+            matches!((gap_color_list(a), gap_color_list(b)), (Some(x), Some(y)) if combine_gap_lists(&x, &y, |p, _| Some(*p)).is_some())
+        }
+        (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => lerp_lp(x, y, 0.5).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,

@@ -1537,3 +1537,20 @@ fn image_values_keep_resolution_fallbacks_and_cross_fades() {
     let s = one("width: calc(1px / 0)");
     assert_eq!(s.width, Length::Px(1e9));
 }
+
+#[test]
+fn gap_decorations() {
+    use crate::props::gaps;
+    let s = one("row-rule: 4px dotted red, repeat(auto, 2px solid blue); column-rule-width: 1px, 3px; rule-break: none; column-rule-inset: 5px / overlap-join");
+    let g = s.rare().gaps.clone().expect("gap rules");
+    assert_eq!(g.row.width, vec![GapEntry::One(4.0), GapEntry::Repeat(None, vec![2.0])]);
+    assert_eq!(gaps::column_lists(&s).0, vec![GapEntry::One(1.0), GapEntry::One(3.0)]);
+    assert_eq!((g.column.brk, g.row.brk), (0, 0));
+    assert_eq!(g.column.inset[1], GapInset::Len(Length::Px(5.0)));
+    assert_eq!(g.column.inset[3], GapInset::OverlapJoin);
+    // A leading value, then the auto repeat for the remaining gaps.
+    assert_eq!(gaps::value_for_gap(&g.row.width, 0, 4), Some(4.0));
+    assert_eq!(gaps::value_for_gap(&g.row.width, 3, 4), Some(2.0));
+    assert!(!gaps::valid("rule-width", &crate::values::components(&rabbithole_css::Tokenizer::tokenize("repeat(auto, 1px), repeat(auto, 2px)"))));
+    assert!(one("rule: medium").rare().gaps.is_none(), "initial rules keep no group");
+}

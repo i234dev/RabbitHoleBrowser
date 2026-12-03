@@ -457,7 +457,7 @@ pub struct LayoutBox {
     /// (`rect` is then their union; see `multicol.rs`).
     pub(crate) col_pieces: Option<Box<crate::multicol::ColPieces>>,
     /// A multi-column container's column rules (line boxes).
-    pub(crate) col_rules: Option<Box<Vec<Rect>>>,
+    pub(crate) col_rules: Option<Box<Vec<crate::gap_rules::RulePaint>>>,
     /// A multi-column container broken by an enclosing one: its rows of
     /// columns, one per fragment of the enclosing flow.
     pub(crate) col_rows: Option<Box<crate::multicol::ColRows>>,

@@ -206,6 +206,22 @@ impl Canvas {
                 }
                 p
             };
+            if style0 == 2 && !uniform {
+                // Dotted sides, each on its own: whole dots at both ends,
+                // evenly spaced (so a side looks the same in either
+                // direction).
+                for seg in path.chunks(2) {
+                    let (PathSeg::MoveTo(a), PathSeg::LineTo(b)) = (&seg[0], &seg[1]) else { continue };
+                    let (a, b) = (*a, *b);
+                    let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                    let n = ((len / (2.0 * w)).round() as usize).max(1);
+                    let pitch = if len > 0.0 { len / n as f32 } else { 2.0 * w };
+                    let style = StrokeStyle { width: w, cap: LineCap::Round, dashes: vec![0.01, (pitch - 0.01).max(0.01)], ..Default::default() };
+                    let end = PathSeg::LineTo(Point::new(b.x + (b.x - a.x) / len.max(1e-3) * 0.02, b.y + (b.y - a.y) / len.max(1e-3) * 0.02));
+                    self.stroke_path(&[PathSeg::MoveTo(a), end], &style, &Paint::Solid(colors[visible[0]]));
+                }
+                return;
+            }
             let style = if style0 == 1 {
                 StrokeStyle { width: w, dashes: vec![3.0 * w, 1.5 * w], ..Default::default() }
             } else {

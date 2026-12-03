@@ -490,6 +490,8 @@ impl<'a> Layouter<'a> {
         // §9.4 step 11 / §9.5 / §9.6: per-line item alignment and main-axis
         // distribution.
         let mut max_main_extent: f32 = 0.0;
+        let gap_rules = crate::gap_rules::has_rules(&style);
+        let mut line_cross: Vec<(f32, f32)> = Vec::new();
         for (li, r) in lines.iter().enumerate() {
             let line = &ids[r.clone()];
             let lc = line_metrics[li][0];
@@ -547,6 +549,9 @@ impl<'a> Layouter<'a> {
 
             // Cross axis.
             let line_start = if style.flex_wrap == FlexWrap::WrapReverse { cross_offset - lc } else { cross_offset };
+            if gap_rules {
+                line_cross.push((line_start, lc));
+            }
             for &i in line {
                 let it = &mut items[i];
                 let cross_axis = other(axis);
@@ -635,6 +640,26 @@ impl<'a> Layouter<'a> {
             };
             child.translate(x - child.rect.x, y - child.rect.y);
             child.margin = it.margin;
+        }
+
+        // Gap decorations (CSS Gaps 1), only for containers with rules.
+        if gap_rules {
+            let flip = flip_cross;
+            let lines_out: Vec<crate::gap_rules::FlexLine> = lines.iter().zip(&line_cross).map(|(r, &(start, size))| {
+                // (In flex order, from the main start; a reversed main axis
+                // places them right to left.)
+                let ranges: Vec<(f32, f32)> = ids[r.clone()].iter().map(|&i| {
+                    let (p, o) = (items[i].main_pos, items[i].outer_main(axis));
+                    if reverse_main { (p + o, p) } else { (p, p + o) }
+                }).collect();
+                let cross = if flip { (container_cross - start - size, size) } else { (start, size) };
+                crate::gap_rules::FlexLine { cross, items: ranges }
+            }).collect();
+            let main_size = avail_main.unwrap_or(max_main_extent);
+            let rules = crate::gap_rules::flex(&style, axis == Axis::Row, &lines_out, main_size, (content_x, content_y));
+            b.col_rules = (!rules.is_empty()).then(|| Box::new(rules));
+        } else if b.col_rules.is_some() {
+            b.col_rules = None;
         }
 
         // §8.5 the container's first / last baselines: those of the items

@@ -11,6 +11,7 @@ use rabbithole_style::{ComputedStyle, Display, Length, Position};
 mod alignment;
 mod effects;
 mod fonts;
+mod gaps;
 mod grid;
 mod images;
 mod svg;
@@ -340,6 +341,11 @@ impl DeclList {
                 self.items.retain(|(n,_,_)| n != k);
                 self.items.push((k.into(),v,important));
             }
+        } else if let Some(longhands) = gaps::expand(&name,&value) {
+            for (k,v) in longhands {
+                self.items.retain(|(n,_,_)| n != k);
+                self.items.push((k.into(),v,important));
+            }
         } else {
             self.items.push((name,value,important));
         }
@@ -393,6 +399,15 @@ impl DeclList {
         combine_box(&texts).map(|v| (v,important))
     }
 
+    /// A gap decoration shorthand from its longhands, when they can form one.
+    fn gap_shorthand(&self, prop: &str) -> Option<(String,bool)> {
+        if !gaps::handles(prop) || rabbithole_style::props::gaps::is_longhand(prop) { return None; }
+        let longhands = rabbithole_style::props::gaps::longhands(prop)?;
+        let important = self.direct(longhands[0])?.1;
+        if longhands.iter().any(|l| self.direct(l).is_none_or(|(_,imp)| imp != important)) { return None; }
+        gaps::shorthand(prop, &|l| self.direct(l).map(|(v,_)| v.to_string())).map(|v| (v,important))
+    }
+
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
@@ -413,6 +428,9 @@ impl DeclList {
             return shorthand;
         }
         if let Some(shorthand) = self.border_shorthand(prop) {
+            return shorthand;
+        }
+        if let Some(shorthand) = self.gap_shorthand(prop) {
             return shorthand;
         }
         if let Some([a,b]) = paired_longhands(prop) {
@@ -449,6 +467,23 @@ impl DeclList {
                     if !border_sides(shorthand).is_some_and(|v| v.iter().any(|s| s.contains(&property))) { continue; }
                     if let Some((v,_)) = self.border_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                         for side in border_sides(shorthand).unwrap_or_default() { done.extend(side.iter().copied()); }
+                        if !out.is_empty() { out.push(' '); }
+                        out.push_str(shorthand);
+                        out.push_str(": "); out.push_str(&v);
+                        if *important { out.push_str(" !important"); }
+                        out.push(';');
+                        emitted = true;
+                        break;
+                    }
+                }
+                if emitted { continue; }
+            }
+            if gaps::handles(property) && (property.ends_with("-width") || property.ends_with("-style") || property.ends_with("-color")) {
+                let axis = if property.starts_with("row-") { "row-rule" } else { "column-rule" };
+                let mut emitted = false;
+                for shorthand in ["rule", axis] {
+                    if let Some((v,_)) = self.gap_shorthand(shorthand).filter(|(_,imp)| imp == important) {
+                        done.extend(rabbithole_style::props::gaps::longhands(shorthand).unwrap_or_default());
                         if !out.is_empty() { out.push(' '); }
                         out.push_str(shorthand);
                         out.push_str(": "); out.push_str(&v);
@@ -502,7 +537,8 @@ impl DeclList {
         let grid = rabbithole_style::props::grid_css::longhands(prop);
         let sides = box_longhands(prop);
         let border = border_sides(prop);
-        self.items.retain(|(k,_,_)| k != prop && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
+        let gap = if gaps::handles(prop) { rabbithole_style::props::gaps::longhands(prop) } else { None };
+        self.items.retain(|(k,_,_)| k != prop && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
             && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str()))
             && !border.as_ref().is_some_and(|b| b.iter().any(|s| s.contains(&k.as_str()))));
     }
@@ -611,10 +647,13 @@ fn logical_validation(name: &str) -> Option<(&'static str, usize)> {
 }
 
 fn checked_property(name: &str) -> bool {
-    logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+    gaps::handles(name) || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if gaps::handles(name) {
+        return gaps::specified(name, tokens);
+    }
     if rabbithole_css::value_uses_custom_function(tokens) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
     }
@@ -1627,6 +1666,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         let parts: Vec<Vec<String>> = sides.iter().map(|side| side.iter().map(|l| computed_from_style(s, l, r, cb)).collect()).collect();
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
+    if let Some(value) = gaps::computed(s, prop) { return value; }
     if let Some(value) = alignment::computed(s, prop) { return value; }
     if let Some(value) = keywords::computed(s, prop) { return value; }
     if let Some(value) = fonts::computed(s, prop, &|| computed_from_style(s, "font-family", r, cb)) { return value; }

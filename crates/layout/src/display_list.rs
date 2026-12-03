@@ -2245,7 +2245,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.list.push(DisplayItem::PopClip);
         }
         if let Some(rules) = &b.col_rules {
-            self.paint_column_rules(style, rules);
+            // (Gap decorations are clipped like the contents.)
+            let (cx, cy) = b.overflow_clip_axes();
+            let clip = (cx || cy).then(|| self.overflow_clip_rect(b));
+            if let Some(c) = clip {
+                self.list.push(DisplayItem::PushClip(c));
+            }
+            self.paint_column_rules(rules);
+            if clip.is_some() {
+                self.list.push(DisplayItem::PopClip);
+            }
         }
     }
 
@@ -2344,18 +2353,21 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     /// A multi-column container's column rules (Multicol 1 §4), over its
     /// background and border, under its contents.
-    fn paint_column_rules(&mut self, style: &rabbithole_style::ComputedStyle, rules: &[Rect]) {
-        let color = style.column_rule_color.unwrap_or(style.color);
-        let s = style.column_rule_style;
+    fn paint_column_rules(&mut self, rules: &[crate::gap_rules::RulePaint]) {
         for r in rules {
-            if !self.visible(r) {
+            if !self.visible(&r.rect) {
                 continue;
             }
             self.list.push(DisplayItem::Border {
-                rect: *r,
-                widths: [0.0, 0.0, 0.0, r.w],
-                colors: [color; 4],
-                styles: [s; 4],
+                rect: r.rect,
+                widths: match r.edge {
+                    0 => [r.rect.h, 0.0, 0.0, 0.0],
+                    1 => [0.0, r.rect.w, 0.0, 0.0],
+                    2 => [0.0, 0.0, r.rect.h, 0.0],
+                    _ => [0.0, 0.0, 0.0, r.rect.w],
+                },
+                colors: [r.color; 4],
+                styles: [r.style; 4],
                 radii: [(0.0, 0.0); 4],
             });
         }
