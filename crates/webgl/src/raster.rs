@@ -95,8 +95,24 @@ impl Context {
         // Framebuffer completeness is checked first, then the WebGL stencil rule.
         self.with_draw_framebuffer(|ctx| {
             ctx.validate_stencil_faces()?;
+            ctx.validate_output_types()?;
             ctx.draw_instances_current(mode, indices, instances)
         })
+    }
+    /// ES 3.0 §4.2.1: an output must have the base type of the draw buffer it writes.
+    fn validate_output_types(&self) -> Result<()> {
+        let Some(e) = self.programs.get(&self.current_program).and_then(|p| p.executable.as_ref()) else { return Ok(()) };
+        use framebuffer::BufferKind::*;
+        use glsl::types::Scalar;
+        for (kind, output) in self.draw_buffer_kinds().iter().zip(e.output_kinds) {
+            if let (Some(kind), Some(output)) = (kind, output) {
+                let ok = matches!((kind, output), (Normalized | Float, Scalar::Float) | (Int, Scalar::Int) | (Uint, Scalar::Uint));
+                if !ok {
+                    return Err(Error::InvalidOperation);
+                }
+            }
+        }
+        Ok(())
     }
     /// WebGL 1.0 §6.11: with a stencil buffer and the stencil test on, front and back
     /// must agree on the reference value (clamped) and on both masks within its bits.
@@ -479,15 +495,17 @@ impl Context {
                 let c = color_at as usize;
                 // Blend normalized source and destination before applying write masks.
                 // Buffer bytes stay raw RGBA; canvas premultiplication is separate.
-                let source = std::array::from_fn(|k| clamp(f32::from_bits(fmem[c + k])));
-                let destination = std::array::from_fn(|k| self.rgba[at * 4 + k] as f32 / 255.);
-                let mut color = self.blend.apply(source, destination);
-                if !self.alpha_channel {
-                    color[3] = 1.;
-                }
-                for k in 0..4 {
-                    if self.color_mask[k] {
-                        self.rgba[at * 4 + k] = byte(color[k]);
+                if !self.store_wide(0, at, [fmem[c], fmem[c + 1], fmem[c + 2], fmem[c + 3]]) {
+                    let source = std::array::from_fn(|k| clamp(f32::from_bits(fmem[c + k])));
+                    let destination = std::array::from_fn(|k| self.rgba[at * 4 + k] as f32 / 255.);
+                    let mut color = self.blend.apply(source, destination);
+                    if !self.alpha_channel {
+                        color[3] = 1.;
+                    }
+                    for k in 0..4 {
+                        if self.color_mask[k] {
+                            self.rgba[at * 4 + k] = byte(color[k]);
+                        }
                     }
                 }
                 self.write_extra_outputs(e, fmem, at);
@@ -501,10 +519,58 @@ impl Context {
     }
 }
 
+/// Keeps the low `bits` of an integer output, sign-extended for signed formats.
+fn truncate_int(v: u32, bits: u8, signed: bool) -> u32 {
+    if bits == 0 || bits >= 32 {
+        return v;
+    }
+    let mask = (1u32 << bits) - 1;
+    let x = v & mask;
+    if signed && x & (1 << (bits - 1)) != 0 { x | !mask } else { x }
+}
+
 impl Context {
+    /// Writes a fragment output to draw buffer `buffer` when its image is integer or
+    /// floating point; returns false for RGBA8 images.
+    fn store_wide(&mut self, buffer: usize, at: usize, cells: [u32; 4]) -> bool {
+        let Some(img) = self.wide_colors.get(buffer).and_then(|w| w.as_ref()) else { return false };
+        let (fmt, old) = (img.fmt, img.texels[at]);
+        let mut new = match fmt.kind {
+            format::Kind::Int | format::Kind::Uint => {
+                let signed = fmt.kind == format::Kind::Int;
+                std::array::from_fn(|c| truncate_int(cells[c], fmt.bits[c], signed))
+            }
+            _ if fmt.srgb => {
+                // Blend in linear space against the decoded destination, then encode.
+                let old = old.map(f32::from_bits);
+                let dest = [framebuffer::srgb_decode(old[0]), framebuffer::srgb_decode(old[1]), framebuffer::srgb_decode(old[2]), old[3]];
+                let color = self.blend.apply(cells.map(|c| clamp(f32::from_bits(c))), dest);
+                framebuffer::color_texel(color, &fmt)
+            }
+            _ => {
+                let color = self.blend.apply_unclamped(cells.map(f32::from_bits), old.map(f32::from_bits));
+                format::from_rgba(color.map(|v| v as f64), &fmt)
+            }
+        };
+        if matches!(fmt.kind, format::Kind::Int | format::Kind::Uint) {
+            format::mask_layout(&mut new, fmt.layout, 0, 1);
+        }
+        let mask = self.color_mask;
+        let img = self.wide_colors[buffer].as_mut().unwrap();
+        for c in 0..4 {
+            if mask[c] {
+                img.texels[at][c] = new[c];
+            }
+        }
+        true
+    }
     /// Writes fragment outputs 1–3 to their draw buffers (MRT), blended like output 0.
     fn write_extra_outputs(&mut self, e: &Executable, fmem: &[u32], at: usize) {
         for &(buffer, addr) in &e.extra_outputs {
+            let a = addr as usize;
+            if self.store_wide(buffer, at, [fmem[a], fmem[a + 1], fmem[a + 2], fmem[a + 3]]) {
+                continue;
+            }
             let Some(Some(img)) = self.extra_colors.get(buffer - 1) else { continue };
             let source: [f32; 4] = std::array::from_fn(|k| clamp(f32::from_bits(fmem[addr as usize + k])));
             let destination: [f32; 4] = std::array::from_fn(|k| img[at * 4 + k] as f32 / 255.);
@@ -651,15 +717,17 @@ impl Context {
         }
         let Some((color_at, _)) = e.color else { return };
         let c = color_at as usize;
-        let source = std::array::from_fn(|k| clamp(f32::from_bits(fmem[c + k])));
-        let destination = std::array::from_fn(|k| self.rgba[at * 4 + k] as f32 / 255.);
-        let mut color = self.blend.apply(source, destination);
-        if !self.alpha_channel {
-            color[3] = 1.;
-        }
-        for k in 0..4 {
-            if self.color_mask[k] {
-                self.rgba[at * 4 + k] = byte(color[k]);
+        if !self.store_wide(0, at, [fmem[c], fmem[c + 1], fmem[c + 2], fmem[c + 3]]) {
+            let source = std::array::from_fn(|k| clamp(f32::from_bits(fmem[c + k])));
+            let destination = std::array::from_fn(|k| self.rgba[at * 4 + k] as f32 / 255.);
+            let mut color = self.blend.apply(source, destination);
+            if !self.alpha_channel {
+                color[3] = 1.;
+            }
+            for k in 0..4 {
+                if self.color_mask[k] {
+                    self.rgba[at * 4 + k] = byte(color[k]);
+                }
             }
         }
         self.write_extra_outputs(e, fmem, at);

@@ -119,9 +119,17 @@ impl Context {
 }
 impl BlendState {
     pub(crate) fn apply(&self, source: [f32; 4], destination: [f32; 4]) -> [f32; 4] {
+        self.apply_to(source, destination, true)
+    }
+    /// Blending into floating-point color buffers does not clamp (ES 3.0 §4.1.7).
+    pub(crate) fn apply_unclamped(&self, source: [f32; 4], destination: [f32; 4]) -> [f32; 4] {
+        self.apply_to(source, destination, false)
+    }
+    fn apply_to(&self, source: [f32; 4], destination: [f32; 4], clamped: bool) -> [f32; 4] {
         if !self.enabled {
             return source;
         }
+        let clamp = |v: f32| if clamped { clamp(v) } else { v };
         std::array::from_fn(|channel| {
             let slot = if channel == 3 { 2 } else { 0 };
             let src =

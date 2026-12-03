@@ -256,7 +256,7 @@
   class WebGLShaderPrecisionFormat { constructor() { illegal(); } }
   function extensionNames(s) {
     const common = ['WEBGL_debug_renderer_info', 'EXT_texture_filter_anisotropic', 'OES_texture_float_linear'];
-    if (s.version === 2) return common;
+    if (s.version === 2) return common.concat(['EXT_color_buffer_float']);
     return common.concat(['OES_standard_derivatives', 'EXT_shader_texture_lod', 'EXT_frag_depth', 'OES_element_index_uint', 'OES_vertex_array_object', 'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'OES_texture_float', 'OES_texture_half_float', 'OES_texture_half_float_linear']);
   }
   function makeExtension(ctx, s, name) {
@@ -458,7 +458,7 @@
       required('blendColor', 4, arguments); const s = state(this), color = new Float32Array([+r, +green, +b, +a]);
       if (!call(s, 'blendColor', ...color).error) s.blendColor = Array.from(color, clamp);
     }
-    clearColor(r, green, b, a) { required('clearColor', 4, arguments); const s = state(this), color = [+(r), +(green), +(b), +(a)]; if (!call(s, 'clearColor', ...color).error) s.clearColor = color.map(clamp); }
+    clearColor(r, green, b, a) { required('clearColor', 4, arguments); const s = state(this), color = [+(r), +(green), +(b), +(a)]; if (!call(s, 'clearColor', ...color).error) s.clearColor = s.version === 2 ? color.map(Math.fround) : color.map(clamp); }
     clearDepth(depth) { required('clearDepth', 1, arguments); const s = state(this); depth = +(depth); if (!call(s, 'clearDepth', depth).error) s.clearDepth = clamp(depth); }
     colorMask(r, green, b, a) { required('colorMask', 4, arguments); const s = state(this), mask = [!!r, !!green, !!b, !!a]; if (!call(s, 'colorMask', ...mask).error) s.colorMask = mask; }
     depthMask(value) { required('depthMask', 1, arguments); const s = state(this); if (!call(s, 'depthMask', !!value).error) s.depthMask = !!value; }
@@ -490,10 +490,24 @@
     readPixels(x, y, width, height, format, type, pixels) {
       required('readPixels', 7, arguments); const s = state(this); width |= 0; height |= 0; x |= 0; y |= 0;
       if (width < 0 || height < 0) { flag(s, GL.INVALID_VALUE); return; }
-      if ((format >>> 0) !== GL.RGBA || (type >>> 0) !== GL.UNSIGNED_BYTE) { flag(s, GL.INVALID_OPERATION); return; }
+      // WebGL 2 reads integer and float buffers with their own format/type pair.
+      const kind = s.version === 2 ? call(s, 'readKind').value | 0 : 0;
+      const [wantFormat, wantType, View] = readCombos[kind];
+      if ((format >>> 0) !== wantFormat || (type >>> 0) !== wantType) { flag(s, GL.INVALID_OPERATION); return; }
       if (pixels !== null && !ArrayBuffer.isView(pixels)) throw new TypeError('Expected an ArrayBufferView');
       if (pixels === null) { flag(s, GL.INVALID_VALUE); return; }
-      if (!(pixels instanceof Uint8Array) && !(pixels instanceof Uint8ClampedArray)) { flag(s, GL.INVALID_OPERATION); return; }
+      if (kind === 0 ? !(pixels instanceof Uint8Array) && !(pixels instanceof Uint8ClampedArray) : !(pixels instanceof View)) { flag(s, GL.INVALID_OPERATION); return; }
+      if (kind !== 0) {
+        const layout = packLayout(s, width, height, 16);
+        if (!layout) return;
+        if (!Number.isSafeInteger(layout.length) || layout.length > pixels.byteLength) { flag(s, GL.INVALID_OPERATION); return; }
+        const r = call(s, 'readPixelsWide', x, y, width, height); if (r.error) return;
+        const bytes = new Uint8Array(r.value), out = new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength), row = width * 16;
+        const bw = call(s, 'readWidth').value, bh = call(s, 'readHeight').value;
+        const first = Math.max(0, -x), last = Math.min(width, bw - x);
+        for (let iy = 0; iy < height; iy++) if (y + iy >= 0 && y + iy < bh && last > first) out.set(bytes.subarray(iy * row + first * 16, iy * row + last * 16), layout.start + iy * layout.stride + first * 16);
+        return;
+      }
       const layout = packLayout(s, width, height);
       if (!layout) return;
       if (!Number.isSafeInteger(layout.length) || layout.length > pixels.byteLength) { flag(s, GL.INVALID_OPERATION); return; }
@@ -599,7 +613,8 @@
         case GL.UNPACK_FLIP_Y_WEBGL: return s.flipY; case GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL: return s.unpackPremultiplied; case GL.UNPACK_COLORSPACE_CONVERSION_WEBGL: return s.unpackColorspace;
         case GL.IMPLEMENTATION_COLOR_READ_FORMAT: case GL.IMPLEMENTATION_COLOR_READ_TYPE: {
           if (s.version === 2 && (call(s, 'checkFramebuffer', 0x8CA8).value !== GL.FRAMEBUFFER_COMPLETE || call(s, 'bufferSelection', true).value === GL.NONE)) { flag(s, GL.INVALID_OPERATION); return null; }
-          return pname === GL.IMPLEMENTATION_COLOR_READ_FORMAT ? GL.RGBA : GL.UNSIGNED_BYTE;
+          const combo = readCombos[s.version === 2 ? call(s, 'readKind').value | 0 : 0];
+          return pname === GL.IMPLEMENTATION_COLOR_READ_FORMAT ? combo[0] : combo[1];
         }
         case GL.RED_BITS: case GL.GREEN_BITS: case GL.BLUE_BITS: return 8; case GL.ALPHA_BITS: return s.attrs.alpha ? 8 : 0;
         case GL.DEPTH_BITS: return s.attrs.depth ? 24 : 0; case GL.STENCIL_BITS: return s.attrs.stencil ? 8 : 0; case GL.SAMPLES: case GL.SAMPLE_BUFFERS: return 0;
@@ -697,13 +712,15 @@
   }
   function unpackArgs(s) { return [s.unpackAlignment, s.unpackRowLength || 0, s.unpackImageHeight || 0, s.unpackSkipPixels || 0, s.unpackSkipRows || 0, s.unpackSkipImages || 0, !!s.flipY, !!s.unpackPremultiplied]; }
   // Destination layout of readPixels RGBA8 rows under the PACK_* parameters.
-  function packLayout(s, width, height) {
+  function packLayout(s, width, height, bpp = 4) {
     const rowLength = s.version === 2 ? s.packRowLength || 0 : 0, skipPixels = s.version === 2 ? s.packSkipPixels || 0 : 0, skipRows = s.version === 2 ? s.packSkipRows || 0 : 0;
     if (skipPixels + width > (rowLength || width)) { flag(s, GL.INVALID_OPERATION); return null; }
-    const row = (rowLength || width) * 4, stride = Math.ceil(row / s.packAlignment) * s.packAlignment;
-    const start = skipRows * stride + skipPixels * 4;
-    return { start, stride, length: width && height ? start + (height - 1) * stride + width * 4 : 0 };
+    const row = (rowLength || width) * bpp, stride = Math.ceil(row / s.packAlignment) * s.packAlignment;
+    const start = skipRows * stride + skipPixels * bpp;
+    return { start, stride, length: width && height ? start + (height - 1) * stride + width * bpp : 0 };
   }
+  // readPixels format, type and array type by read buffer kind (normalized, float, int, uint).
+  const readCombos = [[0x1908, 0x1401, Uint8Array], [0x1908, 0x1406, Float32Array], [0x8D99, 0x1404, Int32Array], [0x8D99, 0x1405, Uint32Array]];
   function isSource(v) { return v !== null && typeof v === 'object' && !ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer); }
   // Shared texImage/texSubImage 2D/3D path. `dims` is 2 or 3.
   function uploadTexture(s, sub, args, dims = 2) {
@@ -948,10 +965,10 @@
       const v = list.slice(off, off + 4).map((x) => kind === 0 ? Math.fround(+x) : kind === 1 ? x | 0 : x >>> 0);
       if (kind !== 0 && buffer !== 0x1800 && buffer !== 0x1802) { flag(s, GL.INVALID_ENUM); return; }
       if (kind === 0 && buffer === 0x1802) { flag(s, GL.INVALID_ENUM); return; }
-      changed(s, call(s, 'clearBuffer', buffer, drawbuffer | 0, kind === 0 ? v[0] : 0, v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0));
+      changed(s, call(s, 'clearBuffer', buffer, drawbuffer | 0, kind === 0 ? v[0] : 0, v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 0, kind));
     };
     gl2('clearBufferfv', clearBuffer(0)); gl2('clearBufferiv', clearBuffer(1)); gl2('clearBufferuiv', clearBuffer(2));
-    gl2('clearBufferfi', (s, buffer, drawbuffer, depth, stencil) => { buffer >>>= 0; if (buffer !== 0x84F9) { flag(s, GL.INVALID_ENUM); return; } changed(s, call(s, 'clearBuffer', buffer, drawbuffer | 0, Math.fround(+depth), 0, 0, 0, 0)); });
+    gl2('clearBufferfi', (s, buffer, drawbuffer, depth, stencil) => { buffer >>>= 0; if (buffer !== 0x84F9) { flag(s, GL.INVALID_ENUM); return; } changed(s, call(s, 'clearBuffer', buffer, drawbuffer | 0, Math.fround(+depth), stencil | 0, 0, 0, 0, 1)); });
     gl2('copyBufferSubData', (s, read, write, ro, wo, size) => {
       const r = objects.get(s.bindings[read >>> 0]), w = objects.get(s.bindings[write >>> 0]);
       if (r && w && r.bufferType && w.bufferType && r.bufferType !== w.bufferType) { flag(s, GL.INVALID_OPERATION); return; }

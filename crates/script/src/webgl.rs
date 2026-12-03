@@ -303,6 +303,8 @@ enum Command {
     DrawArrays(u32, u32, u32),
     DrawElements(u32, u32, u32, usize),
     ReadPixels(i32, i32, u32, u32),
+    ReadPixelsWide(i32, i32, u32, u32),
+    ReadKind,
     BlitFramebuffer([i32; 4], [i32; 4], u32, u32),
     ReadBuffer(u32),
     DrawBuffers(u32, [u32; 4]),
@@ -389,7 +391,7 @@ enum Command {
     AttribIPointer(u32, u32, u32, u32, usize),
     AttribI(u32, [u32; 4], bool),
     FragDataLocation(u32, String),
-    ClearBuffer(u32, i32, f64, [f64; 4]),
+    ClearBuffer(u32, i32, f64, [f64; 4], u8),
     CopyBufferSubData(u32, u32, f64, f64, f64),
     GetBufferSubData(u32, f64, f64),
     TexParameterF(u32, u32, f64),
@@ -502,6 +504,8 @@ impl Command {
             "drawArrays" => Self::DrawArrays(u!(2), u!(3), u!(4)),
             "drawElements" => Self::DrawElements(u!(2), u!(3), u!(4), n!(5) as usize),
             "readPixels" => Self::ReadPixels(n!(2) as i32, n!(3) as i32, u!(4), u!(5)),
+            "readPixelsWide" => Self::ReadPixelsWide(n!(2) as i32, n!(3) as i32, u!(4), u!(5)),
+            "readKind" => Self::ReadKind,
             "blitFramebuffer" => Self::BlitFramebuffer(
                 [n!(2) as i32, n!(3) as i32, n!(4) as i32, n!(5) as i32],
                 [n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32], u!(10), u!(11)),
@@ -583,7 +587,7 @@ impl Command {
             "getSamplerParameter" => Self::GetSamplerParameter(u!(2), u!(3)),
             "enableExtension" => Self::EnableExtension(arg_str(realm, args, 2)?),
             "fragDataLocation" => Self::FragDataLocation(u!(2), arg_str(realm, args, 3)?),
-            "clearBuffer" => Self::ClearBuffer(u!(2), n!(3) as i32, n!(4), [n!(5), n!(6), n!(7), n!(8)]),
+            "clearBuffer" => Self::ClearBuffer(u!(2), n!(3) as i32, n!(4), [n!(5), n!(6), n!(7), n!(8)], n!(9) as u8),
             "copyBufferSubData" => Self::CopyBufferSubData(u!(2), u!(3), n!(4), n!(5), n!(6)),
             "getBufferSubData" => Self::GetBufferSubData(u!(2), n!(3), n!(4)),
             "texStorage" => Self::TexStorage(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32),
@@ -855,6 +859,8 @@ impl Command {
                     ctx.draw_elements(mode, count, ty, offset)?;
                     Reply::Void
                 }
+                Self::ReadPixelsWide(x, y, w, h) => Reply::Bytes(ctx.read_pixels_wide(x, y, w, h)?),
+                Self::ReadKind => Reply::Number(ctx.read_buffer_kind_code() as f64),
                 Self::ReadPixels(x, y, w, h) => {
                     let mut bytes = ctx.read_pixels(x, y, w, h)?;
                     if !record.alpha && ctx.reads_default_framebuffer() {
@@ -969,8 +975,8 @@ impl Command {
                     Reply::Void
                 }
                 Self::FragDataLocation(p, name) => Reply::Number(ctx.frag_data_location(p, &name)? as f64),
-                Self::ClearBuffer(buffer, drawbuffer, depth, values) => {
-                    ctx.clear_buffer(buffer, drawbuffer, &values, depth as f32)?;
+                Self::ClearBuffer(buffer, drawbuffer, depth, values, kind) => {
+                    ctx.clear_buffer(buffer, drawbuffer, &values, depth as f32, kind)?;
                     Reply::Void
                 }
                 Self::CopyBufferSubData(read, write, from, to, size) => {

@@ -136,6 +136,8 @@ pub struct Context {
     stencil: Vec<u8>,
     /// Color images of draw buffers 1–3 while drawing to a framebuffer object.
     extra_colors: Vec<Option<Vec<u8>>>,
+    /// Integer/float draw images by draw buffer, while drawing to a framebuffer.
+    wide_colors: [Option<framebuffer::WideImage>; framebuffer::MAX_COLOR_ATTACHMENTS],
     /// Depth precision of the current depth image (16, 24 or 32).
     depth_bits: u8,
     stencil_channel: bool,
@@ -242,6 +244,7 @@ impl Context {
             depth: filled(n, 1.)?,
             stencil: Vec::new(),
             extra_colors: vec![None, None, None],
+            wide_colors: Default::default(),
             depth_bits: 32,
             stencil_channel: false,
             stencil_test: false,
@@ -379,7 +382,9 @@ impl Context {
         self.scissor_enabled = on;
     }
     pub fn clear_color(&mut self, color: [f32; 4]) {
-        self.clear_color = color.map(clamp);
+        // WebGL 1 clamps the clear color; WebGL 2 keeps it for float buffers (normalized
+        // buffers clamp when written).
+        self.clear_color = if self.webgl2() { color } else { color.map(clamp) };
     }
     pub fn clear_depth(&mut self, v: f32) {
         self.clear_depth = clamp(v);
@@ -485,7 +490,59 @@ impl Context {
         if mask & !(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT) != 0 {
             return Err(Error::InvalidValue);
         }
+        // WebGL 2 §5.13: clear() cannot fill integer color buffers (use clearBuffer[u]iv).
+        if mask & gl::COLOR_BUFFER_BIT != 0
+            && self.draw_buffer_kinds().iter().any(|k| matches!(k, Some(framebuffer::BufferKind::Int | framebuffer::BufferKind::Uint)))
+        {
+            return Err(Error::InvalidOperation);
+        }
         self.with_draw_framebuffer(|ctx| ctx.clear_current(mask))
+    }
+    /// clearBuffer{fv,iv,uiv}(COLOR, i): fills draw buffer `i` with values of `kind`
+    /// (0 float, 1 int, 2 uint), honouring the scissor and color mask.
+    fn clear_color_buffer(&mut self, index: usize, values: [f64; 4], kind: u8) -> Result<()> {
+        let r = self.clip_rect(false);
+        let mask = self.color_mask;
+        if let Some(img) = self.wide_colors.get_mut(index).and_then(|w| w.as_mut()) {
+            let fmt = img.fmt;
+            let mut texel = if kind == 0 {
+                framebuffer::color_texel(values.map(|v| v as f32), &fmt)
+            } else {
+                values.map(|v| v as i64 as u32)
+            };
+            if kind != 0 {
+                format::mask_layout(&mut texel, fmt.layout, 0, 1);
+            }
+            let w = self.width as i64;
+            for y in r[1]..r[3] {
+                for x in r[0]..r[2] {
+                    let at = (y * w + x) as usize;
+                    for c in 0..4 {
+                        if mask[c] {
+                            img.texels[at][c] = texel[c];
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut col = values.map(|v| byte(v as f32));
+        if index == 0 && !self.alpha_channel {
+            col[3] = 255;
+        }
+        for y in r[1]..r[3] {
+            for x in r[0]..r[2] {
+                let i = self.pixel_index(x, y);
+                let image = if index == 0 { Some(&mut self.rgba) } else { self.extra_colors.get_mut(index - 1).and_then(|e| e.as_mut()) };
+                let Some(image) = image else { return Ok(()) };
+                for c in 0..4 {
+                    if mask[c] {
+                        image[i * 4 + c] = col[c];
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     fn clear_current(&mut self, mask: u32) -> Result<()> {
         let mut col = self.clear_color.map(byte);
@@ -494,6 +551,7 @@ impl Context {
             col[3] = 255;
         }
         let r = self.clip_rect(false);
+        let has_wide = self.wide_colors.iter().any(|w| w.is_some());
         for y in r[1]..r[3] {
             for x in r[0]..r[2] {
                 let i = self.pixel_index(x, y);
@@ -503,6 +561,16 @@ impl Context {
                             self.rgba[i * 4 + k] = v;
                             for img in self.extra_colors.iter_mut().flatten() {
                                 img[i * 4 + k] = v;
+                            }
+                        }
+                    }
+                    if has_wide {
+                        for img in self.wide_colors.iter_mut().flatten() {
+                            let texel = framebuffer::color_texel(self.clear_color, &img.fmt);
+                            for k in 0..4 {
+                                if self.color_mask[k] {
+                                    img.texels[i][k] = texel[k];
+                                }
                             }
                         }
                     }
@@ -518,6 +586,38 @@ impl Context {
             }
         }
         Ok(())
+    }
+    /// Kind of the read buffer: 0 normalized, 1 float, 2 int, 3 uint.
+    pub fn read_buffer_kind_code(&self) -> u32 {
+        match self.read_buffer_kind() {
+            framebuffer::BufferKind::Normalized => 0,
+            framebuffer::BufferKind::Float => 1,
+            framebuffer::BufferKind::Int => 2,
+            framebuffer::BufferKind::Uint => 3,
+        }
+    }
+    /// readPixels of an integer or float read buffer: four 32-bit components per pixel
+    /// (f32, i32 or u32 bits, little endian), rows bottom-up; outside pixels are zero.
+    pub fn read_pixels_wide(&self, x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>> {
+        if self.framebuffer_status(self.read_framebuffer) != gl::FRAMEBUFFER_COMPLETE {
+            return Err(Error::InvalidFramebufferOperation);
+        }
+        let n = dimensions(w, h)?;
+        let (width, height, _, texels) = self.read_wide_image().ok_or(Error::InvalidOperation)?;
+        let mut out = filled(n * 16, 0)?;
+        for j in 0..h as i64 {
+            for i in 0..w as i64 {
+                let (px, py) = (x as i64 + i, y as i64 + j);
+                if px >= 0 && py >= 0 && px < width as i64 && py < height as i64 {
+                    let t = texels[(py * width as i64 + px) as usize];
+                    let dst = (j * w as i64 + i) as usize * 16;
+                    for c in 0..4 {
+                        out[dst + c * 4..dst + c * 4 + 4].copy_from_slice(&t[c].to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
     pub fn read_pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>> {
         let n = dimensions(w, h)?;
@@ -1276,36 +1376,38 @@ impl Context {
         Ok(e.fragment.interface.iter().find(|i| i.name == name && i.storage == glsl::ast::Storage::FragOut).map_or(-1, |i| i.location.unwrap_or(0) as i32))
     }
     /// clearBuffer{fv,iv,uiv,fi} for draw buffer 0 and the depth buffer.
-    pub fn clear_buffer(&mut self, buffer: u32, drawbuffer: i32, values: &[f64], depth: f32) -> Result<()> {
+    /// clearBuffer{fv,iv,uiv,fi}; `kind` is the value type: 0 float, 1 int, 2 uint.
+    pub fn clear_buffer(&mut self, buffer: u32, drawbuffer: i32, values: &[f64], depth: f32, kind: u8) -> Result<()> {
+        let v = [values[0], values[1], values[2], values[3]];
         match buffer {
             gl::COLOR => {
-                if drawbuffer < 0 {
+                if drawbuffer < 0 || drawbuffer as usize >= framebuffer::MAX_COLOR_ATTACHMENTS {
                     return Err(Error::InvalidValue);
                 }
-                if drawbuffer > 0 {
-                    return Ok(());
+                let Some(target) = self.draw_buffer_kinds()[drawbuffer as usize] else { return Ok(()) };
+                use framebuffer::BufferKind::*;
+                if !matches!((target, kind), (Normalized | Float, 0) | (Int, 1) | (Uint, 2)) {
+                    return Err(Error::InvalidOperation);
                 }
-                let saved = self.clear_color;
-                self.clear_color = [values[0] as f32, values[1] as f32, values[2] as f32, values[3] as f32];
-                let r = self.clear(gl::COLOR_BUFFER_BIT);
-                self.clear_color = saved;
-                r
+                self.with_draw_framebuffer(|ctx| ctx.clear_color_buffer(drawbuffer as usize, v, kind))
             }
-            gl::DEPTH | gl::DEPTH_STENCIL => {
+            gl::DEPTH | gl::STENCIL | gl::DEPTH_STENCIL => {
                 if drawbuffer != 0 {
                     return Err(Error::InvalidValue);
                 }
-                let saved = self.clear_depth;
-                self.clear_depth = depth;
-                let r = self.clear(gl::DEPTH_BUFFER_BIT);
-                self.clear_depth = saved;
-                r
-            }
-            gl::STENCIL => {
-                if drawbuffer != 0 {
-                    return Err(Error::InvalidValue);
+                let saved = (self.clear_depth, self.clear_stencil);
+                let mut mask = 0;
+                if buffer != gl::STENCIL {
+                    self.clear_depth = depth;
+                    mask |= gl::DEPTH_BUFFER_BIT;
                 }
-                Ok(())
+                if buffer != gl::DEPTH {
+                    self.clear_stencil = v[0] as i32;
+                    mask |= gl::STENCIL_BUFFER_BIT;
+                }
+                let r = self.with_draw_framebuffer(|ctx| ctx.clear_current(mask));
+                (self.clear_depth, self.clear_stencil) = saved;
+                r
             }
             _ => Err(Error::InvalidEnum),
         }
