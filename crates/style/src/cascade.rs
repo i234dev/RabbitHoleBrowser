@@ -2801,6 +2801,12 @@ fn is_inherited(name: &str) -> bool {
 }
 
 /// Copy the field(s) named by `prop` from `from` into `to`.
+/// Copy the computed value of `prop` from `from` to `to` (discretely
+/// animated properties).
+pub fn copy_computed_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
+    copy_property(prop, from, to);
+}
+
 fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
     match prop {
         "display" => {
