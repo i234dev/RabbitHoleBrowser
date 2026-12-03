@@ -94,9 +94,12 @@ scripts. Requests after the load event can finish in the background. It also
 improves custom-element lifecycle callbacks across documents and applies
 Trusted Types checks to changes in SVG script text.
 
-The 29 November integration snapshot `51dc6a1c` passed 17,066 of 19,627 CSS
-reftests and 1,948,419 of 2,119,767 subtests across 38,226 WPT testharness
-pages. [CSS reftests](docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md) · [WPT and Trusted Types follow-up](docs/benchmarks/wpt-2026-11-29-v0.2.56.md)
+The full WPT testharness run of the published 0.2.59 on 2 December passed
+2,009,341 of 2,163,541 subtests across 38,242 pages (1,948,419 of 2,119,767
+on 38,226 pages for the 0.2.56 snapshot). It also lists the subtests that
+regressed since 0.2.56 and the network areas measured with wptserve. The
+29 November snapshot `51dc6a1c` passed 17,066 of 19,627 CSS reftests.
+[WPT 0.2.59](docs/benchmarks/wpt-2026-12-02-v0.2.59.md) · [CSS reftests](docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md) · [WPT 0.2.56](docs/benchmarks/wpt-2026-11-29-v0.2.56.md)
 
 The 29 November full Speedometer 3.1 run on the Dell measured `792259a7`
 at 1.00180× versus the earlier 0.2.56 candidate and 0.99689× versus
@@ -396,7 +399,7 @@ CSSOM, and bounded legacy frameset geometry. Directed visual checks passed
 | Suite | Result | Notes |
 |---|---|---|
 | **test262** (ECMAScript) | **99.99 %** (46,060 / 46,064 run) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT. The 1,200 eligible Intl cases passed. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
-| **WPT testharness** (web APIs) | **91.9 %** (1,948,419 / 2,119,767 subtests, 38,226 pages) | Historical full run on 2026-11-29, 0.2.56 snapshot `51dc6a1c`, WPT `831baf28`, native browser manifest excluding wptserve variants. [Measurement](docs/benchmarks/wpt-2026-11-29-v0.2.56.md) |
+| **WPT testharness** (web APIs) | **92.9 %** (2,009,341 / 2,163,541 subtests, 38,242 pages) | Full run on 2026-12-02, 0.2.59 tag `50b6e45b`, WPT `831baf28`, profile ci, native browser manifest excluding wptserve variants; 117 pages regressed since 0.2.56 and are listed. [Measurement](docs/benchmarks/wpt-2026-12-02-v0.2.59.md) |
 | **WPT CSS reftests** (pixel comparison) | **87.0 %** (17,066 / 19,627) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, WPT `831baf28`, 8 workers with automatic mouse actions. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | **WebAssembly spec testsuite** | **100 %** (66,757 / 66,757) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, corpus `92a3d806`, profile ci, `spec_full`. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | html5lib tree construction | 1,945 / 1,945 | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, WPT `831baf28`, 1,939 parser cases and 6 with script execution. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
