@@ -111,7 +111,6 @@ use std::rc::Rc;
 /// Web APIs implemented in JavaScript, evaluated in order at startup.
 const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:prelude.js", include_str!("prelude.js")),
-    ("rabbithole:reflect_table.js", include_str!("js/reflect_table.js")),
     ("rabbithole:dom.js", include_str!("js/dom.js")),
     ("rabbithole:events.js", include_str!("js/events.js")),
     ("rabbithole:streams.js", include_str!("js/streams.js")),

@@ -848,6 +848,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "imagePixels", 1, image_pixels);
     realm.define_method(o, "installHandlers", 2, install_handlers);
     realm.define_method(o, "reflect", 5, crate::reflect::reflect_native);
+    realm.define_method(o, "reflectAll", 0, crate::reflect::reflect_all);
     realm.define_method(o, "tokenList", 2, crate::element::reflected_token_list);
     realm.define_method(o, "formOwner", 1, crate::element::form_owner_native);
     realm.define_method(o, "setFormSubmissionValue", 3, crate::fetch::set_form_submission_value);
