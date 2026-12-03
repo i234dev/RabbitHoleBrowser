@@ -218,6 +218,15 @@ fn set_render_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     Ok(Value::Undefined)
 }
 
+/// `setResourceTimingHook(fn)`: receives arrays of subresource timing
+/// records (see `ScriptHost::deliver_resource_timings`).
+fn set_resource_timing_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let f = arg(args, 0);
+    root_value(realm, &f);
+    state().borrow_mut().resource_timing_hook = Some(f);
+    Ok(Value::Undefined)
+}
+
 /// `setRenderObservers(active)`: whether any IntersectionObserver /
 /// ResizeObserver is observing (the host only runs the hook then).
 fn set_render_observers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -886,6 +895,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "registerProto", 2, register_proto);
     realm.define_method(o, "idl", 6, idl_function);
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
+    realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "setFactory", 2, set_factory);

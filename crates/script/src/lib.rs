@@ -114,6 +114,27 @@ use std::cell::RefCell;
 use crate::host::{HashMap, HashSet};
 use std::rc::Rc;
 
+/// A finished subresource fetch for Resource Timing, reported by the
+/// embedder (times in ms on the engine clock that `now_ms` uses).
+#[derive(Debug, Clone)]
+pub struct ResourceTiming {
+    /// The request URL before redirects.
+    pub name: String,
+    /// The final response URL.
+    pub url: String,
+    pub initiator_type: &'static str,
+    pub start_ms: f64,
+    pub response_ms: f64,
+    pub status: u16,
+    pub response_type: &'static str,
+    pub redirected: bool,
+    pub cross_origin_redirect: bool,
+    pub content_type: String,
+    pub content_encoding: String,
+    pub content_length: Option<u64>,
+    pub timing_allow_origin: Option<String>,
+}
+
 /// Web APIs implemented in JavaScript, evaluated in order at startup.
 const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:prelude.js", include_str!("prelude.js")),
@@ -520,6 +541,7 @@ impl ScriptHost {
             session_changes: Vec::new(),
             event_stack: Vec::new(),
             time_origin: now,
+            resource_timing_hook: None,
             console_marks: HashMap::default(),
             console_counts: HashMap::default(),
             pending_script_events: Vec::new(),
@@ -916,6 +938,43 @@ impl ScriptHost {
             frames::checkpoint();
             true
         })
+    }
+
+    /// Report finished subresource fetches to Resource Timing (no-op until
+    /// the page's performance code registered its hook).
+    pub fn deliver_resource_timings(&mut self, env: &mut dyn HostEnv, records: &[ResourceTiming]) {
+        if records.is_empty() || self.state.borrow().resource_timing_hook.is_none() {
+            return;
+        }
+        self.enter(env, |realm| {
+            let (hook, origin) = {
+                let st = state();
+                let st = st.borrow();
+                (st.resource_timing_hook.clone().unwrap(), st.time_origin)
+            };
+            let mut items = Vec::with_capacity(records.len());
+            for r in records {
+                let o = realm.new_object();
+                for (key, value) in [
+                    ("name", Value::str(&r.name)), ("url", Value::str(&r.url)), ("initiatorType", Value::str(r.initiator_type)),
+                    ("startTime", Value::Number(r.start_ms - origin)), ("responseStart", Value::Number(r.response_ms - origin)),
+                    ("status", Value::Number(r.status as f64)), ("responseType", Value::str(r.response_type)), ("redirected", Value::Bool(r.redirected)), ("crossOriginRedirect", Value::Bool(r.cross_origin_redirect)),
+                    ("contentType", Value::str(&r.content_type)), ("contentEncoding", Value::str(&r.content_encoding)),
+                    ("contentLength", r.content_length.map_or(Value::Null, |n| Value::Number(n as f64))),
+                    ("timingAllowOrigin", r.timing_allow_origin.as_deref().map_or(Value::Null, Value::str)),
+                ] {
+                    realm.define_property(o, key, value, rabbithole_js::ALL);
+                }
+                items.push(Value::Object(o));
+            }
+            let list = realm.new_array(items);
+            realm.begin_task();
+            if let Err(error) = realm.call(hook, Value::Undefined, &[Value::Object(list)]) {
+                let text = realm.error_to_string(&error);
+                host::log("error", &format!("Uncaught {text} (resource timing)"));
+            }
+            realm.run_jobs();
+        });
     }
 
     /// Something that observers depend on changed outside of scripts

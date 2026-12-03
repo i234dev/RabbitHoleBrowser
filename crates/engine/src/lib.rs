@@ -114,6 +114,9 @@ struct Caches {
 #[derive(Clone)]
 pub struct Loader {
     pub fetcher: Fetcher,
+    /// Subresource fetches not yet reported to the page's Resource Timing
+    /// (filled by `fetcher.timing`, drained by the script tick).
+    pub resource_timings: Arc<Mutex<Vec<rabbithole_net::TimingEvent>>>,
     pub load_images: bool,
     pub load_stylesheets: bool,
     pub load_fonts: bool,
@@ -375,8 +378,24 @@ pub fn is_displayable(content_type: &str) -> bool {
 
 impl Default for Loader {
     fn default() -> Self {
+        let resource_timings: Arc<Mutex<Vec<rabbithole_net::TimingEvent>>> = Arc::default();
+        let queue = resource_timings.clone();
+        let mut fetcher = Fetcher::default();
+        // One append per subresource fetch; fetch()/XHR (reported by
+        // script) and navigations are skipped.
+        fetcher.timing = Some(rabbithole_net::TimingObserver(Arc::new(move |event: rabbithole_net::TimingEvent| {
+            if matches!(event.dest, rabbithole_net::Destination::Empty | rabbithole_net::Destination::Document | rabbithole_net::Destination::SharedWorker) {
+                return;
+            }
+            let mut queue = queue.lock().unwrap();
+            if queue.len() >= 1024 {
+                queue.remove(0);
+            }
+            queue.push(event);
+        })));
         Loader {
-            fetcher: Fetcher::default(),
+            fetcher,
+            resource_timings,
             load_images: true,
             load_stylesheets: true,
             load_fonts: true,
