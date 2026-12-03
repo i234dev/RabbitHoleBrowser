@@ -532,6 +532,21 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.outline_color = Some(cc);
             }
         }
+        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => {
+            // <length-percentage> (`r`, `rx`, `ry` not negative; `auto` for `rx`, `ry`).
+            let v = if comps.len() != 1 {
+                None
+            } else if matches!(name, "rx" | "ry") && values::is_ident(c0, "auto") {
+                Some(Length::Auto)
+            } else {
+                super::len_no_auto(c0, ctx).filter(|l| !matches!(name, "r" | "rx" | "ry") || !matches!(l, Length::Px(v) | Length::Percent(v) if *v < 0.0))
+            };
+            if let Some(v) = v {
+                let mut g = style.svg_geometry.as_deref().copied().unwrap_or_default();
+                g.set(name, v);
+                style.svg_geometry = if g == SvgGeometry::default() { None } else { Some(Box::new(g)) };
+            }
+        }
         "outline-offset" => {
             if values::is_ident(c0, "inset") {
                 style.outline_offset = 0.0;

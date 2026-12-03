@@ -950,6 +950,20 @@ fn paint_and_image_properties() {
     assert_eq!(bi.outset, [BorderImageWidth::Length(Length::Px(1.0)); 4]);
     assert_eq!(bi.repeat, (BorderImageRepeat::Round, BorderImageRepeat::Space));
     assert!(one("border-image: url(a.png) -1").border_image.is_none(), "negative slices are invalid");
+    // Mask borders: the border-image grammar with their own initial values
+    // and a mode.
+    let s = one("mask-border: url(m.png) 30 / 2 luminance");
+    let mb = s.mask_border.as_deref().expect("mask border");
+    assert!(mb.luminance);
+    assert_eq!(mb.image.slice, [Length::Px(30.0); 4]);
+    assert_eq!(mb.image.width, [BorderImageWidth::Number(2.0); 4]);
+    assert_eq!(mb.image.outset, [BorderImageWidth::Number(0.0); 4]);
+    let s = one("mask-border-width: 10px auto; mask-border-outset: 1 2px");
+    let mb = s.mask_border.as_deref().expect("mask border");
+    assert_eq!(mb.image.width, [BorderImageWidth::Length(Length::Px(10.0)), BorderImageWidth::Auto, BorderImageWidth::Length(Length::Px(10.0)), BorderImageWidth::Auto]);
+    assert_eq!(mb.image.slice, [Length::Px(0.0); 4]);
+    assert!(one("mask-border-mode: alpha").mask_border.is_none(), "initial values");
+    assert!(one("mask-border-width: 10px; mask: none").mask_border.is_none(), "the mask shorthand resets it");
     // overflow-clip-margin and image-orientation.
     let s = one("overflow-clip-margin: content-box 5px; image-orientation: none");
     assert_eq!(s.overflow_clip_margin, (BoxArea::ContentBox, 5.0));

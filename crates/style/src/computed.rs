@@ -1218,6 +1218,82 @@ impl Default for BorderImage {
     }
 }
 
+/// The SVG geometry properties (SVG 2 §9.1): `cx`, `cy`, `r`, `rx`, `ry`,
+/// `x` and `y` (`Auto` for `rx` / `ry` is `auto`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgGeometry {
+    pub cx: Length,
+    pub cy: Length,
+    pub r: Length,
+    pub rx: Length,
+    pub ry: Length,
+    pub x: Length,
+    pub y: Length,
+}
+
+impl Default for SvgGeometry {
+    fn default() -> Self {
+        SvgGeometry { cx: Length::Px(0.0), cy: Length::Px(0.0), r: Length::Px(0.0), rx: Length::Auto, ry: Length::Auto, x: Length::Px(0.0), y: Length::Px(0.0) }
+    }
+}
+
+impl SvgGeometry {
+    pub fn get(&self, name: &str) -> Option<Length> {
+        Some(match name {
+            "cx" => self.cx,
+            "cy" => self.cy,
+            "r" => self.r,
+            "rx" => self.rx,
+            "ry" => self.ry,
+            "x" => self.x,
+            "y" => self.y,
+            _ => return None,
+        })
+    }
+
+    pub fn set(&mut self, name: &str, v: Length) {
+        match name {
+            "cx" => self.cx = v,
+            "cy" => self.cy = v,
+            "r" => self.r = v,
+            "rx" => self.rx = v,
+            "ry" => self.ry = v,
+            "x" => self.x = v,
+            "y" => self.y = v,
+            _ => {}
+        }
+    }
+}
+
+/// The `mask-border` longhands (CSS Masking 1 §8): the `border-image`
+/// model with its own initial values, and `mask-border-mode`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskBorder {
+    pub image: BorderImage,
+    /// `mask-border-mode: luminance` (else `alpha`).
+    pub luminance: bool,
+}
+
+impl MaskBorder {
+    /// The initial `mask-border-*` values as a border image.
+    pub fn initial_image() -> BorderImage {
+        BorderImage {
+            source: BackgroundImage::None,
+            slice: [Length::Px(0.0); 4],
+            fill: false,
+            width: [BorderImageWidth::Auto; 4],
+            outset: [BorderImageWidth::Number(0.0); 4],
+            repeat: (BorderImageRepeat::Stretch, BorderImageRepeat::Stretch),
+        }
+    }
+}
+
+impl Default for MaskBorder {
+    fn default() -> Self {
+        MaskBorder { image: MaskBorder::initial_image(), luminance: false }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackgroundSize {
     Auto,
@@ -1260,7 +1336,16 @@ pub struct BackgroundLayer {
     pub fixed: bool,
     /// `background-attachment: local`
     pub local: bool,
+    /// `mask-composite` of a mask layer: add, subtract, intersect, exclude.
+    pub mask_composite: u8,
+    /// `mask-mode` of a mask layer: match-source, alpha, luminance.
+    pub mask_mode: u8,
 }
+
+/// `mask-composite` keywords by value.
+pub const MASK_COMPOSITE: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
+/// `mask-mode` keywords by value.
+pub const MASK_MODE: [&str; 3] = ["match-source", "alpha", "luminance"];
 
 impl Default for BackgroundLayer {
     fn default() -> Self {
@@ -1275,6 +1360,8 @@ impl Default for BackgroundLayer {
             clip_border_area: false,
             clip_text: false,
             fixed: false,
+            mask_composite: 0,
+            mask_mode: 0,
         }
     }
 }
@@ -1631,10 +1718,55 @@ pub enum Overscroll {
     None,
 }
 
+/// `pointer-events`. The SVG values act as `auto` on CSS boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerEvents {
     Auto,
     None,
+    BoundingBox,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+}
+
+impl PointerEvents {
+    pub fn parse(keyword: &str) -> Option<PointerEvents> {
+        Some(match keyword.to_ascii_lowercase().as_str() {
+            "auto" => PointerEvents::Auto,
+            "none" => PointerEvents::None,
+            "bounding-box" => PointerEvents::BoundingBox,
+            "visiblepainted" => PointerEvents::VisiblePainted,
+            "visiblefill" => PointerEvents::VisibleFill,
+            "visiblestroke" => PointerEvents::VisibleStroke,
+            "visible" => PointerEvents::Visible,
+            "painted" => PointerEvents::Painted,
+            "fill" => PointerEvents::Fill,
+            "stroke" => PointerEvents::Stroke,
+            "all" => PointerEvents::All,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PointerEvents::Auto => "auto",
+            PointerEvents::None => "none",
+            PointerEvents::BoundingBox => "bounding-box",
+            PointerEvents::VisiblePainted => "visiblepainted",
+            PointerEvents::VisibleFill => "visiblefill",
+            PointerEvents::VisibleStroke => "visiblestroke",
+            PointerEvents::Visible => "visible",
+            PointerEvents::Painted => "painted",
+            PointerEvents::Fill => "fill",
+            PointerEvents::Stroke => "stroke",
+            PointerEvents::All => "all",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2020,6 +2152,10 @@ pub struct ComputedStyle {
     pub mask_layers: Vec<BackgroundLayer>,
     /// `border-image-*` (None: all initial).
     pub border_image: Option<Box<BorderImage>>,
+    /// `mask-border-*` (None: all initial).
+    pub mask_border: Option<Box<MaskBorder>>,
+    /// SVG geometry properties (None: all initial).
+    pub svg_geometry: Option<Box<SvgGeometry>>,
     /// Corner radii (top-left, top-right, bottom-right, bottom-left), each
     /// (horizontal, vertical). `border_radius` keeps the largest for
     /// compatibility with older code paths.
@@ -2448,6 +2584,8 @@ impl ComputedStyle {
             background_layers: Vec::new(),
             mask_layers: Vec::new(),
             border_image: None,
+            mask_border: None,
+            svg_geometry: None,
             border_radii: [(Length::ZERO, Length::ZERO); 4],
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),
@@ -2714,7 +2852,10 @@ impl ComputedStyle {
     /// copies (keep both lists in sync)? Children of an element whose
     /// inherited part did not change need no restyle for inheritance.
     pub fn inherited_eq(&self, o: &ComputedStyle) -> bool {
+        // (Children resolve `inherit` / `unset` of SVG properties against
+        // the parent's declared ones.)
         self.color == o.color
+            && self.svg_props == o.svg_props
             && self.justify_items_flags.has(AlignFlags::LEGACY) == o.justify_items_flags.has(AlignFlags::LEGACY)
             && (!self.justify_items_flags.has(AlignFlags::LEGACY) || self.justify_items == o.justify_items && self.justify_items_flags == o.justify_items_flags)
             && self.color_components == o.color_components

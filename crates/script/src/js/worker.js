@@ -103,7 +103,7 @@
     'NotRestoredReasons', 'DOMParser', 'XMLSerializer', 'Sanitizer', 'Navigator', 'PluginArray', 'MimeTypeArray', 'Plugin', 'MimeType',
     'Worklet', 'Storage', 'StorageEvent', 'External',
     ...(info.shared ? [] : ['SharedWorkerGlobalScope']), 'SharedWorker',
-    ...Object.getOwnPropertyNames(g).filter((k) => /^HTML[A-Za-z]*Element$/.test(k))];
+    ...Object.getOwnPropertyNames(g).filter((k) => /^(HTML|SVG)[A-Za-z]*Element$/.test(k) || k === 'TimeEvent')];
   for (const k of gone) {
     try { if (!delete g[k]) Object.defineProperty(g, k, { value: undefined, configurable: true }); } catch (e) { /* non-configurable: keep */ }
   }

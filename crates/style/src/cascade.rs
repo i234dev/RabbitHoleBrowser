@@ -673,6 +673,11 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
         Some(s.container_names.as_deref().cloned().unwrap_or_default())
     }
 
+    fn size_container(&self, n: NodeId) -> Option<(bool, bool)> {
+        let s = self.styles.get(n)?.as_ref()?;
+        Some((s.container_size || s.container_inline, s.display == Display::Inline))
+    }
+
     fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
         let vars = self.vars.get(n)?.as_ref()?;
         Some(Self::query_property(vars, name))
@@ -2480,6 +2485,90 @@ pub fn lang_code(tag: &str) -> u8 {
     }
 }
 
+
+/// Whether an SVG presentation attribute maps to its property (SVG 2
+/// §6.6). The painting properties of [`SVG_PROPS`] are left to their
+/// readers (the renderer, getComputedStyle), and geometry attributes,
+/// which differ from shape to shape, to the renderer.
+fn svg_mapped_attribute(name: &str) -> bool {
+    matches!(name,
+        "alignment-baseline" | "baseline-shift" | "clip-path" | "color" | "cursor" | "direction" | "display"
+        | "dominant-baseline" | "filter" | "font-family" | "font-size" | "font-size-adjust" | "font-stretch"
+        | "font-style" | "font-variant" | "font-weight" | "glyph-orientation-vertical" | "image-rendering"
+        | "letter-spacing" | "marker-end" | "marker-mid" | "marker-start" | "mask" | "mask-type" | "opacity"
+        | "overflow" | "pointer-events" | "shape-rendering" | "text-decoration" | "text-overflow" | "text-rendering"
+        | "transform-origin" | "unicode-bidi" | "visibility" | "white-space" | "word-spacing" | "writing-mode")
+}
+
+/// The matrix of an SVG `transform` attribute (`None`: empty or invalid).
+pub fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
+    let mul = |a: [f64; 6], b: [f64; 6]| [
+        a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
+    ];
+    let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut rest = text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    if rest.trim().is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let close = rest.find(')')?;
+        let args: Vec<f64> = rest[open + 1..close].split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|a| !a.is_empty()).map(str::parse).collect::<Result<_, _>>().ok()?;
+        let rad = |d: f64| d.to_radians();
+        let t = match (name, args.as_slice()) {
+            ("matrix", [a, b, c, d, e, f]) => [*a, *b, *c, *d, *e, *f],
+            ("translate", [x]) => [1.0, 0.0, 0.0, 1.0, *x, 0.0],
+            ("translate", [x, y]) => [1.0, 0.0, 0.0, 1.0, *x, *y],
+            ("scale", [s]) => [*s, 0.0, 0.0, *s, 0.0, 0.0],
+            ("scale", [x, y]) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
+            ("rotate", [a]) => { let (s, c) = rad(*a).sin_cos(); [c, s, -s, c, 0.0, 0.0] }
+            ("rotate", [a, cx, cy]) => {
+                let (s, c) = rad(*a).sin_cos();
+                mul(mul([1.0, 0.0, 0.0, 1.0, *cx, *cy], [c, s, -s, c, 0.0, 0.0]), [1.0, 0.0, 0.0, 1.0, -cx, -cy])
+            }
+            ("skewX", [a]) => [1.0, 0.0, rad(*a).tan(), 1.0, 0.0, 0.0],
+            ("skewY", [a]) => [1.0, rad(*a).tan(), 0.0, 1.0, 0.0, 0.0],
+            _ => return None,
+        };
+        m = mul(m, t);
+        rest = rest[close + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    }
+    Some(m)
+}
+
+/// The presentation attributes of an SVG element as declarations.
+fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
+    // (Geometry attributes, which differ from element to element, are not
+    // mapped: every shape would get its own declarations and no shared
+    // style. The renderer reads them, and CSS geometry properties, itself.)
+    for (name, value) in &el.attrs {
+        let name = name.as_str();
+        // (The SVG painting properties are not mapped either: the renderer
+        // reads their attributes, and so does getComputedStyle. Mapping them
+        // gave every shape of a chart its own declarations to apply.)
+        let mapped = svg_mapped_attribute(name);
+        // (A value cannot add other declarations.)
+        if !mapped || value.contains([';', '{', '}', '!']) || value.trim().is_empty() {
+            continue;
+        }
+        if matches!(name, "font-size" | "letter-spacing" | "word-spacing" | "baseline-shift") {
+            // Unitless SVG lengths are px.
+            let v = value.trim();
+            if v.parse::<f32>().is_ok() {
+                css.push_str(&format!("{name}:{v}px;"));
+                continue;
+            }
+        }
+        css.push_str(name);
+        css.push(':');
+        css.push_str(value);
+        css.push(';');
+    }
+}
+
 fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
     let el = doc.element(node)?;
     let mut css = String::new();
@@ -2509,6 +2598,17 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
             }
         }
         _ => {}
+    }
+    if el.ns == rabbithole_dom::Namespace::Svg {
+        svg_presentation_css(el, &mut css);
+        // The transform attribute of an outermost <svg> transforms its CSS
+        // box (as a matrix: the attribute's grammar differs from CSS).
+        if tag == "svg" && !doc.parent(node).and_then(|p| doc.element(p)).is_some_and(|p| p.ns == rabbithole_dom::Namespace::Svg) {
+            if let Some(m) = el.attr("transform").and_then(svg_transform_matrix) {
+                let r = |v: f64| (v * 1e6).round() / 1e6;
+                css.push_str(&format!("transform:matrix({}, {}, {}, {}, {}, {});", r(m[0]), r(m[1]), r(m[2]), r(m[3]), r(m[4]), r(m[5])));
+            }
+        }
     }
     if let Some(c) = el.attr("bgcolor") {
         css.push_str(&format!("background-color:{};", legacy_color(c)));
@@ -3164,8 +3264,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.background_image = from.background_image.clone();
         }
         "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" | "mask-size" | "-webkit-mask-size" | "mask-position" | "-webkit-mask-position"
-        | "mask-repeat" | "-webkit-mask-repeat" | "mask-origin" | "-webkit-mask-origin" | "mask-clip" | "-webkit-mask-clip" => {
+        | "mask-repeat" | "-webkit-mask-repeat" | "mask-origin" | "-webkit-mask-origin" | "mask-clip" | "-webkit-mask-clip"
+        | "mask-composite" | "-webkit-mask-composite" | "mask-mode" => {
             to.mask_layers = from.mask_layers.clone();
+            if matches!(prop, "mask" | "-webkit-mask") {
+                to.mask_border = from.mask_border.clone();
+            }
         }
         "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius" => {
             to.border_radii = from.border_radii;
@@ -3187,6 +3291,29 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 _ => bi.repeat = src.repeat,
             }
             to.border_image = Some(Box::new(bi));
+        }
+        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => {
+            let v = from.svg_geometry.as_deref().copied().unwrap_or_default().get(prop).unwrap_or(Length::Px(0.0));
+            let mut g = to.svg_geometry.as_deref().copied().unwrap_or_default();
+            g.set(prop, v);
+            to.svg_geometry = if g == SvgGeometry::default() { None } else { Some(Box::new(g)) };
+        }
+        "mask-border" => to.mask_border = from.mask_border.clone(),
+        "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
+            let src = from.mask_border.as_deref().cloned().unwrap_or_default();
+            let mut mb = to.mask_border.as_deref().cloned().unwrap_or_default();
+            match prop {
+                "mask-border-source" => mb.image.source = src.image.source,
+                "mask-border-slice" => {
+                    mb.image.slice = src.image.slice;
+                    mb.image.fill = src.image.fill;
+                }
+                "mask-border-width" => mb.image.width = src.image.width,
+                "mask-border-outset" => mb.image.outset = src.image.outset,
+                "mask-border-repeat" => mb.image.repeat = src.image.repeat,
+                _ => mb.luminance = src.luminance,
+            }
+            to.mask_border = if mb == MaskBorder::default() { None } else { Some(Box::new(mb)) };
         }
         "text-shadow" => to.text_shadow = from.text_shadow.clone(),
         "transform" => {
@@ -4089,11 +4216,19 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
     None
 }
 
+/// The inherited ones of [`SVG_PROPS`].
+const SVG_INHERITED: &[&str] = &[
+    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
+    "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "clip-rule",
+    "color-interpolation-filters", "color-interpolation",
+];
+
 /// SVG presentation properties kept for the SVG renderer.
 const SVG_PROPS: &[&str] = &[
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "vector-effect", "stop-color",
     "stop-opacity", "clip-rule", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
+    "color-interpolation",
 ];
 
 fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) {
@@ -4105,6 +4240,20 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         value
     };
     if SVG_PROPS.contains(&name) || name == "clip-path" || name == "filter" {
+        // `inherit` takes the parent's declared value (with none, the
+        // property inherits through the ancestors' declarations anyway).
+        if (values::is_ident(value, "inherit") || values::is_ident(value, "unset")) && SVG_INHERITED.contains(&name) {
+            match parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()) {
+                Some(v) => match style.svg_props.iter_mut().find(|(n, _)| n == name) {
+                    Some(slot) => slot.1 = v,
+                    None => style.svg_props.push((name.to_string(), v)),
+                },
+                None => style.svg_props.retain(|(n, _)| n != name),
+            }
+            if name != "clip-path" && name != "filter" {
+                return;
+            }
+        }
         let v = value.to_vec();
         match style.svg_props.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = v,
@@ -4937,6 +5086,11 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
+        // (Kept as tokens for the SVG renderer too: validate here.)
+        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(props::clip_path::parse_clip_path(&values::components(value), &ctx).is_some());
     }
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));

@@ -48,7 +48,7 @@ pub struct Specified {
     pub color: Option<Color>,
     pub opacity: Option<f32>,
     pub font_size: Option<Length>,
-    pub font_family: Option<Family>,
+    pub font_family: Option<FontFamily>,
     pub font_weight: Option<u16>,
     pub font_italic: Option<bool>,
     pub text_anchor: Option<TextAnchor>,
@@ -69,6 +69,7 @@ pub struct Specified {
     pub lighting_color: Option<ColorSpec>,
     /// `color-interpolation-filters` is linearRGB (`auto` and sRGB: false).
     pub cif_linear: Option<bool>,
+    pub pointer_events: Option<rabbithole_style::PointerEvents>,
 }
 
 /// Fully resolved (inherited) properties used while painting.
@@ -87,13 +88,14 @@ pub struct Props {
     pub stroke_dashoffset: f32,
     pub color: Color,
     pub font_size: f32,
-    pub font_family: Family,
+    pub font_family: FontFamily,
     pub font_weight: u16,
     pub font_italic: bool,
     pub text_anchor: TextAnchor,
     pub visible: bool,
     pub paint_order_stroke_first: bool,
     pub non_scaling_stroke: bool,
+    pub pointer_events: rabbithole_style::PointerEvents,
 }
 
 impl Default for Props {
@@ -112,13 +114,14 @@ impl Default for Props {
             stroke_dashoffset: 0.0,
             color: Color::BLACK,
             font_size: 16.0,
-            font_family: Family::Sans,
+            font_family: FontFamily::default(),
             font_weight: 400,
             font_italic: false,
             text_anchor: TextAnchor::Start,
             visible: true,
             paint_order_stroke_first: false,
             non_scaling_stroke: false,
+            pointer_events: rabbithole_style::PointerEvents::Auto,
         }
     }
 }
@@ -171,8 +174,8 @@ impl Props {
             }
             .max(0.0);
         }
-        if let Some(v) = spec.font_family {
-            p.font_family = v;
+        if let Some(v) = &spec.font_family {
+            p.font_family = v.clone();
         }
         if let Some(v) = spec.font_weight {
             p.font_weight = v;
@@ -191,6 +194,9 @@ impl Props {
         }
         if let Some(v) = spec.non_scaling_stroke {
             p.non_scaling_stroke = v;
+        }
+        if let Some(v) = spec.pointer_events {
+            p.pointer_events = v;
         }
         p
     }
@@ -246,7 +252,57 @@ fn parse_opacity(s: &str) -> Option<f32> {
     parse_number(s).map(|v| v.clamp(0.0, 1.0))
 }
 
-fn parse_font_family(s: &str) -> Family {
+/// A `font-family` list and the bundled generic family it falls back to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFamily {
+    pub names: std::sync::Arc<[String]>,
+    pub generic: Family,
+}
+
+impl Default for FontFamily {
+    fn default() -> Self {
+        FontFamily { names: std::sync::Arc::from(Vec::new()), generic: Family::Sans }
+    }
+}
+
+impl FontFamily {
+    pub fn select(&self, fonts: &rabbithole_gfx::FontContext, weight: u16, italic: bool) -> rabbithole_gfx::FontId {
+        if self.names.is_empty() {
+            return fonts.select(self.generic, weight, italic);
+        }
+        // (Family lists are matched once per font context state: charts
+        // repeat the same few on every label.)
+        type Key = (usize, (u64, u64), std::sync::Arc<[String]>, u8, u16, bool);
+        thread_local! {
+            static CACHE: std::cell::RefCell<std::collections::HashMap<Key, rabbithole_gfx::FontId>> = std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let generic = match self.generic {
+            Family::Sans => 0,
+            Family::Serif => 1,
+            Family::Mono => 2,
+        };
+        let key: Key = (fonts as *const _ as usize, fonts.selection_generation(), self.names.clone(), generic, weight, italic);
+        if let Some(id) = CACHE.with(|c| c.borrow().get(&key).copied()) {
+            return id;
+        }
+        let id = fonts.select_family(&self.names, self.generic, weight, italic);
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 1024 {
+                c.clear();
+            }
+            c.insert(key, id);
+        });
+        id
+    }
+}
+
+fn parse_font_family(s: &str) -> FontFamily {
+    let names: Vec<String> = s.split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
+    FontFamily { names: std::sync::Arc::from(names), generic: generic_family(s) }
+}
+
+fn generic_family(s: &str) -> Family {
     for fam in s.split(',') {
         let f = fam.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
         if f.is_empty() {
@@ -395,6 +451,11 @@ impl Specified {
                 }
             }
             "display" => self.display_none = v.eq_ignore_ascii_case("none"),
+            "pointer-events" => {
+                if let Some(pe) = rabbithole_style::PointerEvents::parse(v.trim()) {
+                    self.pointer_events = Some(pe);
+                }
+            }
             "paint-order" => {
                 let l = v.to_ascii_lowercase();
                 self.paint_order_stroke_first = Some(l.starts_with("stroke") || (l.contains("stroke") && !l.starts_with("fill") && !l.starts_with("markers fill")));
@@ -473,7 +534,7 @@ pub const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
     "font-size", "font-family", "font-weight", "font-style", "text-anchor", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",
-    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
+    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events",
 ];
 
 /// Serialize CSS tokens back to text (so declaration values can reuse the

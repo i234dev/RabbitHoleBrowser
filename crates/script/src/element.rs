@@ -1765,6 +1765,17 @@ fn focusable_element(doc: &rabbithole_dom::Document, n: NodeId) -> bool {
         && doc.form_control_disabled(n) {
         return false;
     }
+    // Non-rendered SVG containers (and their content) never get focus.
+    if el.ns == Namespace::Svg {
+        let mut cur = Some(n);
+        while let Some(a) = cur {
+            let Some(e) = doc.element(a).filter(|e| e.ns == Namespace::Svg) else { break };
+            if matches!(e.tag.as_str(), "defs" | "symbol" | "clipPath" | "clippath" | "mask" | "marker" | "pattern" | "linearGradient" | "lineargradient" | "radialGradient" | "radialgradient" | "filter") {
+                return false;
+            }
+            cur = doc.parent(a);
+        }
+    }
     // (Editable content keeps focus() working for editing: in design mode
     // and inside editing hosts the editing code places the caret.)
     if doc.explicit_tab_index(n).is_some() || doc.design_mode {
@@ -4104,6 +4115,38 @@ pub(crate) fn install(realm: &mut Realm) {
         ("SVGClipPathElement", "SVGElement"),
         ("SVGMaskElement", "SVGElement"),
         ("SVGFilterElement", "SVGElement"),
+        ("SVGFEBlendElement", "SVGElement"),
+        ("SVGFEColorMatrixElement", "SVGElement"),
+        ("SVGFEComponentTransferElement", "SVGElement"),
+        ("SVGFECompositeElement", "SVGElement"),
+        ("SVGFEConvolveMatrixElement", "SVGElement"),
+        ("SVGFEDiffuseLightingElement", "SVGElement"),
+        ("SVGFEDisplacementMapElement", "SVGElement"),
+        ("SVGFEDistantLightElement", "SVGElement"),
+        ("SVGFEDropShadowElement", "SVGElement"),
+        ("SVGFEFloodElement", "SVGElement"),
+        ("SVGFEGaussianBlurElement", "SVGElement"),
+        ("SVGFEImageElement", "SVGElement"),
+        ("SVGFEMergeElement", "SVGElement"),
+        ("SVGFEMergeNodeElement", "SVGElement"),
+        ("SVGFEMorphologyElement", "SVGElement"),
+        ("SVGFEOffsetElement", "SVGElement"),
+        ("SVGFEPointLightElement", "SVGElement"),
+        ("SVGFESpecularLightingElement", "SVGElement"),
+        ("SVGFESpotLightElement", "SVGElement"),
+        ("SVGFETileElement", "SVGElement"),
+        ("SVGFETurbulenceElement", "SVGElement"),
+        ("SVGComponentTransferFunctionElement", "SVGElement"),
+        ("SVGFEFuncRElement", "SVGComponentTransferFunctionElement"),
+        ("SVGFEFuncGElement", "SVGComponentTransferFunctionElement"),
+        ("SVGFEFuncBElement", "SVGComponentTransferFunctionElement"),
+        ("SVGFEFuncAElement", "SVGComponentTransferFunctionElement"),
+        ("SVGAnimationElement", "SVGElement"),
+        ("SVGAnimateElement", "SVGAnimationElement"),
+        ("SVGSetElement", "SVGAnimationElement"),
+        ("SVGAnimateMotionElement", "SVGAnimationElement"),
+        ("SVGAnimateTransformElement", "SVGAnimationElement"),
+        ("SVGMPathElement", "SVGElement"),
     ] {
         define_class(realm, name, Some(parent), illegal_ctor);
     }

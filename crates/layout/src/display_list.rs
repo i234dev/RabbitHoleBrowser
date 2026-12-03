@@ -111,6 +111,10 @@ pub enum DisplayItem {
     /// Mask of the layer closed by the next `PopLayer` (`mask-image`):
     /// the alpha of these items scales the layer's contribution.
     LayerMask(Vec<DisplayItem>),
+    /// Inside a `LayerMask`: mask layers combined with their
+    /// `mask-composite` operators, bottom layer first in the list's end
+    /// (CSS order), each as (items, operator, luminance).
+    MaskComposite(Vec<(Vec<DisplayItem>, u8, bool)>),
     /// Blend mode (`mix-blend-mode`) of the layer closed by the next
     /// `PopLayer`.
     LayerBlend(u8),
@@ -407,6 +411,9 @@ pub struct HitList {
     pub shapes: Vec<(rabbithole_gfx::path::Polylines, FillRule)>,
     /// Paint-order entries for anonymous summaries, which hit their details host.
     details_summaries: Vec<usize>,
+    /// Entries of inline `<svg>` roots (ascending) with their content
+    /// boxes: their graphics elements are hit inside.
+    svg_roots: Vec<(usize, Rect)>,
 }
 
 impl HitList {
@@ -420,18 +427,34 @@ impl HitList {
     /// All elements under the point, topmost first (like
     /// `document.elementsFromPoint`, without ancestors that were not hit).
     pub fn hit_test_all(&self, vx: f32, vy: f32, page_scroll: (f32, f32)) -> Vec<NodeId> {
+        self.hit_test_all_in(vx, vy, page_scroll, &mut |_, _, _, _| Vec::new())
+    }
+
+    /// [`Self::hit_test_all`] where `svg(root, content_box, x, y)` gives
+    /// the elements hit inside an inline `<svg>` root at local point
+    /// `(x, y)`, topmost first (they come before the root).
+    pub fn hit_test_all_in(&self, vx: f32, vy: f32, page_scroll: (f32, f32), svg: &mut dyn FnMut(NodeId, Rect, f32, f32) -> Vec<NodeId>) -> Vec<NodeId> {
         // Memoized point of each scope: None = not computed, Some(None) =
         // clipped out, Some(Some(p)) = local point.
         let mut memo: Vec<Option<Option<(f32, f32)>>> = vec![None; self.scopes.len()];
         let doc = (vx + page_scroll.0, vy + page_scroll.1);
         let mut out = Vec::new();
-        for e in self.entries.iter().rev() {
+        for (i, e) in self.entries.iter().enumerate().rev() {
             let p = match e.scope {
                 None => Some(doc),
                 Some(s) => self.scope_point(s, doc, (vx, vy), &mut memo),
             };
             if let Some((x, y)) = p {
                 if e.rect.contains(x, y) && !out.contains(&e.node) {
+                    if !self.svg_roots.is_empty() {
+                        if let Ok(k) = self.svg_roots.binary_search_by_key(&i, |r| r.0) {
+                            for n in svg(e.node, self.svg_roots[k].1, x, y) {
+                                if !out.contains(&n) {
+                                    out.push(n);
+                                }
+                            }
+                        }
+                    }
                     out.push(e.node);
                 }
             }
@@ -761,6 +784,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn record_box_hit(&mut self, rect: Rect, b: &LayoutBox) {
         let entry = self.hits.entries.len();
         self.record_hit(rect, b.node);
+        if b.image.is_some() && self.hits.entries.len() != entry && b.node.is_some_and(|n| self.ctx.doc.is_element(n, "svg")) {
+            self.hits.svg_roots.push((entry, b.content_rect));
+        }
         if b.pseudo == Some(PseudoElement::DetailsSummary) && self.hits.entries.len() != entry {
             self.hits.details_summaries.push(entry);
         }
@@ -1278,6 +1304,30 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// The mask of a box with `mask-image` layers: its mask layers painted
     /// like backgrounds (only their alpha matters). An image that has not
     /// loaded yet masks everything out, like in browsers.
+    /// A mask layer `url(#id)` naming an SVG `<mask>` of the document:
+    /// its content rendered for the box's border box.
+    fn svg_mask_image(&self, b: &LayoutBox, layer: &rabbithole_style::BackgroundLayer) -> Option<Arc<rabbithole_gfx::Image>> {
+        let rabbithole_style::BackgroundImage::Url(url) = &layer.image else { return None };
+        let (_, id) = url.rsplit_once('#')?;
+        let doc = self.ctx.doc;
+        let node = doc.element_by_id(id)?;
+        if !doc.tag(node)?.eq_ignore_ascii_case("mask") {
+            return None;
+        }
+        let svg = doc.ancestor_or_self(node, |a| doc.is_element(a, "svg"))?;
+        let styles = self.ctx.styles;
+        let style_of = |n: NodeId, prop: &str| -> Option<String> {
+            let s = styles.get(n)?;
+            match prop {
+                "display" if s.display.is_none() => Some("none".into()),
+                _ => s.svg_props.iter().find(|(p, _)| p == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
+            }
+        };
+        let tree = rabbithole_svg::SvgTree::from_dom(doc, svg, &style_of)?;
+        let bbox = Rect::new(0.0, 0.0, b.rect.w, b.rect.h);
+        tree.render_mask(self.ctx.fonts, id, bbox, 1.0).map(Arc::new)
+    }
+
     fn mask_items(&self, b: &LayoutBox) -> Option<Vec<DisplayItem>> {
         // `none` layers mask nothing; no image at all means no mask.
         if !b.style.mask_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None)) || b.rect.is_empty() {
@@ -1289,6 +1339,27 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         style.background_image = None;
         let geom = BoxGeometry { border: b.rect, padding: b.padding_rect(), content: b.content_rect, radii: [(0.0, 0.0); 4], border_width: style.border_width, scrolled: None };
         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
+        // Layers combined by other operators than `add`, read by their
+        // luminance, or referencing an SVG `<mask>`, are rendered one by one.
+        let layers = &b.style.mask_layers;
+        let svg_masks: Vec<Option<Arc<rabbithole_gfx::Image>>> = layers.iter().map(|l| self.svg_mask_image(b, l)).collect();
+        if layers.iter().any(|l| l.mask_composite != 0 || l.mask_mode == 2) || svg_masks.iter().any(Option::is_some) {
+            let parts = layers.iter().zip(svg_masks).map(|(l, svg)| match svg {
+                // (An SVG mask is read by luminance unless mask-mode says alpha.)
+                Some(image) => {
+                    let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
+                    (vec![DisplayItem::Image { rect: b.rect, src, image, opacity: 1.0, pixelated: false }], l.mask_composite, l.mask_mode != 1)
+                }
+                None => {
+                    let mut one = style.clone();
+                    one.background_layers = vec![l.clone()];
+                    let mut tmp = DisplayList::default();
+                    background::paint_backgrounds(&mut tmp, &geom, &one, self.ctx.background_images, vp);
+                    (tmp.items, l.mask_composite, l.mask_mode == 2)
+                }
+            }).collect();
+            return Some(vec![DisplayItem::MaskComposite(parts)]);
+        }
         let mut tmp = DisplayList::default();
         background::paint_backgrounds(&mut tmp, &geom, &style, self.ctx.background_images, vp);
         Some(tmp.items)
@@ -1820,10 +1891,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn text_mask_items(&mut self, b: &'t LayoutBox) -> Vec<DisplayItem> {
         let start = self.list.items.len();
         let (hits, scopes, scope) = (self.hits.entries.len(), self.hits.scopes.len(), self.scope);
-        let summaries = self.hits.details_summaries.len();
+        let (summaries, svgs) = (self.hits.details_summaries.len(), self.hits.svg_roots.len());
         self.paint_phase(b, Phase::Content);
         self.hits.entries.truncate(hits);
         self.hits.details_summaries.truncate(summaries);
+        self.hits.svg_roots.truncate(svgs);
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
         self.list
