@@ -5,11 +5,13 @@
 // cursors, key ranges, requests and events.
 (function (bindings, exports) {
   'use strict';
+  // Internal state keys shared by the realms of the agent (see agentSymbol).
+  const agentSymbol = (name) => (globalThis.__rhNative && globalThis.__rhNative.agentSymbol) ? globalThis.__rhNative.agentSymbol(name) : Symbol(name);
   const { g, N, EventTarget, Symbol, Map, setTimeout, defineProperty, cloneCodec, stringify, parse } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-  const S = Symbol('idb');
+  const S = agentSymbol('idb.idb');
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const err = (name, msg) => new g.DOMException(msg, name);
   const task = (f) => setTimeout(f, 0);

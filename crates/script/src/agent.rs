@@ -116,6 +116,11 @@ pub(crate) struct AgentTable {
     pub(crate) window_proxy_context: Option<SymbolId>,
     template_fragment_document: Option<SymbolId>,
     pub(crate) live_range_states: Option<rabbithole_js::ObjectId>,
+    /// Symbols the built-in scripts key their internal state with, shared
+    /// by every realm of the agent (`__rhNative.agentSymbol`): a method of
+    /// one realm then works on an object of another, as for platform
+    /// objects.
+    pub(crate) agent_symbols: std::collections::HashMap<String, SymbolId>,
 }
 
 pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {
