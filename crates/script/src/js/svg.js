@@ -1043,7 +1043,28 @@
   let noBoxFor = () => false;
   // display: none from the element's attribute or inline style (cheap:
   // no style flush).
-  const hiddenByMarkup = (n) => n.getAttribute('display') === 'none' || (n.style && n.style.display === 'none');
+  // Conditional processing: systemLanguage (BCP 47 basic filtering against
+  // the user's languages) and requiredExtensions (none supported).
+  const conditionsPass = (n) => {
+    const list = n.getAttribute('systemLanguage');
+    if (list !== null) {
+      const langs = (g.navigator && g.navigator.languages) || ['en-US'];
+      const ok = list.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean).some((t) => langs.some((l) => { l = String(l).toLowerCase(); return l === t || l.startsWith(t + '-'); }));
+      if (!ok) return false;
+    }
+    return n.getAttribute('requiredExtensions') === null;
+  };
+  // Hidden by markup: display none (attribute or inline style), failed
+  // conditions, or a <switch> child that is not the first passing one.
+  const hiddenByMarkup = (n) => {
+    if (n.getAttribute('display') === 'none' || (n.style && n.style.display === 'none') || !conditionsPass(n)) return true;
+    const p = n.parentNode;
+    if (p && p.localName === 'switch' && isSvg(p)) {
+      for (const c of p.children) if (conditionsPass(c)) return c !== n;
+      return true;
+    }
+    return false;
+  };
   if (SG) {
     const getBBox = function getBBox() {
       // (A non-rendered element reports an empty box at the origin.)
@@ -1068,7 +1089,7 @@
     // (The element itself only: its children measure as if rendered.)
     noBoxFor = (el) => hiddenByMarkup(el);
     const noBox = (el) => {
-      if (!el.isConnected) return true;
+      if (!el.isConnected || hiddenByMarkup(el)) return true;
       for (let n = el.parentNode; n && n.nodeType === 1 && isSvg(n); n = n.parentNode) {
         if (NON_RENDERED.includes(n.localName) || hiddenByMarkup(n)) return true;
       }
