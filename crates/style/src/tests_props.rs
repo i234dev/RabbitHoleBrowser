@@ -214,6 +214,11 @@ fn shadows_outline_filter() {
     // opacity() among other filter functions stays in the filter chain.
     assert!((s.opacity - 0.8).abs() < 1e-5);
     assert_eq!(s.filters, vec![FilterOp::Opacity(0.5), FilterOp::Blur(2.0)]);
+    // Calculated amounts are clamped and percentages are fractions.
+    let s = one("filter: brightness(calc(300%)) contrast(calc(-10)) grayscale(calc(2)) hue-rotate(calc(90deg))");
+    assert_eq!(s.filters, vec![FilterOp::Brightness(3.0), FilterOp::Contrast(0.0), FilterOp::Grayscale(1.0), FilterOp::HueRotate(std::f32::consts::FRAC_PI_2)]);
+    let s = one("box-shadow: color(srgb 0 0 0) 1px 1px, rgb(0 0 0) 1px 1px");
+    assert!(s.box_shadow[0].wide && !s.box_shadow[1].wide);
     // A lone opacity() is folded into opacity.
     let s = one("opacity: 0.8; filter: opacity(0.5)");
     assert!((s.opacity - 0.4).abs() < 1e-5 && s.filters.is_empty());
