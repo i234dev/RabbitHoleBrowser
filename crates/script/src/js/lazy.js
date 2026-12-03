@@ -62,5 +62,7 @@
   if (N.waVoiceCreate)
     register('webaudio', 'AudioBuffer AudioParam AudioNode AudioDestinationNode GainNode AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode BaseAudioContext AudioContext OfflineAudioContext webkitAudioContext');
   if (!N.workerInfo())
+    register('sanitizer', 'Sanitizer', 'sanitizerConfig sanitizeCreated sanitizeTree');
+  if (!N.workerInfo())
     register('webrtc', 'RTCSessionDescription RTCIceCandidate RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCError RTCErrorEvent RTCCertificate RTCStatsReport RTCIceTransport RTCIceCandidatePair RTCDtlsTransport RTCSctpTransport RTCDataChannel RTCDataChannelEvent RTCPeerConnection');
 })();
