@@ -651,6 +651,11 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
             style.font_synthesis_style = kws.iter().any(|k| k == "style");
             style.font_synthesis_small_caps = kws.iter().any(|k| k == "small-caps");
+            let (weight, position) = (kws.iter().any(|k| k == "weight"), kws.iter().any(|k| k == "position"));
+            if style.rare.is_some() || !weight || !position {
+                let r = style.rare_mut();
+                (r.font_synthesis_weight, r.font_synthesis_position) = (weight, position);
+            }
         }
         "font-synthesis-small-caps" => match comps {
             [c] => match values::ident(c).as_deref() {
@@ -662,7 +667,19 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         },
         // Bold is never synthesized: `auto` and `none` both render as
         // `none` does.
-        "font-synthesis-weight" => {}
+        "font-synthesis-weight" | "font-synthesis-position" => match comps {
+            [c] => match values::ident(c).as_deref() {
+                Some(k @ ("auto" | "none")) => {
+                    let auto = k == "auto";
+                    if style.rare.is_some() || !auto {
+                        let r = style.rare_mut();
+                        if name == "font-synthesis-weight" { r.font_synthesis_weight = auto } else { r.font_synthesis_position = auto }
+                    }
+                }
+                _ => return true,
+            },
+            _ => return true,
+        },
         "font-synthesis-style" => match comps {
             [c] => match values::ident(c).as_deref() {
                 Some("auto") => style.font_synthesis_style = true,

@@ -684,6 +684,22 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             if name == "will-change" && kws.iter().any(|k| matches!(k.as_str(), "transform" | "opacity")) {
                 style.creates_stacking_context = true;
             }
+            if name == "will-change" {
+                // (The names as written, for getComputedStyle.)
+                let raw: Option<Vec<&str>> = comps.iter().filter(|c| !matches!(c, [Token::Comma])).map(|c| match c {
+                    [Token::Ident(i)] => Some(i.as_str()),
+                    _ => None,
+                }).collect();
+                match raw {
+                    Some(r) if r.len() == 1 && r[0].eq_ignore_ascii_case("auto") => {
+                        if style.rare.is_some() {
+                            style.rare_mut().will_change = None;
+                        }
+                    }
+                    Some(r) if !r.is_empty() => style.rare_mut().will_change = Some(std::rc::Rc::from(r.join(", "))),
+                    _ => {}
+                }
+            }
             if name == "mix-blend-mode" {
                 if let [k] = kws.as_slice() {
                     if let Some(m) = rabbithole_gfx::blend_mode_index(k) {

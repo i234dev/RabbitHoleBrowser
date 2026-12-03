@@ -658,6 +658,19 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             style.container_inline = inline;
             note_container(inline);
         }
+        "caret-color" => match comps {
+            [c] if values::is_ident(c, "auto") => {
+                if style.rare.is_some() {
+                    style.rare_mut().caret_color = None;
+                }
+            }
+            [c] => match values::parse_color_component(c) {
+                Some(values::ColorValue::Color(col)) => style.rare_mut().caret_color = Some(col),
+                Some(values::ColorValue::CurrentColor) => style.rare_mut().caret_color = Some(style.color),
+                None => {}
+            },
+            _ => {}
+        },
         "interpolate-size" => {
             if let [c] = comps {
                 match values::ident(c).as_deref() {
@@ -670,7 +683,6 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
         | "scroll-padding-top" | "scroll-margin-bottom" | "scroll-margin-left" | "scroll-margin-right" | "scrollbar-width"
         | "scrollbar-color" | "scrollbar-gutter" | "column-gap-x"
-        | "caret-color"
         | "image-orientation" | "print-color-adjust" | "-webkit-print-color-adjust" | "touch-action"
         | "-ms-touch-action" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
         | "view-transition-name"

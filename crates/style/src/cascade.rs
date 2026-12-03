@@ -2795,7 +2795,7 @@ fn is_inherited(name: &str) -> bool {
             | "caption-side" | "empty-cells" | "list-style-image" | "text-align-last" | "hyphens" | "font-family-x"
             | "accent-color" | "color-scheme" | "font-variation-settings" | "text-emphasis" | "text-emphasis-style"
             | "text-emphasis-color" | "text-emphasis-position" | "ruby-position" | "line-break" | "text-wrap-style" | "text-autospace"
-            | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
+            | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
             | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
             | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing" | "font-width"
             | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
@@ -2983,6 +2983,22 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "font-synthesis" => {
             to.font_synthesis_style = from.font_synthesis_style;
             to.font_synthesis_small_caps = from.font_synthesis_small_caps;
+            if from.rare.is_some() || to.rare.is_some() {
+                let (weight, position) = (from.rare().font_synthesis_weight, from.rare().font_synthesis_position);
+                let t = to.rare_mut();
+                (t.font_synthesis_weight, t.font_synthesis_position) = (weight, position);
+            }
+        }
+        "font-synthesis-weight" | "font-synthesis-position" | "caret-color" => {
+            if from.rare.is_some() || to.rare.is_some() {
+                let r = from.rare().into_owned();
+                let t = to.rare_mut();
+                match prop {
+                    "font-synthesis-weight" => t.font_synthesis_weight = r.font_synthesis_weight,
+                    "font-synthesis-position" => t.font_synthesis_position = r.font_synthesis_position,
+                    _ => t.caret_color = r.caret_color,
+                }
+            }
         }
         "font-synthesis-style" => to.font_synthesis_style = from.font_synthesis_style,
         "font-synthesis-small-caps" => to.font_synthesis_small_caps = from.font_synthesis_small_caps,
@@ -3356,7 +3372,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "content" => to.content = from.content.clone(),
         "counter-reset" | "counter-set" => to.counter_reset = from.counter_reset.clone(),
         "counter-increment" => to.counter_increment = from.counter_increment.clone(),
-        "quotes" => to.quotes = from.quotes.clone(),
+        "quotes" => {
+            to.quotes = from.quotes.clone();
+            if from.rare.is_some() || to.rare.is_some() {
+                to.rare_mut().quotes = from.rare().quotes;
+            }
+        }
         "pointer-events" => to.pointer_events = from.pointer_events,
         "user-select" => to.user_select = from.user_select,
         "resize" => to.resize = from.resize,
@@ -3387,6 +3408,9 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "isolation" | "will-change" => {
             to.creates_stacking_context = from.creates_stacking_context;
             to.isolate = from.isolate;
+            if prop == "will-change" && (from.rare.is_some() || to.rare.is_some()) {
+                to.rare_mut().will_change = from.rare().will_change.clone();
+            }
         }
         "mix-blend-mode" => {
             to.creates_stacking_context = from.creates_stacking_context;
