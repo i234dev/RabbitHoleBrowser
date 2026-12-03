@@ -2396,7 +2396,8 @@ fn a_href_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
 
 fn url_part(realm: &mut Realm, this: &Value, which: &str) -> JsResult<Value> {
     let n = this_node(realm, this, which)?;
-    let Some(u) = anchor_url(n) else { return Ok(Value::str("")) };
+    // A null URL reads as ":" for protocol and "" for the other parts.
+    let Some(u) = anchor_url(n) else { return Ok(Value::str(if which == "protocol" { ":" } else { "" })) };
     Ok(Value::str(&crate::fetch::url_component(&u, which)))
 }
 

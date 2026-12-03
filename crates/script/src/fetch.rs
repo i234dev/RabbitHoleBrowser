@@ -110,11 +110,23 @@ fn url_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     }
 }
 
+/// WebIDL: an operation called with fewer than its required arguments
+/// throws a TypeError.
+fn require_args(realm: &mut Realm, args: &[Value], required: usize, operation: &str, interface: &str) -> JsResult<()> {
+    if args.len() >= required {
+        return Ok(());
+    }
+    let noun = if required == 1 { "argument" } else { "arguments" };
+    Err(realm.throw_type_error(&format!("Failed to execute '{operation}' on '{interface}': {required} {noun} required, but only {} present.", args.len())))
+}
+
 fn url_can_parse(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    require_args(realm, args, 1, "canParse", "URL")?;
     Ok(Value::Bool(parse_url_args(realm, args)?.is_some()))
 }
 
 fn url_parse_static(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    require_args(realm, args, 1, "parse", "URL")?;
     Ok(match parse_url_args(realm, args)? {
         Some(u) => make_url_object(realm, u),
         None => Value::Null,
@@ -291,7 +303,13 @@ fn params_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
                 for k in keys {
                     let v = realm.get(init.clone(), k.clone())?;
                     let ks = k.as_str().map(|s| s.to_rust_string()).unwrap_or_default();
-                    out.push((ks, realm.to_rust_string(v)?));
+                    let vs = realm.to_rust_string(v)?;
+                    // A record: keys equal after USVString conversion keep
+                    // the first position and the last value.
+                    match out.iter_mut().find(|(kk, _): &&mut (String, String)| *kk == ks) {
+                        Some(pair) => pair.1 = vs,
+                        None => out.push((ks, vs)),
+                    }
                 }
                 out
             }
@@ -309,12 +327,14 @@ fn params_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
 
 fn params_get(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = params_of(realm, &this)?;
+    require_args(realm, args, 1, "get", "URLSearchParams")?;
     let k = arg_str(realm, args, 0)?;
     Ok(params_pairs(realm, o).iter().find(|(kk, _)| *kk == k).map(|(_, v)| Value::str(v)).unwrap_or(Value::Null))
 }
 
 fn params_get_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = params_of(realm, &this)?;
+    require_args(realm, args, 1, "getAll", "URLSearchParams")?;
     let k = arg_str(realm, args, 0)?;
     let vals: Vec<Value> = params_pairs(realm, o).iter().filter(|(kk, _)| *kk == k).map(|(_, v)| Value::str(v)).collect();
     Ok(realm.new_array_value(vals))
@@ -322,6 +342,7 @@ fn params_get_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
 
 fn params_has(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = params_of(realm, &this)?;
+    require_args(realm, args, 1, "has", "URLSearchParams")?;
     let k = arg_str(realm, args, 0)?;
     let v = arg_str_opt(realm, args, 1)?;
     Ok(Value::Bool(params_pairs(realm, o).iter().any(|(kk, vv)| *kk == k && v.as_ref().map(|v| vv == v).unwrap_or(true))))
@@ -329,6 +350,7 @@ fn params_has(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
 
 fn params_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = params_of(realm, &this)?;
+    require_args(realm, args, 2, "set", "URLSearchParams")?;
     let k = arg_str(realm, args, 0)?;
     let v = arg_str(realm, args, 1)?;
     let mut pairs = params_pairs(realm, o);
@@ -354,6 +376,7 @@ fn params_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
 
 fn params_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = params_of(realm, &this)?;
+    require_args(realm, args, 2, "append", "URLSearchParams")?;
     let k = arg_str(realm, args, 0)?;
     let v = arg_str(realm, args, 1)?;
     let mut pairs = params_pairs(realm, o);
@@ -364,6 +387,7 @@ fn params_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
 
 fn params_delete(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = params_of(realm, &this)?;
+    require_args(realm, args, 1, "delete", "URLSearchParams")?;
     let k = arg_str(realm, args, 0)?;
     let v = arg_str_opt(realm, args, 1)?;
     let mut pairs = params_pairs(realm, o);
@@ -3745,6 +3769,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(url, "toJSON", 0, url_to_string);
     let url_ctor_v = realm.obj(url).props.get(&PropertyKey::str("constructor")).map(|p| p.value.clone()).unwrap_or(Value::Undefined);
     if let V::Object(c) = url_ctor_v.v() {
+        // constructor(USVString url, optional USVString base).
+        realm.define_property(c, "length", Value::Number(1.0), rabbithole_js::CONFIGURABLE);
         realm.define_method(c, "canParse", 1, url_can_parse);
         realm.define_method(c, "parse", 1, url_parse_static);
         realm.define_method(c, "createObjectURL", 1, url_create_object_url);
@@ -3766,7 +3792,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(usp, "entries", 0, params_entries);
     realm.define_method(usp, "keys", 0, params_keys);
     realm.define_method(usp, "values", 0, params_values);
-    realm.define_symbol_method(usp, rabbithole_js::realm::SYM_ITERATOR, "[Symbol.iterator]", 0, params_entries);
+    // @@iterator is the same function as entries (WebIDL pair iterator).
+    let entries = realm.obj(usp).props.get(&PropertyKey::str("entries")).map(|p| p.value.clone()).unwrap_or(Value::Undefined);
+    realm.define_property(usp, PropertyKey::Symbol(rabbithole_js::realm::SYM_ITERATOR), entries, rabbithole_js::CONFIGURABLE | rabbithole_js::WRITABLE);
     realm.define_accessor(usp, "size", Some(params_size), None, ACC);
     // Headers
     let h = define_class(realm, "Headers", None, headers_ctor);
