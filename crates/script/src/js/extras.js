@@ -70,7 +70,6 @@
   }
   if (g.Request && !Object.prototype.hasOwnProperty.call(g.Request.prototype, 'bytes')) hidden(g.Request.prototype, 'bytes', function bytes() { return this.arrayBuffer().then((b) => new Uint8Array(b)); });
   if (g.ProcessingInstruction) acc(g.ProcessingInstruction, 'sheet', function () { return null; });
-  if (g.OffscreenCanvasRenderingContext2D) method(g.OffscreenCanvasRenderingContext2D, 'getContextAttributes', function () { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false, colorType: 'unorm8' }; });
   if (g.PerformanceResourceTiming) for (const k of ['workerCacheLookupStart', 'workerRouterEvaluationStart']) acc(g.PerformanceResourceTiming, k, function () { return 0; });
   if (g.PerformanceResourceTiming) for (const k of ['workerMatchedRouterSource', 'workerFinalRouterSource']) acc(g.PerformanceResourceTiming, k, function () { return ''; });
   if (g.Sanitizer) {

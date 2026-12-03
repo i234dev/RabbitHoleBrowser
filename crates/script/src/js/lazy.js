@@ -9,6 +9,7 @@
     g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
+    HTMLImageElementC: g.HTMLImageElement, HTMLVideoElementC: g.HTMLVideoElement,
     invoke: Reflect.apply, UniformFloats: Float32Array, UniformInts: Int32Array,
     cloneCodec: g.__rhClone, stringify: JSON.stringify, parse: JSON.parse,
     uniformLength: getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length').get,
@@ -54,8 +55,10 @@
         },
       });
     }
+    load.loaded = () => values !== undefined;
     return load;
   }
+  const hidden = (o, k, v) => defineProperty(o, k, { __proto__: null, value: v, writable: true, configurable: true });
   register('urlpattern', 'URLPattern');
   register('idb', 'IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBRecord indexedDB');
   register('webgl', 'WebGLObject WebGL2RenderingContext WebGLVertexArrayObject WebGLRenderingContext WebGLShader WebGLProgram WebGLBuffer WebGLTexture WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent',
@@ -84,6 +87,44 @@
     const unit = (name) => function (value) { return typedomHooks().unit(name, value); };
     for (const name of 'number percent em rem ex rex cap rcap ch rch ic ric lh rlh vw svw lvw dvw vh svh lvh dvh vi svi lvi dvi vb svb lvb dvb vmin svmin lvmin dvmin vmax svmax lvmax dvmax cqw cqh cqi cqb cqmin cqmax cm mm Q in pt pc px deg grad rad turn s ms Hz kHz dpi dpcm dppx x fr'.split(' '))
       defineProperty(g.CSS, name, { __proto__: null, value: unit(name), writable: true, configurable: true, enumerable: true });
+  }
+  // Canvas 2D, OffscreenCanvas, ImageData / ImageBitmap: the
+  // HTMLCanvasElement members, createImageBitmap and the clone codec
+  // entries are installed now and load the module when used.
+  const canvas = register('canvas', 'CanvasRenderingContext2D OffscreenCanvasRenderingContext2D OffscreenCanvas CanvasGradient CanvasPattern Path2D ImageData ImageBitmap ImageBitmapRenderingContext TextMetrics',
+    'svgPathPolys measureText canvasMarkDirty canvasSurface canvasSourcePixels');
+  const canvasHooks = () => canvas().__hooks;
+  const invoke = Reflect.apply;
+  const CE = g.HTMLCanvasElement;
+  if (CE) {
+    hidden(CE.prototype, 'getContext', function getContext(type, attrs = {}) { return invoke(canvasHooks().getContext, this, arguments); });
+    // Setting either reflected dimension clears an existing bitmap.
+    for (const dimension of ['width', 'height']) {
+      const descriptor = getOwnPropertyDescriptor(CE.prototype, dimension);
+      if (descriptor && descriptor.set) defineProperty(CE.prototype, dimension, {
+        ...descriptor,
+        set(value) {
+          descriptor.set.call(this, value);
+          if (canvas.loaded()) canvasHooks().dimensionSet(this);
+        },
+      });
+    }
+    hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) { return invoke(canvasHooks().toDataURL, this, arguments); });
+    hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) { return invoke(canvasHooks().toBlob, this, arguments); });
+    hidden(CE.prototype, 'captureStream', function () { return null; });
+  }
+  hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) { return invoke(canvasHooks().createImageBitmap, this, arguments); });
+  const codec = bindings.cloneCodec;
+  if (codec) {
+    // (Only canvases and bitmaps of a loaded module exist to be sent.)
+    // (Loading replaces these with the module's.)
+    for (const k of ['canvasSize', 'checkCanvasTransfer', 'detachCanvas', 'receiveCanvas'])
+      codec[k] = (x) => { canvas(); return codec[k](x); };
+    if (codec.platform) for (const [i, kind] of [[0, 'ImageData'], [1, 'ImageBitmap']]) codec.platform.push({
+      kind,
+      encode: (v) => (canvas.loaded() ? canvasHooks().platform[i].encode(v) : null),
+      decode: (r) => canvasHooks().platform[i].decode(r),
+    });
   }
   if (!N.workerInfo())
     register('webrtc', 'RTCSessionDescription RTCIceCandidate RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCError RTCErrorEvent RTCCertificate RTCStatsReport RTCIceTransport RTCIceCandidatePair RTCDtlsTransport RTCSctpTransport RTCDataChannel RTCDataChannelEvent RTCPeerConnection');
