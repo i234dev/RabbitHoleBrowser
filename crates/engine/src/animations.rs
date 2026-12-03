@@ -166,6 +166,7 @@ enum Prop {
     CaretColor,
     RowRuleWidth,
     RowRuleColor,
+    BackgroundSize,
     /// A `*-rule-inset-*` longhand: row (else column), and 0 cap-start,
     /// 1 cap-end, 2 junction-start, 3 junction-end.
     RuleInset(bool, u8),
@@ -478,6 +479,7 @@ const ALL: &[Prop] = &[
     Prop::ColumnRuleColor,
     Prop::RowRuleWidth,
     Prop::RowRuleColor,
+    Prop::BackgroundSize,
     Prop::RuleInset(false, 0),
     Prop::RuleInset(false, 1),
     Prop::RuleInset(false, 2),
@@ -692,6 +694,7 @@ impl Prop {
             Prop::AccentColor => "accent-color",
             Prop::CaretColor => "caret-color",
             Prop::RowRuleWidth => "row-rule-width",
+            Prop::BackgroundSize => "background-size",
             Prop::RowRuleColor => "row-rule-color",
             Prop::RuleInset(row, i) => {
                 const NAMES: [&str; 8] = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end",
@@ -749,7 +752,7 @@ impl Prop {
             "mask-position-x" | "mask-position-y" => self == MaskPosition,
             "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset),
             "inset" => matches!(self, Top | Right | Bottom | Left),
-            "background" => matches!(self, BackgroundColor | BackgroundPosition),
+            "background" => matches!(self, BackgroundColor | BackgroundPosition | BackgroundSize),
             "background-position-x" | "background-position-y" => self == BackgroundPosition,
             "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings),
             "font-width" => self == FontStretch,
@@ -761,7 +764,7 @@ impl Prop {
             "page-break-after" => self == BreakAfter,
             "page-break-inside" => self == BreakInside,
             "column-rule" => matches!(self, ColumnRuleWidth | ColumnRuleColor | ColumnRuleStyle),
-            n if n.contains("rule") && matches!(self, ColumnRuleWidth | ColumnRuleColor | ColumnRuleStyle | RowRuleWidth | RowRuleColor | RuleInset(..)) => {
+            n if matches!(self, ColumnRuleWidth | ColumnRuleColor | ColumnRuleStyle | RowRuleWidth | RowRuleColor | RuleInset(..)) && rabbithole_style::props::gaps::property(n).is_some() => {
                 rabbithole_style::props::gaps::longhands(n).is_some_and(|l| l.contains(&self.name()))
             }
             // Flow-relative properties, as in horizontal-tb, ltr text.
@@ -870,12 +873,56 @@ enum Val {
     Basis(Length, bool),
     /// A color or `auto` (`None`, discrete).
     OptColor(Option<Color>),
+    /// Layer sizes (`background-size`).
+    Sizes(Vec<rabbithole_style::BackgroundSize>),
+    /// An `offset-path: ray()` in its reference box.
+    Ray(rabbithole_style::props::motion::Ray, rabbithole_style::ShapeBox),
     /// A gap decoration width list (CSS Gaps 1).
     GapW(Vec<rabbithole_style::GapEntry<f32>>),
     /// A gap decoration color list.
     GapC(Vec<rabbithole_style::GapEntry<Color>>),
     /// A `*-rule-inset-*` value.
     Inset(rabbithole_style::GapInset),
+}
+
+/// Layer sizes interpolate component by component (`auto` only with
+/// `auto`, keywords discretely); results are not negative.
+fn lerp_bg_size(a: &rabbithole_style::BackgroundSize, b: &rabbithole_style::BackgroundSize, t: f32) -> Option<rabbithole_style::BackgroundSize> {
+    use rabbithole_style::BackgroundSize as S;
+    let auto = |s: &S| match s { S::Auto => S::Explicit(Length::Auto, Length::Auto), other => *other };
+    match (auto(a), auto(b)) {
+        (S::Explicit(w, h), S::Explicit(x, y)) => {
+            let one = |p: &Length, q: &Length| -> Option<Length> {
+                if p.is_auto() && q.is_auto() { return Some(Length::Auto); }
+                if p.is_auto() || q.is_auto() { return None; }
+                Some(match lerp_lp(p, q, t)? {
+                    Length::Px(v) => Length::Px(v.max(0.0)),
+                    Length::Percent(v) => Length::Percent(v.max(0.0)),
+                    l => l,
+                })
+            };
+            Some(match (one(&w, &x)?, one(&h, &y)?) {
+                (Length::Auto, Length::Auto) => S::Auto,
+                (w, h) => S::Explicit(w, h),
+            })
+        }
+        (p, q) if p == q => Some(p),
+        _ => None,
+    }
+}
+
+/// Rays interpolate their angles (and positions) when their size and
+/// `contain` match and both or neither have a position.
+fn lerp_ray(a: &rabbithole_style::props::motion::Ray, b: &rabbithole_style::props::motion::Ray, t: f32) -> Option<rabbithole_style::props::motion::Ray> {
+    if a.size != b.size || a.contain != b.contain {
+        return None;
+    }
+    let at = match (&a.at, &b.at) {
+        (None, None) => None,
+        (Some(p), Some(q)) => Some(lerp_pair(p, q, t)?),
+        _ => return None,
+    };
+    Some(rabbithole_style::props::motion::Ray { angle: lerp(a.angle, b.angle, t), at, ..*a })
 }
 
 /// A color list with currentcolor resolved.
@@ -1038,7 +1085,10 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         OffsetRotate => Val::MotionRotation(s.motion().rotate),
         OffsetPosition => Val::MotionPosition(s.motion().position),
         OffsetAnchor => Val::MotionPosition(s.motion().anchor),
-        OffsetPath => Val::Cp(s.motion().path.clone(), s.motion().explicit_center),
+        OffsetPath => match (s.motion().ray, s.motion().path.as_deref()) {
+            (Some(r), Some(rabbithole_style::ClipPath::Box(b))) => Val::Ray(r, *b),
+            _ => Val::Cp(s.motion().path.clone(), s.motion().explicit_center),
+        },
         AlignContent => Val::Distribution(s.align_content, s.align_content_flags),
         JustifyContent => Val::Distribution(s.justify_content, s.justify_content_flags),
         AlignSelf => Val::ItemAlignment(s.align_self, s.align_self_flags),
@@ -1141,6 +1191,11 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
+        BackgroundSize => Val::Sizes(if s.background_layers.is_empty() {
+            vec![rabbithole_style::BackgroundSize::Auto]
+        } else {
+            s.background_layers.iter().map(|l| l.size).collect()
+        }),
         BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
             vec![(Length::Percent(0.0), Length::Percent(0.0))]
         } else {
@@ -1263,6 +1318,14 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (CaretColor, Val::OptColor(c)) => {
             if c.is_some() || s.rare.is_some() {
                 s.rare_mut().caret_color = *c;
+            }
+        }
+        (BackgroundSize, Val::Sizes(list)) if !list.is_empty() => {
+            if s.background_layers.is_empty() {
+                s.background_layers.push(rabbithole_style::BackgroundLayer::default());
+            }
+            for (i, layer) in s.background_layers.iter_mut().enumerate() {
+                layer.size = list[i % list.len()];
             }
         }
         (BackgroundPosition, Val::Positions(list)) if !list.is_empty() => {
@@ -1477,7 +1540,14 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (OffsetPath, Val::Cp(path, explicit)) => {
             let m = s.motion_mut();
             m.path.clone_from(path);
+            m.ray = None;
             m.explicit_center = *explicit;
+        }
+        (OffsetPath, Val::Ray(r, b)) => {
+            let m = s.motion_mut();
+            m.path = Some(std::sync::Arc::new(rabbithole_style::ClipPath::Box(*b)));
+            m.ray = Some(*r);
+            m.explicit_center = r.at.is_some();
         }
         (ShapeOutside, Val::Cp(c, explicit)) => {
             s.shape_outside = c.clone();
@@ -2603,6 +2673,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => {
             lerp_lp(x, y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
         }
+        (Val::Ray(x, bx), Val::Ray(y, by)) => lerp_ray(x, y, t).filter(|_| bx == by).map(|r| Val::Ray(r, *bx)).unwrap_or_else(discrete),
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(t).tracks(x, y).map(Val::Tracks).unwrap_or_else(discrete),
         // Finite tolerances interpolate as non-negative lengths.
         (Val::Tolerance(Some(x)), Val::Tolerance(Some(y))) if !matches!(x, Length::Px(v) if v.is_infinite()) && !matches!(y, Length::Px(v) if v.is_infinite()) => {
@@ -2642,6 +2713,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, t).map(Val::Svg).unwrap_or_else(discrete),
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, t).map(Val::Positions).unwrap_or_else(discrete),
+        (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, t)).map(Val::Sizes).unwrap_or_else(discrete),
         // Integers interpolate rounded to the nearest (CSS Values 4 §3.1).
         (Val::Count(Some(x)), Val::Count(Some(y))) => Val::Count(Some((lerp(*x as f32, *y as f32, t) + 0.5 + 1e-4).floor().max(1.0) as u32)),
         (Val::OptPx(Some(x)), Val::OptPx(Some(y))) => Val::OptPx(Some(lerp(*x, *y, t).max(0.0))),
@@ -3808,14 +3880,116 @@ fn rendered(page: &Page, node: NodeId) -> bool {
 /// their items pairwise.
 fn accumulate_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
+        (Val::T(a), Val::T(b)) if a.len() == b.len() && !a.is_empty() => match a.iter().zip(b).map(|(x, y)| accumulate_transform(x, y)).collect::<Option<Vec<_>>>() {
+            Some(list) => Val::T(list),
+            None => add_values(under, v),
+        },
         (Val::Fl(a), Val::Fl(b)) => accumulate_filters(a, b).map(Val::Fl).unwrap_or_else(|| v.clone()),
         _ => add_values(under, v),
     }
 }
 
+/// Two transform functions of the same kind accumulated (CSS Transforms
+/// 2 §16: translations and rotations add, scale factors add their
+/// differences from one).
+fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp> {
+    use TransformOp::*;
+    let sc = |p: f32, q: f32| p + q - 1.0;
+    Some(match (a, b) {
+        (Translate(x, y), Translate(u, v)) => Translate(add_lp(*x, *u)?, add_lp(*y, *v)?),
+        (Translate3d(x, y, z), Translate3d(u, v, w)) => Translate3d(add_lp(*x, *u)?, add_lp(*y, *v)?, z + w),
+        (Scale(x, y), Scale(u, v)) => Scale(sc(*x, *u), sc(*y, *v)),
+        (Scale3d(x, y, z), Scale3d(u, v, w)) => Scale3d(sc(*x, *u), sc(*y, *v), sc(*z, *w)),
+        (Rotate(r), Rotate(q)) => Rotate(r + q),
+        (Rotate3d(x, y, z, r), Rotate3d(u, v, w, q)) if (x, y, z) == (u, v, w) => Rotate3d(*x, *y, *z, r + q),
+        (Skew(x, y), Skew(u, v)) => Skew(x + u, y + v),
+        (SkewX(x), SkewX(u)) => SkewX(x + u),
+        (SkewY(y), SkewY(v)) => SkewY(y + v),
+        _ => return None,
+    })
+}
+
+/// `under` composited with `v` for property `p` (`add`, or `accumulate`).
+/// The individual transform properties combine into one function
+/// (CSS Transforms 2 §6: translations add, scales multiply, rotations
+/// compose).
+fn compose_values(p: Prop, under: &Val, v: &Val, accumulate: bool) -> Val {
+    if let (Prop::Translate | Prop::Rotate | Prop::Scale, Val::T(a), Val::T(b)) = (p, under, v) {
+        if let Some(op) = compose_individual(p, a.first(), b.first()) {
+            return Val::T(op.into_iter().collect());
+        }
+        return v.clone();
+    }
+    if accumulate { accumulate_values(under, v) } else { add_values(under, v) }
+}
+
+/// One individual transform function added to another (`None` = `none`).
+fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>) -> Option<Option<TransformOp>> {
+    let (Some(a), Some(b)) = (a, b) else { return Some(a.or(b).cloned()) };
+    Some(Some(match p {
+        Prop::Translate => {
+            let parts = |t: &TransformOp| match *t {
+                TransformOp::Translate(x, y) => Some((x, y, 0.0, false)),
+                TransformOp::Translate3d(x, y, z) => Some((x, y, z, true)),
+                _ => None,
+            };
+            let ((x1, y1, z1, d1), (x2, y2, z2, d2)) = (parts(a)?, parts(b)?);
+            let (x, y) = (add_lp(x1, x2)?, add_lp(y1, y2)?);
+            if d1 || d2 { TransformOp::Translate3d(x, y, z1 + z2) } else { TransformOp::Translate(x, y) }
+        }
+        Prop::Scale => {
+            let parts = |t: &TransformOp| match *t {
+                TransformOp::Scale(x, y) => Some((x, y, 1.0, false)),
+                TransformOp::Scale3d(x, y, z) => Some((x, y, z, true)),
+                _ => None,
+            };
+            let ((x1, y1, z1, d1), (x2, y2, z2, d2)) = (parts(a)?, parts(b)?);
+            if d1 || d2 { TransformOp::Scale3d(x1 * x2, y1 * y2, z1 * z2) } else { TransformOp::Scale(x1 * x2, y1 * y2) }
+        }
+        _ => {
+            let parts = |t: &TransformOp| match *t {
+                TransformOp::Rotate(r) => Some((0.0, 0.0, 1.0, r, false)),
+                TransformOp::Rotate3d(x, y, z, r) => Some((x, y, z, r, true)),
+                _ => None,
+            };
+            let ((x1, y1, z1, r1, d1), (x2, y2, z2, r2, d2)) = (parts(a)?, parts(b)?);
+            let n1 = (x1 * x1 + y1 * y1 + z1 * z1).sqrt();
+            let n2 = (x2 * x2 + y2 * y2 + z2 * z2).sqrt();
+            if n1 == 0.0 || n2 == 0.0 {
+                return Some(Some(b.clone()));
+            }
+            let (u1, u2) = ((x1 / n1, y1 / n1, z1 / n1), (x2 / n2, y2 / n2, z2 / n2));
+            let same = (u1.0 - u2.0).abs() < 1e-5 && (u1.1 - u2.1).abs() < 1e-5 && (u1.2 - u2.2).abs() < 1e-5;
+            if same {
+                if d1 || d2 { TransformOp::Rotate3d(x1, y1, z1, r1 + r2) } else { TransformOp::Rotate(r1 + r2) }
+            } else {
+                // Quaternion product: the second rotation after the first.
+                let q = |(x, y, z): (f32, f32, f32), r: f32| {
+                    let (s, c) = (r / 2.0).sin_cos();
+                    (c, x * s, y * s, z * s)
+                };
+                let (w1, a1, b1, c1) = q(u1, r1);
+                let (w2, a2, b2, c2) = q(u2, r2);
+                let w = w2 * w1 - a2 * a1 - b2 * b1 - c2 * c1;
+                let x = w2 * a1 + a2 * w1 + b2 * c1 - c2 * b1;
+                let y = w2 * b1 - a2 * c1 + b2 * w1 + c2 * a1;
+                let z = w2 * c1 + a2 * b1 - b2 * a1 + c2 * w1;
+                let angle = 2.0 * w.clamp(-1.0, 1.0).acos();
+                let n = (x * x + y * y + z * z).sqrt();
+                if n < 1e-6 { TransformOp::Rotate3d(0.0, 0.0, 1.0, 0.0) } else { TransformOp::Rotate3d(x / n, y / n, z / n, angle) }
+            }
+        }
+    }))
+}
+
 /// `under` composited with `v` (`add`).
 fn add_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
+        // (Angles add when both follow the path or neither does.)
+        (Val::MotionRotation(a), Val::MotionRotation(b)) if a.follows_path == b.follows_path => Val::MotionRotation(rabbithole_style::props::motion::OffsetRotate {
+            follows_path: a.follows_path,
+            degrees: a.degrees + b.degrees,
+        }),
         (Val::GapW(_), Val::GapW(_) | Val::F(_)) | (Val::F(_), Val::GapW(_)) => match (gap_widths(under), gap_widths(v)) {
             (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| Some(p + q)).map(Val::GapW).unwrap_or_else(|| v.clone()),
             _ => v.clone(),
@@ -3896,6 +4070,13 @@ fn add_values(under: &Val, v: &Val) -> Val {
             _ => v.clone(),
         },
         (Val::Positions(a), Val::Positions(b)) => zip_lists(a, b, |p, q| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?))).map(Val::Positions).unwrap_or_else(|| v.clone()),
+        (Val::Sizes(a), Val::Sizes(b)) => zip_lists(a, b, |p, q| match (p, q) {
+            (rabbithole_style::BackgroundSize::Explicit(w, h), rabbithole_style::BackgroundSize::Explicit(x, y)) => {
+                let one = |a: &Length, b: &Length| if a.is_auto() && b.is_auto() { Some(Length::Auto) } else if a.is_auto() || b.is_auto() { None } else { add_lp(*a, *b) };
+                Some(rabbithole_style::BackgroundSize::Explicit(one(w, x)?, one(h, y)?))
+            }
+            _ => None,
+        }).map(Val::Sizes).unwrap_or_else(|| v.clone()),
         (Val::Adjust(Some((m, Some(a)))), Val::Adjust(Some((n, Some(b))))) if m == n => Val::Adjust(Some((*m, Some(a + b)))),
         (Val::Axes(a), Val::Axes(b)) => zip_axes(a, b, |p, q| p + q).map(Val::Axes).unwrap_or_else(|| v.clone()),
         (Val::Origin(a, az), Val::Origin(b, bz)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
@@ -3940,8 +4121,8 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
             let Some((_, v)) = f.values.iter().find(|(q, _)| *q == pr) else { continue };
             let v = match f.composite.unwrap_or(composite) {
                 Composite::Replace => v.clone(),
-                Composite::Add => add_values(&underlying, v),
-                Composite::Accumulate => accumulate_values(&underlying, v),
+                Composite::Add => compose_values(pr, &underlying, v, false),
+                Composite::Accumulate => compose_values(pr, &underlying, v, true),
             };
             ks.push((f.offset, &f.easing, v));
         }
@@ -3994,6 +4175,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
             matches!((gap_color_list(a), gap_color_list(b)), (Some(x), Some(y)) if combine_gap_lists(&x, &y, |p, _| Some(*p)).is_some())
         }
         (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => lerp_lp(x, y, 0.5).is_some(),
+        (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && lerp_ray(x, y, 0.5).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
@@ -4017,6 +4199,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, 0.5).is_some(),
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
+        (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),
         _ => false,
@@ -4078,8 +4261,8 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
-                Composite::Add => add_values(&underlying, value),
-                Composite::Accumulate => accumulate_values(&underlying, value),
+                Composite::Add => compose_values(pr, &underlying, value, false),
+                Composite::Accumulate => compose_values(pr, &underlying, value, true),
             };
             Some((f.offset, composed))
         }).collect();
