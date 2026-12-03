@@ -786,6 +786,10 @@ impl Context {
         }
         let webgl1_formats = matches!(format, gl::RGBA4 | gl::RGB565 | gl::RGB5_A1 | gl::DEPTH_COMPONENT16 | gl::STENCIL_INDEX8 | gl::DEPTH_STENCIL);
         // Integer formats (WebGL 2) and float formats (EXT_color_buffer_float) store texels.
+        // Multisampled packed depth-stencil storage is not available (WebGL 2 §5.x).
+        if self.webgl2() && samples > 0 && format == gl::DEPTH_STENCIL {
+            return Err(Error::InvalidOperation);
+        }
         let wide = format::sized(format).filter(|f| {
             self.webgl2() && wide_format(f) && ((matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable) || (float_renderable(format) && self.has_ext("EXT_color_buffer_float")))
         });
@@ -797,9 +801,6 @@ impl Context {
             None => renderbuffer_bits(format).ok_or(Error::InvalidEnum)?,
         };
         if !webgl1_formats && !self.webgl2() {
-            return Err(Error::InvalidEnum);
-        }
-        if self.webgl2() && format == gl::DEPTH_STENCIL && samples > 0 {
             return Err(Error::InvalidEnum);
         }
         if samples > 4 {
@@ -952,7 +953,9 @@ impl Context {
         if !matches!(t.target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY) {
             return Err(Error::InvalidOperation);
         }
-        if level < 0 || layer < 0 || layer as u32 >= if t.target == gl::TEXTURE_3D { 256 } else { 256 } {
+        // Level and layer must exist for the texture's target (3D: 2048 deep, arrays: 256 layers).
+        let (max_layers, max_levels) = if t.target == gl::TEXTURE_3D { (2048, 12) } else { (256, 13) };
+        if level < 0 || level >= max_levels || layer < 0 || layer as u32 >= max_layers {
             return Err(Error::InvalidValue);
         }
         self.attach(fb, attachment, Attach::Texture { id: texture, face: 0, level: level as u32, layer: layer as u32 })

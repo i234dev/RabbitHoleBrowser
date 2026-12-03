@@ -491,6 +491,9 @@
       required('readPixels', 7, arguments); const s = state(this); width |= 0; height |= 0; x |= 0; y |= 0;
       if (width < 0 || height < 0) { flag(s, GL.INVALID_VALUE); return; }
       // WebGL 2 reads integer and float buffers with their own format/type pair.
+      // Unknown formats and types are INVALID_ENUM; known but unsupported pairs INVALID_OPERATION.
+      const [formats, types] = readEnums[s.version === 2 ? 1 : 0];
+      if (!formats.includes(format >>> 0) || !types.includes(type >>> 0)) { flag(s, GL.INVALID_ENUM); return; }
       const kind = s.version === 2 ? call(s, 'readKind').value | 0 : 0;
       const [wantFormat, wantType, View] = readCombos[kind];
       if ((format >>> 0) !== wantFormat || (type >>> 0) !== wantType) { flag(s, GL.INVALID_OPERATION); return; }
@@ -720,6 +723,10 @@
     return { start, stride, length: width && height ? start + (height - 1) * stride + width * bpp : 0 };
   }
   // readPixels format, type and array type by read buffer kind (normalized, float, int, uint).
+  const readEnums = [
+    [[0x1908, 0x1907, 0x1906], [0x1401, 0x8363, 0x8033, 0x8034, 0x1406]],
+    [[0x1908, 0x1907, 0x1906, 0x1903, 0x8227, 0x8D94, 0x8228, 0x8D98, 0x8D99, 0x1909, 0x190A], [0x1401, 0x1400, 0x1403, 0x1402, 0x1405, 0x1404, 0x140B, 0x1406, 0x8033, 0x8034, 0x8363, 0x8368, 0x8C3B, 0x8C3E]],
+  ];
   const readCombos = [[0x1908, 0x1401, Uint8Array], [0x1908, 0x1406, Float32Array], [0x8D99, 0x1404, Int32Array], [0x8D99, 0x1405, Uint32Array]];
   function isSource(v) { return v !== null && typeof v === 'object' && !ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer); }
   // Shared texImage/texSubImage 2D/3D path. `dims` is 2 or 3.
@@ -957,8 +964,19 @@
     gl2('vertexAttribI4uiv', (s, location, v) => { const i = index(s, location); const a = Array.from(v); if (a.length < 4) { flag(s, GL.INVALID_VALUE); return; } if (i !== null) attribInt(s, i, a[0] >>> 0, a[1] >>> 0, a[2] >>> 0, a[3] >>> 0, false); });
     hidden(WebGL2RenderingContext.prototype, 'drawRangeElements', function (mode, start, end, count, type, off) { const s = state(this); if (s.version !== 2) throw new TypeError('Illegal invocation'); if ((end >>> 0) < (start >>> 0)) { flag(s, GL.INVALID_VALUE); return; } this.drawElements(mode, count, type, off); });
     gl2('getFragDataLocation', (s, program, name) => { const p = owned(s, program, 'Program'); if (!p) return -1; const r = call(s, 'fragDataLocation', p.id, String(name)); return r.error ? -1 : r.value; });
-    gl2('invalidateFramebuffer', (s, target) => { target >>>= 0; if (![0x8D40, 0x8CA8, 0x8CA9].includes(target)) flag(s, GL.INVALID_ENUM); });
-    gl2('invalidateSubFramebuffer', (s, target) => { target >>>= 0; if (![0x8D40, 0x8CA8, 0x8CA9].includes(target)) flag(s, GL.INVALID_ENUM); });
+    // Invalidation is a hint the software renderer may ignore; only arguments are checked.
+    const invalidate = (s, target, attachments, sub) => {
+      target >>>= 0; if (![0x8D40, 0x8CA8, 0x8CA9].includes(target)) { flag(s, GL.INVALID_ENUM); return; }
+      const list = Array.from(attachments, (a) => a >>> 0), fb = target === 0x8CA8 ? s.readFramebuffer : s.drawFramebuffer;
+      for (const a of list) {
+        const ok = fb ? (a >= GL.COLOR_ATTACHMENT0 && a < GL.COLOR_ATTACHMENT0 + 16) || [GL.DEPTH_ATTACHMENT, GL.STENCIL_ATTACHMENT, 0x821A].includes(a) : [0x1800, 0x1801, 0x1802].includes(a);
+        if (!ok) { flag(s, GL.INVALID_ENUM); return; }
+        if (fb && a >= GL.COLOR_ATTACHMENT0 + 4 && a < GL.COLOR_ATTACHMENT0 + 16) { flag(s, GL.INVALID_OPERATION); return; }
+      }
+      if (sub && (sub[2] < 0 || sub[3] < 0)) flag(s, GL.INVALID_VALUE);
+    };
+    gl2('invalidateFramebuffer', (s, target, attachments) => invalidate(s, target, attachments, null));
+    gl2('invalidateSubFramebuffer', (s, target, attachments, x, y, w, h) => invalidate(s, target, attachments, [x | 0, y | 0, w | 0, h | 0]));
     const clearBuffer = (kind) => (s, buffer, drawbuffer, values, srcOffset = 0) => {
       buffer >>>= 0; const list = Array.from(values); const need = buffer === 0x1800 ? 4 : 1; const off = srcOffset >>> 0;
       if (list.length - off < need) { flag(s, GL.INVALID_VALUE); return; }

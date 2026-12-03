@@ -104,7 +104,13 @@ impl Context {
         let Some(e) = self.programs.get(&self.current_program).and_then(|p| p.executable.as_ref()) else { return Ok(()) };
         use framebuffer::BufferKind::*;
         use glsl::types::Scalar;
+        // WebGL 2 §5.x: an active draw buffer without a matching output is an error
+        // unless nothing can be written (rasterizer discard or a fully closed color mask).
+        let writes = !self.rasterizer_discard && self.color_mask.iter().any(|m| *m);
         for (kind, output) in self.draw_buffer_kinds().iter().zip(e.output_kinds) {
+            if kind.is_some() && output.is_none() && writes && self.webgl2() && self.draw_framebuffer != 0 {
+                return Err(Error::InvalidOperation);
+            }
             if let (Some(kind), Some(output)) = (kind, output) {
                 let ok = matches!((kind, output), (Normalized | Float, Scalar::Float) | (Int, Scalar::Int) | (Uint, Scalar::Uint));
                 if !ok {
