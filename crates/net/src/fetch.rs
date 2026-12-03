@@ -2041,9 +2041,16 @@ fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> b
 }
 
 fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
-    let value = headers.iter().find(|(name, _)| name == "content-type")
-        .map_or("", |(_, value)| value.as_str());
-    parse_content_type(&native_response_value(value))
+    let mut values = headers.iter().filter(|(name, _)| name == "content-type").map(|(_, value)| value.as_str()).peekable();
+    let Some(&first) = values.peek() else { return parse_content_type("") };
+    // Fetch's "extract a MIME type" over every Content-Type value (the
+    // last valid type wins; a charset carries over within one essence).
+    // Without a valid type, the first value is read leniently as before.
+    let extracted = crate::mime::from_content_type_headers(values);
+    if extracted.is_empty() {
+        return parse_content_type(&native_response_value(first));
+    }
+    parse_content_type(&native_response_value(&extracted))
 }
 
 fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (String, RequestHeaderValue)> {
