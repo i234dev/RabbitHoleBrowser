@@ -697,18 +697,28 @@ impl Engine {
             } else {
                 // `inside`: a descendant of the root changed (else the
                 // root's own attributes or style).
+                // (Outermost svg of each parent already walked.)
+                let mut tops: HashMap<NodeId, Option<NodeId>> = HashMap::new();
                 let mut consider = |n: NodeId, inside: bool| {
                     if !in_svg(doc, n) {
                         return;
                     }
-                    let mut top = None;
-                    let mut cur = Some(n);
-                    while let Some(c) = cur {
-                        if doc.is_element(c, "svg") {
-                            top = Some(c);
-                        }
-                        cur = doc.parent(c);
-                    }
+                    let own = doc.is_element(n, "svg").then_some(n);
+                    let parent_top = match doc.parent(n) {
+                        None => None,
+                        Some(p) => *tops.entry(p).or_insert_with(|| {
+                            let mut top = None;
+                            let mut cur = Some(p);
+                            while let Some(c) = cur {
+                                if doc.is_element(c, "svg") {
+                                    top = Some(c);
+                                }
+                                cur = doc.parent(c);
+                            }
+                            top
+                        }),
+                    };
+                    let top = parent_top.or(own);
                     let Some(t) = top.filter(|t| rendered.contains(t)) else { return };
                     if t == n && !inside {
                         if !stale.contains(&t) {
