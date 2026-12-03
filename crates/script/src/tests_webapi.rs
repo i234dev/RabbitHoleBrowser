@@ -4953,6 +4953,27 @@ fn resource_timing_records_from_the_embedder() {
     assert_eq!(out, ["img,404,text/javascript,310,http/1.1,true img,0,,0,,true img,0,,310,http/1.1,true"]);
 }
 
+/// The resource timing buffer is bounded: entries past its size wait in a
+/// secondary buffer for resourcetimingbufferfull and never reach the
+/// other entry lists.
+#[test]
+fn resource_timing_buffer_is_bounded() {
+    use crate::ResourceTiming;
+    let (mut env, mut host) = setup("<!doctype html>");
+    run(&mut env, &mut host, "performance.setResourceTimingBufferSize(2); performance.mark('m');");
+    let origin = env.url.origin();
+    let records: Vec<_> = (0..5).map(|i| ResourceTiming {
+        name: format!("{origin}/{i}.png"), url: format!("{origin}/{i}.png"), initiator_type: "img", start_ms: 1.0, response_ms: 2.0, status: 200,
+        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: String::new(),
+        content_encoding: String::new(), content_length: None, timing_allow_origin: None,
+    }).collect();
+    host.deliver_resource_timings(&mut env, &records);
+    let out = run(&mut env, &mut host, r#"
+        console.log([performance.getEntriesByType('resource').length, performance.getEntries().length, performance.getEntriesByType('mark').length, performance.getEntriesByName(location.origin + '/4.png').length].join(','));
+    "#);
+    assert_eq!(out, ["2,5,1,0"]);
+}
+
 /// URLPattern.compareComponent and generate() (tentative, as Chromium):
 /// specificity order of parts, and URLs from named segment groups.
 #[test]

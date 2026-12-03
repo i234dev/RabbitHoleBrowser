@@ -172,9 +172,11 @@
   Object.defineProperty(P.prototype, 'interactionCount', { get() { return 0; }, configurable: true, enumerable: true });
   const eventCounts = new Map();
   pm('toJSON', function toJSON() { return { timeOrigin: origin, timing: timingObj.toJSON(), navigation: navigationObj.toJSON(), eventCounts: {} }; });
-  const visible = () => entries.filter((e) => e.entryType !== 'resource' || resourceBuffer.includes(e));
-  pm('getEntries', function getEntries() { return visible().slice().sort((a, b) => a.startTime - b.startTime); });
-  pm('getEntriesByType', function getEntriesByType(type) { return visible().filter((e) => e.entryType === String(type)); });
+  // Resource entries live only in the (bounded) resource timing buffer;
+  // `entries` holds the other types.
+  const visible = () => entries.concat(resourceBuffer);
+  pm('getEntries', function getEntries() { return visible().sort((a, b) => a.startTime - b.startTime); });
+  pm('getEntriesByType', function getEntriesByType(type) { type = String(type); return type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type); });
   pm('getEntriesByName', function getEntriesByName(name, type) { return visible().filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); });
   pm('mark', function mark(name, options) {
     if (TIMING_FIELDS.includes(String(name))) throw new SyntaxError(`Failed to execute 'mark' on 'Performance': '${name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`);
@@ -238,6 +240,26 @@
     if (/\+xml$/.test(essence) || essence === 'text/xml' || essence === 'application/xml') return 'application/xml';
     return essence;
   }
+  // Resource Timing buffering: a full buffer queues entries in a secondary
+  // buffer and fires one resourcetimingbufferfull task; what still does
+  // not fit after the event handlers ran is dropped.
+  let secondary = [], bufferFullPending = false;
+  function bufferResource(e) {
+    if (!secondary.length && resourceBuffer.length < bufferSize) { resourceBuffer.push(e); return; }
+    secondary.push(e);
+    if (bufferFullPending) return;
+    bufferFullPending = true;
+    setTimeout(() => {
+      while (secondary.length) {
+        const before = secondary.length;
+        if (resourceBuffer.length >= bufferSize) perf.dispatchEvent(new Event('resourcetimingbufferfull'));
+        while (secondary.length && resourceBuffer.length < bufferSize) resourceBuffer.push(secondary.shift());
+        if (secondary.length === before) break;
+      }
+      secondary = [];
+      bufferFullPending = false;
+    }, 0);
+  }
   function addResource(name, initiatorType, start, responseStart, end, r) {
     const allowed = timingAllowed(name, r.url, r.tao, r.crossOriginRedirect);
     const exposed = !r.crossOriginRedirect && (r.responseType === 'cors' || (r.responseType === 'basic' && sameOrigin(name, r.url)));
@@ -255,9 +277,7 @@
       if (r.redirected) { f.redirectStart = start; f.redirectEnd = start; }
     }
     const e = entry(PerformanceResourceTiming, f);
-    entries.push(e);
-    if (resourceBuffer.length < bufferSize) resourceBuffer.push(e);
-    else perf.dispatchEvent(new Event('resourcetimingbufferfull'));
+    bufferResource(e);
     for (const o of observers) if (o[S].types.has('resource')) { o[S].queue.push(e); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
   }
   if (N.setResourceTimingHook && g.document) N.setResourceTimingHook(function (list) {
@@ -337,7 +357,7 @@
       for (const t of supported) this[S].types.add(t);
       observers.add(this);
       if (options.buffered && options.type !== undefined) {
-        const buffered = entries.filter((e) => e.entryType === String(options.type));
+        const buffered = String(options.type) === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === String(options.type));
         if (buffered.length) { this[S].queue.push(...buffered); if (!this[S].scheduled) { this[S].scheduled = true; setTimeout(() => deliver(this), 0); } }
       }
     }
