@@ -37,8 +37,10 @@
   }
 
   // ---------------------------------------------------------------- SVGLength
-  const LEN_UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'];
-  const LEN_RE = new RegExp(`^\\s*(${NUM})(px|cm|mm|in|pt|pc|em|ex|%)?\\s*$`, 'i');
+  // (Indices past 10 are CSS units SVGLength has no type for: its
+  // unitType is unknown, 0.)
+  const LEN_UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc', 'vw', 'vh', 'vmin', 'vmax', 'rem', 'ch'];
+  const LEN_RE = new RegExp(`^\\s*(${NUM})(px|cm|mm|in|pt|pc|em|ex|%|vw|vh|vmin|vmax|rem|ch)?\\s*$`, 'i');
   function parseLength(s) {
     if (s === null || s === undefined) return null;
     const m = LEN_RE.exec(String(s));
@@ -68,6 +70,12 @@
       case 3: return el ? fontSize(el) : 16;
       // (The font's x-height; half the font size when it has none.)
       case 4: { const x = el ? N.exSize(el) : undefined; return x > 0 ? x : (el ? fontSize(el) : 16) / 2; }
+      case 11: case 12: case 13: case 14: {
+        const w = g.innerWidth || 0, h = g.innerHeight || 0;
+        return (unit === 11 ? w : unit === 12 ? h : unit === 13 ? Math.min(w, h) : Math.max(w, h)) / 100;
+      }
+      case 15: { try { return parseFloat(g.getComputedStyle(g.document.documentElement).fontSize) || 16; } catch (e) { return 16; } }
+      case 16: return (el ? fontSize(el) : 16) / 2;
       case 2: {
         if (!el) return 0;
         const [w, h] = viewportSize(el);
@@ -91,7 +99,7 @@
   const ctxEl = (l) => l[S].el || (l[S].owner && l[S].owner.el) || null;
   class SVGLength {
     constructor() { ILLEGAL(); }
-    get unitType() { return lenRead(this).unit; }
+    get unitType() { const u = lenRead(this).unit; return u > 10 ? 0 : u; }
     get value() { const r = lenRead(this); return r.num * unitFactor(r.unit, ctxEl(this), this[S].dir); }
     set value(v) {
       v = +v;
