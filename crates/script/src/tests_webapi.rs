@@ -4913,6 +4913,27 @@ fn url_pattern_matches_and_canonicalizes() {
     assert_eq!(out, "'https|example.com||/books/:id(\\d+)/*|q=:q|true|12|x/y|rust|false|{:sub.}?xn--caf-dma.com|true|4'");
 }
 
+/// URLPattern.compareComponent and generate() (tentative, as Chromium):
+/// specificity order of parts, and URLs from named segment groups.
+#[test]
+fn url_pattern_compares_and_generates() {
+    let out = result_of("<!doctype html>", r#"
+        const cmp = (a, b) => URLPattern.compareComponent('pathname', new URLPattern({ pathname: a }), new URLPattern({ pathname: b }));
+        const parts = [cmp('/foo/bar', '/foo/:bar'), cmp('/foo/:bar', '/foo/*'), cmp('*/foo', '*'), cmp('/foo/{bar}/baz', '/foo/bar/baz'), cmp('/foo/a', '/foo/b')];
+        parts.push(new URLPattern({ pathname: '/:foo/:bar' }).generate('pathname', { foo: 'a b', bar: '🍅' }));
+        parts.push(new URLPattern({ hostname: '{:foo}.example.com' }).generate('hostname', { foo: '🍅' }));
+        parts.push(new URLPattern('original-scheme://example.com/:foo').generate('pathname', { foo: ' ' }));
+        let errors = 0;
+        for (const [p, g] of [['/:foo', {}], ['/:foo', { foo: 'a/b' }], ['/{foo}?', {}], ['/([^\\/]+?)', {}], ['*', {}]]) {
+            try { new URLPattern({ pathname: p }).generate('pathname', g); } catch (e) { if (e instanceof TypeError) errors++; }
+        }
+        try { URLPattern.compareComponent('invalid', new URLPattern({}), new URLPattern({})); } catch (e) { if (e instanceof TypeError) errors++; }
+        parts.push(errors);
+        window.result = parts.join('|');
+    "#);
+    assert_eq!(out, "'1|1|1|0|-1|/a%20b/%F0%9F%8D%85|xn--fi8h.example.com|/ |6'");
+}
+
 /// Content Security Policy from <meta>: script-src blocks a cross-origin
 /// script element and connect-src a fetch, each with a
 /// securitypolicyviolation event; same-origin requests are not reported.
