@@ -9,6 +9,7 @@ pub use node::{is_js_mime, script_block_type, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
 mod aria;
+mod compression;
 mod cssom;
 mod docparser;
 mod document;
