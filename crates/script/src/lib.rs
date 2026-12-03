@@ -9,6 +9,7 @@ pub use node::{is_js_mime, script_block_type, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
 mod aria;
+mod compression;
 mod cssom;
 /// The computed value of `prop` in `style`, as `getComputedStyle` would
 /// serialize it without a layout box.
