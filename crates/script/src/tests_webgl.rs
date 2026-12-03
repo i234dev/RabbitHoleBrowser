@@ -256,7 +256,7 @@ fn webgl_objects_errors_and_shader_failures_are_observable() {
       let threw=false;try{gl.bindBuffer(gl.ARRAY_BUFFER,bad);}catch(e){threw=e instanceof TypeError;}console.log(threw);
       gl.compileShader(other.createShader(gl.VERTEX_SHADER));console.log(gl.getError()===gl.INVALID_OPERATION);
       console.log(gl.createFramebuffer() instanceof WebGLFramebuffer,gl.getError()===gl.NO_ERROR);
-      gl.enable(gl.CULL_FACE);console.log(gl.getError()===gl.INVALID_OPERATION);
+      gl.enable(gl.CULL_FACE);console.log(gl.getError()===gl.NO_ERROR&&gl.isEnabled(gl.CULL_FACE));
       const data=new Uint8Array([17,18,19,20]);gl.readPixels(0,0,2,2,gl.RGBA,gl.UNSIGNED_BYTE,data);
       console.log(gl.getError()===gl.INVALID_OPERATION,Array.from(data).join(','));
       let constructor=false;try{new WebGLBuffer();}catch(e){constructor=e instanceof TypeError;}console.log(constructor);
@@ -908,7 +908,7 @@ fn webgl2_interfaces_queries_and_context_selection_are_independent() {
  console.log(gl.getParameter(gl.VERSION).startsWith('WebGL 2.0'),gl.getParameter(gl.SHADING_LANGUAGE_VERSION).includes('3.00'),gl.getParameter(gl.VERTEX_ARRAY_BINDING)===null,gl.getParameter(gl.MAX_ELEMENT_INDEX));
  console.log(typeof one.createVertexArray,one.getParameter(0x85B5)===null,one.getError()===one.INVALID_ENUM);
  console.log(gl.createQuery() instanceof WebGLQuery,gl.getError()===gl.NO_ERROR,gl.createSampler() instanceof WebGLSampler,gl.getError()===gl.NO_ERROR);
- gl.getParameter(0x8A2F);console.log(gl.getError()===gl.INVALID_ENUM);
+ console.log(gl.getParameter(0x8A2F)===24&&gl.getError()===gl.NO_ERROR);
  const off=new OffscreenCanvas(2,2),other=off.getContext('webgl2');off.width=4;console.log(other instanceof WebGL2RenderingContext,other.drawingBufferWidth,off.getContext('webgl')===null);
  "#,
     );
