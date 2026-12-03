@@ -115,7 +115,7 @@ pub fn basic_shape_path(shape: &BasicShape, rb: Rect) -> (Vec<PathSeg>, FillRule
             let pts: Vec<Point> = points.iter().map(|(x, y)| Point::new(rb.x + res(*x, w), rb.y + res(*y, h))).collect();
             (polygon_path(&pts, *round), rule(*evenodd))
         }
-        BasicShape::Path { evenodd, path } => (translate_path(path, rb.x, rb.y), rule(*evenodd)),
+        BasicShape::Path { evenodd, path, .. } => (translate_path(path, rb.x, rb.y), rule(*evenodd)),
         BasicShape::Shape { evenodd, from, cmds } => (shape_fn_path(*from, cmds, rb), rule(*evenodd)),
         _ => (Vec::new(), FillRule::NonZero),
     }

@@ -123,6 +123,20 @@ fn non_negative(l: Length) -> Option<Length> {
     }
 }
 
+/// `100% - start - size` as a length-percentage (None for lengths that are
+/// not a sum of a length and a percentage).
+fn rest_of_box(start: Length, size: Length) -> Option<Length> {
+    let parts = |l: Length| match l {
+        Length::Px(v) => Some((v, 0.0)),
+        Length::Percent(p) => Some((0.0, p)),
+        Length::Calc(v, p) => Some((v, p)),
+        _ => None,
+    };
+    let ((a, ap), (b, bp)) = (parts(start)?, parts(size)?);
+    let (px, pct) = (-a - b, 100.0 - ap - bp);
+    Some(if px == 0.0 { Length::Percent(pct) } else if pct == 0.0 { Length::Px(px) } else { Length::Calc(px, pct) })
+}
+
 pub fn parse_basic_shape(c: &[Token], ctx: &LengthContext) -> Option<BasicShape> {
     let name = super::fn_name(c)?;
     let comps = inner_comps(c);
@@ -143,7 +157,12 @@ pub fn parse_basic_shape(c: &[Token], ctx: &LengthContext) -> Option<BasicShape>
         "xywh" => {
             let (vals, radii) = split_round(&comps, ctx)?;
             let [x, y, w, h] = vals.as_slice() else { return None };
-            Some(BasicShape::Xywh { x: lp(x, ctx)?, y: lp(y, ctx)?, w: non_negative(lp(w, ctx)?)?, h: non_negative(lp(h, ctx)?)?, radii })
+            let (x, y, w, h) = (lp(x, ctx)?, lp(y, ctx)?, non_negative(lp(w, ctx)?)?, non_negative(lp(h, ctx)?)?);
+            // The computed value is the equivalent inset() (CSS Shapes 1 §3.1).
+            if let (Some(right), Some(bottom)) = (rest_of_box(x, w), rest_of_box(y, h)) {
+                return Some(BasicShape::Inset { insets: [y, right, bottom, x], radii });
+            }
+            Some(BasicShape::Xywh { x, y, w, h, radii })
         }
         "rect" => {
             let (vals, radii) = split_round(&comps, ctx)?;
@@ -155,6 +174,13 @@ pub fn parse_basic_shape(c: &[Token], ctx: &LengthContext) -> Option<BasicShape>
                 if !values::is_ident(c, "auto") {
                     edges[i] = lp(c, ctx)?;
                 }
+            }
+            // The computed value is the equivalent inset(): `auto` edges
+            // are the box edges.
+            let near = |l: Length| if l.is_auto() { Length::Percent(0.0) } else { l };
+            let far = |l: Length| if l.is_auto() { Some(Length::Percent(0.0)) } else { rest_of_box(Length::Px(0.0), l) };
+            if let (Some(right), Some(bottom)) = (far(edges[1]), far(edges[2])) {
+                return Some(BasicShape::Inset { insets: [near(edges[0]), right, bottom, near(edges[3])], radii });
             }
             Some(BasicShape::Rect { edges, radii })
         }
@@ -218,7 +244,7 @@ pub fn parse_basic_shape(c: &[Token], ctx: &LengthContext) -> Option<BasicShape>
             };
             let [[Token::String(s)]] = d.as_slice() else { return None };
             let path = rabbithole_gfx::path::parse_css_path(s)?;
-            Some(BasicShape::Path { evenodd, path })
+            Some(BasicShape::Path { evenodd, path, source: Some(std::sync::Arc::from(s.as_str())) })
         }
         "shape" => parse_shape_fn(&comps, ctx),
         _ => None,

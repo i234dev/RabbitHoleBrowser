@@ -1525,7 +1525,9 @@ pub enum BasicShape {
     Ellipse { rx: ShapeRadius, ry: ShapeRadius, at: (Length, Length) },
     Polygon { evenodd: bool, points: Vec<(Length, Length)>, round: f32 },
     /// `path()`: SVG path data in px from the box origin.
-    Path { evenodd: bool, path: Vec<rabbithole_gfx::PathSeg> },
+    /// `source` keeps the path data as written (its relative and
+    /// horizontal / vertical commands), for interpolation with `shape()`.
+    Path { evenodd: bool, path: Vec<rabbithole_gfx::PathSeg>, source: Option<std::sync::Arc<str>> },
     Shape { evenodd: bool, from: (Length, Length), cmds: Vec<ShapeCommand> },
 }
 

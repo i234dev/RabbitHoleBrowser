@@ -187,7 +187,7 @@ fn basic(shape: &BasicShape, explicit: bool) -> String {
             s.extend(points.iter().map(|(x,y)| pair(x,y)));
             format!("polygon({})",s.join(", "))
         }
-        Path{evenodd,path} => {
+        Path{evenodd,path,..} => {
             let rule = if *evenodd { "evenodd, " } else { "" };
             format!("path({rule}\"{}\")",path.iter().map(segment).collect::<Vec<_>>().join(" "))
         }
