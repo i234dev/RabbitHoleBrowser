@@ -535,6 +535,7 @@ impl ScriptHost {
             workers: Default::default(),
             worker_info: worker.clone(),
             worker_csp: None,
+            trusted_types_cache: std::cell::Cell::new(None),
             worker_referrer_policy: None,
             script_referrer_policies: HashMap::default(),
             service_worker: service_context,

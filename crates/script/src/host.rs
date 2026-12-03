@@ -227,6 +227,9 @@ pub struct HostState {
     pub worker_info: Option<(String, bool, u32)>,
     /// A worker realm's Content Security Policy list (see [`crate::csp`]).
     pub worker_csp: Option<Vec<rabbithole_net::csp::Policy>>,
+    /// Whether Trusted Types are required, as of document 0's mutation
+    /// epoch (see [`crate::csp::trusted_types_required`]).
+    pub trusted_types_cache: std::cell::Cell<Option<(u64, bool)>>,
     /// A worker realm's referrer policy (its script response's
     /// Referrer-Policy, or its creator's for data: and blob: workers).
     pub worker_referrer_policy: Option<rabbithole_net::ReferrerPolicy>,

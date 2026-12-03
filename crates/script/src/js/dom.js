@@ -133,7 +133,7 @@
   const attrValueGet = function () { const s = attrState(this); if (s.el) { const v = s.el.getAttribute(s.name); if (v !== null) return v; } return s.value ?? ''; };
   // The value is set by qualified name; Trusted Types check the attribute's
   // namespace and local name.
-  const attrValueSet = function (v) { const s = attrState(this); v = String(v); if (s.el && s.el.hasAttribute(s.name)) N.setAttributeValue(s.el, s.name, v, attrNs(this), this.localName); else if (this[S]) this[S].value = v; };
+  const attrValueSet = function (v) { const s = attrState(this); v = String(v); if (s.el && s.el.hasAttribute(s.name)) N.setAttributeValue(s.el, s.name, v); else if (this[S]) this[S].value = v; };
   acc(AttrC, 'value', attrValueGet, attrValueSet, true);
   acc(AttrC, 'nodeValue', attrValueGet, attrValueSet, true);
   acc(AttrC, 'textContent', attrValueGet, attrValueSet, true);

@@ -910,7 +910,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "streamWrite", 2, crate::docparser::stream_write);
     realm.define_method(o, "streamClose", 1, crate::docparser::stream_close);
     realm.define_method(o, "ttRequired", 0, crate::csp::tt_required_native);
-    realm.define_method(o, "setAttributeValue", 5, crate::element::set_attribute_value_native);
+    realm.define_method(o, "setAttributeValue", 3, crate::element::set_attribute_value_native);
     realm.define_method(o, "cspList", 0, crate::csp::csp_list_native);
     realm.define_method(o, "cspReport", 5, crate::csp::csp_report_native);
     let g = realm.global();
