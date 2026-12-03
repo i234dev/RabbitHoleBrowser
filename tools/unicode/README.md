@@ -17,6 +17,19 @@ algorithmically. Regenerate with:
 python3 tools/unicode/gen_normalization_tables.py /path/to/ucd-17.0.0 > crates/unicode/src/normalization_data.rs
 ```
 
+`gen_idna_tables.py` produces the UTS #46 data of the URL host parser
+(`crates/net/src/idna_table.rs`): the IDNA mapping table, Bidi_Class (for
+CheckBidi, RFC 5893), Joining_Type (for the ContextJ rules of RFC 5892) and
+General_Category=Mark ranges. It reads `IdnaMappingTable.txt` from
+<https://www.unicode.org/Public/17.0.0/idna/> and `DerivedBidiClass.txt`,
+`DerivedJoiningType.txt` and `DerivedGeneralCategory.txt` from the `extracted/`
+directory of the Unicode 17 UCD, all placed in one directory, and checks their
+hashes:
+
+```sh
+python3 tools/unicode/gen_idna_tables.py /path/to/ucd-17.0.0 > crates/net/src/idna_table.rs
+```
+
 The library regressions cover Hangul, composition exclusions, equal-class
 blocking, canonical ordering, compatibility, supplementary characters, isolated
 surrogates and observable receiver/form coercion. A separate ignored test checks
