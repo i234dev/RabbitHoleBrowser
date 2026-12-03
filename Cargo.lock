@@ -2296,6 +2296,7 @@ version = "0.2.59"
 dependencies = [
  "brotli-decompressor",
  "flate2",
+ "rabbithole-unicode",
  "rustls",
  "ruzstd",
  "serde_json",
