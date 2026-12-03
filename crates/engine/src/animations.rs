@@ -139,6 +139,8 @@ enum Prop {
     FontStretch,
     FontSizeAdjust,
     FontVariationSettings,
+    RowGap,
+    FlexBasis,
     /// A property that only animates discretely (one of [`DISCRETE`]):
     /// its value is copied from the computed style of a keyframe.
     Discrete(&'static str),
@@ -309,6 +311,8 @@ const ALL: &[Prop] = &[
     Prop::FontStretch,
     Prop::FontSizeAdjust,
     Prop::FontVariationSettings,
+    Prop::RowGap,
+    Prop::FlexBasis,
 ];
 
 impl Prop {
@@ -422,6 +426,8 @@ impl Prop {
             Prop::FontStretch => "font-stretch",
             Prop::FontSizeAdjust => "font-size-adjust",
             Prop::FontVariationSettings => "font-variation-settings",
+            Prop::RowGap => "row-gap",
+            Prop::FlexBasis => "flex-basis",
             Prop::Discrete(name) => name,
         }
     }
@@ -467,13 +473,16 @@ impl Prop {
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => matches!(self, OutlineWidth | OutlineColor),
             "-moz-tab-size" => self == TabSize,
-            "flex" => matches!(self, FlexGrow | FlexShrink),
+            "flex" => matches!(self, FlexGrow | FlexShrink | FlexBasis),
+            "-webkit-flex-basis" => self == FlexBasis,
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => self == BackgroundColor,
             "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings),
             "font-width" => self == FontStretch,
             "columns" => matches!(self, ColumnCount | ColumnWidth | ColumnHeight | ColumnWrap),
-            "gap" | "grid-gap" | "grid-column-gap" => self == ColumnGap,
+            "gap" | "grid-gap" => matches!(self, ColumnGap | RowGap),
+            "grid-column-gap" => self == ColumnGap,
+            "grid-row-gap" => self == RowGap,
             "page-break-before" => self == BreakBefore,
             "page-break-after" => self == BreakAfter,
             "page-break-inside" => self == BreakInside,
@@ -567,6 +576,8 @@ enum Val {
     Adjust(Option<(rabbithole_style::FontSizeAdjust, Option<f32>)>),
     /// `font-variation-settings`, sorted by tag (one value per tag).
     Axes(Vec<([u8; 4], f32)>),
+    /// `flex-basis`: a length or keyword, or `content` (when `true`).
+    Basis(Length, bool),
 }
 
 /// Variation settings sorted by tag, the last value of a tag winning.
@@ -704,6 +715,8 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FontStretch => Val::F(s.font_stretch),
         FontSizeAdjust => Val::Adjust(s.font_size_adjust),
         FontVariationSettings => Val::Axes(axes_of(&s.font_variation_settings)),
+        RowGap => Val::Tolerance((!s.row_gap_normal).then_some(s.row_gap)),
+        FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
     }
 }
@@ -781,6 +794,22 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (ColumnGap, Val::Tolerance(l)) => {
             s.column_gap_normal = l.is_none();
             s.column_gap = match l.unwrap_or(Length::ZERO) {
+                Length::Px(v) => Length::Px(v.max(0.0)),
+                Length::Percent(v) => Length::Percent(v.max(0.0)),
+                other => other,
+            };
+        }
+        (RowGap, Val::Tolerance(l)) => {
+            s.row_gap_normal = l.is_none();
+            s.row_gap = match l.unwrap_or(Length::ZERO) {
+                Length::Px(v) => Length::Px(v.max(0.0)),
+                Length::Percent(v) => Length::Percent(v.max(0.0)),
+                other => other,
+            };
+        }
+        (FlexBasis, Val::Basis(l, content)) => {
+            s.flex_basis_content = *content;
+            s.flex_basis = match *l {
                 Length::Px(v) => Length::Px(v.max(0.0)),
                 Length::Percent(v) => Length::Percent(v.max(0.0)),
                 other => other,
@@ -1875,6 +1904,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
+        (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, t).map(|l| Val::Basis(l, false)).unwrap_or_else(discrete),
         (Val::Adjust(Some((m, Some(x)))), Val::Adjust(Some((n, Some(y))))) if m == n => Val::Adjust(Some((*m, Some(lerp(*x, *y, t))))),
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
         (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
@@ -3038,6 +3068,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
             _ => v.clone(),
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
+        (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
         (Val::Adjust(Some((m, Some(a)))), Val::Adjust(Some((n, Some(b))))) if m == n => Val::Adjust(Some((*m, Some(a + b)))),
         (Val::Axes(a), Val::Axes(b)) => zip_axes(a, b, |p, q| p + q).map(Val::Axes).unwrap_or_else(|| v.clone()),
         (Val::Origin(a, az), Val::Origin(b, bz)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
@@ -3134,6 +3165,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
+        (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),
         (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, _| p).is_some(),
         (Val::Origin(x, _), Val::Origin(y, _)) => lerp_pair(x, y, 0.5).is_some(),

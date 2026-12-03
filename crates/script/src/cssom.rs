@@ -1608,9 +1608,18 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "break-inside" => rabbithole_style::props::multicol::break_css(s.break_inside).into(),
         "orphans" => s.orphans.to_string(),
         "widows" => s.widows.to_string(),
-        "column-gap" => {
-            if s.column_gap_normal { "normal".into() } else { length_css(&s.column_gap, cb.w) }
+        "column-gap" | "grid-column-gap" => {
+            if s.column_gap_normal { "normal".into() } else { position_css(&s.column_gap) }
         }
+        "row-gap" | "grid-row-gap" => {
+            if s.row_gap_normal { "normal".into() } else { position_css(&s.row_gap) }
+        }
+        "gap" | "grid-gap" => {
+            let (row, column) = (computed_from_style(s, "row-gap", r, cb), computed_from_style(s, "column-gap", r, cb));
+            if row == column { row } else { format!("{row} {column}") }
+        }
+        "flex-basis" => if s.flex_basis_content { "content".into() } else { position_css(&s.flex_basis) },
+        "flex" => format!("{} {} {}", effects::num(s.flex_grow), effects::num(s.flex_shrink), computed_from_style(s, "flex-basis", r, cb)),
         "shape-outside" => shapes::computed(s.shape_outside.as_deref(), s.shape_outside_position_explicit, rabbithole_style::ShapeBox::Margin),
         "shape-margin" => position_css(&s.shape_margin),
         "offset-path" => shapes::computed(s.motion().path.as_deref(),s.motion().explicit_center,rabbithole_style::ShapeBox::Border),
