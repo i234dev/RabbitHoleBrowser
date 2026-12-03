@@ -99,6 +99,17 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "font-synthesis-style" => if s.font_synthesis_style { "auto" } else { "none" }.into(),
         "font-synthesis-small-caps" => if s.font_synthesis_small_caps { "auto" } else { "none" }.into(),
         "font-synthesis-position" => if s.rare().font_synthesis_position { "auto" } else { "none" }.into(),
+        "text-underline-position" => {
+            let u = s.text_underline_position;
+            let parts: Vec<&str> = [(u.from_font, "from-font"), (u.under, "under"), (u.left, "left"), (u.right, "right")]
+                .into_iter().filter(|p| p.0).map(|p| p.1).collect();
+            if parts.is_empty() { "auto".into() } else { parts.join(" ") }
+        }
+        "text-emphasis-position" => format!("{}{}", if s.text_emphasis_over { "over" } else { "under" }, if s.text_emphasis_right { "" } else { " left" }),
+        "hyphenate-character" => s.hyphenate_character.as_deref().map_or_else(|| "auto".into(), |c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))),
+        "text-decoration-skip-ink" => ["auto", "none", "all"].get(usize::from(s.text_decoration_skip_ink)).copied().unwrap_or("auto").into(),
+        "line-break" => ["auto", "loose", "strict", "anywhere"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
+        "text-wrap-style" => if s.text_wrap_balance { "balance" } else { "auto" }.into(),
         "accent-color" => s.accent_color.map_or_else(|| "auto".into(), color_css),
         "overflow-clip-margin" => {
             let (area, offset) = s.overflow_clip_margin;

@@ -161,6 +161,8 @@ const DISCRETE: &[&str] = &[
     "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
     "font-language-override", "counter-reset", "counter-increment", "image-orientation", "quotes",
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
+    "text-underline-position", "text-emphasis-position", "hyphenate-character", "text-decoration-skip-ink", "line-break",
+    "text-wrap-style",
 ];
 
 /// The properties a declaration of `name` animates.
