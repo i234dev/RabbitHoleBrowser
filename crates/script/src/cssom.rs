@@ -1216,6 +1216,10 @@ fn padding_css(s: &ComputedStyle, used: Option<[f32; 4]>) -> String {
     let lengths = padding_lengths(s);
     let values: [String; 4] = std::array::from_fn(|i| match (lengths[i], used) {
         (Length::Percent(_) | Length::Calc(..) | Length::Math(_), Some(edges)) => px(edges[i]),
+        // (Without a percentage, a length: animated values below zero
+        // are clamped, as padding cannot be negative.)
+        (Length::Calc(v, p), None) if *p == 0.0 => px(v.max(0.0)),
+        (Length::Px(v), _) => px(v.max(0.0)),
         (length, _) => position_css(length),
     });
     quad(&values)
