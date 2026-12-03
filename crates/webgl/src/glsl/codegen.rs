@@ -28,6 +28,7 @@ pub(crate) struct Gen<'a> {
     breaks: Vec<Vec<usize>>,
     continues: Vec<Vec<usize>>,
     ret_addr: Option<Addr>,
+    temps: Addr,
 }
 
 pub(crate) fn generate(m: &Module) -> Program {
@@ -55,7 +56,9 @@ pub(crate) fn generate(m: &Module) -> Program {
             *t = g.fn_entry[f].unwrap_or(0);
         }
     }
-    Program { code: g.code, init: g.mem, entry, var_addr: g.var_addr }
+    let mut p = Program { code: g.code, init: g.mem, entry, var_addr: g.var_addr, temps: g.temps };
+    super::opt::optimize(&mut p);
+    p
 }
 
 /// Compiles a single constant expression; the result is at the returned address.
@@ -63,7 +66,7 @@ pub(crate) fn generate_expr(vars: &[Var], e: &Expr) -> (Program, Addr) {
     let mut g = Gen::new(vars, &[]);
     let a = g.expr(e);
     g.code.push(Op::Halt);
-    (Program { code: g.code, init: g.mem, entry: 0, var_addr: g.var_addr }, a)
+    (Program { code: g.code, init: g.mem, entry: 0, var_addr: g.var_addr, temps: g.temps }, a)
 }
 
 fn kind(t: &Type) -> Scalar {
@@ -97,6 +100,7 @@ impl<'a> Gen<'a> {
             breaks: Vec::new(),
             continues: Vec::new(),
             ret_addr: None,
+            temps: 0,
         };
         for v in vars {
             let a = g.alloc(v.ty.cells().max(1));
@@ -109,6 +113,7 @@ impl<'a> Gen<'a> {
             let a = g.alloc(f.ret.cells().max(1));
             g.fn_ret.push(a);
         }
+        g.temps = g.mem.len() as Addr;
         g
     }
 

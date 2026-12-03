@@ -76,4 +76,7 @@ pub(crate) struct Program {
     /// Entry point of the global-initializer prelude, which falls into main.
     pub entry: u32,
     pub var_addr: Vec<Addr>,
+    /// First cell of expression temporaries and constants; variables and
+    /// function results lie below it.
+    pub temps: Addr,
 }
