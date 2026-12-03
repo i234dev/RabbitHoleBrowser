@@ -91,12 +91,11 @@
   class PerformanceResourceTiming extends PerformanceEntry {
     get serverTiming() { return Object.freeze([]); }
   }
-  const getter = (k, fn) => Object.getOwnPropertyDescriptor({ get [k]() { return fn.call(this); } }, k).get;
-  for (const k of RT_FIELDS) Object.defineProperty(PerformanceResourceTiming.prototype, k, { get: getter(k, function () { return this[S][k] ?? (typeof this[S].fetchStart === 'number' && /Start|End|Size|Status/.test(k) ? 0 : ''); }), configurable: true, enumerable: true });
+  for (const k of RT_FIELDS) Object.defineProperty(PerformanceResourceTiming.prototype, k, { get: Object.getOwnPropertyDescriptor({ get [k]() { return this[S][k] ?? (typeof this[S].fetchStart === 'number' && /Start|End|Size|Status/.test(k) ? 0 : ''); } }, k).get, configurable: true, enumerable: true });
   tag(PerformanceResourceTiming, 'PerformanceResourceTiming');
   class PerformanceNavigationTiming extends PerformanceResourceTiming {}
   const NT_FIELDS = ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd', 'type', 'redirectCount', 'criticalCHRestart', 'activationStart', 'notRestoredReasons', 'confidence'];
-  for (const k of NT_FIELDS) Object.defineProperty(PerformanceNavigationTiming.prototype, k, { get: getter(k, function () { return this[S][k] ?? (k === 'type' ? 'navigate' : k === 'notRestoredReasons' || k === 'confidence' ? null : 0); }), configurable: true, enumerable: true });
+  for (const k of NT_FIELDS) Object.defineProperty(PerformanceNavigationTiming.prototype, k, { get: Object.getOwnPropertyDescriptor({ get [k]() { return this[S][k] ?? (k === 'type' ? 'navigate' : k === 'notRestoredReasons' || k === 'confidence' ? null : 0); } }, k).get, configurable: true, enumerable: true });
   tag(PerformanceNavigationTiming, 'PerformanceNavigationTiming');
   class PerformanceTimingConfidence { constructor() { ILLEGAL(); } get randomizedTriggerRate() { return 0; } get value() { return 'high'; } toJSON() { return { randomizedTriggerRate: 0, value: 'high' }; } }
   tag(PerformanceTimingConfidence, 'PerformanceTimingConfidence');
@@ -212,104 +211,24 @@
   pm('clearMeasures', clear('measure'));
   let resourceBuffer = [];
   let bufferSize = 250;
-  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; setWanted(true); });
-  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { bufferSize = n >>> 0; setWanted(true); });
-  // Whether a new resource entry could be kept or seen: when not, the
-  // engine drops its records before any script work (see setWanted).
-  let rtWanted = true, fullListener = false;
-  const setWanted = (v) => { if (v !== rtWanted) { rtWanted = v; if (N.setResourceTimingWanted) N.setResourceTimingWanted(v); } };
-  function resourceWanted() {
-    if (resourceBuffer.length < bufferSize || fullListener || perf.onresourcetimingbufferfull) return true;
-    for (const o of observers) if (o[S].types.has('resource')) return true;
-    return false;
-  }
+  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; if (rtImpl) rtImpl.wake(); });
+  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { bufferSize = n >>> 0; if (rtImpl) rtImpl.wake(); });
   pm('measureUserAgentSpecificMemory', function () { return Promise.resolve({ bytes: 0, breakdown: [] }); });
   N.installHandlers(P.prototype, ['resourcetimingbufferfull']);
-  {
-    const d = Object.getOwnPropertyDescriptor(P.prototype, 'onresourcetimingbufferfull');
-    if (d && d.set) Object.defineProperty(P.prototype, 'onresourcetimingbufferfull', { get: d.get, set: Object.getOwnPropertyDescriptor({ set onresourcetimingbufferfull(v) { d.set.call(this, v); setWanted(true); } }, 'onresourcetimingbufferfull').set, configurable: true, enumerable: d.enumerable });
-    const add = g.EventTarget.prototype.addEventListener;
-    pm('addEventListener', function addEventListener(type) { if (String(type) === 'resourcetimingbufferfull') { fullListener = true; setWanted(true); } return add.apply(this, arguments); });
+  // Resource Timing entries are built by a lazy module (resource_timing.js)
+  // the first time a fetch()/XHR finishes or the engine reports
+  // subresources; `rtOn` turns false while nobody could see new entries.
+  let rtImpl = null, rtOn = true;
+  const rt = () => rtImpl || (rtImpl = loadResourceTiming());
+  function loadResourceTiming() {
+    const exports = Object.create(null);
+    N.lazyInitializer('resourcetiming')({
+      g, N, S, perf, nativeNow, entry, PerformanceResourceTiming, observers, deliver, setTimeout,
+      buffer: () => resourceBuffer, size: () => bufferSize, setOn: (v) => { rtOn = v; },
+    }, exports);
+    return exports;
   }
-  // Resource Timing entries: fetch()/XMLHttpRequest from here, other
-  // subresources from the engine (setResourceTimingHook). Only one
-  // connection phase is modelled: its marks equal fetchStart. Detailed
-  // timing needs a same-origin response or a passing Timing-Allow-Origin;
-  // status and content type need a CORS-same-origin response.
-  const pageOrigin = () => { try { return g.location.origin; } catch (e) { return 'null'; } };
-  const sameOrigin = (name, url) => { try { const own = pageOrigin(); return new URL(name).origin === own && new URL(url || name).origin === own; } catch (e) { return false; } };
-  function timingAllowed(name, url, tao, crossOriginRedirect) {
-    const own = pageOrigin();
-    // (Only the final response's Timing-Allow-Origin is known here.)
-    if (!crossOriginRedirect && sameOrigin(name, url)) return true;
-    if (tao == null) return false;
-    return String(tao).split(',').some((v) => { v = v.trim(); return v === '*' || v === own; });
-  }
-  // MIME Sniffing: minimize a supported MIME type (from its essence).
-  const JS_MIME = /^(application\/(x-)?(ecma|java)script|text\/(x-)?(ecma|java)script|text\/javascript1\.[0-5]|text\/jscript|text\/livescript)$/;
-  function minimizeMIME(essence) {
-    if (!essence) return '';
-    if (JS_MIME.test(essence)) return 'text/javascript';
-    if (/\+json$/.test(essence) || essence === 'application/json' || essence === 'text/json') return 'application/json';
-    if (essence === 'image/svg+xml') return essence;
-    if (/\+xml$/.test(essence) || essence === 'text/xml' || essence === 'application/xml') return 'application/xml';
-    return essence;
-  }
-  // Resource Timing buffering: a full buffer queues entries in a secondary
-  // buffer and fires one resourcetimingbufferfull task; what still does
-  // not fit after the event handlers ran is dropped.
-  let secondary = [], bufferFullPending = false;
-  function bufferResource(e) {
-    if (!secondary.length && resourceBuffer.length < bufferSize) { resourceBuffer.push(e); return; }
-    secondary.push(e);
-    if (bufferFullPending) return;
-    bufferFullPending = true;
-    setTimeout(() => {
-      while (secondary.length) {
-        const before = secondary.length;
-        if (resourceBuffer.length >= bufferSize) perf.dispatchEvent(new Event('resourcetimingbufferfull'));
-        while (secondary.length && resourceBuffer.length < bufferSize) resourceBuffer.push(secondary.shift());
-        if (secondary.length === before) break;
-      }
-      secondary = [];
-      bufferFullPending = false;
-      setWanted(resourceWanted());
-    }, 0);
-  }
-  function addResource(name, initiatorType, start, responseStart, end, r) {
-    if (!rtWanted && !resourceWanted()) return;
-    const allowed = timingAllowed(name, r.url, r.tao, r.crossOriginRedirect);
-    const exposed = !r.crossOriginRedirect && (r.responseType === 'cors' || (r.responseType === 'basic' && sameOrigin(name, r.url)));
-    const f = { name, entryType: 'resource', startTime: start, duration: end - start, initiatorType, deliveryType: '', nextHopProtocol: '',
-      workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: start, domainLookupStart: 0, domainLookupEnd: 0, connectStart: 0, connectEnd: 0,
-      secureConnectionStart: 0, requestStart: 0, finalResponseHeadersStart: 0, firstInterimResponseStart: 0, responseStart: 0, responseEnd: end,
-      transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, responseStatus: exposed ? r.status || 0 : 0,
-      renderBlockingStatus: 'non-blocking', contentType: exposed ? minimizeMIME(r.contentType) : '', contentEncoding: '' };
-    if (allowed && r.status) {
-      const size = r.size > 0 ? r.size : 0;
-      Object.assign(f, { nextHopProtocol: 'http/1.1', domainLookupStart: start, domainLookupEnd: start, connectStart: start, connectEnd: start,
-        secureConnectionStart: /^https:/.test(r.url || name) ? start : 0, requestStart: start, finalResponseHeadersStart: responseStart,
-        responseStart, encodedBodySize: size, decodedBodySize: size, transferSize: size + 300,
-        contentEncoding: /^(gzip|deflate|br|zstd|dcb|dcz)$/.test(r.contentEncoding || '') ? r.contentEncoding : '' });
-      if (r.redirected) { f.redirectStart = start; f.redirectEnd = start; }
-    }
-    const e = entry(PerformanceResourceTiming, f);
-    bufferResource(e);
-    if (!secondary.length && resourceBuffer.length >= bufferSize) setWanted(resourceWanted());
-    for (const o of observers) if (o[S].types.has('resource')) { o[S].queue.push(e); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
-  }
-  if (N.setResourceTimingHook && g.document) N.setResourceTimingHook(function (list) {
-    const now = nativeNow();
-    for (const r of list) {
-      if (/^(data|blob|about):/.test(r.name)) continue;
-      const start = Math.max(0, Math.min(r.startTime, now)), response = Math.max(start, Math.min(r.responseStart, now));
-      addResource(r.name, r.initiatorType, start, response, response,
-        { url: r.url, status: r.status, responseType: r.responseType, redirected: r.redirected, contentType: r.contentType,
-          contentEncoding: r.contentEncoding, size: r.contentLength, tao: r.timingAllowOrigin, crossOriginRedirect: r.crossOriginRedirect });
-    }
-  });
-  const contentLength = (v) => (v == null || v === '' ? 0 : +v);
-  const essence = (v) => (v ? String(v).split(';')[0].trim().toLowerCase() : '');
+  if (N.setResourceTimingHook && g.document) N.setResourceTimingHook((list) => rt().records(list));
   const nativeFetch = g.fetch;
   // Workers have no document: their URLs resolve against their location.
   const baseURL = () => (g.document ? g.document.baseURI : String(g.location && g.location.href));
@@ -318,34 +237,13 @@
     let url;
     try { url = new URL(input instanceof g.Request ? input.url : String(input), baseURL()).href; } catch (e) { url = String(input); }
     const p = nativeFetch.call(this, input, init);
-    p.then((r) => {
-      if (!rtWanted && !resourceWanted()) return;
-      const t = nativeNow();
-      const h = r.headers;
-      addResource(url, 'fetch', start, t, t, { url: r.url || url, status: r.status, responseType: r.type, redirected: r.redirected,
-        contentType: essence(h.get('content-type')), contentEncoding: h.get('content-encoding'), size: contentLength(h.get('content-length')), tao: h.get('timing-allow-origin') });
-    }, () => { const t = nativeNow(); addResource(url, 'fetch', start, t, t, { status: 0, responseType: 'error' }); });
+    p.then((r) => { if (rtOn) rt().fetched(url, start, r); }, () => { if (rtOn) rt().fetched(url, start, null); });
     return p;
   });
   if (g.XMLHttpRequest) {
     const nativeOpen = g.XMLHttpRequest.prototype.open, nativeSend = g.XMLHttpRequest.prototype.send;
     hidden(g.XMLHttpRequest.prototype, 'open', function open(method, url) { hidden(this, S, { url: (() => { try { return new URL(url, baseURL()).href; } catch (e) { return String(url); } })() }); return nativeOpen.apply(this, arguments); });
-    hidden(g.XMLHttpRequest.prototype, 'send', function send() {
-      const st = this[S];
-      if (st) {
-        const start = nativeNow();
-        this.addEventListener('loadend', () => {
-          if (!rtWanted && !resourceWanted()) return;
-          const t = nativeNow();
-          const ok = this.status !== 0;
-          const header = (n) => (ok ? this.getResponseHeader(n) : null);
-          addResource(st.url, 'xmlhttprequest', start, t, t, { url: this.responseURL || st.url, status: this.status, responseType: ok ? (timingAllowed(st.url, this.responseURL) ? 'basic' : 'cors') : 'error',
-            redirected: !!this.responseURL && this.responseURL !== st.url, contentType: essence(header('content-type')), contentEncoding: header('content-encoding'),
-            size: contentLength(header('content-length')), tao: header('timing-allow-origin') });
-        }, { once: true });
-      }
-      return nativeSend.apply(this, arguments);
-    });
+    hidden(g.XMLHttpRequest.prototype, 'send', function send() { const st = this[S]; if (st) { const start = nativeNow(); this.addEventListener('loadend', () => { if (rtOn) rt().xhrDone(st.url, start, this); }, { once: true }); } return nativeSend.apply(this, arguments); });
   }
 
   // ------------------------------------------------- PerformanceObserver
@@ -376,7 +274,7 @@
       if (options.entryTypes) this[S].types.clear();
       for (const t of supported) this[S].types.add(t);
       observers.add(this);
-      if (this[S].types.has('resource')) setWanted(true);
+      if (rtImpl && this[S].types.has('resource')) rtImpl.wake();
       if (options.buffered && options.type !== undefined) {
         const buffered = String(options.type) === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === String(options.type));
         if (buffered.length) { this[S].queue.push(...buffered); if (!this[S].scheduled) { this[S].scheduled = true; setTimeout(() => deliver(this), 0); } }

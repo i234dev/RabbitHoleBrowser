@@ -817,6 +817,7 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
+        "resourcetiming" => (include_str!("js/resource_timing.js"), "rabbithole:resource_timing.js"),
         "typedom" => (include_str!("js/typedom.js"), "rabbithole:typedom.js"),
         "canvas" => (include_str!("js/canvas.js"), "rabbithole:canvas.js"),
         "sanitizer" => (include_str!("js/sanitizer.js"), "rabbithole:sanitizer.js"),
@@ -905,6 +906,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
+    realm.define_method(o, "hasEventListener", 2, crate::events::has_event_listener);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "setFactory", 2, set_factory);
