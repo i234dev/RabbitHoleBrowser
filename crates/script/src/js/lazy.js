@@ -46,7 +46,7 @@
       const key = names[i], target = i < firstHook ? g : N;
       const get = function () { return load()[key]; };
       getters.push(get);
-      const readonly = key === 'indexedDB';
+      const readonly = key === 'indexedDB' || key === 'trustedTypes';
       defineProperty(target, key, {
         __proto__: null, get, configurable: true, enumerable: readonly,
         set: readonly ? undefined : function (value) {
@@ -61,6 +61,8 @@
     'makeWebGLContext resizeWebGLSurface webglSurfacePresented');
   if (N.waVoiceCreate)
     register('webaudio', 'AudioBuffer AudioParam AudioNode AudioDestinationNode GainNode AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode BaseAudioContext AudioContext OfflineAudioContext webkitAudioContext');
+  register('trustedtypes', 'TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory TrustedHTMLParserOptions trustedTypes',
+    'ttString ttInput ttOptions ttAttribute ttWrite');
   if (!N.workerInfo())
     register('sanitizer', 'Sanitizer', 'sanitizerConfig sanitizeCreated sanitizeTree');
   if (!N.workerInfo())

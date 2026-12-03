@@ -173,7 +173,7 @@
       markup = String(html);
     } else {
       const iface = positional ? 'Node' : (g.ShadowRoot && node instanceof g.ShadowRoot ? 'ShadowRoot' : 'Element');
-      const r = g.__rhTrustedHTMLSink(html, opts, pos === 'html' ? `${iface} setHTMLUnsafe` : `${iface} ${pos}HTMLUnsafe`);
+      const r = ttGlobal(node).__rhTrustedHTMLSink(html, opts, pos === 'html' ? `${iface} setHTMLUnsafe` : `${iface} ${pos}HTMLUnsafe`);
       markup = r.html;
       opts = r.options;
       if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
@@ -204,6 +204,10 @@
   }
   const sanitizeWith = (cfg) => (cfg ? (nodes) => N.sanitizeCreated(nodes, cfg) : undefined);
   const isScriptEl = (n) => !!n && n.nodeType === 1 && n.localName === 'script' && (n.namespaceURI === 'http://www.w3.org/1999/xhtml' || n.namespaceURI === 'http://www.w3.org/2000/svg');
+  // Trusted Types follow the CSP of the node document's global (another
+  // frame's for an adopted node); documents without a browsing context
+  // use this realm's.
+  const ttGlobal = (n) => { const d = n.ownerDocument; const w = d && d.defaultView; return w && w.__rhTrustedHTMLSink ? w : g; };
   const isHTMLRoot = (n) => n.nodeType === 1 && n.namespaceURI === 'http://www.w3.org/1999/xhtml' && n.localName === 'html';
   function makeStream(node, pos, safe, opts) {
     if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
@@ -211,7 +215,7 @@
     if (!safe && g.__rhTrustedOptionsSink) {
       const iface = positional ? 'Node' : (g.ShadowRoot && node instanceof g.ShadowRoot ? 'ShadowRoot' : 'Element');
       const names = { html: 'streamHTMLUnsafe', append: 'streamAppendHTMLUnsafe', prepend: 'streamPrependHTMLUnsafe', before: 'streamBeforeHTMLUnsafe', after: 'streamAfterHTMLUnsafe', replaceWith: 'streamReplaceWithHTMLUnsafe' };
-      opts = g.__rhTrustedOptionsSink(opts, `${iface} ${names[pos]}`);
+      opts = ttGlobal(node).__rhTrustedOptionsSink(opts, `${iface} ${names[pos]}`);
       if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
     }
     if (positional ? (node.parentNode && isHTMLRoot(node.parentNode)) : isHTMLRoot(node)) {

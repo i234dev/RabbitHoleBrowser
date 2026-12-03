@@ -743,6 +743,7 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
         "sanitizer" => (include_str!("js/sanitizer.js"), "rabbithole:sanitizer.js"),
+        "trustedtypes" => (include_str!("js/trustedtypes.js"), "rabbithole:trustedtypes.js"),
         _ => return realm.type_error("Unknown built-in API"),
     };
     realm.eval_builtin(src, file)
@@ -908,6 +909,10 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "contextualFragment", 2, crate::misc::contextual_fragment_native);
     realm.define_method(o, "streamWrite", 2, crate::docparser::stream_write);
     realm.define_method(o, "streamClose", 1, crate::docparser::stream_close);
+    realm.define_method(o, "ttRequired", 0, crate::csp::tt_required_native);
+    realm.define_method(o, "setAttributeValue", 5, crate::element::set_attribute_value_native);
+    realm.define_method(o, "cspList", 0, crate::csp::csp_list_native);
+    realm.define_method(o, "cspReport", 5, crate::csp::csp_report_native);
     let g = realm.global();
     realm.define_property(g, "__rhNative", Value::Object(o), rabbithole_js::CONFIGURABLE | rabbithole_js::WRITABLE);
 }
