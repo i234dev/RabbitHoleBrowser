@@ -128,6 +128,12 @@ pub fn check_url(policies: &[Policy], effective: &str, url: &Url, redirected: bo
 /// integrity hashes listed as hash sources; with `'strict-dynamic'`, only
 /// scripts not inserted by the parser are allowed; otherwise the URL must
 /// match the source list.
+/// Whether the script element directive of `p` (or its fallback) lists
+/// `'strict-dynamic'`.
+pub fn script_strict_dynamic(p: &Policy) -> bool {
+    fallback_list("script-src-elem").iter().find_map(|n| p.directive(n)).is_some_and(|list| list.iter().any(|e| e.eq_ignore_ascii_case("'strict-dynamic'")))
+}
+
 pub fn check_script_element(policies: &[Policy], url: &Url, nonce: Option<&str>, integrity: Option<&str>, parser_inserted: bool, redirected: bool) -> Vec<Violation> {
     let mut out = Vec::new();
     for p in policies {
