@@ -131,7 +131,9 @@
   acc(AttrC, 'namespaceURI', function () { return attrNs(this); }, undefined, true);
   acc(AttrC, 'nodeName', function () { return ownName(this); }, undefined, true);
   const attrValueGet = function () { const s = attrState(this); if (s.el) { const v = s.el.getAttribute(s.name); if (v !== null) return v; } return s.value ?? ''; };
-  const attrValueSet = function (v) { const s = attrState(this); v = String(v); if (s.el && s.el.hasAttribute(s.name)) s.el.setAttribute(s.name, v); else if (this[S]) this[S].value = v; };
+  // The value is set by qualified name; Trusted Types check the attribute's
+  // namespace and local name.
+  const attrValueSet = function (v) { const s = attrState(this); v = String(v); if (s.el && s.el.hasAttribute(s.name)) N.setAttributeValue(s.el, s.name, v); else if (this[S]) this[S].value = v; };
   acc(AttrC, 'value', attrValueGet, attrValueSet, true);
   acc(AttrC, 'nodeValue', attrValueGet, attrValueSet, true);
   acc(AttrC, 'textContent', attrValueGet, attrValueSet, true);
@@ -646,7 +648,8 @@
       // HTML or XML fragment parsing in the start node's context; the
       // scripts run when inserted (unlike innerHTML's).
       const s = requireLiveRange(this);
-      return N.contextualFragment(!hasLivePoints(s) ? s.sc.ownerDocument : s.sc, String(html));
+      // (TrustedHTML or DOMString): converted natively, after Trusted Types.
+      return N.contextualFragment(!hasLivePoints(s) ? s.sc.ownerDocument : s.sc, html);
     }
   }
   consts(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });

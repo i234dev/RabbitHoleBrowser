@@ -72,11 +72,6 @@
   if (g.ProcessingInstruction) acc(g.ProcessingInstruction, 'sheet', function () { return null; });
   if (g.PerformanceResourceTiming) for (const k of ['workerCacheLookupStart', 'workerRouterEvaluationStart']) acc(g.PerformanceResourceTiming, k, function () { return 0; });
   if (g.PerformanceResourceTiming) for (const k of ['workerMatchedRouterSource', 'workerFinalRouterSource']) acc(g.PerformanceResourceTiming, k, function () { return ''; });
-  if (g.Sanitizer) {
-    method(g.Sanitizer, 'allowProcessingInstruction', function () { return true; });
-    method(g.Sanitizer, 'removeProcessingInstruction', function () { return true; });
-    method(g.Sanitizer, 'setJavascriptURLs', function () { return true; });
-  }
 
   // SVG: <a> URL decomposition, nonce, window handlers on <svg>.
   if (g.SVGAElement) {

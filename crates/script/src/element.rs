@@ -237,13 +237,82 @@ fn e_get_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     })
 }
 
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+
+/// Trusted Types: can (`ns`, `local`) on `n` need a trusted type ("get
+/// Trusted Type data for attribute": event handler content attributes,
+/// iframe srcdoc, script src, SVG script href)? A cheap filter; the
+/// event handler names are checked by script.
+/// Can an attribute named `name` (any case) be a Trusted Types sink? No
+/// allocation or lookup: the filter in front of the CSP check.
+fn trusted_type_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (b.len() > 2 && b[..2].eq_ignore_ascii_case(b"on")) || name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("srcdoc") || name.eq_ignore_ascii_case("href")
+}
+
+fn trusted_type_attribute(n: NodeRef, ns: Option<&str>, local: &str) -> bool {
+    use rabbithole_dom::Namespace;
+    with_doc(n.doc, |doc| {
+        let Some(el) = doc.element(n.node) else { return false };
+        match ns {
+            None if local.len() > 2 && local.as_bytes()[..2].eq_ignore_ascii_case(b"on") => matches!(el.ns, Namespace::Html | Namespace::Svg | Namespace::MathMl),
+            None => match el.ns {
+                Namespace::Html => (el.tag == "iframe" && local == "srcdoc") || (el.tag == "script" && local == "src"),
+                Namespace::Svg => el.tag == "script" && local == "href",
+                _ => false,
+            },
+            Some(XLINK_NS) => el.ns == Namespace::Svg && el.tag == "script" && local == "href",
+            Some(_) => false,
+        }
+    })
+}
+
+/// An attribute value from script: "get Trusted Type compliant attribute
+/// value" when the document requires Trusted Types, else the string.
+pub(crate) fn attribute_value_arg(realm: &mut Realm, n: NodeRef, ns: Option<&str>, local: &str, value: Value) -> JsResult<String> {
+    if trusted_type_name(local) && crate::csp::trusted_types_required() && trusted_type_attribute(n, ns, local) {
+        let global = Value::Object(realm.global());
+        let sink = realm.get_str(global.clone(), "__rhTrustedAttributeSink")?;
+        if sink.is_object() {
+            let element = wrap(realm, n);
+            let ns = ns.map(Value::str).unwrap_or(Value::Null);
+            let value = realm.call(sink, global, &[element, ns, Value::str(local), value])?;
+            return realm.to_rust_string(value);
+        }
+    }
+    realm.to_rust_string(value)
+}
+
+/// `__rhNative.setAttributeValue(element, name, value)`: "set an existing
+/// attribute value" (Attr.value, nodeValue, textContent) of the attribute
+/// `name`, with the Trusted Types check of its namespace and local name.
+pub(crate) fn set_attribute_value_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "value")?;
+    let name = arg_str(realm, args, 1)?;
+    let value = if trusted_type_name(name.rsplit(':').next().unwrap_or(&name)) && crate::csp::trusted_types_required() {
+        let ns = with_doc(n.doc, |doc| doc.attr_namespace(n.node, &name).map(str::to_owned));
+        let local = if ns.is_some() { name.split_once(':').map_or(name.as_str(), |(_, l)| l).to_owned() } else { name.clone() };
+        attribute_value_arg(realm, n, ns.as_deref(), &local, arg(args, 2))?
+    } else {
+        realm.to_rust_string(arg(args, 2))?
+    };
+    set_attribute(realm, n, &name, Some(&value));
+    Ok(Value::Undefined)
+}
+
 fn e_set_attribute(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "setAttribute")?;
     let name = arg_str(realm, args, 0)?;
-    let value = arg_str(realm, args, 1)?;
     if !crate::document::valid_attribute_local_name(&name) {
         return Err(crate::misc::dom_exception(realm, "InvalidCharacterError", &format!("Failed to execute 'setAttribute' on 'Element': '{name}' is not a valid attribute name.")));
     }
+    let value = if trusted_type_name(&name) && crate::csp::trusted_types_required() {
+        let lower = with_doc(n.doc, |doc| doc.is_html && doc.element(n.node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html));
+        let local = if lower { name.to_ascii_lowercase() } else { name.clone() };
+        attribute_value_arg(realm, n, None, &local, arg(args, 1))?
+    } else {
+        realm.to_rust_string(arg(args, 1))?
+    };
     set_attribute(realm, n, &name, Some(&value));
     Ok(Value::Undefined)
 }
@@ -256,7 +325,7 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         Ok((_, _, local)) => local,
         Err((err, msg)) => return Err(crate::misc::dom_exception(realm, err, &format!("Failed to execute 'setAttributeNS' on 'Element': {msg}"))),
     };
-    let value = arg_str(realm, args, 2)?;
+    let value = attribute_value_arg(realm, n, ns.as_deref(), &local, arg(args, 2))?;
     // An existing attribute with this namespace and local name keeps its
     // qualified name; otherwise the attribute is added under `qname`.
     let name = match find_attr_ns(n, ns.as_deref(), &local) {
@@ -885,6 +954,16 @@ pub(crate) fn get_html(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
 }
 
 /// A `[LegacyNullToEmptyString] DOMString` argument.
+/// A `[LegacyNullToEmptyString] (TrustedHTML or DOMString)` argument of
+/// the HTML sink `sink`.
+pub(crate) fn html_sink_arg(realm: &mut Realm, args: &[Value], i: usize, sink: &str) -> JsResult<String> {
+    match args.get(i).map(Value::v) {
+        Some(V::Null) => crate::csp::trusted_string(realm, "TrustedHTML", Value::str(""), sink),
+        Some(v) => crate::csp::trusted_string(realm, "TrustedHTML", v.to_value(), sink),
+        None => crate::csp::trusted_string(realm, "TrustedHTML", Value::Undefined, sink),
+    }
+}
+
 pub(crate) fn arg_null_to_empty(realm: &mut Realm, args: &[Value], i: usize) -> JsResult<String> {
     match args.get(i).map(Value::v) {
         Some(V::Null) => Ok(String::new()),
@@ -900,7 +979,7 @@ fn e_inner_html_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 
 fn e_inner_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "innerHTML")?;
-    let html = arg_null_to_empty(realm, args, 0)?;
+    let html = html_sink_arg(realm, args, 0, "Element innerHTML")?;
     crate::agent::around_foreign_native(realm, &mut |realm| {
         set_inner_html(realm, n, &html)?;
         // [CEReactions]: the new elements' reactions run before returning.
@@ -916,7 +995,7 @@ fn e_outer_html_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 
 fn e_outer_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "outerHTML")?;
-    let html = arg_null_to_empty(realm, args, 0)?;
+    let html = html_sink_arg(realm, args, 0, "Element outerHTML")?;
     let parent = with_doc(n.doc, |doc| doc.parent(n.node));
     let Some(p) = parent else { return Ok(Value::Undefined) };
     if p == rabbithole_dom::Document::ROOT {
@@ -989,7 +1068,15 @@ fn rendered_text_fragment(doc: u32, text: &str) -> Vec<NodeRef> {
 
 fn e_inner_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "innerText")?;
-    let text = arg_null_to_empty(realm, args, 0)?;
+    // Only checked when the CSP list requires Trusted Types.
+    let script = crate::csp::trusted_types_required() && with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|el| el.ns == rabbithole_dom::Namespace::Html && el.tag == "script"));
+    let text = if script {
+        // [LegacyNullToEmptyString] (TrustedScript or DOMString).
+        let v = if matches!(arg(args, 0).v(), V::Null) { Value::str("") } else { arg(args, 0) };
+        crate::csp::trusted_string(realm, "TrustedScript", v, "HTMLScriptElement innerText")?
+    } else {
+        arg_null_to_empty(realm, args, 0)?
+    };
     crate::agent::around_foreign_native(realm, &mut |realm| {
         let old = children_of(n);
         let added = rendered_text_fragment(n.doc, &text);
@@ -1059,7 +1146,7 @@ fn e_outer_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 fn e_insert_adjacent_html(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "insertAdjacentHTML")?;
     let pos = arg_str(realm, args, 0)?.to_ascii_lowercase();
-    let html = arg_str(realm, args, 1)?;
+    let html = crate::csp::trusted_string(realm, "TrustedHTML", arg(args, 1), "Element insertAdjacentHTML")?;
     // The context: the parent for beforebegin / afterend (which needs an
     // element-like parent), else the element; <html> parses as <body>.
     let context = match pos.as_str() {
@@ -3388,7 +3475,7 @@ fn script_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
 
 fn script_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "text")?;
-    let v = arg_str(realm, args, 0)?;
+    let v = crate::csp::trusted_string(realm, "TrustedScript", arg(args, 0), "HTMLScriptElement text")?;
     set_text_content(realm, n, &v);
     Ok(Value::Undefined)
 }
@@ -3948,7 +4035,7 @@ pub(crate) fn install(realm: &mut Realm) {
     for (p, at) in [("type", "type"), ("charset", "charset"), ("integrity", "integrity")] {
         reflect(realm, script, p, at, Reflect::Str);
     }
-    reflect(realm, script, "src", "src", Reflect::Url);
+    crate::reflect::reflect_trusted(realm, script, "src", "src", Reflect::Url);
     for (p, at) in [("async", "async"), ("defer", "defer"), ("noModule", "nomodule")] {
         reflect(realm, script, p, at, Reflect::Bool);
     }
@@ -3972,9 +4059,10 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(iframe, "contentDocument", Some(iframe_content_document), None, ACC);
     reflect(realm, iframe, "src", "src", Reflect::Url);
     // (`sandbox` is a DOMTokenList, reflected from the table in html.js.)
-    for (p, at) in [("name", "name"), ("allow", "allow"), ("srcdoc", "srcdoc"), ("width", "width"), ("height", "height"), ("title", "title")] {
+    for (p, at) in [("name", "name"), ("allow", "allow"), ("width", "width"), ("height", "height"), ("title", "title")] {
         reflect(realm, iframe, p, at, Reflect::Str);
     }
+    crate::reflect::reflect_trusted(realm, iframe, "srcdoc", "srcdoc", Reflect::Str);
     reflect(realm, iframe, "allowFullscreen", "allowfullscreen", Reflect::Bool);
     let frame = { state().borrow().protos.get("HTMLFrameElement").copied() };
     if let Some(frame) = frame {

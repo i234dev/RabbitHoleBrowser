@@ -48,6 +48,10 @@ fn ws_open(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if document.scheme == "https" && !rabbithole_net::cookies::is_secure_url(&u) {
         return Ok(Value::str("Mixed Content: insecure WebSocket blocked"));
     }
+    // CSP connect-src (reports a violation; the connection fails).
+    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+        return Ok(Value::str("Refused to connect: Content Security Policy connect-src"));
+    }
     let protos = arg(args, 2);
     let mut protocols = Vec::new();
     if protos.is_object() {
@@ -68,6 +72,9 @@ fn sse_open(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     let url = arg_str(realm, args, 1)?;
     let creds = realm.to_boolean(&arg(args, 2));
     let Some(u) = rabbithole_net::Url::parse_absolute(&url) else { return Ok(Value::str("invalid URL")) };
+    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+        return Ok(Value::str("Refused to connect: Content Security Policy connect-src"));
+    }
     match with_env(|env| env.open_event_source(u, creds)) {
         None => Ok(Value::Null),
         Some(Err(e)) => Ok(Value::str(&e)),
