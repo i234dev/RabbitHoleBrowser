@@ -1979,5 +1979,5 @@
   define('TextTrackCue', TextTrackCue);
   define('TextTrackCueList', TextTrackCueList);
   define('VTTCue', VTTCue);
-  hidden(g, '__rhHtml', { makeTokenList, sanitize, timeRanges });
+  hidden(g, '__rhHtml', { makeTokenList, timeRanges });
 })();

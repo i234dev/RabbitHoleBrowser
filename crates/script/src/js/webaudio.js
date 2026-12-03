@@ -2,7 +2,10 @@
 // AudioContext / OfflineAudioContext, AudioBuffer, AudioParam (values and
 // simple automation), AudioNode connection graph, GainNode,
 // AudioBufferSourceNode (start / stop / loop / playbackRate / onended),
-// OscillatorNode, decodeAudioData and the destination. Sources play
+// OscillatorNode, effect nodes that pass their input through
+// (DynamicsCompressor, BiquadFilter, Delay, StereoPanner, WaveShaper,
+// Convolver, Analyser, ChannelSplitter/Merger), decodeAudioData and the
+// destination. Sources play
 // through native voices (`__rhNative.wa*`); the gain of a voice is the
 // product of the GainNodes on its path to the destination.
 (function (bindings, exports) {
@@ -301,6 +304,153 @@
   }
   tag(OscillatorNode, 'OscillatorNode');
 
+  // ------------------------------------------------- processing nodes
+  // Effect nodes pass their input through on the native mixer (the gain of
+  // a voice is the product of the GainNodes on its path); their parameters
+  // and analysis methods follow the specification's shape and ranges.
+  const MAXF = 3.4028234663852886e38;
+  function effect(C, ctx, name, inputs, outputs, params) {
+    const n = Object.create(C.prototype);
+    checkCtx(ctx, name);
+    initNode(n, ctx, inputs, outputs);
+    for (const [key, [value, min, max]] of Object.entries(params || {})) n[S][key] = newParam(ctx, value, min, max);
+    return n;
+  }
+  const opt = (o, k, d) => (o && o[k] !== undefined ? +o[k] : d);
+
+  class DynamicsCompressorNode extends AudioNode {
+    constructor(ctx, o) {
+      return effect(new.target, ctx, 'DynamicsCompressorNode', 1, 1, {
+        threshold: [opt(o, 'threshold', -24), -100, 0], knee: [opt(o, 'knee', 30), 0, 40], ratio: [opt(o, 'ratio', 12), 1, 20],
+        attack: [opt(o, 'attack', 0.003), 0, 1], release: [opt(o, 'release', 0.25), 0, 1],
+      });
+    }
+    get threshold() { return this[S].threshold; }
+    get knee() { return this[S].knee; }
+    get ratio() { return this[S].ratio; }
+    get attack() { return this[S].attack; }
+    get release() { return this[S].release; }
+    get reduction() { return 0; }
+  }
+  tag(DynamicsCompressorNode, 'DynamicsCompressorNode');
+
+  const BIQUAD = ['lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass'];
+  class BiquadFilterNode extends AudioNode {
+    constructor(ctx, o) {
+      const n = effect(new.target, ctx, 'BiquadFilterNode', 1, 1, {
+        frequency: [opt(o, 'frequency', 350), 0, 24000], detune: [opt(o, 'detune', 0), -153600, 153600],
+        Q: [opt(o, 'Q', 1), -MAXF, MAXF], gain: [opt(o, 'gain', 0), -MAXF, 1541],
+      });
+      n[S].type = o && BIQUAD.includes(o.type) ? o.type : 'lowpass';
+      return n;
+    }
+    get type() { return this[S].type; }
+    set type(v) { if (BIQUAD.includes(String(v))) this[S].type = String(v); }
+    get frequency() { return this[S].frequency; }
+    get detune() { return this[S].detune; }
+    get Q() { return this[S].Q; }
+    get gain() { return this[S].gain; }
+    getFrequencyResponse(freq, mag, phase) {
+      if (!(freq instanceof Float32Array) || !(mag instanceof Float32Array) || !(phase instanceof Float32Array)) throw new TypeError("Failed to execute 'getFrequencyResponse' on 'BiquadFilterNode': parameters must be Float32Arrays.");
+      if (mag.length < freq.length || phase.length < freq.length) throw domError("Failed to execute 'getFrequencyResponse' on 'BiquadFilterNode': array lengths differ.", 'InvalidAccessError');
+      for (let i = 0; i < freq.length; i++) { mag[i] = 1; phase[i] = 0; }
+    }
+  }
+  tag(BiquadFilterNode, 'BiquadFilterNode');
+
+  class DelayNode extends AudioNode {
+    constructor(ctx, o) {
+      const max = opt(o, 'maxDelayTime', 1);
+      if (!(max > 0 && max < 180)) throw domError(`Failed to construct 'DelayNode': The max delay time provided (${max}) is outside the range (0, 180).`, 'NotSupportedError');
+      return effect(new.target, ctx, 'DelayNode', 1, 1, { delayTime: [opt(o, 'delayTime', 0), 0, max] });
+    }
+    get delayTime() { return this[S].delayTime; }
+  }
+  tag(DelayNode, 'DelayNode');
+
+  class StereoPannerNode extends AudioNode {
+    constructor(ctx, o) { return effect(new.target, ctx, 'StereoPannerNode', 1, 1, { pan: [opt(o, 'pan', 0), -1, 1] }); }
+    get pan() { return this[S].pan; }
+  }
+  tag(StereoPannerNode, 'StereoPannerNode');
+
+  class WaveShaperNode extends AudioNode {
+    constructor(ctx, o) {
+      const n = effect(new.target, ctx, 'WaveShaperNode', 1, 1);
+      n[S].curve = o && o.curve ? Float32Array.from(o.curve) : null;
+      n[S].oversample = o && ['none', '2x', '4x'].includes(o.oversample) ? o.oversample : 'none';
+      return n;
+    }
+    get curve() { return this[S].curve; }
+    set curve(v) {
+      if (v !== null && !(v instanceof Float32Array)) throw new TypeError("Failed to set the 'curve' property on 'WaveShaperNode': The provided value is not of type 'Float32Array'.");
+      if (v && v.length < 2) throw domError("Failed to set the 'curve' property on 'WaveShaperNode': The curve length provided is less than the minimum bound (2).", 'InvalidStateError');
+      this[S].curve = v ? Float32Array.from(v) : null;
+    }
+    get oversample() { return this[S].oversample; }
+    set oversample(v) { if (['none', '2x', '4x'].includes(String(v))) this[S].oversample = String(v); }
+  }
+  tag(WaveShaperNode, 'WaveShaperNode');
+
+  class ConvolverNode extends AudioNode {
+    constructor(ctx, o) {
+      const n = effect(new.target, ctx, 'ConvolverNode', 1, 1);
+      n[S].normalize = !(o && o.disableNormalization);
+      n[S].buffer = o && o.buffer ? o.buffer : null;
+      return n;
+    }
+    get buffer() { return this[S].buffer; }
+    set buffer(v) { if (v !== null && !(v instanceof AudioBuffer)) throw new TypeError("Failed to set the 'buffer' property on 'ConvolverNode': The provided value is not of type 'AudioBuffer'."); this[S].buffer = v; }
+    get normalize() { return this[S].normalize; }
+    set normalize(v) { this[S].normalize = !!v; }
+  }
+  tag(ConvolverNode, 'ConvolverNode');
+
+  class AnalyserNode extends AudioNode {
+    constructor(ctx, o) {
+      const n = effect(new.target, ctx, 'AnalyserNode', 1, 1);
+      Object.assign(n[S], { fftSize: 2048, minDecibels: -100, maxDecibels: -30, smoothing: 0.8 });
+      if (o) for (const k of ['fftSize', 'minDecibels', 'maxDecibels', 'smoothingTimeConstant']) if (o[k] !== undefined) n[k] = o[k];
+      return n;
+    }
+    get fftSize() { return this[S].fftSize; }
+    set fftSize(v) {
+      v = v >>> 0;
+      if (v < 32 || v > 32768 || (v & (v - 1))) throw domError(`Failed to set the 'fftSize' property on 'AnalyserNode': The value provided (${v}) is not a power of two between 32 and 32768.`, 'IndexSizeError');
+      this[S].fftSize = v;
+    }
+    get frequencyBinCount() { return this[S].fftSize / 2; }
+    get minDecibels() { return this[S].minDecibels; }
+    set minDecibels(v) { v = +v; if (v >= this[S].maxDecibels) throw domError("Failed to set the 'minDecibels' property on 'AnalyserNode': minDecibels must be less than maxDecibels.", 'IndexSizeError'); this[S].minDecibels = v; }
+    get maxDecibels() { return this[S].maxDecibels; }
+    set maxDecibels(v) { v = +v; if (v <= this[S].minDecibels) throw domError("Failed to set the 'maxDecibels' property on 'AnalyserNode': maxDecibels must be greater than minDecibels.", 'IndexSizeError'); this[S].maxDecibels = v; }
+    get smoothingTimeConstant() { return this[S].smoothing; }
+    set smoothingTimeConstant(v) { v = +v; if (!(v >= 0 && v <= 1)) throw domError("Failed to set the 'smoothingTimeConstant' property on 'AnalyserNode': The value provided is outside the range [0, 1].", 'IndexSizeError'); this[S].smoothing = v; }
+    // (Analysis sees silence: the mixer does not report samples back.)
+    getFloatFrequencyData(a) { a.fill(-Infinity); }
+    getByteFrequencyData(a) { a.fill(0); }
+    getFloatTimeDomainData(a) { a.fill(0); }
+    getByteTimeDomainData(a) { a.fill(128); }
+  }
+  tag(AnalyserNode, 'AnalyserNode');
+
+  class ChannelSplitterNode extends AudioNode {
+    constructor(ctx, o) {
+      const k = opt(o, 'numberOfOutputs', 6) >>> 0;
+      if (k < 1 || k > 32) throw domError(`Failed to construct 'ChannelSplitterNode': The number of outputs provided (${k}) is outside the range [1, 32].`, 'IndexSizeError');
+      return effect(new.target, ctx, 'ChannelSplitterNode', 1, k);
+    }
+  }
+  tag(ChannelSplitterNode, 'ChannelSplitterNode');
+  class ChannelMergerNode extends AudioNode {
+    constructor(ctx, o) {
+      const k = opt(o, 'numberOfInputs', 6) >>> 0;
+      if (k < 1 || k > 32) throw domError(`Failed to construct 'ChannelMergerNode': The number of inputs provided (${k}) is outside the range [1, 32].`, 'IndexSizeError');
+      return effect(new.target, ctx, 'ChannelMergerNode', k, 1);
+    }
+  }
+  tag(ChannelMergerNode, 'ChannelMergerNode');
+
   function schedulePump(ctx) {
     const s = ctx[S];
     if (s.pumpTimer) return;
@@ -331,6 +481,15 @@
     createGain() { return new GainNode(this); }
     createBufferSource() { return new AudioBufferSourceNode(this); }
     createOscillator() { return new OscillatorNode(this); }
+    createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+    createBiquadFilter() { return new BiquadFilterNode(this); }
+    createDelay(maxDelayTime = 1) { return new DelayNode(this, { maxDelayTime }); }
+    createStereoPanner() { return new StereoPannerNode(this); }
+    createWaveShaper() { return new WaveShaperNode(this); }
+    createConvolver() { return new ConvolverNode(this); }
+    createAnalyser() { return new AnalyserNode(this); }
+    createChannelSplitter(numberOfOutputs = 6) { return new ChannelSplitterNode(this, { numberOfOutputs }); }
+    createChannelMerger(numberOfInputs = 6) { return new ChannelMergerNode(this, { numberOfInputs }); }
     createBuffer(channels, length, rate) { return new AudioBuffer({ numberOfChannels: channels, length, sampleRate: rate }); }
     decodeAudioData(data, ok, fail) {
       const ctx = this;
@@ -431,6 +590,6 @@
 
   // Node constructors taking the context first (`new GainNode(ctx)`)
   // already work; the AudioNode bases are not constructible.
-  for (const [n, C] of [['AudioBuffer', AudioBuffer], ['AudioParam', AudioParam], ['AudioNode', AudioNode], ['AudioDestinationNode', AudioDestinationNode], ['GainNode', GainNode], ['AudioScheduledSourceNode', AudioScheduledSourceNode], ['AudioBufferSourceNode', AudioBufferSourceNode], ['OscillatorNode', OscillatorNode], ['BaseAudioContext', BaseAudioContext], ['AudioContext', AudioContext], ['OfflineAudioContext', OfflineAudioContext]]) define(n, C);
+  for (const [n, C] of [['AudioBuffer', AudioBuffer], ['AudioParam', AudioParam], ['AudioNode', AudioNode], ['AudioDestinationNode', AudioDestinationNode], ['GainNode', GainNode], ['AudioScheduledSourceNode', AudioScheduledSourceNode], ['AudioBufferSourceNode', AudioBufferSourceNode], ['OscillatorNode', OscillatorNode], ['DynamicsCompressorNode', DynamicsCompressorNode], ['BiquadFilterNode', BiquadFilterNode], ['DelayNode', DelayNode], ['StereoPannerNode', StereoPannerNode], ['WaveShaperNode', WaveShaperNode], ['ConvolverNode', ConvolverNode], ['AnalyserNode', AnalyserNode], ['ChannelSplitterNode', ChannelSplitterNode], ['ChannelMergerNode', ChannelMergerNode], ['BaseAudioContext', BaseAudioContext], ['AudioContext', AudioContext], ['OfflineAudioContext', OfflineAudioContext]]) define(n, C);
   define('webkitAudioContext', AudioContext);
 })
