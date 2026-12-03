@@ -566,31 +566,42 @@ impl Context {
                     if color && src_wide.is_some() {
                         // Integer and float sources copy texels (float LINEAR blits sample nearest).
                         let (sw, _, sfmt, stex) = src_wide.as_ref().unwrap();
-                        let texel = stex[(sy.0 * *sw as i64 + sx.0) as usize];
+                        let Some(&texel) = stex.get((sy.0 * *sw as i64 + sx.0) as usize) else { continue };
                         let float = sfmt.kind == Kind::Float;
                         for i in 0..MAX_COLOR_ATTACHMENTS {
                             if let Some(img) = ctx.wide_colors[i].as_mut() {
-                                img.texels[at] = if float { format::from_rgba(texel.map(|c| f32::from_bits(c) as f64), &img.fmt) } else { texel };
+                                let value = if float { format::from_rgba(texel.map(|c| f32::from_bits(c) as f64), &img.fmt) } else { texel };
+                                if let Some(t) = img.texels.get_mut(at) {
+                                    *t = value;
+                                }
                                 continue;
                             }
                             let bytes = texel.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8);
                             let target = if i == 0 { Some(&mut ctx.rgba) } else { ctx.extra_colors.get_mut(i - 1).and_then(|e| e.as_mut()) };
                             if let (Some(target), true) = (target, float) {
-                                target[at * 4..at * 4 + 4].copy_from_slice(&bytes);
+                                if let Some(dst) = target.get_mut(at * 4..at * 4 + 4) {
+                                    dst.copy_from_slice(&bytes);
+                                }
                             }
                         }
                     } else if color {
                         let mut value = blit_sample(&src_img, sx, sy, filter == gl::LINEAR, src_srgb);
+                        // Images can be empty (zero-sized attachments): write only texels that exist.
                         for img in ctx.wide_colors.iter_mut().flatten() {
-                            img.texels[at] = color_texel(value.map(|c| (c / 255.0) as f32), &img.fmt);
+                            let texel = color_texel(value.map(|c| (c / 255.0) as f32), &img.fmt);
+                            if let Some(t) = img.texels.get_mut(at) {
+                                *t = texel;
+                            }
                         }
                         if (read == 0 || draw == 0) && !alpha {
                             value[3] = 255.;
                         }
-                        ctx.rgba[at * 4..at * 4 + 4].copy_from_slice(&blit_store(value, dst_srgb[0]));
+                        if let Some(dst) = ctx.rgba.get_mut(at * 4..at * 4 + 4) {
+                            dst.copy_from_slice(&blit_store(value, dst_srgb[0]));
+                        }
                         for (i, img) in ctx.extra_colors.iter_mut().enumerate() {
-                            if let Some(img) = img {
-                                img[at * 4..at * 4 + 4].copy_from_slice(&blit_store(value, dst_srgb[i + 1]));
+                            if let Some(dst) = img.as_mut().and_then(|img| img.get_mut(at * 4..at * 4 + 4)) {
+                                dst.copy_from_slice(&blit_store(value, dst_srgb[i + 1]));
                             }
                         }
                     }
