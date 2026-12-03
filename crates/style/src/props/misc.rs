@@ -398,7 +398,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "appearance" => {
-            if let Some(kw) = values::ident(c0) {
+            if let Some(kw) = values::ident(c0).filter(|k| appearance_keyword(k)) {
                 style.appearance = if kw == "none" { Appearance::None } else { Appearance::Auto };
             }
         }
@@ -497,11 +497,6 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 for (i, a) in style.animations.iter_mut().enumerate() {
                     a.timeline = v[i % n].clone();
                 }
-            }
-        }
-        "scroll-margin-top" | "scroll-margin" => {
-            if let Some(v) = super::px(c0, ctx) {
-                style.scroll_margin_top = v;
             }
         }
         "border-collapse" => match values::ident(c0).as_deref() {
@@ -682,8 +677,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
             }
         }
-        "scroll-snap-type" | "scroll-snap-align" | "scroll-padding"
-        | "scroll-padding-top" | "scroll-margin-bottom" | "scroll-margin-left" | "scroll-margin-right" | "scrollbar-width"
+        "scroll-snap-type" | "scroll-snap-align" | "scrollbar-width"
         | "scrollbar-color" | "scrollbar-gutter" | "column-gap-x"
         | "image-orientation" | "print-color-adjust" | "-webkit-print-color-adjust" | "touch-action"
         | "-ms-touch-action" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
@@ -698,4 +692,183 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         _ => return false,
     }
     true
+}
+
+/// The rarely used properties of this module (kept out of [`apply`]:
+/// reached only after every other handler declined).
+pub fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
+    match name {
+        "scroll-margin" | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
+        | "scroll-padding" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom" | "scroll-padding-left" => {
+            apply_scroll_edges(name, comps, style, ctx);
+        }
+        "font-palette" => {
+            if let Some(v) = font_palette(comps) {
+                if v.is_some() || style.rare.as_ref().is_some_and(|r| r.font_palette().is_some()) {
+                    style.rare_mut().set_more(|m| m.font_palette = v.map(std::rc::Rc::from));
+                }
+            }
+        }
+        "hyphenate-limit-chars" => {
+            if let Some(v) = hyphenate_limit_chars(comps) {
+                if v != [HYPHENATE_AUTO; 3] || style.rare.is_some() {
+                    style.rare_mut().set_more(|m| m.hyphenate_limit_chars = v);
+                }
+            }
+        }
+        "hyphenate-limit-lines" => {
+            if let Some(v) = hyphenate_limit_lines(comps) {
+                if v.is_some() || style.rare.is_some() {
+                    style.rare_mut().set_more(|m| m.hyphenate_limit_lines = v);
+                }
+            }
+        }
+        "shape-image-threshold" => {
+            if let Some(v) = shape_image_threshold(comps) {
+                let v = v.clamp(0.0, 1.0);
+                if v != 0.0 || style.rare.as_ref().is_some_and(|r| r.own.is_some()) {
+                    style.rare_mut().set_own(|o| o.shape_image_threshold = v);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A valid `appearance` keyword (CSS UI 4 §7.1: `none | auto | base |
+/// base-select | <compat-auto> | <compat-special>`).
+pub fn appearance_keyword(kw: &str) -> bool {
+    matches!(kw, "none" | "auto" | "base" | "base-select" | "textfield" | "menulist-button" | "button" | "checkbox" | "listbox" | "menulist"
+        | "meter" | "progress-bar" | "radio" | "searchfield" | "textarea")
+}
+
+/// One `scroll-padding` value (`auto` = `Length::Auto`) or `scroll-margin`
+/// value (px); None when invalid.
+pub fn scroll_edge(padding: bool, c: &[Token], ctx: &ApplyCtx) -> Option<Length> {
+    if padding {
+        if values::is_ident(c, "auto") {
+            return Some(Length::Auto);
+        }
+        if matches!(c, [Token::Dimension(v, _) | Token::Percentage(v) | Token::Number(v)] if *v < 0.0) {
+            return None;
+        }
+        return match super::len_no_auto(c, ctx)? {
+            Length::Px(v) => Some(Length::Px(v.max(0.0))),
+            Length::Percent(p) => Some(Length::Percent(p.max(0.0))),
+            l @ (Length::Calc(..) | Length::Math(_)) => Some(l),
+            _ => None,
+        };
+    }
+    if matches!(c, [Token::Percentage(_)]) {
+        return None;
+    }
+    super::px_signed(c, ctx).map(Length::Px)
+}
+
+/// `scroll-padding*` / `scroll-margin*` (physical sides; the cascade maps
+/// the flow-relative ones).
+fn apply_scroll_edges(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) {
+    let padding = name.starts_with("scroll-padding");
+    let side = match name.rsplit('-').next() {
+        Some("top") => Some(0),
+        Some("right") => Some(1),
+        Some("bottom") => Some(2),
+        Some("left") => Some(3),
+        _ => None,
+    };
+    let values: Option<Vec<Length>> = comps.iter().map(|c| scroll_edge(padding, c, ctx)).collect();
+    let Some(values) = values else { return };
+    let sides: [Length; 4] = match (side, values.as_slice()) {
+        (Some(_), [v]) => [*v; 4],
+        (None, [a]) => [*a; 4],
+        (None, [a, b]) => [*a, *b, *a, *b],
+        (None, [a, b, c]) => [*a, *b, *c, *b],
+        (None, [a, b, c, d]) => [*a, *b, *c, *d],
+        _ => return,
+    };
+    let current = style.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
+    let mut edges = current;
+    for i in 0..4 {
+        if side.is_some_and(|s| s != i) {
+            continue;
+        }
+        if padding {
+            edges.padding[i] = sides[i];
+        } else {
+            edges.margin[i] = sides[i].resolve_or_zero(0.0);
+        }
+    }
+    style.scroll_margin_top = edges.margin[0];
+    if edges == ScrollEdges::default() {
+        if style.rare.as_ref().is_some_and(|r| r.scroll().is_some()) {
+            style.rare_mut().set_own(|o| o.scroll = None);
+        }
+    } else {
+        style.rare_mut().set_own(|o| o.scroll = Some(Box::new(edges)));
+    }
+}
+
+/// `font-palette`: `normal` (`Some(None)`), `light`, `dark` or a
+/// `<dashed-ident>`.
+pub fn font_palette(comps: &[&[Token]]) -> Option<Option<String>> {
+    let [[Token::Ident(k)]] = comps else { return None };
+    let l = k.to_ascii_lowercase();
+    match l.as_str() {
+        "normal" => Some(None),
+        "light" | "dark" => Some(Some(l)),
+        _ if k.starts_with("--") => Some(Some(k.clone())),
+        _ => None,
+    }
+}
+
+/// `hyphenate-limit-chars`: `[auto | <integer>]{1,3}` (a missing second
+/// value is `auto`, a missing third one the second).
+pub fn hyphenate_limit_chars(comps: &[&[Token]]) -> Option<[i32; 3]> {
+    if comps.is_empty() || comps.len() > 3 {
+        return None;
+    }
+    let one = |c: &[Token]| -> Option<i32> {
+        if values::is_ident(c, "auto") {
+            return Some(HYPHENATE_AUTO);
+        }
+        match c {
+            [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i32),
+            [Token::Function(_), ..] => values::number(c).map(|n| n.round() as i32),
+            _ => None,
+        }
+    };
+    let v: Vec<i32> = comps.iter().map(|c| one(c)).collect::<Option<_>>()?;
+    Some(match v.as_slice() {
+        [a] => [*a, HYPHENATE_AUTO, HYPHENATE_AUTO],
+        [a, b] => [*a, *b, *b],
+        [a, b, c] => [*a, *b, *c],
+        _ => return None,
+    })
+}
+
+/// `hyphenate-limit-lines`: `no-limit` (`Some(None)`) or a non-negative
+/// integer.
+pub fn hyphenate_limit_lines(comps: &[&[Token]]) -> Option<Option<u32>> {
+    let [c] = comps else { return None };
+    if values::is_ident(c, "no-limit") {
+        return Some(None);
+    }
+    let n = match c {
+        [Token::Number(n)] if n.fract() == 0.0 => *n,
+        [Token::Function(_), ..] => values::number(c)?.round(),
+        _ => return None,
+    };
+    (n >= 0.0).then(|| Some(n.min(u32::MAX as f32) as u32))
+}
+
+/// `shape-image-threshold`: a number or percentage (unclamped).
+pub fn shape_image_threshold(comps: &[&[Token]]) -> Option<f32> {
+    let [c] = comps else { return None };
+    match c {
+        [Token::Number(n)] => Some(*n),
+        [Token::Percentage(p)] => Some(*p / 100.0),
+        [Token::Function(_), ..] => values::number(c),
+        _ => None,
+    }
 }

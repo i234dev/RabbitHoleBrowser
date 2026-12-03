@@ -2232,11 +2232,10 @@ impl Engine {
             return Some(((0.0, 0.0), size));
         }
         let area = scrolling_area(b);
-        if b.clips {
-            Some((b.scroll_offset, (area.0.max(b.scroll_width), area.1.max(b.scroll_height))))
-        } else {
-            Some(((0.0, 0.0), area))
-        }
+        let size = if b.clips { (area.0.max(b.scroll_width), area.1.max(b.scroll_height)) } else { area };
+        // (A box laid out turned reports its physical sizes.)
+        let size = if b.style.writing_mode.is_vertical() && page.layout.box_turned(&page.doc, node) { (size.1, size.0) } else { size };
+        Some((if b.clips { b.scroll_offset } else { (0.0, 0.0) }, size))
     }
 
     /// Scroll an element's scroll container to `(x, y)` (clamped; e.g.

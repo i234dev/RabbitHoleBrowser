@@ -1373,31 +1373,214 @@ impl Default for BackgroundLayer {
 pub struct RareProps {
     /// `caret-color` (inherited; `None` = `auto`).
     pub caret_color: Option<Color>,
-    /// `will-change` as written (not inherited; `None` = `auto`).
-    pub will_change: Option<std::rc::Rc<str>>,
+    /// The properties that are not inherited (`None` = all initial; so
+    /// that inheriting is one check).
+    pub own: Option<Box<RareOwn>>,
     /// `quotes` (inherited): 0 `auto`, 1 `none`, 2 `match-parent`, 3 the
     /// strings in `ComputedStyle::quotes`.
     pub quotes: u8,
     /// `font-synthesis-weight` / `-position` are `auto` (inherited).
     pub font_synthesis_weight: bool,
     pub font_synthesis_position: bool,
+    /// More inherited properties (`None` = all initial).
+    pub more: Option<Box<RareMore>>,
+}
+
+/// More rare inherited properties.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RareMore {
+    /// `font-palette`: `None` = `normal`, else the keyword or palette name
+    /// as written.
+    pub font_palette: Option<std::rc::Rc<str>>,
+    /// `hyphenate-limit-chars`: word, before, after ([`HYPHENATE_AUTO`] =
+    /// `auto`).
+    pub hyphenate_limit_chars: [i32; 3],
+    /// `hyphenate-limit-lines` (`None` = `no-limit`).
+    pub hyphenate_limit_lines: Option<u32>,
+    /// `font-style: oblique` (the style is then italic for font
+    /// selection): `Some(None)` for the bare keyword, else its angle in
+    /// degrees.
+    pub font_oblique: Option<Option<f32>>,
+}
+
+impl Default for RareMore {
+    fn default() -> Self {
+        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None }
+    }
+}
+
+/// The rare properties that are not inherited.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RareOwn {
+    /// `will-change` as written (`None` = `auto`).
+    pub will_change: Option<std::rc::Rc<str>>,
+    /// Gap decorations (CSS Gaps 1; `None` = all initial).
+    pub gaps: Option<Box<GapRules>>,
+    /// `scroll-padding-*` / `scroll-margin-*` (`None` = all initial).
+    pub scroll: Option<Box<ScrollEdges>>,
+    /// `shape-image-threshold`, clamped to [0, 1].
+    pub shape_image_threshold: f32,
+}
+
+/// `auto` in [`RareProps::hyphenate_limit_chars`].
+pub const HYPHENATE_AUTO: i32 = i32::MIN;
+
+/// `scroll-padding` (top, right, bottom, left; `Auto` = `auto`) and
+/// `scroll-margin` (px) of a box (CSS Scroll Snap 1 §6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollEdges {
+    pub padding: [Length; 4],
+    pub margin: [f32; 4],
+}
+
+impl Default for ScrollEdges {
+    fn default() -> Self {
+        ScrollEdges { padding: [Length::Auto; 4], margin: [0.0; 4] }
+    }
 }
 
 impl Default for RareProps {
     fn default() -> Self {
-        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true }
+        RareProps { caret_color: None, own: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, more: None }
     }
+}
+
+/// One entry of a gap decoration list (CSS Gaps 1 §4): a value, or
+/// `repeat()` of values (`None` count = `auto`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GapEntry<T> {
+    One(T),
+    Repeat(Option<u32>, Vec<T>),
+}
+
+/// A `*-rule-inset-*` value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GapInset {
+    /// A length-percentage (`Px`, `Percent` or `Calc`).
+    Len(Length),
+    OverlapJoin,
+}
+
+/// The gap decorations of one direction (`column-` or `row-`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GapAxis {
+    /// `*-rule-width` in px (for columns: used when
+    /// `ComputedStyle::column_rule_list` has bit 1).
+    pub width: Vec<GapEntry<f32>>,
+    /// `*-rule-style` keywords (see `props::multicol::rule_style_css`).
+    pub style: Vec<GapEntry<u8>>,
+    /// `*-rule-color` (`None` = currentcolor).
+    pub color: Vec<GapEntry<Option<Color>>>,
+    /// `*-rule-break`: 0 `none`, 1 `normal`, 2 `intersection`.
+    pub brk: u8,
+    /// `*-rule-visibility-items`: 0 `all`, 1 `around`, 2 `between`, 3 `normal`.
+    pub visibility: u8,
+    /// `*-rule-inset-cap-start`, `-cap-end`, `-junction-start`, `-junction-end`.
+    pub inset: [GapInset; 4],
+}
+
+impl Default for GapAxis {
+    fn default() -> Self {
+        GapAxis {
+            width: vec![GapEntry::One(3.0)],
+            style: vec![GapEntry::One(0)],
+            color: vec![GapEntry::One(None)],
+            brk: 1,
+            visibility: 3,
+            inset: [GapInset::Len(Length::Px(0.0)); 4],
+        }
+    }
+}
+
+/// The CSS Gaps 1 properties of a container.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GapRules {
+    pub column: GapAxis,
+    pub row: GapAxis,
+    /// `rule-overlap: column-over-row` (else `row-over-column`).
+    pub column_over_row: bool,
 }
 
 impl RareProps {
     /// The inherited part of `rare` (`None` when all initial).
     pub fn inherited(rare: Option<&std::rc::Rc<RareProps>>) -> Option<std::rc::Rc<RareProps>> {
         let r = rare?;
-        if r.will_change.is_none() {
+        if r.own.is_none() {
             return Some(r.clone());
         }
-        let own = RareProps { will_change: None, ..(**r).clone() };
+        Self::inherited_part(r)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inherited_part(r: &RareProps) -> Option<std::rc::Rc<RareProps>> {
+        let own = RareProps {
+            caret_color: r.caret_color,
+            own: None,
+            quotes: r.quotes,
+            font_synthesis_weight: r.font_synthesis_weight,
+            font_synthesis_position: r.font_synthesis_position,
+            more: r.more.clone(),
+        };
         (own != RareProps::default()).then(|| std::rc::Rc::new(own))
+    }
+
+    /// `will-change` (`None` = `auto`).
+    pub fn will_change(&self) -> Option<&std::rc::Rc<str>> {
+        self.own.as_ref()?.will_change.as_ref()
+    }
+
+    /// The gap decorations (`None` = all initial).
+    pub fn gaps(&self) -> Option<&GapRules> {
+        self.own.as_ref()?.gaps.as_deref()
+    }
+
+    /// `scroll-padding-*` / `scroll-margin-*` (`None` = all initial).
+    pub fn scroll(&self) -> Option<&ScrollEdges> {
+        self.own.as_ref()?.scroll.as_deref()
+    }
+
+    /// `shape-image-threshold`.
+    pub fn shape_image_threshold(&self) -> f32 {
+        self.own.as_ref().map_or(0.0, |o| o.shape_image_threshold)
+    }
+
+    /// `font-palette` (`None` = `normal`).
+    pub fn font_palette(&self) -> Option<&std::rc::Rc<str>> {
+        self.more.as_ref()?.font_palette.as_ref()
+    }
+
+    /// `hyphenate-limit-chars`.
+    pub fn hyphenate_limit_chars(&self) -> [i32; 3] {
+        self.more.as_ref().map_or([HYPHENATE_AUTO; 3], |m| m.hyphenate_limit_chars)
+    }
+
+    /// `hyphenate-limit-lines` (`None` = `no-limit`).
+    pub fn hyphenate_limit_lines(&self) -> Option<u32> {
+        self.more.as_ref()?.hyphenate_limit_lines
+    }
+
+    /// The oblique angle of `font-style` (see [`RareMore::font_oblique`]).
+    pub fn font_oblique(&self) -> Option<Option<f32>> {
+        self.more.as_ref()?.font_oblique
+    }
+
+    /// Change the other inherited part (dropped again when all initial).
+    pub fn set_more(&mut self, f: impl FnOnce(&mut RareMore)) {
+        let more = self.more.get_or_insert_with(Default::default);
+        f(more);
+        if **more == RareMore::default() {
+            self.more = None;
+        }
+    }
+
+    /// Change the non-inherited part (dropped again when all initial).
+    pub fn set_own(&mut self, f: impl FnOnce(&mut RareOwn)) {
+        let own = self.own.get_or_insert_with(Default::default);
+        f(own);
+        if **own == RareOwn::default() {
+            self.own = None;
+        }
     }
 }
 

@@ -457,7 +457,7 @@ pub struct LayoutBox {
     /// (`rect` is then their union; see `multicol.rs`).
     pub(crate) col_pieces: Option<Box<crate::multicol::ColPieces>>,
     /// A multi-column container's column rules (line boxes).
-    pub(crate) col_rules: Option<Box<Vec<Rect>>>,
+    pub(crate) col_rules: Option<Box<Vec<crate::gap_rules::RulePaint>>>,
     /// A multi-column container broken by an enclosing one: its rows of
     /// columns, one per fragment of the enclosing flow.
     pub(crate) col_rows: Option<Box<crate::multicol::ColRows>>,
@@ -888,6 +888,8 @@ pub(crate) fn sticky_offset_for(inset: &Edges<rabbithole_style::Length>, br: Rec
 pub struct StaticAlign {
     pub size: (f32, f32),
     pub factor: (f32, f32),
+    /// `safe` alignment per axis: an overflowing box goes to the start.
+    pub safe: (bool, bool),
 }
 
 impl LayoutBox {
@@ -1514,6 +1516,13 @@ impl LayoutTree {
             }
         }
         Some((b, coordinates))
+    }
+
+    /// Whether `node`'s box is laid out turned a quarter (inside a
+    /// vertical writing-mode wrapper): its width and height are the
+    /// physical height and width.
+    pub fn box_turned(&self, doc: &rabbithole_dom::Document, node: NodeId) -> bool {
+        self.box_and_coordinates(doc, node).and_then(|(_, m)| m).is_some_and(|m| m[0].abs() < 0.5 && m[1].abs() > 0.5)
     }
 
     /// Mutable [`LayoutTree::box_of`].

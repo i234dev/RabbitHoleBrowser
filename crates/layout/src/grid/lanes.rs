@@ -290,7 +290,7 @@ impl<'a> Layouter<'a> {
             let other = (-other_pad.0, other_size + other_pad.1);
             let (rect_x, rect_y) = if rows { (other, (s0, s1)) } else { ((s0, s1), other) };
             c.static_pos = (cx + rect_x.0, cy + rect_y.0);
-            c.static_align = Some(crate::tree::StaticAlign { size: ((rect_x.1 - rect_x.0).max(0.0), (rect_y.1 - rect_y.0).max(0.0)), factor: (fx, fy) });
+            c.static_align = Some(crate::tree::StaticAlign { size: ((rect_x.1 - rect_x.0).max(0.0), (rect_y.1 - rect_y.0).max(0.0)), factor: (fx, fy), safe: (false, false) });
             if positioned && (lo.is_some() || hi.is_some()) {
                 if let Some(node) = c.abs_node() {
                     let (p0, p1) = if rows { (cy - pad.top, cy + size.1 + pad.bottom) } else { (cx - pad.left, cx + size.0 + pad.right) };

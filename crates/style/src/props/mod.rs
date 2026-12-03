@@ -9,6 +9,7 @@ pub mod clip_path;
 pub mod content;
 pub mod effects;
 pub mod flex;
+pub mod gaps;
 pub mod grid;
 pub mod grid_css;
 pub mod misc;
@@ -60,6 +61,16 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         || misc::apply(name, comps, style, ctx)
         // (Last: other properties do not pay for its name match.)
         || multicol::apply(name, comps, style, ctx)
+        || apply_rare(name, comps, style, ctx)
+}
+
+/// The rarely used properties (CSS Gaps, scroll padding and margins,
+/// font palettes, hyphenation limits, corner shorthands...), out of the
+/// common path.
+#[cold]
+#[inline(never)]
+fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
+    gaps::apply(name, comps, style, ctx) || misc::apply_rare(name, comps, style, ctx) || effects::apply_corners(name, comps, style)
 }
 
 // ------------------------------------------------------------ shared helpers
