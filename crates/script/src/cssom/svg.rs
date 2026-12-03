@@ -157,3 +157,52 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
         _ => None,
     }
 }
+
+/// The geometry properties and `transform`, mapped from the presentation
+/// attributes of the SVG elements they apply to (the cascade leaves them
+/// to the renderer): the attribute's value when no CSS value is set.
+pub(super) fn geometry_attribute(tag: &str, prop: &str, attr: &dyn Fn(&str) -> Option<String>, s: &ComputedStyle) -> Option<String> {
+    let mapped = match prop {
+        "cx" | "cy" => matches!(tag, "circle" | "ellipse"),
+        "r" => tag == "circle",
+        "rx" | "ry" => matches!(tag, "rect" | "ellipse"),
+        "x" | "y" => matches!(tag, "rect" | "image" | "foreignObject" | "svg" | "symbol" | "use"),
+        "width" | "height" => matches!(tag, "rect" | "image" | "foreignObject" | "symbol" | "use"),
+        "transform" => true,
+        _ => false,
+    };
+    if !mapped {
+        return None;
+    }
+    if prop == "transform" {
+        if !s.transform.is_empty() {
+            return None;
+        }
+        let name = match tag {
+            "linearGradient" | "radialGradient" => "gradientTransform",
+            "pattern" => "patternTransform",
+            "svg" => return None,
+            _ => "transform",
+        };
+        let m = rabbithole_style::cascade::svg_transform_matrix(&attr(name)?)?;
+        let parts: Vec<String> = m.iter().map(|v| number(*v as f32)).collect();
+        return Some(format!("matrix({})", parts.join(", ")));
+    }
+    let unset = match prop {
+        "width" => s.width.is_auto(),
+        "height" => s.height.is_auto(),
+        _ => {
+            let initial = rabbithole_style::SvgGeometry::default();
+            s.svg_geometry.as_deref().copied().unwrap_or_default().get(prop) == initial.get(prop)
+        }
+    };
+    if !unset {
+        return None;
+    }
+    let tokens = rabbithole_css::Tokenizer::tokenize(&attr(prop)?);
+    let comps = values::components(&tokens);
+    let [c] = comps.as_slice() else { return None };
+    let v = length(c, s)?;
+    // (Negative radii and sizes are invalid.)
+    (!(matches!(prop, "r" | "rx" | "ry" | "width" | "height") && v.starts_with('-'))).then_some(v)
+}

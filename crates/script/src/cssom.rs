@@ -1385,6 +1385,20 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         }
         return svg::computed(prop, &chain);
     }
+    // Geometry and transform presentation attributes of SVG elements.
+    if n.doc == 0 && matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "width" | "height" | "transform") {
+        let names = [prop, "gradientTransform", "patternTransform"];
+        let element = with_doc(0, |doc| doc.element(n.node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg)
+            .map(|e| (e.tag.clone(), names.map(|k| e.attr(k).map(str::to_string)))));
+        if let Some((tag, values)) = element {
+            if let Some(s) = with_env(|env| env.computed_style(n.node)) {
+                let attr = |name: &str| names.iter().position(|k| *k == name).and_then(|i| values[i].clone());
+                if let Some(v) = svg::geometry_attribute(&tag, prop, &attr, &s) {
+                    return Some(v);
+                }
+            }
+        }
+    }
     // Border shorthands: their sides' width, style and color, when the
     // sides agree.
     // Flow-relative border shorthands: their sides (in the element's
@@ -1964,6 +1978,33 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::VerticalAlign::Sub => "sub".into(),
             rabbithole_style::VerticalAlign::Super => "super".into(),
             rabbithole_style::VerticalAlign::Length(v) => px(v),
+        },
+        "word-spacing" => match s.spacing_pct.map(|p| p[1]).filter(|p| p.1 != 0.0) {
+            Some((v, p)) if v == 0.0 => format!("{}%", images::number(p)),
+            Some((v, p)) => format!("calc({}% + {})", images::number(p), px(v)),
+            None => px(s.word_spacing),
+        },
+        "writing-mode" => match (s.writing_mode, s.writing_sideways) {
+            (rabbithole_style::WritingMode::HorizontalTb, _) => "horizontal-tb",
+            (rabbithole_style::WritingMode::VerticalRl, false) => "vertical-rl",
+            (rabbithole_style::WritingMode::VerticalRl, true) => "sideways-rl",
+            (rabbithole_style::WritingMode::VerticalLr, _) => "vertical-lr",
+            (rabbithole_style::WritingMode::SidewaysLr, _) => "sideways-lr",
+        }
+        .into(),
+        "unicode-bidi" => match s.unicode_bidi {
+            rabbithole_style::UnicodeBidi::Normal => "normal",
+            rabbithole_style::UnicodeBidi::Embed => "embed",
+            rabbithole_style::UnicodeBidi::Isolate => "isolate",
+            rabbithole_style::UnicodeBidi::BidiOverride => "bidi-override",
+            rabbithole_style::UnicodeBidi::IsolateOverride => "isolate-override",
+            rabbithole_style::UnicodeBidi::Plaintext => "plaintext",
+        }
+        .into(),
+        "text-overflow" => match &s.text_overflow {
+            rabbithole_style::TextOverflow::Clip => "clip".into(),
+            rabbithole_style::TextOverflow::Ellipsis => "ellipsis".into(),
+            rabbithole_style::TextOverflow::String(t) => tokens_to_css(&[Token::String(t.clone())]),
         },
         "user-select" => "auto".into(),
         "content" => "normal".into(),
