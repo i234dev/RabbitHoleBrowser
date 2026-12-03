@@ -669,7 +669,8 @@
   const len = (el, attr, dir) => { const r = parseLength(el.getAttribute(attr)); return r ? r.num * unitFactor(r.unit, el, dir) : 0; };
   function geometryPath(el) {
     switch (el.localName) {
-      case 'path': return el.getAttribute('d') || '';
+      // (Path data up to its first error, re-serialized.)
+      case 'path': return parsePathData(el.getAttribute('d')).map((sg) => sg.type + ' ' + sg.values.join(' ')).join(' ');
       case 'rect': {
         const x = len(el, 'x', 'x'), y = len(el, 'y', 'y'), w = len(el, 'width', 'x'), h = len(el, 'height', 'y');
         if (w <= 0 || h <= 0) return '';
@@ -718,7 +719,8 @@
     let i = 0;
     const ws = () => { while (i < src.length && ' \t\n\r\f'.includes(src[i])) i++; };
     const sep = () => { ws(); if (src[i] === ',') { i++; ws(); } };
-    const numRe = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
+    // (A decimal point needs digits after it: "5." is an error.)
+    const numRe = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\.\D|\.$)/;
     const num = () => { const m = numRe.exec(src.slice(i, i + 64)); if (!m) return null; i += m[0].length; return +m[0]; };
     const flag = () => { if (src[i] === '0' || src[i] === '1') return +src[i++]; return null; };
     let cmd = null;
@@ -1029,6 +1031,8 @@
     const getBBox = function getBBox() {
       const r = bbox(this);
       if (r) return new g.DOMRect(r.x, r.y, r.width, r.height);
+      // (A shape with no geometry has an empty box at the origin.)
+      if (GE && this instanceof GE) return new g.DOMRect(0, 0, 0, 0);
       return nativeBBox ? nativeBBox.call(this) : new g.DOMRect();
     };
     hidden(SG.prototype, 'getBBox', getBBox);
