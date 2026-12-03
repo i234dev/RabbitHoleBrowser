@@ -6,12 +6,15 @@
 //
 // Values are reified from, and written back as, CSS text: the style
 // engine and CSSOM remain the source of truth.
-(function () {
+//
+// Loaded on first use (lazy.js): the interfaces become globals then, while
+// the Element / CSSStyleRule members and the CSS.<unit>() factories are
+// installed eagerly and call into __hooks.
+(function (bindings, exports) {
   'use strict';
-  const g = globalThis;
-  const N = g.__rhNative;
-  const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
-  const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const { g, N, defineProperty, Symbol, Set, WeakMap } = bindings;
+  const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
+  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const syntaxError = (msg) => new DOMException(msg, 'SyntaxError');
   const S = Symbol('typedom');
@@ -344,7 +347,7 @@
     constructor(token = undefined, items = []) {
       if (token !== INTERNAL) ILLEGAL();
       this[S] = items;
-      items.forEach((v, i) => Object.defineProperty(this, i, { value: v, enumerable: true }));
+      items.forEach((v, i) => defineProperty(this, i, { value: v, enumerable: true }));
     }
     get length() { return this[S].length; }
     [Symbol.iterator]() { return this[S][Symbol.iterator](); }
@@ -884,7 +887,7 @@
       const list = transforms === undefined ? [] : [...transforms];
       if (!list.length || !list.every((t) => t instanceof CSSTransformComponent)) throw new TypeError('CSSTransformValue needs transform components');
       this[S] = { list };
-      list.forEach((v, i) => Object.defineProperty(this, i, { get: () => this[S].list[i], set: (x) => { this[S].list[i] = x; }, enumerable: true, configurable: true }));
+      list.forEach((v, i) => defineProperty(this, i, { get: () => this[S].list[i], set: (x) => { this[S].list[i] = x; }, enumerable: true, configurable: true }));
     }
     get length() { return this[S].list.length; }
     get is2D() { return this[S].list.every((t) => t.is2D); }
@@ -1174,77 +1177,47 @@
     return map;
   }
 
+  // The accessors and factories lazy.js installs eagerly call these.
   const maps = new WeakMap();
-  const elementProto = g.Element && g.Element.prototype;
-  if (elementProto) {
-    Object.defineProperty(elementProto, 'attributeStyleMap', {
-      get() {
-        let m = maps.get(this);
-        if (!m) {
-          const el = this;
-          m = declarationMap(() => el.style);
-          maps.set(this, m);
-        }
-        return m;
-      },
-      configurable: true,
-      enumerable: true,
-    });
-    Object.defineProperty(elementProto, 'computedStyleMap', {
-      value: function computedStyleMap() {
-        const el = this;
-        const map = new StylePropertyMapReadOnly(INTERNAL);
-        map[S] = {
-          // (Properties without a computed serialization fall back to the
-          // declared value.)
-          read: (p) => g.getComputedStyle(el).getPropertyValue(p) || el.style.getPropertyValue(p),
-          names: () => {
-            const cs = g.getComputedStyle(el);
-            const names = [];
-            for (let i = 0; i < cs.length; i++) names.push(cs.item ? cs.item(i) : cs[i]);
-            return names;
-          },
-        };
-        return map;
-      },
-      writable: true,
-      configurable: true,
-    });
-  }
-  if (g.CSSStyleRule) {
-    Object.defineProperty(g.CSSStyleRule.prototype, 'styleMap', {
-      get() {
-        let m = maps.get(this);
-        if (!m) {
-          const rule = this;
-          m = declarationMap(() => rule.style);
-          maps.set(this, m);
-        }
-        return m;
-      },
-      configurable: true,
-      enumerable: true,
-    });
-  }
-
-  // ------------------------------------------------------------ factories
-
-  if (g.CSS) {
-    const factory = (unit) => function (value) { return new CSSUnitValue(value, unit); };
-    for (const u of ['number', 'percent', ...Object.keys(UNITS).filter((u) => u !== 'number' && u !== 'percent')]) {
-      const name = { q: 'Q', hz: 'Hz', khz: 'kHz' }[u] || u;
-      Object.defineProperty(g.CSS, name, { value: factory(u), writable: true, configurable: true, enumerable: true });
+  const declarationMapOf = (owner) => {
+    let m = maps.get(owner);
+    if (!m) {
+      m = declarationMap(() => owner.style);
+      maps.set(owner, m);
     }
-  }
+    return m;
+  };
+  defineProperty(exports, '__hooks', { value: {
+    // Element.attributeStyleMap, CSSStyleRule.styleMap
+    styleMap: declarationMapOf,
+    // Element.computedStyleMap()
+    computedStyleMap(el) {
+      const map = new StylePropertyMapReadOnly(INTERNAL);
+      map[S] = {
+        // (Properties without a computed serialization fall back to the
+        // declared value.)
+        read: (p) => g.getComputedStyle(el).getPropertyValue(p) || el.style.getPropertyValue(p),
+        names: () => {
+          const cs = g.getComputedStyle(el);
+          const names = [];
+          for (let i = 0; i < cs.length; i++) names.push(cs.item ? cs.item(i) : cs[i]);
+          return names;
+        },
+      };
+      return map;
+    },
+    // CSS.<unit>(value)
+    unit: (name, value) => new CSSUnitValue(value, name.toLowerCase()),
+  } });
 
   // Value iterators are the Array ones (Web IDL iterable<T>).
   for (const C of [CSSUnparsedValue, CSSNumericArray, CSSTransformValue]) {
     for (const k of ['entries', 'keys', 'values', 'forEach']) {
-      Object.defineProperty(C.prototype, k, { value: Array.prototype[k], writable: true, enumerable: true, configurable: true });
+      defineProperty(C.prototype, k, { value: Array.prototype[k], writable: true, enumerable: true, configurable: true });
     }
-    Object.defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+    defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
   }
-  Object.defineProperty(StylePropertyMapReadOnly.prototype.forEach, 'length', { value: 1 });
+  defineProperty(StylePropertyMapReadOnly.prototype.forEach, 'length', { value: 1 });
 
   define('CSSStyleValue', CSSStyleValue);
   define('CSSNumericValue', CSSNumericValue);
@@ -1274,4 +1247,4 @@
   define('CSSMatrixComponent', CSSMatrixComponent);
   define('StylePropertyMapReadOnly', StylePropertyMapReadOnly);
   define('StylePropertyMap', StylePropertyMap);
-})();
+})

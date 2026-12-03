@@ -800,6 +800,7 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
+        "typedom" => (include_str!("js/typedom.js"), "rabbithole:typedom.js"),
         _ => return realm.type_error("Unknown built-in API"),
     };
     realm.eval_builtin(src, file)
