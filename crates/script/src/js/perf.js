@@ -212,10 +212,25 @@
   pm('clearMeasures', clear('measure'));
   let resourceBuffer = [];
   let bufferSize = 250;
-  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; });
-  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { bufferSize = n >>> 0; });
+  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; setWanted(true); });
+  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { bufferSize = n >>> 0; setWanted(true); });
+  // Whether a new resource entry could be kept or seen: when not, the
+  // engine drops its records before any script work (see setWanted).
+  let rtWanted = true, fullListener = false;
+  const setWanted = (v) => { if (v !== rtWanted) { rtWanted = v; if (N.setResourceTimingWanted) N.setResourceTimingWanted(v); } };
+  function resourceWanted() {
+    if (resourceBuffer.length < bufferSize || fullListener || perf.onresourcetimingbufferfull) return true;
+    for (const o of observers) if (o[S].types.has('resource')) return true;
+    return false;
+  }
   pm('measureUserAgentSpecificMemory', function () { return Promise.resolve({ bytes: 0, breakdown: [] }); });
   N.installHandlers(P.prototype, ['resourcetimingbufferfull']);
+  {
+    const d = Object.getOwnPropertyDescriptor(P.prototype, 'onresourcetimingbufferfull');
+    if (d && d.set) Object.defineProperty(P.prototype, 'onresourcetimingbufferfull', { get: d.get, set: Object.getOwnPropertyDescriptor({ set onresourcetimingbufferfull(v) { d.set.call(this, v); setWanted(true); } }, 'onresourcetimingbufferfull').set, configurable: true, enumerable: d.enumerable });
+    const add = g.EventTarget.prototype.addEventListener;
+    pm('addEventListener', function addEventListener(type) { if (String(type) === 'resourcetimingbufferfull') { fullListener = true; setWanted(true); } return add.apply(this, arguments); });
+  }
   // Resource Timing entries: fetch()/XMLHttpRequest from here, other
   // subresources from the engine (setResourceTimingHook). Only one
   // connection phase is modelled: its marks equal fetchStart. Detailed
@@ -258,9 +273,11 @@
       }
       secondary = [];
       bufferFullPending = false;
+      setWanted(resourceWanted());
     }, 0);
   }
   function addResource(name, initiatorType, start, responseStart, end, r) {
+    if (!rtWanted && !resourceWanted()) return;
     const allowed = timingAllowed(name, r.url, r.tao, r.crossOriginRedirect);
     const exposed = !r.crossOriginRedirect && (r.responseType === 'cors' || (r.responseType === 'basic' && sameOrigin(name, r.url)));
     const f = { name, entryType: 'resource', startTime: start, duration: end - start, initiatorType, deliveryType: '', nextHopProtocol: '',
@@ -278,6 +295,7 @@
     }
     const e = entry(PerformanceResourceTiming, f);
     bufferResource(e);
+    if (!secondary.length && resourceBuffer.length >= bufferSize) setWanted(resourceWanted());
     for (const o of observers) if (o[S].types.has('resource')) { o[S].queue.push(e); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
   }
   if (N.setResourceTimingHook && g.document) N.setResourceTimingHook(function (list) {
@@ -301,6 +319,7 @@
     try { url = new URL(input instanceof g.Request ? input.url : String(input), baseURL()).href; } catch (e) { url = String(input); }
     const p = nativeFetch.call(this, input, init);
     p.then((r) => {
+      if (!rtWanted && !resourceWanted()) return;
       const t = nativeNow();
       const h = r.headers;
       addResource(url, 'fetch', start, t, t, { url: r.url || url, status: r.status, responseType: r.type, redirected: r.redirected,
@@ -316,6 +335,7 @@
       if (st) {
         const start = nativeNow();
         this.addEventListener('loadend', () => {
+          if (!rtWanted && !resourceWanted()) return;
           const t = nativeNow();
           const ok = this.status !== 0;
           const header = (n) => (ok ? this.getResponseHeader(n) : null);
@@ -356,6 +376,7 @@
       if (options.entryTypes) this[S].types.clear();
       for (const t of supported) this[S].types.add(t);
       observers.add(this);
+      if (this[S].types.has('resource')) setWanted(true);
       if (options.buffered && options.type !== undefined) {
         const buffered = String(options.type) === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === String(options.type));
         if (buffered.length) { this[S].queue.push(...buffered); if (!this[S].scheduled) { this[S].scheduled = true; setTimeout(() => deliver(this), 0); } }

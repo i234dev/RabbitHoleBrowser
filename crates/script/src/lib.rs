@@ -542,6 +542,7 @@ impl ScriptHost {
             event_stack: Vec::new(),
             time_origin: now,
             resource_timing_hook: None,
+            resource_timing_wanted: true,
             console_marks: HashMap::default(),
             console_counts: HashMap::default(),
             pending_script_events: Vec::new(),
@@ -943,7 +944,7 @@ impl ScriptHost {
     /// Report finished subresource fetches to Resource Timing (no-op until
     /// the page's performance code registered its hook).
     pub fn deliver_resource_timings(&mut self, env: &mut dyn HostEnv, records: &[ResourceTiming]) {
-        if records.is_empty() || self.state.borrow().resource_timing_hook.is_none() {
+        if records.is_empty() || !self.state.borrow().resource_timing_wanted || self.state.borrow().resource_timing_hook.is_none() {
             return;
         }
         self.enter(env, |realm| {
