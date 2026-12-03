@@ -20,6 +20,7 @@ mod flex;
 mod first_letter;
 mod float;
 mod frameset;
+mod gap_rules;
 mod grid;
 mod incremental;
 mod inline;

@@ -1008,7 +1008,7 @@ impl Mover<'_> {
         move_rows(c, &shift_at);
         if let Some(rules) = &mut c.col_rules {
             for r in rules.iter_mut() {
-                let (dx, dy) = shift_at(r.y);
+                let (dx, dy) = shift_at(r.rect.y);
                 *r = r.translate(dx, dy);
             }
         }
@@ -1330,6 +1330,21 @@ impl Layouter<'_> {
             };
             push_rules(&mut rules, &style, x0, w, gap, step, r.top, h, r.used);
         }
+        // Row rules between rows of columns (CSS Gaps 1 §3.3.3).
+        if row_gap > 0.0 && rows.len() > 1 && style.rare.is_some() && crate::gap_rules::has_rules(&style) {
+            let wraps: Vec<f32> = rows.windows(2).filter_map(|p| {
+                let end = p[0].top + p[0].height;
+                ((p[1].top - end - row_gap).abs() < 0.5).then_some(end + row_gap / 2.0)
+            }).collect();
+            let lists = crate::gap_rules::Lists::of(&style, false);
+            for (i, &y) in wraps.iter().enumerate() {
+                let rule = lists.rule(i, wraps.len());
+                if rule.style.is_visible() && rule.width > 0.0 {
+                    let rect = Rect::new(b.content_rect.x, y - rule.width / 2.0, b.content_rect.w, rule.width);
+                    rules.push(crate::gap_rules::RulePaint { rect, color: rule.color, style: rule.style, edge: 2 });
+                }
+            }
+        }
         b.col_rules = (!rules.is_empty()).then(|| Box::new(rules));
         let mut row_list: Vec<(f32, f32)> = rows.iter().map(|r| (r.top, r.height)).collect();
         if let (Some(h0), Some((_, colh, _)), Some(ch)) = (first_row, nested_frame, cb.height) {
@@ -1621,15 +1636,35 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
 /// Column rules between adjacent used columns of a row (Multicol 1 §4):
 /// centred in the gaps, as tall as the columns.
 #[allow(clippy::too_many_arguments)]
-fn push_rules(rules: &mut Vec<Rect>, style: &ComputedStyle, x0: f32, w: f32, gap: f32, step: f64, y: f32, h: f32, used: usize) {
-    if !style.column_rule_style.is_visible() || style.column_rule_width <= 0.0 || h <= 0.0 {
+fn push_rules(rules: &mut Vec<crate::gap_rules::RulePaint>, style: &ComputedStyle, x0: f32, w: f32, gap: f32, step: f64, y: f32, h: f32, used: usize) {
+    if h <= 0.0 || (style.column_rule_list == 0 && (!style.column_rule_style.is_visible() || style.column_rule_width <= 0.0)) {
         return;
     }
-    let rw = style.column_rule_width;
-    for k in 0..used.saturating_sub(1) {
+    let count = used.saturating_sub(1);
+    // Cap insets (CSS Gaps 1 §3.4): percentages resolve to zero at caps.
+    let (y, h) = match style.rare.as_ref().and_then(|r| r.gaps.as_deref()) {
+        Some(g) => {
+            let px = |v: rabbithole_style::GapInset| match v {
+                rabbithole_style::GapInset::Len(l) => l.resolve_or_zero(0.0),
+                rabbithole_style::GapInset::OverlapJoin => 0.0,
+            };
+            let (s, e) = (px(g.column.inset[0]), px(g.column.inset[1]));
+            (y + s, h - s - e)
+        }
+        None => (y, h),
+    };
+    if h <= 0.0 {
+        return;
+    }
+    for k in 0..count {
+        let rule = crate::gap_rules::multicol_rule(style, k, count);
+        if !rule.style.is_visible() || rule.width <= 0.0 {
+            continue;
+        }
+        let rw = rule.width;
         let col_x = x0 + (k as f64 * step) as f32;
         let mid = if step >= 0.0 { col_x + w + gap / 2.0 } else { col_x - gap / 2.0 };
-        rules.push(Rect::new(mid - rw / 2.0, y, rw, h));
+        rules.push(crate::gap_rules::RulePaint { rect: Rect::new(mid - rw / 2.0, y, rw, h), color: rule.color, style: rule.style, edge: 3 });
     }
 }
 

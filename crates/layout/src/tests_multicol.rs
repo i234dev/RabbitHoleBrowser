@@ -115,7 +115,21 @@ fn column_rules_go_between_used_columns() {
     let fx = Fx::new(r#"<div id=mc style="columns:3; column-gap:10px; width:320px; column-rule:4px solid">
         <div style="height:90px"></div></div>"#);
     let tree = fx.layout();
-    let rules = fx.find(&tree, "mc").col_rules.as_ref().map(|r| r.to_vec()).unwrap_or_default();
+    let rules: Vec<_> = fx.find(&tree, "mc").col_rules.as_ref().map(|r| r.iter().map(|r| r.rect).collect()).unwrap_or_default();
     assert_eq!(rules.len(), 2, "{rules:?}");
     assert!(close(rules[0].x, 103.0) && close(rules[0].w, 4.0) && close(rules[0].h, 30.0), "{rules:?}");
+}
+
+#[test]
+fn grid_gap_rules_skip_spanning_items() {
+    let fx = Fx::new(r#"<div id=g style="display:grid; grid-template-columns:100px 100px; grid-template-rows:50px 50px; gap:10px; column-rule:4px solid; row-rule:2px solid">
+        <div style="grid-column:1/3"></div><div></div><div></div></div>"#);
+    let tree = fx.layout();
+    let rules: Vec<_> = fx.find(&tree, "g").col_rules.as_ref().map(|r| r.to_vec()).unwrap_or_default();
+    // The column rule only runs along the second row; the row rule spans both columns.
+    let col: Vec<_> = rules.iter().filter(|r| r.edge == 1).collect();
+    let row: Vec<_> = rules.iter().filter(|r| r.edge == 2).collect();
+    assert_eq!((col.len(), row.len()), (1, 1), "{rules:?}");
+    assert!(close(col[0].rect.x, 103.0) && close(col[0].rect.h, 50.0), "{rules:?}");
+    assert!(close(row[0].rect.w, 210.0) && close(row[0].rect.h, 2.0), "{rules:?}");
 }

@@ -1381,22 +1381,80 @@ pub struct RareProps {
     /// `font-synthesis-weight` / `-position` are `auto` (inherited).
     pub font_synthesis_weight: bool,
     pub font_synthesis_position: bool,
+    /// Gap decorations (CSS Gaps 1; not inherited; `None` = all initial).
+    pub gaps: Option<Box<GapRules>>,
 }
 
 impl Default for RareProps {
     fn default() -> Self {
-        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true }
+        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, gaps: None }
     }
+}
+
+/// One entry of a gap decoration list (CSS Gaps 1 §4): a value, or
+/// `repeat()` of values (`None` count = `auto`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GapEntry<T> {
+    One(T),
+    Repeat(Option<u32>, Vec<T>),
+}
+
+/// A `*-rule-inset-*` value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GapInset {
+    /// A length-percentage (`Px`, `Percent` or `Calc`).
+    Len(Length),
+    OverlapJoin,
+}
+
+/// The gap decorations of one direction (`column-` or `row-`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GapAxis {
+    /// `*-rule-width` in px (for columns: used when
+    /// `ComputedStyle::column_rule_list` has bit 1).
+    pub width: Vec<GapEntry<f32>>,
+    /// `*-rule-style` keywords (see `props::multicol::rule_style_css`).
+    pub style: Vec<GapEntry<u8>>,
+    /// `*-rule-color` (`None` = currentcolor).
+    pub color: Vec<GapEntry<Option<Color>>>,
+    /// `*-rule-break`: 0 `none`, 1 `normal`, 2 `intersection`.
+    pub brk: u8,
+    /// `*-rule-visibility-items`: 0 `all`, 1 `around`, 2 `between`, 3 `normal`.
+    pub visibility: u8,
+    /// `*-rule-inset-cap-start`, `-cap-end`, `-junction-start`, `-junction-end`.
+    pub inset: [GapInset; 4],
+}
+
+impl Default for GapAxis {
+    fn default() -> Self {
+        GapAxis {
+            width: vec![GapEntry::One(3.0)],
+            style: vec![GapEntry::One(0)],
+            color: vec![GapEntry::One(None)],
+            brk: 1,
+            visibility: 3,
+            inset: [GapInset::Len(Length::Px(0.0)); 4],
+        }
+    }
+}
+
+/// The CSS Gaps 1 properties of a container.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GapRules {
+    pub column: GapAxis,
+    pub row: GapAxis,
+    /// `rule-overlap: column-over-row` (else `row-over-column`).
+    pub column_over_row: bool,
 }
 
 impl RareProps {
     /// The inherited part of `rare` (`None` when all initial).
     pub fn inherited(rare: Option<&std::rc::Rc<RareProps>>) -> Option<std::rc::Rc<RareProps>> {
         let r = rare?;
-        if r.will_change.is_none() {
+        if r.will_change.is_none() && r.gaps.is_none() {
             return Some(r.clone());
         }
-        let own = RareProps { will_change: None, ..(**r).clone() };
+        let own = RareProps { will_change: None, gaps: None, ..(**r).clone() };
         (own != RareProps::default()).then(|| std::rc::Rc::new(own))
     }
 }
