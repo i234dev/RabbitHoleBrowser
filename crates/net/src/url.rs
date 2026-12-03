@@ -430,13 +430,124 @@ fn idna_map(c: char, out: &mut String) -> Option<()> {
     Some(())
 }
 
-/// Is every code point of a decoded punycode label valid as is?
-#[allow(dead_code)]
-fn idna_label_chars_valid(label: &str) -> bool {
-    label.chars().all(|c| matches!(idna_status(c).0, 0 | 3))
+/// Look a code point up in a sorted table of (first, last, value) ranges.
+fn range_value(table: &[(u32, u32, u8)], c: char) -> u8 {
+    let u = c as u32;
+    let i = table.partition_point(|r| r.1 < u);
+    match table.get(i) {
+        Some(&(first, _, v)) if first <= u => v,
+        _ => 0,
+    }
 }
 
-/// domain to ASCII (UTS 46 ToASCII with the URL Standard's flags).
+// Bidi classes as stored in idna_table::BIDI (0 is L, the default).
+const BIDI_L: u8 = 0;
+const BIDI_R: u8 = 1;
+const BIDI_AL: u8 = 2;
+const BIDI_AN: u8 = 3;
+const BIDI_EN: u8 = 4;
+const BIDI_NSM: u8 = 10;
+
+fn bidi_class(c: char) -> u8 {
+    if c.is_ascii() {
+        return match c {
+            'a'..='z' | 'A'..='Z' => BIDI_L,
+            '0'..='9' => BIDI_EN,
+            _ => range_value(crate::idna_table::BIDI, c),
+        };
+    }
+    range_value(crate::idna_table::BIDI, c)
+}
+
+fn is_mark(c: char) -> bool {
+    let u = c as u32;
+    let marks = crate::idna_table::MARKS;
+    let i = marks.partition_point(|r| r.1 < u);
+    marks.get(i).is_some_and(|&(first, _)| first <= u)
+}
+
+/// ContextJ rules of RFC 5892 appendix A for U+200C and U+200D.
+fn joiners_valid(label: &[char]) -> bool {
+    const VIRAMA: u8 = 9;
+    // Joining_Type values of idna_table::JOINING.
+    const D: u8 = 1;
+    const L: u8 = 2;
+    const R: u8 = 3;
+    const T: u8 = 4;
+    let joining = |c: char| range_value(crate::idna_table::JOINING, c);
+    for (i, &c) in label.iter().enumerate() {
+        if c != '\u{200C}' && c != '\u{200D}' {
+            continue;
+        }
+        if i > 0 && rabbithole_unicode::normalization::combining_class(label[i - 1] as u32) == VIRAMA {
+            continue;
+        }
+        if c == '\u{200D}' {
+            return false;
+        }
+        // (Joining_Type:{L,D})(Joining_Type:T)* ZWNJ (Joining_Type:T)*(Joining_Type:{R,D})
+        let before = label[..i].iter().rev().map(|&c| joining(c)).find(|&j| j != T);
+        let after = label[i + 1..].iter().map(|&c| joining(c)).find(|&j| j != T);
+        if !matches!(before, Some(L | D)) || !matches!(after, Some(R | D)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The six conditions of RFC 5893 section 2 for one label of a Bidi domain name.
+fn bidi_label_valid(label: &[char]) -> bool {
+    let Some(&first) = label.first() else { return true };
+    let rtl = match bidi_class(first) {
+        BIDI_R | BIDI_AL => true,
+        BIDI_L => false,
+        _ => return false,
+    };
+    let (mut has_en, mut has_an) = (false, false);
+    for &c in label {
+        let class = bidi_class(c);
+        let allowed = if rtl { class != BIDI_L && class <= BIDI_NSM } else { matches!(class, BIDI_L | 4..=10) };
+        if !allowed {
+            return false;
+        }
+        has_en |= class == BIDI_EN;
+        has_an |= class == BIDI_AN;
+    }
+    let last = label.iter().rev().map(|&c| bidi_class(c)).find(|&class| class != BIDI_NSM);
+    if rtl {
+        matches!(last, Some(BIDI_R | BIDI_AL | BIDI_EN | BIDI_AN)) && !(has_en && has_an)
+    } else {
+        matches!(last, Some(BIDI_L | BIDI_EN))
+    }
+}
+
+/// UTS 46 validity criteria (section 4.1) for a non-empty label, with the
+/// URL Standard's flags: CheckHyphens=false, CheckJoiners=true,
+/// UseSTD3ASCIIRules=false, nontransitional processing. `decoded` labels
+/// come from punycode and were not mapped or normalized.
+fn label_valid(label: &[char], decoded: bool) -> bool {
+    let Some(&first) = label.first() else { return true };
+    if decoded {
+        let s: String = label.iter().collect();
+        if !rabbithole_unicode::normalization::is_nfc(&s) || s.starts_with("xn--") || label.contains(&'.') {
+            return false;
+        }
+    }
+    if is_mark(first) {
+        return false;
+    }
+    if (decoded || !label.iter().all(char::is_ascii)) && !label.iter().all(|&c| matches!(idna_status(c).0, 0 | 3)) {
+        return false;
+    }
+    joiners_valid(label)
+}
+
+/// The URL Standard's domain parser up to the forbidden code point check:
+/// UTS 46 ToASCII with CheckHyphens=false, CheckBidi=true,
+/// CheckJoiners=true, UseSTD3ASCIIRules=false,
+/// Transitional_Processing=false, VerifyDnsLength=beStrict and
+/// IgnoreInvalidPunycode=false. (`be_strict` only enables the DNS length
+/// checks here.)
 pub fn domain_to_ascii(domain: &str, be_strict: bool) -> Option<String> {
     // Not strict, an ASCII domain is lowercased whatever ToASCII's outcome
     // (web compatibility), so its labels, punycode ones included, are not
@@ -447,59 +558,60 @@ pub fn domain_to_ascii(domain: &str, be_strict: bool) -> Option<String> {
         }
         return Some(domain.to_ascii_lowercase());
     }
+    // Map, then normalize to NFC.
     let mut mapped = String::with_capacity(domain.len());
     for c in domain.chars() {
         idna_map(c, &mut mapped)?;
     }
-    let mut labels = Vec::new();
-    for label in mapped.split('.') {
+    let normalized = rabbithole_unicode::normalization::nfc(&mapped);
+    // Break into labels, then convert/validate each one in its Unicode form.
+    let mut unicode: Vec<Vec<char>> = Vec::new();
+    for label in normalized.split('.') {
         if let Some(puny) = label.strip_prefix("xn--") {
-            if puny.is_empty() {
-                labels.push(label.to_string());
-                continue;
-            }
-            if !puny.is_ascii() {
+            if !label.is_ascii() {
                 return None;
             }
-            let decoded = punycode_decode(puny)?;
-            if decoded.is_empty() || decoded.is_ascii() {
+            let decoded: Vec<char> = punycode_decode(puny)?.chars().collect();
+            if decoded.is_empty() || decoded.iter().all(char::is_ascii) || !label_valid(&decoded, true) {
                 return None;
             }
-            if !label_valid(&decoded) {
-                return None;
-            }
-            labels.push(label.to_string());
-        } else if label.is_ascii() {
-            labels.push(label.to_string());
+            unicode.push(decoded);
         } else {
-            if !label_valid(label) {
+            let chars: Vec<char> = label.chars().collect();
+            if !label_valid(&chars, false) {
                 return None;
             }
-            labels.push(format!("xn--{}", punycode_encode(label)?));
+            unicode.push(chars);
         }
     }
-    let out = labels.join(".");
+    // CheckBidi: in a Bidi domain name (one with an R, AL or AN character),
+    // every label must satisfy RFC 5893.
+    let bidi_domain = unicode.iter().flatten().any(|&c| !c.is_ascii() && matches!(bidi_class(c), BIDI_R | BIDI_AL | BIDI_AN));
+    if bidi_domain && !unicode.iter().all(|l| bidi_label_valid(l)) {
+        return None;
+    }
+    let mut out = String::with_capacity(normalized.len());
+    let mut too_long = false;
+    for (i, label) in normalized.split('.').enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        let start = out.len();
+        if label.is_ascii() {
+            out.push_str(label);
+        } else {
+            out.push_str("xn--");
+            out.push_str(&punycode_encode(label)?);
+        }
+        too_long |= out.len() - start > 63 || out.len() == start;
+    }
     if out.is_empty() {
         return None;
     }
-    if be_strict && (out.len() > 253 || labels.iter().any(|l| l.is_empty() || l.len() > 63)) {
+    if be_strict && (out.len() > 253 || too_long) {
         return None;
     }
     Some(out)
-}
-
-/// Validity criteria that need no tables: no leading combining mark, no
-/// `--` in positions 3-4 for non-punycode, no disallowed characters.
-fn label_valid(label: &str) -> bool {
-    let first = label.chars().next();
-    if let Some(f) = first {
-        let u = f as u32;
-        // General category M (combining marks), the common ranges.
-        if (0x0300..=0x036F).contains(&u) || (0x0483..=0x0489).contains(&u) || (0x0591..=0x05BD).contains(&u) || (0x20D0..=0x20FF).contains(&u) || (0xFE20..=0xFE2F).contains(&u) {
-            return false;
-        }
-    }
-    !label.chars().any(|c| is_forbidden_domain(c) || c == '.')
 }
 
 const PUNY_BASE: u32 = 36;
@@ -1667,10 +1779,82 @@ mod tests {
     }
 
     #[test]
+    fn idna_normalizes_after_mapping() {
+        // a + U+0300 composes to U+00E0 before punycode encoding.
+        assert_eq!(domain_to_ascii("a\u{0300}.\u{05D0}\u{0308}", false).as_deref(), Some("xn--0ca.xn--ssa73l"));
+        assert_eq!(domain_to_ascii("\u{00E0}.\u{05D0}\u{0308}", false).as_deref(), Some("xn--0ca.xn--ssa73l"));
+        // Deviation characters are kept (nontransitional processing).
+        assert_eq!(domain_to_ascii("fa\u{00DF}.de", false).as_deref(), Some("xn--fa-hia.de"));
+        assert_eq!(domain_to_ascii("EXAMPLE.com", false).as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn idna_validates_punycode_labels() {
+        // Labels are validated when the domain is not ASCII.
+        let with = |label: &str| domain_to_ascii(&format!("{label}.\u{00E0}"), false);
+        assert_eq!(with("xn--fa-hia").as_deref(), Some("xn--fa-hia.xn--0ca"));
+        // Empty, ASCII-only and undecodable punycode.
+        assert!(with("xn--").is_none());
+        assert!(with("xn--ascii-").is_none());
+        assert!(with("xn--a").is_none());
+        // Decoded labels must be NFC (a + U+0300 is not) and must not start with a mark.
+        assert!(with(&format!("xn--{}", punycode_encode("a\u{0300}").unwrap())).is_none());
+        assert!(with(&format!("xn--{}", punycode_encode("\u{0300}a").unwrap())).is_none());
+        // Decoded labels must not contain mapped or disallowed code points.
+        assert!(with(&format!("xn--{}", punycode_encode("\u{00C0}").unwrap())).is_none());
+        // ZWJ without a virama fails ContextJ.
+        assert!(with("xn--1ug").is_none());
+    }
+
+    #[test]
     fn idna_ascii_domains_are_only_lowercased() {
         // Not strict, ASCII domains skip validation (URL Standard).
         assert_eq!(domain_to_ascii("XN--A.example", false).as_deref(), Some("xn--a.example"));
         assert_eq!(domain_to_ascii("xn--1ug.example", false).as_deref(), Some("xn--1ug.example"));
         assert_eq!(domain_to_ascii("xn--", false).as_deref(), Some("xn--"));
+        assert!(domain_to_ascii("xn--a", true).is_none());
+    }
+
+    #[test]
+    fn idna_rejects_leading_marks() {
+        assert!(domain_to_ascii("\u{0308}a.com", false).is_none());
+        assert!(domain_to_ascii("\u{0903}a.com", false).is_none());
+        assert!(domain_to_ascii("a\u{0308}.com", false).is_some());
+    }
+
+    #[test]
+    fn idna_context_j() {
+        // ZWJ/ZWNJ after a virama are allowed.
+        assert!(domain_to_ascii("\u{0915}\u{094D}\u{200D}\u{0937}", false).is_some());
+        assert!(domain_to_ascii("\u{0915}\u{094D}\u{200C}\u{0937}", false).is_some());
+        // Otherwise ZWJ is invalid, and ZWNJ needs joining context.
+        assert!(domain_to_ascii("a\u{200D}b", false).is_none());
+        assert!(domain_to_ascii("a\u{200C}b", false).is_none());
+        // BEH (D) ZWNJ BEH (D) is a valid joining context.
+        assert!(domain_to_ascii("\u{0628}\u{200C}\u{0628}", false).is_some());
+        assert!(domain_to_ascii("\u{0628}\u{200C}", false).is_none());
+    }
+
+    #[test]
+    fn idna_check_bidi() {
+        assert!(domain_to_ascii("\u{05D0}\u{05D1}", false).is_some());
+        // An RTL label cannot mix in L characters.
+        assert!(domain_to_ascii("\u{05D0}a", false).is_none());
+        // In a Bidi domain name an LTR label must not start with a digit.
+        assert!(domain_to_ascii("1a.\u{05D0}", false).is_none());
+        assert!(domain_to_ascii("a1.\u{05D0}", false).is_some());
+        // EN and AN cannot both appear in an RTL label.
+        assert!(domain_to_ascii("\u{05D0}1\u{0661}", false).is_none());
+        // Without RTL characters the rules do not apply.
+        assert!(domain_to_ascii("1a.\u{00E0}", false).is_some());
+    }
+
+    #[test]
+    fn idna_ascii_fast_path_and_dns_length() {
+        assert_eq!(domain_to_ascii("a..b.", false).as_deref(), Some("a..b."));
+        assert!(domain_to_ascii("", false).is_none());
+        let long = "a".repeat(64);
+        assert!(domain_to_ascii(&format!("{long}.\u{00E0}"), false).is_some());
+        assert!(domain_to_ascii(&format!("{long}.\u{00E0}"), true).is_none());
     }
 }
