@@ -1663,13 +1663,13 @@ impl<'a> Layouter<'a> {
                 let area = c.abs_node().filter(|_| cb_here).and_then(|node| area_of(&c.style).map(|area| (node, area)));
                 let Some((node, area)) = area else {
                     c.static_pos = (content.0, content.1);
-                    c.static_align = Some(crate::tree::StaticAlign { size: (content.2, content.3), factor });
+                    c.static_align = Some(crate::tree::StaticAlign { size: (content.2, content.3), factor, safe: (false, false) });
                     continue;
                 };
                 self.abs_cb.insert(node, area);
                 // With auto insets the item is aligned in its area.
                 c.static_pos = (area.x, area.y);
-                c.static_align = Some(crate::tree::StaticAlign { size: (area.w, area.h), factor });
+                c.static_align = Some(crate::tree::StaticAlign { size: (area.w, area.h), factor, safe: (false, false) });
             }
             // Deeper absolutely positioned descendants whose containing block
             // is this grid are placed by their grid lines too (§9.1).

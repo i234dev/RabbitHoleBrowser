@@ -133,3 +133,12 @@ fn grid_gap_rules_skip_spanning_items() {
     assert!(close(col[0].rect.x, 103.0) && close(col[0].rect.h, 50.0), "{rules:?}");
     assert!(close(row[0].rect.w, 210.0) && close(row[0].rect.h, 2.0), "{rules:?}");
 }
+
+#[test]
+fn flex_abspos_static_position_follows_alignment() {
+    let fx = Fx::new(r#"<div style="position:relative"><div id=f style="display:flex; width:100px; height:100px; justify-content:flex-end; align-items:center">
+        <div id=a style="position:absolute; width:20px; height:20px"></div></div></div>"#);
+    let tree = fx.layout();
+    let r = fx.rect(&tree, "a");
+    assert!(close(r.x, 80.0) && close(r.y, 40.0), "{r:?}");
+}

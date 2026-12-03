@@ -642,6 +642,64 @@ impl<'a> Layouter<'a> {
             child.margin = it.margin;
         }
 
+        // Absolutely positioned children: their static position is that of
+        // a sole flex item (Flexbox §4.1): justify-content along the main
+        // axis, align-self across it.
+        if b.children.iter().any(|c| c.flow == Flow::Absolute) {
+            let main_extent = avail_main.unwrap_or(max_main_extent);
+            let lead = |dist: ContentDistribution| distribute(dist, 1.0, 1).0;
+            let mut main_factor = lead(justify);
+            if reverse_main {
+                main_factor = 1.0 - main_factor;
+            }
+            let (w, h) = match axis {
+                Axis::Row => (main_extent, container_cross),
+                Axis::Column => (container_cross, main_extent),
+            };
+            for c in b.children.iter_mut().filter(|c| c.flow == Flow::Absolute) {
+                // (Items in another writing mode keep the start position.)
+                if c.style.writing_mode != style.writing_mode {
+                    continue;
+                }
+                let (align, flags) = match c.style.align_self {
+                    ItemAlign::Auto => (style.align_items, style.align_items_flags),
+                    a => (a, c.style.align_self_flags),
+                };
+                let mods = rabbithole_style::AlignMods::of_item(align, flags);
+                let flip_self = axis == Axis::Column && c.style.direction != style.direction;
+                let at_end = match (mods.pos, align) {
+                    (AlignPos::Start | AlignPos::Left | AlignPos::Right, _) => Some(false),
+                    (AlignPos::End, _) => Some(true),
+                    (AlignPos::SelfStart, _) => Some(flip_self),
+                    (AlignPos::SelfEnd, _) => Some(!flip_self),
+                    (AlignPos::Flex, ItemAlign::FlexEnd) => Some(true),
+                    (AlignPos::Flex, ItemAlign::Center) => None,
+                    _ => Some(false),
+                };
+                let mut cross_factor = match at_end { Some(true) => 1.0, Some(false) => 0.0, None => 0.5 };
+                // (Baseline alignment falls back to the start; `start` /
+                // `end` follow the writing mode, the flex-relative values
+                // the cross direction, which wrap-reverse turns.)
+                let flex_relative = mods.pos == AlignPos::Flex;
+                if align == ItemAlign::Baseline {
+                    cross_factor = 0.0;
+                } else if ((wrap_reverse && flex_relative) ^ flip_cross) && cross_factor != 0.5 {
+                    cross_factor = 1.0 - cross_factor;
+                }
+                let factor = match axis {
+                    Axis::Row => (main_factor, cross_factor),
+                    Axis::Column => (cross_factor, main_factor),
+                };
+                let main_safe = rabbithole_style::AlignMods::of_content(style.justify_content, style.justify_content_flags).safe;
+                let safe = match axis {
+                    Axis::Row => (main_safe, mods.safe),
+                    Axis::Column => (mods.safe, main_safe),
+                };
+                c.static_pos = (content_x, content_y);
+                c.static_align = Some(crate::tree::StaticAlign { size: (w, h), factor, safe });
+            }
+        }
+
         // Gap decorations (CSS Gaps 1), only for containers with rules.
         if gap_rules {
             let flip = flip_cross;

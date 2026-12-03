@@ -2465,7 +2465,10 @@ impl<'a> Layouter<'a> {
         } else if let Some(r) = r {
             cb.right() - r - mr - c.rect.w
         } else if let Some(a) = c.static_align {
-            c.static_pos.0 + ml + a.factor.0 * (a.size.0 - c.rect.w - ml - mr)
+            {
+                let free = a.size.0 - c.rect.w - ml - mr;
+                c.static_pos.0 + ml + if a.safe.0 && free < 0.0 { 0.0 } else { a.factor.0 * free }
+            }
         } else {
             if static_right { c.static_pos.0 - mr - c.rect.w } else { c.static_pos.0 + ml }
         };
@@ -2481,7 +2484,10 @@ impl<'a> Layouter<'a> {
         } else if let Some(bt) = btm {
             cb.bottom() - bt - mb - c.rect.h
         } else if let Some(a) = c.static_align {
-            c.static_pos.1 + mt + a.factor.1 * (a.size.1 - c.rect.h - mt - mb)
+            {
+                let free = a.size.1 - c.rect.h - mt - mb;
+                c.static_pos.1 + mt + if a.safe.1 && free < 0.0 { 0.0 } else { a.factor.1 * free }
+            }
         } else {
             c.static_pos.1 + mt
         };
