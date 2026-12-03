@@ -567,8 +567,8 @@ impl<'a> Builder<'a> {
                 let image = decode_data_url(&href)?;
                 let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
                 let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
-                let w = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.width as f32);
-                let h = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.height as f32);
+                let w = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.natural_width as f32);
+                let h = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.natural_height as f32);
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
                 mk(Kind::Image { image, rect: Rect::new(x, y, w.max(0.0), h.max(0.0)), par }, Vec::new())
             }
@@ -970,7 +970,37 @@ fn decode_data_url(href: &str) -> Option<Image> {
     } else {
         percent_decode(data)
     };
+    if meta.to_ascii_lowercase().contains("svg") {
+        return svg_data_image(&bytes);
+    }
     Image::decode(&bytes)
+}
+
+thread_local! {
+    /// Nesting of SVG images decoded inside SVG images.
+    static SVG_IMAGE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// An SVG document used as an `<image>`: rasterized at its natural size
+/// (×2), which the element's preserveAspectRatio then fits.
+fn svg_data_image(bytes: &[u8]) -> Option<Image> {
+    let depth = SVG_IMAGE_DEPTH.with(|d| d.get());
+    if depth > 4 {
+        return None;
+    }
+    SVG_IMAGE_DEPTH.with(|d| d.set(depth + 1));
+    let out = (|| {
+        let tree = crate::SvgTree::parse(&String::from_utf8_lossy(bytes))?;
+        let (w, h) = tree.resolve_size(None, None);
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let (pw, ph) = ((w * 2.0).round().clamp(1.0, 2048.0) as u32, (h * 2.0).round().clamp(1.0, 2048.0) as u32);
+        let fonts = rabbithole_gfx::FontContext::new();
+        Some(tree.rasterize_viewport(&fonts, w, h, pw as f32 / w).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+    })();
+    SVG_IMAGE_DEPTH.with(|d| d.set(depth));
+    out
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
