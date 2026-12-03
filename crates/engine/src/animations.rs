@@ -130,6 +130,58 @@ enum Prop {
     BorderBottomLeftRadius,
     BoxShadow,
     TextShadow,
+    /// A property that only animates discretely (one of [`DISCRETE`]):
+    /// its value is copied from the computed style of a keyframe.
+    Discrete(&'static str),
+}
+
+/// Discretely animated properties without a dedicated [`Prop`]. They take
+/// part in transitions only with `transition-behavior: allow-discrete`.
+const DISCRETE: &[&str] = &[
+    "clear", "object-fit", "resize", "user-select", "flex-wrap", "list-style-position", "text-overflow",
+    "word-break", "overflow-wrap", "text-decoration-style", "overscroll-behavior-x", "overscroll-behavior-y",
+    "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
+    "float", "position", "flex-direction", "box-sizing", "text-align", "white-space", "text-transform",
+    "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
+    "caption-side", "empty-cells",
+];
+
+/// The properties a declaration of `name` animates.
+fn props_declared(name: &str, out: &mut Vec<Prop>) {
+    let before = out.len();
+    for &p in ALL {
+        if !out.contains(&p) && p.covered_by(name) {
+            out.push(p);
+        }
+    }
+    if out.len() == before {
+        let lower = name.trim().to_ascii_lowercase();
+        let lower = match lower.as_str() {
+            "word-wrap" => "overflow-wrap",
+            "overflow" => return out.extend(["overflow-x", "overflow-y"].map(Prop::Discrete).into_iter().filter(|p| !out.contains(p)).collect::<Vec<_>>()),
+            "overscroll-behavior" => return out.extend(["overscroll-behavior-x", "overscroll-behavior-y"].map(Prop::Discrete).into_iter().filter(|p| !out.contains(p)).collect::<Vec<_>>()),
+            other => other,
+        };
+        if let Some(&n) = DISCRETE.iter().find(|n| **n == lower) {
+            if !out.contains(&Prop::Discrete(n)) {
+                out.push(Prop::Discrete(n));
+            }
+        }
+    }
+}
+
+/// A discretely animated value: its serialization (which decides
+/// equality) and the style it comes from.
+#[derive(Debug, Clone)]
+struct DiscreteValue {
+    css: String,
+    style: Rc<ComputedStyle>,
+}
+
+impl PartialEq for DiscreteValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.css == other.css
+    }
 }
 
 const ALL: &[Prop] = &[
@@ -336,6 +388,7 @@ impl Prop {
             Prop::BorderBottomLeftRadius => "border-bottom-left-radius",
             Prop::BoxShadow => "box-shadow",
             Prop::TextShadow => "text-shadow",
+            Prop::Discrete(name) => name,
         }
     }
 
@@ -459,6 +512,7 @@ enum Val {
     Radius((Length, Length)),
     /// `box-shadow` / `text-shadow`.
     Sh(Vec<rabbithole_style::Shadow>),
+    Discrete(DiscreteValue),
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -571,6 +625,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BorderBottomLeftRadius => Val::Radius(s.border_radii[3]),
         BoxShadow => Val::Sh(s.box_shadow.clone()),
         TextShadow => Val::Sh(s.text_shadow.clone()),
+        Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
     }
 }
 
@@ -763,6 +818,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (OutlineWidth, Val::F(w)) => s.outline_width = snap_line_width(*w),
         (BoxShadow, Val::Sh(v)) => s.box_shadow = v.clone(),
         (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
+        (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
         (TextIndent, Val::Indent(l, flags)) => {
@@ -2208,7 +2264,20 @@ impl Engine {
 
     fn sync_transitions(&self, page: &mut Page, node: NodeId, before: &ComputedStyle, after: &ComputedStyle, now: f64) {
         let scripted = self.script_animated(page, node);
-        for &p in ALL {
+        // Discrete properties transition only with `allow-discrete`.
+        let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_))).map(|t| t.prop).collect();
+        for t in after.transitions.iter().filter(|t| t.allow_discrete) {
+            if t.property.trim().eq_ignore_ascii_case("all") {
+                discrete.extend(DISCRETE.iter().map(|n| Prop::Discrete(n)));
+            } else {
+                let mut declared = Vec::new();
+                props_declared(&t.property, &mut declared);
+                discrete.extend(declared.into_iter().filter(|p| matches!(p, Prop::Discrete(_))));
+            }
+        }
+        let mut seen = Vec::with_capacity(discrete.len());
+        discrete.retain(|p| if seen.contains(p) { false } else { seen.push(*p); true });
+        for p in ALL.iter().copied().chain(discrete) {
             // A script animation overrides both the before- and the
             // after-change value: no transition.
             if scripted.contains(&p) {
@@ -2304,7 +2373,10 @@ impl Engine {
                     |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
                 );
                 let styled = rabbithole_style::cascade::apply_over(after, &parent, &decls, root_fs, viewport);
-                let declared: Vec<Prop> = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).collect();
+                let mut declared: Vec<Prop> = Vec::new();
+                for d in decls.iter() {
+                    props_declared(&d.name, &mut declared);
+                }
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, after.interpolate_size_keywords))).collect();
                 for &o in offsets {
@@ -2474,7 +2546,11 @@ impl Engine {
                 let text: String = f.decls.iter().filter(|(p, _)| !p.starts_with("--")).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
                 let styled = rabbithole_style::cascade::apply_over(base, &parent, &decls, root_fs, viewport);
-                let values = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                let mut declared: Vec<Prop> = Vec::new();
+                for d in decls.iter() {
+                    props_declared(&d.name, &mut declared);
+                }
+                let values = declared.into_iter().map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
             .collect()
@@ -2567,11 +2643,7 @@ impl Engine {
         for e in reg.effects_of(node) {
             for f in e.frames.iter() {
                 for (name, _) in &f.decls {
-                    for &p in ALL {
-                        if !out.contains(&p) && p.covered_by(name) {
-                            out.push(p);
-                        }
-                    }
+                    props_declared(name, &mut out);
                 }
             }
         }
@@ -3095,6 +3167,24 @@ mod tests {
         // Equal up to the homogeneous scale.
         let (r, e) = (m(&ops), m(&[TransformOp::Perspective(Some(100.0)), TransformOp::Translate3d(Length::Px(0.0), Length::Px(0.0), 10.0)]));
         assert!(r.iter().zip(e.iter()).all(|(p, q)| (p / r[15] - q / e[15]).abs() < 1e-4), "{r:?} {e:?}");
+    }
+
+    #[test]
+    fn discrete_properties_copy_keyframe_values() {
+        let mut declared = Vec::new();
+        props_declared("overflow", &mut declared);
+        props_declared("float", &mut declared);
+        props_declared("Float", &mut declared);
+        assert_eq!(declared, vec![Prop::Discrete("overflow-x"), Prop::Discrete("overflow-y"), Prop::Discrete("float")]);
+        let mut right = ComputedStyle::initial();
+        right.float = rabbithole_style::Float::Right;
+        let (a, b) = (get(&ComputedStyle::initial(), Prop::Discrete("float")), get(&right, Prop::Discrete("float")));
+        assert!(!interpolable(&a, &b));
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.6));
+        assert_eq!(s.float, rabbithole_style::Float::Right);
+        set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.4));
+        assert_eq!(s.float, rabbithole_style::Float::None);
     }
 
     #[test]
