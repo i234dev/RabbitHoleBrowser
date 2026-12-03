@@ -1370,8 +1370,13 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         let mut cur = Some(n.node);
         while let Some(node) = cur {
             if with_doc(0, |doc| doc.element(node).is_some()) {
+                // (The presentation attribute of an SVG element, except an
+                // animation element's own fill.)
+                let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
+                    && !(prop == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
+                    .and_then(|e| e.attr(prop).map(str::to_string)));
                 match with_env(|env| env.computed_style(node)) {
-                    Some(s) => chain.push(s),
+                    Some(s) => chain.push((s, attribute)),
                     None if chain.is_empty() => return None,
                     None => break,
                 }
