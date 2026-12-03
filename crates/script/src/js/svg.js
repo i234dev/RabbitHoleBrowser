@@ -89,13 +89,18 @@
     }
   }
   // State: attached { el, attr, dir, ro, def } | in a list / detached { unit, num, owner, ro }.
+  // An item of a list reflecting an attribute first takes the attribute's
+  // current value (synchronizing the list), which may detach it.
+  const refresh = (st) => { if (st.owner) st.owner.refresh(); };
   function lenRead(l) {
     const st = l[S];
     if (st.attr) return parseLength(st.el.getAttribute(st.attr)) || st.def || { unit: 1, num: 0 };
+    refresh(st);
     return st;
   }
   function lenWrite(l, unit, num, raw) {
     const st = l[S];
+    if (!st.attr) refresh(st);
     if (st.ro) throw roError();
     if (st.attr) st.el.setAttribute(st.attr, serLength(unit, num, raw));
     else { st.unit = unit; st.num = num; st.raw = raw; if (st.owner) st.owner.commit(); }
@@ -173,8 +178,8 @@
 
   class SVGNumber {
     constructor() { ILLEGAL(); }
-    get value() { return this[S].num; }
-    set value(v) { const st = this[S]; if (st.ro) throw roError(); st.num = +v; if (st.owner) st.owner.commit(); }
+    get value() { refresh(this[S]); return this[S].num; }
+    set value(v) { const st = this[S]; refresh(st); if (st.ro) throw roError(); st.num = +v; if (st.owner) st.owner.commit(); }
   }
   tag(SVGNumber, 'SVGNumber');
 
@@ -251,15 +256,16 @@
   }
   function trSet(t, type, args) {
     const st = t[S];
+    refresh(st);
     if (st.ro) throw roError();
     st.t = transformOf(type, args);
     if (st.owner) st.owner.commit();
   }
   class SVGTransform {
     constructor() { ILLEGAL(); }
-    get type() { return this[S].t.type; }
-    get matrix() { return this[S].t.m; }
-    get angle() { return this[S].t.angle; }
+    get type() { refresh(this[S]); return this[S].t.type; }
+    get matrix() { refresh(this[S]); return this[S].t.m; }
+    get angle() { refresh(this[S]); return this[S].t.angle; }
     setMatrix(m = {}) { const x = g.DOMMatrix.fromMatrix(m); trSet(this, T.MATRIX, [x.a, x.b, x.c, x.d, x.e, x.f]); }
     setTranslate(tx, ty) { trSet(this, T.TRANSLATE, [+tx, +ty]); }
     setScale(sx, sy) { trSet(this, T.SCALE, [+sx, +sy]); }
@@ -284,6 +290,7 @@
   function listState(el, attr, kind, ro) { return { el, attr, kind, ro, items: [], src: undefined }; }
   function sync(list) {
     const st = list[S];
+    st.list = list;
     if (st.attr) {
       const src = st.el.getAttribute(st.attr);
       if (src !== st.src) {
@@ -340,7 +347,7 @@
     C.kind = kind;
     return C;
   }
-  const ownerOf = (st) => ({ el: st.el, commit: () => commitState(st) });
+  const ownerOf = (st) => ({ el: st.el, commit: () => commitState(st), refresh: () => { if (st.list) sync(st.list); } });
   const LengthKind = {
     parse: (s, st) => String(s).trim().split(/[\s,]+/).filter(Boolean).map((t) => parseLength(t)).filter(Boolean).map((r) => make(SVGLength, { unit: r.unit, num: r.num, raw: r.raw, owner: ownerOf(st), dir: st.dir, ro: st.ro })),
     ser: (items) => items.map((l) => serLength(l[S].unit, l[S].num, l[S].raw)).join(' '),
@@ -372,7 +379,8 @@
     const p = new g.DOMPoint(x, y);
     const v = { x, y, point: true, detached: false };
     hidden(p, S, v);
-    for (const k of ['x', 'y']) Object.defineProperty(p, k, { get() { return v[k]; }, set(n) { if (st.ro && !v.detached) throw roError(); v[k] = +n; if (!v.detached) commitState(st); }, configurable: true, enumerable: true });
+    const refreshPoint = () => { if (!v.detached && st.list) sync(st.list); };
+    for (const k of ['x', 'y']) Object.defineProperty(p, k, { get() { refreshPoint(); return v[k]; }, set(n) { refreshPoint(); if (st.ro && !v.detached) throw roError(); v[k] = +n; if (!v.detached) commitState(st); }, configurable: true, enumerable: true });
     return p;
   }
   const PointKind = {
