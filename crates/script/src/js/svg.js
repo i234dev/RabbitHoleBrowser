@@ -41,14 +41,18 @@
   // unitType is unknown, 0.)
   const LEN_UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc', 'vw', 'vh', 'vmin', 'vmax', 'rem', 'ch'];
   const LEN_RE = new RegExp(`^\\s*(${NUM})(px|cm|mm|in|pt|pc|em|ex|%|vw|vh|vmin|vmax|rem|ch)?\\s*$`, 'i');
+  // (A length given by var() or another function resolved at style time:
+  // unit type unknown, value 0, its text kept.)
+  const RAW_UNIT = 99;
   function parseLength(s) {
     if (s === null || s === undefined) return null;
+    if (/^\s*[a-z-]+\(/i.test(String(s)) && /\bvar\(/i.test(String(s))) return { unit: RAW_UNIT, num: 0, raw: String(s).trim() };
     const m = LEN_RE.exec(String(s));
     if (!m) return null;
     const u = (m[2] || '').toLowerCase();
     return { unit: u ? LEN_UNITS.indexOf(u) : 1, num: +m[1] };
   }
-  const serLength = (unit, num) => fmt(num) + (LEN_UNITS[unit] || '');
+  const serLength = (unit, num, raw) => unit === RAW_UNIT ? raw : fmt(num) + (LEN_UNITS[unit] || '');
   function fontSize(el) { try { return parseFloat(g.getComputedStyle(el).fontSize) || 16; } catch (e) { return 16; } }
   // Size of the viewport an element's percentages resolve against.
   function viewportSize(el) {
@@ -90,16 +94,17 @@
     if (st.attr) return parseLength(st.el.getAttribute(st.attr)) || st.def || { unit: 1, num: 0 };
     return st;
   }
-  function lenWrite(l, unit, num) {
+  function lenWrite(l, unit, num, raw) {
     const st = l[S];
     if (st.ro) throw roError();
-    if (st.attr) st.el.setAttribute(st.attr, serLength(unit, num));
-    else { st.unit = unit; st.num = num; if (st.owner) st.owner.commit(); }
+    if (st.attr) st.el.setAttribute(st.attr, serLength(unit, num, raw));
+    else { st.unit = unit; st.num = num; st.raw = raw; if (st.owner) st.owner.commit(); }
   }
   const ctxEl = (l) => l[S].el || (l[S].owner && l[S].owner.el) || null;
   class SVGLength {
     constructor() { ILLEGAL(); }
     get unitType() { const u = lenRead(this).unit; return u > 10 ? 0 : u; }
+
     get value() { const r = lenRead(this); return r.num * unitFactor(r.unit, ctxEl(this), this[S].dir); }
     set value(v) {
       v = +v;
@@ -110,11 +115,11 @@
     }
     get valueInSpecifiedUnits() { return lenRead(this).num; }
     set valueInSpecifiedUnits(v) { v = +v; if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'valueInSpecifiedUnits' property on 'SVGLength': The provided float value is non-finite."); lenWrite(this, lenRead(this).unit, v); }
-    get valueAsString() { const r = lenRead(this); return serLength(r.unit, r.num); }
+    get valueAsString() { const r = lenRead(this); return serLength(r.unit, r.num, r.raw); }
     set valueAsString(s) {
       const r = parseLength(s);
       if (!r) throw domError(`Failed to set the 'valueAsString' property on 'SVGLength': The value provided ('${s}') is invalid.`, 'SyntaxError');
-      lenWrite(this, r.unit, r.num);
+      lenWrite(this, r.unit, r.num, r.raw);
     }
     newValueSpecifiedUnits(unit, v) {
       unit = unit >>> 0;
@@ -125,7 +130,7 @@
       unit = unit >>> 0;
       if (unit < 1 || unit > 10) throw domError("Failed to execute 'convertToSpecifiedUnits' on 'SVGLength': Cannot convert to unknown or invalid units (" + unit + ').', 'NotSupportedError');
       const f = unitFactor(unit, ctxEl(this), this[S].dir);
-      if (!f) throw domError("Failed to execute 'convertToSpecifiedUnits' on 'SVGLength': Could not resolve relative length.", 'NotSupportedError');
+      if (!f || lenRead(this).unit === RAW_UNIT) throw domError("Failed to execute 'convertToSpecifiedUnits' on 'SVGLength': Could not resolve relative length.", 'NotSupportedError');
       lenWrite(this, unit, this.value / f);
     }
   }
@@ -337,9 +342,9 @@
   }
   const ownerOf = (st) => ({ el: st.el, commit: () => commitState(st) });
   const LengthKind = {
-    parse: (s, st) => String(s).trim().split(/[\s,]+/).filter(Boolean).map((t) => parseLength(t)).filter(Boolean).map((r) => make(SVGLength, { unit: r.unit, num: r.num, owner: ownerOf(st), dir: st.dir, ro: st.ro })),
-    ser: (items) => items.map((l) => serLength(l[S].unit, l[S].num)).join(' '),
-    adopt(item, st) { if (!(item instanceof SVGLength)) throw new TypeError("parameter 1 is not of type 'SVGLength'."); const r = lenRead(item); if (!item[S].attr && !item[S].owner) { Object.assign(item[S], { unit: r.unit, num: r.num, owner: ownerOf(st), dir: st.dir }); return item; } return make(SVGLength, { unit: r.unit, num: r.num, owner: ownerOf(st), dir: st.dir, ro: false }); },
+    parse: (s, st) => String(s).trim().split(/[\s,]+/).filter(Boolean).map((t) => parseLength(t)).filter(Boolean).map((r) => make(SVGLength, { unit: r.unit, num: r.num, raw: r.raw, owner: ownerOf(st), dir: st.dir, ro: st.ro })),
+    ser: (items) => items.map((l) => serLength(l[S].unit, l[S].num, l[S].raw)).join(' '),
+    adopt(item, st) { if (!(item instanceof SVGLength)) throw new TypeError("parameter 1 is not of type 'SVGLength'."); const r = lenRead(item); if (!item[S].attr && !item[S].owner) { Object.assign(item[S], { unit: r.unit, num: r.num, raw: r.raw, owner: ownerOf(st), dir: st.dir }); return item; } return make(SVGLength, { unit: r.unit, num: r.num, raw: r.raw, owner: ownerOf(st), dir: st.dir, ro: false }); },
   };
   const NumberKind = {
     parse: (s, st) => numbers(s).map((n) => make(SVGNumber, { num: n, owner: ownerOf(st), ro: st.ro })),
