@@ -253,6 +253,7 @@ enum Command {
     DeleteShader(u32),
     CreateProgram,
     AttachShader(u32, u32),
+    DetachShader(u32, u32),
     LinkProgram(u32),
     ValidateProgram(u32),
     ProgramValidationStatus(u32),
@@ -429,6 +430,7 @@ impl Command {
             "deleteShader" => Self::DeleteShader(u!(2)),
             "createProgram" => Self::CreateProgram,
             "attachShader" => Self::AttachShader(u!(2), u!(3)),
+            "detachShader" => Self::DetachShader(u!(2), u!(3)),
             "linkProgram" => Self::LinkProgram(u!(2)),
             "validateProgram" => Self::ValidateProgram(u!(2)),
             "programValidationStatus" => Self::ProgramValidationStatus(u!(2)),
@@ -663,6 +665,10 @@ impl Command {
                     Reply::Void
                 }
                 Self::CreateProgram => Reply::Number(ctx.create_program() as f64),
+                Self::DetachShader(p, s) => {
+                    ctx.detach_shader(p, s)?;
+                    Reply::Void
+                }
                 Self::AttachShader(p, s) => {
                     ctx.attach_shader(p, s)?;
                     Reply::Void

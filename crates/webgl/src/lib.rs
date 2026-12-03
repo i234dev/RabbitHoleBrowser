@@ -664,11 +664,25 @@ impl Context {
         if !self.shaders.contains_key(&shader) {
             return Err(Error::InvalidValue);
         }
-        let p = self.programs.get_mut(&program).ok_or(Error::InvalidValue)?;
-        if p.attached.contains(&shader) {
+        let kind = self.shaders[&shader].kind;
+        let p = self.programs.get(&program).ok_or(Error::InvalidValue)?;
+        // At most one shader of each type, and each shader once (ES 2.0 §2.10).
+        if p.attached.contains(&shader) || p.attached.iter().any(|s| self.shaders.get(s).is_some_and(|o| o.kind == kind)) {
             return Err(Error::InvalidOperation);
         }
-        p.attached.push(shader);
+        self.programs.get_mut(&program).unwrap().attached.push(shader);
+        Ok(())
+    }
+    pub fn detach_shader(&mut self, program: u32, shader: u32) -> Result<()> {
+        if !self.shaders.contains_key(&shader) {
+            return Err(Error::InvalidValue);
+        }
+        let p = self.programs.get_mut(&program).ok_or(Error::InvalidValue)?;
+        let Some(at) = p.attached.iter().position(|s| *s == shader) else {
+            return Err(Error::InvalidOperation);
+        };
+        p.attached.remove(at);
+        self.collect_shaders();
         Ok(())
     }
     pub fn bind_attrib_location(&mut self, program: u32, index: u32, name: &str) -> Result<()> {
