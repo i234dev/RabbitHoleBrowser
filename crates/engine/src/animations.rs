@@ -141,6 +141,7 @@ enum Prop {
     FontVariationSettings,
     RowGap,
     FlexBasis,
+    BackgroundPosition,
     /// A property that only animates discretely (one of [`DISCRETE`]):
     /// its value is copied from the computed style of a keyframe.
     Discrete(&'static str),
@@ -313,6 +314,7 @@ const ALL: &[Prop] = &[
     Prop::FontVariationSettings,
     Prop::RowGap,
     Prop::FlexBasis,
+    Prop::BackgroundPosition,
 ];
 
 impl Prop {
@@ -428,6 +430,7 @@ impl Prop {
             Prop::FontVariationSettings => "font-variation-settings",
             Prop::RowGap => "row-gap",
             Prop::FlexBasis => "flex-basis",
+            Prop::BackgroundPosition => "background-position",
             Prop::Discrete(name) => name,
         }
     }
@@ -476,7 +479,8 @@ impl Prop {
             "flex" => matches!(self, FlexGrow | FlexShrink | FlexBasis),
             "-webkit-flex-basis" => self == FlexBasis,
             "inset" => matches!(self, Top | Right | Bottom | Left),
-            "background" => self == BackgroundColor,
+            "background" => matches!(self, BackgroundColor | BackgroundPosition),
+            "background-position-x" | "background-position-y" => self == BackgroundPosition,
             "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings),
             "font-width" => self == FontStretch,
             "columns" => matches!(self, ColumnCount | ColumnWidth | ColumnHeight | ColumnWrap),
@@ -578,6 +582,22 @@ enum Val {
     Axes(Vec<([u8; 4], f32)>),
     /// `flex-basis`: a length or keyword, or `content` (when `true`).
     Basis(Length, bool),
+    /// A list of positions (`background-position`).
+    Positions(Vec<(Length, Length)>),
+}
+
+/// Combine two lists repeated to their least common length (CSS Values 4
+/// §3.2: repeatable lists).
+fn zip_lists<T, R>(a: &[T], b: &[T], f: impl Fn(&T, &T) -> Option<R>) -> Option<Vec<R>> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let gcd = |mut x: usize, mut y: usize| { while y != 0 { (x, y) = (y, x % y); } x };
+    let n = a.len() / gcd(a.len(), b.len()) * b.len();
+    if n > 256 {
+        return None;
+    }
+    (0..n).map(|i| f(&a[i % a.len()], &b[i % b.len()])).collect()
 }
 
 /// Variation settings sorted by tag, the last value of a tag winning.
@@ -717,6 +737,11 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FontVariationSettings => Val::Axes(axes_of(&s.font_variation_settings)),
         RowGap => Val::Tolerance((!s.row_gap_normal).then_some(s.row_gap)),
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
+        BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
+            vec![(Length::Percent(0.0), Length::Percent(0.0))]
+        } else {
+            s.background_layers.iter().map(|l| l.position).collect()
+        }),
         Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
     }
 }
@@ -806,6 +831,14 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 Length::Percent(v) => Length::Percent(v.max(0.0)),
                 other => other,
             };
+        }
+        (BackgroundPosition, Val::Positions(list)) if !list.is_empty() => {
+            if s.background_layers.is_empty() {
+                s.background_layers.push(rabbithole_style::BackgroundLayer::default());
+            }
+            for (i, layer) in s.background_layers.iter_mut().enumerate() {
+                layer.position = list[i % list.len()];
+            }
         }
         (FlexBasis, Val::Basis(l, content)) => {
             s.flex_basis_content = *content;
@@ -2064,6 +2097,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, t).map(|l| Val::Basis(l, false)).unwrap_or_else(discrete),
+        (Val::Positions(x), Val::Positions(y)) => zip_lists(x, y, |p, q| lerp_pair(p, q, t)).map(Val::Positions).unwrap_or_else(discrete),
         (Val::Adjust(Some((m, Some(x)))), Val::Adjust(Some((n, Some(y))))) if m == n => Val::Adjust(Some((*m, Some(lerp(*x, *y, t))))),
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
         (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
@@ -3235,6 +3269,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
         (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
+        (Val::Positions(a), Val::Positions(b)) => zip_lists(a, b, |p, q| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?))).map(Val::Positions).unwrap_or_else(|| v.clone()),
         (Val::Adjust(Some((m, Some(a)))), Val::Adjust(Some((n, Some(b))))) if m == n => Val::Adjust(Some((*m, Some(a + b)))),
         (Val::Axes(a), Val::Axes(b)) => zip_axes(a, b, |p, q| p + q).map(Val::Axes).unwrap_or_else(|| v.clone()),
         (Val::Origin(a, az), Val::Origin(b, bz)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
@@ -3332,6 +3367,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),
+        (Val::Positions(x), Val::Positions(y)) => zip_lists(x, y, |p, q| lerp_pair(p, q, 0.5)).is_some(),
         (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, _| p).is_some(),
         (Val::Origin(x, _), Val::Origin(y, _)) => lerp_pair(x, y, 0.5).is_some(),

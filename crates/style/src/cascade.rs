@@ -3171,6 +3171,18 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.background_layers = from.background_layers.clone();
             to.background_image = from.background_image.clone();
         }
+        "background-position-x" | "background-position-y" => {
+            let x = prop.ends_with('x');
+            let initial = [BackgroundLayer::default()];
+            let src: &[BackgroundLayer] = if from.background_layers.is_empty() { &initial } else { &from.background_layers };
+            if to.background_layers.is_empty() {
+                to.background_layers.push(BackgroundLayer::default());
+            }
+            for (i, layer) in to.background_layers.iter_mut().enumerate() {
+                let p = src[i % src.len()].position;
+                if x { layer.position.0 = p.0 } else { layer.position.1 = p.1 }
+            }
+        }
         "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" | "mask-size" | "-webkit-mask-size" | "mask-position" | "-webkit-mask-position"
         | "mask-repeat" | "-webkit-mask-repeat" | "mask-origin" | "-webkit-mask-origin" | "mask-clip" | "-webkit-mask-clip" => {
             to.mask_layers = from.mask_layers.clone();
