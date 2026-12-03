@@ -641,6 +641,26 @@ impl CookieJar {
         &self.cookies
     }
 
+    /// WebDriver's associated cookies of a document at `url`: the cookies
+    /// a request to it would send (Partitioned ones of its own top-level
+    /// site), HttpOnly included.
+    pub fn associated(&self, url: &Url) -> Vec<Cookie> {
+        let partition = format!("{}://{}", url.scheme, crate::url::site_of(&url.host));
+        self.matching(url, |c| c.partition_key.as_ref().is_none_or(|p| *p == partition)).into_iter().cloned().collect()
+    }
+
+    /// WebDriver Delete All Cookies: remove the associated cookies of a
+    /// document at `url`.
+    pub fn delete_associated(&mut self, url: &Url) {
+        let gone: HashSet<CookieKey> = self.associated(url).iter().map(key_of).collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.cookies.retain(|c| !gone.contains(&key_of(c)));
+        self.touched.extend(gone);
+        self.dirty = true;
+    }
+
     pub fn len(&self) -> usize {
         self.cookies.len()
     }
@@ -913,6 +933,22 @@ mod tests {
         assert!(jar.header_for(&url("https://example.org/")).is_none());
         // Script cookies exclude HttpOnly.
         assert_eq!(jar.script_cookies(&url("https://www.example.com/a/")), "pref=dark");
+    }
+
+    #[test]
+    fn webdriver_associated_cookies() {
+        let u = url("https://www.example.com/a/b");
+        let mut jar = CookieJar::new();
+        jar.store(Cookie::parse("sid=1; Path=/a; HttpOnly", &u).unwrap());
+        jar.store(Cookie::parse("pref=2; Domain=example.com; Path=/", &u).unwrap());
+        jar.store(Cookie::parse("other=3; Path=/z", &u).unwrap());
+        jar.store(Cookie::parse("elsewhere=4", &url("https://example.org/")).unwrap());
+        let names: Vec<_> = jar.associated(&u).into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["sid", "pref"]);
+        jar.delete_associated(&u);
+        let mut left: Vec<_> = jar.cookies().iter().map(|c| c.name.clone()).collect();
+        left.sort();
+        assert_eq!(left, ["elsewhere", "other"]);
     }
 
     #[test]
