@@ -1246,14 +1246,53 @@ fn lerp_pair(a: &(Length, Length), b: &(Length, Length), t: f32) -> Option<(Leng
     Some((lerp_lp(&a.0, &b.0, t)?, lerp_lp(&a.1, &b.1, t)?))
 }
 
+/// A length-percentage kept non-negative (radii).
+fn non_negative(l: Length) -> Length {
+    match l {
+        Length::Px(v) => Length::Px(v.max(0.0)),
+        Length::Percent(v) => Length::Percent(v.max(0.0)),
+        other => other,
+    }
+}
+
 fn lerp_radii(a: &[(Length, Length); 4], b: &[(Length, Length); 4], t: f32) -> Option<[(Length, Length); 4]> {
-    Some([lerp_pair(&a[0], &b[0], t)?, lerp_pair(&a[1], &b[1], t)?, lerp_pair(&a[2], &b[2], t)?, lerp_pair(&a[3], &b[3], t)?])
+    let corner = |i: usize| lerp_pair(&a[i], &b[i], t).map(|(x, y)| (non_negative(x), non_negative(y)));
+    Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
+}
+
+fn add_radii(a: &[(Length, Length); 4], b: &[(Length, Length); 4]) -> Option<[(Length, Length); 4]> {
+    let corner = |i: usize| Some((add_lp(a[i].0, b[i].0)?, add_lp(a[i].1, b[i].1)?));
+    Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
+}
+
+/// A basic shape added to another of the same kind, component by
+/// component (CSS Shapes 1 §4.1: shapes are added as their lists of
+/// values).
+fn add_shape(a: &BasicShape, b: &BasicShape) -> Option<BasicShape> {
+    use BasicShape::*;
+    let pair = |p: &(Length, Length), q: &(Length, Length)| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?));
+    let radius = |p: &ShapeRadius, q: &ShapeRadius| match (p, q) {
+        (ShapeRadius::Len(x), ShapeRadius::Len(y)) => Some(ShapeRadius::Len(add_lp(*x, *y)?)),
+        _ => None,
+    };
+    Some(match (a, b) {
+        (Inset { insets: ai, radii: ar }, Inset { insets: bi, radii: br }) => Inset {
+            insets: [add_lp(ai[0], bi[0])?, add_lp(ai[1], bi[1])?, add_lp(ai[2], bi[2])?, add_lp(ai[3], bi[3])?],
+            radii: add_radii(ar, br)?,
+        },
+        (Circle { r: ar, at: aa }, Circle { r: br, at: ba }) => Circle { r: radius(ar, br)?, at: pair(aa, ba)? },
+        (Ellipse { rx: ax, ry: ay, at: aa }, Ellipse { rx: bx, ry: by, at: ba }) => Ellipse { rx: radius(ax, bx)?, ry: radius(ay, by)?, at: pair(aa, ba)? },
+        (Polygon { evenodd: ae, points: ap, round: ar }, Polygon { evenodd: be, points: bp, round: br }) if ae == be && ap.len() == bp.len() => {
+            Polygon { evenodd: *ae, points: ap.iter().zip(bp).map(|(p, q)| pair(p, q)).collect::<Option<Vec<_>>>()?, round: ar + br }
+        }
+        _ => return None,
+    })
 }
 
 fn lerp_radius(a: &ShapeRadius, b: &ShapeRadius, t: f32) -> Option<ShapeRadius> {
     match (a, b) {
-        (ShapeRadius::Len(x), ShapeRadius::Len(y)) => Some(ShapeRadius::Len(lerp_lp(x, y, t)?)),
-        _ if a == b => Some(*a),
+        (ShapeRadius::Len(x), ShapeRadius::Len(y)) => Some(ShapeRadius::Len(non_negative(lerp_lp(x, y, t)?))),
+        // (Radius keywords only animate discretely.)
         _ => None,
     }
 }
@@ -1270,8 +1309,9 @@ fn lerp_seg(a: &rabbithole_gfx::PathSeg, b: &rabbithole_gfx::PathSeg, t: f32) ->
         (QuadTo(p1, p), QuadTo(q1, q)) => QuadTo(lerp_point(*p1, *q1, t), lerp_point(*p, *q, t)),
         (CubicTo(p1, p2, p), CubicTo(q1, q2, q)) => CubicTo(lerp_point(*p1, *q1, t), lerp_point(*p2, *q2, t), lerp_point(*p, *q, t)),
         (ArcTo { rx: arx, ry: ary, rotation: ar, large_arc: al, sweep: asw, to: at }, ArcTo { rx: brx, ry: bry, rotation: br, large_arc: bl, sweep: bsw, to: bt }) => {
-            // Flags are discrete (SVG paths interpolate them as booleans).
-            let pick = |x: bool, y: bool| if t < 0.5 { x } else { y };
+            // Arc flags are set in between when either end sets them (as
+            // engines blend them); outside, the nearer end's flags.
+            let pick = |x: bool, y: bool| if t <= 0.0 { x } else if t >= 1.0 { y } else { x || y };
             ArcTo { rx: lerp(*arx, *brx, t), ry: lerp(*ary, *bry, t), rotation: lerp(*ar, *br, t), large_arc: pick(*al, *bl), sweep: pick(*asw, *bsw), to: lerp_point(*at, *bt, t) }
         }
         (Close, Close) => Close,
@@ -1281,12 +1321,24 @@ fn lerp_seg(a: &rabbithole_gfx::PathSeg, b: &rabbithole_gfx::PathSeg, t: f32) ->
 
 fn lerp_control(a: &ControlPoint, b: &ControlPoint, t: f32) -> Option<ControlPoint> {
     (a.anchor == b.anchor).then_some(())?;
-    Some(ControlPoint { x: lerp_lp(&a.x, &b.x, t)?, y: lerp_lp(&a.y, &b.y, t)?, anchor: a.anchor })
+    Some(ControlPoint { x: lerp_end(&a.x, &b.x, t)?, y: lerp_end(&a.y, &b.y, t)?, anchor: a.anchor })
+}
+
+/// [`lerp_lp`], with the ends exactly as given (`0%` stays a percentage
+/// where mixed units would make it `0px`).
+fn lerp_end(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    if t == 0.0 && len_parts(b).is_some() {
+        return Some(*a);
+    }
+    if t == 1.0 && len_parts(a).is_some() {
+        return Some(*b);
+    }
+    lerp_lp(a, b, t)
 }
 
 fn lerp_command(a: &ShapeCommand, b: &ShapeCommand, t: f32) -> Option<ShapeCommand> {
     use ShapeCommand::*;
-    let l = |x: &Length, y: &Length| lerp_lp(x, y, t);
+    let l = |x: &Length, y: &Length| lerp_end(x, y, t);
     Some(match (a, b) {
         (Move { by: ab, x: ax, y: ay }, Move { by: bb, x: bx, y: by }) if ab == bb => Move { by: *ab, x: l(ax, bx)?, y: l(ay, by)? },
         (Line { by: ab, x: ax, y: ay }, Line { by: bb, x: bx, y: by }) if ab == bb => Line { by: *ab, x: l(ax, bx)?, y: l(ay, by)? },
@@ -1314,7 +1366,9 @@ fn lerp_command(a: &ShapeCommand, b: &ShapeCommand, t: f32) -> Option<ShapeComma
                 (None, None) => None,
                 _ => return None,
             };
-            let pick = |x: bool, y: bool| if t < 0.5 { x } else { y };
+            // Arc flags are set in between when either end sets them (as
+            // engines blend them); outside, the nearer end's flags.
+            let pick = |x: bool, y: bool| if t <= 0.0 { x } else if t >= 1.0 { y } else { x || y };
             Arc { by: *ab, x: l(ax, bx)?, y: l(ay, by)?, rx: l(arx, brx)?, ry, cw: pick(*acw, *bcw), large: pick(*al, *bl), rotation: lerp(*ar, *br, t) }
         }
         (Close, Close) => Close,
@@ -1346,9 +1400,9 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             let points: Option<Vec<(Length, Length)>> = ap.iter().zip(bp).map(|(p, q)| lerp_pair(p, q, t)).collect();
             Polygon { evenodd: *ae, points: points?, round: lerp(*ar, *br, t).max(0.0) }
         }
-        (Path { evenodd: ae, path: ap }, Path { evenodd: be, path: bp }) if ae == be && ap.len() == bp.len() => {
+        (Path { evenodd: ae, path: ap, .. }, Path { evenodd: be, path: bp, .. }) if ae == be && ap.len() == bp.len() => {
             let path: Option<Vec<rabbithole_gfx::PathSeg>> = ap.iter().zip(bp).map(|(p, q)| lerp_seg(p, q, t)).collect();
-            Path { evenodd: *ae, path: path? }
+            Path { evenodd: *ae, path: path?, source: None }
         }
         (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) if ae == be && ac.len() == bc.len() => {
             let direct: Option<Vec<ShapeCommand>> = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect();
@@ -1366,8 +1420,16 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             Shape { evenodd: *ae, from: lerp_pair(af, bf, t)?, cmds }
         }
         // `path()` interpolates with `shape()` as its equivalent shape.
-        (Path { .. }, Shape { .. }) => return lerp_shape(&path_as_shape(a)?, b, t),
-        (Shape { .. }, Path { .. }) => return lerp_shape(a, &path_as_shape(b)?, t),
+        // (Their commands must then agree as written, `by` with `by`.)
+        (Path { .. }, Shape { .. }) | (Shape { .. }, Path { .. }) => {
+            let (x, y) = if matches!(a, Path { .. }) { (path_as_shape(a)?, b.clone()) } else { (a.clone(), path_as_shape(b)?) };
+            let (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) = (&x, &y) else { return None };
+            if ae != be || ac.len() != bc.len() {
+                return None;
+            }
+            let cmds = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?;
+            Shape { evenodd: *ae, from: (lerp_end(&af.0, &bf.0, t)?, lerp_end(&af.1, &bf.1, t)?), cmds }
+        }
         _ => return None,
     })
 }
@@ -1464,7 +1526,10 @@ fn unify_lines(mut a: Vec<ShapeCommand>, af: (Length, Length), mut b: Vec<ShapeC
 fn path_as_shape(p: &BasicShape) -> Option<BasicShape> {
     use rabbithole_gfx::PathSeg;
     use rabbithole_style::ControlAnchor;
-    let BasicShape::Path { evenodd, path } = p else { return None };
+    let BasicShape::Path { evenodd, path, source } = p else { return None };
+    if let Some(shape) = source.as_deref().and_then(|d| path_data_as_shape(*evenodd, d)) {
+        return Some(shape);
+    }
     let px = |v: f32| Length::Px(v);
     let ctl = |q: rabbithole_gfx::Point| ControlPoint { x: px(q.x), y: px(q.y), anchor: ControlAnchor::Origin };
     let (first, rest) = path.split_first()?;
@@ -1483,6 +1548,100 @@ fn path_as_shape(p: &BasicShape) -> Option<BasicShape> {
         })
         .collect();
     Some(BasicShape::Shape { evenodd: *evenodd, from: (px(f.x), px(f.y)), cmds })
+}
+
+/// SVG path data as the equivalent `shape()`, keeping its relative and
+/// horizontal / vertical commands (CSS Shapes 2 §4.2.1).
+fn path_data_as_shape(evenodd: bool, d: &str) -> Option<BasicShape> {
+    // Tokens: command letters and numbers (flags may be packed: "0,0" / "01").
+    let bytes = d.as_bytes();
+    let mut i = 0;
+    let skip = |i: &mut usize| while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') { *i += 1 };
+    let number = |i: &mut usize| -> Option<f32> {
+        skip(i);
+        let start = *i;
+        if *i < bytes.len() && (bytes[*i] == b'+' || bytes[*i] == b'-') { *i += 1; }
+        let mut dot = false;
+        while *i < bytes.len() && (bytes[*i].is_ascii_digit() || (bytes[*i] == b'.' && !dot)) {
+            dot |= bytes[*i] == b'.';
+            *i += 1;
+        }
+        if *i < bytes.len() && (bytes[*i] == b'e' || bytes[*i] == b'E') {
+            *i += 1;
+            if *i < bytes.len() && (bytes[*i] == b'+' || bytes[*i] == b'-') { *i += 1; }
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() { *i += 1; }
+        }
+        d.get(start..*i)?.parse().ok()
+    };
+    let flag = |i: &mut usize| -> Option<bool> {
+        skip(i);
+        let f = match bytes.get(*i)? { b'0' => false, b'1' => true, _ => return None };
+        *i += 1;
+        Some(f)
+    };
+    let px = Length::Px;
+    let mut from = None;
+    let mut cmds = Vec::new();
+    let mut cmd = 0u8;
+    loop {
+        skip(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        } else if cmd == 0 {
+            return None;
+        }
+        let by = cmd.is_ascii_lowercase();
+        let anchor = if by { rabbithole_style::ControlAnchor::Start } else { rabbithole_style::ControlAnchor::Origin };
+        let ctl = |x: f32, y: f32| ControlPoint { x: px(x), y: px(y), anchor };
+        let c = match cmd.to_ascii_uppercase() {
+            b'M' => {
+                let (x, y) = (number(&mut i)?, number(&mut i)?);
+                // Further pairs are lines.
+                cmd = if by { b'l' } else { b'L' };
+                if from.is_none() {
+                    from = Some((px(x), px(y)));
+                    continue;
+                }
+                ShapeCommand::Move { by, x: px(x), y: px(y) }
+            }
+            b'L' => ShapeCommand::Line { by, x: px(number(&mut i)?), y: px(number(&mut i)?) },
+            b'H' => ShapeCommand::HLine { by, x: px(number(&mut i)?) },
+            b'V' => ShapeCommand::VLine { by, y: px(number(&mut i)?) },
+            b'C' => {
+                let (x1, y1, x2, y2, x, y) = (number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Curve { by, x: px(x), y: px(y), c1: ctl(x1, y1), c2: Some(ctl(x2, y2)) }
+            }
+            b'Q' => {
+                let (x1, y1, x, y) = (number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Curve { by, x: px(x), y: px(y), c1: ctl(x1, y1), c2: None }
+            }
+            b'S' => {
+                let (x2, y2, x, y) = (number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Smooth { by, x: px(x), y: px(y), c: Some(ctl(x2, y2)) }
+            }
+            b'T' => ShapeCommand::Smooth { by, x: px(number(&mut i)?), y: px(number(&mut i)?), c: None },
+            b'A' => {
+                let (rx, ry, rotation) = (number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                let (large, cw) = (flag(&mut i)?, flag(&mut i)?);
+                let (x, y) = (number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Arc { by, x: px(x), y: px(y), rx: px(rx), ry: Some(px(ry)), cw, large, rotation: rotation.to_radians() }
+            }
+            b'Z' => {
+                cmd = 0;
+                ShapeCommand::Close
+            }
+            _ => return None,
+        };
+        if from.is_none() {
+            return None;
+        }
+        cmds.push(c);
+    }
+    Some(BasicShape::Shape { evenodd, from: from?, cmds })
 }
 
 fn lerp_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
@@ -3063,6 +3222,13 @@ fn add_values(under: &Val, v: &Val) -> Val {
         }
         (Val::Fl(a), Val::Fl(b)) => Val::Fl(a.iter().chain(b.iter()).cloned().collect()),
         (Val::Sh(a), Val::Sh(b)) => Val::Sh(a.iter().chain(b.iter()).copied().collect()),
+        (Val::Cp(Some(a), ae), Val::Cp(Some(b), be)) => match (&**a, &**b) {
+            (ClipPath::Shape(x, xb), ClipPath::Shape(y, yb)) if xb == yb => match add_shape(x, y) {
+                Some(s) => Val::Cp(Some(std::sync::Arc::new(ClipPath::Shape(s, *xb))), *ae || *be),
+                None => v.clone(),
+            },
+            _ => v.clone(),
+        },
         (Val::Pair(a), Val::Pair(b)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
             (Some(x), Some(y)) => Val::Pair((x, y)),
             _ => v.clone(),
@@ -3332,6 +3498,18 @@ mod tests {
         assert_eq!(s.float, rabbithole_style::Float::Right);
         set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.4));
         assert_eq!(s.float, rabbithole_style::Float::None);
+    }
+
+    #[test]
+    fn path_data_keeps_its_commands() {
+        use rabbithole_style::{BasicShape, ShapeCommand};
+        let Some(BasicShape::Shape { from, cmds, .. }) = path_data_as_shape(false, "M10 10 h 5 L 1,2 a 30,30 30 1,1 15,-5 z") else { panic!() };
+        assert_eq!(from, (Length::Px(10.0), Length::Px(10.0)));
+        assert_eq!(cmds[0], ShapeCommand::HLine { by: true, x: Length::Px(5.0) });
+        assert_eq!(cmds[1], ShapeCommand::Line { by: false, x: Length::Px(1.0), y: Length::Px(2.0) });
+        assert!(matches!(cmds[2], ShapeCommand::Arc { by: true, cw: true, large: true, .. }));
+        assert_eq!(cmds[3], ShapeCommand::Close);
+        assert!(path_data_as_shape(false, "M 0 0 z 5").is_none());
     }
 
     #[test]

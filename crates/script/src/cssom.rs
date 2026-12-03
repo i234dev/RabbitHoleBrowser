@@ -1187,7 +1187,8 @@ fn color_css(c: rabbithole_gfx::Color) -> String {
 }
 
 fn px(v: f32) -> String {
-    format!("{}px", (v * 1000.0).round() / 1000.0)
+    // (`+ 0.0` turns a negative zero into zero.)
+    format!("{}px", (v * 1000.0).round() / 1000.0 + 0.0)
 }
 
 fn length_css(l: &Length, base: f32) -> String {
@@ -1902,6 +1903,11 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "filter" => effects::filters(&s.filters),
         "backdrop-filter" => effects::filters(&s.backdrop_filters),
         "box-shadow" => effects::shadows(&s.box_shadow, true),
+        "clip-path" => match s.clip_path.as_deref() {
+            Some(rabbithole_style::ClipPath::Url(id)) if id.contains(':') => format!("url(\"{id}\")"),
+            Some(rabbithole_style::ClipPath::Url(id)) => format!("url(\"#{id}\")"),
+            other => shapes::computed(other, true, rabbithole_style::ShapeBox::Border),
+        },
         "text-shadow" => effects::shadows(&s.text_shadow, false),
         "word-spacing" => match s.spacing_pct.map(|p| p[1]) {
             // (An animated value no longer matches its percentage.)
