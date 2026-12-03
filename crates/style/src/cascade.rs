@@ -2898,8 +2898,15 @@ fn is_inherited(name: &str) -> bool {
             | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
             | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
             | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing"
-            | "orphans" | "widows" | "interpolate-size" | "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
+            | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
+}
+
+/// The inherited properties among the rare ones (out of [`is_inherited`]).
+#[cold]
+#[inline(never)]
+fn is_inherited_rare(name: &str) -> bool {
+    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines")
 }
 
 /// Copy the field(s) named by `prop` from `from` into `to`.
@@ -3033,8 +3040,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "font-stretch" | "font-width" => to.font_stretch = from.font_stretch,
         "font-style" => {
             to.font_style = from.font_style;
-            if from.rare.as_ref().is_some_and(|r| r.font_oblique.is_some()) || to.rare.as_ref().is_some_and(|r| r.font_oblique.is_some()) {
-                to.rare_mut().font_oblique = from.rare().font_oblique;
+            if from.rare.is_some() || to.rare.is_some() {
+                copy_rare_property(prop, from, to);
             }
         }
         "line-height" => {
@@ -3122,11 +3129,6 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "column-wrap" => to.column_wrap = from.column_wrap,
         "column-fill" | "-webkit-column-fill" | "-moz-column-fill" => to.column_fill_auto = from.column_fill_auto,
         "column-span" | "-webkit-column-span" => to.column_span_all = from.column_span_all,
-        // (With the CSS Gaps lists.)
-        "column-rule" | "-webkit-column-rule" | "-moz-column-rule" => { props::gaps::copy("column-rule", from, to); }
-        "column-rule-width" | "-webkit-column-rule-width" | "-moz-column-rule-width" => { props::gaps::copy("column-rule-width", from, to); }
-        "column-rule-style" | "-webkit-column-rule-style" | "-moz-column-rule-style" => { props::gaps::copy("column-rule-style", from, to); }
-        "column-rule-color" | "-webkit-column-rule-color" | "-moz-column-rule-color" => { props::gaps::copy("column-rule-color", from, to); }
         "break-before" | "page-break-before" | "-webkit-column-break-before" => to.break_before = from.break_before,
         "break-after" | "page-break-after" | "-webkit-column-break-after" => to.break_after = from.break_after,
         "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => to.break_inside = from.break_inside,
@@ -3525,27 +3527,64 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "table-layout" => to.table_layout_fixed = from.table_layout_fixed,
         "caption-side" => to.caption_side_bottom = from.caption_side_bottom,
         "empty-cells" => to.empty_cells_hide = from.empty_cells_hide,
-        "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold" => {
+        "isolation" | "will-change" => {
+            to.creates_stacking_context = from.creates_stacking_context;
+            to.isolate = from.isolate;
+            if prop == "will-change" && (from.rare.is_some() || to.rare.is_some()) {
+                let w = from.rare.as_ref().and_then(|r| r.will_change().cloned());
+                to.rare_mut().set_own(|o| o.will_change = w);
+            }
+        }
+        "mix-blend-mode" => {
+            to.creates_stacking_context = from.creates_stacking_context;
+            to.mix_blend_mode = from.mix_blend_mode;
+        }
+        _ => copy_rare_property(prop, from, to),
+    }
+}
+
+/// [`copy_property`] for the rarely used properties (anything else is
+/// ignored).
+#[cold]
+#[inline(never)]
+fn copy_rare_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
+    match prop {
+        "font-style" => {
+            if from.rare.as_ref().is_some_and(|r| r.font_oblique().is_some()) || to.rare.as_ref().is_some_and(|r| r.font_oblique().is_some()) {
+                let o = from.rare.as_ref().and_then(|r| r.font_oblique());
+                to.rare_mut().set_more(|m| m.font_oblique = o);
+            }
+        }
+        // (With the CSS Gaps lists.)
+        "column-rule" | "-webkit-column-rule" | "-moz-column-rule" => { props::gaps::copy("column-rule", from, to); }
+        "column-rule-width" | "-webkit-column-rule-width" | "-moz-column-rule-width" => { props::gaps::copy("column-rule-width", from, to); }
+        "column-rule-style" | "-webkit-column-rule-style" | "-moz-column-rule-style" => { props::gaps::copy("column-rule-style", from, to); }
+        "column-rule-color" | "-webkit-column-rule-color" | "-moz-column-rule-color" => { props::gaps::copy("column-rule-color", from, to); }
+        "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" => {
             if from.rare.is_none() && to.rare.is_none() {
                 return;
             }
-            let src = from.rare().into_owned();
-            let t = to.rare_mut();
-            match prop {
+            let src = from.rare.as_ref().and_then(|r| r.more.as_deref()).cloned().unwrap_or_default();
+            to.rare_mut().set_more(|t| match prop {
                 "font-palette" => t.font_palette = src.font_palette,
                 "hyphenate-limit-chars" => t.hyphenate_limit_chars = src.hyphenate_limit_chars,
-                "hyphenate-limit-lines" => t.hyphenate_limit_lines = src.hyphenate_limit_lines,
-                _ => t.shape_image_threshold = src.shape_image_threshold,
+                _ => t.hyphenate_limit_lines = src.hyphenate_limit_lines,
+            });
+        }
+        "shape-image-threshold" => {
+            let v = from.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold());
+            if v != 0.0 || to.rare.as_ref().is_some_and(|r| r.own.is_some()) {
+                to.rare_mut().set_own(|o| o.shape_image_threshold = v);
             }
         }
         "scroll-margin" | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
         | "scroll-padding" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom" | "scroll-padding-left" => {
-            let src = from.rare.as_ref().and_then(|r| r.scroll.as_deref()).cloned().unwrap_or_default();
-            if src == ScrollEdges::default() && to.rare.as_ref().is_none_or(|r| r.scroll.is_none()) {
+            let src = from.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
+            if src == ScrollEdges::default() && to.rare.as_ref().is_none_or(|r| r.scroll().is_none()) {
                 to.scroll_margin_top = from.scroll_margin_top;
                 return;
             }
-            let mut edges = to.rare.as_ref().and_then(|r| r.scroll.as_deref()).cloned().unwrap_or_default();
+            let mut edges = to.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
             let padding = prop.starts_with("scroll-padding");
             let side = match prop.rsplit('-').next() { Some("top") => Some(0), Some("right") => Some(1), Some("bottom") => Some(2), Some("left") => Some(3), _ => None };
             for i in 0..4 {
@@ -3553,20 +3592,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 if padding { edges.padding[i] = src.padding[i]; } else { edges.margin[i] = src.margin[i]; }
             }
             to.scroll_margin_top = edges.margin[0];
-            to.rare_mut().scroll = (edges != ScrollEdges::default()).then(|| Box::new(edges));
+            let edges = (edges != ScrollEdges::default()).then(|| Box::new(edges));
+            to.rare_mut().set_own(|o| o.scroll = edges);
         }
-        "isolation" | "will-change" => {
-            to.creates_stacking_context = from.creates_stacking_context;
-            to.isolate = from.isolate;
-            if prop == "will-change" && (from.rare.is_some() || to.rare.is_some()) {
-                to.rare_mut().will_change = from.rare().will_change.clone();
-            }
-        }
-        "mix-blend-mode" => {
-            to.creates_stacking_context = from.creates_stacking_context;
-            to.mix_blend_mode = from.mix_blend_mode;
-        }
-        // (Other CSS Gaps properties; anything else is ignored.)
+        // (Other CSS Gaps properties.)
         p => { props::gaps::copy(p, from, to); }
     }
 }
@@ -4366,7 +4395,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         let use_parent = match w {
             Wide::Inherit => true,
             Wide::Initial => false,
-            Wide::Unset => is_inherited(name),
+            Wide::Unset => is_inherited(name) || is_inherited_rare(name),
         };
         let from = if use_parent { parent } else { &initial };
         if name == "all" {
@@ -4756,39 +4785,24 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "font-style" => {
-            // normal | italic | oblique <angle [-90deg,90deg]>?
-            let oblique = match comps.as_slice() {
-                [c] => match values::ident(c).as_deref() {
-                    Some("normal") => None,
-                    Some("italic") => Some(None),
-                    Some("oblique") => Some(Some(None)),
-                    _ => return,
-                },
-                [c, a] if values::is_ident(c, "oblique") => match props::angle(a) {
-                    // (Literal angles out of range are invalid; math clamps.)
-                    Some(r) if matches!(a, [Token::Dimension(..)]) && r.to_degrees().abs() > 90.0 + 1e-3 => return,
-                    Some(r) => Some(Some(Some(r.to_degrees().clamp(-90.0, 90.0)))),
-                    None => return,
-                },
-                _ => return,
-            };
-            let oblique = match oblique {
-                // (`oblique 0deg` is `normal`.)
-                Some(Some(Some(a))) if a == 0.0 => None,
-                o => o,
-            };
-            style.font_style = if oblique.is_some() { FontStyle::Italic } else { FontStyle::Normal };
-            let angle = oblique.flatten();
-            if angle.is_some() || style.rare.as_ref().is_some_and(|r| r.font_oblique.is_some()) {
-                style.rare_mut().font_oblique = angle;
+            // (The common keywords here; oblique styles on the rare path.)
+            if let ([_], Some(kw)) = (comps.as_slice(), values::ident(c0)) {
+                if style.rare.as_ref().is_none_or(|r| r.font_oblique().is_none()) {
+                    match kw.as_str() {
+                        "normal" => return style.font_style = FontStyle::Normal,
+                        "italic" => return style.font_style = FontStyle::Italic,
+                        _ => {}
+                    }
+                }
             }
+            apply_font_style_rare(&comps, style);
         }
         "font" => {
             if let Some(f) = parse_font_shorthand(value) {
                 // Size was applied in pass 1; reset the rest to initial first.
                 style.font_style = f.style.unwrap_or(FontStyle::Normal);
-                if style.rare.as_ref().is_some_and(|r| r.font_oblique.is_some()) {
-                    style.rare_mut().font_oblique = None;
+                if style.rare.is_some() {
+                    clear_font_oblique(style);
                 }
                 style.font_stretch = f.stretch.map_or(100.0, values::keyword_stretch_exact);
                 style.font_weight = match &f.weight {
@@ -4890,12 +4904,6 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 style.text_transform_extra = 0;
                 return;
             }
-            // (`math-auto`, MathML Core §3.2.1, is a value of its own.)
-            if comps.len() == 1 && values::is_ident(c0, "math-auto") {
-                style.text_transform = TextTransform::None;
-                style.text_transform_extra = 4;
-                return;
-            }
             let (mut case, mut extra) = (None, 0u8);
             for c in &comps {
                 match values::ident(c).as_deref() {
@@ -4904,7 +4912,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     Some("capitalize") if case.is_none() => case = Some(TextTransform::Capitalize),
                     Some("full-width") if extra & 1 == 0 => extra |= 1,
                     Some("full-size-kana") if extra & 2 == 0 => extra |= 2,
-                    _ => return,
+                    _ => return text_transform_math_auto(&comps, style),
                 }
             }
             style.text_transform = case.unwrap_or(TextTransform::None);
@@ -5170,6 +5178,59 @@ pub fn recognizes_property(name: &str) -> bool {
         if recognized { known.borrow_mut().insert(name.to_owned()); }
         recognized
     })
+}
+
+/// `font-style: normal | italic | oblique <angle [-90deg,90deg]>?` (the
+/// forms that involve oblique angles).
+#[cold]
+#[inline(never)]
+fn apply_font_style_rare(comps: &[&[Token]], style: &mut ComputedStyle) {
+    let oblique = match comps {
+        [c] => match values::ident(c).as_deref() {
+            Some("normal") => None,
+            Some("italic") => Some(None),
+            Some("oblique") => Some(Some(None)),
+            _ => return,
+        },
+        [c, a] if values::is_ident(c, "oblique") => match props::angle(a) {
+            // (Literal angles out of range are invalid; math clamps.)
+            Some(r) if matches!(a, [Token::Dimension(..)]) && r.to_degrees().abs() > 90.0 + 1e-3 => return,
+            Some(r) => Some(Some(Some(r.to_degrees().clamp(-90.0, 90.0)))),
+            None => return,
+        },
+        _ => return,
+    };
+    let oblique = match oblique {
+        // (`oblique 0deg` is `normal`.)
+        Some(Some(Some(a))) if a == 0.0 => None,
+        o => o,
+    };
+    style.font_style = if oblique.is_some() { FontStyle::Italic } else { FontStyle::Normal };
+    let angle = oblique.flatten();
+    if angle.is_some() || style.rare.as_ref().is_some_and(|r| r.font_oblique().is_some()) {
+        style.rare_mut().set_more(|m| m.font_oblique = angle);
+    }
+}
+
+/// `text-transform: math-auto` (MathML Core §3.2.1), a value of its own.
+#[cold]
+#[inline(never)]
+fn text_transform_math_auto(comps: &[&[Token]], style: &mut ComputedStyle) {
+    if let [c] = comps {
+        if values::is_ident(c, "math-auto") {
+            style.text_transform = TextTransform::None;
+            style.text_transform_extra = 4;
+        }
+    }
+}
+
+/// Reset an oblique angle (the `font` shorthand).
+#[cold]
+#[inline(never)]
+fn clear_font_oblique(style: &mut ComputedStyle) {
+    if style.rare.as_ref().is_some_and(|r| r.font_oblique().is_some()) {
+        style.rare_mut().set_more(|m| m.font_oblique = None);
+    }
 }
 
 /// The `@supports` validator: `Some(false)` for an unknown property or a

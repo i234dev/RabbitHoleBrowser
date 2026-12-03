@@ -402,13 +402,13 @@ fn inset_values(part: Part, comps: &[&[Token]], ctx: &ApplyCtx) -> Option<[Optio
 // ------------------------------------------------------------------ apply
 
 fn gaps_mut(style: &mut ComputedStyle) -> &mut GapRules {
-    style.rare_mut().gaps.get_or_insert_with(Default::default)
+    style.rare_mut().own.get_or_insert_with(Default::default).gaps.get_or_insert_with(Default::default)
 }
 
 /// Drop an all-initial gap group.
 fn tidy(style: &mut ComputedStyle) {
-    if style.rare.as_ref().is_some_and(|r| r.gaps.as_deref().is_some_and(|g| *g == GapRules::default())) {
-        style.rare_mut().gaps = None;
+    if style.rare.as_ref().is_some_and(|r| r.gaps().is_some_and(|g| *g == GapRules::default())) {
+        style.rare_mut().set_own(|o| o.gaps = None);
     }
 }
 
@@ -422,7 +422,7 @@ fn set_column_width(style: &mut ComputedStyle, list: Vec<GapEntry<f32>>) {
     if let [GapEntry::One(w)] = list.as_slice() {
         style.column_rule_width = *w;
         style.column_rule_list &= !BIT_WIDTH;
-        if style.rare.as_ref().is_some_and(|r| r.gaps.is_some()) {
+        if style.rare.as_ref().is_some_and(|r| r.gaps().is_some()) {
             gaps_mut(style).column.width = GapAxis::default().width;
         }
     } else {
@@ -438,7 +438,7 @@ fn set_column_style(style: &mut ComputedStyle, list: Vec<GapEntry<u8>>) {
     style.column_rule_style = border_style_of(kw);
     if list.len() == 1 && matches!(list[0], GapEntry::One(_)) {
         style.column_rule_list &= !BIT_STYLE;
-        if style.rare.as_ref().is_some_and(|r| r.gaps.is_some()) {
+        if style.rare.as_ref().is_some_and(|r| r.gaps().is_some()) {
             gaps_mut(style).column.style = GapAxis::default().style;
         }
     } else {
@@ -451,7 +451,7 @@ fn set_column_color(style: &mut ComputedStyle, list: Vec<GapEntry<Option<Color>>
     style.column_rule_color = first(&list).flatten();
     if list.len() == 1 && matches!(list[0], GapEntry::One(_)) {
         style.column_rule_list &= !BIT_COLOR;
-        if style.rare.as_ref().is_some_and(|r| r.gaps.is_some()) {
+        if style.rare.as_ref().is_some_and(|r| r.gaps().is_some()) {
             gaps_mut(style).column.color = GapAxis::default().color;
         }
     } else {
@@ -648,9 +648,9 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
         }
         to.column_rule_list = (to.column_rule_list & !bits) | (from.column_rule_list & bits);
     }
-    let src = match from.rare.as_ref().and_then(|r| r.gaps.as_deref()) {
+    let src = match from.rare.as_ref().and_then(|r| r.gaps()) {
         Some(g) => g.clone(),
-        None if to.rare.as_ref().is_none_or(|r| r.gaps.is_none()) => return true,
+        None if to.rare.as_ref().is_none_or(|r| r.gaps().is_none()) => return true,
         None => GapRules::default(),
     };
     let g = gaps_mut(to);
@@ -682,7 +682,7 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
 /// The computed lists of the column rule (from the multi-column fields
 /// when single-valued).
 pub fn column_lists(s: &ComputedStyle) -> (Vec<GapEntry<f32>>, Vec<GapEntry<u8>>, Vec<GapEntry<Option<Color>>>) {
-    let g = s.rare.as_ref().and_then(|r| r.gaps.as_deref());
+    let g = s.rare.as_ref().and_then(|r| r.gaps());
     let bits = s.column_rule_list;
     let w = match g { Some(g) if bits & BIT_WIDTH != 0 => g.column.width.clone(), _ => vec![GapEntry::One(s.column_rule_width)] };
     let st = match g { Some(g) if bits & BIT_STYLE != 0 => g.column.style.clone(), _ => vec![GapEntry::One(s.column_rule_style_kw)] };
@@ -692,7 +692,7 @@ pub fn column_lists(s: &ComputedStyle) -> (Vec<GapEntry<f32>>, Vec<GapEntry<u8>>
 
 /// The computed lists of the row rule.
 pub fn row_lists(s: &ComputedStyle) -> (Vec<GapEntry<f32>>, Vec<GapEntry<u8>>, Vec<GapEntry<Option<Color>>>) {
-    match s.rare.as_ref().and_then(|r| r.gaps.as_deref()) {
+    match s.rare.as_ref().and_then(|r| r.gaps()) {
         Some(g) => (g.row.width.clone(), g.row.style.clone(), g.row.color.clone()),
         None => {
             let d = GapAxis::default();
@@ -703,7 +703,7 @@ pub fn row_lists(s: &ComputedStyle) -> (Vec<GapEntry<f32>>, Vec<GapEntry<u8>>, V
 
 /// The gap rules of a style (all initial when unset).
 pub fn rules(s: &ComputedStyle) -> std::borrow::Cow<'_, GapRules> {
-    match s.rare.as_ref().and_then(|r| r.gaps.as_deref()) {
+    match s.rare.as_ref().and_then(|r| r.gaps()) {
         Some(g) => std::borrow::Cow::Borrowed(g),
         None => std::borrow::Cow::Owned(GapRules::default()),
     }
@@ -743,7 +743,7 @@ pub fn set_inset(style: &mut ComputedStyle, column: bool, i: usize, v: GapInset)
 
 /// One inset longhand.
 pub fn inset_of(style: &ComputedStyle, column: bool, i: usize) -> GapInset {
-    match style.rare.as_ref().and_then(|r| r.gaps.as_deref()) {
+    match style.rare.as_ref().and_then(|r| r.gaps()) {
         Some(g) => if column { g.column.inset[i] } else { g.row.inset[i] },
         None => GapInset::Len(Length::Px(0.0)),
     }
@@ -756,10 +756,10 @@ pub fn column_list_bits(style: &ComputedStyle) -> u8 {
 
 /// The row width list, without allocating for the initial value.
 pub fn row_width(style: &ComputedStyle) -> Option<&[GapEntry<f32>]> {
-    style.rare.as_ref().and_then(|r| r.gaps.as_deref()).map(|g| g.row.width.as_slice())
+    style.rare.as_ref().and_then(|r| r.gaps()).map(|g| g.row.width.as_slice())
 }
 
 /// The row color list (`None` when initial).
 pub fn row_color(style: &ComputedStyle) -> Option<&[GapEntry<Option<Color>>]> {
-    style.rare.as_ref().and_then(|r| r.gaps.as_deref()).map(|g| g.row.color.as_slice())
+    style.rare.as_ref().and_then(|r| r.gaps()).map(|g| g.row.color.as_slice())
 }

@@ -1373,33 +1373,53 @@ impl Default for BackgroundLayer {
 pub struct RareProps {
     /// `caret-color` (inherited; `None` = `auto`).
     pub caret_color: Option<Color>,
-    /// `will-change` as written (not inherited; `None` = `auto`).
-    pub will_change: Option<std::rc::Rc<str>>,
+    /// The properties that are not inherited (`None` = all initial; so
+    /// that inheriting is one check).
+    pub own: Option<Box<RareOwn>>,
     /// `quotes` (inherited): 0 `auto`, 1 `none`, 2 `match-parent`, 3 the
     /// strings in `ComputedStyle::quotes`.
     pub quotes: u8,
     /// `font-synthesis-weight` / `-position` are `auto` (inherited).
     pub font_synthesis_weight: bool,
     pub font_synthesis_position: bool,
-    /// Gap decorations (CSS Gaps 1; not inherited; `None` = all initial).
-    pub gaps: Option<Box<GapRules>>,
-    /// `scroll-padding-*` / `scroll-margin-*` (not inherited; `None` =
-    /// all initial).
-    pub scroll: Option<Box<ScrollEdges>>,
-    /// `font-palette` (inherited): `None` = `normal`, else the keyword or
-    /// palette name as written.
+    /// More inherited properties (`None` = all initial).
+    pub more: Option<Box<RareMore>>,
+}
+
+/// More rare inherited properties.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RareMore {
+    /// `font-palette`: `None` = `normal`, else the keyword or palette name
+    /// as written.
     pub font_palette: Option<std::rc::Rc<str>>,
-    /// `hyphenate-limit-chars` (inherited): word, before, after
-    /// ([`HYPHENATE_AUTO`] = `auto`).
+    /// `hyphenate-limit-chars`: word, before, after ([`HYPHENATE_AUTO`] =
+    /// `auto`).
     pub hyphenate_limit_chars: [i32; 3],
-    /// `hyphenate-limit-lines` (inherited; `None` = `no-limit`).
+    /// `hyphenate-limit-lines` (`None` = `no-limit`).
     pub hyphenate_limit_lines: Option<u32>,
-    /// `shape-image-threshold` (not inherited), clamped to [0, 1].
-    pub shape_image_threshold: f32,
-    /// `font-style: oblique` (inherited; the style is then italic for
-    /// font selection): `Some(None)` for the bare keyword, else its angle
-    /// in degrees.
+    /// `font-style: oblique` (the style is then italic for font
+    /// selection): `Some(None)` for the bare keyword, else its angle in
+    /// degrees.
     pub font_oblique: Option<Option<f32>>,
+}
+
+impl Default for RareMore {
+    fn default() -> Self {
+        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None }
+    }
+}
+
+/// The rare properties that are not inherited.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RareOwn {
+    /// `will-change` as written (`None` = `auto`).
+    pub will_change: Option<std::rc::Rc<str>>,
+    /// Gap decorations (CSS Gaps 1; `None` = all initial).
+    pub gaps: Option<Box<GapRules>>,
+    /// `scroll-padding-*` / `scroll-margin-*` (`None` = all initial).
+    pub scroll: Option<Box<ScrollEdges>>,
+    /// `shape-image-threshold`, clamped to [0, 1].
+    pub shape_image_threshold: f32,
 }
 
 /// `auto` in [`RareProps::hyphenate_limit_chars`].
@@ -1421,8 +1441,7 @@ impl Default for ScrollEdges {
 
 impl Default for RareProps {
     fn default() -> Self {
-        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, gaps: None, scroll: None,
-            font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, shape_image_threshold: 0.0, font_oblique: None }
+        RareProps { caret_color: None, own: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, more: None }
     }
 }
 
@@ -1486,11 +1505,82 @@ impl RareProps {
     /// The inherited part of `rare` (`None` when all initial).
     pub fn inherited(rare: Option<&std::rc::Rc<RareProps>>) -> Option<std::rc::Rc<RareProps>> {
         let r = rare?;
-        if r.will_change.is_none() && r.gaps.is_none() && r.scroll.is_none() && r.shape_image_threshold == 0.0 {
+        if r.own.is_none() {
             return Some(r.clone());
         }
-        let own = RareProps { will_change: None, gaps: None, scroll: None, shape_image_threshold: 0.0, ..(**r).clone() };
+        Self::inherited_part(r)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inherited_part(r: &RareProps) -> Option<std::rc::Rc<RareProps>> {
+        let own = RareProps {
+            caret_color: r.caret_color,
+            own: None,
+            quotes: r.quotes,
+            font_synthesis_weight: r.font_synthesis_weight,
+            font_synthesis_position: r.font_synthesis_position,
+            more: r.more.clone(),
+        };
         (own != RareProps::default()).then(|| std::rc::Rc::new(own))
+    }
+
+    /// `will-change` (`None` = `auto`).
+    pub fn will_change(&self) -> Option<&std::rc::Rc<str>> {
+        self.own.as_ref()?.will_change.as_ref()
+    }
+
+    /// The gap decorations (`None` = all initial).
+    pub fn gaps(&self) -> Option<&GapRules> {
+        self.own.as_ref()?.gaps.as_deref()
+    }
+
+    /// `scroll-padding-*` / `scroll-margin-*` (`None` = all initial).
+    pub fn scroll(&self) -> Option<&ScrollEdges> {
+        self.own.as_ref()?.scroll.as_deref()
+    }
+
+    /// `shape-image-threshold`.
+    pub fn shape_image_threshold(&self) -> f32 {
+        self.own.as_ref().map_or(0.0, |o| o.shape_image_threshold)
+    }
+
+    /// `font-palette` (`None` = `normal`).
+    pub fn font_palette(&self) -> Option<&std::rc::Rc<str>> {
+        self.more.as_ref()?.font_palette.as_ref()
+    }
+
+    /// `hyphenate-limit-chars`.
+    pub fn hyphenate_limit_chars(&self) -> [i32; 3] {
+        self.more.as_ref().map_or([HYPHENATE_AUTO; 3], |m| m.hyphenate_limit_chars)
+    }
+
+    /// `hyphenate-limit-lines` (`None` = `no-limit`).
+    pub fn hyphenate_limit_lines(&self) -> Option<u32> {
+        self.more.as_ref()?.hyphenate_limit_lines
+    }
+
+    /// The oblique angle of `font-style` (see [`RareMore::font_oblique`]).
+    pub fn font_oblique(&self) -> Option<Option<f32>> {
+        self.more.as_ref()?.font_oblique
+    }
+
+    /// Change the other inherited part (dropped again when all initial).
+    pub fn set_more(&mut self, f: impl FnOnce(&mut RareMore)) {
+        let more = self.more.get_or_insert_with(Default::default);
+        f(more);
+        if **more == RareMore::default() {
+            self.more = None;
+        }
+    }
+
+    /// Change the non-inherited part (dropped again when all initial).
+    pub fn set_own(&mut self, f: impl FnOnce(&mut RareOwn)) {
+        let own = self.own.get_or_insert_with(Default::default);
+        f(own);
+        if **own == RareOwn::default() {
+            self.own = None;
+        }
     }
 }
 

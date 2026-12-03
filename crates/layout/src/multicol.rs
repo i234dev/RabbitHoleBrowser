@@ -1642,7 +1642,7 @@ fn push_rules(rules: &mut Vec<crate::gap_rules::RulePaint>, style: &ComputedStyl
     }
     let count = used.saturating_sub(1);
     // Cap insets (CSS Gaps 1 §3.4): percentages resolve to zero at caps.
-    let (y, h) = match style.rare.as_ref().and_then(|r| r.gaps.as_deref()) {
+    let (y, h) = match style.rare.as_ref().and_then(|r| r.gaps()) {
         Some(g) => {
             let px = |v: rabbithole_style::GapInset| match v {
                 rabbithole_style::GapInset::Len(l) => l.resolve_or_zero(0.0),

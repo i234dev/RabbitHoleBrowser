@@ -367,7 +367,7 @@ pub(super) fn style_css(s: &ComputedStyle) -> String {
     if !s.is_italic() {
         return "normal".into();
     }
-    match s.rare.as_ref().and_then(|r| r.font_oblique) {
+    match s.rare.as_ref().and_then(|r| r.font_oblique()) {
         None => "italic".into(),
         Some(None) => "oblique".into(),
         Some(Some(a)) => format!("oblique {}deg", num(a)),

@@ -59,9 +59,18 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         || text::apply(name, comps, value, style, parent, ctx)
         || content::apply(name, comps, style, ctx)
         || misc::apply(name, comps, style, ctx)
-        // (Last: other properties do not pay for their name matches.)
+        // (Last: other properties do not pay for its name match.)
         || multicol::apply(name, comps, style, ctx)
-        || gaps::apply(name, comps, style, ctx)
+        || apply_rare(name, comps, style, ctx)
+}
+
+/// The rarely used properties (CSS Gaps, scroll padding and margins,
+/// font palettes, hyphenation limits, corner shorthands...), out of the
+/// common path.
+#[cold]
+#[inline(never)]
+fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
+    gaps::apply(name, comps, style, ctx) || misc::apply_rare(name, comps, style, ctx) || effects::apply_corners(name, comps, style)
 }
 
 // ------------------------------------------------------------ shared helpers

@@ -499,10 +499,6 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
             }
         }
-        "scroll-margin" | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
-        | "scroll-padding" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom" | "scroll-padding-left" => {
-            apply_scroll_edges(name, comps, style, ctx);
-        }
         "border-collapse" => match values::ident(c0).as_deref() {
             Some("collapse") => style.border_collapse = true,
             Some("separate") => style.border_collapse = false,
@@ -672,35 +668,6 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             },
             _ => {}
         },
-        "font-palette" => {
-            if let Some(v) = font_palette(comps) {
-                if v.is_some() || style.rare.as_ref().is_some_and(|r| r.font_palette.is_some()) {
-                    style.rare_mut().font_palette = v.map(std::rc::Rc::from);
-                }
-            }
-        }
-        "hyphenate-limit-chars" => {
-            if let Some(v) = hyphenate_limit_chars(comps) {
-                if v != [HYPHENATE_AUTO; 3] || style.rare.is_some() {
-                    style.rare_mut().hyphenate_limit_chars = v;
-                }
-            }
-        }
-        "hyphenate-limit-lines" => {
-            if let Some(v) = hyphenate_limit_lines(comps) {
-                if v.is_some() || style.rare.is_some() {
-                    style.rare_mut().hyphenate_limit_lines = v;
-                }
-            }
-        }
-        "shape-image-threshold" => {
-            if let Some(v) = shape_image_threshold(comps) {
-                let v = v.clamp(0.0, 1.0);
-                if v != 0.0 || style.rare.is_some() {
-                    style.rare_mut().shape_image_threshold = v;
-                }
-            }
-        }
         "interpolate-size" => {
             if let [c] = comps {
                 match values::ident(c).as_deref() {
@@ -722,6 +689,48 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         | "border-image-slice" | "border-image-width" | "border-image-outset" | "border-image-repeat" | "cursor-x"
         | "nav-index" | "ime-mode" | "behavior" | "filter-x" | "-ms-filter"
         | "-ms-interpolation-mode" | "-ms-overflow-style" | "-ms-high-contrast-adjust" | "-moz-force-broken-image-icon" => {}
+        _ => return false,
+    }
+    true
+}
+
+/// The rarely used properties of this module (kept out of [`apply`]:
+/// reached only after every other handler declined).
+pub fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
+    match name {
+        "scroll-margin" | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
+        | "scroll-padding" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom" | "scroll-padding-left" => {
+            apply_scroll_edges(name, comps, style, ctx);
+        }
+        "font-palette" => {
+            if let Some(v) = font_palette(comps) {
+                if v.is_some() || style.rare.as_ref().is_some_and(|r| r.font_palette().is_some()) {
+                    style.rare_mut().set_more(|m| m.font_palette = v.map(std::rc::Rc::from));
+                }
+            }
+        }
+        "hyphenate-limit-chars" => {
+            if let Some(v) = hyphenate_limit_chars(comps) {
+                if v != [HYPHENATE_AUTO; 3] || style.rare.is_some() {
+                    style.rare_mut().set_more(|m| m.hyphenate_limit_chars = v);
+                }
+            }
+        }
+        "hyphenate-limit-lines" => {
+            if let Some(v) = hyphenate_limit_lines(comps) {
+                if v.is_some() || style.rare.is_some() {
+                    style.rare_mut().set_more(|m| m.hyphenate_limit_lines = v);
+                }
+            }
+        }
+        "shape-image-threshold" => {
+            if let Some(v) = shape_image_threshold(comps) {
+                let v = v.clamp(0.0, 1.0);
+                if v != 0.0 || style.rare.as_ref().is_some_and(|r| r.own.is_some()) {
+                    style.rare_mut().set_own(|o| o.shape_image_threshold = v);
+                }
+            }
+        }
         _ => return false,
     }
     true
@@ -778,7 +787,7 @@ fn apply_scroll_edges(name: &str, comps: &[&[Token]], style: &mut ComputedStyle,
         (None, [a, b, c, d]) => [*a, *b, *c, *d],
         _ => return,
     };
-    let current = style.rare.as_ref().and_then(|r| r.scroll.as_deref()).cloned().unwrap_or_default();
+    let current = style.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
     let mut edges = current;
     for i in 0..4 {
         if side.is_some_and(|s| s != i) {
@@ -792,11 +801,11 @@ fn apply_scroll_edges(name: &str, comps: &[&[Token]], style: &mut ComputedStyle,
     }
     style.scroll_margin_top = edges.margin[0];
     if edges == ScrollEdges::default() {
-        if style.rare.as_ref().is_some_and(|r| r.scroll.is_some()) {
-            style.rare_mut().scroll = None;
+        if style.rare.as_ref().is_some_and(|r| r.scroll().is_some()) {
+            style.rare_mut().set_own(|o| o.scroll = None);
         }
     } else {
-        style.rare_mut().scroll = Some(Box::new(edges));
+        style.rare_mut().set_own(|o| o.scroll = Some(Box::new(edges)));
     }
 }
 
