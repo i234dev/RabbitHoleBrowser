@@ -1210,17 +1210,34 @@ impl Engine {
 /// Some content image (of `::before`, `::after`, `::marker` or an element
 /// replaced by `content: <image>`) shows one of the images `urls` names.
 fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<&str>) -> bool {
+    if urls.is_empty() {
+        return false;
+    }
+    // Plain loops over every element's style: this runs on each change of
+    // the background image set, and the iterator-adapter form was not
+    // reliably inlined.
+    for list in [&styles.before, &styles.after, &styles.marker, &styles.styles] {
+        for s in list.iter().flatten() {
+            if style_uses_urls(s, urls) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn style_uses_urls(s: &rabbithole_style::ComputedStyle, urls: &HashSet<&str>) -> bool {
     use rabbithole_style::{Content, ContentItem};
-    [&styles.before, &styles.after, &styles.marker, &styles.styles].into_iter().flatten().flatten().any(|s| {
-        let mut list_image = false;
-        if let Some(i) = s.list_style_image.as_deref() {
-            i.for_each_url(&mut |u| list_image |= urls.contains(u.as_str()));
+    if let Content::Items(items) = &s.content {
+        if items.iter().any(|i| matches!(i, ContentItem::Url(u) | ContentItem::ScaledUrl(u, _) if urls.contains(u.as_str()))) {
+            return true;
         }
-        list_image || match &s.content {
-            Content::Items(items) => items.iter().any(|i| matches!(i, ContentItem::Url(u) | ContentItem::ScaledUrl(u, _) if urls.contains(u.as_str()))),
-            _ => false,
-        }
-    })
+    }
+    let Some(image) = s.list_style_image.as_deref() else { return false };
+    let mut used = false;
+    image.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
+    used
 }
 
 fn se_state_differs(se: &StyleEngine, state: &rabbithole_css::MatchState) -> bool {
