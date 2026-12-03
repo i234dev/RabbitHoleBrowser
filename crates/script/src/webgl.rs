@@ -60,6 +60,7 @@ enum Reply {
     Bytes(Vec<u8>),
     Infos(Vec<rabbithole_webgl::ActiveInfo>),
     Values(Vec<f32>),
+    Doubles(Vec<f64>),
 }
 
 type GlResult = Result<Reply, u32>;
@@ -71,6 +72,10 @@ fn response(realm: &mut Realm, result: GlResult) -> Value {
         Ok(Reply::Bool(b)) => (0, Value::Bool(b)),
         Ok(Reply::Text(s)) => (0, Value::str(&s)),
         Ok(Reply::Bytes(b)) => (0, crate::fetch::make_array_buffer(realm, b)),
+        Ok(Reply::Doubles(values)) => (
+            0,
+            crate::fetch::make_array_buffer(realm, values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        ),
         Ok(Reply::Values(values)) => (
             0,
             crate::fetch::make_array_buffer(
@@ -157,6 +162,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let premultiplied = realm.to_boolean(&arg(args, 4));
     let version = number(realm, args, 5)? as u32;
     let depth = realm.to_boolean(&arg(args, 6));
+    let stencil = realm.to_boolean(&arg(args, 7));
     let result = match version {
         1 => Context::new(w, h),
         2 => Context::new_webgl2(w, h),
@@ -166,6 +172,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     .and_then(|mut ctx| {
         ctx.set_alpha_channel(alpha);
         ctx.set_depth_channel(depth);
+        ctx.set_stencil_channel(stencil);
         canvas2d::store(|store| {
             if !store.surfaces.contains_key(&id) || store.webgl.contexts.contains_key(&id) {
                 return Err(INVALID_OPERATION);
@@ -246,6 +253,7 @@ enum Command {
     DeleteShader(u32),
     CreateProgram,
     AttachShader(u32, u32),
+    DetachShader(u32, u32),
     LinkProgram(u32),
     ValidateProgram(u32),
     ProgramValidationStatus(u32),
@@ -259,6 +267,8 @@ enum Command {
     UniformLocation(u32, String),
     Uniform(i32, u32, Vec<f32>),
     Matrix(i32, u32, bool, Vec<f32>),
+    UniformV(i32, u32, u32, Vec<f64>),
+    MatrixV(i32, u8, u8, bool, Vec<f32>),
     CreateVertexArray,
     BindVertexArray(u32),
     DeleteVertexArray(u32),
@@ -293,9 +303,14 @@ enum Command {
     DrawArrays(u32, u32, u32),
     DrawElements(u32, u32, u32, usize),
     ReadPixels(i32, i32, u32, u32),
+    ReadPixelsWide(i32, i32, u32, u32),
+    ReadKind,
     BlitFramebuffer([i32; 4], [i32; 4], u32, u32),
     ReadBuffer(u32),
-    DrawBuffers(u32, u32),
+    DrawBuffers(u32, [u32; 4]),
+    DrawBufferAt(u32),
+    FramebufferTextureLayer(u32, u32, u32, i32, i32),
+    RenderbufferMultisample(u32, u32, u32, u32, u32),
     BufferSelection(bool),
     Width,
     Height,
@@ -326,6 +341,60 @@ enum Command {
     GetTexParameter(u32, u32),
     TexImage(u32, i32, u32, u32, u32, i32, u32, u32, Option<Vec<u8>>),
     TexSubImage(u32, i32, i32, i32, u32, u32, u32, u32, Vec<u8>),
+    /// target, level, internal, w, h, d, border, format, type, data, unpack
+    TexImageX(u32, i32, u32, i32, i32, i32, i32, u32, u32, Option<Vec<u8>>, rabbithole_webgl::Unpack),
+    /// target, level, x, y, z, w, h, d, format, type, data, unpack
+    TexSubImageX(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, Vec<u8>, rabbithole_webgl::Unpack),
+    /// target, level, internal, format, type, w, h, d, rgba, flip, premultiply
+    TexImageDom(u32, i32, u32, u32, u32, u32, u32, u32, Vec<u8>, bool, bool),
+    /// target, level, x, y, z, w, h, format, type, rgba, flip, premultiply
+    TexSubImageDom(u32, i32, i32, i32, i32, u32, u32, u32, u32, u32, Vec<u8>, bool, bool),
+    TexStorage(u32, i32, u32, i32, i32, i32),
+    CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
+    CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
+    GenerateMipmap(u32),
+    EnableCull(bool),
+    CullFace(u32),
+    EnablePolygonOffset(bool),
+    PolygonOffset(f64, f64),
+    DepthRange(f64, f64),
+    EnableStencil(bool),
+    StencilState([u32; 14]),
+    ClearStencil(i32),
+    FeedbackVaryings(u32, String, u32),
+    FeedbackVarying(u32, u32),
+    FeedbackVaryingCount(u32),
+    CreateFeedback,
+    DeleteFeedback(u32),
+    BindFeedback(u32),
+    BeginFeedback(u32),
+    EndFeedback,
+    PauseFeedback(bool),
+    FeedbackPrimitives,
+    RasterizerDiscard(bool),
+    BindBufferRange(u32, u32, u32, f64, f64),
+    IndexedParameter(u32, u32),
+    UniformBlockCount(u32),
+    UniformBlockIndex(u32, String),
+    UniformBlockName(u32, u32),
+    UniformBlockParameter(u32, u32, u32),
+    UniformBlockBinding(u32, u32, u32),
+    UniformIndices(u32, String),
+    ActiveUniformsParameter(u32, Vec<f64>, u32),
+    SamplesPassed,
+    CreateSampler,
+    DeleteSampler(u32),
+    BindSampler(u32, u32),
+    SamplerParameter(u32, u32, f64),
+    GetSamplerParameter(u32, u32),
+    EnableExtension(String),
+    AttribIPointer(u32, u32, u32, u32, usize),
+    AttribI(u32, [u32; 4], bool),
+    FragDataLocation(u32, String),
+    ClearBuffer(u32, i32, f64, [f64; 4], u8),
+    CopyBufferSubData(u32, u32, f64, f64, f64),
+    GetBufferSubData(u32, f64, f64),
+    TexParameterF(u32, u32, f64),
 }
 
 impl Command {
@@ -363,6 +432,7 @@ impl Command {
             "deleteShader" => Self::DeleteShader(u!(2)),
             "createProgram" => Self::CreateProgram,
             "attachShader" => Self::AttachShader(u!(2), u!(3)),
+            "detachShader" => Self::DetachShader(u!(2), u!(3)),
             "linkProgram" => Self::LinkProgram(u!(2)),
             "validateProgram" => Self::ValidateProgram(u!(2)),
             "programValidationStatus" => Self::ProgramValidationStatus(u!(2)),
@@ -375,6 +445,13 @@ impl Command {
             "bindAttrib" => Self::BindAttrib(u!(2), u!(3), arg_str(realm, args, 4)?),
             "uniformLocation" => Self::UniformLocation(u!(2), arg_str(realm, args, 3)?),
             "uniform" => Self::Uniform(n!(2) as i32, u!(3), floats(realm, 4)?),
+            "uniformv" => Self::UniformV(
+                n!(2) as i32,
+                u!(3),
+                u!(4),
+                byte_source(realm, &arg(args, 5))?.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect(),
+            ),
+            "matrixv" => Self::MatrixV(n!(2) as i32, u!(3) as u8, u!(4) as u8, b!(5), floats(realm, 6)?),
             "matrix2" => Self::Matrix(n!(2) as i32, 2, b!(3), floats(realm, 4)?),
             "matrix3" => Self::Matrix(n!(2) as i32, 3, b!(3), floats(realm, 4)?),
             "matrix4" => Self::Matrix(n!(2) as i32, 4, b!(3), floats(realm, 4)?),
@@ -394,6 +471,8 @@ impl Command {
                 Self::AttribPointer(u!(2), u!(3), u!(4), b!(5), u!(6), n!(7) as usize)
             }
             "enableAttrib" => Self::EnableAttrib(u!(2), b!(3)),
+            "attribIPointer" => Self::AttribIPointer(u!(2), u!(3), u!(4), u!(5), n!(6) as usize),
+            "attribI" => Self::AttribI(u!(2), [n!(3) as i64 as u32, n!(4) as i64 as u32, n!(5) as i64 as u32, n!(6) as i64 as u32], b!(7)),
             "attrib" => Self::Attrib(
                 u!(2),
                 [n!(3) as f32, n!(4) as f32, n!(5) as f32, n!(6) as f32],
@@ -425,11 +504,16 @@ impl Command {
             "drawArrays" => Self::DrawArrays(u!(2), u!(3), u!(4)),
             "drawElements" => Self::DrawElements(u!(2), u!(3), u!(4), n!(5) as usize),
             "readPixels" => Self::ReadPixels(n!(2) as i32, n!(3) as i32, u!(4), u!(5)),
+            "readPixelsWide" => Self::ReadPixelsWide(n!(2) as i32, n!(3) as i32, u!(4), u!(5)),
+            "readKind" => Self::ReadKind,
             "blitFramebuffer" => Self::BlitFramebuffer(
                 [n!(2) as i32, n!(3) as i32, n!(4) as i32, n!(5) as i32],
                 [n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32], u!(10), u!(11)),
             "readBuffer" => Self::ReadBuffer(u!(2)),
-            "drawBuffers" => Self::DrawBuffers(u!(2), u!(3)),
+            "drawBuffers" => Self::DrawBuffers(u!(2), [u!(3), u!(4), u!(5), u!(6)]),
+            "drawBufferAt" => Self::DrawBufferAt(u!(2)),
+            "framebufferTextureLayer" => Self::FramebufferTextureLayer(u!(2), u!(3), u!(4), n!(5) as i32, n!(6) as i32),
+            "renderbufferMultisample" => Self::RenderbufferMultisample(u!(2), u!(3), u!(4), u!(5), u!(6)),
             "bufferSelection" => Self::BufferSelection(b!(2)),
             "width" => Self::Width,
             "height" => Self::Height,
@@ -465,6 +549,61 @@ impl Command {
             "bindTexture" => Self::BindTexture(u!(2), u!(3)),
             "deleteTexture" => Self::DeleteTexture(u!(2)),
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
+            "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
+            "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "enableCull" => Self::EnableCull(b!(2)),
+            "cullFace" => Self::CullFace(u!(2)),
+            "enablePolygonOffset" => Self::EnablePolygonOffset(b!(2)),
+            "polygonOffset" => Self::PolygonOffset(n!(2), n!(3)),
+            "depthRange" => Self::DepthRange(n!(2), n!(3)),
+            "enableStencil" => Self::EnableStencil(b!(2)),
+            "stencilState" => Self::StencilState([u!(2), n!(3) as i32 as u32, u!(4), u!(5), u!(6), u!(7), u!(8), u!(9), n!(10) as i32 as u32, u!(11), u!(12), u!(13), u!(14), u!(15)]),
+            "clearStencil" => Self::ClearStencil(n!(2) as i32),
+            "feedbackVaryings" => Self::FeedbackVaryings(u!(2), arg_str(realm, args, 3)?, u!(4)),
+            "feedbackVarying" => Self::FeedbackVarying(u!(2), u!(3)),
+            "feedbackVaryingCount" => Self::FeedbackVaryingCount(u!(2)),
+            "createFeedback" => Self::CreateFeedback,
+            "deleteFeedback" => Self::DeleteFeedback(u!(2)),
+            "bindFeedback" => Self::BindFeedback(u!(2)),
+            "beginFeedback" => Self::BeginFeedback(u!(2)),
+            "endFeedback" => Self::EndFeedback,
+            "pauseFeedback" => Self::PauseFeedback(b!(2)),
+            "feedbackPrimitives" => Self::FeedbackPrimitives,
+            "rasterizerDiscard" => Self::RasterizerDiscard(b!(2)),
+            "bindBufferRange" => Self::BindBufferRange(u!(2), u!(3), u!(4), n!(5), n!(6)),
+            "indexedParameter" => Self::IndexedParameter(u!(2), u!(3)),
+            "uniformBlockCount" => Self::UniformBlockCount(u!(2)),
+            "uniformBlockIndex" => Self::UniformBlockIndex(u!(2), arg_str(realm, args, 3)?),
+            "uniformBlockName" => Self::UniformBlockName(u!(2), u!(3)),
+            "uniformBlockParameter" => Self::UniformBlockParameter(u!(2), u!(3), u!(4)),
+            "uniformBlockBinding" => Self::UniformBlockBinding(u!(2), u!(3), u!(4)),
+            "uniformIndices" => Self::UniformIndices(u!(2), arg_str(realm, args, 3)?),
+            "activeUniformsParameter" => Self::ActiveUniformsParameter(u!(2), byte_source(realm, &arg(args, 3))?.chunks_exact(8).map(|v| f64::from_le_bytes(v.try_into().unwrap())).collect(), u!(4)),
+            "samplesPassed" => Self::SamplesPassed,
+            "createSampler" => Self::CreateSampler,
+            "deleteSampler" => Self::DeleteSampler(u!(2)),
+            "bindSampler" => Self::BindSampler(u!(2), u!(3)),
+            "samplerParameter" => Self::SamplerParameter(u!(2), u!(3), n!(4)),
+            "getSamplerParameter" => Self::GetSamplerParameter(u!(2), u!(3)),
+            "enableExtension" => Self::EnableExtension(arg_str(realm, args, 2)?),
+            "fragDataLocation" => Self::FragDataLocation(u!(2), arg_str(realm, args, 3)?),
+            "clearBuffer" => Self::ClearBuffer(u!(2), n!(3) as i32, n!(4), [n!(5), n!(6), n!(7), n!(8)], n!(9) as u8),
+            "copyBufferSubData" => Self::CopyBufferSubData(u!(2), u!(3), n!(4), n!(5), n!(6)),
+            "getBufferSubData" => Self::GetBufferSubData(u!(2), n!(3), n!(4)),
+            "texStorage" => Self::TexStorage(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32),
+            "copyTexImage" => Self::CopyTexImage(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32),
+            "copyTexSubImage" => Self::CopyTexSubImage(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32, n!(10) as i32),
+            "texImageX" => {
+                let unpack = unpack_args(realm, args, 12)?;
+                Self::TexImageX(u!(2), n!(3) as i32, u!(4), n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, u!(9), u!(10),
+                    if arg(args, 11).is_nullish() { None } else { Some(byte_source(realm, &arg(args, 11))?) }, unpack)
+            }
+            "texSubImageX" | "texSubImage3" => {
+                let unpack = unpack_args(realm, args, 13)?;
+                Self::TexSubImageX(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32, u!(10), u!(11), byte_source(realm, &arg(args, 12))?, unpack)
+            }
+            "texImageDom" => Self::TexImageDom(u!(2), n!(3) as i32, u!(4), u!(5), u!(6), u!(7), u!(8), u!(9), byte_source(realm, &arg(args, 10))?, b!(11), b!(12)),
+            "texSubImageDom" => Self::TexSubImageDom(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, u!(7), u!(8), u!(9), u!(10), u!(11), byte_source(realm, &arg(args, 12))?, b!(13), b!(14)),
             "getTexParameter" => Self::GetTexParameter(u!(2), u!(3)),
             "texImage" => Self::TexImage(
                 u!(2),
@@ -530,6 +669,10 @@ impl Command {
                     Reply::Void
                 }
                 Self::CreateProgram => Reply::Number(ctx.create_program() as f64),
+                Self::DetachShader(p, s) => {
+                    ctx.detach_shader(p, s)?;
+                    Reply::Void
+                }
                 Self::AttachShader(p, s) => {
                     ctx.attach_shader(p, s)?;
                     Reply::Void
@@ -566,6 +709,14 @@ impl Command {
                 }
                 Self::Uniform(location, components, values) => {
                     ctx.uniform_f32_components(location, components, &values)?;
+                    Reply::Void
+                }
+                Self::UniformV(location, components, kind, values) => {
+                    ctx.uniform_values(location, components, kind, &values)?;
+                    Reply::Void
+                }
+                Self::MatrixV(location, cols, rows, transpose, values) => {
+                    ctx.uniform_matrix(location, cols, rows, transpose, &values)?;
                     Reply::Void
                 }
                 Self::Matrix(location, dimension, transpose, values) => {
@@ -610,6 +761,14 @@ impl Command {
                 }
                 Self::AttribPointer(index, size, ty, normalize, stride, offset) => {
                     ctx.vertex_attrib_pointer(index, size, ty, normalize, stride, offset)?;
+                    Reply::Void
+                }
+                Self::AttribIPointer(index, size, ty, stride, offset) => {
+                    ctx.vertex_attrib_i_pointer(index, size, ty, stride, offset)?;
+                    Reply::Void
+                }
+                Self::AttribI(index, value, signed) => {
+                    ctx.vertex_attrib_int(index, value, signed)?;
                     Reply::Void
                 }
                 Self::EnableAttrib(index, enabled) => {
@@ -700,6 +859,8 @@ impl Command {
                     ctx.draw_elements(mode, count, ty, offset)?;
                     Reply::Void
                 }
+                Self::ReadPixelsWide(x, y, w, h) => Reply::Bytes(ctx.read_pixels_wide(x, y, w, h)?),
+                Self::ReadKind => Reply::Number(ctx.read_buffer_kind_code() as f64),
                 Self::ReadPixels(x, y, w, h) => {
                     let mut bytes = ctx.read_pixels(x, y, w, h)?;
                     if !record.alpha && ctx.reads_default_framebuffer() {
@@ -722,12 +883,20 @@ impl Command {
                     ctx.read_buffer_select(selection)?;
                     Reply::Void
                 }
-                Self::DrawBuffers(count, selection) => {
-                    match count {
-                        0 => ctx.draw_buffers(&[])?,
-                        1 => ctx.draw_buffers(&[selection])?,
-                        _ => return Err(rabbithole_webgl::Error::InvalidValue),
+                Self::DrawBuffers(count, list) => {
+                    if count > 4 {
+                        return Err(rabbithole_webgl::Error::InvalidValue);
                     }
+                    ctx.draw_buffers(&list[..count as usize])?;
+                    Reply::Void
+                }
+                Self::DrawBufferAt(i) => Reply::Number(ctx.draw_buffer_selection_at(i as usize)? as f64),
+                Self::FramebufferTextureLayer(target, attachment, texture, level, layer) => {
+                    ctx.framebuffer_texture_layer(target, attachment, texture, level, layer)?;
+                    Reply::Void
+                }
+                Self::RenderbufferMultisample(target, samples, format, w, h) => {
+                    ctx.renderbuffer_storage_multisample(target, samples, format, w, h)?;
                     Reply::Void
                 }
                 Self::BufferSelection(read) => Reply::Number(if read {
@@ -780,10 +949,9 @@ impl Command {
                 Self::ActiveAttribs(p) => Reply::Infos(ctx.active_attributes(p)?),
                 Self::ActiveUniforms(p) => Reply::Infos(ctx.active_uniforms(p)?),
                 Self::GetUniform(p, location) => {
-                    let values = ctx.get_uniform(p, location)?;
-                    if ctx.get_uniform_kind(p, location)? == rabbithole_webgl::gl::BOOL {
-                        Reply::Bool(values[0] != 0.)
-                    } else { Reply::Values(values) }
+                    let mut values = ctx.get_uniform_numbers(p, location)?;
+                    values.insert(0, ctx.get_uniform_kind(p, location)? as f64);
+                    Reply::Doubles(values)
                 }
                 Self::UniformI(location, values) => {
                     ctx.uniform_i32(location, &values)?;
@@ -802,12 +970,166 @@ impl Command {
                     ctx.delete_texture(id)?;
                     Reply::Void
                 }
+                Self::TexParameterF(target, name, value) => {
+                    ctx.tex_parameter(target, name, value as f32, value as i32)?;
+                    Reply::Void
+                }
+                Self::FragDataLocation(p, name) => Reply::Number(ctx.frag_data_location(p, &name)? as f64),
+                Self::ClearBuffer(buffer, drawbuffer, depth, values, kind) => {
+                    ctx.clear_buffer(buffer, drawbuffer, &values, depth as f32, kind)?;
+                    Reply::Void
+                }
+                Self::CopyBufferSubData(read, write, from, to, size) => {
+                    ctx.copy_buffer_sub_data(read, write, from as i64, to as i64, size as i64)?;
+                    Reply::Void
+                }
+                Self::GetBufferSubData(target, offset, len) => Reply::Bytes(ctx.get_buffer_sub_data(target, offset as i64, len as usize)?),
+                Self::EnableExtension(name) => {
+                    ctx.enable_extension(&name);
+                    Reply::Void
+                }
+                Self::CreateSampler => Reply::Number(ctx.create_sampler() as f64),
+                Self::DeleteSampler(id) => {
+                    ctx.delete_sampler(id);
+                    Reply::Void
+                }
+                Self::BindSampler(unit, id) => {
+                    ctx.bind_sampler(unit, id)?;
+                    Reply::Void
+                }
+                Self::SamplerParameter(id, pname, value) => {
+                    ctx.sampler_parameter(id, pname, value as f32, value as i32)?;
+                    Reply::Void
+                }
+                Self::GetSamplerParameter(id, pname) => Reply::Number(ctx.sampler_parameter_value(id, pname)?),
+                Self::SamplesPassed => Reply::Number(ctx.samples_passed() as f64),
+                Self::BindBufferRange(target, index, id, offset, size) => {
+                    ctx.bind_buffer_range(target, index, id, offset as i64, size as i64)?;
+                    Reply::Void
+                }
+                Self::IndexedParameter(pname, index) => Reply::Number(ctx.indexed_parameter(pname, index)?),
+                Self::UniformBlockCount(p) => Reply::Number(ctx.active_uniform_block_count(p)? as f64),
+                Self::UniformBlockIndex(p, name) => Reply::Number(ctx.uniform_block_index(p, &name)? as f64),
+                Self::UniformBlockName(p, index) => Reply::Text(ctx.active_uniform_block_name(p, index)?),
+                Self::UniformBlockParameter(p, index, pname) => Reply::Doubles(ctx.active_uniform_block_parameter(p, index, pname)?),
+                Self::UniformBlockBinding(p, index, binding) => {
+                    ctx.uniform_block_binding(p, index, binding)?;
+                    Reply::Void
+                }
+                Self::UniformIndices(p, names) => {
+                    let names: Vec<String> = names.split('\u{0}').map(str::to_string).collect();
+                    Reply::Doubles(ctx.uniform_indices(p, &names)?.into_iter().map(|i| i as f64).collect())
+                }
+                Self::ActiveUniformsParameter(p, indices, pname) => {
+                    let indices: Vec<u32> = indices.into_iter().map(|i| i as u32).collect();
+                    Reply::Doubles(ctx.active_uniforms_parameter(p, &indices, pname)?)
+                }
+                Self::FeedbackVaryings(p, names, mode) => {
+                    let names: Vec<String> = if names.is_empty() { Vec::new() } else { names.split('\u{0}').map(str::to_string).collect() };
+                    ctx.transform_feedback_varyings(p, names, mode)?;
+                    Reply::Void
+                }
+                Self::FeedbackVarying(p, index) => Reply::Infos(vec![ctx.transform_feedback_varying(p, index)?]),
+                Self::FeedbackVaryingCount(p) => {
+                    let (n, mode) = ctx.transform_feedback_varying_count(p)?;
+                    Reply::Doubles(vec![n as f64, mode as f64])
+                }
+                Self::CreateFeedback => Reply::Number(ctx.create_transform_feedback() as f64),
+                Self::DeleteFeedback(id) => {
+                    ctx.delete_transform_feedback(id)?;
+                    Reply::Void
+                }
+                Self::BindFeedback(id) => {
+                    ctx.bind_transform_feedback(id)?;
+                    Reply::Void
+                }
+                Self::BeginFeedback(mode) => {
+                    ctx.begin_transform_feedback(mode)?;
+                    Reply::Void
+                }
+                Self::EndFeedback => {
+                    ctx.end_transform_feedback()?;
+                    Reply::Void
+                }
+                Self::PauseFeedback(pause) => {
+                    ctx.pause_transform_feedback(pause)?;
+                    Reply::Void
+                }
+                Self::FeedbackPrimitives => Reply::Number(ctx.feedback_primitives() as f64),
+                Self::RasterizerDiscard(on) => {
+                    ctx.enable_rasterizer_discard(on);
+                    Reply::Void
+                }
+                Self::EnableCull(on) => {
+                    ctx.enable_cull_face(on);
+                    Reply::Void
+                }
+                Self::CullFace(mode) => {
+                    ctx.cull_face(mode)?;
+                    Reply::Void
+                }
+                Self::EnablePolygonOffset(on) => {
+                    ctx.enable_polygon_offset(on);
+                    Reply::Void
+                }
+                Self::PolygonOffset(f, u) => {
+                    ctx.polygon_offset_values(f as f32, u as f32);
+                    Reply::Void
+                }
+                Self::DepthRange(n, f) => {
+                    ctx.depth_range(n as f32, f as f32)?;
+                    Reply::Void
+                }
+                Self::EnableStencil(on) => {
+                    ctx.enable_stencil(on);
+                    Reply::Void
+                }
+                Self::StencilState(v) => {
+                    ctx.stencil_state([[v[0], v[1], v[2], v[3], v[4], v[5], v[6]], [v[7], v[8], v[9], v[10], v[11], v[12], v[13]]]);
+                    Reply::Void
+                }
+                Self::ClearStencil(v) => {
+                    ctx.clear_stencil_value(v);
+                    Reply::Void
+                }
+                Self::GenerateMipmap(target) => {
+                    ctx.generate_mipmap(target)?;
+                    Reply::Void
+                }
+                Self::TexStorage(target, levels, internal, w, h, d) => {
+                    ctx.tex_storage(target, levels, internal, w, h, d)?;
+                    Reply::Void
+                }
+                Self::CopyTexImage(target, level, internal, x, y, w, h, border) => {
+                    ctx.copy_tex_image_2d(target, level, internal, x, y, w, h, border)?;
+                    Reply::Void
+                }
+                Self::CopyTexSubImage(target, level, xo, yo, zo, x, y, w, h) => {
+                    ctx.copy_tex_sub_image(target, level, xo, yo, zo, x, y, w, h)?;
+                    Reply::Void
+                }
+                Self::TexImageX(target, level, internal, w, h, d, border, format, ty, data, unpack) => {
+                    ctx.tex_image(target, level, internal, w, h, d, border, format, ty, data.as_deref(), &unpack)?;
+                    Reply::Void
+                }
+                Self::TexSubImageX(target, level, x, y, z, w, h, d, format, ty, data, unpack) => {
+                    ctx.tex_sub_image(target, level, x, y, z, w, h, d, format, ty, &data, &unpack)?;
+                    Reply::Void
+                }
+                Self::TexImageDom(target, level, internal, format, ty, w, h, d, rgba, flip, premultiply) => {
+                    ctx.tex_image_rgba8(target, level, internal, format, ty, w, h, d, &rgba, flip, premultiply)?;
+                    Reply::Void
+                }
+                Self::TexSubImageDom(target, level, x, y, z, w, h, d, format, ty, rgba, flip, premultiply) => {
+                    ctx.tex_sub_image_rgba8(target, level, x, y, z, w, h, d, format, ty, &rgba, flip, premultiply)?;
+                    Reply::Void
+                }
                 Self::TexParameter(target, name, value) => {
                     ctx.tex_parameter_i(target, name, value)?;
                     Reply::Void
                 }
                 Self::GetTexParameter(target, name) => {
-                    Reply::Number(ctx.texture_parameter(target, name)? as f64)
+                    Reply::Number(ctx.texture_parameter_value(target, name)?)
                 }
                 Self::TexImage(target, level, internal, w, h, border, format, ty, data) => {
                     ctx.tex_image_2d(
@@ -867,4 +1189,20 @@ pub(crate) fn install(realm: &mut Realm, target: ObjectId) {
     realm.define_method(target, "webglCall", 2, command);
     realm.define_method(target, "webglLose", 1, lose);
     realm.define_method(target, "webglDiscard", 1, discard);
+}
+
+/// Pixel-store arguments: alignment, row length, image height, skip pixels,
+/// skip rows, skip images, flip-y, premultiply alpha.
+fn unpack_args(realm: &mut Realm, args: &[Value], at: usize) -> JsResult<rabbithole_webgl::Unpack> {
+    let n = |realm: &mut Realm, i: usize| -> JsResult<f64> { realm.to_number(arg(args, at + i)) };
+    Ok(rabbithole_webgl::Unpack {
+        alignment: n(realm, 0)? as u32,
+        row_length: n(realm, 1)? as u32,
+        image_height: n(realm, 2)? as u32,
+        skip_pixels: n(realm, 3)? as u32,
+        skip_rows: n(realm, 4)? as u32,
+        skip_images: n(realm, 5)? as u32,
+        flip_y: realm.to_boolean(&arg(args, at + 6)),
+        premultiply: realm.to_boolean(&arg(args, at + 7)),
+    })
 }

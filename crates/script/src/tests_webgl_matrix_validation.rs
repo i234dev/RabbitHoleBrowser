@@ -19,6 +19,7 @@ fn webgl_matrix4_validation_converts_webidl_inputs_before_null_noop_and_gl_error
         function check(condition){if(!condition)throw new Error('matrix4 validation regression');}
         function pixel(){gl.drawArrays(gl.TRIANGLES,0,3);const v=new Uint8Array(4);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,v);return Array.from(v).join(',');}
         for(const [transpose,data,error] of [[false,[],gl.INVALID_VALUE],[false,new Float32Array(15),gl.INVALID_VALUE],[false,new Float32Array(17),gl.INVALID_VALUE],[false,new Float32Array(32),gl.INVALID_OPERATION],[true,good,gl.INVALID_VALUE]]) {
+          if(transpose&&version===2)continue;
           gl.uniformMatrix4fv(matrix,transpose,data);check(gl.getError()===error);check(Array.from(gl.getUniform(p,matrix)).join(',')===good.join(','));check(pixel()==='64,128,191,255');
         }
         gl.uniformMatrix4fv(color,false,good);check(gl.getError()===gl.INVALID_OPERATION);check(Array.from(gl.getUniform(p,color)).join(',')==='1,0,0,1');

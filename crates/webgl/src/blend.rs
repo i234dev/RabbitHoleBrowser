@@ -104,11 +104,12 @@ impl Context {
         self.blend_equation_separate(equation, equation)
     }
     pub fn blend_equation_separate(&mut self, rgb: u32, alpha: u32) -> Result<()> {
+        let minmax = self.context_version == 2 || self.has_ext("EXT_blend_minmax");
         if ![rgb, alpha].iter().all(|e| {
             matches!(
                 *e,
                 gl::FUNC_ADD | gl::FUNC_SUBTRACT | gl::FUNC_REVERSE_SUBTRACT
-            )
+            ) || (minmax && matches!(*e, 0x8007 | 0x8008))
         }) {
             return Err(Error::InvalidEnum);
         }
@@ -118,9 +119,17 @@ impl Context {
 }
 impl BlendState {
     pub(crate) fn apply(&self, source: [f32; 4], destination: [f32; 4]) -> [f32; 4] {
+        self.apply_to(source, destination, true)
+    }
+    /// Blending into floating-point color buffers does not clamp (ES 3.0 §4.1.7).
+    pub(crate) fn apply_unclamped(&self, source: [f32; 4], destination: [f32; 4]) -> [f32; 4] {
+        self.apply_to(source, destination, false)
+    }
+    fn apply_to(&self, source: [f32; 4], destination: [f32; 4], clamped: bool) -> [f32; 4] {
         if !self.enabled {
             return source;
         }
+        let clamp = |v: f32| if clamped { clamp(v) } else { v };
         std::array::from_fn(|channel| {
             let slot = if channel == 3 { 2 } else { 0 };
             let src =
@@ -130,6 +139,9 @@ impl BlendState {
             clamp(match self.equations[usize::from(channel == 3)] {
                 gl::FUNC_SUBTRACT => src - dst,
                 gl::FUNC_REVERSE_SUBTRACT => dst - src,
+                // MIN and MAX ignore the blend factors.
+                0x8007 => source[channel].min(destination[channel]),
+                0x8008 => source[channel].max(destination[channel]),
                 _ => src + dst,
             })
         })

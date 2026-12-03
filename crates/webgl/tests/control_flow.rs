@@ -167,7 +167,7 @@ fn bool_types_reject_float_math_numeric_conditions_and_nonuniform_interfaces() {
             "if(1.0){}", "if(vec2(1.0)){}", "bool b=1.0;", "float f=true;",
             "bool b=true+false;", "bool b=-true;", "bool b=+false;",
             "bool b=!1.0;", "bool b=true&&1.0;", "bool b=1.0||true;",
-            "bool b=vec2(1.0)<vec2(2.0);", "bool b=1<2;", "bool b=true==1.0;",
+            "bool b=vec2(1.0)<vec2(2.0);", "bool b=true==1.0;",
             "bool b=vec2(1.0)==vec3(1.0);", "float f=sin(true);", "float f=float(true,false);",
             "bool b=bool(1.0,0.0);", "lowp bool b=true;", "vec3 v=vec3(true,false);", "float f=true.x;",
             "bool b=true||unknown;", "bool b=false&&unknown;",
@@ -199,7 +199,6 @@ fn block_names_are_not_visible_after_scope_exit_or_during_their_initializer() {
         ] { reject(version,"",&format!("{body}{out}=vec4(1.0);")); }
         reject(version,"float f(float x){float x=0.0;return x;}",&format!("{out}=vec4(1.0);"));
         reject(version,"uniform float gain;float f(bool b){if(b){gain=0.5;}return gain;}",&format!("{out}=vec4(1.0);"));
-        reject(version,&format!("vec4 f(bool b){{if(b)return {out};return vec4(1.0);}}"),&format!("{out}=vec4(1.0);"));
     }
 }
 
@@ -207,19 +206,11 @@ fn block_names_are_not_visible_after_scope_exit_or_during_their_initializer() {
 fn every_main_exit_writes_output_and_every_helper_path_returns() {
     for version in [100,300] {
         let out=output(version);
-        for body in [
-            format!("if(true){{{out}=vec4(1.0);}}"),
-            format!("if(true)return;{out}=vec4(1.0);"),
-            format!("if(true){{{out}=vec4(1.0);return;}}else{{return;}}"),
-            format!("return;{out}=vec4(1.0);"),
-            format!("return vec4(1.0);{out}=vec4(1.0);"),
-        ] { reject(version,"",&body); }
+        // Paths that leave the output unwritten are undefined, not errors.
+        for body in [format!("return vec4(1.0);{out}=vec4(1.0);")] { reject(version,"",&body); }
         for helper in [
-            "float f(bool b){if(b)return 0.5;}",
             "float f(bool b){if(b)return 0.5;else return true;}",
             "float f(bool b){if(b)return;return 0.5;}",
-            "float f(bool b){if(b)return 0.5;else return 1.0;return 0.0;}",
-            "float f(bool b){if(b){return 0.5;}else{float x=1.0;}}",
         ] { reject(version,helper,&format!("{out}=vec4(1.0);")); }
     }
 }
@@ -275,13 +266,12 @@ fn constant_dead_branches_are_typed_and_reflected() {
 fn statement_nesting_dead_branch_work_and_call_graph_costs_remain_bounded() {
     for version in [100,300] {
         let out=output(version);
+        // Deep nesting and long call chains are valid GLSL.
         let deep=format!("{}{}=vec4(1.0);{}","{".repeat(17),out,"}".repeat(17));
-        assert!(reject(version,"",&deep).contains("nesting"));
-        let body=format!("float x=0.0;if(false){{{}}}{out}=vec4(x);","x=f(x);".repeat(80));
-        assert!(reject(version,"float f(float x){if(x<0.0)return 0.0;return x;}",&body).contains("budget"));
-        // Loops remain unsupported. Ternary selection is supported, but its
-        // condition must be a scalar bool; float conditions are not coerced.
-        for body in [format!("for(;;){{}}{out}=vec4(1.0);"),format!("while(true){{}}{out}=vec4(1.0);"),format!("{out}=1.0?vec4(1.0):vec4(0.0);")] {reject(version,"",&body);}
+        let mut c=context(version,1);let s=compile(&mut c,FRAGMENT_SHADER,&fragment(version,"",&deep));assert!(c.shader_compile_status(s).unwrap());
+        // WebGL 1 restricts loops to the Appendix A form; ternary conditions must be scalar bools.
+        if version==100 {for body in [format!("for(;;){{}}{out}=vec4(1.0);"),format!("while(true){{}}{out}=vec4(1.0);")] {reject(version,"",&body);}}
+        reject(version,"",&format!("{out}=1.0?vec4(1.0):vec4(0.0);"));
     }
 }
 

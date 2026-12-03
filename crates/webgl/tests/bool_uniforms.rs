@@ -144,7 +144,7 @@ fn bool_and_sampler_integer_setters_keep_distinct_types_and_ranges() {
         let gain=c.get_uniform_location(p,"gain").unwrap().unwrap();
         c.uniform_i32(flag,&[i32::MAX]).unwrap();
         c.uniform_i32(image,&[0]).unwrap();
-        assert_eq!(c.uniform_i32(image,&[8]),Err(Error::InvalidValue));
+        assert_eq!(c.uniform_i32(image,&[16]),Err(Error::InvalidValue));
         assert_eq!(c.uniform_i32(image,&[-1]),Err(Error::InvalidValue));
         assert_eq!(c.uniform_f32(image,&[1.]),Err(Error::InvalidOperation));
         c.uniform_f32(gain,&[0.5]).unwrap();
