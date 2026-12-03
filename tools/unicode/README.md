@@ -1,8 +1,10 @@
 # Unicode tables
 
-The JavaScript engine implements normalization itself over UTF-16. Its generated
-normalization data uses Unicode 17.0.0, matching the existing RegExp tables;
-it does not depend on the host Python Unicode database or a runtime library.
+Unicode normalization is implemented in the `rabbithole-unicode` crate over
+code points and shared by the JavaScript engine (which adapts it to UTF-16) and
+the URL host parser. Its generated data uses Unicode 17.0.0, matching the
+existing RegExp tables; it does not depend on the host Python Unicode database
+or a runtime library.
 The Unicode data notice is in [LICENSE-UNICODE.txt](LICENSE-UNICODE.txt).
 
 `gen_normalization_tables.py` consumes `UnicodeData.txt` and
@@ -12,7 +14,7 @@ nonzero combining classes and non-excluded composition pairs. Hangul is handled
 algorithmically. Regenerate with:
 
 ```sh
-python3 tools/unicode/gen_normalization_tables.py /path/to/ucd-17.0.0 > crates/js/src/builtins/string/normalization_data.rs
+python3 tools/unicode/gen_normalization_tables.py /path/to/ucd-17.0.0 > crates/unicode/src/normalization_data.rs
 ```
 
 The library regressions cover Hangul, composition exclusions, equal-class
