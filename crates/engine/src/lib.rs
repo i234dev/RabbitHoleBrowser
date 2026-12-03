@@ -2404,7 +2404,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         loader, page_url: url, inherited_origin: frame_origin.as_deref(), document: url,
         base: base_url, referrer_policy: *referrer_policy, cache: svg_filters,
     };
-    let (filtered, pending) = (&mut incr.filtered_svgs, &mut incr.pending_svgs);
+    let (rendered, trees, pending) = (&mut incr.inline_svgs, &mut incr.svg_trees, &mut incr.pending_svgs);
     let mut roots = Vec::new();
     let candidates: Vec<NodeId> = match only {
         None => doc.shadow_including_descendants(Document::ROOT),
@@ -2423,32 +2423,8 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         if images.contains_key(&n) {
             continue;
         }
-        let style_of = |node: NodeId, prop: &str| -> Option<String> {
-            let s = styles.get(node)?;
-            match prop {
-                "color" => Some(css_color(s.color)),
-                "opacity" if s.opacity < 1.0 => Some(format!("{}", s.opacity)),
-                "display" if s.display.is_none() => Some("none".into()),
-                "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
-                "transform" => svg_transform_text(s, doc.attr(node, "transform")),
-                "transform-origin" => s.transform3d.as_ref().filter(|t| t.origin_specified).map(|_| format!("{} {}", svg_length_text(&s.transform_origin.0), svg_length_text(&s.transform_origin.1))),
-                "transform-box" => s.transform3d.as_ref().map(|t| t.transform_box).filter(|b| *b != rabbithole_style::TransformBox::ViewBox).map(|b| {
-                    match b {
-                        rabbithole_style::TransformBox::ContentBox => "content-box",
-                        rabbithole_style::TransformBox::BorderBox => "border-box",
-                        rabbithole_style::TransformBox::FillBox => "fill-box",
-                        rabbithole_style::TransformBox::StrokeBox => "stroke-box",
-                        rabbithole_style::TransformBox::ViewBox => "view-box",
-                    }
-                    .to_string()
-                }),
-                _ => s.svg_props.iter().find(|(n, _)| n == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
-            }
-        };
-        let Some(tree) = rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, None, Some(&filters)) else { continue };
-        if tree.has_filters() {
-            filtered.insert(n);
-        }
+        let Some(tree) = build_inline_svg(doc, styles, n, None, Some(&filters)) else { continue };
+        rendered.insert(n);
         let st = styles.get(n).cloned();
         let css_w = st.as_ref().and_then(|s| match s.width { rabbithole_style::Length::Px(v) => Some(v), _ => None });
         let css_h = st.as_ref().and_then(|s| match s.height { rabbithole_style::Length::Px(v) => Some(v), _ => None });
@@ -2461,17 +2437,69 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         // Without a viewBox (and both width and height), the laid-out size
         // is the viewport: percentages resolve against it and user units
         // are CSS px.
-        let p = if tree.viewport_dependent() {
-            let tree = rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, Some((w, h)), Some(&filters)).unwrap_or(tree);
-            present::PendingSvg::new(n, tree, present::SvgRaster::Viewport(w, h, pw as f32 / w))
+        let (tree, kind) = if tree.viewport_dependent() {
+            let tree = build_inline_svg(doc, styles, n, Some((w, h)), Some(&filters)).unwrap_or(tree);
+            (tree, present::SvgRaster::Viewport(w, h, pw as f32 / w))
         } else {
-            present::PendingSvg::new(n, tree, present::SvgRaster::Fixed(pw, ph))
+            (tree, present::SvgRaster::Fixed(pw, ph))
         };
+        let tree = std::sync::Arc::new(tree);
+        trees.insert(n, present::InlineSvg { tree: Some(tree.clone()), kind });
+        let p = present::PendingSvg::new(n, Some(tree), kind);
         // Layout sees the raster's size now; the pixels are drawn when
         // the page is presented.
         images.insert(n, p.placeholder.clone());
         pending.push(p);
     }
+}
+
+/// The SVG renderer's tree of the inline `<svg>` root `n` (`viewport`:
+/// its laid-out size when that is its viewport), with the page's styles.
+pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, viewport: Option<(f32, f32)>, resources: Option<&dyn rabbithole_svg::FilterResources>) -> Option<rabbithole_svg::SvgTree> {
+    let style_of = |node: NodeId, prop: &str| -> Option<String> {
+        let s = styles.get(node)?;
+        match prop {
+            "color" => Some(css_color(s.color)),
+            "opacity" if s.opacity < 1.0 => Some(format!("{}", s.opacity)),
+            "display" if s.display.is_none() => Some("none".into()),
+            "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
+            "pointer-events" if s.pointer_events != rabbithole_style::PointerEvents::Auto => Some(s.pointer_events.as_str().into()),
+            // The page's font size where it differs from what the drawing
+            // inherits (the root starts from the renderer's 16px), so the
+            // renderer's own `font-size` attributes keep working.
+            "font-size" => {
+                let size = s.computed_font_size();
+                let inherited = if node == n { 16.0 } else { doc.parent(node).and_then(|p| styles.get(p)).map_or(16.0, |p| p.computed_font_size()) };
+                (size != inherited).then(|| format!("{size}px"))
+            }
+            // Geometry properties set by CSS (the attributes are not mapped;
+            // an initial value leaves the attribute).
+            "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref()?.get(prop).filter(|v| Some(*v) != rabbithole_style::SvgGeometry::default().get(prop))? {
+                rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
+                rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
+                _ => None,
+            },
+            // Likewise the page's font family list.
+            "font-family" => {
+                let inherited = if node == n { None } else { doc.parent(node).and_then(|p| styles.get(p)).map(|p| &p.font_family_list) };
+                (!s.font_family_list.is_empty() && inherited != Some(&s.font_family_list)).then(|| s.font_family_list.join(", "))
+            }
+            "transform" => svg_transform_text(s, doc.attr(node, "transform")),
+            "transform-origin" => s.transform3d.as_ref().filter(|t| t.origin_specified).map(|_| format!("{} {}", svg_length_text(&s.transform_origin.0), svg_length_text(&s.transform_origin.1))),
+            "transform-box" => s.transform3d.as_ref().map(|t| t.transform_box).filter(|b| *b != rabbithole_style::TransformBox::ViewBox).map(|b| {
+                match b {
+                    rabbithole_style::TransformBox::ContentBox => "content-box",
+                    rabbithole_style::TransformBox::BorderBox => "border-box",
+                    rabbithole_style::TransformBox::FillBox => "fill-box",
+                    rabbithole_style::TransformBox::StrokeBox => "stroke-box",
+                    rabbithole_style::TransformBox::ViewBox => "view-box",
+                }
+                .to_string()
+            }),
+            _ => s.svg_props.iter().find(|(n, _)| n == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
+        }
+    };
+    rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, viewport, resources)
 }
 
 /// A length for the SVG renderer's transform parser: `Npx`, `N%` or
@@ -3128,7 +3156,8 @@ impl Page {
     /// `visibility` and `pointer-events` match what is painted.
     pub fn node_at_viewport(&self, vx: f32, vy: f32) -> Option<NodeId> {
         let node = self.display_list.hits.hit_test(vx, vy, self.page_scroll)?;
-        if self.doc.is_inert(node) {
+        // (Inside an inline `<svg>`, its graphics elements are hit.)
+        if self.doc.is_inert(node) || self.incr.svg_trees.contains_key(&node) {
             return self.nodes_at_viewport(vx, vy).into_iter().next();
         }
         Some(node)
@@ -3136,7 +3165,20 @@ impl Page {
 
     /// All elements under a viewport point, topmost first.
     pub fn nodes_at_viewport(&self, vx: f32, vy: f32) -> Vec<NodeId> {
-        let mut nodes = self.display_list.hits.hit_test_all(vx, vy, self.page_scroll);
+        let trees = &self.incr.svg_trees;
+        let fonts = &self.fonts;
+        let mut svg = |root: NodeId, content: Rect, x: f32, y: f32| match trees.get(&root) {
+            Some(svg) => {
+                let as_image = matches!(svg.kind, present::SvgRaster::Viewport(..));
+                match &svg.tree {
+                    Some(tree) => tree.hit_test(fonts, content, as_image, x, y),
+                    // (Changed since it was drawn: as it will be drawn.)
+                    None => build_inline_svg(&self.doc, &self.styles, root, svg.kind.viewport(), None).map_or_else(Vec::new, |t| t.hit_test(fonts, content, as_image, x, y)),
+                }
+            }
+            None => Vec::new(),
+        };
+        let mut nodes = self.display_list.hits.hit_test_all_in(vx, vy, self.page_scroll, &mut svg);
         nodes.retain(|&node| !self.doc.is_inert(node));
         nodes
     }

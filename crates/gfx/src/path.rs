@@ -541,6 +541,10 @@ impl SvgParser<'_> {
         }
         if i < s.len() && s[i] == b'.' {
             i += 1;
+            // (A decimal point needs digits after it: "5." is an error.)
+            if !s.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
             while i < s.len() && s[i].is_ascii_digit() {
                 i += 1;
                 digits += 1;

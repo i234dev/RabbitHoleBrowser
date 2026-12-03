@@ -484,7 +484,8 @@ fn shape_command(g: &[&[Token]], ctx: &LengthContext) -> Option<ShapeCommand> {
             let mut j = of + 1;
             let mut radii = Vec::new();
             while let Some(l) = rest.get(j).and_then(|c| lp(c, ctx)) {
-                radii.push(non_negative(l)?);
+                // (Negative radii are valid; arcs use their absolute values.)
+                radii.push(l);
                 j += 1;
             }
             let (rx, ry) = match radii.as_slice() {

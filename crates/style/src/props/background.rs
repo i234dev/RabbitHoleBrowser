@@ -754,7 +754,80 @@ fn set_each<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(&mut B
 /// `mask-*` properties: the same grammar as the `background-*` ones, applied
 /// to the mask layers (origin defaults to the border box). Mode and
 /// compositing keywords are accepted and ignored.
+/// `mask-border` and its longhands.
+fn apply_mask_border(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) {
+    let current = style.color;
+    let mut mb = style.mask_border.as_deref().cloned().unwrap_or_default();
+    match name {
+        "mask-border" => {
+            if comps.len() == 1 && values::is_ident(comps[0], "none") {
+                style.mask_border = None;
+                return;
+            }
+            // <source> || <slice> [/ <width>? [/ <outset>]?]? || <repeat> || <mode>
+            let is_mode = |c: &[Token]| values::is_ident(c, "alpha") || values::is_ident(c, "luminance");
+            let modes: Vec<&&[Token]> = comps.iter().filter(|c| is_mode(c)).collect();
+            if modes.len() > 1 {
+                return;
+            }
+            let rest: Vec<&[Token]> = comps.iter().copied().filter(|c| !is_mode(c)).collect();
+            // (The mode is one component of the `||` list: not inside a slice / width / outset group.)
+            if let Some(i) = comps.iter().position(|c| is_mode(c)) {
+                let inner = |c: Option<&&[Token]>| c.is_some_and(|c| !matches!(c, [Token::Delim('/')]) && (matches!(c, [Token::Number(_) | Token::Percentage(_) | Token::Dimension(..)]) || values::is_ident(c, "fill") || values::is_ident(c, "auto")));
+                if i > 0 && i + 1 < comps.len() && inner(comps.get(i - 1)) && inner(comps.get(i + 1)) {
+                    return;
+                }
+            }
+            let parsed = if rest.is_empty() { Some(MaskBorder::initial_image()) } else { parse_border_image(&rest, current, ctx, MaskBorder::initial_image()) };
+            let Some(image) = parsed else { return };
+            mb = MaskBorder { image, luminance: modes.first().is_some_and(|c| values::is_ident(c, "luminance")) };
+        }
+        "mask-border-source" => {
+            if comps.len() != 1 {
+                return;
+            }
+            match parse_image(comps[0], current, ctx) {
+                Some(img) => mb.image.source = img,
+                None => return,
+            }
+        }
+        "mask-border-slice" => match parse_bi_slice(comps) {
+            Some((slice, fill)) => {
+                mb.image.slice = slice;
+                mb.image.fill = fill;
+            }
+            None => return,
+        },
+        "mask-border-width" => match parse_bi_widths(comps, ctx, false) {
+            Some(w) => mb.image.width = w,
+            None => return,
+        },
+        "mask-border-outset" => match parse_bi_widths(comps, ctx, true) {
+            Some(w) => mb.image.outset = w,
+            None => return,
+        },
+        "mask-border-repeat" => match parse_bi_repeat(comps) {
+            Some(r) => mb.image.repeat = r,
+            None => return,
+        },
+        "mask-border-mode" => match comps {
+            [c] if values::is_ident(c, "alpha") => mb.luminance = false,
+            [c] if values::is_ident(c, "luminance") => mb.luminance = true,
+            _ => return,
+        },
+        _ => return,
+    }
+    style.mask_border = if mb == MaskBorder::default() { None } else { Some(Box::new(mb)) };
+}
+
 fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
+    if name.starts_with("mask-border") {
+        if matches!(name, "mask-border" | "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode") {
+            apply_mask_border(name, comps, style, ctx);
+            return true;
+        }
+        return false;
+    }
     let bg_name = match name.strip_prefix("-webkit-").unwrap_or(name) {
         "mask" => "background",
         "mask-image" => "background-image",
@@ -765,7 +838,24 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
         "mask-repeat" => "background-repeat",
         "mask-origin" => "background-origin",
         "mask-clip" => "background-clip",
-        "mask-mode" | "mask-composite" | "mask-type" | "mask-border" | "mask-box-image" | "mask-border-source" | "mask-box-image-source" => return true,
+        "mask-mode" | "mask-composite" => {
+            // A keyword per layer (repeated over the layers).
+            let table: &[&str] = if name.ends_with("composite") { &MASK_COMPOSITE } else { &MASK_MODE };
+            let vals: Option<Vec<u8>> = values::split_commas(comps).iter().map(|l| match l.as_slice() {
+                [c] => values::ident(c).and_then(|k| table.iter().position(|t| *t == k)).map(|i| i as u8),
+                _ => None,
+            }).collect();
+            let Some(vals) = vals.filter(|v| !v.is_empty()) else { return true };
+            if style.mask_layers.is_empty() {
+                style.mask_layers = vec![BackgroundLayer { origin: BoxArea::BorderBox, ..BackgroundLayer::default() }; vals.len()];
+            }
+            let composite = name.ends_with("composite");
+            for (i, l) in style.mask_layers.iter_mut().enumerate() {
+                if composite { l.mask_composite = vals[i % vals.len()] } else { l.mask_mode = vals[i % vals.len()] }
+            }
+            return true;
+        }
+        "mask-type" | "mask-box-image" | "mask-box-image-source" => return true,
         _ => return false,
     };
     const IGNORED: &[&str] = &["alpha", "luminance", "match-source", "add", "subtract", "intersect", "exclude", "source-over", "source-in", "source-out", "xor", "no-clip"];
@@ -779,6 +869,8 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
     }
     let had = style.mask_layers.len();
     if bg_name == "background" {
+        // The mask shorthand also resets mask-border.
+        style.mask_border = None;
         // The mask shorthand keeps its `none` layers: their size, position
         // and repeat apply when `mask-image` sets the image later
         // (`mask: none 50%/2rem no-repeat; mask-image: url(...)`).
@@ -787,6 +879,17 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
             match parse_layer(&layer, style.color, ctx) {
                 Some((l, None)) => out.push(l),
                 _ => return true,
+            }
+        }
+        // Each layer's composite operator and mode (not background syntax).
+        for (l, layer) in out.iter_mut().zip(values::split_commas(comps)) {
+            for c in layer {
+                let Some(k) = values::ident(c) else { continue };
+                if let Some(i) = MASK_COMPOSITE.iter().position(|t| *t == k) {
+                    l.mask_composite = i as u8;
+                } else if let Some(i) = MASK_MODE.iter().position(|t| *t == k) {
+                    l.mask_mode = i as u8;
+                }
             }
         }
         style.mask_layers = out;
@@ -897,8 +1000,8 @@ fn parse_bi_repeat(comps: &[&[Token]]) -> Option<(BorderImageRepeat, BorderImage
 }
 
 /// The `border-image` shorthand: <source> || <slice> [/ <width>? [/ <outset>]?]? || <repeat>.
-fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx) -> Option<BorderImage> {
-    let mut out = BorderImage::default();
+fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initial: BorderImage) -> Option<BorderImage> {
+    let mut out = initial;
     let (mut seen_src, mut seen_slice, mut seen_repeat) = (false, false, false);
     let is_slice_tok = |c: &[Token]| matches!(c, [Token::Number(_)] | [Token::Percentage(_)]) || values::is_ident(c, "fill");
     let is_repeat_tok = |c: &[Token]| matches!(values::ident(c).as_deref(), Some("stretch" | "repeat" | "round" | "space"));
@@ -977,7 +1080,7 @@ fn apply_border_image(name: &str, comps: &[&[Token]], style: &mut ComputedStyle,
                 style.border_image = None;
                 return;
             }
-            let Some(mut parsed) = parse_border_image(comps, current, ctx) else { return };
+            let Some(mut parsed) = parse_border_image(comps, current, ctx, BorderImage::default()) else { return };
             if name == "-webkit-border-image" {
                 // The legacy property always fills the middle and its
                 // widths, when given, are the border widths.
@@ -1270,4 +1373,36 @@ fn add(a: Length, b: Length) -> Length {
         (px, pct) if px == 0.0 => Length::Percent(pct),
         (px, pct) => Length::Calc(px, pct),
     }
+}
+
+/// Whether `comps` is a valid value of a masking longhand that the
+/// cascade keeps loosely (`None`: not one of them). CSS-wide keywords and
+/// substitution functions are the caller's.
+pub fn mask_value_valid(name: &str, comps: &[&[Token]]) -> Option<bool> {
+    let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+    let layers = || values::split_commas(comps);
+    let keywords = |k: &[&str]| layers().iter().all(|l| matches!(l.as_slice(), [c] if values::ident(c).is_some_and(|v| k.contains(&v.as_str()))));
+    const BOXES: &[&str] = &["border-box", "padding-box", "content-box", "fill-box", "stroke-box", "view-box"];
+    Some(match name {
+        "mask-composite" => keywords(&["add", "subtract", "intersect", "exclude"]),
+        "mask-mode" => keywords(&["alpha", "luminance", "match-source"]),
+        "mask-type" => matches!(comps, [c] if values::is_ident(c, "alpha") || values::is_ident(c, "luminance")),
+        "clip-rule" => matches!(comps, [c] if values::is_ident(c, "nonzero") || values::is_ident(c, "evenodd")),
+        "mask-origin" => keywords(BOXES),
+        "mask-clip" => layers().iter().all(|l| matches!(l.as_slice(), [c] if values::ident(c).is_some_and(|v| v == "no-clip" || BOXES.contains(&v.as_str())))),
+        "mask-repeat" => layers().iter().all(|l| match l.as_slice() {
+            [c] => values::ident(c).is_some_and(|v| matches!(v.as_str(), "repeat-x" | "repeat-y" | "repeat" | "space" | "round" | "no-repeat")),
+            [a, b] => [a, b].iter().all(|c| values::ident(c).is_some_and(|v| matches!(v.as_str(), "repeat" | "space" | "round" | "no-repeat"))),
+            _ => false,
+        }),
+        "mask-size" => layers().iter().all(|l| match l.as_slice() {
+            [c] if values::is_ident(c, "cover") || values::is_ident(c, "contain") => true,
+            parts @ ([_] | [_, _]) => parts.iter().all(|c| values::is_ident(c, "auto") || super::len_no_auto(c, &ctx).is_some_and(|l| !matches!(l, Length::Px(v) | Length::Percent(v) if v < 0.0))),
+            _ => false,
+        }),
+        "mask-position" => layers().iter().all(|l| l.len() != 3 && super::clip_path::parse_position(l, &ctx).is_some()),
+        "clip" => super::clip_path::parse_clip_rect(comps, &ctx).is_some(),
+        "vector-effect" => matches!(comps, [c] if values::ident(c).is_some_and(|k| matches!(k.as_str(), "none" | "non-scaling-stroke" | "non-scaling-size" | "non-rotation" | "fixed-position"))),
+        _ => return None,
+    })
 }

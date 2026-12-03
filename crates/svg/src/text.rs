@@ -13,6 +13,8 @@ pub struct Chunk {
     pub dy: f32,
     pub text: String,
     pub spec: Specified,
+    /// The `<text>` or `<tspan>` holding the characters (hit testing).
+    pub dom: Option<rabbithole_dom::NodeId>,
 }
 
 #[derive(Debug, Clone)]

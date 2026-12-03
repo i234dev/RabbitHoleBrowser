@@ -32,6 +32,49 @@ pub(crate) fn render_element(tree: &Built, fonts: &FontContext, viewport: (f32, 
     Some(crate::filter::css::from_black_white(&black, &white, w, h))
 }
 
+/// The content of the `<mask>` `id` for a CSS box of `bbox` size (user
+/// units, origin at the box), clipped to the mask region and rendered
+/// `scale` pixels per unit into a transparent buffer.
+pub(crate) fn render_mask(tree: &Built, fonts: &FontContext, id: &str, bbox: Rect, scale: f32) -> Option<crate::filter::Pixels> {
+    let &mask = tree.ids.get(id)?;
+    let Kind::Mask { units_bbox, content_bbox, x, y, width, height } = tree.nodes[mask].kind else { return None };
+    let frac = |l: Length| match l {
+        Length::Px(v) => v,
+        Length::Percent(p) => p / 100.0,
+    };
+    let (x, y, w, h) = (x.unwrap_or(Length::Percent(-10.0)), y.unwrap_or(Length::Percent(-10.0)), width.unwrap_or(Length::Percent(120.0)), height.unwrap_or(Length::Percent(120.0)));
+    let region = if units_bbox {
+        Rect::new(bbox.x + frac(x) * bbox.w, bbox.y + frac(y) * bbox.h, frac(w) * bbox.w, frac(h) * bbox.h)
+    } else {
+        Rect::new(x.resolve(bbox.w), y.resolve(bbox.h), w.resolve(bbox.w), h.resolve(bbox.h))
+    };
+    let (pw, ph) = ((bbox.w * scale).ceil().max(1.0) as usize, (bbox.h * scale).ceil().max(1.0) as usize);
+    if pw * ph > 1 << 24 {
+        return None;
+    }
+    let viewport = (bbox.w, bbox.h);
+    let render = |bg: Color| {
+        let mut c = Canvas::new(pw as u32, ph as u32);
+        c.clear(bg);
+        c.push_transform([scale, 0.0, 0.0, scale, -bbox.x * scale, -bbox.y * scale]);
+        c.push_clip(region);
+        if content_bbox {
+            c.push_transform([bbox.w, 0.0, 0.0, bbox.h, bbox.x, bbox.y]);
+        }
+        {
+            let mut p = Painter::new(tree, &mut c, fonts, viewport);
+            let props = Props::default().inherit(&tree.nodes[mask].spec, p.diag());
+            for &ch in &tree.nodes[mask].children.clone() {
+                p.paint_node(ch, &props);
+            }
+        }
+        c.data
+    };
+    let black = render(Color::BLACK);
+    let white = render(Color::WHITE);
+    Some(crate::filter::css::from_black_white(&black, &white, pw, ph))
+}
+
 pub struct Painter<'a> {
     pub tree: &'a Built,
     pub canvas: &'a mut Canvas,
@@ -681,64 +724,23 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_text(&mut self, text: &crate::text::TextNode, base: &Props) {
-        let diag = self.diag();
-        let mut cursor_x = 0.0f32;
-        let mut cursor_y = 0.0f32;
-        let mut i = 0;
-        let chunks = &text.chunks;
-        while i < chunks.len() {
-            // A positioned run: this chunk and the following ones without an explicit x.
-            let mut j = i + 1;
-            while j < chunks.len() && chunks[j].x.is_none() {
-                j += 1;
-            }
-            let run = &chunks[i..j];
-            let run_props: Vec<Props> = run.iter().map(|c| base.inherit(&c.spec, diag)).collect();
-            let run_fonts: Vec<_> = run_props.iter().map(|p| self.fonts.select(p.font_family, p.font_weight, p.font_italic)).collect();
-            let widths: Vec<f32> = run
-                .iter()
-                .zip(run_fonts.iter().zip(run_props.iter()))
-                .map(|(c, (f, p))| self.fonts.measure(*f, p.font_size, &c.text))
-                .collect();
-            let total: f32 = widths.iter().sum();
-            if let Some(x) = run[0].x {
-                cursor_x = x;
-            }
-            if let Some(y) = run[0].y {
-                cursor_y = y;
-            }
-            let anchor_shift = match run_props[0].text_anchor {
-                TextAnchor::Start => 0.0,
-                TextAnchor::Middle => total / 2.0,
-                TextAnchor::End => total,
-            };
-            cursor_x -= anchor_shift;
-            for (k, c) in run.iter().enumerate() {
-                cursor_x += c.dx;
-                cursor_y += c.dy;
-                if k > 0 {
-                    if let Some(y) = c.y {
-                        cursor_y = y;
-                    }
+        for run in layout_text(self.fonts, text, base, self.diag()) {
+            let c = &text.chunks[run.chunk];
+            let p = &run.props;
+            if p.visible && !c.text.is_empty() {
+                let color = self.text_color(p);
+                if let Some(color) = color {
+                    self.canvas.draw_text_ext(self.fonts, run.font, p.font_size, &c.text, run.x, run.y, color, 0.0, false, false);
                 }
-                let p = &run_props[k];
-                if p.visible && !c.text.is_empty() {
-                    let color = self.text_color(p);
-                    if let Some(color) = color {
-                        self.canvas.draw_text_ext(self.fonts, run_fonts[k], p.font_size, &c.text, cursor_x, cursor_y, color, 0.0, false, false);
-                    }
-                    if let Some(stroke) = self.make_paint(&p.stroke, p.stroke_opacity, p, Rect::new(cursor_x, cursor_y - p.font_size, widths[k], p.font_size)) {
-                        // Stroked text: approximate with a slightly offset second draw.
-                        if let Paint::Solid(sc) = stroke {
-                            if color.is_none() {
-                                self.canvas.draw_text_ext(self.fonts, run_fonts[k], p.font_size, &c.text, cursor_x, cursor_y, sc, 0.0, false, false);
-                            }
+                if let Some(stroke) = self.make_paint(&p.stroke, p.stroke_opacity, p, Rect::new(run.x, run.y - p.font_size, run.width, p.font_size)) {
+                    // Stroked text: approximate with a slightly offset second draw.
+                    if let Paint::Solid(sc) = stroke {
+                        if color.is_none() {
+                            self.canvas.draw_text_ext(self.fonts, run.font, p.font_size, &c.text, run.x, run.y, sc, 0.0, false, false);
                         }
                     }
                 }
-                cursor_x += widths[k];
             }
-            i = j;
         }
     }
 
@@ -859,4 +861,65 @@ fn collect_clip_shapes(tree: &Built, idx: usize, m: &rabbithole_gfx::Matrix, out
         }
         _ => {}
     }
+}
+
+/// A chunk of `<text>` placed on its baseline.
+pub(crate) struct TextRun {
+    /// Index into the text's chunks.
+    pub chunk: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub props: Props,
+    pub font: rabbithole_gfx::FontId,
+}
+
+/// Where the chunks of `text` go (anchored runs, `x` / `y` / `dx` / `dy`).
+pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, base: &Props, diag: f32) -> Vec<TextRun> {
+    let mut out = Vec::with_capacity(text.chunks.len());
+    let mut cursor_x = 0.0f32;
+    let mut cursor_y = 0.0f32;
+    let mut i = 0;
+    let chunks = &text.chunks;
+    while i < chunks.len() {
+        // A positioned run: this chunk and the following ones without an explicit x.
+        let mut j = i + 1;
+        while j < chunks.len() && chunks[j].x.is_none() {
+            j += 1;
+        }
+        let run = &chunks[i..j];
+        let run_props: Vec<Props> = run.iter().map(|c| base.inherit(&c.spec, diag)).collect();
+        let run_fonts: Vec<_> = run_props.iter().map(|p| p.font_family.select(fonts, p.font_weight, p.font_italic)).collect();
+        let widths: Vec<f32> = run
+            .iter()
+            .zip(run_fonts.iter().zip(run_props.iter()))
+            .map(|(c, (f, p))| fonts.measure(*f, p.font_size, &c.text))
+            .collect();
+        let total: f32 = widths.iter().sum();
+        if let Some(x) = run[0].x {
+            cursor_x = x;
+        }
+        if let Some(y) = run[0].y {
+            cursor_y = y;
+        }
+        let anchor_shift = match run_props[0].text_anchor {
+            TextAnchor::Start => 0.0,
+            TextAnchor::Middle => total / 2.0,
+            TextAnchor::End => total,
+        };
+        cursor_x -= anchor_shift;
+        for (k, (c, props)) in run.iter().zip(run_props).enumerate() {
+            cursor_x += c.dx;
+            cursor_y += c.dy;
+            if k > 0 {
+                if let Some(y) = c.y {
+                    cursor_y = y;
+                }
+            }
+            out.push(TextRun { chunk: i + k, x: cursor_x, y: cursor_y, width: widths[k], props, font: run_fonts[k] });
+            cursor_x += widths[k];
+        }
+        i = j;
+    }
+    out
 }

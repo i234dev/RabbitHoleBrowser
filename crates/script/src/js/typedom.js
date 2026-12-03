@@ -1196,7 +1196,9 @@
       map[S] = {
         // (Properties without a computed serialization fall back to the
         // declared value.)
-        read: (p) => g.getComputedStyle(el).getPropertyValue(p) || el.style.getPropertyValue(p),
+        // (currentcolor stays a keyword for the SVG color properties, which
+        // getComputedStyle resolves.)
+        read: (p) => (['stop-color', 'flood-color', 'lighting-color'].includes(p) && /^\s*currentcolor\s*$/i.test(el.style.getPropertyValue(p)) ? 'currentcolor' : '') || g.getComputedStyle(el).getPropertyValue(p) || el.style.getPropertyValue(p),
         names: () => {
           const cs = g.getComputedStyle(el);
           const names = [];

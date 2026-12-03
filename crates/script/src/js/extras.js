@@ -80,8 +80,23 @@
 
   // SVG: <a> URL decomposition, nonce, window handlers on <svg>.
   if (g.SVGAElement) {
-    const href = (el) => { const v = el.getAttribute('href') ?? el.getAttribute('xlink:href'); if (v === null) return null; try { return new URL(v, document.baseURI); } catch (e) { return null; } };
-    for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) acc(g.SVGAElement, k, function () { const u = href(this); return u ? u[k] : ''; });
+    const XLINK = 'http://www.w3.org/1999/xlink';
+    const raw = (el) => el.getAttribute('href') ?? el.getAttributeNS(XLINK, 'href') ?? el.getAttribute('xlink:href');
+    const href = (el) => { const v = raw(el); if (v === null) return null; try { return new URL(v, document.baseURI); } catch (e) { return null; } };
+    // Setters update the attribute in use: `href`, else the XLink one.
+    const write = (el, url) => {
+      if (el.hasAttribute('href') || !(el.hasAttributeNS(XLINK, 'href') || el.hasAttribute('xlink:href'))) el.setAttribute('href', url);
+      else if (el.hasAttributeNS(XLINK, 'href')) el.setAttributeNS(XLINK, 'xlink:href', url);
+      else el.setAttribute('xlink:href', url);
+    };
+    for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) {
+      acc(g.SVGAElement, k, function () { const u = href(this); return u ? u[k] : ''; }, k === 'origin' ? undefined : function (v) {
+        const u = href(this);
+        if (!u) return;
+        u[k] = String(v);
+        write(this, u.href);
+      });
+    }
     strAttr(g.SVGAElement, 'hreflang', 'hreflang');
     strAttr(g.SVGAElement, 'type', 'type');
   }

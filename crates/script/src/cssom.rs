@@ -11,6 +11,7 @@ use rabbithole_style::{ComputedStyle, Display, Length, Position};
 mod alignment;
 mod grid;
 mod images;
+mod svg;
 mod shapes;
 
 /// Serialize CSS tokens back to text.
@@ -607,7 +608,7 @@ fn logical_validation(name: &str) -> Option<(&'static str, usize)> {
 }
 
 fn checked_property(name: &str) -> bool {
-    logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+    logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
@@ -617,9 +618,19 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if let Some(result) = rabbithole_style::props::anchor_length::specified(name,tokens,&tokens_to_css) {
         return result;
     }
-    if matches!(name, "shape-outside" | "shape-margin") {
+    {
+        // Masking longhands the cascade keeps loosely.
+        let parts = rabbithole_style::values::components(tokens);
+        let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+        let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if !wide && !substituted && rabbithole_style::props::background::mask_value_valid(name, &parts) == Some(false) {
+            return None;
+        }
+    }
+    if matches!(name, "shape-outside" | "shape-margin" | "clip-path") {
         if rabbithole_style::cascade::supports_declaration(name,tokens) == Some(false) { return None; }
         if name == "shape-outside" { return Some(shapes::specified(tokens,"margin-box")); }
+        if name == "clip-path" { return Some(shapes::specified(tokens,"border-box")); }
     }
     if rabbithole_style::props::motion::property(name) {
         if rabbithole_style::cascade::supports_declaration(name,tokens) != Some(true) { return None; }
@@ -817,6 +828,7 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
     // Properties of keywords only, and of colors only.
     let keywords: &[&str] = match name.as_str() {
         "clip-rule" | "fill-rule" => &["nonzero", "evenodd"],
+        "color-interpolation" => &["auto", "srgb", "linearrgb"],
         "stroke-linecap" => &["butt", "round", "square"],
         "stroke-linejoin" => &["miter", "miter-clip", "round", "bevel", "arcs"],
         "text-anchor" => &["start", "middle", "end"],
@@ -1200,6 +1212,43 @@ fn length_css(l: &Length, base: f32) -> String {
     }
 }
 
+/// A computed `mask-border-*` longhand.
+fn mask_border_css(mb: rabbithole_style::MaskBorder, prop: &str) -> String {
+    use rabbithole_style::{BorderImageRepeat, BorderImageWidth};
+    let bi = &mb.image;
+    let widths = |w: &[BorderImageWidth; 4]| quad(&w.iter().map(|w| match w {
+        BorderImageWidth::Number(n) => images::number(*n),
+        BorderImageWidth::Length(Length::Percent(p)) => format!("{}%", images::number(*p)),
+        BorderImageWidth::Length(Length::Calc(v, p)) if *p == 0.0 => px(*v),
+        BorderImageWidth::Length(Length::Calc(v, p)) if *v == 0.0 => format!("{}%", images::number(*p)),
+        BorderImageWidth::Length(Length::Calc(v, p)) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        BorderImageWidth::Length(l) => length_css(l, 0.0),
+        BorderImageWidth::Auto => "auto".into(),
+    }).collect::<Vec<_>>());
+    let repeat = |r: BorderImageRepeat| match r {
+        BorderImageRepeat::Stretch => "stretch",
+        BorderImageRepeat::Repeat => "repeat",
+        BorderImageRepeat::Round => "round",
+        BorderImageRepeat::Space => "space",
+    };
+    match prop {
+        "mask-border-source" => images::image(&bi.source),
+        "mask-border-slice" => {
+            let v = quad(&bi.slice.iter().map(|l| match l {
+                Length::Percent(p) => format!("{}%", images::number(*p)),
+                l => images::number(l.resolve_or_zero(0.0)),
+            }).collect::<Vec<_>>());
+            if bi.fill { format!("{v} fill") } else { v }
+        }
+        "mask-border-width" => widths(&bi.width),
+        "mask-border-outset" => widths(&bi.outset),
+        "mask-border-repeat" => {
+            if bi.repeat.0 == bi.repeat.1 { repeat(bi.repeat.0).into() } else { format!("{} {}", repeat(bi.repeat.0), repeat(bi.repeat.1)) }
+        }
+        _ => if mb.luminance { "luminance".into() } else { "alpha".into() },
+    }
+}
+
 fn quad(values: &[String]) -> String {
     let mut count = values.len();
     if count == 4 && values[3] == values[1] { count = 3; }
@@ -1319,6 +1368,41 @@ fn physical_property(prop: &str, mode: rabbithole_style::WritingMode, rtl: bool)
 
 /// Computed value of `prop` for a node, as a CSS string.
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
+    // SVG painting properties: declared tokens, inherited here.
+    if n.doc == 0 && svg::handles(prop) {
+        let mut chain = Vec::new();
+        let mut cur = Some(n.node);
+        while let Some(node) = cur {
+            if with_doc(0, |doc| doc.element(node).is_some()) {
+                // (The presentation attribute of an SVG element, except an
+                // animation element's own fill.)
+                let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
+                    && !(prop == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
+                    .and_then(|e| e.attr(prop).map(str::to_string)));
+                match with_env(|env| env.computed_style(node)) {
+                    Some(s) => chain.push((s, attribute)),
+                    None if chain.is_empty() => return None,
+                    None => break,
+                }
+            }
+            cur = with_doc(0, |doc| doc.flat_parent(node));
+        }
+        return svg::computed(prop, &chain);
+    }
+    // Geometry and transform presentation attributes of SVG elements.
+    if n.doc == 0 && matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "width" | "height" | "transform") {
+        let names = [prop, "gradientTransform", "patternTransform"];
+        let element = with_doc(0, |doc| doc.element(n.node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg)
+            .map(|e| (e.tag.clone(), names.map(|k| e.attr(k).map(str::to_string)))));
+        if let Some((tag, values)) = element {
+            if let Some(s) = with_env(|env| env.computed_style(n.node)) {
+                let attr = |name: &str| names.iter().position(|k| *k == name).and_then(|i| values[i].clone());
+                if let Some(v) = svg::geometry_attribute(&tag, prop, &attr, &s) {
+                    return Some(v);
+                }
+            }
+        }
+    }
     // Border shorthands: their sides' width, style and color, when the
     // sides agree.
     // Flow-relative border shorthands: their sides (in the element's
@@ -1739,7 +1823,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::FlexDirection::ColumnReverse => "column-reverse",
         }
         .to_string(),
-        "pointer-events" => if s.pointer_events == rabbithole_style::PointerEvents::None { "none".into() } else { "auto".into() },
+        "pointer-events" => s.pointer_events.as_str().into(),
         "cursor" => s.cursor.into(),
         "transform" => {
             if s.transform.is_empty() {
@@ -1838,6 +1922,17 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "border-image-width" => "1".into(),
         "border-image-outset" => "0".into(),
         "border-image-repeat" => "stretch".into(),
+        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref().copied().unwrap_or_default().get(prop).unwrap_or(Length::Px(0.0)) {
+            Length::Auto => "auto".into(),
+            Length::Percent(p) => format!("{}%", images::number(p)),
+            Length::Calc(v, p) if p == 0.0 => px(v),
+            Length::Calc(v, p) if v == 0.0 => format!("{}%", images::number(p)),
+            Length::Calc(v, p) => format!("calc({}% + {})", images::number(p), px(v)),
+            l => length_css(&l, 0.0),
+        },
+        "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
+            mask_border_css(s.mask_border.as_deref().cloned().unwrap_or_default(), prop)
+        }
         "background-attachment" => if s.background_layers.first().is_some_and(|l| l.fixed) { "fixed".into() } else { "scroll".into() },
         "background-clip" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::BorderBox, |l| l.clip)).into(),
         "background-origin" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::PaddingBox, |l| l.origin)).into(),
@@ -1854,6 +1949,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "direction" => if s.direction == rabbithole_style::Direction::Rtl { "rtl".into() } else { "ltr".into() },
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),
+        "mask-repeat" | "mask-size" | "mask-position" | "mask-origin" | "mask-clip" | "mask-composite" | "mask-mode" => mask_layers_css(&s.mask_layers, prop),
         "min-width" => length_css(&s.min_width, cb.w),
         "max-width" => if s.max_width.is_auto() { "none".into() } else { length_css(&s.max_width, cb.w) },
         "min-height" => length_css(&s.min_height, cb.h),
@@ -1887,6 +1983,33 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::VerticalAlign::Super => "super".into(),
             rabbithole_style::VerticalAlign::Length(v) => px(v),
         },
+        "word-spacing" => match s.spacing_pct.map(|p| p[1]).filter(|p| p.1 != 0.0) {
+            Some((v, p)) if v == 0.0 => format!("{}%", images::number(p)),
+            Some((v, p)) => format!("calc({}% + {})", images::number(p), px(v)),
+            None => px(s.word_spacing),
+        },
+        "writing-mode" => match (s.writing_mode, s.writing_sideways) {
+            (rabbithole_style::WritingMode::HorizontalTb, _) => "horizontal-tb",
+            (rabbithole_style::WritingMode::VerticalRl, false) => "vertical-rl",
+            (rabbithole_style::WritingMode::VerticalRl, true) => "sideways-rl",
+            (rabbithole_style::WritingMode::VerticalLr, _) => "vertical-lr",
+            (rabbithole_style::WritingMode::SidewaysLr, _) => "sideways-lr",
+        }
+        .into(),
+        "unicode-bidi" => match s.unicode_bidi {
+            rabbithole_style::UnicodeBidi::Normal => "normal",
+            rabbithole_style::UnicodeBidi::Embed => "embed",
+            rabbithole_style::UnicodeBidi::Isolate => "isolate",
+            rabbithole_style::UnicodeBidi::BidiOverride => "bidi-override",
+            rabbithole_style::UnicodeBidi::IsolateOverride => "isolate-override",
+            rabbithole_style::UnicodeBidi::Plaintext => "plaintext",
+        }
+        .into(),
+        "text-overflow" => match &s.text_overflow {
+            rabbithole_style::TextOverflow::Clip => "clip".into(),
+            rabbithole_style::TextOverflow::Ellipsis => "ellipsis".into(),
+            rabbithole_style::TextOverflow::String(t) => tokens_to_css(&[Token::String(t.clone())]),
+        },
         "user-select" => "auto".into(),
         "content" => "normal".into(),
         p if p.starts_with("transition-") || p.starts_with("animation-") => timing_css(s, p).unwrap_or_default(),
@@ -1913,6 +2036,42 @@ fn box_area_css(a: rabbithole_style::BoxArea) -> &'static str {
         rabbithole_style::BoxArea::PaddingBox => "padding-box",
         rabbithole_style::BoxArea::ContentBox => "content-box",
     }
+}
+
+/// A computed mask layer longhand: one value per layer.
+fn mask_layers_css(layers: &[rabbithole_style::BackgroundLayer], prop: &str) -> String {
+    use rabbithole_style::{BackgroundRepeat as R, BackgroundSize as Z};
+    let initial = rabbithole_style::BackgroundLayer::default();
+    let layers = if layers.is_empty() { std::slice::from_ref(&initial) } else { layers };
+    let one = |l: &rabbithole_style::BackgroundLayer| -> String {
+        match prop {
+            "mask-repeat" => {
+                let w = |r: R| match r { R::Repeat => "repeat", R::NoRepeat => "no-repeat", R::Space => "space", R::Round => "round" };
+                match l.repeat {
+                    (R::Repeat, R::NoRepeat) => "repeat-x".into(),
+                    (R::NoRepeat, R::Repeat) => "repeat-y".into(),
+                    (a, b) if a == b => w(a).into(),
+                    (a, b) => format!("{} {}", w(a), w(b)),
+                }
+            }
+            "mask-size" => match l.size {
+                Z::Auto => "auto".into(),
+                Z::Cover => "cover".into(),
+                Z::Contain => "contain".into(),
+                Z::Explicit(w, h) => {
+                    // (Sizes are not negative.)
+                    let c = |l: &Length| match l { _ if l.is_auto() => "auto".to_string(), Length::Px(v) if *v < 0.0 => "0px".into(), l => position_css(l) };
+                    if h.is_auto() && w.is_auto() { "auto".into() } else { format!("{} {}", c(&w), c(&h)) }
+                }
+            },
+            "mask-position" => format!("{} {}", position_css(&l.position.0), position_css(&l.position.1)),
+            "mask-composite" => rabbithole_style::MASK_COMPOSITE[l.mask_composite as usize % 4].into(),
+            "mask-mode" => rabbithole_style::MASK_MODE[l.mask_mode as usize % 3].into(),
+            "mask-origin" => box_area_css(if layers.len() == 1 && *l == initial { rabbithole_style::BoxArea::BorderBox } else { l.origin }).into(),
+            _ => box_area_css(l.clip).into(),
+        }
+    };
+    layers.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 /// A background position component: percentages stay percentages.

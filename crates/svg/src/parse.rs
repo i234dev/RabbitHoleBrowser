@@ -147,6 +147,8 @@ pub struct Node {
     /// CSS `transform` / `transform-origin` / `transform-box`, resolved
     /// into `transform` once bounding boxes are known.
     pub xform: Option<Box<XformSpec>>,
+    /// The element it was built from (hit testing).
+    pub dom: Option<NodeId>,
 }
 
 /// The CSS transform properties of an element.
@@ -181,6 +183,9 @@ pub struct Built {
     pub background: Option<Color>,
     /// The root's `viewBox` has a zero width or height: nothing renders.
     pub zero_viewbox: bool,
+    /// `transform()` of an `svgView()` fragment, applied inside the root's
+    /// viewBox transform.
+    pub view_transform: Option<rabbithole_gfx::Matrix>,
 }
 
 const MAX_DEPTH: usize = 64;
@@ -250,7 +255,7 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
     b.resolve_patterns();
     let overflow_visible = b.nodes[root_idx].spec.overflow_visible.unwrap_or(false);
     let zero_viewbox = attr_ci(doc, root, "viewbox").map(crate::units::parse_number_list).is_some_and(|n| n.len() == 4 && n[2] >= 0.0 && n[3] >= 0.0 && (n[2] == 0.0 || n[3] == 0.0));
-    let mut built = Built { nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size };
+    let mut built = Built { nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
     compute_bboxes(&mut built);
     if built.nodes.iter().any(|n| n.xform.is_some()) {
         for i in 0..built.nodes.len() {
@@ -278,6 +283,12 @@ impl<'a> Builder<'a> {
     /// attributes their camelCase names (`viewBox`), scripts may not.
     fn attr(&self, n: NodeId, name: &str) -> Option<&'a str> {
         attr_ci(self.doc, n, name)
+    }
+
+    /// A geometry property (`x`, `cx`, `r`, ...): the page's computed
+    /// value (CSS or the attribute), else the attribute.
+    fn geo(&self, n: NodeId, name: &str) -> Option<String> {
+        (self.style_of)(n, name).or_else(|| self.attr(n, name).map(str::to_string))
     }
 
     fn href(&self, n: NodeId) -> Option<String> {
@@ -329,15 +340,22 @@ impl<'a> Builder<'a> {
             }
         }
         // 3. page CSS
-        for prop in PRESENTATION_ATTRS {
+        // (Bit i: PRESENTATION_ATTRS[i] came from the page.)
+        let mut from_page = 0u64;
+        for (i, prop) in PRESENTATION_ATTRS.iter().enumerate() {
             if let Some(v) = (self.style_of)(n, prop) {
                 spec.apply(prop, &v);
+                from_page |= 1 << i;
             }
         }
-        // 4. inline style attribute
+        // 4. inline style attribute (which the page's values, animated
+        // ones included, already account for)
         if let Some(style) = self.attr(n, "style") {
             for d in rabbithole_css::parse_declaration_list(style) {
-                spec.apply(&d.name, &tokens_to_string(&d.value));
+                let page = PRESENTATION_ATTRS.iter().position(|p| *p == d.name).is_some_and(|i| from_page & (1 << i) != 0);
+                if !page {
+                    spec.apply(&d.name, &tokens_to_string(&d.value));
+                }
             }
         }
         for (k, v) in important {
@@ -376,6 +394,9 @@ impl<'a> Builder<'a> {
         if depth > MAX_DEPTH {
             return None;
         }
+        if !is_root && !conditions_pass(self.doc, n) {
+            return None;
+        }
         if let Some(&idx) = self.built.get(&n) {
             return Some(idx);
         }
@@ -394,7 +415,7 @@ impl<'a> Builder<'a> {
             let tbox = (self.style_of)(n, "transform-box");
             (css.is_some() || origin.is_some()).then(|| Box::new(XformSpec { css, origin, tbox, view: (vw, vh) }))
         };
-        let mk = |kind: Kind, children: Vec<usize>| Node { kind, spec: spec.clone(), transform, children, id: id.clone(), bbox: None, xform: xform.clone() };
+        let mk = |kind: Kind, children: Vec<usize>| Node { kind, spec: spec.clone(), transform, children, id: id.clone(), bbox: None, xform: xform.clone(), dom: Some(n) };
 
         let node = match tag.as_str() {
             "svg" => {
@@ -479,34 +500,34 @@ impl<'a> Builder<'a> {
                 mk(Kind::Shape(path), Vec::new())
             }
             "rect" => {
-                let x = length_or(self.attr(n, "x"), vw, 0.0);
-                let y = length_or(self.attr(n, "y"), vh, 0.0);
+                let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
+                let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
                 let w = length_or(self.attr(n, "width"), vw, 0.0);
                 let h = length_or(self.attr(n, "height"), vh, 0.0);
                 if w <= 0.0 || h <= 0.0 {
                     return None;
                 }
-                let rx_attr = self.attr(n, "rx").and_then(parse_length).map(|l| l.resolve(vw));
-                let ry_attr = self.attr(n, "ry").and_then(parse_length).map(|l| l.resolve(vh));
+                let rx_attr = self.geo(n, "rx").as_deref().and_then(parse_length).map(|l| l.resolve(vw));
+                let ry_attr = self.geo(n, "ry").as_deref().and_then(parse_length).map(|l| l.resolve(vh));
                 let rx = rx_attr.or(ry_attr).unwrap_or(0.0).clamp(0.0, w / 2.0);
                 let ry = ry_attr.or(rx_attr).unwrap_or(0.0).clamp(0.0, h / 2.0);
                 let path = rect_path(Rect::new(x, y, w, h), rx, ry);
                 mk(Kind::Shape(path), Vec::new())
             }
             "circle" => {
-                let cx = length_or(self.attr(n, "cx"), vw, 0.0);
-                let cy = length_or(self.attr(n, "cy"), vh, 0.0);
-                let r = length_or(self.attr(n, "r"), diag, 0.0);
+                let cx = length_or(self.geo(n, "cx").as_deref(), vw, 0.0);
+                let cy = length_or(self.geo(n, "cy").as_deref(), vh, 0.0);
+                let r = length_or(self.geo(n, "r").as_deref(), diag, 0.0);
                 if r <= 0.0 {
                     return None;
                 }
                 mk(Kind::Shape(ellipse(cx, cy, r, r)), Vec::new())
             }
             "ellipse" => {
-                let cx = length_or(self.attr(n, "cx"), vw, 0.0);
-                let cy = length_or(self.attr(n, "cy"), vh, 0.0);
-                let rx_attr = self.attr(n, "rx").and_then(parse_length).map(|l| l.resolve(vw));
-                let ry_attr = self.attr(n, "ry").and_then(parse_length).map(|l| l.resolve(vh));
+                let cx = length_or(self.geo(n, "cx").as_deref(), vw, 0.0);
+                let cy = length_or(self.geo(n, "cy").as_deref(), vh, 0.0);
+                let rx_attr = self.geo(n, "rx").as_deref().and_then(parse_length).map(|l| l.resolve(vw));
+                let ry_attr = self.geo(n, "ry").as_deref().and_then(parse_length).map(|l| l.resolve(vh));
                 let rx = rx_attr.or(ry_attr).unwrap_or(0.0);
                 let ry = ry_attr.or(rx_attr).unwrap_or(0.0);
                 if rx <= 0.0 || ry <= 0.0 {
@@ -547,10 +568,10 @@ impl<'a> Builder<'a> {
             "image" => {
                 let href = self.href(n)?;
                 let image = decode_data_url(&href)?;
-                let x = length_or(self.attr(n, "x"), vw, 0.0);
-                let y = length_or(self.attr(n, "y"), vh, 0.0);
-                let w = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.width as f32);
-                let h = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.height as f32);
+                let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
+                let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
+                let w = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.natural_width as f32);
+                let h = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.natural_height as f32);
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
                 mk(Kind::Image { image, rect: Rect::new(x, y, w.max(0.0), h.max(0.0)), par }, Vec::new())
             }
@@ -829,7 +850,7 @@ impl<'a> Builder<'a> {
                     }
                     let (cx, cy, cdx, cdy) = if first { (x, y, dx, dy) } else { (None, None, 0.0, 0.0) };
                     first = false;
-                    out.push(Chunk { x: cx, y: cy, dx: cdx, dy: cdy, text, spec: spec.clone() });
+                    out.push(Chunk { x: cx, y: cy, dx: cdx, dy: cdy, text, spec: spec.clone(), dom: Some(n) });
                 }
                 NodeData::Element(el) => {
                     if el.tag == "tspan" || el.tag == "a" || el.tag.eq_ignore_ascii_case("textpath") {
@@ -868,7 +889,7 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
         fill, fill_opacity, fill_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
         stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, opacity, font_size, font_family, font_weight,
         font_italic, text_anchor, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
-        stop_opacity, overflow_visible
+        stop_opacity, overflow_visible, pointer_events
     );
     s.display_none = base.display_none || own.display_none;
     s
@@ -952,7 +973,37 @@ fn decode_data_url(href: &str) -> Option<Image> {
     } else {
         percent_decode(data)
     };
+    if meta.to_ascii_lowercase().contains("svg") {
+        return svg_data_image(&bytes);
+    }
     Image::decode(&bytes)
+}
+
+thread_local! {
+    /// Nesting of SVG images decoded inside SVG images.
+    static SVG_IMAGE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// An SVG document used as an `<image>`: rasterized at its natural size
+/// (×2), which the element's preserveAspectRatio then fits.
+fn svg_data_image(bytes: &[u8]) -> Option<Image> {
+    let depth = SVG_IMAGE_DEPTH.with(|d| d.get());
+    if depth > 4 {
+        return None;
+    }
+    SVG_IMAGE_DEPTH.with(|d| d.set(depth + 1));
+    let out = (|| {
+        let tree = crate::SvgTree::parse(&String::from_utf8_lossy(bytes))?;
+        let (w, h) = tree.resolve_size(None, None);
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let (pw, ph) = ((w * 2.0).round().clamp(1.0, 2048.0) as u32, (h * 2.0).round().clamp(1.0, 2048.0) as u32);
+        let fonts = rabbithole_gfx::FontContext::new();
+        Some(tree.rasterize_viewport(&fonts, w, h, pw as f32 / w).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+    })();
+    SVG_IMAGE_DEPTH.with(|d| d.set(depth));
+    out
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -1149,4 +1200,22 @@ pub fn root_background(doc: &Document, root: NodeId) -> Option<Color> {
         _ => None,
     };
     color(&v).or_else(|| v.split_whitespace().find_map(color))
+}
+
+/// The user's languages for `systemLanguage` (as navigator.languages).
+const USER_LANGUAGES: [&str; 2] = ["en-US", "en"];
+
+/// Conditional processing (SVG 2 §5.8.3): `systemLanguage` matches when a
+/// listed tag is one of the user's languages or a prefix of one (BCP 47
+/// basic filtering); `requiredExtensions` names no supported extension.
+pub(crate) fn conditions_pass(doc: &Document, n: NodeId) -> bool {
+    if let Some(list) = attr_ci(doc, n, "systemlanguage") {
+        let matches = list.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|t| {
+            USER_LANGUAGES.iter().any(|l| l.eq_ignore_ascii_case(t) || (l.len() > t.len() && l[..t.len()].eq_ignore_ascii_case(t) && l.as_bytes()[t.len()] == b'-'))
+        });
+        if !matches {
+            return false;
+        }
+    }
+    attr_ci(doc, n, "requiredextensions").is_none()
 }
