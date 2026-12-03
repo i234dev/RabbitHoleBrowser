@@ -464,6 +464,7 @@ impl ScriptHost {
             shared_range_lifetime: realm.new_private_symbol(rabbithole_js::JsStr::new("Range.lifetime")),
             parsed_selectors: HashMap::default(),
             url_links,
+            fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| realm.new_private_symbol(rabbithole_js::JsStr::new(name))).collect(),
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),
             constructing_form_data: Default::default(),

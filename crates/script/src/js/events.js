@@ -168,7 +168,10 @@
     PageTransitionEvent: [1, { persisted: false }],
     PromiseRejectionEvent: [2, { promise: undefined, reason: undefined }],
     SubmitEvent: [1, { submitter: null }],
+    ProgressEvent: [1, { lengthComputable: false, loaded: 0, total: 0 }],
   };
+  // double (ProgressEvent.loaded/total): finite numbers only.
+  const finiteDouble = (v) => { const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('The provided double value is non-finite.'); return n; };
   const NULLABLE_STRINGS = new Set(['key', 'oldValue', 'newValue']);
   for (const [name, [length, members]] of Object.entries(SLOTTED)) {
     const C = {
@@ -183,6 +186,7 @@
             if (v === undefined) continue;
             if (k === 'ports') slot[k] = Object.freeze(Array.from(v));
             else if (NULLABLE_STRINGS.has(k)) slot[k] = v === null ? null : String(v);
+            else if (name === 'ProgressEvent' && k !== 'lengthComputable') slot[k] = finiteDouble(v);
             else slot[k] = convert(d, v);
           }
           Object.defineProperty(this, SLOT, { value: slot });

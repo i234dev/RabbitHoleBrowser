@@ -395,7 +395,7 @@
     for (const m of ['text', 'json', 'arrayBuffer', 'blob', 'formData', 'bytes']) {
       const orig = C.prototype[m];
       if (typeof orig !== 'function') continue;
-      hidden(C.prototype, m, function () {
+      hidden(C.prototype, m, named(function () {
         try {
           if (bodyUnusable(this)) return Promise.reject(new TypeError(`Failed to execute '${m}' on '${C.name}': body stream already read or locked`));
         } catch (error) {
@@ -418,11 +418,11 @@
           return orig.call(this).then((buffer) => new realm.Uint8Array(buffer));
         }
         return orig.apply(this, arguments);
-      });
+      }, m));
     }
-    Object.defineProperty(C.prototype, 'bodyUsed', { get() { return bodyUsed(this); }, configurable: true, enumerable: true });
+    Object.defineProperty(C.prototype, 'bodyUsed', { get: Object.getOwnPropertyDescriptor({ get bodyUsed() { return bodyUsed(this); } }, 'bodyUsed').get, configurable: true, enumerable: true });
     Object.defineProperty(C.prototype, 'body', {
-      get() {
+      get: Object.getOwnPropertyDescriptor({ get body() {
         const existing = bodyStream(this);
         if (existing) return existing;
         if (!N.hasFetchBody(this)) return null;
@@ -445,7 +445,7 @@
         if (consumed) stream.getReader();
         bodies.set(this, stream);
         return stream;
-      }, configurable: true, enumerable: true,
+      } }, 'body').get, configurable: true, enumerable: true,
     });
     method(C, 'textStream', function () { const b = this.body; return b ? b.pipeThrough(new g.TextDecoderStream()) : null; });
   }

@@ -945,7 +945,7 @@ pub(crate) fn body_bytes_from_value(realm: &mut Realm, v: &Value) -> JsResult<(V
             };
             if let Some(buffer) = buffer {
                 let shared = matches!(&realm.obj(buffer).kind,
-                    rabbithole_js::ObjectKind::ArrayBuffer(data) if data.block.is_some());
+                    rabbithole_js::ObjectKind::ArrayBuffer(data) if data.shared || data.block.is_some());
                 if shared || rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer) {
                     return realm.type_error("BodyInit requires a non-shared, non-detached buffer");
                 }
@@ -961,6 +961,49 @@ pub(crate) fn body_bytes_from_value(realm: &mut Realm, v: &Value) -> JsResult<(V
     }
 }
 
+/// Internal slots of Request and Response objects, read by the Web IDL
+/// attribute getters on their prototypes. Private symbols: invisible to
+/// scripts, and traced with the object.
+pub(crate) const FETCH_SLOTS: &[&str] = &["url", "status", "statusText", "headers", "type", "redirected", "method",
+    "credentials", "mode", "cache", "redirect", "referrer", "signal", "destination", "referrerPolicy", "keepalive", "integrity", "upload"];
+
+fn slot_key(name: &str) -> PropertyKey {
+    let index = FETCH_SLOTS.iter().position(|slot| *slot == name).expect("unknown fetch slot");
+    PropertyKey::Symbol(state().borrow().fetch_slots[index])
+}
+
+fn set_slot(realm: &mut Realm, o: ObjectId, name: &str, value: Value) {
+    realm.define_property(o, slot_key(name), value, rabbithole_js::WRITABLE | CONFIGURABLE);
+}
+
+fn slot_value(realm: &mut Realm, this: &Value, class: &str, name: &str) -> JsResult<Value> {
+    let Some(o) = this.as_object().filter(|o| realm.obj(*o).class_name() == Some(class)) else {
+        return realm.type_error(&format!("Illegal invocation: {name} of a non-{class}"));
+    };
+    let key = slot_key(name);
+    Ok(realm.obj(o).props.get(&key).map(|p| p.value.clone()).unwrap_or_else(|| match name {
+        "keepalive" => Value::Bool(false),
+        _ => Value::str(""),
+    }))
+}
+
+macro_rules! slot_getters {
+    ($class:literal: $($f:ident $name:literal),*) => {
+        $(fn $f(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> { slot_value(realm, &this, $class, $name) })*
+    };
+}
+slot_getters!("Response": response_url "url", response_status "status", response_status_text "statusText", response_headers "headers", response_type "type", response_redirected "redirected");
+slot_getters!("Request": request_method "method", request_url "url", get_request_headers "headers", request_destination "destination", request_referrer "referrer",
+    request_referrer_policy "referrerPolicy", request_mode "mode", request_credentials "credentials", request_cache "cache", request_redirect "redirect",
+    request_integrity "integrity", request_keepalive "keepalive", request_signal "signal");
+
+slot_getters!("XMLHttpRequest": xhr_upload "upload");
+
+fn response_ok(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let status = slot_value(realm, &this, "Response", "status")?;
+    Ok(Value::Bool(status.as_number().is_some_and(|s| (200.0..300.0).contains(&s))))
+}
+
 /// Build a Response object from bytes + metadata.
 fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>, ty: &str) -> Value {
     let p = proto("Response");
@@ -971,13 +1014,12 @@ fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, m
     headers.retain(|(name, _)| !is_response_cookie(name));
     let h = make_headers(realm, headers);
     realm.host_data_mut::<HeadersData>(h).unwrap().guard = if ty == "default" { HeaderGuard::Response } else { HeaderGuard::Immutable };
-    realm.define_property(o, "url", Value::str(url), ACC);
-    realm.define_property(o, "status", Value::Number(status as f64), ACC);
-    realm.define_property(o, "ok", Value::Bool((200..300).contains(&status)), ACC);
-    realm.define_property(o, "statusText", Value::str(status_text), ACC);
-    realm.define_property(o, "headers", Value::Object(h), ACC);
-    realm.define_property(o, "type", Value::str(ty), ACC);
-    realm.define_property(o, "redirected", Value::Bool(false), ACC);
+    set_slot(realm, o, "url", Value::str(url));
+    set_slot(realm, o, "status", Value::Number(status as f64));
+    set_slot(realm, o, "statusText", Value::str(status_text));
+    set_slot(realm, o, "headers", Value::Object(h));
+    set_slot(realm, o, "type", Value::str(ty));
+    set_slot(realm, o, "redirected", Value::Bool(false));
     Value::Object(o)
 }
 
@@ -1395,7 +1437,7 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let ty = realm.to_rust_string(ty)?;
     let clone = make_response(realm, &url, status, &st, list, bytes, &ty);
     let id = clone.as_object().unwrap();
-    realm.define_property(id, "redirected", redirected, ACC);
+    set_slot(realm, id, "redirected", redirected);
     set_owner_header_guard(realm, &clone, guard)?;
     Ok(clone)
 }
@@ -1496,16 +1538,16 @@ pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: 
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
     realm.host_data_mut::<HeadersData>(h).unwrap().guard = HeaderGuard::Request;
-    realm.define_property(o, "url", Value::str(url), ACC);
-    realm.define_property(o, "method", Value::str(method), ACC);
-    realm.define_property(o, "headers", Value::Object(h), ACC);
-    realm.define_property(o, "credentials", Value::str("same-origin"), ACC);
-    realm.define_property(o, "mode", Value::str("cors"), ACC);
-    realm.define_property(o, "cache", Value::str("default"), ACC);
-    realm.define_property(o, "redirect", Value::str("follow"), ACC);
-    realm.define_property(o, "referrer", Value::str("about:client"), ACC);
+    set_slot(realm, o, "url", Value::str(url));
+    set_slot(realm, o, "method", Value::str(method));
+    set_slot(realm, o, "headers", Value::Object(h));
+    set_slot(realm, o, "credentials", Value::str("same-origin"));
+    set_slot(realm, o, "mode", Value::str("cors"));
+    set_slot(realm, o, "cache", Value::str("default"));
+    set_slot(realm, o, "redirect", Value::str("follow"));
+    set_slot(realm, o, "referrer", Value::str("about:client"));
     let signal = crate::misc::new_abort_signal(realm);
-    realm.define_property(o, "signal", Value::Object(signal), ACC);
+    set_slot(realm, o, "signal", Value::Object(signal));
     Value::Object(o)
 }
 
@@ -1536,10 +1578,10 @@ pub(crate) fn make_navigation_request(realm: &mut Realm, source: &Request) -> Va
     realm.native_root(request.clone());
     let id = request.as_object().unwrap();
     realm.host_data_mut::<BodyData>(id).unwrap().navigation = Some(source.clone());
-    for (name, value) in [("mode", "navigate"), ("credentials", credentials_name(source.credentials)), ("redirect", redirect_name(source.redirect)), ("destination", source.dest.as_str())] { realm.define_property(id, name, Value::str(value), ACC); }
+    for (name, value) in [("mode", "navigate"), ("credentials", credentials_name(source.credentials)), ("redirect", redirect_name(source.redirect)), ("destination", source.dest.as_str())] { set_slot(realm, id, name, Value::str(value)); }
     let referer = source.referer.as_ref().map(ToString::to_string).unwrap_or_default();
-    realm.define_property(id, "referrer", Value::str(&referer), ACC);
-    realm.define_property(id, "referrerPolicy", Value::str(source.referrer_policy.as_str()), ACC);
+    set_slot(realm, id, "referrer", Value::str(&referer));
+    set_slot(realm, id, "referrerPolicy", Value::str(source.referrer_policy.as_str()));
     request
 }
 /// Snapshot a navigation override dictionary exactly once, including inherited
@@ -1722,7 +1764,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
             return realm.type_error("Request init signal must be an AbortSignal");
         };
         let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
-        realm.define_property(id, "signal", Value::Object(signal), ACC);
+        set_slot(realm, id, "signal", Value::Object(signal));
     }
     for name in ["mode", "credentials", "redirect"] {
         let mut value = if init.as_object().is_some() { realm.get_str(init.clone(), name)? } else { Value::Undefined };
@@ -1740,7 +1782,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
                 _ => rabbithole_net::RedirectMode::parse(&text).is_some(),
             };
             if !valid { return Err(realm.throw_type_error("Invalid Request policy")); }
-            realm.define_property(id, name, Value::str(&text), ACC);
+            set_slot(realm, id, name, Value::str(&text));
         }
     }
     let mut policy = if init.is_object() { realm.get_str(init.clone(), "referrerPolicy")? } else { Value::Undefined };
@@ -1752,7 +1794,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     if !policy.is_undefined() {
         let text = realm.to_rust_string(policy.clone())?;
         if !text.is_empty() && rabbithole_net::cors::ReferrerPolicy::parse(&text).filter(|policy| policy.as_str() == text).is_none() { return Err(realm.throw_type_error("Invalid Request referrer policy")); }
-        realm.define_property(id, "referrerPolicy", Value::str(&text), ACC);
+        set_slot(realm, id, "referrerPolicy", Value::str(&text));
     }
     let mode = realm.get_str(request.clone(), "mode")?;
     let mode = realm.to_rust_string(mode)?;
@@ -1766,13 +1808,14 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         if request_cache_mode(&text).is_none() || (text == "only-if-cached" && mode != "same-origin") {
             return realm.type_error("Invalid Request cache mode");
         }
-        realm.define_property(id, "cache", Value::str(&text), ACC);
+        set_slot(realm, id, "cache", Value::str(&text));
     }
     let keepalive = request_init_member(realm, &init, &input, "keepalive")?;
-    realm.define_property(id, "keepalive", Value::Bool(realm.to_boolean(&keepalive)), ACC);
+    let keepalive = Value::Bool(realm.to_boolean(&keepalive));
+    set_slot(realm, id, "keepalive", keepalive);
     let integrity = request_init_member(realm, &init, &input, "integrity")?;
     let integrity = if integrity.is_undefined() { String::new() } else { realm.to_rust_string(integrity)? };
-    realm.define_property(id, "integrity", Value::str(&integrity), ACC);
+    set_slot(realm, id, "integrity", Value::str(&integrity));
     if navigation.is_none() || overridden {
         let referrer = if overridden {
             dict_value(realm, &init, "referrer")?
@@ -1781,7 +1824,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         };
         if !referrer.is_undefined() {
             let referrer = request_referrer_value(realm, referrer)?;
-            realm.define_property(id, "referrer", Value::str(&referrer), ACC);
+            set_slot(realm, id, "referrer", Value::str(&referrer));
         }
     }
     if navigation.is_none() || overridden {
@@ -1802,7 +1845,7 @@ fn request_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
         let signal = realm.get_str(this, "signal")?;
         if let Some(source) = signal.as_object() {
             let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
-            realm.define_property(request.as_object().unwrap(), "signal", Value::Object(signal), ACC);
+            set_slot(realm, request.as_object().unwrap(), "signal", Value::Object(signal));
         }
         return Ok(request);
     }
@@ -1812,12 +1855,12 @@ fn request_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     if let Some(o) = request.as_object() {
         for name in ["mode", "credentials", "redirect", "referrer", "referrerPolicy", "cache", "keepalive", "integrity"] {
             let value = realm.get_str(this.clone(), name)?;
-            if !value.is_undefined() { realm.define_property(o, name, value, ACC); }
+            if !value.is_undefined() { set_slot(realm, o, name, value); }
         }
         let signal = realm.get_str(this.clone(), "signal")?;
         if let Some(source) = signal.as_object() {
             let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
-            realm.define_property(o, "signal", Value::Object(signal), ACC);
+            set_slot(realm, o, "signal", Value::Object(signal));
         }
         let old_headers = realm.get_str(this, "headers")?;
         if let Some(guard) = old_headers.as_object().and_then(|id| realm.host_data::<HeadersData>(id)).map(|d| d.guard) {
@@ -1914,7 +1957,7 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
     let value = make_response(realm, &url, r.status, &reply.status_text, r.headers, body, &reply.response_type);
     if let Some(o) = value.as_object() {
         let redirected = reply.response_type != "opaque" && reply.redirected;
-        realm.define_property(o, "redirected", Value::Bool(redirected), ACC);
+        set_slot(realm, o, "redirected", Value::Bool(redirected));
         let opaque_completion = completion.map(|result| queue_fetch_read(realm, o, result));
         realm.host_data_mut::<BodyData>(o).unwrap().network = reader.map(|reader| NetworkBody {
             reader: Some(reader),
@@ -2504,12 +2547,18 @@ fn fd_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
 
 fn fd_get(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = fd_of(realm, &this)?;
+    if args.is_empty() {
+        return realm.type_error("FormData: 1 argument required, but only 0 present.");
+    }
     let k = arg_str(realm, args, 0)?;
     Ok(realm.host_data::<FormDataData>(o).unwrap().fields.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.as_value()).unwrap_or(Value::Null))
 }
 
 fn fd_get_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = fd_of(realm, &this)?;
+    if args.is_empty() {
+        return realm.type_error("FormData: 1 argument required, but only 0 present.");
+    }
     let k = arg_str(realm, args, 0)?;
     let vals: Vec<Value> = realm.host_data::<FormDataData>(o).unwrap().fields.iter().filter(|(kk, _)| *kk == k).map(|(_, v)| v.as_value()).collect();
     Ok(realm.new_array_value(vals))
@@ -2517,12 +2566,18 @@ fn fd_get_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
 
 fn fd_has(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = fd_of(realm, &this)?;
+    if args.is_empty() {
+        return realm.type_error("FormData: 1 argument required, but only 0 present.");
+    }
     let k = arg_str(realm, args, 0)?;
     Ok(Value::Bool(realm.host_data::<FormDataData>(o).unwrap().fields.iter().any(|(kk, _)| *kk == k)))
 }
 
 fn fd_delete(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = fd_of(realm, &this)?;
+    if args.is_empty() {
+        return realm.type_error("FormData: 1 argument required, but only 0 present.");
+    }
     let k = arg_str(realm, args, 0)?;
     realm.host_data_mut::<FormDataData>(o).unwrap().fields.retain(|(kk, _)| *kk != k);
     fd_refresh_roots(realm, o);
@@ -3193,7 +3248,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     );
     realm.set_class_name(o, "XMLHttpRequest");
     let upload = realm.new_object_with_proto(Some(proto("XMLHttpRequestUpload")));
-    realm.define_property(o, "upload", Value::Object(upload), HIDDEN);
+    set_slot(realm, o, "upload", Value::Object(upload));
     Ok(Value::Object(o))
 }
 
@@ -3264,7 +3319,8 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
 
 fn xhr_set_request_header(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
-    let name = byte_string(realm, args, 0)?.to_ascii_lowercase();
+    // The name keeps its case on the wire (lookups ignore case).
+    let name = byte_string(realm, args, 0)?;
     let value = byte_string(realm, args, 1)?;
     let value = value.trim_matches([' ', '\t', '\r', '\n']);
     let d = realm.host_data_mut::<XhrData>(o).unwrap();
@@ -3274,10 +3330,10 @@ fn xhr_set_request_header(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
     if !rabbithole_net::mime::is_http_token(&name) || value.contains(['\0', '\r', '\n']) {
         return Err(crate::misc::dom_exception(realm, "SyntaxError", "Invalid HTTP header"));
     }
-    if forbidden_request_header(&name, value) {
+    if forbidden_request_header(&name.to_ascii_lowercase(), value) {
         return Ok(Value::Undefined);
     }
-    if let Some((_, current)) = d.headers.iter_mut().find(|(key, _)| *key == name) {
+    if let Some((_, current)) = d.headers.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(&name)) {
         current.push_str(", ");
         current.push_str(value);
     } else {
@@ -3333,7 +3389,7 @@ fn xhr_end(realm: &mut Realm, o: ObjectId, generation: u64, event: &str, loaded:
     let early_upload_abort = std::mem::take(&mut xhr.upload_before_dispatch) && event == "abort";
     fire_xhr_event(realm, o, "readystatechange");
     if early_upload_abort && xhr_generation(realm, o, generation) {
-        let upload = realm.obj(o).props.get(&PropertyKey::str("upload")).and_then(|property| property.value.as_object());
+        let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
         if let Some(upload) = upload {
             realm.native_root(Value::Object(upload));
             fire_xhr_progress(realm, upload, "abort", 0, None);
@@ -3429,12 +3485,21 @@ fn xhr_deliver(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
 fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let o = xhr_of(realm, &this)?;
     let value = arg(args, 0);
+    let document = crate::host::node_of(realm, &value).filter(|n| crate::node::node_type(*n) == crate::node::DOCUMENT_NODE);
     let (mut body, mut ct) = if value.is_nullish() {
         (None, None)
+    } else if let Some(doc) = document {
+        // XHR: a Document is serialized without requiring well-formedness
+        // (HTML serialization for HTML documents) and sent as UTF-8.
+        let html = with_doc(doc.doc, |d| d.is_html);
+        let markup = if html { crate::serialization::fragment(realm, doc, false, None) } else { crate::serialization::xml(realm, doc, false) };
+        let markup = markup.unwrap_or_default();
+        (Some(markup.into_bytes()), Some(if html { "text/html;charset=UTF-8" } else { "application/xml;charset=UTF-8" }.to_string()))
     } else {
         let (bytes, ct) = body_bytes_from_value(realm, &value)?;
         (Some(bytes), ct)
     };
+    let utf8_body = document.is_some() || value.is_string();
     let started = std::time::Instant::now();
     let (is_async, generation) = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
@@ -3446,8 +3511,13 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             ct = None;
         }
         if let Some(ct) = ct {
-            if !d.headers.iter().any(|(k, _)| k == "content-type") {
-                d.headers.push(("content-type".into(), ct));
+            match d.headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+                // An author type of a text body names UTF-8 as its charset.
+                Some((_, author)) if utf8_body => {
+                    if let Some(fixed) = rabbithole_net::mime::with_utf8_charset(author) { *author = fixed; }
+                }
+                Some(_) => {}
+                None => d.headers.push(("content-type".into(), ct)),
             }
         }
         d.sent = true;
@@ -3745,6 +3815,7 @@ fn xhr_response(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
 }
 
 fn xhr_response_xml(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    xhr_of(realm, &this)?;
     let rt = realm.get_str(this.clone(), "responseType")?;
     let rt = realm.to_rust_string(rt)?;
     if !rt.is_empty() && rt != "document" {
@@ -3815,6 +3886,10 @@ pub(crate) fn install(realm: &mut Realm) {
         realm.define_method(resp, name, 0, f);
     }
     realm.define_method(resp, "clone", 0, response_clone);
+    for (name, getter) in [("type", response_type as rabbithole_js::NativeFn), ("url", response_url), ("redirected", response_redirected), ("status", response_status),
+        ("ok", response_ok), ("statusText", response_status_text), ("headers", response_headers)] {
+        realm.define_accessor(resp, name, Some(getter), None, ACC);
+    }
     realm.define_property(resp, "body", Value::Null, HIDDEN);
     let resp_ctor = realm.obj(resp).props.get(&PropertyKey::str("constructor")).map(|p| p.value.clone()).unwrap_or(Value::Undefined);
     if let V::Object(c) = resp_ctor.v() {
@@ -3827,6 +3902,11 @@ pub(crate) fn install(realm: &mut Realm) {
         realm.define_method(req, name, 0, f);
     }
     realm.define_method(req, "clone", 0, request_clone);
+    for (name, getter) in [("method", request_method as rabbithole_js::NativeFn), ("url", request_url), ("headers", get_request_headers), ("destination", request_destination),
+        ("referrer", request_referrer), ("referrerPolicy", request_referrer_policy), ("mode", request_mode), ("credentials", request_credentials), ("cache", request_cache),
+        ("redirect", request_redirect), ("integrity", request_integrity), ("keepalive", request_keepalive), ("signal", request_signal)] {
+        realm.define_accessor(req, name, Some(getter), None, ACC);
+    }
     let g = realm.global();
     realm.define_method(g, "fetch", 1, fetch_fn);
     // FormData
@@ -3837,11 +3917,12 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(fd, "getAll", 1, fd_get_all);
     realm.define_method(fd, "has", 1, fd_has);
     realm.define_method(fd, "delete", 1, fd_delete);
-    realm.define_method(fd, "entries", 0, fd_entries);
+    let entries = realm.define_method(fd, "entries", 0, fd_entries);
     realm.define_method(fd, "keys", 0, fd_keys);
     realm.define_method(fd, "values", 0, fd_values);
     realm.define_method(fd, "forEach", 1, fd_for_each);
-    realm.define_symbol_method(fd, rabbithole_js::realm::SYM_ITERATOR, "[Symbol.iterator]", 0, fd_entries);
+    // @@iterator is the same function as entries (WebIDL pair iterator).
+    realm.define_property(fd, rabbithole_js::realm::SYM_ITERATOR, Value::Object(entries), HIDDEN);
     // Blob / File
     let blob = define_class(realm, "Blob", None, blob_ctor);
     realm.define_accessor(blob, "size", Some(blob_size), None, ACC);
@@ -3885,6 +3966,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_accessor(xhr, "timeout", Some(xhr_timeout), Some(xhr_set_timeout), ACC);
     realm.define_accessor(xhr, "withCredentials", Some(xhr_with_credentials), Some(xhr_set_with_credentials), ACC);
     realm.define_accessor(xhr, "responseType", Some(xhr_response_type), Some(xhr_set_response_type), ACC);
+    realm.define_accessor(xhr, "upload", Some(xhr_upload), None, ACC);
     for (k, v) in [("UNSENT", 0.0), ("OPENED", 1.0), ("HEADERS_RECEIVED", 2.0), ("LOADING", 3.0), ("DONE", 4.0)] {
         realm.define_property(xhr, k, Value::Number(v), 0);
     }

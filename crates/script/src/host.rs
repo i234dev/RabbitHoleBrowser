@@ -114,6 +114,8 @@ pub struct HostState {
     /// Private property keys for URL <-> query-list GC edges. The keys do
     /// not root any instances; the owning objects hold the traced values.
     pub url_links: (rabbithole_js::SymbolId, rabbithole_js::SymbolId),
+    /// Request/Response internal slots (`fetch::FETCH_SLOTS` order).
+    pub fetch_slots: Vec<rabbithole_js::SymbolId>,
     /// Private GC edges for files in form entries and the source of each iterator.
     pub form_data_files: rabbithole_js::SymbolId,
     /// Forms currently constructing their entry list in this realm.

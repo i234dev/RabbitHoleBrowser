@@ -83,6 +83,19 @@ pub fn parse_and_serialize(value: &str) -> Option<String> {
     MimeType::parse(value).map(MimeType::serialize)
 }
 
+/// XHR `send()`: a valid MIME type whose charset parameter is not UTF-8
+/// (ASCII case-insensitively), serialized with `charset=UTF-8`; None
+/// otherwise (the value is kept as is).
+pub fn with_utf8_charset(value: &str) -> Option<String> {
+    let mut mime = MimeType::parse(value)?;
+    let charset = mime.parameters.iter_mut().find(|(name, _)| name == "charset")?;
+    if charset.1.eq_ignore_ascii_case("UTF-8") {
+        return None;
+    }
+    charset.1 = "UTF-8".into();
+    Some(mime.serialize())
+}
+
 /// The charset parameter of a valid MIME type, if present.
 pub fn charset(value: &str) -> Option<String> {
     MimeType::parse(value)?.parameters.into_iter().find(|(name, _)| name == "charset").map(|(_, value)| value)
@@ -125,5 +138,8 @@ mod tests {
         let ct = from_content_type_headers(["invalid, Text/Plain; CHARSET=UTF-8", "text/plain; P=\"a,é;B\";p=x"].into_iter());
         assert_eq!(ct, "text/plain;p=\"a,é;B\";charset=UTF-8");
         assert_eq!(from_content_type_headers(["bad, */*, Image/PNG;Empty=\"\"; Bad Name=x;Bare;Q=cAse"].into_iter()), "image/png;empty=\"\";q=cAse");
+        assert_eq!(with_utf8_charset("text/x-thepiano;charset= waddup").as_deref(), Some("text/x-thepiano;charset=UTF-8"));
+        assert_eq!(with_utf8_charset("text/plain;charset=utf-8"), None);
+        assert_eq!(with_utf8_charset("text/plain"), None);
     }
 }
