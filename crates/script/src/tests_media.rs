@@ -197,6 +197,31 @@ fn web_audio_decode_play_and_offline_render() {
     assert!(out.contains("ended"), "{out}");
 }
 
+/// Effect nodes that pages build into their graphs (three.js audio, game
+/// engines) exist and pass audio through, so the graph still renders.
+#[test]
+fn web_audio_effect_nodes_connect_and_render() {
+    null_audio();
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        const off = new OfflineAudioContext(2, 100, 8000);
+        const osc = off.createOscillator();
+        osc.frequency.value = 1000;
+        const nodes = [off.createDynamicsCompressor(), off.createBiquadFilter(), off.createDelay(1), off.createStereoPanner(), off.createWaveShaper(), off.createAnalyser()];
+        log.push(nodes.every((n) => n instanceof AudioNode), nodes[0].threshold.value, nodes[1].type, nodes[5].fftSize);
+        const split = off.createChannelSplitter(2), merge = off.createChannelMerger(2);
+        log.push(split.numberOfOutputs, merge.numberOfInputs, typeof off.createConvolver().buffer);
+        let last = osc;
+        for (const n of nodes) last = last.connect(n);
+        last.connect(off.destination);
+        osc.start();
+        off.startRendering().then((b) => log.push('offline:' + b.length + ':' + b.getChannelData(0)[2].toFixed(3)));
+    "#);
+    let out = pump(&mut env, &mut host, 30.0, "log.some((e) => String(e).startsWith('offline'))", "log.join(',')");
+    assert_eq!(out.trim_matches('\''), "true,-24,lowpass,2048,2,2,object,offline:100:1.000", "{out}");
+}
+
 /// `<source>` selection skips a resource whose only track cannot be decoded
 /// (H.264 where it is unavailable) and plays the next playable source.
 #[cfg(not(windows))]
