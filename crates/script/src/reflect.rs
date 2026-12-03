@@ -81,6 +81,9 @@ pub(crate) enum Reflect {
 pub(crate) struct AttrSpec {
     pub attr: String,
     pub kind: Reflect,
+    /// A Trusted Types sink (script src, iframe srcdoc): the setter takes
+    /// a trusted value. Other reflections never check.
+    pub trusted: bool,
 }
 
 fn is_ascii_ws(c: char) -> bool {
@@ -398,7 +401,9 @@ fn reflect_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
             set(realm, &rabbithole_js::value::number_to_string(x));
         }
         _ => {
-            let s = realm.to_rust_string(v)?;
+            // (TrustedScriptURL / TrustedHTML or DOMString) for script src
+            // and iframe srcdoc.
+            let s = if spec.trusted { crate::element::attribute_value_arg(realm, n, None, &spec.attr, v)? } else { realm.to_rust_string(v)? };
             set(realm, &s);
         }
     }
@@ -407,7 +412,16 @@ fn reflect_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 
 /// Define `prop` on `proto` as an accessor reflecting attribute `attr`.
 pub(crate) fn reflect(realm: &mut Realm, proto: ObjectId, prop: &str, attr: &str, kind: Reflect) {
-    let data: Rc<dyn std::any::Any> = Rc::new(AttrSpec { attr: attr.to_string(), kind });
+    reflect_with(realm, proto, prop, attr, kind, false);
+}
+
+/// [`reflect`] for an attribute that is a Trusted Types sink.
+pub(crate) fn reflect_trusted(realm: &mut Realm, proto: ObjectId, prop: &str, attr: &str, kind: Reflect) {
+    reflect_with(realm, proto, prop, attr, kind, true);
+}
+
+fn reflect_with(realm: &mut Realm, proto: ObjectId, prop: &str, attr: &str, kind: Reflect, trusted: bool) {
+    let data: Rc<dyn std::any::Any> = Rc::new(AttrSpec { attr: attr.to_string(), kind, trusted });
     let g = realm.new_native_function_full(&format!("get {prop}"), 0, reflect_get, Some(data.clone()), vec![], false);
     let s = realm.new_native_function_full(&format!("set {prop}"), 1, reflect_set, Some(data), vec![], false);
     realm.define_accessor_values(proto, prop, Some(Value::Object(g)), Some(Value::Object(s)), ACC);

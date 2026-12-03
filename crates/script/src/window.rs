@@ -905,16 +905,18 @@ fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
 
 // ----------------------------------------------------------------- timers
 
-fn timer_callback_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Value, f64, Vec<Value>)> {
+fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsResult<(Value, f64, Vec<Value>)> {
     let cb = arg(args, 0);
     let cb = if realm.is_callable(&cb) {
         cb
-    } else if let V::String(s) = cb.v() {
-        // String code: compile to a function.
-        let src = format!("(function() {{\n{}\n}})", s.to_rust_string());
-        realm.eval(&src, "timer")?
     } else {
-        return Err(realm.throw_type_error("The callback provided as parameter 1 is not a function."));
+        // (Function or TrustedScript or DOMString): string code, through
+        // Trusted Types, compiled to a function.
+        let worker = state().borrow().worker_info.is_some();
+        let sink = format!("{} {method}", if worker { "WorkerGlobalScope" } else { "Window" });
+        let code = crate::csp::trusted_string(realm, "TrustedScript", cb, &sink)?;
+        let src = format!("(function() {{\n{}\n}})", code);
+        realm.eval(&src, "timer")?
     };
     let delay = match (args.get(1)).map(Value::v) {
         None | Some(V::Undefined) => 0.0,
@@ -946,12 +948,12 @@ pub(crate) fn queue_task(realm: &mut Realm, name: &str, f: rabbithole_js::Native
 }
 
 fn set_timeout(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (cb, delay, extra) = timer_callback_args(realm, args)?;
+    let (cb, delay, extra) = timer_callback_args(realm, args, "setTimeout")?;
     Ok(Value::Number(add_timer(realm, cb, delay, extra, false) as f64))
 }
 
 fn set_interval(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (cb, delay, extra) = timer_callback_args(realm, args)?;
+    let (cb, delay, extra) = timer_callback_args(realm, args, "setInterval")?;
     Ok(Value::Number(add_timer(realm, cb, delay, extra, true) as f64))
 }
 

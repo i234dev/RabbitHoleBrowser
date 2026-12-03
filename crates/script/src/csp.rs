@@ -265,7 +265,32 @@ pub(crate) fn nonce_for(realm: &Realm, referrer: &str) -> Option<String> {
 /// Does a policy of the realm's CSP list require Trusted Types for
 /// `'script'` sinks, enforced or report-only ("does sink type require
 /// trusted types?" with report-only policies included)?
+///
+/// Sinks on hot paths (innerHTML, setAttribute) call this: in a document
+/// realm the answer is cached until document 0 changes.
 pub(crate) fn trusted_types_required() -> bool {
+    let Some(st) = crate::host::try_state() else { return compute_trusted_types_required() };
+    let (worker, cached) = match st.try_borrow() {
+        Ok(s) => (s.worker_info.is_some() || s.worker_csp.is_some(), s.trusted_types_cache.get()),
+        Err(_) => return compute_trusted_types_required(),
+    };
+    if worker {
+        return compute_trusted_types_required();
+    }
+    let epoch = with_doc(0, |doc| doc.epoch());
+    if let Some((e, required)) = cached {
+        if e == epoch {
+            return required;
+        }
+    }
+    let required = compute_trusted_types_required();
+    if let Ok(s) = st.try_borrow() {
+        s.trusted_types_cache.set(Some((epoch, required)));
+    }
+    required
+}
+
+fn compute_trusted_types_required() -> bool {
     if !may_have_policies() {
         return false;
     }
