@@ -683,7 +683,10 @@
       }
       case 'circle': case 'ellipse': {
         const cx = len(el, 'cx', 'x'), cy = len(el, 'cy', 'y');
-        const rx = el.localName === 'circle' ? len(el, 'r', 'o') : len(el, 'rx', 'x'), ry = el.localName === 'circle' ? rx : len(el, 'ry', 'y');
+        // (An ellipse's missing or auto radius takes the other one.)
+        const auto = (a) => { const v = el.getAttribute(a); return v === null || v.trim() === 'auto'; };
+        let rx = el.localName === 'circle' ? len(el, 'r', 'o') : len(el, 'rx', 'x'), ry = el.localName === 'circle' ? rx : len(el, 'ry', 'y');
+        if (el.localName === 'ellipse') { if (auto('rx') && !auto('ry')) rx = ry; else if (auto('ry') && !auto('rx')) ry = rx; }
         if (rx <= 0 || ry <= 0) return '';
         return `M${cx + rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy + ry}A${rx} ${ry} 0 0 1 ${cx - rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy - ry}A${rx} ${ry} 0 0 1 ${cx + rx} ${cy}Z`;
       }
@@ -995,10 +998,17 @@
     const name = el.localName;
     if (GE && el instanceof GE) {
       let r = null;
-      for (const p of polysOf(el)) for (const [x, y] of p.pts) r = unionRect(r, { x, y, width: 0, height: 0 });
+      // (A subpath that is only a moveto adds nothing, unless it is all there is.)
+      const polys = polysOf(el);
+      const drawn = polys.filter((p) => p.pts.length > 1);
+      for (const p of drawn.length ? drawn : polys.slice(-1)) for (const [x, y] of p.pts) r = unionRect(r, { x, y, width: 0, height: 0 });
       return r;
     }
-    if (name === 'image' || name === 'foreignObject' || name === 'foreignobject') return { x: len(el, 'x', 'x'), y: len(el, 'y', 'y'), width: len(el, 'width', 'x'), height: len(el, 'height', 'y') };
+    if (name === 'image' || name === 'foreignObject' || name === 'foreignobject') {
+      // (An empty one has no bounding box and adds nothing to its parent's.)
+      const w = len(el, 'width', 'x'), h = len(el, 'height', 'y');
+      return w > 0 && h > 0 ? { x: len(el, 'x', 'x'), y: len(el, 'y', 'y'), width: w, height: h } : null;
+    }
     if (name === 'use') {
       const id = (el.getAttribute('href') || el.getAttribute('xlink:href') || '').replace(/^#/, '');
       const ref = id && el.ownerDocument.getElementById(id);
@@ -1019,6 +1029,8 @@
     let r = null;
     for (const c of el.children) {
       if (!(SG && c instanceof SG) || ['defs', 'symbol', 'clipPath', 'mask', 'pattern', 'marker', 'linearGradient', 'radialGradient'].includes(c.localName)) continue;
+      // (Children that are not rendered add nothing.)
+      try { if (g.getComputedStyle(c).display === 'none') continue; } catch (e) { /* rendered */ }
       let cr = bbox(c, depth + 1);
       if (!cr) continue;
       if (c instanceof g.SVGSVGElement) cr = mapRect(cr, new g.DOMMatrix([1, 0, 0, 1, c.x.baseVal.value, c.y.baseVal.value]).multiply(viewBoxMatrix(c)));
@@ -1027,12 +1039,15 @@
     }
     return r;
   }
+  let noBoxFor = () => false;
   if (SG) {
     const getBBox = function getBBox() {
+      // (A non-rendered element reports an empty box at the origin.)
+      if (!isOuterSvg(this) && this.isConnected && (this.localName === 'symbol' || noBoxFor(this))) return new g.DOMRect(0, 0, 0, 0);
       const r = bbox(this);
       if (r) return new g.DOMRect(r.x, r.y, r.width, r.height);
-      // (A shape with no geometry has an empty box at the origin.)
-      if (GE && this instanceof GE) return new g.DOMRect(0, 0, 0, 0);
+      // (A shape or container without geometry has an empty box at the origin.)
+      if (!(this instanceof g.SVGSVGElement)) return new g.DOMRect(0, 0, 0, 0);
       return nativeBBox ? nativeBBox.call(this) : new g.DOMRect();
     };
     hidden(SG.prototype, 'getBBox', getBBox);
@@ -1044,6 +1059,14 @@
     // Elements in non-rendered containers or display: none subtrees
     // generate no box (CSSOM View: no rect, an empty rect list).
     const NON_RENDERED = ['mask', 'clipPath', 'clippath', 'marker', 'linearGradient', 'lineargradient', 'radialGradient', 'radialgradient', 'pattern', 'filter', 'symbol', 'defs'];
+    // (getBBox measures elements in defs or clip paths as if rendered:
+    // only display: none subtrees report nothing.)
+    noBoxFor = (el) => {
+      for (let n = el; n && n.nodeType === 1 && isSvg(n); n = n.parentNode) {
+        try { if (g.getComputedStyle(n).display === 'none') return true; } catch (e) { return false; }
+      }
+      return false;
+    };
     const noBox = (el) => {
       if (!el.isConnected) return true;
       for (let n = el; n && n.nodeType === 1; n = n.parentNode) {
