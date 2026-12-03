@@ -690,7 +690,7 @@
   // Destination layout of readPixels RGBA8 rows under the PACK_* parameters.
   function packLayout(s, width, height) {
     const rowLength = s.version === 2 ? s.packRowLength || 0 : 0, skipPixels = s.version === 2 ? s.packSkipPixels || 0 : 0, skipRows = s.version === 2 ? s.packSkipRows || 0 : 0;
-    if (rowLength > 0 && skipPixels + width > rowLength) { flag(s, GL.INVALID_OPERATION); return null; }
+    if (skipPixels + width > (rowLength || width)) { flag(s, GL.INVALID_OPERATION); return null; }
     const row = (rowLength || width) * 4, stride = Math.ceil(row / s.packAlignment) * s.packAlignment;
     const start = skipRows * stride + skipPixels * 4;
     return { start, stride, length: width && height ? start + (height - 1) * stride + width * 4 : 0 };
@@ -731,7 +731,7 @@
       let view = dataView(source);
       if (srcOffset !== undefined) {
         const off = (srcOffset >>> 0) * (source.BYTES_PER_ELEMENT || 1);
-        if (off > view.byteLength) { flag(s, GL.INVALID_VALUE); return; }
+        if (off > view.byteLength) { flag(s, GL.INVALID_OPERATION); return; } // too little data, as for a short view
         view = view.subarray(off);
       }
       if (dims === 3 && (s.flipY || s.unpackPremultiplied)) { flag(s, GL.INVALID_OPERATION); return; }

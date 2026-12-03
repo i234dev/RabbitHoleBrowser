@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::glsl::ast::{Precision, Storage};
 use crate::glsl::types::{Base, SamplerDim, Scalar, Type};
-use crate::glsl::{Compiled, Interface};
+use crate::glsl::{self, Compiled, Interface};
 use crate::{gl, ActiveInfo, MAX_VERTEX_ATTRIBS};
 
 /// One active uniform: a non-struct, non-array-of-struct leaf, possibly an array of basic type.
@@ -192,6 +192,71 @@ fn leaves(name: &str, t: &Type, addr: u32, out: &mut Vec<(String, String, Type, 
     }
 }
 
+/// Rectangles (components per row, rows) a uniform occupies in the packing grid.
+fn uniform_items(ty: &Type, count: u32, out: &mut Vec<(u32, u32)>) {
+    let n = count * ty.array.unwrap_or(1);
+    match &ty.base {
+        Base::Vector(_, c) => out.push((*c as u32, n)),
+        // A mat2 takes two full rows; other matrices one row per column.
+        Base::Matrix(2, _) => out.push((4, 2 * n)),
+        Base::Matrix(c, r) => out.push((*r as u32, *c as u32 * n)),
+        Base::Struct(def) => {
+            for _ in 0..n {
+                for (_, field) in &def.fields {
+                    uniform_items(field, 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Greedy packing of uniform rectangles into a grid of `rows` × 4 components:
+/// widest first, each placed at the first free spot of its preferred columns.
+fn pack_uniforms(mut items: Vec<(u32, u32)>, rows: u32) -> bool {
+    items.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let total: u64 = items.iter().map(|&(c, r)| c as u64 * r as u64).sum();
+    if total > rows as u64 * 4 {
+        return false;
+    }
+    let rows = rows as usize;
+    let mut free = vec![[true; 4]; rows];
+    for (comps, height) in items {
+        let (comps, height) = (comps as usize, height as usize);
+        if height > rows {
+            return false;
+        }
+        let columns: &[usize] = match comps {
+            4 => &[0],
+            3 => &[0, 1],
+            2 => &[0, 2, 1],
+            _ => &[3, 2, 1, 0],
+        };
+        let mut placed = false;
+        'search: for &col in columns {
+            let mut run = 0;
+            for row in 0..rows {
+                if free[row][col..col + comps].iter().all(|f| *f) {
+                    run += 1;
+                    if run == height {
+                        for r in row + 1 - height..=row {
+                            free[r][col..col + comps].iter_mut().for_each(|f| *f = false);
+                        }
+                        placed = true;
+                        break 'search;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        if !placed {
+            return false;
+        }
+    }
+    true
+}
+
 fn used<'a>(c: &'a Compiled, storage: Storage) -> impl Iterator<Item = &'a Interface> {
     c.interface.iter().filter(move |i| i.storage == storage)
 }
@@ -239,6 +304,17 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
     }
     if packed > max_varying_vectors {
         return Err("too many varyings".into());
+    }
+    // Default-block uniforms each stage uses must fit its uniform vectors (ESSL 1.00 Appendix A.7).
+    let defaults = glsl::Limits::default();
+    for (c, max, stage) in [(&vertex, defaults.vertex_uniform_vectors, "vertex"), (&fragment, defaults.fragment_uniform_vectors, "fragment")] {
+        let mut items = Vec::new();
+        for u in used(c, Storage::Uniform).filter(|u| u.block.is_none() && u.used) {
+            uniform_items(&u.ty, 1, &mut items);
+        }
+        if !pack_uniforms(items, max) {
+            return Err(format!("too many uniforms in the {stage} shader"));
+        }
     }
     // gl_FragCoord/gl_PointCoord/gl_FrontFacing invariance must match gl_Position in ESSL 1.00.
     // Uniforms: same name must have the same type and precision in both stages.
@@ -629,4 +705,9 @@ impl Executable {
 fn word(bytes: &[u8], at: u32) -> u32 {
     let a = at as usize;
     bytes.get(a..a + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+}
+
+#[cfg(test)]
+pub(crate) fn pack_uniforms_for_tests(items: Vec<(u32, u32)>, rows: u32) -> bool {
+    pack_uniforms(items, rows)
 }

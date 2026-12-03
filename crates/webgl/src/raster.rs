@@ -91,8 +91,11 @@ impl Context {
         indices: &[u32],
         instances: u32,
     ) -> Result<()> {
-        self.validate_stencil_faces()?;
-        self.with_draw_framebuffer(|ctx| ctx.draw_instances_current(mode, indices, instances))
+        // Framebuffer completeness is checked first, then the WebGL stencil rule.
+        self.with_draw_framebuffer(|ctx| {
+            ctx.validate_stencil_faces()?;
+            ctx.draw_instances_current(mode, indices, instances)
+        })
     }
     /// WebGL 1.0 §6.11: with a stencil buffer and the stencil test on, front and back
     /// must agree on the reference value (clamped) and on both masks within its bits.

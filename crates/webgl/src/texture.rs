@@ -38,13 +38,22 @@ pub struct Unpack {
 /// ES 3.0 §3.8.3: the skipped pixels and rows must fit in UNPACK_ROW_LENGTH and
 /// (for 3D uploads) UNPACK_IMAGE_HEIGHT when those are set.
 fn check_unpack_rect(w: u32, h: u32, three: bool, unpack: &Unpack) -> Result<()> {
-    if unpack.row_length > 0 && unpack.skip_pixels as u64 + w as u64 > unpack.row_length as u64 {
+    // A zero ROW_LENGTH / IMAGE_HEIGHT means the width / height of the upload.
+    let row_length = if unpack.row_length > 0 { unpack.row_length } else { w };
+    if unpack.skip_pixels as u64 + w as u64 > row_length as u64 {
         return Err(Error::InvalidOperation);
     }
-    if three && unpack.image_height > 0 && unpack.skip_rows as u64 + h as u64 > unpack.image_height as u64 {
+    let image_height = if unpack.image_height > 0 { unpack.image_height } else { h };
+    if three && unpack.skip_rows as u64 + h as u64 > image_height as u64 {
         return Err(Error::InvalidOperation);
     }
     Ok(())
+}
+impl Unpack {
+    /// IMAGE_HEIGHT and SKIP_IMAGES only apply to 3D and array uploads.
+    fn for_target(&self, three: bool) -> Unpack {
+        if three { *self } else { Unpack { image_height: 0, skip_images: 0, ..*self } }
+    }
 }
 impl Default for Unpack {
     fn default() -> Self {
@@ -373,7 +382,7 @@ impl Context {
         if self.textures[&id].immutable_levels > 0 {
             return Err(Error::InvalidOperation);
         }
-        let texels = self.decode(w, h, d, format, ty, &fmt, data, unpack)?;
+        let texels = self.decode(w, h, d, format, ty, &fmt, data, &unpack.for_target(three))?;
         self.store_level(id, face, level as u32, Level { w, h, d, fmt, texels })
     }
 
@@ -517,7 +526,8 @@ impl Context {
         let (id, face, l) = self.sub_target(target, level, x, y, z, w, h, d)?;
         format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
         check_unpack_rect(w as u32, h as u32, matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY), unpack)?;
-        let texels = self.decode(w as u32, h as u32, d.max(1) as u32, format, ty, &l.fmt, Some(data), unpack)?;
+        let three = matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY);
+        let texels = self.decode(w as u32, h as u32, d.max(1) as u32, format, ty, &l.fmt, Some(data), &unpack.for_target(three))?;
         self.write_region(id, face, level as u32, [x, y, z], [w as u32, h as u32, d.max(1) as u32], &texels);
         Ok(())
     }
@@ -665,8 +675,14 @@ impl Context {
         let mut texels = Vec::with_capacity(w as usize * h as usize);
         for j in 0..h {
             for i in 0..w {
-                let p = pixel(x as i64 + i as i64, y as i64 + j as i64);
-                texels.push(format::from_framebuffer_rgba(format::rgba8_to_float(&p), &l.fmt));
+                let (px, py) = (x as i64 + i as i64, y as i64 + j as i64);
+                if px < 0 || py < 0 || px >= fw as i64 || py >= fh as i64 {
+                    // Texels whose source lies outside the read framebuffer keep their contents.
+                    let at = ((zoff as usize * l.h as usize + yoff as usize + j as usize) * l.w as usize) + xoff as usize + i as usize;
+                    texels.push(l.texels[at]);
+                    continue;
+                }
+                texels.push(format::from_framebuffer_rgba(format::rgba8_to_float(&pixel(px, py)), &l.fmt));
             }
         }
         self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w, h, 1], &texels);
