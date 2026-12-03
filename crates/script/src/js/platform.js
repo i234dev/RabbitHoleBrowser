@@ -349,107 +349,28 @@
   hidden(g, 'scheduler', make(Scheduler));
 
   // ----------------------------------------------------------- Trusted Types
-  const TT = Symbol('tt');
-  function trusted(C) { return class extends Object { constructor() { super(); ILLEGAL(); } toString() { return this[TT]; } toJSON() { return this[TT]; } }; }
-  const TrustedHTML = trusted(); const TrustedScript = trusted(); const TrustedScriptURL = trusted();
-  for (const [C, n] of [[TrustedHTML, 'TrustedHTML'], [TrustedScript, 'TrustedScript'], [TrustedScriptURL, 'TrustedScriptURL']]) { Object.setPrototypeOf(C.prototype, Object.prototype); Object.defineProperty(C, 'name', { value: n }); tag(C, n); }
-  TrustedHTML.fromLiteral = (s) => makeTrusted(TrustedHTML, Array.isArray(s) && s.raw ? s.join('') : String(s));
-  TrustedScript.fromLiteral = (s) => makeTrusted(TrustedScript, Array.isArray(s) && s.raw ? s.join('') : String(s));
-  TrustedScriptURL.fromLiteral = (s) => makeTrusted(TrustedScriptURL, Array.isArray(s) && s.raw ? s.join('') : String(s));
-  const makeTrusted = (C, v) => { const o = Object.create(C.prototype); hidden(o, TT, String(v)); return o; };
-  class TrustedTypePolicy {
-    constructor() { ILLEGAL(); }
-    get name() { return this[S].name; }
-    createHTML(input, ...args) { const f = this[S].rules.createHTML; if (!f) throw new TypeError(`Failed to execute 'createHTML' on 'TrustedTypePolicy': Policy ${this[S].name}'s TrustedTypePolicyOptions did not specify a 'createHTML' member.`); return makeTrusted(TrustedHTML, f(String(input), ...args) ?? ''); }
-    createScript(input, ...args) { const f = this[S].rules.createScript; if (!f) throw new TypeError(`Failed to execute 'createScript' on 'TrustedTypePolicy': Policy ${this[S].name}'s TrustedTypePolicyOptions did not specify a 'createScript' member.`); return makeTrusted(TrustedScript, f(String(input), ...args) ?? ''); }
-    createParserOptions(options = {}, ...args) { const f = this[S].rules.createParserOptions; const v = f ? f(options, ...args) : options; const o = Object.create(TrustedHTMLParserOptions.prototype); hidden(o, TT, Object.assign({}, v ?? {})); return o; }
-    createScriptURL(input, ...args) { const f = this[S].rules.createScriptURL; if (!f) throw new TypeError(`Failed to execute 'createScriptURL' on 'TrustedTypePolicy': Policy ${this[S].name}'s TrustedTypePolicyOptions did not specify a 'createScriptURL' member.`); return makeTrusted(TrustedScriptURL, f(String(input), ...args) ?? ''); }
-  }
-  tag(TrustedTypePolicy, 'TrustedTypePolicy');
-  class TrustedHTMLParserOptions { constructor() { ILLEGAL(); } }
-  tag(TrustedHTMLParserOptions, 'TrustedHTMLParserOptions');
-  define('TrustedHTMLParserOptions', TrustedHTMLParserOptions);
-  class TrustedTypePolicyFactory {
-    constructor() { ILLEGAL(); }
-    createPolicy(name, rules = {}) { const p = make(TrustedTypePolicy, { name: String(name), rules }); if (name === 'default') this[S].default = p; return p; }
-    isHTML(v) { return v instanceof TrustedHTML; }
-    isScript(v) { return v instanceof TrustedScript; }
-    isScriptURL(v) { return v instanceof TrustedScriptURL; }
-    get emptyHTML() { return makeTrusted(TrustedHTML, ''); }
-    get emptyScript() { return makeTrusted(TrustedScript, ''); }
-    getAttributeType(tagName, attr) { attr = String(attr).toLowerCase(); tagName = String(tagName).toLowerCase(); if (attr.startsWith('on')) return 'TrustedScript'; if ((tagName === 'script' && attr === 'src') || (tagName === 'iframe' && attr === 'srcdoc')) return tagName === 'script' ? 'TrustedScriptURL' : 'TrustedHTML'; return null; }
-    getPropertyType(tagName, prop) { prop = String(prop); if (prop === 'innerHTML' || prop === 'outerHTML' || prop === 'srcdoc') return 'TrustedHTML'; if (String(tagName).toLowerCase() === 'script') return prop === 'src' ? 'TrustedScriptURL' : prop === 'text' || prop === 'textContent' || prop === 'innerText' ? 'TrustedScript' : null; return null; }
-    get defaultPolicy() { return this[S].default || null; }
-  }
-  tag(TrustedTypePolicyFactory, 'TrustedTypePolicyFactory');
-  define('TrustedHTML', TrustedHTML);
-  define('TrustedScript', TrustedScript);
-  define('TrustedScriptURL', TrustedScriptURL);
-  define('TrustedTypePolicy', TrustedTypePolicy);
-  define('TrustedTypePolicyFactory', TrustedTypePolicyFactory);
-  hidden(g, 'trustedTypes', make(TrustedTypePolicyFactory, { default: null }));
-  // Trusted Types enforcement for the HTML parsing sinks (`*HTMLUnsafe`):
-  // with `require-trusted-types-for 'script'` in a CSP <meta>, a string goes
-  // through the default policy's createHTML (or the options through its
-  // createParserOptions), unless it is a TrustedHTML / the options are
-  // TrustedHTMLParserOptions. Returns { html, options } or throws TypeError.
-  const ttEnforced = () => {
-    const d = g.document;
-    if (!d || typeof d.querySelectorAll !== 'function') return false;
-    for (const m of d.querySelectorAll('meta[http-equiv]')) {
-      if (String(m.getAttribute('http-equiv')).toLowerCase() !== 'content-security-policy') continue;
-      if (/(^|;)\s*require-trusted-types-for\s+'script'/i.test(m.getAttribute('content') || '')) return true;
-    }
-    return false;
-  };
-  hidden(g, '__rhTrustedScriptSink', function (value, sink) {
-    if (value instanceof TrustedScript) return value[TT];
-    const text = value == null ? '' : String(value);
-    if (!ttEnforced()) return text;
-    const policy = g.trustedTypes[S].default;
-    const rules = policy ? policy[S].rules : null;
-    if (!rules || typeof rules.createScript !== 'function') {
-      throw new TypeError(`Failed to execute '${sink}': This document requires 'TrustedScript' assignment.`);
-    }
-    const result = rules.createScript(text, 'TrustedScript', sink);
-    if (result == null) throw new TypeError(`Failed to execute '${sink}': the default policy rejected the input.`);
-    return String(result);
-  });
-  const unvetted = (o) => !!o && typeof o === 'object' && (o.sanitizer !== undefined || o.runScripts === true);
-  // The options of a streaming sink (`stream*HTMLUnsafe`).
-  hidden(g, '__rhTrustedOptionsSink', function (options, sink) {
-    if (options instanceof TrustedHTMLParserOptions) return Object.assign({}, options[TT]);
-    if (!ttEnforced()) return options;
-    const policy = g.trustedTypes[S].default;
-    const rules = policy ? policy[S].rules : null;
-    if (rules && typeof rules.createParserOptions === 'function') {
-      const r = rules.createParserOptions(options === undefined || options === null ? {} : options, 'TrustedHTMLParserOptions', sink);
-      if (r === null || r === undefined) throw new TypeError(`Failed to execute '${sink}': the default policy's createParserOptions rejected the options.`);
-      return r;
-    }
-    if (unvetted(options)) throw new TypeError(`Failed to execute '${sink}': the parser options need a TrustedHTMLParserOptions.`);
-    return options;
-  });
+  // The interfaces and the enforcement algorithms live in the lazy
+  // 'trustedtypes' module. Sinks reach it only when the CSP list requires
+  // Trusted Types; otherwise a trusted value is just its string (and
+  // TrustedHTMLParserOptions are unwrapped through their brand).
+  const ttBrand = Symbol('TrustedHTMLParserOptions');
+  hidden(N, 'ttParserOptionsBrand', ttBrand);
+  const unwrapParserOptions = (o) => (o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, ttBrand) ? o[ttBrand]() : o);
+  hidden(g, '__rhTrustedScriptSink', function (value, sink) { return N.ttRequired() ? N.ttString('TrustedScript', value, sink) : value; });
+  hidden(g, '__rhTrustedOptionsSink', function (options, sink) { return N.ttRequired() ? N.ttOptions(options, sink) : unwrapParserOptions(options); });
   hidden(g, '__rhTrustedHTMLSink', function (html, options, sink) {
-    const vetted = options instanceof TrustedHTMLParserOptions;
-    const opts = vetted ? Object.assign({}, options[TT]) : options;
-    const isTrusted = html instanceof TrustedHTML;
-    const text = isTrusted ? html[TT] : String(html);
-    if (vetted || !ttEnforced()) return { html: text, options: opts };
-    const policy = g.trustedTypes[S].default;
-    const rules = policy ? policy[S].rules : null;
-    if (rules && typeof rules.createParserOptions === 'function') {
-      const r = rules.createParserOptions(opts === undefined || opts === null ? {} : opts, 'TrustedHTMLParserOptions', sink);
-      if (r === null || r === undefined) throw new TypeError(`Failed to execute '${sink}': the default policy's createParserOptions rejected the options.`);
-      return { html: text, options: r };
-    }
-    if (unvetted(opts)) throw new TypeError(`Failed to execute '${sink}': the parser options need a TrustedHTMLParserOptions.`);
-    if (isTrusted) return { html: text, options: opts };
-    if (!rules || typeof rules.createHTML !== 'function') throw new TypeError(`Failed to execute '${sink}': This document requires 'TrustedHTML' assignment.`);
-    const r = rules.createHTML(text, 'TrustedHTML', sink);
-    if (r === null || r === undefined) throw new TypeError(`Failed to execute '${sink}': the default policy's createHTML rejected the input.`);
-    return { html: String(r), options: opts };
+    return N.ttRequired() ? N.ttInput(html, options, sink, true) : { html: String(html), options: unwrapParserOptions(options) };
   });
+  // Called natively once the document requires Trusted Types. An element of
+  // another window's document follows that window's CSP list.
+  hidden(g, '__rhTrustedAttributeSink', function (element, ns, local, value) {
+    const d = element.ownerDocument, w = d && d.defaultView;
+    if (w && w !== g && typeof w.__rhTrustedAttributeCheck === 'function') return w.__rhTrustedAttributeCheck(element, ns, local, value);
+    return N.ttAttribute(element, ns, local, value);
+  });
+  hidden(g, '__rhTrustedAttributeCheck', function (element, ns, local, value) { return N.ttRequired() ? N.ttAttribute(element, ns, local, value) : value; });
+  hidden(g, '__rhTrustedStringSink', function (type, value, sink) { return N.ttString(type, value, sink); });
+  hidden(g, '__rhTrustedWriteSink', function (list, sink) { return N.ttWrite(list, sink); });
 
   // ------------------------------------------------------------- Fullscreen
   acc(g.Document, 'fullscreenEnabled', function () { return false; });

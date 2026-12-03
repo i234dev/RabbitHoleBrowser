@@ -138,7 +138,7 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
 fn report_inline(realm: &mut Realm, violation: &Violation, n: NodeRef) {
     let inline = Url::parse_absolute("about:inline");
     if let Some(u) = inline {
-        report_with_uri(realm, violation, &u, "inline", Some(n));
+        report_with_uri(realm, violation, &u, "inline", "", Some(n));
     }
 }
 
@@ -147,10 +147,10 @@ fn report(realm: &mut Realm, violation: &Violation, blocked: &Url, target: Optio
     let mut u = blocked.without_fragment();
     u.username.clear();
     u.password.clear();
-    report_with_uri(realm, violation, blocked, &u.to_string(), target);
+    report_with_uri(realm, violation, blocked, &u.to_string(), "", target);
 }
 
-fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blocked_uri: &str, target: Option<NodeRef>) {
+fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blocked_uri: &str, sample: &str, target: Option<NodeRef>) {
     let document_url = with_env(|env| env.document_url());
     let worker = crate::host::try_state().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.worker_info.is_some()));
     let global = Value::Object(realm.global());
@@ -175,7 +175,7 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         ("effectiveDirective", Value::str(&violation.effective_directive)),
         ("originalPolicy", Value::str(&violation.original_policy)),
         ("sourceFile", Value::str("")),
-        ("sample", Value::str("")),
+        ("sample", Value::str(sample)),
         ("disposition", Value::str(if violation.report_only { "report" } else { "enforce" })),
         ("statusCode", Value::Number(if document_url.is_http() { 200.0 } else { 0.0 })),
         ("lineNumber", Value::Number(0.0)),
@@ -266,4 +266,122 @@ pub(crate) fn nonce_for(realm: &Realm, referrer: &str) -> Option<String> {
         let has_url = Url::parse_absolute(referrer.strip_suffix("#inline").unwrap_or(referrer)).is_some();
         if has_url { None } else { entry.latest.clone() }
     })
+}
+
+// ------------------------------------------------------------ Trusted Types
+
+/// Does a policy of the realm's CSP list require Trusted Types for
+/// `'script'` sinks, enforced or report-only ("does sink type require
+/// trusted types?" with report-only policies included)?
+///
+/// Sinks on hot paths (innerHTML, setAttribute) call this: in a document
+/// realm the answer is cached for a state of `<head>` (its node and its
+/// first and last children), where `<meta>` policies are inserted; header
+/// policies do not change. A policy inserted in the middle of `<head>`
+/// applies once `<head>` next changes at either end.
+pub(crate) fn trusted_types_required() -> bool {
+    let Some(st) = crate::host::try_state() else { return compute_trusted_types_required() };
+    let (worker, cached) = match st.try_borrow() {
+        Ok(s) => (s.worker_info.is_some() || s.worker_csp.is_some(), s.trusted_types_cache.get()),
+        Err(_) => return compute_trusted_types_required(),
+    };
+    if worker {
+        return compute_trusted_types_required();
+    }
+    let key = with_doc(0, |doc| {
+        let html = doc.child_elements(Document::ROOT).next();
+        let head = html.and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
+        head.map(|h| (h, doc.node(h).first_child, doc.node(h).last_child))
+    });
+    if let Some((k, required)) = cached {
+        if k == key {
+            return required;
+        }
+    }
+    let required = compute_trusted_types_required();
+    if let Ok(s) = st.try_borrow() {
+        s.trusted_types_cache.set(Some((key, required)));
+    }
+    required
+}
+
+/// The state of document 0's `<head>` the Trusted Types cache is valid for.
+pub(crate) type HeadKey = Option<(rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>, Option<rabbithole_dom::NodeId>)>;
+
+fn compute_trusted_types_required() -> bool {
+    if !may_have_policies() {
+        return false;
+    }
+    policies().iter().any(|p| p.directive("require-trusted-types-for").is_some_and(|v| v.iter().any(|t| t.eq_ignore_ascii_case("'script'"))))
+}
+
+/// A cheap test before building the CSP list: no worker policies, no
+/// header policies and no `<meta>` policy in `<head>` means no policy.
+fn may_have_policies() -> bool {
+    if crate::host::try_state().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.worker_csp.is_some())) {
+        return true;
+    }
+    if with_env(|env| !env.csp_headers().is_empty()) {
+        return true;
+    }
+    with_doc(0, |doc| {
+        let head = doc.child_elements(Document::ROOT).next().and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
+        head.is_some_and(|head| doc.child_elements(head).any(|n| doc.is_element(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))))
+    })
+}
+
+/// Trusted Types: the string a sink taking `(TrustedHTML or DOMString)`
+/// (or TrustedScript / TrustedScriptURL, by `type_name`) gets: "get
+/// Trusted Type compliant string" once the CSP list requires Trusted
+/// Types, else plain string conversion.
+pub(crate) fn trusted_string(realm: &mut Realm, type_name: &str, value: Value, sink: &str) -> rabbithole_js::JsResult<String> {
+    if trusted_types_required() {
+        let global = Value::Object(realm.global());
+        let f = realm.get_str(global.clone(), "__rhTrustedStringSink")?;
+        if f.is_object() {
+            let v = realm.call(f, global, &[Value::str(type_name), value, Value::str(sink)])?;
+            return realm.to_rust_string(v);
+        }
+    }
+    realm.to_rust_string(value)
+}
+
+/// `__rhNative.ttRequired()`.
+pub(crate) fn tt_required_native(_realm: &mut Realm, _this: Value, _args: &[Value]) -> rabbithole_js::JsResult<Value> {
+    Ok(Value::Bool(trusted_types_required()))
+}
+
+/// `__rhNative.cspList()`: the realm's CSP list as
+/// `[{ policy, reportOnly, directives: { name: [values] } }]`.
+pub(crate) fn csp_list_native(realm: &mut Realm, _this: Value, _args: &[Value]) -> rabbithole_js::JsResult<Value> {
+    let mut out = Vec::new();
+    for p in policies() {
+        let o = realm.new_object();
+        realm.set_str(Value::Object(o), "policy", Value::str(&p.serialized))?;
+        realm.set_str(Value::Object(o), "reportOnly", Value::Bool(p.report_only))?;
+        let directives = realm.new_object();
+        for (name, values) in &p.directives {
+            let list: Vec<Value> = values.iter().map(|v| Value::str(v)).collect();
+            let list = realm.new_array_value(list);
+            realm.set_str(Value::Object(directives), name, list)?;
+        }
+        realm.set_str(Value::Object(o), "directives", Value::Object(directives))?;
+        out.push(Value::Object(o));
+    }
+    Ok(realm.new_array_value(out))
+}
+
+/// `__rhNative.cspReport(directive, blockedURI, sample, reportOnly,
+/// policy)`: report a violation found by script (Trusted Types) with a
+/// `securitypolicyviolation` event at the document (or worker global).
+pub(crate) fn csp_report_native(realm: &mut Realm, _this: Value, args: &[Value]) -> rabbithole_js::JsResult<Value> {
+    let directive = crate::host::arg_str(realm, args, 0)?;
+    let blocked = crate::host::arg_str(realm, args, 1)?;
+    let sample = crate::host::arg_str(realm, args, 2)?;
+    let report_only = realm.to_boolean(&crate::host::arg(args, 3));
+    let policy = crate::host::arg_str(realm, args, 4)?;
+    let violation = Violation { effective_directive: directive.clone(), violated_directive: directive, original_policy: policy, report_only };
+    let url = with_env(|env| env.document_url());
+    report_with_uri(realm, &violation, &url, &blocked, &sample, None);
+    Ok(Value::Undefined)
 }

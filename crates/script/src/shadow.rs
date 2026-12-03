@@ -1276,7 +1276,7 @@ fn sr_inner_html_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
 
 fn sr_inner_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let r = this_root(realm, &this)?;
-    let html = arg_str(realm, args, 0)?;
+    let html = crate::element::html_sink_arg(realm, args, 0, "ShadowRoot innerHTML")?;
     node::set_inner_html(realm, r, &html)?;
     drain_ce_reactions(realm);
     Ok(Value::Undefined)

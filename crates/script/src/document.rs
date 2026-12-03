@@ -851,21 +851,34 @@ fn hit_test_all(x: f32, y: f32) -> Vec<NodeId> {
 
 /// `document.write(...)` (HTML §8.4.3): markup goes to the document's
 /// script-created parser at its insertion point (see `docparser`).
-fn d_write(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let d = this_doc(realm, &this)?;
+/// The text of `document.write(...text)`: the concatenated strings, or
+/// with Trusted Types required, all TrustedHTML or one compliant string.
+fn write_text(realm: &mut Realm, args: &[Value], sink: &str) -> JsResult<String> {
+    if crate::csp::trusted_types_required() {
+        let global = Value::Object(realm.global());
+        let f = realm.get_str(global.clone(), "__rhTrustedWriteSink")?;
+        if f.is_object() {
+            let list = realm.new_array_value(args.to_vec());
+            let v = realm.call(f, global, &[list, Value::str(sink)])?;
+            return realm.to_rust_string(v);
+        }
+    }
     let mut text = String::new();
     for a in args {
         text.push_str(&realm.to_rust_string(a.clone())?);
     }
+    Ok(text)
+}
+
+fn d_write(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let d = this_doc(realm, &this)?;
+    let text = write_text(realm, args, "Document write")?;
     write_html(realm, d, &text)
 }
 
 fn d_writeln(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
-    let mut text = String::new();
-    for a in args {
-        text.push_str(&realm.to_rust_string(a.clone())?);
-    }
+    let mut text = write_text(realm, args, "Document writeln")?;
     text.push('\n');
     write_html(realm, d, &text)
 }

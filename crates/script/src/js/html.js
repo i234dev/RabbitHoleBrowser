@@ -158,20 +158,21 @@
       markup = String(html);
     } else {
       const iface = positional ? 'Node' : (g.ShadowRoot && node instanceof g.ShadowRoot ? 'ShadowRoot' : 'Element');
-      const r = g.__rhTrustedHTMLSink(html, opts, pos === 'html' ? `${iface} setHTMLUnsafe` : `${iface} ${pos}HTMLUnsafe`);
+      const r = ttGlobal(node).__rhTrustedHTMLSink(html, opts, pos === 'html' ? `${iface} setHTMLUnsafe` : `${iface} ${pos}HTMLUnsafe`);
       markup = r.html;
       opts = r.options;
+      if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
     }
     const runScripts = !safe && !!(opts && opts.runScripts);
     N.streamOpen(node, pos, { check: true });
     const cfg = streamSanitizerConfig(opts, safe);
     if (pos === 'html') {
-      N.setFragmentHTML(node,markup,runScripts,cfg ? elements => sanitizeCreated(elements,cfg,safe) : null);
+      N.setFragmentHTML(node, markup, runScripts, cfg ? (nodes) => N.sanitizeCreated(nodes, cfg) : null);
       return;
     }
     const h = N.streamOpen(node, pos, { runScripts, dsd: !!dsd });
-    sanitizeCreated(N.streamWrite(h, markup), cfg, safe);
-    sanitizeCreated(N.streamClose(h), cfg, safe);
+    N.streamWrite(h, markup, sanitizeWith(cfg));
+    N.streamClose(h, sanitizeWith(cfg));
   }
   void DF;
 
@@ -180,41 +181,18 @@
   // a WritableStream of strings parsed straight into the live tree by a
   // streaming fragment parser (__rhNative.streamOpen/Write/Close). The safe
   // variants never run scripts and sanitize what they insert.
+  // The Sanitizer API lives in the lazy 'sanitizer' module: it is only
+  // loaded when a method has to sanitize.
   function streamSanitizerConfig(opts, safe) {
-    const s = opts && opts.sanitizer;
-    if (s === undefined || s === null || s === 'default') {
-      if (!safe && s !== 'default') return null;
-      return { useDefaults: true, elements: null, removeElements: DEFAULT_REMOVE,
-        replaceWithChildrenElements: [], attributes: null, removeAttributes: ['is'] };
-    }
-    const cfg = (g.Sanitizer && s instanceof g.Sanitizer) ? s.get() : s;
-    if (typeof cfg !== 'object') throw new TypeError("Failed to execute: the sanitizer option is not a Sanitizer or SanitizerConfig.");
-    if (cfg.elements && cfg.removeElements) throw new TypeError("A sanitizer config cannot have both 'elements' and 'removeElements'.");
-    if (cfg.attributes && cfg.removeAttributes) throw new TypeError("A sanitizer config cannot have both 'attributes' and 'removeAttributes'.");
-    const names = (l) => (l ? Array.from(l, (e) => (typeof e === 'string' ? e : e.name)) : null);
-    const out = { elements: names(cfg.elements), removeElements: names(cfg.removeElements) || [], replaceWithChildrenElements: names(cfg.replaceWithChildrenElements) || [], attributes: names(cfg.attributes), removeAttributes: names(cfg.removeAttributes) || [] };
-    if (safe) for (const n of DEFAULT_REMOVE) if (!out.removeElements.includes(n) && !(out.elements && out.elements.includes(n) && n !== 'script')) out.removeElements.push(n);
-    if (safe && !out.removeElements.includes('script')) out.removeElements.push('script');
-    return out;
+    if (!safe && (opts === undefined || opts === null || opts.sanitizer === undefined)) return null;
+    return N.sanitizerConfig(opts, safe);
   }
-  function sanitizeCreated(els, cfg, safe) {
-    if (!cfg) return;
-    for (const el of els) {
-      const name = el.localName;
-      // HTML custom elements and customized built-ins require explicit opt-in.
-      if (cfg.removeElements.includes(name) ||
-          (cfg.useDefaults && el.namespaceURI === 'http://www.w3.org/1999/xhtml' && name.includes('-'))) {
-        el.remove(); continue;
-      }
-      if (cfg.replaceWithChildrenElements.includes(name)) { el.replaceWith(...el.childNodes); continue; }
-      if (cfg.elements && !cfg.elements.includes(name)) { el.remove(); continue; }
-      for (const a of Array.from(el.getAttributeNames())) {
-        const v = el.getAttribute(a) || '';
-        if (((safe || cfg.useDefaults) && (/^on/i.test(a) || ((a === 'href' || a === 'src' || a === 'action' || a === 'formaction') && /^\s*javascript:/i.test(v)))) || cfg.removeAttributes.includes(a) || (cfg.attributes && !cfg.attributes.includes(a))) el.removeAttribute(a);
-      }
-    }
-  }
+  const sanitizeWith = (cfg) => (cfg ? (nodes) => N.sanitizeCreated(nodes, cfg) : undefined);
   const isScriptEl = (n) => !!n && n.nodeType === 1 && n.localName === 'script' && (n.namespaceURI === 'http://www.w3.org/1999/xhtml' || n.namespaceURI === 'http://www.w3.org/2000/svg');
+  // Trusted Types follow the CSP of the node document's global (another
+  // frame's for an adopted node); documents without a browsing context
+  // use this realm's.
+  const ttGlobal = (n) => { const d = n.ownerDocument; const w = d && d.defaultView; return w && w.__rhTrustedHTMLSink ? w : g; };
   const isHTMLRoot = (n) => n.nodeType === 1 && n.namespaceURI === 'http://www.w3.org/1999/xhtml' && n.localName === 'html';
   function makeStream(node, pos, safe, opts) {
     if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
@@ -222,7 +200,8 @@
     if (!safe && g.__rhTrustedOptionsSink) {
       const iface = positional ? 'Node' : (g.ShadowRoot && node instanceof g.ShadowRoot ? 'ShadowRoot' : 'Element');
       const names = { html: 'streamHTMLUnsafe', append: 'streamAppendHTMLUnsafe', prepend: 'streamPrependHTMLUnsafe', before: 'streamBeforeHTMLUnsafe', after: 'streamAfterHTMLUnsafe', replaceWith: 'streamReplaceWithHTMLUnsafe' };
-      opts = g.__rhTrustedOptionsSink(opts, `${iface} ${names[pos]}`);
+      opts = ttGlobal(node).__rhTrustedOptionsSink(opts, `${iface} ${names[pos]}`);
+      if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
     }
     if (positional ? (node.parentNode && isHTMLRoot(node.parentNode)) : isHTMLRoot(node)) {
       throw domError("Failed to execute: cannot stream HTML into an html element.", 'HierarchyRequestError');
@@ -236,9 +215,9 @@
       write(chunk) {
         // DOMString conversion (a Symbol throws TypeError).
         const text = `${chunk}`;
-        sanitizeCreated(N.streamWrite(h, text), cfg, safe);
+        N.streamWrite(h, text, sanitizeWith(cfg));
       },
-      close() { sanitizeCreated(N.streamClose(h), cfg, safe); },
+      close() { N.streamClose(h, sanitizeWith(cfg)); },
       abort() { try { N.streamClose(h); } catch (e) { /* ignore */ } },
     });
   }
@@ -259,53 +238,25 @@
     }
   }
 
-  // ------------------------------------------------------------ Sanitizer
-
-  const DEFAULT_REMOVE = ['script', 'iframe', 'object', 'embed', 'frame', 'frameset', 'noscript', 'noembed', 'noframes', 'template', 'style', 'link', 'meta', 'base'];
-  function sanitize(html, sanitizer) {
-    const t = document.createElement('template');
-    t.innerHTML = html;
-    const cfg = sanitizer ? sanitizer.get() : { removeElements: DEFAULT_REMOVE };
-    const walk = (root) => {
-      for (const el of Array.from(root.querySelectorAll('*'))) {
-        const name = el.localName;
-        if ((cfg.removeElements || []).includes(name) || (cfg.elements && !cfg.elements.includes(name))) { el.remove(); continue; }
-        if ((cfg.replaceWithChildrenElements || []).includes(name)) { el.replaceWith(...el.childNodes); continue; }
-        for (const a of Array.from(el.getAttributeNames())) {
-          const v = el.getAttribute(a) || '';
-          if (/^on/i.test(a) || ((a === 'href' || a === 'src' || a === 'action' || a === 'formaction') && /^\s*javascript:/i.test(v)) || (cfg.removeAttributes || []).includes(a) || (cfg.attributes && !cfg.attributes.includes(a))) el.removeAttribute(a);
-        }
-      }
-    };
-    walk(t.content);
-    return t.innerHTML;
-  }
-  class Sanitizer {
-    constructor(config = {}) {
-      const c = typeof config === 'string' ? {} : (config || {});
-      hidden(this, S, {
-        elements: c.elements ? c.elements.map((e) => (typeof e === 'string' ? e : e.name)) : null,
-        removeElements: (c.removeElements || DEFAULT_REMOVE).map((e) => (typeof e === 'string' ? e : e.name)),
-        replaceWithChildrenElements: (c.replaceWithChildrenElements || []).map((e) => (typeof e === 'string' ? e : e.name)),
-        attributes: c.attributes ? c.attributes.map((e) => (typeof e === 'string' ? e : e.name)) : null,
-        removeAttributes: (c.removeAttributes || []).map((e) => (typeof e === 'string' ? e : e.name)),
-        comments: !!c.comments, dataAttributes: c.dataAttributes !== false,
-      });
+  // ------------------------------------------- Document.parseHTML{,Unsafe}
+  function parseDocument(html, opts, safe) {
+    if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
+    let markup;
+    if (safe) {
+      markup = String(html);
+    } else {
+      const r = g.__rhTrustedHTMLSink(html, opts, 'Document parseHTMLUnsafe');
+      markup = r.html;
+      opts = r.options;
+      if (opts !== undefined && opts !== null && typeof opts !== 'object') throw new TypeError('The options argument must be an object.');
     }
-    get() { const s = this[S]; return { elements: s.elements, removeElements: s.removeElements.slice(), replaceWithChildrenElements: s.replaceWithChildrenElements.slice(), attributes: s.attributes, removeAttributes: s.removeAttributes.slice(), comments: s.comments, dataAttributes: s.dataAttributes }; }
-    allowElement(e) { const n = typeof e === 'string' ? e : e.name; const s = this[S]; s.removeElements = s.removeElements.filter((x) => x !== n); if (s.elements && !s.elements.includes(n)) s.elements.push(n); return true; }
-    removeElement(e) { const n = typeof e === 'string' ? e : e.name; const s = this[S]; if (!s.removeElements.includes(n)) s.removeElements.push(n); return true; }
-    replaceElementWithChildren(e) { this[S].replaceWithChildrenElements.push(typeof e === 'string' ? e : e.name); return true; }
-    allowAttribute(a) { const n = typeof a === 'string' ? a : a.name; const s = this[S]; s.removeAttributes = s.removeAttributes.filter((x) => x !== n); if (s.attributes && !s.attributes.includes(n)) s.attributes.push(n); return true; }
-    removeAttribute(a) { this[S].removeAttributes.push(typeof a === 'string' ? a : a.name); return true; }
-    setComments(v) { this[S].comments = !!v; return true; }
-    setDataAttributes(v) { this[S].dataAttributes = !!v; return true; }
-    removeUnsafe() { const s = this[S]; for (const n of DEFAULT_REMOVE) if (!s.removeElements.includes(n)) s.removeElements.push(n); return true; }
+    const cfg = streamSanitizerConfig(opts, safe);
+    const doc = N.parseHTMLDocument(markup);
+    if (cfg) N.sanitizeTree(doc, cfg);
+    return doc;
   }
-  tag(Sanitizer, 'Sanitizer');
-  define('Sanitizer', Sanitizer);
-  g.Document.parseHTMLUnsafe = function (html) { return N.parseHTMLDocument(String(html)); };
-  g.Document.parseHTML = function (html, opts) { return N.parseHTMLDocument(sanitize(String(html), opts && opts.sanitizer instanceof Sanitizer ? opts.sanitizer : null)); };
+  g.Document.parseHTMLUnsafe = function (html, opts) { return parseDocument(html, opts, false); };
+  g.Document.parseHTML = function (html, opts) { return parseDocument(html, opts, true); };
 
   // -------------------------------------------------------- HTMLElement
 

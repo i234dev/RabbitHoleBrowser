@@ -324,7 +324,7 @@ fn contextual_fragment(realm: &mut Realm, doc: u32, start: Option<NodeId>, args:
     if args.is_empty() {
         return Err(realm.throw_type_error("Failed to execute 'createContextualFragment' on 'Range': 1 argument required, but only 0 present."));
     }
-    let html = arg_str(realm, args, 0)?;
+    let html = crate::csp::trusted_string(realm, "TrustedHTML", arg(args, 0), "Range createContextualFragment")?;
     // The context: the start node if it is an element, else its parent
     // element; none (or an HTML document's <html>) parses as <body>.
     let ctx = with_doc(doc, |d| {
