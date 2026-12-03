@@ -212,6 +212,14 @@ impl SvgTree {
         paint::render_element(&self.built, fonts, vp, id, m, w, h)
     }
 
+    /// The `<mask>` `id` for a CSS box `bbox` (`mask-image: url(#id)`),
+    /// as an RGBA image of `scale` pixels per CSS px whose luminance ×
+    /// alpha is the mask.
+    pub fn render_mask(&self, fonts: &FontContext, id: &str, bbox: Rect, scale: f32) -> Option<Image> {
+        let px = paint::render_mask(&self.built, fonts, id, bbox, scale)?;
+        Some(Image::new(px.w as u32, px.h as u32, filter::css::to_rgba(&px)))
+    }
+
     /// Draw into `canvas` filling `dest` (applies viewBox + preserveAspectRatio).
     pub fn render(&self, canvas: &mut Canvas, fonts: &FontContext, dest: Rect) {
         self.render_mode(canvas, fonts, dest, false);

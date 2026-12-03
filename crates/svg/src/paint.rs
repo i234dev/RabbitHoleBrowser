@@ -32,6 +32,49 @@ pub(crate) fn render_element(tree: &Built, fonts: &FontContext, viewport: (f32, 
     Some(crate::filter::css::from_black_white(&black, &white, w, h))
 }
 
+/// The content of the `<mask>` `id` for a CSS box of `bbox` size (user
+/// units, origin at the box), clipped to the mask region and rendered
+/// `scale` pixels per unit into a transparent buffer.
+pub(crate) fn render_mask(tree: &Built, fonts: &FontContext, id: &str, bbox: Rect, scale: f32) -> Option<crate::filter::Pixels> {
+    let &mask = tree.ids.get(id)?;
+    let Kind::Mask { units_bbox, content_bbox, x, y, width, height } = tree.nodes[mask].kind else { return None };
+    let frac = |l: Length| match l {
+        Length::Px(v) => v,
+        Length::Percent(p) => p / 100.0,
+    };
+    let (x, y, w, h) = (x.unwrap_or(Length::Percent(-10.0)), y.unwrap_or(Length::Percent(-10.0)), width.unwrap_or(Length::Percent(120.0)), height.unwrap_or(Length::Percent(120.0)));
+    let region = if units_bbox {
+        Rect::new(bbox.x + frac(x) * bbox.w, bbox.y + frac(y) * bbox.h, frac(w) * bbox.w, frac(h) * bbox.h)
+    } else {
+        Rect::new(x.resolve(bbox.w), y.resolve(bbox.h), w.resolve(bbox.w), h.resolve(bbox.h))
+    };
+    let (pw, ph) = ((bbox.w * scale).ceil().max(1.0) as usize, (bbox.h * scale).ceil().max(1.0) as usize);
+    if pw * ph > 1 << 24 {
+        return None;
+    }
+    let viewport = (bbox.w, bbox.h);
+    let render = |bg: Color| {
+        let mut c = Canvas::new(pw as u32, ph as u32);
+        c.clear(bg);
+        c.push_transform([scale, 0.0, 0.0, scale, -bbox.x * scale, -bbox.y * scale]);
+        c.push_clip(region);
+        if content_bbox {
+            c.push_transform([bbox.w, 0.0, 0.0, bbox.h, bbox.x, bbox.y]);
+        }
+        {
+            let mut p = Painter::new(tree, &mut c, fonts, viewport);
+            let props = Props::default().inherit(&tree.nodes[mask].spec, p.diag());
+            for &ch in &tree.nodes[mask].children.clone() {
+                p.paint_node(ch, &props);
+            }
+        }
+        c.data
+    };
+    let black = render(Color::BLACK);
+    let white = render(Color::WHITE);
+    Some(crate::filter::css::from_black_white(&black, &white, pw, ph))
+}
+
 pub struct Painter<'a> {
     pub tree: &'a Built,
     pub canvas: &'a mut Canvas,

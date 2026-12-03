@@ -1304,6 +1304,30 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// The mask of a box with `mask-image` layers: its mask layers painted
     /// like backgrounds (only their alpha matters). An image that has not
     /// loaded yet masks everything out, like in browsers.
+    /// A mask layer `url(#id)` naming an SVG `<mask>` of the document:
+    /// its content rendered for the box's border box.
+    fn svg_mask_image(&self, b: &LayoutBox, layer: &rabbithole_style::BackgroundLayer) -> Option<Arc<rabbithole_gfx::Image>> {
+        let rabbithole_style::BackgroundImage::Url(url) = &layer.image else { return None };
+        let (_, id) = url.rsplit_once('#')?;
+        let doc = self.ctx.doc;
+        let node = doc.element_by_id(id)?;
+        if !doc.tag(node)?.eq_ignore_ascii_case("mask") {
+            return None;
+        }
+        let svg = doc.ancestor_or_self(node, |a| doc.is_element(a, "svg"))?;
+        let styles = self.ctx.styles;
+        let style_of = |n: NodeId, prop: &str| -> Option<String> {
+            let s = styles.get(n)?;
+            match prop {
+                "display" if s.display.is_none() => Some("none".into()),
+                _ => s.svg_props.iter().find(|(p, _)| p == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
+            }
+        };
+        let tree = rabbithole_svg::SvgTree::from_dom(doc, svg, &style_of)?;
+        let bbox = Rect::new(0.0, 0.0, b.rect.w, b.rect.h);
+        tree.render_mask(self.ctx.fonts, id, bbox, 1.0).map(Arc::new)
+    }
+
     fn mask_items(&self, b: &LayoutBox) -> Option<Vec<DisplayItem>> {
         // `none` layers mask nothing; no image at all means no mask.
         if !b.style.mask_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None)) || b.rect.is_empty() {
@@ -1315,16 +1339,24 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         style.background_image = None;
         let geom = BoxGeometry { border: b.rect, padding: b.padding_rect(), content: b.content_rect, radii: [(0.0, 0.0); 4], border_width: style.border_width, scrolled: None };
         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
-        // Layers combined by other operators than `add`, or read by their
-        // luminance, are rendered one by one.
+        // Layers combined by other operators than `add`, read by their
+        // luminance, or referencing an SVG `<mask>`, are rendered one by one.
         let layers = &b.style.mask_layers;
-        if layers.iter().any(|l| l.mask_composite != 0 || l.mask_mode == 2) {
-            let parts = layers.iter().map(|l| {
-                let mut one = style.clone();
-                one.background_layers = vec![l.clone()];
-                let mut tmp = DisplayList::default();
-                background::paint_backgrounds(&mut tmp, &geom, &one, self.ctx.background_images, vp);
-                (tmp.items, l.mask_composite, l.mask_mode == 2)
+        let svg_masks: Vec<Option<Arc<rabbithole_gfx::Image>>> = layers.iter().map(|l| self.svg_mask_image(b, l)).collect();
+        if layers.iter().any(|l| l.mask_composite != 0 || l.mask_mode == 2) || svg_masks.iter().any(Option::is_some) {
+            let parts = layers.iter().zip(svg_masks).map(|(l, svg)| match svg {
+                // (An SVG mask is read by luminance unless mask-mode says alpha.)
+                Some(image) => {
+                    let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
+                    (vec![DisplayItem::Image { rect: b.rect, src, image, opacity: 1.0, pixelated: false }], l.mask_composite, l.mask_mode != 1)
+                }
+                None => {
+                    let mut one = style.clone();
+                    one.background_layers = vec![l.clone()];
+                    let mut tmp = DisplayList::default();
+                    background::paint_backgrounds(&mut tmp, &geom, &one, self.ctx.background_images, vp);
+                    (tmp.items, l.mask_composite, l.mask_mode == 2)
+                }
             }).collect();
             return Some(vec![DisplayItem::MaskComposite(parts)]);
         }
