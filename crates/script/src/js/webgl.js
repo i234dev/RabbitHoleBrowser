@@ -753,11 +753,14 @@
     // An ImageBitmap ignores the unpack flags and carries its own premultiplyAlpha choice.
     const flip = !bitmap && !!s.flipY, premult = bitmap ? image.premultiplyAlpha === 'premultiply' : !!s.unpackPremultiplied;
     const sx = s.unpackSkipPixels || 0, sy = s.unpackSkipRows || 0, rows = h * depth;
+    // Slice z of a 3D upload starts UNPACK_IMAGE_HEIGHT (default: h) rows after slice z-1.
+    const sliceRows = (target === 0x806F || target === 0x8C1A) && s.unpackImageHeight ? s.unpackImageHeight : h;
     let data = image.data, flipped = false;
-    if (w !== image.width || rows !== image.height || sx || sy) {
+    // (Slices of a flipped 3D upload come from the flipped whole image, so they are cut here too.)
+    if (w !== image.width || rows !== image.height || sx || sy || sliceRows !== h || (flip && depth > 1)) {
       data = new Uint8Array(w * rows * 4);
       for (let r = 0; r < rows; r++) {
-        const fy = sy + r; if (fy >= image.height) continue;
+        const fy = sy + Math.floor(r / h) * sliceRows + r % h; if (fy >= image.height) continue;
         const iy = flip ? image.height - 1 - fy : fy;
         for (let c = 0; c < w; c++) {
           const ix = sx + c; if (ix >= image.width) continue;
@@ -767,7 +770,7 @@
       }
       flipped = flip;
     }
-    if (sub) call(s, 'texSubImageDom', target, level, x, y, z, w, h, format, type, data, flip && !flipped, premult);
+    if (sub) call(s, 'texSubImageDom', target, level, x, y, z, w, h, depth, format, type, data, flip && !flipped, premult);
     else call(s, 'texImageDom', target, level, internal, format, type, w, h, depth, data, flip && !flipped, premult);
   }
 
