@@ -641,15 +641,21 @@
         cancel(reason) { if (transformer.cancel) return transformer.cancel.call(transformer, reason); return undefined; },
       }, readableStrategy.highWaterMark === undefined ? { highWaterMark: 0 } : readableStrategy);
       hidden(c, S, { readable: () => readableController, ts: this });
+      const failReadable = (e) => { try { readableController.error(e); } catch (err) { /* already closed or errored */ } };
       const writable = new WritableStream({
         start() { return started; },
+        // A failing transform or flush errors the readable side too
+        // (TransformStreamError), rejecting pending reads.
         write(chunk) {
-          if (transformer.transform) return transformer.transform.call(transformer, chunk, c);
-          c.enqueue(chunk);
-          return undefined;
+          if (!transformer.transform) { c.enqueue(chunk); return undefined; }
+          let r;
+          try { r = transformer.transform.call(transformer, chunk, c); } catch (e) { failReadable(e); throw e; }
+          return r !== null && typeof r === 'object' && typeof r.then === 'function' ? Promise.resolve(r).catch((e) => { failReadable(e); throw e; }) : r;
         },
         close() {
-          return Promise.resolve(transformer.flush ? transformer.flush.call(transformer, c) : undefined).then(() => { try { readableController.close(); } catch (e) {} });
+          let r;
+          try { r = transformer.flush ? transformer.flush.call(transformer, c) : undefined; } catch (e) { failReadable(e); throw e; }
+          return Promise.resolve(r).then(() => { try { readableController.close(); } catch (e) {} }, (e) => { failReadable(e); throw e; });
         },
         abort(reason) { readableController.error(reason); if (transformer.cancel) return transformer.cancel.call(transformer, reason); return undefined; },
       }, writableStrategy);
@@ -710,41 +716,39 @@
   tag(TextDecoderStream, 'TextDecoderStream');
 
   // ------------------------------------------------- compression streams
-  // Compression and decompression run natively (zlib / DEFLATE / gzip).
+  // Compression and decompression run natively and incrementally: each
+  // written chunk yields the output available so far (DEFLATE, zlib,
+  // gzip, Brotli). Errors (invalid, truncated or trailing data) error the
+  // stream after the output decoded before them.
   const N = g.__rhNative;
-  const FORMATS = ['deflate', 'deflate-raw', 'gzip'];
+  const FORMATS = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
   const toBytes = (chunk) => {
     if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
     if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (g.SharedArrayBuffer && chunk instanceof g.SharedArrayBuffer) throw new TypeError('The provided value is a SharedArrayBuffer.');
     throw new TypeError('The provided value is not of type \'(ArrayBuffer or ArrayBufferView)\'');
   };
-  const concat = (parts) => { const n = parts.reduce((s, p) => s + p.length, 0); const o = new Uint8Array(n); let i = 0; for (const p of parts) { o.set(p, i); i += p.length; } return o; };
+  function codecStream(self, iface, format, compress) {
+    format = String(format);
+    if (!FORMATS.includes(format)) throw new TypeError(`Failed to construct '${iface}': Unsupported compression format: '${format}'`);
+    const codec = N.codecNew(format, compress);
+    const emit = (r, c) => {
+      if (r.output.byteLength) c.enqueue(new Uint8Array(r.output));
+      if (r.error !== null) throw new TypeError(`Failed to execute '${compress ? 'compress' : 'decompress'}': ${r.error}`);
+    };
+    hidden(self, S, new TransformStream({
+      transform(chunk, c) { emit(N.codecPush(codec, toBytes(chunk)), c); },
+      flush(c) { emit(N.codecFinish(codec), c); },
+    }));
+  }
   class CompressionStream {
-    constructor(format) {
-      if (!FORMATS.includes(format)) throw new TypeError(`Failed to construct 'CompressionStream': Unsupported compression format: '${format}'`);
-      const parts = [];
-      hidden(this, S, new TransformStream({
-        transform(chunk) { parts.push(toBytes(chunk).slice()); },
-        flush(c) {
-          c.enqueue(new Uint8Array(N.deflate(concat(parts), format)));
-        },
-      }));
-    }
+    constructor(format) { codecStream(this, 'CompressionStream', format, true); }
     get readable() { return this[S].readable; }
     get writable() { return this[S].writable; }
   }
   tag(CompressionStream, 'CompressionStream');
   class DecompressionStream {
-    constructor(format) {
-      if (!FORMATS.includes(format)) throw new TypeError(`Failed to construct 'DecompressionStream': Unsupported compression format: '${format}'`);
-      const parts = [];
-      hidden(this, S, new TransformStream({
-        transform(chunk) { parts.push(toBytes(chunk).slice()); },
-        flush(c) {
-          c.enqueue(new Uint8Array(N.inflate(concat(parts), format)));
-        },
-      }));
-    }
+    constructor(format) { codecStream(this, 'DecompressionStream', format, false); }
     get readable() { return this[S].readable; }
     get writable() { return this[S].writable; }
   }
