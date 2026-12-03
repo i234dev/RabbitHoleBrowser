@@ -1402,6 +1402,7 @@ pub fn mask_value_valid(name: &str, comps: &[&[Token]]) -> Option<bool> {
         }),
         "mask-position" => layers().iter().all(|l| l.len() != 3 && super::clip_path::parse_position(l, &ctx).is_some()),
         "clip" => super::clip_path::parse_clip_rect(comps, &ctx).is_some(),
+        "vector-effect" => matches!(comps, [c] if values::ident(c).is_some_and(|k| matches!(k.as_str(), "none" | "non-scaling-stroke" | "non-scaling-size" | "non-rotation" | "fixed-position"))),
         _ => return None,
     })
 }
