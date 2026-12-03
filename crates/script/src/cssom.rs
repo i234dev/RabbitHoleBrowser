@@ -9,6 +9,7 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
+mod effects;
 mod grid;
 mod images;
 mod shapes;
@@ -1883,6 +1884,18 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::VerticalAlign::Super => "super".into(),
             rabbithole_style::VerticalAlign::Length(v) => px(v),
         },
+        "word-spacing" => match s.spacing_pct.map(|p| p[1]) {
+            // (An animated value no longer matches its percentage.)
+            Some((v, p)) if p != 0.0 && (v + p * s.font_size / 100.0 - s.word_spacing).abs() < 1e-3 => {
+                if v == 0.0 { format!("{}%", effects::num(p)) } else { position_css(&Length::Calc(v, p)) }
+            }
+            _ => px(s.word_spacing),
+        },
+        "outline-width" => px(s.outline_width),
+        "outline-offset" => if s.outline_offset_inset { "inset".into() } else { px(s.outline_offset) },
+        "flex-grow" => effects::num(s.flex_grow),
+        "flex-shrink" => effects::num(s.flex_shrink),
+        "order" => s.order.to_string(),
         "user-select" => "auto".into(),
         "content" => "normal".into(),
         p if p.starts_with("transition-") || p.starts_with("animation-") => timing_css(s, p).unwrap_or_default(),
