@@ -438,15 +438,14 @@ fn idna_label_chars_valid(label: &str) -> bool {
 
 /// domain to ASCII (UTS 46 ToASCII with the URL Standard's flags).
 pub fn domain_to_ascii(domain: &str, be_strict: bool) -> Option<String> {
-    if domain.is_ascii() {
-        let lower = domain.to_ascii_lowercase();
-        // Fast path: no punycode labels to validate.
-        if !lower.split('.').any(|l| l.starts_with("xn--")) {
-            if lower.is_empty() {
-                return None;
-            }
-            return Some(lower);
+    // Not strict, an ASCII domain is lowercased whatever ToASCII's outcome
+    // (web compatibility), so its labels, punycode ones included, are not
+    // validated.
+    if domain.is_ascii() && !be_strict {
+        if domain.is_empty() {
+            return None;
         }
+        return Some(domain.to_ascii_lowercase());
     }
     let mut mapped = String::with_capacity(domain.len());
     for c in domain.chars() {
@@ -1665,5 +1664,13 @@ mod tests {
         assert_eq!(u.path, "/static/client/a.svg");
         let opaque = Url::parse_absolute("mailto:a@b.c").unwrap();
         assert!(opaque.join("x").is_none());
+    }
+
+    #[test]
+    fn idna_ascii_domains_are_only_lowercased() {
+        // Not strict, ASCII domains skip validation (URL Standard).
+        assert_eq!(domain_to_ascii("XN--A.example", false).as_deref(), Some("xn--a.example"));
+        assert_eq!(domain_to_ascii("xn--1ug.example", false).as_deref(), Some("xn--1ug.example"));
+        assert_eq!(domain_to_ascii("xn--", false).as_deref(), Some("xn--"));
     }
 }
