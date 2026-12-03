@@ -1518,6 +1518,13 @@ impl LayoutTree {
         Some((b, coordinates))
     }
 
+    /// Whether `node`'s box is laid out turned a quarter (inside a
+    /// vertical writing-mode wrapper): its width and height are the
+    /// physical height and width.
+    pub fn box_turned(&self, doc: &rabbithole_dom::Document, node: NodeId) -> bool {
+        self.box_and_coordinates(doc, node).and_then(|(_, m)| m).is_some_and(|m| m[0].abs() < 0.5 && m[1].abs() > 0.5)
+    }
+
     /// Mutable [`LayoutTree::box_of`].
     pub fn box_of_mut(&mut self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&mut LayoutBox> {
         let path = guided_path(&self.root, doc, node)?;
