@@ -43,7 +43,7 @@ h5 { font-size: 0.83em; font-weight: bold; margin-block: 1.67em; }
 h6 { font-size: 0.67em; font-weight: bold; margin-block: 2.33em; }
 
 hr { color: gray; border-style: solid; border-width: 1px; margin: 0.5em auto; overflow: hidden; }
-fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0; }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0; }
 legend { padding: 0 2px; }
 center { text-align: -webkit-center; }
 
