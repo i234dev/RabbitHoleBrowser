@@ -281,7 +281,7 @@
   class IdleDeadline {
     constructor() { ILLEGAL(); }
     get didTimeout() { return this[S].didTimeout; }
-    timeRemaining() { return Math.max(0, this[S].deadline - nativeNow()); }
+    timeRemaining() { const st = this[S]; return Math.max(0, st.deadline - st.now()); }
   }
   tag(IdleDeadline, 'IdleDeadline');
   const idle = new Map();
@@ -296,7 +296,9 @@
       if (!idle.has(id)) return;
       idle.delete(id);
       const d = Object.create(IdleDeadline.prototype);
-      hidden(d, S, { didTimeout: timeout > 0 && nativeNow() - start >= timeout, deadline: nativeNow() + 49 });
+      // (The deadline's own global's clock: another realm's timeRemaining
+      // measures it against this time origin.)
+      hidden(d, S, { didTimeout: timeout > 0 && nativeNow() - start >= timeout, deadline: nativeNow() + 49, now: nativeNow });
       cb(d);
     }, 1);
     idle.set(id, t);
