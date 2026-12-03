@@ -644,8 +644,11 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let format = format::sized(internal).map_or(internal, |f| format::client_format(&f));
-        let fmt = format::resolve(internal, format, gl::UNSIGNED_BYTE, self.webgl2()).map_err(err_from)?;
-        if fmt.kind != Kind::Float || matches!(fmt.layout, Layout::Depth | Layout::DepthStencil) {
+        let fmt = match format::sized(internal).filter(|f| self.webgl2() && (matches!(f.kind, Kind::Int | Kind::Uint) || f.float)) {
+            Some(f) => f,
+            None => format::resolve(internal, format, gl::UNSIGNED_BYTE, self.webgl2()).map_err(err_from)?,
+        };
+        if matches!(fmt.kind, Kind::Depth) || matches!(fmt.layout, Layout::Depth | Layout::DepthStencil) {
             return Err(Error::InvalidOperation);
         }
         let (id, face) = self.bound_texture(target)?;
@@ -654,6 +657,14 @@ impl Context {
         }
         if matches!(target, gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A) && w != h {
             return Err(Error::InvalidValue);
+        }
+        if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
+            // Integer and float read buffers copy texels into a matching format.
+            let texels = self.copy_wide_texels(&fmt, x, y, w as u32, h as u32, None)?;
+            return self.store_level(id, face, level as u32, Level { w: w as u32, h: h as u32, d: 1, fmt, texels });
+        }
+        if fmt.kind != Kind::Float || fmt.float {
+            return Err(Error::InvalidOperation);
         }
         if let Some(src) = self.read_color_format() {
             // ES 3.0 §3.8.5: the destination may only take channels the source has, and a
@@ -688,7 +699,13 @@ impl Context {
     pub fn copy_tex_sub_image(&mut self, target: u32, level: i32, xoff: i32, yoff: i32, zoff: i32, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
         self.read_buffer()?;
         let (id, face, l) = self.sub_target(target, level, xoff, yoff, zoff, w, h, 1)?;
-        if l.fmt.kind != Kind::Float {
+        if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
+            let at = |i: u32, j: u32| ((zoff as usize * l.h as usize + yoff as usize + j as usize) * l.w as usize) + xoff as usize + i as usize;
+            let texels = self.copy_wide_texels(&l.fmt, x, y, w as u32, h as u32, Some(&|i, j| l.texels[at(i, j)]))?;
+            self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w as u32, h as u32, 1], &texels);
+            return Ok(());
+        }
+        if l.fmt.kind != Kind::Float || l.fmt.float {
             return Err(Error::InvalidOperation);
         }
         if let Some(src) = self.read_color_format() {
@@ -719,6 +736,51 @@ impl Context {
         }
         self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w, h, 1], &texels);
         Ok(())
+    }
+
+    /// Texels for copyTex*Image from an integer or float read buffer into `fmt`
+    /// (ES 3.0 §3.8.5: integer to integer of the same signedness, float to float).
+    /// Texels outside the read buffer keep `keep` (sub-image copies) or are zero.
+    fn copy_wide_texels(&self, fmt: &Format, x: i32, y: i32, w: u32, h: u32, keep: Option<&dyn Fn(u32, u32) -> [u32; 4]>) -> Result<Vec<[u32; 4]>> {
+        let (sw, sh, sfmt, src) = self.read_wide_image().ok_or(Error::InvalidOperation)?;
+        let compatible = match sfmt.kind {
+            Kind::Int | Kind::Uint => fmt.kind == sfmt.kind,
+            _ => fmt.kind == Kind::Float && fmt.float,
+        };
+        let (need, have) = (channels(fmt.layout), channels(sfmt.layout));
+        if !compatible || (0..4).any(|c| need[c] && (!have[c] || fmt.bits[c] != sfmt.bits[c])) {
+            return Err(Error::InvalidOperation);
+        }
+        let mut out = filled(w as usize * h as usize, [0u32; 4])?;
+        for j in 0..h {
+            for i in 0..w {
+                let (px, py) = (x as i64 + i as i64, y as i64 + j as i64);
+                let dst = &mut out[(j * w + i) as usize];
+                if px < 0 || py < 0 || px >= sw as i64 || py >= sh as i64 {
+                    if let Some(keep) = keep {
+                        *dst = keep(i, j);
+                    }
+                    continue;
+                }
+                let t = src[(py * sw as i64 + px) as usize];
+                *dst = if fmt.float {
+                    format::from_rgba(t.map(|c| f32::from_bits(c) as f64), fmt)
+                } else {
+                    let signed = fmt.kind == Kind::Int;
+                    let mut v: [u32; 4] = std::array::from_fn(|c| {
+                        let bits = fmt.bits[c];
+                        if bits == 0 || bits >= 32 { return t[c]; }
+                        let mask = (1u32 << bits) - 1;
+                        let x = t[c] & mask;
+                        if signed && x & (1 << (bits - 1)) != 0 { x | !mask } else { x }
+                    });
+                    format::mask_layout(&mut v, fmt.layout, 0, 1);
+                    v
+                };
+            }
+        }
+        let _ = sh;
+        Ok(out)
     }
 
     pub fn generate_mipmap(&mut self, target: u32) -> Result<()> {

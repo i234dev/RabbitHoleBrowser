@@ -62,6 +62,8 @@ pub(super) struct Renderbuffer {
     format: u32,
     /// RGBA8 color (rows bottom-up), depth and stencil storage as the format needs.
     color: Vec<u8>,
+    /// Integer and floating-point color as canonical texels (rows bottom-up).
+    wide: Vec<[u32; 4]>,
     depth: Vec<f32>,
     stencil: Vec<u8>,
     samples: u32,
@@ -69,12 +71,12 @@ pub(super) struct Renderbuffer {
 }
 impl Default for Renderbuffer {
     fn default() -> Self {
-        Self { width: 0, height: 0, format: gl::RGBA4, color: Vec::new(), depth: Vec::new(), stencil: Vec::new(), samples: 0, deleted: false }
+        Self { width: 0, height: 0, format: gl::RGBA4, color: Vec::new(), wide: Vec::new(), depth: Vec::new(), stencil: Vec::new(), samples: 0, deleted: false }
     }
 }
 impl Renderbuffer {
     fn bytes(&self) -> usize {
-        self.color.len() + self.depth.len() * 4 + self.stencil.len()
+        self.color.len() + self.wide.len() * 16 + self.depth.len() * 4 + self.stencil.len()
     }
 }
 
@@ -97,6 +99,44 @@ fn renderbuffer_bits(format: u32) -> Option<[u8; 6]> {
         gl::DEPTH32F_STENCIL8 => [0, 0, 0, 0, 32, 8],
         _ => return None,
     })
+}
+
+/// Integer and floating-point color images are drawn as canonical texels ("wide").
+pub(super) fn wide_format(f: &format::Format) -> bool {
+    // sRGB images too: writes encode linear colors, so untouched texels stay exact.
+    matches!(f.kind, Kind::Int | Kind::Uint) || (f.kind == Kind::Float && f.float) || f.srgb
+}
+pub(super) fn srgb_encode(l: f32) -> f32 {
+    let l = l.clamp(0.0, 1.0);
+    if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+pub(super) fn srgb_decode(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+/// A linear color stored into an image of `fmt` (encoded when sRGB).
+pub(super) fn color_texel(color: [f32; 4], fmt: &format::Format) -> [u32; 4] {
+    let c = if fmt.srgb { [srgb_encode(color[0]), srgb_encode(color[1]), srgb_encode(color[2]), color[3].clamp(0.0, 1.0)] } else { color };
+    format::from_rgba(c.map(|v| v as f64), fmt)
+}
+/// Float formats EXT_color_buffer_float makes color-renderable.
+fn float_renderable(internal: u32) -> bool {
+    matches!(internal, gl::R16F | gl::RG16F | gl::RGBA16F | gl::R32F | gl::RG32F | gl::RGBA32F | gl::R11F_G11F_B10F)
+}
+/// Kind of a draw buffer's image, for clears and output type checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BufferKind {
+    Normalized,
+    Float,
+    Int,
+    Uint,
+}
+fn buffer_kind(f: &format::Format) -> BufferKind {
+    match f.kind {
+        Kind::Int => BufferKind::Int,
+        Kind::Uint => BufferKind::Uint,
+        _ if f.float => BufferKind::Float,
+        _ => BufferKind::Normalized,
+    }
 }
 
 fn quantize_bits(v: u8, bits: u8) -> u8 {
@@ -129,6 +169,13 @@ impl BlitAxis {
         }
         Some(((numerator / denominator) as i64, (numerator % denominator) as f64 / denominator as f64))
     }
+}
+
+/// An integer or float draw image: canonical texels of `fmt`, row 0 at the bottom.
+#[derive(Clone, Debug)]
+pub(super) struct WideImage {
+    pub fmt: format::Format,
+    pub texels: Vec<[u32; 4]>,
 }
 
 /// A color image in GL orientation (row 0 at the bottom), RGBA8.
@@ -171,10 +218,12 @@ impl Context {
     }
     fn color_renderable(&self, a: Attach) -> bool {
         match a {
-            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| !r.color.is_empty() || r.width == 0),
+            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).is_some_and(|r| !r.color.is_empty() || !r.wide.is_empty() || r.width == 0),
             Attach::Texture { .. } => self.attach_format(a).is_some_and(|f| {
                 f.kind == Kind::Float && !f.float && !f.signed && matches!(f.layout, Layout::Rgba | Layout::Rgb | Layout::Rg | Layout::Red) && f.renderable
                     || (!self.webgl2() && f.kind == Kind::Float && !f.float && matches!(f.layout, Layout::Rgba | Layout::Rgb))
+                    || (self.webgl2() && matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable)
+                    || (self.webgl2() && self.has_ext("EXT_color_buffer_float") && float_renderable(f.internal))
             }),
             Attach::None => false,
         }
@@ -193,11 +242,81 @@ impl Context {
             Attach::None => false,
         }
     }
+    /// Canonical texels of an integer or float color attachment (GL orientation).
+    fn read_wide(&self, a: Attach) -> Option<Vec<[u32; 4]>> {
+        match a {
+            Attach::Renderbuffer(id) => self.renderbuffers.get(&id).map(|r| r.wide.clone()),
+            Attach::Texture { id, face, level, layer } => {
+                let l = self.textures.get(&id)?.level(face, level)?;
+                let plane = (l.w * l.h) as usize;
+                l.texels.get(layer as usize * plane..(layer as usize + 1) * plane).map(|t| t.to_vec())
+            }
+            Attach::None => None,
+        }
+    }
+    fn write_wide(&mut self, a: Attach, texels: &[[u32; 4]]) {
+        match a {
+            Attach::Renderbuffer(id) => {
+                if let Some(r) = self.renderbuffers.get_mut(&id) {
+                    if r.wide.len() == texels.len() {
+                        r.wide.copy_from_slice(texels);
+                    }
+                }
+            }
+            Attach::Texture { id, face, level, layer } => {
+                if let Some(t) = self.textures.get_mut(&id) {
+                    if let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) {
+                        let plane = (l.w * l.h) as usize;
+                        if let Some(dst) = l.texels.get_mut(layer as usize * plane..(layer as usize + 1) * plane) {
+                            if dst.len() == texels.len() {
+                                dst.copy_from_slice(texels);
+                            }
+                        }
+                    }
+                    t.refresh_surface_public();
+                }
+            }
+            Attach::None => {}
+        }
+    }
+    /// Kind of each draw buffer's image (None: no image or NONE).
+    pub(super) fn draw_buffer_kinds(&self) -> [Option<BufferKind>; MAX_COLOR_ATTACHMENTS] {
+        let mut out = [None; MAX_COLOR_ATTACHMENTS];
+        if self.draw_framebuffer == 0 {
+            out[0] = Some(BufferKind::Normalized);
+            return out;
+        }
+        let f = &self.framebuffers[&self.draw_framebuffer];
+        for i in 0..MAX_COLOR_ATTACHMENTS {
+            if f.draw_buffers[i] != gl::NONE && !f.colors[i].is_none() {
+                out[i] = self.attach_format(f.colors[i]).map(|fmt| buffer_kind(&fmt)).or(Some(BufferKind::Normalized));
+            }
+        }
+        out
+    }
+    /// Kind of the read buffer's color image.
+    pub(super) fn read_buffer_kind(&self) -> BufferKind {
+        self.read_color_format().map_or(BufferKind::Normalized, |f| buffer_kind(&f))
+    }
+    /// The read buffer's color image as canonical texels, when it is integer or float.
+    pub(super) fn read_wide_image(&self) -> Option<(u32, u32, format::Format, Vec<[u32; 4]>)> {
+        if self.read_framebuffer == 0 {
+            return None;
+        }
+        let a = self.read_attachment(self.read_framebuffer)?;
+        let fmt = self.attach_format(a).filter(|f| wide_format(f) && !f.srgb)?;
+        let (w, h) = self.attach_size(a)?;
+        Some((w, h, fmt, self.read_wide(a)?))
+    }
     /// Reads a color attachment as RGBA8 in GL orientation.
     fn read_color(&self, a: Attach) -> Option<Image> {
         match a {
             Attach::Renderbuffer(id) => {
                 let r = self.renderbuffers.get(&id)?;
+                if r.color.len() != r.width as usize * r.height as usize * 4 {
+                    // Integer/float storage: only texel paths read it.
+                    return Some(Image { width: r.width, height: r.height, bytes: vec![0; r.width as usize * r.height as usize * 4] });
+                }
                 Some(Image { width: r.width, height: r.height, bytes: r.color.clone() })
             }
             Attach::Texture { id, face, level, layer } => {
@@ -356,6 +475,21 @@ impl Context {
         if color && read == 0 && draw == 0 {
             return Err(Error::InvalidOperation);
         }
+        if color {
+            // ES 3.0 §4.3.3: integer images only blit to images of the same signedness,
+            // with NEAREST filtering.
+            let src_kind = self.read_buffer_kind();
+            for kind in self.draw_buffer_kinds().iter().flatten() {
+                let int_src = matches!(src_kind, BufferKind::Int | BufferKind::Uint);
+                let int_dst = matches!(kind, BufferKind::Int | BufferKind::Uint);
+                if (int_src || int_dst) && *kind != src_kind {
+                    return Err(Error::InvalidOperation);
+                }
+            }
+            if matches!(src_kind, BufferKind::Int | BufferKind::Uint) && filter == gl::LINEAR {
+                return Err(Error::InvalidOperation);
+            }
+        }
         let depth_attach = |c: &Context, f: u32| -> Option<Attach> {
             if f == 0 { c.default_depth_channel.then_some(Attach::None) } else { Some(c.framebuffers[&f].depth).filter(|a| !a.is_none()) }
         };
@@ -401,6 +535,7 @@ impl Context {
         let ay = BlitAxis { source: s[1], source_span: spans[1], destination: d[1], destination_span: spans[3] };
         let (scissor_on, scissor) = (self.scissor_enabled, self.scissor);
         let alpha = self.alpha_channel;
+        let src_wide = if color { self.read_wide_image() } else { None };
         // sRGB images are decoded before filtering and encoded on write (ES 3.0 §4.3.3).
         let srgb = |c: &Context, a: Attach| c.attach_format(a).is_some_and(|f| f.srgb);
         let src_srgb = src_color.is_some_and(|a| srgb(self, a));
@@ -421,8 +556,27 @@ impl Context {
                 for x in rect[0]..rect[2] {
                     let Some(sx) = ax.at(x, src_img.width) else { continue };
                     let at = ctx.pixel_index(x, y);
-                    if color {
+                    if color && src_wide.is_some() {
+                        // Integer and float sources copy texels (float LINEAR blits sample nearest).
+                        let (sw, _, sfmt, stex) = src_wide.as_ref().unwrap();
+                        let texel = stex[(sy.0 * *sw as i64 + sx.0) as usize];
+                        let float = sfmt.kind == Kind::Float;
+                        for i in 0..MAX_COLOR_ATTACHMENTS {
+                            if let Some(img) = ctx.wide_colors[i].as_mut() {
+                                img.texels[at] = if float { format::from_rgba(texel.map(|c| f32::from_bits(c) as f64), &img.fmt) } else { texel };
+                                continue;
+                            }
+                            let bytes = texel.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8);
+                            let target = if i == 0 { Some(&mut ctx.rgba) } else { ctx.extra_colors.get_mut(i - 1).and_then(|e| e.as_mut()) };
+                            if let (Some(target), true) = (target, float) {
+                                target[at * 4..at * 4 + 4].copy_from_slice(&bytes);
+                            }
+                        }
+                    } else if color {
                         let mut value = blit_sample(&src_img, sx, sy, filter == gl::LINEAR, src_srgb);
+                        for img in ctx.wide_colors.iter_mut().flatten() {
+                            img.texels[at] = color_texel(value.map(|c| (c / 255.0) as f32), &img.fmt);
+                        }
                         if (read == 0 || draw == 0) && !alpha {
                             value[3] = 255.;
                         }
@@ -631,7 +785,17 @@ impl Context {
             return Err(Error::InvalidEnum);
         }
         let webgl1_formats = matches!(format, gl::RGBA4 | gl::RGB565 | gl::RGB5_A1 | gl::DEPTH_COMPONENT16 | gl::STENCIL_INDEX8 | gl::DEPTH_STENCIL);
-        let bits = renderbuffer_bits(format).ok_or(Error::InvalidEnum)?;
+        // Integer formats (WebGL 2) and float formats (EXT_color_buffer_float) store texels.
+        let wide = format::sized(format).filter(|f| {
+            self.webgl2() && wide_format(f) && ((matches!(f.kind, Kind::Int | Kind::Uint) && f.renderable) || (float_renderable(format) && self.has_ext("EXT_color_buffer_float")))
+        });
+        if wide.is_some_and(|f| matches!(f.kind, Kind::Int | Kind::Uint)) && samples > 0 {
+            return Err(Error::InvalidOperation);
+        }
+        let bits = match wide {
+            Some(_) => [0; 6],
+            None => renderbuffer_bits(format).ok_or(Error::InvalidEnum)?,
+        };
         if !webgl1_formats && !self.webgl2() {
             return Err(Error::InvalidEnum);
         }
@@ -648,7 +812,7 @@ impl Context {
         let id = self.renderbuffer_binding;
         let old = self.renderbuffers.get(&id).ok_or(Error::InvalidOperation)?.bytes();
         let color = bits[..4].iter().any(|b| *b > 0);
-        let bytes = n * (if color { 4 } else { 0 } + if bits[4] > 0 { 4 } else { 0 } + if bits[5] > 0 { 1 } else { 0 });
+        let bytes = n * (if color { 4 } else { 0 } + if wide.is_some() { 16 } else { 0 } + if bits[4] > 0 { 4 } else { 0 } + if bits[5] > 0 { 1 } else { 0 });
         if self.renderbuffer_bytes.saturating_sub(old) + bytes > MAX_RENDERBUFFER_BYTES {
             return Err(Error::OutOfMemory);
         }
@@ -658,6 +822,10 @@ impl Context {
         rb.format = format;
         rb.samples = samples;
         rb.color = if color { [0u8, 0, 0, if bits[3] == 0 { 255 } else { 0 }].repeat(n) } else { Vec::new() };
+        rb.wide = match wide {
+            Some(f) => vec![if matches!(f.kind, Kind::Int | Kind::Uint) { [0, 0, 0, 0] } else { format::from_rgba([0.0; 4], &f) }; n],
+            None => Vec::new(),
+        };
         rb.depth = if bits[4] > 0 { vec![1.0; n] } else { Vec::new() };
         rb.stencil = if bits[5] > 0 { vec![0; n] } else { Vec::new() };
         self.renderbuffer_bytes = self.renderbuffer_bytes.saturating_sub(old) + bytes;
@@ -668,7 +836,19 @@ impl Context {
             return Err(Error::InvalidEnum);
         }
         let rb = self.renderbuffers.get(&self.renderbuffer_binding).ok_or(Error::InvalidOperation)?;
-        let bits = if rb.width == 0 && rb.height == 0 && rb.color.is_empty() && rb.depth.is_empty() { [0; 6] } else { renderbuffer_bits(rb.format).unwrap_or([0; 6]) };
+        let wide_bits = || {
+            format::sized(rb.format).filter(wide_format).map(|f| {
+                let present = |c: usize| match f.layout {
+                    Layout::Red => c == 0,
+                    Layout::Rg => c < 2,
+                    Layout::Rgb => c < 3,
+                    _ => true,
+                };
+                let size = |c: usize| if !present(c) { 0 } else if f.bits[c] == 0 { 32 } else { f.bits[c] };
+                [size(0), size(1), size(2), size(3), 0, 0]
+            })
+        };
+        let bits = if rb.width == 0 && rb.height == 0 && rb.color.is_empty() && rb.depth.is_empty() && rb.wide.is_empty() { [0; 6] } else { renderbuffer_bits(rb.format).or_else(wide_bits).unwrap_or([0; 6]) };
         Ok(match pname {
             gl::RENDERBUFFER_WIDTH => rb.width,
             gl::RENDERBUFFER_HEIGHT => rb.height,
@@ -1032,9 +1212,19 @@ impl Context {
         let size = colors.iter().chain([&depth_a, &stencil_a]).find_map(|a| self.attach_size(*a)).unwrap_or((0, 0));
         // Images for each draw buffer that selects an attached color image.
         let mut images: Vec<Option<(Attach, Vec<u8>)>> = Vec::new();
+        // Integer and float images are drawn as texels instead of RGBA8 bytes.
+        let mut wide: [Option<WideImage>; MAX_COLOR_ATTACHMENTS] = Default::default();
+        let mut wide_attach = [Attach::None; MAX_COLOR_ATTACHMENTS];
         for i in 0..MAX_COLOR_ATTACHMENTS {
             let a = colors[i];
-            images.push(if draw_buffers[i] != gl::NONE && !a.is_none() { self.read_color(a).map(|img| (a, img.bytes)) } else { None });
+            let selected = draw_buffers[i] != gl::NONE && !a.is_none();
+            if let Some(fmt) = self.attach_format(a).filter(|f| selected && wide_format(f)) {
+                wide[i] = self.read_wide(a).map(|texels| WideImage { fmt, texels });
+                wide_attach[i] = a;
+                images.push(None);
+                continue;
+            }
+            images.push(if selected { self.read_color(a).map(|img| (a, img.bytes)) } else { None });
         }
         let n = size.0 as usize * size.1 as usize;
         let primary = images[0].as_ref().map(|(_, b)| b.clone());
@@ -1050,6 +1240,7 @@ impl Context {
         let old_depth = std::mem::replace(&mut self.depth, depth);
         let old_stencil = std::mem::replace(&mut self.stencil, stencil);
         std::mem::swap(&mut self.extra_colors, &mut extra);
+        std::mem::swap(&mut self.wide_colors, &mut wide);
         let old_size = (self.width, self.height);
         let old_state = (self.alpha_channel, self.depth_test, self.depth_mask, self.color_mask, self.depth_bits);
         self.width = size.0;
@@ -1058,7 +1249,7 @@ impl Context {
         self.depth_test &= !depth_a.is_none();
         self.depth_mask &= !depth_a.is_none();
         self.depth_bits = depth_bits;
-        if primary.is_none() {
+        if primary.is_none() && self.wide_colors[0].is_none() {
             self.color_mask = [false; 4];
         }
         self.drawing_to_texture = true;
@@ -1071,6 +1262,12 @@ impl Context {
         let depth = std::mem::replace(&mut self.depth, old_depth);
         let stencil = std::mem::replace(&mut self.stencil, old_stencil);
         std::mem::swap(&mut self.extra_colors, &mut extra);
+        std::mem::swap(&mut self.wide_colors, &mut wide);
+        for (i, image) in wide.iter().enumerate() {
+            if let Some(image) = image {
+                self.write_wide(wide_attach[i], &image.texels);
+            }
+        }
         if let Some(a) = images[0].as_ref().map(|(a, _)| *a) {
             self.write_color(a, &rgba);
         }
