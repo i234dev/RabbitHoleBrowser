@@ -35,6 +35,8 @@
 
   // ---------------------------------------------------------- DOMMatrix
   const IDENT = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  // (The native helpers object is removed after setup.)
+  const transformList = g.__rhNative.cssomTransformList;
   // Column-major 4x4 like the spec's m11..m44 (m[i*4+j] = m(i+1)(j+1)).
   function mul(a, b) {
     const r = new Array(16).fill(0);
@@ -46,52 +48,53 @@
       }
     return r;
   }
-  function angle(v) {
-    const m = /^(-?[\d.e+-]+)(deg|rad|grad|turn)?$/i.exec(String(v).trim());
-    if (!m) return 0;
-    const n = parseFloat(m[1]);
-    switch ((m[2] || 'deg').toLowerCase()) {
-      case 'rad': return n;
-      case 'grad': return n * Math.PI / 200;
-      case 'turn': return n * 2 * Math.PI;
-      default: return n * Math.PI / 180;
-    }
-  }
-  function len(v) { return parseFloat(v) || 0; }
   function parseTransform(str) {
+    // (Parsed natively as a CSS <transform-list> of absolute values.)
+    const ops = transformList(String(str));
+    if (ops === null) throw new DOMException("Failed to parse '" + str + "'", 'SyntaxError');
     let m = IDENT();
     let is2D = true;
-    str = String(str).trim();
-    if (str === '' || str === 'none') return { m, is2D };
-    const re = /([a-zA-Z0-9]+)\(([^)]*)\)/g;
-    let match, any = false;
-    while ((match = re.exec(str))) {
-      any = true;
-      const fn = match[1].toLowerCase();
-      const a = match[2].split(/\s*,\s*|\s+/).filter(Boolean);
+    const rad = (d) => d * Math.PI / 180;
+    for (const [fn, ...a] of ops) {
       let t = IDENT();
       switch (fn) {
-        case 'matrix': t = [+a[0], +a[1], 0, 0, +a[2], +a[3], 0, 0, 0, 0, 1, 0, +a[4], +a[5], 0, 1]; break;
-        case 'matrix3d': t = a.map(Number); is2D = false; break;
-        case 'translate': t[12] = len(a[0]); t[13] = len(a[1] || 0); break;
-        case 'translatex': t[12] = len(a[0]); break;
-        case 'translatey': t[13] = len(a[0]); break;
-        case 'translatez': t[14] = len(a[0]); is2D = false; break;
-        case 'translate3d': t[12] = len(a[0]); t[13] = len(a[1]); t[14] = len(a[2]); is2D = false; break;
-        case 'scale': t[0] = +a[0]; t[5] = a[1] !== undefined ? +a[1] : +a[0]; break;
-        case 'scalex': t[0] = +a[0]; break;
-        case 'scaley': t[5] = +a[0]; break;
-        case 'scale3d': t[0] = +a[0]; t[5] = +a[1]; t[10] = +a[2]; is2D = false; break;
-        case 'rotate': case 'rotatez': { const r = angle(a[0]); t[0] = Math.cos(r); t[1] = Math.sin(r); t[4] = -Math.sin(r); t[5] = Math.cos(r); break; }
-        case 'skew': t[4] = Math.tan(angle(a[0])); t[1] = Math.tan(angle(a[1] || 0)); break;
-        case 'skewx': t[4] = Math.tan(angle(a[0])); break;
-        case 'skewy': t[1] = Math.tan(angle(a[0])); break;
-        default: throw new SyntaxError("Failed to parse '" + str + "'");
+        case 'matrix': t = [a[0], a[1], 0, 0, a[2], a[3], 0, 0, 0, 0, 1, 0, a[4], a[5], 0, 1]; break;
+        case 'matrix3d': t = a.slice(); is2D = false; break;
+        case 'translate': t[12] = a[0]; t[13] = a.length > 1 ? a[1] : 0; break;
+        case 'translatex': t[12] = a[0]; break;
+        case 'translatey': t[13] = a[0]; break;
+        case 'translatez': t[14] = a[0]; is2D = false; break;
+        case 'translate3d': t[12] = a[0]; t[13] = a[1]; t[14] = a[2]; is2D = false; break;
+        case 'scale': t[0] = a[0]; t[5] = a.length > 1 ? a[1] : a[0]; break;
+        case 'scalex': t[0] = a[0]; break;
+        case 'scaley': t[5] = a[0]; break;
+        case 'scalez': t[10] = a[0]; is2D = false; break;
+        case 'scale3d': t[0] = a[0]; t[5] = a[1]; t[10] = a[2]; is2D = false; break;
+        case 'rotate': { const r = rad(a[0]); t[0] = Math.cos(r); t[1] = Math.sin(r); t[4] = -Math.sin(r); t[5] = Math.cos(r); break; }
+        case 'rotatex': t = rotate3d(1, 0, 0, a[0]); is2D = false; break;
+        case 'rotatey': t = rotate3d(0, 1, 0, a[0]); is2D = false; break;
+        case 'rotate3d': t = rotate3d(a[0], a[1], a[2], a[3]); is2D = false; break;
+        case 'skew': t[4] = Math.tan(rad(a[0])); t[1] = Math.tan(rad(a.length > 1 ? a[1] : 0)); break;
+        case 'skewx': t[4] = Math.tan(rad(a[0])); break;
+        case 'skewy': t[1] = Math.tan(rad(a[0])); break;
+        case 'perspective': if (a.length && a[0] > 0) { t[11] = -1 / a[0]; } is2D = false; break;
       }
       m = mul(m, t);
     }
-    if (!any) throw new SyntaxError("Failed to parse '" + str + "'");
     return { m, is2D };
+  }
+  // A rotation by `deg` about (x, y, z), as `rotate3d()` (column-major).
+  function rotate3d(x, y, z, deg) {
+    const len = Math.hypot(x, y, z);
+    if (len === 0) return IDENT();
+    x /= len; y /= len; z /= len;
+    const a = deg * Math.PI / 180, s = Math.sin(a / 2), sc = s * Math.cos(a / 2), sq = s * s;
+    return [
+      1 - 2 * (y * y + z * z) * sq, 2 * (x * y * sq + z * sc), 2 * (x * z * sq - y * sc), 0,
+      2 * (x * y * sq - z * sc), 1 - 2 * (x * x + z * z) * sq, 2 * (y * z * sq + x * sc), 0,
+      2 * (x * z * sq + y * sc), 2 * (y * z * sq - x * sc), 1 - 2 * (x * x + y * y) * sq, 0,
+      0, 0, 0, 1,
+    ];
   }
   const NAMES = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
   class DOMMatrixReadOnly {

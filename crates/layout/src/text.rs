@@ -71,6 +71,9 @@ pub(crate) fn transform_style(text: &str, style: &ComputedStyle) -> String {
 /// previous text of the paragraph ends with a letter or digit, so
 /// `capitalize` leaves its first letter alone).
 pub(crate) fn transform_style_in(text: &str, style: &ComputedStyle, mid_word: bool) -> String {
+    if style.text_transform_extra & 4 != 0 {
+        return math_auto(text);
+    }
     if mid_word && style.text_transform == TextTransform::Capitalize {
         let mut out = transform_lang_from(text, TextTransform::Capitalize, style.lang, false);
         if style.text_transform_extra & 1 != 0 {
@@ -102,6 +105,35 @@ pub(crate) fn transform_style_in(text: &str, style: &ComputedStyle, mid_word: bo
         out = out.chars().map(full_size_kana).collect();
     }
     out
+}
+
+/// `text-transform: math-auto`: a lone character in its italic
+/// mathematical form (MathML Core §3.2.1.1).
+fn math_auto(text: &str) -> String {
+    let mut chars = text.trim().chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return text.to_string() };
+    let to = match c as u32 {
+        0x68 => 0x210E,
+        u @ 0x41..=0x5A => 0x1D434 + (u - 0x41),
+        u @ 0x61..=0x7A => 0x1D44E + (u - 0x61),
+        0x131 => 0x1D6A4,
+        0x237 => 0x1D6A5,
+        u @ 0x391..=0x3A1 => 0x1D6E2 + (u - 0x391),
+        0x3F4 => 0x1D6F3,
+        u @ 0x3A3..=0x3A9 => 0x1D6F4 + (u - 0x3A3),
+        0x2207 => 0x1D6FB,
+        u @ 0x3B1..=0x3C9 => 0x1D6FC + (u - 0x3B1),
+        0x2202 => 0x1D715,
+        0x3F5 => 0x1D716,
+        0x3D1 => 0x1D717,
+        0x3F0 => 0x1D718,
+        0x3D5 => 0x1D719,
+        0x3F1 => 0x1D71A,
+        0x3D6 => 0x1D71B,
+        _ => return text.to_string(),
+    };
+    let Some(t) = char::from_u32(to) else { return text.to_string() };
+    text.replacen(c, &t.to_string(), 1)
 }
 
 #[cfg(test)]

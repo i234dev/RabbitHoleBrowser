@@ -121,6 +121,12 @@ pub(super) fn specified_images(tokens: &[Token]) -> Option<String> {
         match c {
             [Token::Comma] => out.push_str(", "),
             [Token::Function(f), ..] if f.to_ascii_lowercase().ends_with("gradient") => out.push_str(&specified_gradient(c)?),
+            [Token::Function(f), ..] if f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set") => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(&specified_image_set(c)?)
+            }
             _ => {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
@@ -212,4 +218,52 @@ fn specified_gradient(c: &[Token]) -> Option<String> {
     }
     all.extend(stops);
     Some(format!("{name}({})", all.join(", ")))
+}
+
+/// `image-set()` (and `-webkit-image-set()`) in canonical form: each
+/// option an image (strings as `url()`), its resolution (`1x` when
+/// omitted) and its `type()`. None when invalid.
+fn specified_image_set(c: &[Token]) -> Option<String> {
+    use rabbithole_style::values::{components, is_ident, split_commas};
+    if !matches!(c.last(), Some(Token::CloseParen)) {
+        return None;
+    }
+    let inner = components(&c[1..c.len() - 1]);
+    let mut options = Vec::new();
+    for option in split_commas(&inner) {
+        let (mut image, mut res, mut ty) = (None, None, None);
+        for p in option {
+            match p {
+                [Token::String(u)] | [Token::Url(u)] if image.is_none() => image = Some(format!("url({})", tokens_to_css(&[Token::String(u.clone())]))),
+                [Token::Function(f), ..] if image.is_none() && f.eq_ignore_ascii_case("url") => image = Some(tokens_to_css(p)),
+                [Token::Function(f), ..] if image.is_none() && f.to_ascii_lowercase().ends_with("gradient") => image = Some(specified_gradient(p)?),
+                [Token::Function(f), ..] if ty.is_none() && f.eq_ignore_ascii_case("type") => {
+                    let [Token::Function(_), Token::String(t), Token::CloseParen] = p else { return None };
+                    ty = Some(format!("type({})", tokens_to_css(&[Token::String(t.clone())])));
+                }
+                [Token::Dimension(v, u)] if res.is_none() && *v >= 0.0 && matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm") => res = Some(tokens_to_css(p)),
+                // (A math function of resolution type, as already
+                // simplified: `calc(<n>dppx)`.)
+                [Token::Function(f), ..] if res.is_none() && f.eq_ignore_ascii_case("calc") => {
+                    let ok = p.iter().any(|t| matches!(t, Token::Dimension(_, u) if matches!(u.to_ascii_lowercase().as_str(), "x" | "dppx" | "dpi" | "dpcm")));
+                    if !ok {
+                        return None;
+                    }
+                    res = Some(tokens_to_css(p));
+                }
+                _ => return None,
+            }
+            if is_ident(p, "none") {
+                return None;
+            }
+        }
+        let image = image?;
+        let mut text = format!("{image} {}", res.unwrap_or_else(|| "1x".into()));
+        if let Some(t) = ty {
+            text.push(' ');
+            text.push_str(&t);
+        }
+        options.push(text);
+    }
+    (!options.is_empty()).then(|| format!("image-set({})", options.join(", ")))
 }
