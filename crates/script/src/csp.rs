@@ -267,7 +267,10 @@ pub(crate) fn nonce_for(realm: &Realm, referrer: &str) -> Option<String> {
 /// trusted types?" with report-only policies included)?
 ///
 /// Sinks on hot paths (innerHTML, setAttribute) call this: in a document
-/// realm the answer is cached until document 0 changes.
+/// realm the answer is cached for a state of `<head>` (its node and its
+/// first and last children), where `<meta>` policies are inserted; header
+/// policies do not change. A policy inserted in the middle of `<head>`
+/// applies once `<head>` next changes at either end.
 pub(crate) fn trusted_types_required() -> bool {
     let Some(st) = crate::host::try_state() else { return compute_trusted_types_required() };
     let (worker, cached) = match st.try_borrow() {
@@ -277,18 +280,25 @@ pub(crate) fn trusted_types_required() -> bool {
     if worker {
         return compute_trusted_types_required();
     }
-    let epoch = with_doc(0, |doc| doc.epoch());
-    if let Some((e, required)) = cached {
-        if e == epoch {
+    let key = with_doc(0, |doc| {
+        let html = doc.child_elements(Document::ROOT).next();
+        let head = html.and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
+        head.map(|h| (h, doc.node(h).first_child, doc.node(h).last_child))
+    });
+    if let Some((k, required)) = cached {
+        if k == key {
             return required;
         }
     }
     let required = compute_trusted_types_required();
     if let Ok(s) = st.try_borrow() {
-        s.trusted_types_cache.set(Some((epoch, required)));
+        s.trusted_types_cache.set(Some((key, required)));
     }
     required
 }
+
+/// The state of document 0's `<head>` the Trusted Types cache is valid for.
+pub(crate) type HeadKey = Option<(rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>, Option<rabbithole_dom::NodeId>)>;
 
 fn compute_trusted_types_required() -> bool {
     if !may_have_policies() {
