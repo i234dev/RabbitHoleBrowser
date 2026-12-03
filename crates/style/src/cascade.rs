@@ -2796,6 +2796,8 @@ fn is_inherited(name: &str) -> bool {
             | "accent-color" | "color-scheme" | "font-variation-settings" | "text-emphasis" | "text-emphasis-style"
             | "text-emphasis-color" | "text-emphasis-position" | "ruby-position" | "line-break" | "text-wrap-style" | "text-autospace"
             | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
+            | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
+            | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing" | "font-width"
             | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
 }
@@ -4536,7 +4538,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "font-stretch" | "font-width" => {
-            if let Some(w) = values::font_stretch(c0) {
+            if let Some(w) = values::font_stretch_value(c0) {
                 style.font_stretch = w;
             }
         }
@@ -4553,7 +4555,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             if let Some(f) = parse_font_shorthand(value) {
                 // Size was applied in pass 1; reset the rest to initial first.
                 style.font_style = f.style.unwrap_or(FontStyle::Normal);
-                style.font_stretch = f.stretch.unwrap_or(100);
+                style.font_stretch = f.stretch.map_or(100.0, values::keyword_stretch_exact);
                 style.font_weight = match &f.weight {
                     Some(w) => weight_of(w, parent).unwrap_or(400),
                     None => 400,

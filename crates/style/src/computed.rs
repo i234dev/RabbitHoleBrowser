@@ -1894,7 +1894,7 @@ pub struct ComputedStyle {
     /// 100..=900
     pub font_weight: u16,
     /// `font-stretch` (`font-width`) in percent; `normal` is 100.
-    pub font_stretch: u16,
+    pub font_stretch: f32,
     pub font_style: FontStyle,
     /// px; None = `normal`
     pub line_height: Option<f32>,
@@ -2376,7 +2376,7 @@ impl ComputedStyle {
             font_family: Family::Sans,
             font_size: 16.0,
             font_weight: 400,
-            font_stretch: 100,
+            font_stretch: 100.0,
             font_style: FontStyle::Normal,
             line_height: None,
             line_height_number: None,
@@ -2857,6 +2857,12 @@ impl ComputedStyle {
     }
 
     /// `perspective` in px (`None` = `none`).
+    /// The `font-stretch` for font selection, in whole percent (keywords
+    /// such as `semi-expanded`, 112.5%, select as 112%).
+    pub fn font_stretch_percent(&self) -> u16 {
+        (self.font_stretch + 0.49).floor().clamp(1.0, 1000.0) as u16
+    }
+
     pub fn perspective(&self) -> Option<f32> {
         self.transform3d.as_ref().and_then(|t| t.perspective)
     }

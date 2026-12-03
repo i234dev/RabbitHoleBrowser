@@ -884,6 +884,38 @@ pub fn font_stretch_keyword(name: &str) -> Option<u16> {
     })
 }
 
+/// A `font-stretch` keyword in percent, exactly (`semi-expanded` is
+/// 112.5%).
+pub fn font_stretch_keyword_exact(name: &str) -> Option<f32> {
+    font_stretch_keyword(name).map(keyword_stretch_exact)
+}
+
+/// The exact percentage of a keyword width given in whole percent.
+pub fn keyword_stretch_exact(w: u16) -> f32 {
+    match w {
+        62 | 87 | 112 => f32::from(w) + 0.5,
+        w => f32::from(w),
+    }
+}
+
+/// The `font-stretch` property value (keyword, non-negative percentage or
+/// a calculation, clamped at 0) in percent.
+pub fn font_stretch_value(c: &[Token]) -> Option<f32> {
+    match c {
+        [Token::Ident(s)] => font_stretch_keyword_exact(&s.to_ascii_lowercase()),
+        [Token::Percentage(p)] if *p >= 0.0 => Some(*p),
+        [Token::Function(_), ..] => {
+            let node = crate::color_calc::parse_tree(c)?;
+            if node.ty_with(crate::color_calc::Ty::PERCENT)? != crate::color_calc::Ty::PERCENT {
+                return None;
+            }
+            let v = node.eval(&|_| None, &calc_relative_px)?;
+            Some(if v.is_nan() { 0.0 } else { v.max(0.0) as f32 })
+        }
+        _ => None,
+    }
+}
+
 /// A single `font-stretch` value (keyword or non-negative percentage) in
 /// percent, clamped to the representable range.
 pub fn font_stretch(c: &[Token]) -> Option<u16> {
