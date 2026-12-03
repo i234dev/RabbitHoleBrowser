@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the Unicode 17.0.0 normalization data used by the JS engine.
+"""Generate the Unicode 17.0.0 normalization data of the rabbithole-unicode crate.
 
 Usage: gen_normalization_tables.py <ucd-dir> > \
-crates/js/src/builtins/string/normalization_data.rs
+crates/unicode/src/normalization_data.rs
 
 Inputs: https://www.unicode.org/Public/17.0.0/ucd/{UnicodeData,DerivedNormalizationProps}.txt
 The pinned hashes make regeneration independent of the host Python Unicode version.
@@ -75,16 +75,16 @@ print('//! Data license: https://www.unicode.org/license.txt')
 print('//! See tools/unicode/LICENSE-UNICODE.txt for the required notice.')
 for name, digest in EXPECTED.items():
     print(f'//! {name} SHA-256: {digest}')
-print('\npub(super) static COMBINING: &[(u32, u32, u8)] = &[')
+print('\npub(crate) static COMBINING: &[(u32, u32, u8)] = &[')
 for a, b, combining in ranges:
     print(f'    (0x{a:X}, 0x{b:X}, {combining}),')
-print('];\npub(super) static DECOMPOSITIONS: &[(u32, u16, u8, bool)] = &[')
+print('];\npub(crate) static DECOMPOSITIONS: &[(u32, u16, u8, bool)] = &[')
 for cp, offset, length, compatibility in decompositions:
     print(f'    (0x{cp:X}, {offset}, {length}, {str(compatibility).lower()}),')
-print('];\npub(super) static DECOMPOSED: &[u32] = &[')
+print('];\npub(crate) static DECOMPOSED: &[u32] = &[')
 for start in range(0, len(pool), 12):
     print('    ' + ', '.join(f'0x{cp:X}' for cp in pool[start:start + 12]) + ',')
-print('];\npub(super) static COMPOSITIONS: &[(u64, u32)] = &[')
+print('];\npub(crate) static COMPOSITIONS: &[(u64, u32)] = &[')
 for key, cp in sorted(compositions.items()):
     print(f'    (0x{key:X}, 0x{cp:X}),')
 print('];')
