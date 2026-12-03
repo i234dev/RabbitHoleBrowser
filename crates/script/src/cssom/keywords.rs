@@ -81,6 +81,31 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "hyphens" => ["none", "manual", "auto"].get(usize::from(s.hyphens)).copied().unwrap_or("manual").into(),
         "text-justify" => ["auto", "none", "inter-word", "inter-character"].get(usize::from(s.text_justify)).copied().unwrap_or("auto").into(),
         "text-align-last" => s.text_align_last.map_or("auto", text_align).into(),
+        "image-orientation" => if s.image_orientation_none { "none" } else { "from-image" }.into(),
+        "flex-flow" => {
+            let wrap = computed(s, "flex-wrap").unwrap_or_default();
+            let dir = match s.flex_direction {
+                rabbithole_style::FlexDirection::Row => "row",
+                rabbithole_style::FlexDirection::RowReverse => "row-reverse",
+                rabbithole_style::FlexDirection::Column => "column",
+                rabbithole_style::FlexDirection::ColumnReverse => "column-reverse",
+            };
+            if wrap == "nowrap" { dir.into() } else if dir == "row" { wrap } else { format!("{dir} {wrap}") }
+        }
+        "contain" => {
+            let (size, layout, style, paint) = (s.contain_size, s.contain_layout, s.contain_style, s.contain_paint);
+            if size && layout && style && paint { "strict".into() }
+            else if !size && !s.contain_inline_size && layout && style && paint { "content".into() }
+            else {
+                let parts: Vec<&str> = [(size, "size"), (s.contain_inline_size && !size, "inline-size"), (layout, "layout"), (style, "style"), (paint, "paint")]
+                    .into_iter().filter(|p| p.0).map(|p| p.1).collect();
+                if parts.is_empty() { "none".into() } else { parts.join(" ") }
+            }
+        }
+        "counter-reset" | "counter-increment" => {
+            let list = if prop == "counter-reset" { &s.counter_reset } else { &s.counter_increment };
+            if list.is_empty() { "none".into() } else { list.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ") }
+        }
         _ => return None,
     })
 }

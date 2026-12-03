@@ -154,7 +154,7 @@ const DISCRETE: &[&str] = &[
     "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
     "caption-side", "empty-cells", "font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
     "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
-    "font-language-override",
+    "font-language-override", "counter-reset", "counter-increment", "image-orientation",
 ];
 
 /// The properties a declaration of `name` animates.
