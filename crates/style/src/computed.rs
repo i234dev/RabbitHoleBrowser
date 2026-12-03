@@ -1366,6 +1366,56 @@ impl Default for BackgroundLayer {
     }
 }
 
+// ------------------------------------------------------- rare properties
+
+/// Rarely used properties, kept out of [`ComputedStyle`] itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RareProps {
+    /// `caret-color` (inherited; `None` = `auto`).
+    pub caret_color: Option<Color>,
+    /// `will-change` as written (not inherited; `None` = `auto`).
+    pub will_change: Option<std::rc::Rc<str>>,
+    /// `quotes` (inherited): 0 `auto`, 1 `none`, 2 `match-parent`, 3 the
+    /// strings in `ComputedStyle::quotes`.
+    pub quotes: u8,
+    /// `font-synthesis-weight` / `-position` are `auto` (inherited).
+    pub font_synthesis_weight: bool,
+    pub font_synthesis_position: bool,
+}
+
+impl Default for RareProps {
+    fn default() -> Self {
+        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true }
+    }
+}
+
+impl RareProps {
+    /// The inherited part of `rare` (`None` when all initial).
+    pub fn inherited(rare: Option<&std::rc::Rc<RareProps>>) -> Option<std::rc::Rc<RareProps>> {
+        let r = rare?;
+        if r.will_change.is_none() {
+            return Some(r.clone());
+        }
+        let own = RareProps { will_change: None, ..(**r).clone() };
+        (own != RareProps::default()).then(|| std::rc::Rc::new(own))
+    }
+}
+
+impl ComputedStyle {
+    /// The rare properties, all initial when unset.
+    pub fn rare(&self) -> std::borrow::Cow<'_, RareProps> {
+        match &self.rare {
+            Some(r) => std::borrow::Cow::Borrowed(r),
+            None => std::borrow::Cow::Owned(RareProps::default()),
+        }
+    }
+
+    /// Change the rare properties (copied when shared).
+    pub fn rare_mut(&mut self) -> &mut RareProps {
+        std::rc::Rc::make_mut(self.rare.get_or_insert_with(Default::default))
+    }
+}
+
 // ------------------------------------------------------- shadows / transforms
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1376,6 +1426,9 @@ pub struct Shadow {
     pub spread: f32,
     pub color: Color,
     pub inset: bool,
+    /// The color is not a legacy sRGB color: it interpolates in Oklab
+    /// (CSS Color 4 §12.1).
+    pub wide: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1609,7 +1662,9 @@ pub enum BasicShape {
     Ellipse { rx: ShapeRadius, ry: ShapeRadius, at: (Length, Length) },
     Polygon { evenodd: bool, points: Vec<(Length, Length)>, round: f32 },
     /// `path()`: SVG path data in px from the box origin.
-    Path { evenodd: bool, path: Vec<rabbithole_gfx::PathSeg> },
+    /// `source` keeps the path data as written (its relative and
+    /// horizontal / vertical commands), for interpolation with `shape()`.
+    Path { evenodd: bool, path: Vec<rabbithole_gfx::PathSeg>, source: Option<std::sync::Arc<str>> },
     Shape { evenodd: bool, from: (Length, Length), cmds: Vec<ShapeCommand> },
 }
 
@@ -2023,7 +2078,7 @@ pub struct ComputedStyle {
     /// 100..=900
     pub font_weight: u16,
     /// `font-stretch` (`font-width`) in percent; `normal` is 100.
-    pub font_stretch: u16,
+    pub font_stretch: f32,
     pub font_style: FontStyle,
     /// px; None = `normal`
     pub line_height: Option<f32>,
@@ -2426,6 +2481,8 @@ pub struct ComputedStyle {
     pub counter_reset: Vec<(String, i32)>,
     pub counter_increment: Vec<(String, i32)>,
     pub quotes: Vec<(String, String)>,
+    /// Rarely used properties (`None`: all initial), shared between styles.
+    pub rare: Option<std::rc::Rc<RareProps>>,
 
     // ---- interaction / misc
     pub pointer_events: PointerEvents,
@@ -2509,7 +2566,7 @@ impl ComputedStyle {
             font_family: Family::Sans,
             font_size: 16.0,
             font_weight: 400,
-            font_stretch: 100,
+            font_stretch: 100.0,
             font_style: FontStyle::Normal,
             line_height: None,
             line_height_number: None,
@@ -2711,6 +2768,7 @@ impl ComputedStyle {
             counter_reset: Vec::new(),
             counter_increment: Vec::new(),
             quotes: Vec::new(),
+            rare: None,
             pointer_events: PointerEvents::Auto,
             user_select: UserSelect::Auto,
             resize: Resize::None,
@@ -2822,6 +2880,7 @@ impl ComputedStyle {
             accent_color: parent.accent_color,
             color_scheme_dark: parent.color_scheme_dark,
             quotes: parent.quotes.clone(),
+            rare: RareProps::inherited(parent.rare.as_ref()),
             pointer_events: parent.pointer_events,
             user_select: parent.user_select,
             border_collapse: parent.border_collapse,
@@ -2925,6 +2984,7 @@ impl ComputedStyle {
             && self.accent_color == o.accent_color
             && self.color_scheme_dark == o.color_scheme_dark
             && self.quotes == o.quotes
+            && RareProps::inherited(self.rare.as_ref()) == RareProps::inherited(o.rare.as_ref())
             && self.pointer_events == o.pointer_events
             && self.user_select == o.user_select
             && self.border_collapse == o.border_collapse
@@ -2995,6 +3055,12 @@ impl ComputedStyle {
     }
 
     /// `perspective` in px (`None` = `none`).
+    /// The `font-stretch` for font selection, in whole percent (keywords
+    /// such as `semi-expanded`, 112.5%, select as 112%).
+    pub fn font_stretch_percent(&self) -> u16 {
+        (self.font_stretch + 0.49).floor().clamp(1.0, 1000.0) as u16
+    }
+
     pub fn perspective(&self) -> Option<f32> {
         self.transform3d.as_ref().and_then(|t| t.perspective)
     }

@@ -536,20 +536,20 @@ impl<'a> Layouter<'a> {
             // Consecutive text mostly shares its font: compare with the
             // last lookup before building the cache key.
             if let Some((families, weight, italic, stretch, f)) = &self.last_font {
-                if *weight == style.font_weight && *italic == style.is_italic() && *stretch == style.font_stretch && *families == style.font_family_list {
+                if *weight == style.font_weight && *italic == style.is_italic() && *stretch == style.font_stretch_percent() && *families == style.font_family_list {
                     return *f;
                 }
             }
-            let key = (style.font_family_list.join(","), style.font_weight, style.is_italic(), style.font_stretch);
+            let key = (style.font_family_list.join(","), style.font_weight, style.is_italic(), style.font_stretch_percent());
             let f = match self.font_cache.get(&key) {
                 Some(f) => *f,
                 None => {
-                    let f = self.ctx.fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch);
+                    let f = self.ctx.fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
                     self.font_cache.insert(key, f);
                     f
                 }
             };
-            self.last_font = Some((style.font_family_list.clone(), style.font_weight, style.is_italic(), style.font_stretch, f));
+            self.last_font = Some((style.font_family_list.clone(), style.font_weight, style.is_italic(), style.font_stretch_percent(), f));
             return f;
         }
         self.ctx.fonts.select(style.font_family, style.font_weight, style.is_italic())
@@ -1970,7 +1970,7 @@ impl<'a> Layouter<'a> {
             crate::background::object_view_box(style, n).map_or(n, |v| (v.w, v.h))
         });
         let fallback = if let Some(text) = b.text.as_deref().filter(|_| b.image.is_none()) {
-            let font = self.ctx.fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch);
+            let font = self.ctx.fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
             let width = self.ctx.fonts.shape(font, style.font_size, text, style.letter_spacing).last().map(|g| g.x + g.advance).unwrap_or(0.0);
             let lh = style.line_height.unwrap_or_else(|| self.ctx.fonts.normal_line_height(font, style.font_size));
             (width, lh)
