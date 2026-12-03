@@ -19,7 +19,8 @@ pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_PIXELS: usize = 4_194_304;
 pub const MAX_VERTEX_ATTRIBS: u32 = 16;
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-const MAX_DRAW_VERTICES: u32 = 65_536;
+/// Index and vertex counts a single draw may process (memory stays bounded by the work guard).
+const MAX_DRAW_VERTICES: u32 = 4_194_304;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -689,7 +690,7 @@ impl Context {
         if index >= MAX_VERTEX_ATTRIBS {
             return Err(Error::InvalidValue);
         }
-        if name.starts_with("gl_") {
+        if name.starts_with("gl_") || name.starts_with("webgl_") || name.starts_with("_webgl_") {
             return Err(Error::InvalidOperation);
         }
         self.programs

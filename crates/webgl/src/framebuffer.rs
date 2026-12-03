@@ -956,6 +956,13 @@ impl Context {
         }
         self.framebuffers.get(&self.draw_framebuffer).is_some_and(|f| !f.stencil.is_none())
     }
+    /// Format of the color image copies read from (the default framebuffer is RGBA8 or RGB8).
+    pub(super) fn read_color_format(&self) -> Option<format::Format> {
+        if self.read_framebuffer == 0 {
+            return format::sized(if self.alpha_channel { gl::RGBA8 } else { gl::RGB8 });
+        }
+        self.read_attachment(self.read_framebuffer).and_then(|a| self.attach_format(a))
+    }
     pub fn reads_default_framebuffer(&self) -> bool {
         self.read_framebuffer == 0
     }
