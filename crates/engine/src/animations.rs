@@ -130,6 +130,11 @@ enum Prop {
     BorderBottomLeftRadius,
     BoxShadow,
     TextShadow,
+    OutlineColor,
+    TabSize,
+    ObjectPosition,
+    TransformOrigin,
+    PerspectiveOrigin,
     /// A property that only animates discretely (one of [`DISCRETE`]):
     /// its value is copied from the computed style of a keyframe.
     Discrete(&'static str),
@@ -284,6 +289,11 @@ const ALL: &[Prop] = &[
     Prop::BorderBottomLeftRadius,
     Prop::BoxShadow,
     Prop::TextShadow,
+    Prop::OutlineColor,
+    Prop::TabSize,
+    Prop::ObjectPosition,
+    Prop::TransformOrigin,
+    Prop::PerspectiveOrigin,
 ];
 
 impl Prop {
@@ -388,6 +398,11 @@ impl Prop {
             Prop::BorderBottomLeftRadius => "border-bottom-left-radius",
             Prop::BoxShadow => "box-shadow",
             Prop::TextShadow => "text-shadow",
+            Prop::OutlineColor => "outline-color",
+            Prop::TabSize => "tab-size",
+            Prop::ObjectPosition => "object-position",
+            Prop::TransformOrigin => "transform-origin",
+            Prop::PerspectiveOrigin => "perspective-origin",
             Prop::Discrete(name) => name,
         }
     }
@@ -398,8 +413,15 @@ impl Prop {
         if name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case(self.name()) {
             return true;
         }
-        let n = name.to_ascii_lowercase();
-        let n = n.strip_prefix("-webkit-").unwrap_or(&n);
+        self.covered_by_lower(&name.to_ascii_lowercase())
+    }
+
+    /// [`Prop::covered_by`] for a trimmed, lowercase name.
+    fn covered_by_lower(self, n: &str) -> bool {
+        if n == "all" || n == self.name() {
+            return true;
+        }
+        let n = n.strip_prefix("-webkit-").unwrap_or(n);
         if n == self.name() {
             return true;
         }
@@ -424,7 +446,8 @@ impl Prop {
             "border-bottom" => matches!(self, BorderBottomColor | BorderBottomWidth),
             "border-left" => matches!(self, BorderLeftColor | BorderLeftWidth),
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
-            "outline" => self == OutlineWidth,
+            "outline" => matches!(self, OutlineWidth | OutlineColor),
+            "-moz-tab-size" => self == TabSize,
             "flex" => matches!(self, FlexGrow | FlexShrink),
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => self == BackgroundColor,
@@ -513,6 +536,13 @@ enum Val {
     /// `box-shadow` / `text-shadow`.
     Sh(Vec<rabbithole_style::Shadow>),
     Discrete(DiscreteValue),
+    /// `tab-size`: a number of spaces, or a length (px) when `true`.
+    Tab(f32, bool),
+    /// A position (`object-position`, `transform-origin` without its z,
+    /// `perspective-origin`).
+    Pair((Length, Length)),
+    /// `transform-origin`: x, y and z (px).
+    Origin((Length, Length), f32),
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -625,6 +655,11 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BorderBottomLeftRadius => Val::Radius(s.border_radii[3]),
         BoxShadow => Val::Sh(s.box_shadow.clone()),
         TextShadow => Val::Sh(s.text_shadow.clone()),
+        OutlineColor => Val::C(s.outline_color.unwrap_or(s.color)),
+        TabSize => Val::Tab(s.tab_size, s.tab_size_length),
+        ObjectPosition => Val::Pair(s.object_position),
+        TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
+        PerspectiveOrigin => Val::Pair(s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin)),
         Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
     }
 }
@@ -818,6 +853,21 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (OutlineWidth, Val::F(w)) => s.outline_width = snap_line_width(*w),
         (BoxShadow, Val::Sh(v)) => s.box_shadow = v.clone(),
         (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
+        (OutlineColor, Val::C(c)) => s.outline_color = Some(*c),
+        (OutlineColor, Val::Cw(c)) => s.outline_color = Some(c.to_gfx()),
+        (TabSize, Val::Tab(v, length)) => (s.tab_size, s.tab_size_length) = (v.max(0.0), *length),
+        (ObjectPosition, Val::Pair(p)) => s.object_position = *p,
+        (TransformOrigin, Val::Origin(p, z)) => {
+            s.transform_origin = *p;
+            if *z != 0.0 || s.transform3d.is_some() {
+                s.transform3d_mut().origin_z = *z;
+            }
+        }
+        (PerspectiveOrigin, Val::Pair(p)) => {
+            if s.transform3d.is_some() || *p != (Length::Percent(50.0), Length::Percent(50.0)) {
+                s.transform3d_mut().perspective_origin = *p;
+            }
+        }
         (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
@@ -1776,6 +1826,9 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(*x, *y, t)))
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
+        (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
+        (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
+        (Val::Tab(x, f), Val::Tab(y, g)) if f == g => Val::Tab(lerp(*x, *y, t).max(0.0), *f),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         // Integers interpolate rounded to the nearest (CSS Values 4 §3.1).
         (Val::Count(Some(x)), Val::Count(Some(y))) => Val::Count(Some((lerp(*x as f32, *y as f32, t) + 0.5 + 1e-4).floor().max(1.0) as u32)),
@@ -2156,11 +2209,6 @@ fn now_ms(engine: &Engine) -> f64 {
     engine.start.elapsed().as_secs_f64() * 1000.0
 }
 
-/// The transition entry (duration s, delay s, easing) covering `p`.
-fn transition_for(style: &ComputedStyle, p: Prop) -> Option<&rabbithole_style::Transition> {
-    style.transitions.iter().rev().find(|t| p.covered_by(&t.property))
-}
-
 impl Engine {
     /// Start / cancel effects after a restyle. `changes` lists the
     /// elements whose computed style changed (incremental restyle);
@@ -2277,6 +2325,8 @@ impl Engine {
         }
         let mut seen = Vec::with_capacity(discrete.len());
         discrete.retain(|p| if seen.contains(p) { false } else { seen.push(*p); true });
+        // (`transition-property` names lowercased once, not for each property.)
+        let names: Vec<String> = after.transitions.iter().map(|t| t.property.trim().to_ascii_lowercase()).collect();
         for p in ALL.iter().copied().chain(discrete) {
             // A script animation overrides both the before- and the
             // after-change value: no transition.
@@ -2284,7 +2334,7 @@ impl Engine {
                 continue;
             }
             let running = page.anim.transitions.iter().position(|t| t.node == node && t.prop == p);
-            let spec = transition_for(after, p).filter(|t| t.duration.max(0.0) + t.delay > 0.0);
+            let spec = names.iter().rposition(|n| p.covered_by_lower(n)).map(|i| &after.transitions[i]).filter(|t| t.duration.max(0.0) + t.delay > 0.0);
             if running.is_none() && spec.is_none() { continue; }
             let to = get(after, p);
             let from = match running {
@@ -2933,6 +2983,15 @@ fn add_values(under: &Val, v: &Val) -> Val {
         }
         (Val::Fl(a), Val::Fl(b)) => Val::Fl(a.iter().chain(b.iter()).cloned().collect()),
         (Val::Sh(a), Val::Sh(b)) => Val::Sh(a.iter().chain(b.iter()).copied().collect()),
+        (Val::Pair(a), Val::Pair(b)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
+            (Some(x), Some(y)) => Val::Pair((x, y)),
+            _ => v.clone(),
+        },
+        (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
+        (Val::Origin(a, az), Val::Origin(b, bz)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
+            (Some(x), Some(y)) => Val::Origin((x, y), az + bz),
+            _ => v.clone(),
+        },
         _ => v.clone(),
     }
 }
@@ -3021,7 +3080,9 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
-        (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, 0.5).is_some(),
+        (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
+        (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
+        (Val::Origin(x, _), Val::Origin(y, _)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::MotionPosition(MotionPosition::Coordinates(x,y)), Val::MotionPosition(MotionPosition::Coordinates(u,v))) =>
             lerp_pair(&(*x,*y),&(*u,*v),0.5).is_some(),
         (Val::MotionRotation(a), Val::MotionRotation(b)) => a.follows_path == b.follows_path,

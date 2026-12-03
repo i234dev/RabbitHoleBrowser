@@ -1373,6 +1373,8 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         "grid-template-columns" | "grid-template-rows" => true,
         "width" | "height" | "inline-size" | "block-size" => true,
         "transform" => !s.transform.is_empty(),
+        "transform-origin" => pct(&s.transform_origin.0) || pct(&s.transform_origin.1),
+        "perspective-origin" => s.transform3d.as_ref().is_some_and(|t| pct(&t.perspective_origin.0) || pct(&t.perspective_origin.1)),
         "margin-top" => pct(&s.margin.top),
         "margin-right" => pct(&s.margin.right),
         "margin-bottom" => pct(&s.margin.bottom),
@@ -1898,6 +1900,21 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             _ => px(s.word_spacing),
         },
         "outline-width" => px(s.outline_width),
+        "outline-color" => color_css(s.outline_color.unwrap_or(s.color)),
+        "tab-size" => if s.tab_size_length { px(s.tab_size) } else { effects::num(s.tab_size) },
+        "object-position" => format!("{} {}", position_css(&s.object_position.0), position_css(&s.object_position.1)),
+        // (Percentages resolve against the border box when there is one.)
+        "transform-origin" | "perspective-origin" => {
+            let (x, y) = if prop == "transform-origin" { s.transform_origin } else { s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin) };
+            let side = |l: &Length, base: f32| if r.w > 0.0 || r.h > 0.0 { length_css(l, base) } else { position_css(l) };
+            let mut out = format!("{} {}", side(&x, r.w), side(&y, r.h));
+            let z = if prop == "transform-origin" { s.transform3d.as_ref().map_or(0.0, |t| t.origin_z) } else { 0.0 };
+            if z != 0.0 {
+                out.push(' ');
+                out.push_str(&px(z));
+            }
+            out
+        }
         "outline-offset" => if s.outline_offset_inset { "inset".into() } else { px(s.outline_offset) },
         "flex-grow" => effects::num(s.flex_grow),
         "flex-shrink" => effects::num(s.flex_shrink),
