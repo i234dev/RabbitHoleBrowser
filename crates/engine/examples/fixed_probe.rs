@@ -37,6 +37,7 @@ fn kind(item: &D) -> String {
         D::Blended { bounds, items, .. } => format!("Blended {bounds:?} ({} items)", items.len()),
         D::Isolated { bounds, items, .. } => format!("Isolated {bounds:?} ({} items)", items.len()),
         D::Transform3d(g) => format!("Transform3d ({} items)", g.items.len()),
+        D::MaskComposite(layers) => format!("MaskComposite ({} layers)", layers.len()),
     }
 }
 
