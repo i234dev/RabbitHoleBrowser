@@ -75,13 +75,15 @@ pub fn property_expect(name: &str, components: usize) -> Expect {
         | "background-position-x" | "background-position-y" | "translate" | "font-size" | "letter-spacing"
         | "word-spacing" | "shape-margin" | "offset-distance" | "text-decoration-thickness" | "text-underline-offset"
         | "scroll-padding" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom"
-        | "scroll-padding-left" | "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" => LengthPercentage,
+        | "scroll-padding-left" | "scroll-padding-block" | "scroll-padding-inline" | "scroll-padding-block-start"
+        | "scroll-padding-block-end" | "scroll-padding-inline-start" | "scroll-padding-inline-end" | "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" => LengthPercentage,
         "border-width" | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
         | "border-block-width" | "border-inline-width" | "border-block-start-width" | "border-block-end-width"
         | "border-inline-start-width" | "border-inline-end-width" | "outline-width" | "outline-offset"
         | "column-width" | "column-rule-width" | "perspective" | "border-spacing" | "scroll-margin"
         | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
-        | "-webkit-text-stroke-width" => Length,
+        | "scroll-margin-block" | "scroll-margin-inline" | "scroll-margin-block-start" | "scroll-margin-block-end"
+        | "scroll-margin-inline-start" | "scroll-margin-inline-end" | "-webkit-text-stroke-width" => Length,
         "opacity" | "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity" | "scale" | "zoom" => NumberPercentage,
         "z-index" | "order" | "flex-grow" | "flex-shrink" | "orphans" | "widows" | "column-count" | "font-weight"
         | "animation-iteration-count" | "-webkit-line-clamp" | "math-depth" => Number,

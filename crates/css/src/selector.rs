@@ -401,6 +401,13 @@ pub struct SelectorParser<'a> {
     /// An unknown pseudo-class was read (it never matches; the rule does
     /// not count as valid for `@import` placement).
     pub(crate) unknown_pseudo: bool,
+    /// A view transition pseudo-element was just parsed: 1 `::view-transition`,
+    /// 2 one of its functional parts (CSS View Transitions 1 §3).
+    vt_pseudo: u8,
+    /// The list contains a view transition pseudo-element.
+    vt_seen: bool,
+    /// The last compound parsed has a view transition pseudo-element.
+    vt_last: bool,
     /// The end of the input closes open attribute selectors (a whole
     /// selector string, as `querySelector` parses it; not a rule prelude,
     /// which ends at its block).
@@ -409,11 +416,11 @@ pub struct SelectorParser<'a> {
 
 impl<'a> SelectorParser<'a> {
     pub fn new(toks: &'a [Token]) -> Self {
-        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, unknown_pseudo: false, eof_closes: false }
+        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     pub(crate) fn nested(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
-        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false, eof_closes: false }
+        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     pub(crate) fn scoped(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
@@ -421,7 +428,7 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false, eof_closes: self.eof_closes }
+        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     fn nesting(&self) -> Pseudo {
@@ -516,6 +523,10 @@ impl<'a> SelectorParser<'a> {
                 _ => return None,
             };
             self.skip_ws();
+            // (A view transition pseudo-element ends the selector.)
+            if self.vt_last {
+                return None;
+            }
             let c = self.parse_compound()?;
             compounds.push(c);
             combinators.push(comb);
@@ -576,10 +587,20 @@ impl<'a> SelectorParser<'a> {
         } else {
             c.namespace = self.namespaces.as_ref().and_then(|names| names.get("")).cloned();
         }
+        // After a view transition pseudo-element only `:only-child`
+        // (of a functional one) may follow.
+        let mut vt = 0u8;
         loop {
             // Only pseudo-classes may follow a pseudo-element.
             if c.pseudo_element.is_some() && matches!(self.peek(), Some(Token::Delim('&' | '.') | Token::Hash(_) | Token::OpenBracket)) {
                 return None;
+            }
+            if vt != 0 {
+                match (self.peek(), self.toks.get(self.pos + 1)) {
+                    (Some(Token::Colon), Some(Token::Ident(n))) if vt == 2 && n.eq_ignore_ascii_case("only-child") => {}
+                    (Some(Token::Delim('&' | '.') | Token::Hash(_) | Token::OpenBracket | Token::Colon), _) => return None,
+                    _ => {}
+                }
             }
             match self.peek() {
                 Some(Token::Delim('&')) => {
@@ -608,7 +629,15 @@ impl<'a> SelectorParser<'a> {
                         self.pos += 1;
                         pseudo_element = true;
                     }
-                    match self.parse_pseudo(pseudo_element)? {
+                    let parsed = self.parse_pseudo(pseudo_element)?;
+                    if self.vt_pseudo != 0 {
+                        if vt != 0 {
+                            return None;
+                        }
+                        vt = std::mem::take(&mut self.vt_pseudo);
+                        self.vt_seen = true;
+                    }
+                    match parsed {
                         PseudoParse::Class(p) => c.pseudos.push(p),
                         PseudoParse::Element(e) => {
                             if c.pseudo_element.is_some() {
@@ -625,6 +654,7 @@ impl<'a> SelectorParser<'a> {
         if !any {
             return None;
         }
+        self.vt_last = vt != 0;
         Some(c)
     }
 
@@ -739,6 +769,10 @@ impl<'a> SelectorParser<'a> {
                     // `:before`/`:after` (single colon) are accepted for compatibility.
                     return Some(PseudoParse::Element(e));
                 }
+                if pseudo_element && lname == "view-transition" {
+                    self.vt_pseudo = 1;
+                    return Some(PseudoParse::Class(Pseudo::NeverState));
+                }
                 if pseudo_element {
                     // Pseudo-elements without styling here (::-webkit-scrollbar,
                     // ::cue, ...) never match; other names are invalid.
@@ -837,6 +871,42 @@ impl<'a> SelectorParser<'a> {
                         let mut sub = self.subparser(inner);
                         return Some(PseudoParse::Class(Pseudo::Slotted(sub.parse_list_forgiving())));
                     }
+                    if lname == "view-transition" {
+                        return None;
+                    }
+                    if matches!(lname.as_str(), "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
+                        // `<pt-name-selector> <pt-class-selector>? | <pt-class-selector>`:
+                        // `*` or a <custom-ident>, then `.class`es (no spaces).
+                        let toks: &[Token] = {
+                            let mut t = inner;
+                            while let [Token::Whitespace, rest @ ..] = t { t = rest; }
+                            while let [rest @ .., Token::Whitespace] = t { t = rest; }
+                            t
+                        };
+                        let mut i = 0;
+                        match toks.first() {
+                            Some(Token::Delim('*')) => i = 1,
+                            Some(Token::Ident(n)) => {
+                                let l = n.to_ascii_lowercase();
+                                if matches!(l.as_str(), "default" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule") {
+                                    return None;
+                                }
+                                i = 1;
+                            }
+                            _ => {}
+                        }
+                        while i < toks.len() {
+                            match (&toks[i], toks.get(i + 1)) {
+                                (Token::Delim('.'), Some(Token::Ident(_))) => i += 2,
+                                _ => return None,
+                            }
+                        }
+                        if toks.is_empty() {
+                            return None;
+                        }
+                        self.vt_pseudo = 2;
+                        return Some(PseudoParse::Class(Pseudo::NeverState));
+                    }
                     if lname == "part" {
                         let mut names = Vec::new();
                         for t in inner {
@@ -864,6 +934,9 @@ impl<'a> SelectorParser<'a> {
                         let mut sub = self.subparser(inner);
                         // Forgiving selector list: drop invalid parts.
                         let mut list = if lname == "not" { sub.parse_list()? } else { sub.parse_list_forgiving() };
+                        if sub.vt_seen {
+                            return None;
+                        }
                         // (:not() takes a plain selector list: an unknown
                         // pseudo-class makes the whole selector invalid.)
                         if lname == "not" && sub.unknown_pseudo {
@@ -913,7 +986,11 @@ impl<'a> SelectorParser<'a> {
                     "has" => {
                         let mut sub = self.subparser(inner);
                         sub.in_has = true;
-                        Pseudo::Has(sub.parse_relative_list())
+                        let list = sub.parse_relative_list();
+                        if sub.vt_seen {
+                            return None;
+                        }
+                        Pseudo::Has(list)
                     }
                     "lang" => {
                         // A comma-separated list of language ranges
@@ -1066,6 +1143,20 @@ pub fn valid_rule_selector_with_namespaces(tokens: &[Token], nested: bool, decla
     parser.parse_list().is_some_and(|list| list.iter().all(valid))
 }
 
+/// Whether a top-level style rule's selector list parses (`insertRule()`):
+/// as for a style sheet, pseudo-elements kept for compatibility are fine,
+/// unknown ones are not.
+pub fn valid_top_level_selector(tokens: &[Token], declarations: &[Token]) -> bool {
+    let mut parser = SelectorParser::new(tokens);
+    for declaration in declarations.split(|t| *t == Token::Semicolon) {
+        if let Some((prefix, uri)) = crate::parse_namespace(declaration) {
+            let names = parser.namespaces.get_or_insert_with(Default::default);
+            Arc::make_mut(names).insert(prefix.to_owned(), Arc::from(uri));
+        }
+    }
+    parser.parse_list().is_some() && !parser.unknown_pseudo
+}
+
 /// Omit redundant universal type selectors and namespace qualifiers. Keep
 /// source slices for significant tokens so CSS escapes and strings survive
 /// serialization. Attribute selectors have different namespace defaults.
@@ -1185,39 +1276,118 @@ pub fn serialize_nested_selectors(source: &str) -> String {
 
 /// Parse `an+b` micro-syntax from tokens.
 fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
-    let significant: Vec<_> = toks.iter().filter(|t| **t != Token::Whitespace).collect();
-    if matches!(significant.first(), Some(Token::Number(_))) && significant.len() != 1 { return None; }
-    let integer = |n: f32| n.is_finite() && n.fract() == 0.0 && (n as f64) >= i32::MIN as f64 && (n as f64) <= i32::MAX as f64;
-    let mut s = String::new();
-    for t in toks {
-        match t {
-            Token::Ident(i) => s.push_str(i),
-            Token::Number(n) if integer(*n) => s.push_str(&format!("{}", *n as i32)),
-            Token::Dimension(n, u) if integer(*n) => s.push_str(&format!("{}{}", *n as i32, u)),
-            Token::Delim(c) => s.push(*c),
-            Token::Whitespace => {}
-            _ => return None,
+    // CSS Syntax 3 §6.2 `<an+b>`, from tokens.
+    let mut t: &[Token] = toks;
+    while let [Token::Whitespace, rest @ ..] = t { t = rest; }
+    while let [rest @ .., Token::Whitespace] = t { t = rest; }
+    let int = |n: f32| (n.is_finite() && n.fract() == 0.0 && n.abs() <= i32::MAX as f32).then_some(n as i32);
+    let digits = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i32>().ok()).flatten();
+    // The `A` part and what follows the `n` in the same token.
+    let (a, rest, after): (i32, String, &[Token]) = match t {
+        [Token::Ident(k)] if k.eq_ignore_ascii_case("odd") => return Some((2, 1)),
+        [Token::Ident(k)] if k.eq_ignore_ascii_case("even") => return Some((2, 0)),
+        [Token::Number(n)] => return Some((0, int(*n)?)),
+        [Token::Dimension(n, u), after @ ..] if u.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) => (int(*n)?, u[1..].to_ascii_lowercase(), after),
+        [Token::Delim('+'), Token::Ident(k), after @ ..] | [Token::Ident(k), after @ ..] if k.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) => {
+            if matches!(t.first(), Some(Token::Delim('+'))) && k.starts_with('-') { return None; }
+            (1, k[1..].to_ascii_lowercase(), after)
         }
+        [Token::Ident(k), after @ ..] if k.len() >= 2 && k.starts_with('-') && k.as_bytes()[1].eq_ignore_ascii_case(&b'n') => (-1, k[2..].to_ascii_lowercase(), after),
+        _ => return None,
+    };
+    let mut after = after;
+    while let [Token::Whitespace, r @ ..] = after { after = r; }
+    match rest.as_str() {
+        "" => match after {
+            [] => Some((a, 0)),
+            [Token::Delim(sign @ ('+' | '-')), r @ ..] => {
+                let mut r = r;
+                while let [Token::Whitespace, x @ ..] = r { r = x; }
+                match r {
+                    [Token::Number(n)] if *n >= 0.0 => {
+                        let b = int(*n)?;
+                        Some((a, if *sign == '-' { -b } else { b }))
+                    }
+                    _ => None,
+                }
+            }
+            // (A signed number token: `n +5`, `n -5`.)
+            [Token::Number(n)] => Some((a, int(*n)?)),
+            _ => None,
+        },
+        "-" => match after {
+            [Token::Number(n)] if *n >= 0.0 => Some((a, -int(*n)?)),
+            _ => None,
+        },
+        r if r.starts_with('-') => {
+            if !after.is_empty() { return None; }
+            Some((a, -digits(&r[1..])?))
+        }
+        _ => None,
     }
-    let s = s.to_ascii_lowercase();
-    match s.as_str() {
-        "odd" => return Some((2, 1)),
-        "even" => return Some((2, 0)),
-        _ => {}
+}
+
+/// The canonical serialization of `<an+b>` (CSSOM §6.7.1).
+pub fn nth_css(a: i32, b: i32) -> String {
+    let a_part = match a {
+        0 => return b.to_string(),
+        1 => "n".to_string(),
+        -1 => "-n".to_string(),
+        a => format!("{a}n"),
+    };
+    match b {
+        0 => a_part,
+        b if b > 0 => format!("{a_part}+{b}"),
+        b => format!("{a_part}{b}"),
     }
-    if let Some(npos) = s.find('n') {
-        let a_str = &s[..npos];
-        let a = match a_str {
-            "" | "+" => 1,
-            "-" => -1,
-            _ => a_str.parse().ok()?,
+}
+
+/// Rewrite the `<an+b>` arguments of `:nth-*()` pseudo-classes in a
+/// serialized selector to their canonical form.
+pub fn canonical_nth(selector: &str) -> String {
+    let lower = selector.to_ascii_lowercase();
+    if !lower.contains(":nth-") {
+        return selector.to_string();
+    }
+    let mut out = String::with_capacity(selector.len());
+    let mut i = 0;
+    while let Some(at) = lower[i..].find(":nth-").map(|p| p + i) {
+        let Some(open) = lower[at..].find('(').map(|p| p + at) else { break };
+        let name = &lower[at + 1..open];
+        if !matches!(name, "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type") {
+            out.push_str(&selector[i..open + 1]);
+            i = open + 1;
+            continue;
+        }
+        // The argument ends at the matching parenthesis, or at ` of `.
+        let mut depth = 0;
+        let mut end = None;
+        for (k, c) in selector[open + 1..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => { end = Some(open + 1 + k); break; }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let inner = &selector[open + 1..end];
+        let (anb, of) = match inner.to_ascii_lowercase().find(" of ") {
+            Some(k) => (&inner[..k], Some(&inner[k..])),
+            None => (inner, None),
         };
-        let b_str = &s[npos + 1..];
-        let b = if b_str.is_empty() { 0 } else { b_str.parse().ok()? };
-        Some((a, b))
-    } else {
-        Some((0, s.parse().ok()?))
+        out.push_str(&selector[i..open + 1]);
+        match parse_nth(&crate::Tokenizer::tokenize(anb)) {
+            Some((a, b)) => out.push_str(&nth_css(a, b)),
+            None => out.push_str(anb),
+        }
+        if let Some(of) = of {
+            out.push_str(of);
+        }
+        i = end;
     }
+    out.push_str(&selector[i..]);
+    out
 }
 
 fn nth_matches(a: i32, b: i32, index: i32) -> bool {
@@ -2293,6 +2463,19 @@ mod tests {
             assert!(SelectorParser::new(&Tokenizer::tokenize(s)).parse_list().is_none(), "{s}");
         }
         parse("p::before:hover");
+    }
+
+    #[test]
+    fn view_transition_pseudo_elements_end_the_selector() {
+        let ok = |s: &str| SelectorParser::new(&Tokenizer::tokenize(s)).parse_list_strict().is_some();
+        for s in ["::view-transition", ".a::view-transition", "div ::view-transition-group(*)", "::view-transition-old(foo.bar.baz):only-child", "::view-transition-new(\\*.c)"] {
+            assert!(ok(s), "{s}");
+        }
+        for s in ["::view-transition.a", "::view-transition div", "::view-transition:only-child", "::view-transition(x)", "::view-transition-group()",
+            "::view-transition-group(foo bar)", "::view-transition-group(inherit)", "::view-transition-group(*.*)", ":not(::view-transition)",
+            ":has(::view-transition-new(*))", "::view-transition-group(*):hover"] {
+            assert!(!ok(s), "{s}");
+        }
     }
 
     #[test]
