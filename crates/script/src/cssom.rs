@@ -1860,10 +1860,18 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             Some(rabbithole_style::BackgroundSize::Explicit(w, h)) => format!("{} {}", position_css(w), position_css(h)),
             _ => "auto".into(),
         },
-        "background-position" => match s.background_layers.first() {
-            Some(l) => format!("{} {}", position_css(&l.position.0), position_css(&l.position.1)),
-            None => "0% 0%".into(),
-        },
+        "background-position" | "background-position-x" | "background-position-y" => {
+            let one = |p: &(Length, Length)| match prop {
+                "background-position-x" => position_css(&p.0),
+                "background-position-y" => position_css(&p.1),
+                _ => format!("{} {}", position_css(&p.0), position_css(&p.1)),
+            };
+            if s.background_layers.is_empty() {
+                one(&(Length::Percent(0.0), Length::Percent(0.0)))
+            } else {
+                s.background_layers.iter().map(|l| one(&l.position)).collect::<Vec<_>>().join(", ")
+            }
+        }
         "direction" => if s.direction == rabbithole_style::Direction::Rtl { "rtl".into() } else { "ltr".into() },
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),
