@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "rabbithole-unicode"
-version = "0.2.59"
+version = "0.2.60"
 
 [[package]]
 name = "rabbithole-wasm"
