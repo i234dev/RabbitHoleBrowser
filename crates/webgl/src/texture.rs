@@ -10,7 +10,8 @@ use crate::glsl::types::SamplerDim;
 
 pub const MAX_TEXTURE_UNITS: u32 = 16;
 const MAX_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
-const MAX_3D: u32 = 256;
+/// MAX_3D_TEXTURE_SIZE, as browsers report it; memory stays bounded by MAX_TEXTURE_BYTES.
+const MAX_3D: u32 = 2048;
 const MAX_LAYERS: u32 = 256;
 
 #[derive(Clone, Debug)]
