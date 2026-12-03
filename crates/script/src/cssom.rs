@@ -1838,7 +1838,10 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "flex" => format!("{} {} {}", effects::num(s.flex_grow), effects::num(s.flex_shrink), computed_from_style(s, "flex-basis", r, cb)),
         "shape-outside" => shapes::computed(s.shape_outside.as_deref(), s.shape_outside_position_explicit, rabbithole_style::ShapeBox::Margin),
         "shape-margin" => position_css(&s.shape_margin),
-        "offset-path" => shapes::computed(s.motion().path.as_deref(),s.motion().explicit_center,rabbithole_style::ShapeBox::Border),
+        "offset-path" => match (&s.motion().ray, s.motion().path.as_deref()) {
+            (Some(r), Some(rabbithole_style::ClipPath::Box(b))) => shapes::ray(r, *b),
+            _ => shapes::computed(s.motion().path.as_deref(),s.motion().explicit_center,rabbithole_style::ShapeBox::Border),
+        },
         "offset-distance" => position_css(&s.motion().distance),
         "offset-rotate" => {
             let v = s.motion().rotate;
