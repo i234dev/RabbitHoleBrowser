@@ -186,8 +186,8 @@
       return;
     }
     const h = N.streamOpen(node, pos, { runScripts, dsd: !!dsd });
-    sanitizeCreated(N.streamWrite(h, markup), cfg);
-    sanitizeCreated(N.streamClose(h), cfg);
+    N.streamWrite(h, markup, sanitizeWith(cfg));
+    N.streamClose(h, sanitizeWith(cfg));
   }
   void DF;
 
@@ -202,9 +202,7 @@
     if (!safe && (opts === undefined || opts === null || opts.sanitizer === undefined)) return null;
     return N.sanitizerConfig(opts, safe);
   }
-  function sanitizeCreated(nodes, cfg) {
-    if (cfg) N.sanitizeCreated(nodes, cfg);
-  }
+  const sanitizeWith = (cfg) => (cfg ? (nodes) => N.sanitizeCreated(nodes, cfg) : undefined);
   const isScriptEl = (n) => !!n && n.nodeType === 1 && n.localName === 'script' && (n.namespaceURI === 'http://www.w3.org/1999/xhtml' || n.namespaceURI === 'http://www.w3.org/2000/svg');
   const isHTMLRoot = (n) => n.nodeType === 1 && n.namespaceURI === 'http://www.w3.org/1999/xhtml' && n.localName === 'html';
   function makeStream(node, pos, safe, opts) {
@@ -228,9 +226,9 @@
       write(chunk) {
         // DOMString conversion (a Symbol throws TypeError).
         const text = `${chunk}`;
-        sanitizeCreated(N.streamWrite(h, text), cfg);
+        N.streamWrite(h, text, sanitizeWith(cfg));
       },
-      close() { sanitizeCreated(N.streamClose(h), cfg); },
+      close() { N.streamClose(h, sanitizeWith(cfg)); },
       abort() { try { N.streamClose(h); } catch (e) { /* ignore */ } },
     });
   }

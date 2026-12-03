@@ -877,7 +877,7 @@ pub(crate) fn stream_write(realm: &mut Realm, _this: Value, args: &[Value]) -> J
         return Err(realm.throw_type_error("streamWrite: stream expected"));
     };
     let text = crate::host::arg_str(realm, args, 1)?;
-    stream_run(realm, o, Some(&text))
+    stream_run(realm, o, Some(&text), crate::host::arg(args, 2))
 }
 
 /// `__rhNative.streamClose(handle)`: end of input; returns the elements
@@ -886,10 +886,13 @@ pub(crate) fn stream_close(realm: &mut Realm, _this: Value, args: &[Value]) -> J
     let Some(o) = stream_data(realm, &crate::host::arg(args, 0)) else {
         return Err(realm.throw_type_error("streamClose: stream expected"));
     };
-    stream_run(realm, o, None)
+    stream_run(realm, o, None, crate::host::arg(args, 1))
 }
 
-fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>) -> JsResult<Value> {
+/// `sanitize`, when callable, gets the created nodes before the custom
+/// element reactions of the chunk run (streaming methods are
+/// [CEReactions]).
+fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>, sanitize: Value) -> JsResult<Value> {
     let (d, container, before, run_scripts, closed) = {
         let s = realm.host_data::<RefCell<StreamParser>>(o).expect("stream").borrow();
         (s.doc, s.container.location(), s.before.as_ref().map(|node| node.location()), s.run_scripts, s.closed)
@@ -973,5 +976,10 @@ fn stream_run(realm: &mut Realm, o: rabbithole_js::ObjectId, text: Option<&str>)
         });
     }
     let vals: Vec<Value> = created.into_iter().map(|n| crate::host::wrap(realm, n)).collect();
-    Ok(realm.new_array_value(vals))
+    let nodes = realm.new_array_value(vals);
+    if realm.is_callable(&sanitize) {
+        realm.call(sanitize, Value::Undefined, &[nodes.clone()])?;
+    }
+    crate::shadow::flush(realm);
+    Ok(nodes)
 }
