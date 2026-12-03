@@ -709,6 +709,163 @@
     return segs;
   }
   const segLen = (s) => Math.hypot(s[1][0] - s[0][0], s[1][1] - s[0][1]);
+  // ------------------------------------------------- path data (SVG Paths)
+  const PATH_ARGS = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+  // The segments of a d value up to its first error.
+  function parsePathData(d) {
+    const out = [];
+    const src = String(d || '');
+    let i = 0;
+    const ws = () => { while (i < src.length && ' \t\n\r\f'.includes(src[i])) i++; };
+    const sep = () => { ws(); if (src[i] === ',') { i++; ws(); } };
+    const numRe = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
+    const num = () => { const m = numRe.exec(src.slice(i, i + 64)); if (!m) return null; i += m[0].length; return +m[0]; };
+    const flag = () => { if (src[i] === '0' || src[i] === '1') return +src[i++]; return null; };
+    let cmd = null;
+    ws();
+    while (i < src.length) {
+      let c = src[i];
+      if (/[MmLlHhVvCcSsQqTtAaZz]/.test(c)) { i++; cmd = c; ws(); }
+      else if (!cmd || cmd === 'Z' || cmd === 'z') break;
+      else if (cmd === 'M') cmd = 'L';
+      else if (cmd === 'm') cmd = 'l';
+      if (!out.length && cmd !== 'M' && cmd !== 'm') return [];
+      const n = PATH_ARGS[cmd.toUpperCase()];
+      const values = [];
+      let ok = true;
+      for (let k = 0; k < n; k++) {
+        if (k > 0) sep();
+        const v = (cmd === 'A' || cmd === 'a') && (k === 3 || k === 4) ? flag() : num();
+        if (v === null) { ok = false; break; }
+        values.push(v);
+      }
+      if (!ok) break;
+      out.push({ type: cmd, values });
+      sep();
+    }
+    return out;
+  }
+  const arcCubics = (x1, y1, rx, ry, phi, large, sweep, x2, y2) => {
+    if (rx === 0 || ry === 0 || (x1 === x2 && y1 === y2)) return [[x1, y1, x2, y2, x2, y2]];
+    rx = Math.abs(rx); ry = Math.abs(ry);
+    const r = phi * Math.PI / 180, cos = Math.cos(r), sin = Math.sin(r);
+    const dx = (x1 - x2) / 2, dy = (y1 - y2) / 2;
+    const xp = cos * dx + sin * dy, yp = -sin * dx + cos * dy;
+    const lam = (xp * xp) / (rx * rx) + (yp * yp) / (ry * ry);
+    if (lam > 1) { rx *= Math.sqrt(lam); ry *= Math.sqrt(lam); }
+    const sign = large === sweep ? -1 : 1;
+    const num = rx * rx * ry * ry - rx * rx * yp * yp - ry * ry * xp * xp;
+    const co = sign * Math.sqrt(Math.max(0, num / (rx * rx * yp * yp + ry * ry * xp * xp)));
+    const cxp = co * rx * yp / ry, cyp = -co * ry * xp / rx;
+    const cx = cos * cxp - sin * cyp + (x1 + x2) / 2, cy = sin * cxp + cos * cyp + (y1 + y2) / 2;
+    const ang = (ux, uy, vx, vy) => { const a = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy); return a; };
+    let t1 = ang(1, 0, (xp - cxp) / rx, (yp - cyp) / ry);
+    let dt = ang((xp - cxp) / rx, (yp - cyp) / ry, (-xp - cxp) / rx, (-yp - cyp) / ry);
+    if (!sweep && dt > 0) dt -= 2 * Math.PI; else if (sweep && dt < 0) dt += 2 * Math.PI;
+    const n = Math.max(1, Math.ceil(Math.abs(dt) / (Math.PI / 2) - 1e-9));
+    const step = dt / n, k = 4 / 3 * Math.tan(step / 4);
+    const pt = (t) => [cx + rx * Math.cos(t) * cos - ry * Math.sin(t) * sin, cy + rx * Math.cos(t) * sin + ry * Math.sin(t) * cos];
+    const der = (t) => [-rx * Math.sin(t) * cos - ry * Math.cos(t) * sin, -rx * Math.sin(t) * sin + ry * Math.cos(t) * cos];
+    const out = [];
+    for (let j = 0; j < n; j++) {
+      const a = t1 + j * step, b = a + step;
+      const p0 = pt(a), p1 = pt(b), d0 = der(a), d1 = der(b);
+      out.push([p0[0] + k * d0[0], p0[1] + k * d0[1], p1[0] - k * d1[0], p1[1] - k * d1[1], j === n - 1 ? x2 : p1[0], j === n - 1 ? y2 : p1[1]]);
+    }
+    return out;
+  };
+  // Absolute M / L / C / Z pieces of each segment (`groups`: per segment).
+  function normalizePathData(segs) {
+    let cx = 0, cy = 0, sx = 0, sy = 0, lastC = null, lastQ = null;
+    const groups = [];
+    for (const { type, values: v } of segs) {
+      const rel = type === type.toLowerCase() && type !== 'z';
+      const ox = rel ? cx : 0, oy = rel ? cy : 0;
+      const T = type.toUpperCase();
+      const g = [];
+      let nc = null, nq = null;
+      if (T === 'M') { cx = v[0] + ox; cy = v[1] + oy; sx = cx; sy = cy; g.push({ type: 'M', values: [cx, cy] }); }
+      else if (T === 'L' || T === 'H' || T === 'V') {
+        const x = T === 'V' ? cx : v[0] + ox, y = T === 'H' ? cy : (T === 'V' ? v[0] : v[1]) + oy;
+        cx = x; cy = y; g.push({ type: 'L', values: [x, y] });
+      } else if (T === 'C' || T === 'S') {
+        let c1x, c1y, c2x, c2y, x, y;
+        if (T === 'C') { [c1x, c1y, c2x, c2y, x, y] = [v[0] + ox, v[1] + oy, v[2] + ox, v[3] + oy, v[4] + ox, v[5] + oy]; }
+        else { [c1x, c1y] = lastC ? [2 * cx - lastC[0], 2 * cy - lastC[1]] : [cx, cy]; [c2x, c2y, x, y] = [v[0] + ox, v[1] + oy, v[2] + ox, v[3] + oy]; }
+        g.push({ type: 'C', values: [c1x, c1y, c2x, c2y, x, y] }); nc = [c2x, c2y]; cx = x; cy = y;
+      } else if (T === 'Q' || T === 'T') {
+        let qx, qy, x, y;
+        if (T === 'Q') { [qx, qy, x, y] = [v[0] + ox, v[1] + oy, v[2] + ox, v[3] + oy]; }
+        else { [qx, qy] = lastQ ? [2 * cx - lastQ[0], 2 * cy - lastQ[1]] : [cx, cy]; [x, y] = [v[0] + ox, v[1] + oy]; }
+        g.push({ type: 'C', values: [cx + 2 / 3 * (qx - cx), cy + 2 / 3 * (qy - cy), x + 2 / 3 * (qx - x), y + 2 / 3 * (qy - y), x, y] }); nq = [qx, qy]; cx = x; cy = y;
+      } else if (T === 'A') {
+        const x = v[5] + ox, y = v[6] + oy;
+        for (const c of arcCubics(cx, cy, v[0], v[1], v[2], !!v[3], !!v[4], x, y)) g.push({ type: 'C', values: c });
+        cx = x; cy = y;
+      } else if (T === 'Z') { g.push({ type: 'Z', values: [] }); cx = sx; cy = sy; }
+      lastC = nc; lastQ = nq;
+      groups.push(g);
+    }
+    return groups;
+  }
+  const PE = R('SVGPathElement');
+  if (PE) {
+    const valid = (sg) => sg && typeof sg.type === 'string' && sg.type.length === 1 && Object.prototype.hasOwnProperty.call(PATH_ARGS, sg.type.toUpperCase())
+      && Array.isArray(Array.from(sg.values || [])) && Array.from(sg.values || []).length === PATH_ARGS[sg.type.toUpperCase()] && Array.from(sg.values || []).every((x) => Number.isFinite(+x));
+    hidden(PE.prototype, 'getPathData', function getPathData(settings = {}) {
+      const segs = parsePathData(this.getAttribute('d'));
+      if (!(settings && settings.normalize)) return segs;
+      return normalizePathData(segs).flat();
+    });
+    hidden(PE.prototype, 'setPathData', function setPathData(data) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'setPathData' on 'SVGPathElement': 1 argument required, but only 0 present.");
+      const parts = [];
+      for (const sg of Array.from(data || [])) {
+        if (!valid(sg)) break;
+        const t = sg.type;
+        parts.push(t === 'z' || t === 'Z' ? 'Z' : [t, ...Array.from(sg.values).map((x) => fmt(+x))].join(' '));
+      }
+      this.setAttribute('d', parts.join(' '));
+    });
+    hidden(PE.prototype, 'getPathSegmentAtLength', function getPathSegmentAtLength(distance) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'getPathSegmentAtLength' on 'SVGPathElement': 1 argument required, but only 0 present.");
+      const dist = +distance;
+      if (!Number.isFinite(dist)) throw new TypeError("Failed to execute 'getPathSegmentAtLength' on 'SVGPathElement': The provided float value is non-finite.");
+      const segs = parsePathData(this.getAttribute('d'));
+      if (!segs.length) return null;
+      // Each segment's length, from its normalized pieces.
+      let x = 0, y = 0, sx = 0, sy = 0;
+      const lens = normalizePathData(segs).map((g) => {
+        let L = 0;
+        for (const p of g) {
+          const v = p.values;
+          if (p.type === 'M') { x = v[0]; y = v[1]; sx = x; sy = y; }
+          else if (p.type === 'L') { L += Math.hypot(v[0] - x, v[1] - y); x = v[0]; y = v[1]; }
+          else if (p.type === 'Z') { L += Math.hypot(sx - x, sy - y); x = sx; y = sy; }
+          else {
+            let px = x, py = y;
+            for (let k = 1; k <= 32; k++) {
+              const t = k / 32, u = 1 - t;
+              const qx = u * u * u * x + 3 * u * u * t * v[0] + 3 * u * t * t * v[2] + t * t * t * v[4];
+              const qy = u * u * u * y + 3 * u * u * t * v[1] + 3 * u * t * t * v[3] + t * t * t * v[5];
+              L += Math.hypot(qx - px, qy - py); px = qx; py = qy;
+            }
+            x = v[4]; y = v[5];
+          }
+        }
+        return L;
+      });
+      const total = lens.reduce((a, b) => a + b, 0);
+      const d = Math.min(Math.max(dist, 0), total);
+      let acc = 0;
+      for (let k = 0; k < segs.length; k++) {
+        acc += lens[k];
+        if (acc >= d - 1e-9) return { type: segs[k].type, values: segs[k].values.slice() };
+      }
+      const last = segs[segs.length - 1];
+      return { type: last.type, values: last.values.slice() };
+    });
+  }
   const GE = R('SVGGeometryElement');
   if (GE) {
     hidden(GE.prototype, 'getTotalLength', function getTotalLength() { return segmentsOf(this).reduce((a, s) => a + segLen(s), 0); });
