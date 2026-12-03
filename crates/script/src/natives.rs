@@ -792,6 +792,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "idb", 5, crate::indexed_db::operation);
     realm.define_method(o, "inflate", 2, native_inflate);
     realm.define_method(o, "deflate", 2, native_deflate);
+    realm.define_method(o, "codecNew", 2, crate::compression::codec_new);
+    realm.define_method(o, "codecPush", 2, crate::compression::codec_push);
+    realm.define_method(o, "codecFinish", 1, crate::compression::codec_finish);
     crate::webcrypto::install(realm, o);
     crate::sockets::install(realm, o);
     crate::rtc::install(realm, o);
