@@ -86,6 +86,9 @@
     try { Object.defineProperty(holder, name, d); } catch (e) { /* ignore */ }
   };
   for (const [iface, ops] of Object.entries(REQUIRED)) {
+    // (Interfaces of lazily loaded modules check their own arguments.)
+    const lazy = Object.getOwnPropertyDescriptor(g, iface);
+    if (lazy && lazy.get) continue;
     const C = g[iface];
     if (typeof C !== 'function' || !C.prototype) continue;
     for (const [name, n] of Object.entries(ops)) requireArgs(C.prototype, iface, name, n, C);

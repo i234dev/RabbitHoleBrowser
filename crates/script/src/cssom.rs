@@ -1216,6 +1216,10 @@ fn padding_css(s: &ComputedStyle, used: Option<[f32; 4]>) -> String {
     let lengths = padding_lengths(s);
     let values: [String; 4] = std::array::from_fn(|i| match (lengths[i], used) {
         (Length::Percent(_) | Length::Calc(..) | Length::Math(_), Some(edges)) => px(edges[i]),
+        // (Without a percentage, a length: animated values below zero
+        // are clamped, as padding cannot be negative.)
+        (Length::Calc(v, p), None) if *p == 0.0 => px(v.max(0.0)),
+        (Length::Px(v), _) => px(v.max(0.0)),
         (length, _) => position_css(length),
     });
     quad(&values)
@@ -2224,7 +2228,10 @@ pub(crate) fn canvas_color(realm: &mut Realm, _: Value, args: &[Value]) -> JsRes
         Some("srgb-linear") => Some(rabbithole_style::color_model::Space::SrgbLinear),
         _ => None,
     };
-    let rgb = if let Some(target) = target {
+    let rgb = if target == Some(rabbithole_style::color_model::Space::DisplayP3) {
+        // Colors outside Display P3 are gamut mapped, like sRGB ones.
+        rabbithole_style::color_model::gamut_map_to(&abs, rabbithole_style::color_model::Space::DisplayP3)
+    } else if let Some(target) = target {
         let c = abs.convert(target);
         [0, 1, 2].map(|i| if c.has(i) { c.c[i].clamp(0.0, 1.0) } else { 0.0 })
     } else if abs.legacy { let g = abs.to_gfx(); [g.r, g.g, g.b].map(|v| f64::from(v) / 255.0) } else { gamut_map_srgb(&abs) };

@@ -423,8 +423,15 @@ pub(crate) fn reflect_native(realm: &mut Realm, _this: Value, args: &[Value]) ->
     let attr = arg_str(realm, args, 2)?;
     let kind = arg_str(realm, args, 3)?;
     let dflt = arg_str_opt(realm, args, 4)?;
-    let int = |d: i64| dflt.as_deref().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(d);
-    let kind = match kind.as_str() {
+    let Some(kind) = table_kind(&kind, dflt.as_deref()) else { return Ok(Value::Bool(false)) };
+    reflect(realm, proto, &prop, &attr, kind);
+    Ok(Value::Bool(true))
+}
+
+/// The reflection algorithm of a table kind (`None`: not native).
+fn table_kind(kind: &str, dflt: Option<&str>) -> Option<Reflect> {
+    let int = |d: i64| dflt.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(d);
+    Some(match kind {
         "s" => Reflect::Str,
         "u" => Reflect::Url,
         "b" => Reflect::Bool,
@@ -432,11 +439,102 @@ pub(crate) fn reflect_native(realm: &mut Realm, _this: Value, args: &[Value]) ->
         "nn" => Reflect::NonNegLong(int(-1) as i32),
         "ul" => Reflect::ULong(int(0) as u32),
         "pos" => Reflect::PosULong(int(1) as u32),
-        "d" => Reflect::Double(dflt.as_deref().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0)),
-        _ => return Ok(Value::Bool(false)),
-    };
-    reflect(realm, proto, &prop, &attr, kind);
-    Ok(Value::Bool(true))
+        "d" => Reflect::Double(dflt.and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0)),
+        _ => return None,
+    })
+}
+
+/// One row of the generated table: property, content attribute, kind and
+/// optional default.
+type TableRow = (String, String, String, Option<String>);
+
+/// The generated reflection table (js/reflect_table.js), parsed once per
+/// process: interface (or mixin) name and its rows, in table order.
+fn reflect_table() -> &'static [(String, Vec<TableRow>)] {
+    static TABLE: std::sync::OnceLock<Vec<(String, Vec<TableRow>)>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| parse_reflect_table(include_str!("js/reflect_table.js")))
+}
+
+/// Parse the table's object literal: `{"Iface":[["prop","attr","kind"(,"default")],...],...}`
+/// (strings without escapes, as gen_reflect.py writes them).
+fn parse_reflect_table(src: &str) -> Vec<(String, Vec<TableRow>)> {
+    let body = src.find("= {").map(|i| &src[i + 2..]).unwrap_or("");
+    let mut out: Vec<(String, Vec<TableRow>)> = Vec::new();
+    let mut depth = 0;
+    let mut strings: Vec<String> = Vec::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let s: String = chars.by_ref().take_while(|&c| c != '"').collect();
+                if depth == 1 {
+                    out.push((s, Vec::new()));
+                } else {
+                    strings.push(s);
+                }
+            }
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                if depth == 3 {
+                    let mut it = std::mem::take(&mut strings).into_iter();
+                    if let (Some(prop), Some(attr), Some(kind), Some(last)) = (it.next(), it.next(), it.next(), out.last_mut()) {
+                        last.1.push((prop, attr, kind, it.next()));
+                    }
+                }
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `__rhNative.reflectAll()`: define the reflections of the generated
+/// table on the interface prototypes that lack the property, and return the
+/// rows left to JavaScript (DOMTokenList kinds) as
+/// `[interface, property, attribute, kind, default?]` arrays, in table
+/// order.
+pub(crate) fn reflect_all(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    use rabbithole_js::value::PropertyKey;
+    let g = Value::Object(realm.global());
+    let mut left = Vec::new();
+    for (iface, rows) in reflect_table() {
+        let targets: Vec<&str> = match iface.as_str() {
+            "HTMLOrSVGOrMathMLElement" => vec!["HTMLElement", "SVGElement", "MathMLElement"],
+            "ARIAMixin" => vec!["Element"],
+            "HTMLHyperlinkElementUtils" => vec!["HTMLAnchorElement", "HTMLAreaElement"],
+            "PopoverInvokerElement" => vec!["HTMLButtonElement", "HTMLInputElement"],
+            "SVGURIReference" => vec![],
+            name => vec![name],
+        };
+        for t in targets {
+            let c = realm.get_str(g.clone(), t)?;
+            if !c.is_object() {
+                continue;
+            }
+            let p = realm.get_str(c, "prototype")?;
+            let Some(proto) = p.as_object() else { continue };
+            for (prop, attr, kind, dflt) in rows {
+                if realm.has_property(proto, &PropertyKey::str(prop))? {
+                    continue;
+                }
+                match table_kind(kind, dflt.as_deref()) {
+                    Some(k) => reflect(realm, proto, prop, attr, k),
+                    None => {
+                        let mut row = vec![Value::str(t), Value::str(prop), Value::str(attr), Value::str(kind)];
+                        if let Some(d) = dflt {
+                            row.push(Value::str(d));
+                        }
+                        left.push(realm.new_array_value(row));
+                    }
+                }
+            }
+        }
+    }
+    Ok(realm.new_array_value(left))
 }
 
 // ---------------------------------------------------------- translate
@@ -724,5 +822,20 @@ mod tests {
         // ASCII case-insensitive only: KELVIN SIGN is not "k".
         let k = EnumSpec::new(&["track"], None, Some("x"));
         assert_eq!(k.state(Some("trac\u{212a}")), Some("x"));
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    #[test]
+    fn the_generated_table_parses_completely() {
+        let table = super::reflect_table();
+        let src = include_str!("js/reflect_table.js");
+        let rows: usize = table.iter().map(|(_, r)| r.len()).sum();
+        assert_eq!(rows, src.matches("[\"").count());
+        let anchor = table.iter().find(|(i, _)| i == "HTMLAnchorElement").expect("HTMLAnchorElement");
+        assert_eq!(anchor.1[0], ("download".into(), "download".into(), "s".into(), None));
+        let marquee = table.iter().flat_map(|(_, r)| r).find(|r| r.0 == "scrollAmount").expect("scrollAmount");
+        assert_eq!(marquee.3.as_deref(), Some("6"));
     }
 }

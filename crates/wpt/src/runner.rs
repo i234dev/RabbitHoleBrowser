@@ -378,6 +378,11 @@ pub fn run_one(exe: &std::path::Path, base: &str, test: &TestId, opts: &RunOptio
     let mut cmd = if cfg!(unix) && opts.memory_kb > 0 {
         let mut c = Command::new("sh");
         c.arg("-c").arg(format!("ulimit -v {} 2>/dev/null; exec \"$0\" \"$@\"", opts.memory_kb)).arg(exe);
+        // The limit counts address space, and glibc reserves a 64 MiB
+        // arena per thread that allocates: a page with a few hundred
+        // concurrent requests (a thread each) would exhaust it without
+        // using the memory. A few arenas keep the limit about real use.
+        c.env("MALLOC_ARENA_MAX", "4");
         c
     } else {
         Command::new(exe)

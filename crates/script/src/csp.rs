@@ -119,6 +119,14 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
         };
         Some(rabbithole_net::transport::base64_encode(digest::digest(alg, source.as_bytes()).as_ref()))
     };
+    // 'strict-dynamic' trusts scripts that trusted scripts insert, inline
+    // ones included (WebAppSec CSP §8.2): such a policy allows a script
+    // element that is not parser-inserted.
+    let policies: Vec<Policy> = if parser_inserted {
+        policies
+    } else {
+        policies.into_iter().filter(|p| !csp::script_strict_dynamic(p)).collect()
+    };
     let violations = csp::check_inline(&policies, "script-src-elem", nonce.as_deref(), &hash);
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {

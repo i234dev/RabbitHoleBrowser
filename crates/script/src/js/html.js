@@ -44,15 +44,6 @@
 
   // ---------------------------------------------------------- reflection
 
-  const table = g.__rhReflectTable || {};
-  delete g.__rhReflectTable;
-  const MIXINS = {
-    HTMLOrSVGOrMathMLElement: ['HTMLElement', 'SVGElement', 'MathMLElement'],
-    ARIAMixin: ['Element'],
-    HTMLHyperlinkElementUtils: ['HTMLAnchorElement', 'HTMLAreaElement'],
-    PopoverInvokerElement: ['HTMLButtonElement', 'HTMLInputElement'],
-    SVGURIReference: [],
-  };
   const makeTokenList = N.tokenList;
   function reflector(attr, kind, dflt) {
     switch (kind) {
@@ -80,19 +71,13 @@
       default: return [function () { const v = this.getAttribute(attr); return v === null ? (dflt !== undefined ? String(dflt).replace(/^"|"$/g, '') : '') : v; }, function (v) { this.setAttribute(attr, v); }];
     }
   }
-  for (const [iface, entries] of Object.entries(table)) {
-    const targets = MIXINS[iface] || [iface];
-    for (const t of targets) {
-      const C = g[t];
-      if (!C) continue;
-      for (const [prop, attr, kind, dflt] of entries) {
-        if (prop in C.prototype) continue;
-        // The native reflection algorithms cover every kind but token lists.
-        if (kind !== 't' && N.reflect(C.prototype, prop, attr, kind, dflt)) continue;
-        const [get, set] = reflector(attr, kind, dflt);
-        acc(C, prop, get, set);
-      }
-    }
+  // The generated table (reflect_table.js) is applied natively; rows
+  // without a native algorithm (DOMTokenList) come back here.
+  for (const [t, prop, attr, kind, dflt] of N.reflectAll()) {
+    const C = g[t];
+    if (!C || prop in C.prototype) continue;
+    const [get, set] = reflector(attr, kind, dflt);
+    acc(C, prop, get, set);
   }
 
   // --------------------------------------------- event handler attributes

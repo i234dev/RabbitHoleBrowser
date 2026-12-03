@@ -10,7 +10,7 @@ slot { display: contents; }
 input[type=hidden i] { display: none; }
 
 /* ---- the page ---- */
-html { display: block; }
+html { display: block; color: CanvasText; }
 body { display: block; margin: 8px; }
 
 /* ---- flow content ---- */
@@ -43,7 +43,7 @@ h5 { font-size: 0.83em; font-weight: bold; margin-block: 1.67em; }
 h6 { font-size: 0.67em; font-weight: bold; margin-block: 2.33em; }
 
 hr { color: gray; border-style: solid; border-width: 1px; margin: 0.5em auto; overflow: hidden; }
-fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0; }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0; }
 legend { padding: 0 2px; }
 center { text-align: -webkit-center; }
 
@@ -102,11 +102,11 @@ input, select, button, textarea {
   display: inline-block; margin: 0; font-family: sans-serif; font-size: 13.333px; font-style: normal;
   font-weight: normal; line-height: normal; letter-spacing: normal; word-spacing: normal;
   text-transform: none; text-indent: 0; text-align: start; text-decoration: none; text-shadow: none;
-  color: black; appearance: auto; text-overflow: clip;
+  color: FieldText; appearance: auto; text-overflow: clip;
 }
 input, select, textarea { white-space: nowrap; overflow: hidden; }
 html|input:not([type=range i], [type=checkbox i], [type=radio i]) { overflow: clip; }
-input { border: 1px solid #767676; padding: 2px 3px; background-color: white; width: 11em; cursor: text; }
+input { border: 1px solid #767676; padding: 2px 3px; background-color: Field; width: 11em; cursor: text; }
 input[type=search i] { box-sizing: border-box; width: calc(11em + 8px); }
 input[type=hidden i] { display: none; }
 input[type=checkbox i], input[type=radio i] {
@@ -119,8 +119,8 @@ input[type=range i] {
   background-color: transparent; color: #101010; cursor: default;
 }
 input[type=color i] {
-  box-sizing: border-box; inline-size: 50px; block-size: 27px; padding-block: 1px; padding-inline: 2px; border: 1px solid #767676;
-  background-color: #efefef; cursor: default;
+  box-sizing: border-box; inline-size: 50px; block-size: 27px; padding-block: 1px; padding-inline: 2px; border: 1px solid ButtonBorder;
+  background-color: ButtonFace; color: ButtonText; cursor: default;
 }
 input[type=file i] { width: auto; padding: 0; border: none; background-color: transparent; color: inherit; cursor: default; }
 input[type=file i]::file-selector-button {
@@ -129,19 +129,19 @@ input[type=file i]::file-selector-button {
 }
 input[type=image i] { border: none; padding: 0; background-color: transparent; width: auto; height: auto; cursor: pointer; }
 input[type=submit i], input[type=button i], input[type=reset i], button {
-  box-sizing: border-box; border: 1px solid #767676; background-color: #efefef; padding: 2px 7px;
+  box-sizing: border-box; border: 1px solid ButtonBorder; background-color: ButtonFace; color: ButtonText; padding: 2px 7px;
   width: auto; height: auto; text-align: center; cursor: pointer; user-select: none;
 }
 input[type=submit i], input[type=button i], input[type=reset i] { white-space: pre; }
 button:hover, input[type=submit i]:hover, input[type=button i]:hover, input[type=reset i]:hover, input[type=color i]:hover { background-color: #e5e5e5; border-color: #4f4f4f; }
 button:active, input[type=submit i]:active, input[type=button i]:active, input[type=reset i]:active, input[type=color i]:active { background-color: #f5f5f5; border-color: #8d8d8d; }
 select {
-  box-sizing: border-box; border: 1px solid #767676; background-color: white;
+  box-sizing: border-box; border: 1px solid #767676; background-color: Field;
   padding: 1px 0 1px 4px; white-space: pre; cursor: default;
 }
 select[multiple], select[size]:not([size="1"]):not([size="0"]):not([size=""]) { padding: 0; }
 textarea {
-  font-family: monospace; border: 1px solid #767676; padding: 2px; background-color: white;
+  font-family: monospace; border: 1px solid #767676; padding: 2px; background-color: Field;
   width: calc(20ch + 15px); white-space: pre-wrap; overflow-wrap: break-word; resize: both; overflow: auto; cursor: text;
 }
 input::placeholder, textarea::placeholder { color: #757575; }
