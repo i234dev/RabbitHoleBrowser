@@ -81,6 +81,24 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "hyphens" => ["none", "manual", "auto"].get(usize::from(s.hyphens)).copied().unwrap_or("manual").into(),
         "text-justify" => ["auto", "none", "inter-word", "inter-character"].get(usize::from(s.text_justify)).copied().unwrap_or("auto").into(),
         "text-align-last" => s.text_align_last.map_or("auto", text_align).into(),
+        "caret-color" => color_css(s.rare().caret_color.unwrap_or(s.color)),
+        "will-change" => s.rare().will_change.as_deref().unwrap_or("auto").into(),
+        "quotes" => match s.rare().quotes {
+            1 => "none".into(),
+            2 => "match-parent".into(),
+            3 => s.quotes.iter().flat_map(|(a, b)| [a, b]).map(|q| format!("\"{}\"", q.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>().join(" "),
+            _ => "auto".into(),
+        },
+        "font-synthesis" => {
+            let r = s.rare();
+            let parts: Vec<&str> = [(r.font_synthesis_weight, "weight"), (s.font_synthesis_style, "style"), (s.font_synthesis_small_caps, "small-caps"), (r.font_synthesis_position, "position")]
+                .into_iter().filter(|p| p.0).map(|p| p.1).collect();
+            if parts.is_empty() { "none".into() } else { parts.join(" ") }
+        }
+        "font-synthesis-weight" => if s.rare().font_synthesis_weight { "auto" } else { "none" }.into(),
+        "font-synthesis-style" => if s.font_synthesis_style { "auto" } else { "none" }.into(),
+        "font-synthesis-small-caps" => if s.font_synthesis_small_caps { "auto" } else { "none" }.into(),
+        "font-synthesis-position" => if s.rare().font_synthesis_position { "auto" } else { "none" }.into(),
         "accent-color" => s.accent_color.map_or_else(|| "auto".into(), color_css),
         "overflow-clip-margin" => {
             let (area, offset) = s.overflow_clip_margin;

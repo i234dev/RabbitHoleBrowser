@@ -143,6 +143,7 @@ enum Prop {
     FlexBasis,
     BackgroundPosition,
     AccentColor,
+    CaretColor,
     /// A property that only animates discretely (one of [`DISCRETE`]):
     /// its value is copied from the computed style of a keyframe.
     Discrete(&'static str),
@@ -158,7 +159,8 @@ const DISCRETE: &[&str] = &[
     "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
     "caption-side", "empty-cells", "font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
     "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
-    "font-language-override", "counter-reset", "counter-increment", "image-orientation",
+    "font-language-override", "counter-reset", "counter-increment", "image-orientation", "quotes",
+    "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
 ];
 
 /// The properties a declaration of `name` animates.
@@ -317,6 +319,7 @@ const ALL: &[Prop] = &[
     Prop::FlexBasis,
     Prop::BackgroundPosition,
     Prop::AccentColor,
+    Prop::CaretColor,
 ];
 
 impl Prop {
@@ -434,6 +437,7 @@ impl Prop {
             Prop::FlexBasis => "flex-basis",
             Prop::BackgroundPosition => "background-position",
             Prop::AccentColor => "accent-color",
+            Prop::CaretColor => "caret-color",
             Prop::Discrete(name) => name,
         }
     }
@@ -743,6 +747,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         RowGap => Val::Tolerance((!s.row_gap_normal).then_some(s.row_gap)),
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
+        CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
         BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
             vec![(Length::Percent(0.0), Length::Percent(0.0))]
         } else {
@@ -839,6 +844,11 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             };
         }
         (AccentColor, Val::OptColor(c)) => s.accent_color = *c,
+        (CaretColor, Val::OptColor(c)) => {
+            if c.is_some() || s.rare.is_some() {
+                s.rare_mut().caret_color = *c;
+            }
+        }
         (BackgroundPosition, Val::Positions(list)) if !list.is_empty() => {
             if s.background_layers.is_empty() {
                 s.background_layers.push(rabbithole_style::BackgroundLayer::default());
@@ -3281,6 +3291,10 @@ fn add_values(under: &Val, v: &Val) -> Val {
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
         (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
+        (Val::OptColor(Some(a)), Val::OptColor(Some(b))) => match add_values(&Val::C(*a), &Val::C(*b)) {
+            Val::C(c) => Val::OptColor(Some(c)),
+            _ => v.clone(),
+        },
         (Val::Positions(a), Val::Positions(b)) => zip_lists(a, b, |p, q| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?))).map(Val::Positions).unwrap_or_else(|| v.clone()),
         (Val::Adjust(Some((m, Some(a)))), Val::Adjust(Some((n, Some(b))))) if m == n => Val::Adjust(Some((*m, Some(a + b)))),
         (Val::Axes(a), Val::Axes(b)) => zip_axes(a, b, |p, q| p + q).map(Val::Axes).unwrap_or_else(|| v.clone()),
