@@ -4310,6 +4310,33 @@ fn sanitizer_configuration_and_sanitization_follow_the_html_standard() {
 }
 
 #[test]
+fn trusted_types_enforce_attribute_sinks_through_the_default_policy() {
+    let out = logs_of(r#"<head><meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'; trusted-types default p"></head><body><div id=d></div>"#, r#"
+        const d = document.getElementById('d');
+        const seen = [];
+        document.addEventListener('securitypolicyviolation', (e) => seen.push(e.effectiveDirective + ' ' + e.blockedURI + ' ' + e.sample));
+        try { d.setAttribute('onclick', 'a()'); } catch (e) { console.log('no policy', e.name, d.hasAttribute('onclick')); }
+        trustedTypes.createPolicy('default', { createScript: (s, type, sink) => s + '/*' + type + ' ' + sink + '*/' });
+        d.setAttribute('ONCLICK', 'b()');
+        d.setAttributeNS(null, 'title', 'plain');
+        console.log(d.getAttribute('onclick'), d.title);
+        try { trustedTypes.createPolicy('other'); } catch (e) { console.log('blocked', e.name); }
+        const p = trustedTypes.createPolicy('p', { createScriptURL: (s) => s + '#ok' });
+        const s = document.createElement('script');
+        s.setAttribute('src', p.createScriptURL('/x.js'));
+        console.log(s.getAttribute('src'), trustedTypes.getAttributeType('script', 'src'), trustedTypes.getAttributeType('div', 'onclick', '', 'urn:x'));
+        console.log(seen.join(' / '));
+    "#);
+    assert_eq!(out, [
+        "no policy TypeError false",
+        "b()/*TrustedScript Element onclick*/ plain",
+        "blocked TypeError",
+        "/x.js#ok TrustedScriptURL null",
+        "require-trusted-types-for trusted-types-sink Element onclick|a() / trusted-types trusted-types-policy other",
+    ]);
+}
+
+#[test]
 fn rtc_signaling_values_keep_local_metadata_out_of_signaling() {
     let result = result_of("<body>", r#"
         const line = 'candidate:aB/7 2 TCP 1024 2001:db8::8 9 typ srflx raddr local.example rport 5000 tcptype active';
