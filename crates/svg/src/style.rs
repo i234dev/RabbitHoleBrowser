@@ -268,10 +268,32 @@ impl Default for FontFamily {
 impl FontFamily {
     pub fn select(&self, fonts: &rabbithole_gfx::FontContext, weight: u16, italic: bool) -> rabbithole_gfx::FontId {
         if self.names.is_empty() {
-            fonts.select(self.generic, weight, italic)
-        } else {
-            fonts.select_family(&self.names, self.generic, weight, italic)
+            return fonts.select(self.generic, weight, italic);
         }
+        // (Family lists are matched once per font context state: charts
+        // repeat the same few on every label.)
+        type Key = (usize, (u64, u64), std::sync::Arc<[String]>, u8, u16, bool);
+        thread_local! {
+            static CACHE: std::cell::RefCell<std::collections::HashMap<Key, rabbithole_gfx::FontId>> = std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let generic = match self.generic {
+            Family::Sans => 0,
+            Family::Serif => 1,
+            Family::Mono => 2,
+        };
+        let key: Key = (fonts as *const _ as usize, fonts.selection_generation(), self.names.clone(), generic, weight, italic);
+        if let Some(id) = CACHE.with(|c| c.borrow().get(&key).copied()) {
+            return id;
+        }
+        let id = fonts.select_family(&self.names, self.generic, weight, italic);
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 1024 {
+                c.clear();
+            }
+            c.insert(key, id);
+        });
+        id
     }
 }
 
