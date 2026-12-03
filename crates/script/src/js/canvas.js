@@ -7,20 +7,23 @@
 // toBlob (PNG, JPEG). The bitmap of a connected <canvas> is handed to the
 // engine for painting. Experimental software WebGL1 is in webgl.js;
 // WebGL2 / WebGPU contexts remain unavailable.
-(function () {
+//
+// Loaded on first use (lazy.js): the interfaces become globals and the
+// __rhNative hooks are defined then; the HTMLCanvasElement members,
+// createImageBitmap and the clone codec entries are installed eagerly and
+// call into __hooks.
+(function (bindings, exports) {
   'use strict';
-  // The engine's own timers, bound now: internal tasks (port messages,
-  // idle callbacks, observer deliveries, ...) must not go through a page's
-  // replacement of these globals, which may wrap, delay or drop them.
-  const { setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask } = globalThis;
-  const g = globalThis;
-  const N = g.__rhNative;
-  const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
-  const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
-  // Element interfaces captured now: worker realms remove the globals.
-  const HTMLCanvasElement = g.HTMLCanvasElement, HTMLImageElement = g.HTMLImageElement, HTMLVideoElement = g.HTMLVideoElement;
+  // The engine's own timers and the interfaces as they were at startup:
+  // a page may replace or remove the globals before the first use.
+  const { g, N, setTimeout, queueMicrotask, defineProperty, getOwnPropertyDescriptor, Symbol, Map, Set, WeakMap, cloneCodec } = bindings;
+  const HTMLCanvasElement = bindings.HTMLCanvasElementC, HTMLImageElement = bindings.HTMLImageElementC, HTMLVideoElement = bindings.HTMLVideoElementC;
+  const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
+  const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
+  const hooks = {};
+  defineProperty(exports, '__hooks', { value: hooks });
   const isA = (x, C) => typeof C === 'function' && x instanceof C;
-  const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const S = Symbol('canvas');
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
@@ -52,7 +55,7 @@
     // serialize as color(srgb r g b [/ a]).
     if (r[4] === false) {
       const num = (x) => String(+x.toFixed(6));
-      Object.defineProperty(c, 'css', { value: `color(srgb ${num(r[5])} ${num(r[6])} ${num(r[7])}${c[3] < 1 ? ' / ' + num(c[3]) : ''})` });
+      defineProperty(c, 'css', { value: `color(srgb ${num(r[5])} ${num(r[6])} ${num(r[7])}${c[3] < 1 ? ' / ' + num(c[3]) : ''})` });
     }
     return c;
   }
@@ -421,7 +424,7 @@
   }
 
   // SVG geometry (svg.js): path data → flattened subpaths with a closed flag.
-  hidden(N, 'svgPathPolys', (d) => {
+  define('svgPathPolys', (d) => {
     const ops = new Path2D(String(d))[S].ops;
     const out = [];
     let cur = null, last = [0, 0];
@@ -444,7 +447,7 @@
     }
     return out;
   });
-  hidden(N, 'measureText', (text, font) => N.canvasMeasureText(String(text), String(font)));
+  define('measureText', (text, font) => N.canvasMeasureText(String(text), String(font)));
 
   // -------------------------------------------------------- color spaces
   // PredefinedColorSpace: 8-bit canvas and ImageData pixels are encoded in
@@ -561,8 +564,8 @@
 
   // Internal shared surface hooks: WebGL presents actual pixels through
   // the same canvas pipeline, including drawImage and PNG/JPEG encoding.
-  hidden(N, 'canvasMarkDirty', markDirty);
-  hidden(N, 'canvasSurface', surfaceOf);
+  define('canvasMarkDirty', markDirty);
+  define('canvasSurface', surfaceOf);
 
   // ------------------------------------------------ CanvasRenderingContext2D
   const DEFAULT_STATE = () => ({ fillStyle: '#000000', fill: [0, 0, 0, 1], strokeStyle: '#000000', stroke: [0, 0, 0, 1], globalAlpha: 1, globalCompositeOperation: 'source-over', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDash: [], lineDashOffset: 0, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadow: [0, 0, 0, 0], shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none', imageSmoothingEnabled: true, imageSmoothingQuality: 'low', lang: 'inherit', m: [1, 0, 0, 1, 0, 0], clip: null });
@@ -847,7 +850,7 @@
   const STYLE_PROPS = ['globalAlpha', 'globalCompositeOperation', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset', 'font', 'textAlign', 'textBaseline', 'direction', 'letterSpacing', 'wordSpacing', 'fontKerning', 'fontStretch', 'fontVariantCaps', 'textRendering', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'filter', 'imageSmoothingEnabled', 'imageSmoothingQuality', 'lang'];
   const ENUMS = { lineCap: ['butt', 'round', 'square'], lineJoin: ['round', 'bevel', 'miter'], textAlign: ['start', 'end', 'left', 'right', 'center'], textBaseline: ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'], direction: ['ltr', 'rtl', 'inherit'], globalCompositeOperation: ['clear', 'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'], imageSmoothingQuality: ['low', 'medium', 'high'], fontKerning: ['auto', 'normal', 'none'], fontStretch: ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'], fontVariantCaps: ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'], textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'] };
   for (const k of STYLE_PROPS) {
-    Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
+    defineProperty(CanvasRenderingContext2D.prototype, k, {
       get() { return this[S].state[k]; },
       set(v) {
         const st = this[S].state;
@@ -886,7 +889,7 @@
     });
   }
   for (const [k, slot] of [['fillStyle', 'fill'], ['strokeStyle', 'stroke']]) {
-    Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
+    defineProperty(CanvasRenderingContext2D.prototype, k, {
       get() { return this[S].state[k]; },
       set(v) {
         const c = this[S], st = c.state;
@@ -962,10 +965,10 @@
     throw new TypeError("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
   }
 
-  hidden(N, 'canvasSourcePixels', sourcePixels);
+  define('canvasSourcePixels', sourcePixels);
 
   class TextMetrics { constructor() { ILLEGAL(); } }
-  for (const k of ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline', 'alphabeticBaseline', 'ideographicBaseline']) Object.defineProperty(TextMetrics.prototype, k, { get() { return this[S][k]; }, configurable: true, enumerable: true });
+  for (const k of ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline', 'alphabeticBaseline', 'ideographicBaseline']) defineProperty(TextMetrics.prototype, k, { get() { return this[S][k]; }, configurable: true, enumerable: true });
   hidden(TextMetrics.prototype, 'getActualBoundingBox', function () { const r = this[S]; return new g.DOMRectReadOnly(-r.actualBoundingBoxLeft, -r.actualBoundingBoxAscent, r.actualBoundingBoxLeft + r.actualBoundingBoxRight, r.actualBoundingBoxAscent + r.actualBoundingBoxDescent); });
   hidden(TextMetrics.prototype, 'getSelectionRects', function () { const r = this[S]; return [new g.DOMRectReadOnly(-r.actualBoundingBoxLeft, -r.fontBoundingBoxAscent, r.width, r.fontBoundingBoxAscent + r.fontBoundingBoxDescent)]; });
   hidden(TextMetrics.prototype, 'getIndexFromOffset', function (offset) { return Math.max(0, Math.round(offset / (this[S].width || 1))); });
@@ -987,8 +990,7 @@
     surface.mode = '2d';
     return ctx;
   }
-  const CE = g.HTMLCanvasElement;
-  hidden(CE.prototype, 'getContext', function getContext(type, attrs = {}) {
+  hooks.getContext = function getContext(type, attrs = {}) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'getContext' on 'HTMLCanvasElement': 1 argument required, but only 0 present.");
     type = String(type);
     if (type === 'experimental-webgl') type = 'webgl';
@@ -1017,52 +1019,45 @@
       return ctx;
     }
     return null;
-  });
+  };
   // Setting either reflected dimension clears a WebGL drawing buffer even
   // when its numeric value is unchanged, while retaining GL object state.
-  for (const dimension of ['width', 'height']) {
-    const descriptor = Object.getOwnPropertyDescriptor(CE.prototype, dimension);
-    if (descriptor && descriptor.set) Object.defineProperty(CE.prototype, dimension, {
-      ...descriptor,
-      set(value) {
-        descriptor.set.call(this, value);
-        const surface = surfaces.get(this);
-        if (surface && surface.mode === 'webgl') {
-          surface.width = this.width >>> 0; surface.height = this.height >>> 0;
-          N.resizeWebGLSurface(surface, surface.width, surface.height);
-          markDirty(surface);
-        } else if (surface && surface.width === this.width >>> 0 && surface.height === this.height >>> 0) {
-          // A 2D bitmap is cleared and its context reset even when the
-          // size does not change (a new size is applied, lazily, by
-          // surfaceOf()).
-          N.canvasResize(surface.id, surface.width, surface.height);
-          if (surface.ctx) resetState(surface.ctx);
-          markDirty(surface);
-        }
-      },
-    });
-  }
-  hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) {
+  // (lazy.js wraps the setters and calls this after the attribute change.)
+  hooks.dimensionSet = (canvas) => {
+    const surface = surfaces.get(canvas);
+    if (surface && surface.mode === 'webgl') {
+      surface.width = canvas.width >>> 0; surface.height = canvas.height >>> 0;
+      N.resizeWebGLSurface(surface, surface.width, surface.height);
+      markDirty(surface);
+    } else if (surface && surface.width === canvas.width >>> 0 && surface.height === canvas.height >>> 0) {
+      // A 2D bitmap is cleared and its context reset even when the
+      // size does not change (a new size is applied, lazily, by
+      // surfaceOf()).
+      N.canvasResize(surface.id, surface.width, surface.height);
+      if (surface.ctx) resetState(surface.ctx);
+      markDirty(surface);
+    }
+  };
+  hooks.toDataURL = function toDataURL(type, quality) {
     const s = surfaceOf(this);
     checkReadable(s, 'toDataURL');
     const bytes = encode(s, type, quality);
     return bytes ? `data:${mimeOf(type)};base64,${b64(bytes)}` : 'data:,';
-  });
-  hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) {
+  };
+  hooks.toBlob = function toBlob(cb, type, quality) {
     if (typeof cb !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
     checkReadable(surfaceOf(this), 'toBlob');
     const bytes = encode(surfaceOf(this), type, quality);
     const blob = bytes ? new g.Blob([bytes], { type: mimeOf(type) }) : null;
     setTimeout(() => cb(blob), 0);
-  });
-  hidden(CE.prototype, 'captureStream', function () { return null; });
+  };
 
   // ------------------------------------------------------------ OffscreenCanvas
-  const clone = g.__rhClone;
+  const clone = cloneCodec;
   function requireAttached(canvas) {
     if (canvas[S].detached) throw domError('The OffscreenCanvas has been transferred.', 'InvalidStateError');
   }
-  class OffscreenCanvas extends g.EventTarget {
+  class OffscreenCanvas extends bindings.EventTarget {
     constructor(w, h) {
       super();
       hidden(this, S, { surface: newSurface(w >>> 0, h >>> 0, this), ctx: null, type: null, detached: false });
@@ -1104,13 +1099,11 @@
   clone.receiveCanvas = size => new OffscreenCanvas(size[0], size[1]);
   // Serializable ImageData and ImageBitmap (pixels, size, color space,
   // origin-clean flag).
-  if (clone.platform) {
-    clone.platform.push({
+  hooks.platform = [{
       kind: 'ImageData',
       encode: (v) => (v instanceof ImageData ? { w: v.width, h: v.height, cs: v.colorSpace, d: Array.from(v.data) } : null),
       decode: (r) => new ImageData(new Uint8ClampedArray(r.d), r.w, r.h, { colorSpace: r.cs }),
-    });
-    clone.platform.push({
+    }, {
       kind: 'ImageBitmap',
       encode: (v) => {
         if (!(v instanceof ImageBitmap)) return null;
@@ -1118,8 +1111,7 @@
         return { w: v[S].width, h: v[S].height, d: Array.from(v[S].data), cs: v[S].colorSpace || 'srgb', clean: v[S].originClean !== false };
       },
       decode: (r) => { const bm = makeBitmap(r.w, r.h, new Uint8ClampedArray(r.d)); bm[S].colorSpace = r.cs; bm[S].originClean = r.clean; return bm; },
-    });
-  }
+    }];
   tag(OffscreenCanvas, 'OffscreenCanvas');
   N.installHandlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
   // WebIDL shape of the 2D context, Path2D and friends: operation lengths
@@ -1138,23 +1130,23 @@
     }, PATH_IDL);
     const idl = (P0, table, iface) => {
       for (const [name, n] of Object.entries(table)) {
-        const d = Object.getOwnPropertyDescriptor(P0, name);
+        const d = getOwnPropertyDescriptor(P0, name);
         if (!d || typeof d.value !== 'function') continue;
         // Receivers own the S slot; the checks run natively before the
         // implementation's frame (no JavaScript wrapper).
         d.value = N.idl(d.value, S, n, n, name, iface);
-        Object.defineProperty(P0, name, d);
+        defineProperty(P0, name, d);
       }
     };
     idl(CanvasRenderingContext2D.prototype, CTX_IDL, 'CanvasRenderingContext2D');
     idl(Path2D.prototype, Object.assign({ addPath: 1 }, PATH_IDL), 'Path2D');
     idl(CanvasGradient.prototype, { addColorStop: 2 }, 'CanvasGradient');
     idl(CanvasPattern.prototype, { setTransform: 0 }, 'CanvasPattern');
-    Object.defineProperty(Path2D, 'length', { value: 0, configurable: true });
-    Object.defineProperty(ImageData, 'length', { value: 2, configurable: true });
+    defineProperty(Path2D, 'length', { value: 0, configurable: true });
+    defineProperty(ImageData, 'length', { value: 2, configurable: true });
     for (const P0 of [CanvasRenderingContext2D.prototype, TextMetrics.prototype]) {
       for (const k of Object.getOwnPropertyNames(P0)) {
-        const d = Object.getOwnPropertyDescriptor(P0, k);
+        const d = getOwnPropertyDescriptor(P0, k);
         if (d.get) named(d.get, 'get ' + k);
         if (d.set) named(d.set, 'set ' + k);
       }
@@ -1163,7 +1155,7 @@
   class OffscreenCanvasRenderingContext2D { constructor() { ILLEGAL(); } }
   for (const k of Reflect.ownKeys(CanvasRenderingContext2D.prototype)) {
     if (k === 'constructor' || k === Symbol.toStringTag || k === 'drawFocusIfNeeded' || k === 'scrollPathIntoView') continue;
-    Object.defineProperty(OffscreenCanvasRenderingContext2D.prototype, k, Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, k));
+    defineProperty(OffscreenCanvasRenderingContext2D.prototype, k, getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, k));
   }
   tag(OffscreenCanvasRenderingContext2D, 'OffscreenCanvasRenderingContext2D');
 
@@ -1180,7 +1172,7 @@
   // argument errors reject at once; the bitmap is cropped (negative sizes
   // flip the rect), resized, optionally flipped and resolved in a task.
   const RESIZE_QUALITY = ['pixelated', 'low', 'medium', 'high'];
-  hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) {
+  hooks.createImageBitmap = function createImageBitmap(source, ...rest) {
     let crop = null, options = undefined;
     if (rest.length >= 4) { crop = rest.slice(0, 4).map((v) => Number(v) | 0); options = rest[4]; }
     else if (rest.length >= 1) {
@@ -1254,7 +1246,7 @@
         finish(px, sourceSpace(source));
       } catch (e) { reject(e); }
     });
-  });
+  };
   class ImageBitmapRenderingContext {
     constructor() { ILLEGAL(); }
     get canvas() { return this[S].canvas; }
@@ -1281,4 +1273,4 @@
   define('ImageBitmap', ImageBitmap);
   define('ImageBitmapRenderingContext', ImageBitmapRenderingContext);
   define('TextMetrics', TextMetrics);
-})();
+})

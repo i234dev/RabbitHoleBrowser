@@ -100,6 +100,11 @@ enum Prop {
     ColumnRuleColor,
     ColumnRuleStyle,
     ColumnFill,
+    BorderSpacing,
+    BorderCollapse,
+    EmptyCells,
+    CaptionSide,
+    TableLayout,
     ColumnSpan,
     ColumnHeight,
     ColumnWrap,
@@ -202,6 +207,11 @@ const ALL: &[Prop] = &[
     Prop::ColumnRuleColor,
     Prop::ColumnRuleStyle,
     Prop::ColumnFill,
+    Prop::BorderSpacing,
+    Prop::BorderCollapse,
+    Prop::EmptyCells,
+    Prop::CaptionSide,
+    Prop::TableLayout,
     Prop::ColumnSpan,
     Prop::ColumnHeight,
     Prop::ColumnWrap,
@@ -306,6 +316,11 @@ impl Prop {
             Prop::ColumnRuleColor => "column-rule-color",
             Prop::ColumnRuleStyle => "column-rule-style",
             Prop::ColumnFill => "column-fill",
+            Prop::BorderSpacing => "border-spacing",
+            Prop::BorderCollapse => "border-collapse",
+            Prop::EmptyCells => "empty-cells",
+            Prop::CaptionSide => "caption-side",
+            Prop::TableLayout => "table-layout",
             Prop::ColumnSpan => "column-span",
             Prop::ColumnHeight => "column-height",
             Prop::ColumnWrap => "column-wrap",
@@ -540,6 +555,12 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ColumnRuleColor => Val::C(s.column_rule_color.unwrap_or(s.color)),
         ColumnRuleStyle => Val::Keyword(s.column_rule_style_kw),
         ColumnFill => Val::Keyword(s.column_fill_auto as u8),
+        // (Horizontal and vertical spacing interpolate as a pair.)
+        BorderSpacing => Val::Radius((Length::Px(s.border_spacing.0), Length::Px(s.border_spacing.1))),
+        BorderCollapse => Val::Keyword(s.border_collapse as u8),
+        EmptyCells => Val::Keyword(s.empty_cells_hide as u8),
+        CaptionSide => Val::Keyword(s.caption_side_bottom as u8),
+        TableLayout => Val::Keyword(s.table_layout_fixed as u8),
         ColumnSpan => Val::Keyword(s.column_span_all as u8),
         ColumnHeight => Val::OptPx(s.column_height),
         ColumnWrap => Val::Keyword(s.column_wrap),
@@ -638,6 +659,14 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             };
         }
         (ColumnFill, Val::Keyword(k)) => s.column_fill_auto = *k != 0,
+        (BorderSpacing, Val::Radius((h, v))) => {
+            let px = |l: &Length| if let Length::Px(x) = l { x.max(0.0) } else { 0.0 };
+            s.border_spacing = (px(h), px(v));
+        }
+        (BorderCollapse, Val::Keyword(k)) => s.border_collapse = *k != 0,
+        (EmptyCells, Val::Keyword(k)) => s.empty_cells_hide = *k != 0,
+        (CaptionSide, Val::Keyword(k)) => s.caption_side_bottom = *k != 0,
+        (TableLayout, Val::Keyword(k)) => s.table_layout_fixed = *k != 0,
         (ColumnSpan, Val::Keyword(k)) => s.column_span_all = *k != 0,
         (ColumnHeight, Val::OptPx(h)) => {
             s.column_height = h.map(|h| h.max(0.0));

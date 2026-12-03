@@ -2,6 +2,8 @@
 // Timing / Resource Timing / Paint Timing / requestIdleCallback.
 (function () {
   'use strict';
+  // Internal state keys shared by the realms of the agent (see agentSymbol).
+  const agentSymbol = (name) => (globalThis.__rhNative && globalThis.__rhNative.agentSymbol) ? globalThis.__rhNative.agentSymbol(name) : Symbol(name);
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -11,7 +13,7 @@
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-  const S = Symbol('perf');
+  const S = agentSymbol('perf.perf');
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   const perf = g.performance;
@@ -279,7 +281,7 @@
   class IdleDeadline {
     constructor() { ILLEGAL(); }
     get didTimeout() { return this[S].didTimeout; }
-    timeRemaining() { return Math.max(0, this[S].deadline - nativeNow()); }
+    timeRemaining() { const st = this[S]; return Math.max(0, st.deadline - st.now()); }
   }
   tag(IdleDeadline, 'IdleDeadline');
   const idle = new Map();
@@ -294,7 +296,9 @@
       if (!idle.has(id)) return;
       idle.delete(id);
       const d = Object.create(IdleDeadline.prototype);
-      hidden(d, S, { didTimeout: timeout > 0 && nativeNow() - start >= timeout, deadline: nativeNow() + 49 });
+      // (The deadline's own global's clock: another realm's timeRemaining
+      // measures it against this time origin.)
+      hidden(d, S, { didTimeout: timeout > 0 && nativeNow() - start >= timeout, deadline: nativeNow() + 49, now: nativeNow });
       cb(d);
     }, 1);
     idle.set(id, t);

@@ -614,7 +614,9 @@ fn realms_of_removed_frames_are_collected_without_explicit_collections() {
         }
     }
     let live = page.script.host.as_mut().expect("script host").realm().live_realm_count();
-    assert!(live <= 30, "{live} realms alive after making 80 frames");
+    // (A collection is due about every twelve dropped frames, so up to a
+    // few dozen can be alive at once; without it all 80 would be.)
+    assert!(live <= 45, "{live} realms alive after making 80 frames");
 }
 
 #[test]

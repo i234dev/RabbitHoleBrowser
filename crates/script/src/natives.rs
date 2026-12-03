@@ -391,8 +391,25 @@ fn install_handlers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         return Err(realm.throw_type_error("installHandlers: object expected"));
     };
     let names = string_list(realm, &arg(args, 1))?;
-    let leaked: Vec<&'static str> = names.into_iter().map(|n| &*Box::leak(n.into_boxed_str())).collect();
-    crate::events::install_handler_props(realm, target, &leaked);
+    // Names are interned: every realm installs the same ones.
+    thread_local! {
+        static HANDLER_NAMES: std::cell::RefCell<std::collections::HashSet<&'static str>> = Default::default();
+    }
+    let interned: Vec<&'static str> = HANDLER_NAMES.with(|set| {
+        let mut set = set.borrow_mut();
+        names
+            .into_iter()
+            .map(|n| match set.get(n.as_str()) {
+                Some(&s) => s,
+                None => {
+                    let s: &'static str = Box::leak(n.into_boxed_str());
+                    set.insert(s);
+                    s
+                }
+            })
+            .collect()
+    });
+    crate::events::install_handler_props(realm, target, &interned);
     Ok(Value::Undefined)
 }
 
@@ -466,6 +483,20 @@ fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         }
         None => Ok(Value::Null),
     }
+}
+
+/// `agentSymbol(name)`: the symbol `name` shared by the agent's realms
+/// (a new symbol in a realm outside a page agent, such as a worker's).
+fn agent_symbol(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let name = arg_str(realm, args, 0)?;
+    if let Some(id) = crate::agent::table(realm).and_then(|t| t.agent_symbols.get(&name).copied()) {
+        return Ok(Value::Symbol(id));
+    }
+    let id = realm.new_symbol(Some(rabbithole_js::JsStr::new(&name)));
+    if let Some(t) = crate::agent::table_mut(realm) {
+        t.agent_symbols.insert(name, id);
+    }
+    Ok(Value::Symbol(id))
 }
 
 /// `setScriptFontFaces(cssText)`: @font-face rules of `document.fonts`.
@@ -672,17 +703,28 @@ fn webidl_enumerable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
         return Ok(Value::Bool(false));
     }
     let mut targets = Vec::new();
-    for key in realm.own_keys(g)? {
-        let PropertyKey::String(name) = &key else { continue };
-        let units = name.as_units();
-        if units.first().is_none_or(|&c| !(u16::from(b'A')..=u16::from(b'Z')).contains(&c)) || units.starts_with(&[95, 95]) || skip.contains(&name.to_rust_string()) {
+    // Read own properties straight from the property maps: the objects
+    // involved are ordinary (proxies are refused).
+    if realm.obj(g).props.is_lazy_fn() {
+        realm.own_keys(g)?;
+    }
+    let candidates: Vec<(rabbithole_js::JsStr, Value)> = realm
+        .obj(g)
+        .props
+        .iter()
+        .filter_map(|(key, d)| {
+            let PropertyKey::String(name) = key else { return None };
+            let units = name.as_units();
+            if units.first().is_none_or(|&c| !(u16::from(b'A')..=u16::from(b'Z')).contains(&c)) || units.starts_with(&[95, 95]) || d.is_accessor() {
+                return None;
+            }
+            Some((name.clone(), d.value.clone()))
+        })
+        .collect();
+    for (name, c) in candidates {
+        if !skip.is_empty() && skip.contains(&name.to_rust_string()) {
             continue;
         }
-        let Some(d) = realm.get_own_property(g, &key) else { continue };
-        if d.is_accessor() {
-            continue;
-        }
-        let c = d.value.clone();
         let V::Object(cid) = c.v() else { continue };
         if !realm.is_callable(&c) || realm.obj(cid).htmldda || is_proxy(realm, cid) {
             if is_proxy(realm, cid) {
@@ -704,29 +746,45 @@ fn webidl_enumerable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
         targets.push(pid);
         targets.push(cid);
     }
+    // Flip the flag in place: an attribute change keeps the object's
+    // shape, so only cached prototype lookups need invalidating.
+    let mut wanted_slots: Vec<usize> = Vec::new();
     for o in targets {
         // (`length` and `name` of an interface object are the function's.)
         let callable = realm.is_callable(&Value::Object(o));
-        for key in realm.own_keys(o)? {
-            let PropertyKey::String(k) = &key else { continue };
+        if realm.obj(o).props.is_lazy_fn() {
+            realm.own_keys(o)?;
+        }
+        wanted_slots.clear();
+        for (i, (key, p)) in realm.obj(o).props.iter().enumerate() {
+            let PropertyKey::String(k) = key else { continue };
+            if p.enumerable() || !p.configurable() {
+                continue;
+            }
             if k.eq_str("constructor") || k.eq_str("prototype") || (callable && (k.eq_str("length") || k.eq_str("name"))) || k.as_units().starts_with(&[95, 95]) {
                 continue;
             }
-            let Some(d) = realm.get_own_property(o, &key) else { continue };
-            if d.enumerable() || !d.configurable() {
-                continue;
-            }
-            let wanted = if d.is_accessor() {
-                d.getter().is_some_and(|v| !v.is_undefined()) || d.setter().is_some_and(|v| !v.is_undefined())
+            let wanted = if p.is_accessor() {
+                p.getter().is_some_and(|v| !v.is_undefined()) || p.setter().is_some_and(|v| !v.is_undefined())
             } else {
-                matches!(d.value.v(), V::Object(f) if !realm.obj(f).htmldda) && realm.is_callable(&d.value)
+                matches!(p.value.v(), V::Object(f) if !realm.obj(f).htmldda) && realm.is_callable(&p.value)
             };
             if wanted {
-                let desc = rabbithole_js::descriptor::PropDesc { enumerable: Some(true), ..Default::default() };
-                let _ = realm.define_own_desc(o, key.clone(), desc);
+                wanted_slots.push(i);
+            }
+        }
+        if wanted_slots.is_empty() {
+            continue;
+        }
+        let mut next = wanted_slots.iter().copied().peekable();
+        for (i, p) in realm.obj_mut(o).props.values_mut().enumerate() {
+            if next.peek() == Some(&i) {
+                p.flags |= rabbithole_js::heap::ENUMERABLE;
+                next.next();
             }
         }
     }
+    rabbithole_js::shape::bump_proto_epoch();
     Ok(Value::Bool(true))
 }
 
@@ -742,6 +800,8 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
+        "typedom" => (include_str!("js/typedom.js"), "rabbithole:typedom.js"),
+        "canvas" => (include_str!("js/canvas.js"), "rabbithole:canvas.js"),
         _ => return realm.type_error("Unknown built-in API"),
     };
     realm.eval_builtin(src, file)
@@ -797,6 +857,7 @@ pub(crate) fn install(realm: &mut Realm) {
     crate::canvas2d::install(realm, o);
     crate::webgl::install(realm, o);
     crate::webanim::install(realm, o);
+    realm.define_method(o, "agentSymbol", 1, agent_symbol);
     realm.define_method(o, "setScriptFontFaces", 1, set_script_font_faces);
     realm.define_method(o, "cssFontFaces", 0, css_font_faces);
     realm.define_method(o, "flushStyles", 0, flush_styles);
@@ -806,6 +867,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "imagePixels", 1, image_pixels);
     realm.define_method(o, "installHandlers", 2, install_handlers);
     realm.define_method(o, "reflect", 5, crate::reflect::reflect_native);
+    realm.define_method(o, "reflectAll", 0, crate::reflect::reflect_all);
     realm.define_method(o, "tokenList", 2, crate::element::reflected_token_list);
     realm.define_method(o, "formOwner", 1, crate::element::form_owner_native);
     realm.define_method(o, "setFormSubmissionValue", 3, crate::fetch::set_form_submission_value);

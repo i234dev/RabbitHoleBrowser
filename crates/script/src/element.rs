@@ -105,6 +105,9 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), value);
+    if value.is_some() && matches!(name.as_ref(), "src" | "href" | "xlink:href") {
+        crate::node::script_reference_changed(realm, n, &name);
+    }
     crate::media::note_attribute(n, &name);
     if let Some(ty) = name.strip_prefix("on") {
         // A new content attribute value replaces the compiled (or
@@ -1813,7 +1816,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
         // when they can be: focus() does not flush the document's styles.
         if let Some(chain) = env.style_chain_without_flush(node) {
             let Some(((last, style), ancestors)) = chain.split_last() else { return false };
-            if *last != node || matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible {
+            if *last != node || style.display == Display::None || style.visibility != Visibility::Visible {
                 return false;
             }
             if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden) {
@@ -1828,7 +1831,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
             });
         }
         if env.computed_style(node).is_some_and(|style| {
-            matches!(style.display, Display::None | Display::Contents) || style.visibility != Visibility::Visible
+            style.display == Display::None || style.visibility != Visibility::Visible
         }) {
             return false;
         }
