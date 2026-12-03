@@ -46,6 +46,44 @@ fn resolve(b: &LayoutBox, container: Option<&LayoutBox>, viewport: Rect) -> Opti
     let which = match p { ClipPath::Box(k) | ClipPath::Shape(_,k) => *k, ClipPath::Url(_) => return None };
     let (rb, radii) = container.map_or((viewport, [(0.0,0.0);4]), |c| crate::clip_path::reference_box(c,which));
     let top_left = Point::new(b.rect.x,b.rect.y);
+    if let Some(ray) = m.ray {
+        // Motion Path 1 §2.1.1: from the ray's position (else the offset
+        // position, else the box center) along the angle, 0deg up.
+        let center = Point::new(rb.x+rb.w*0.5,rb.y+rb.h*0.5);
+        let start = match ray.at {
+            Some((x,y)) => Point::new(rb.x+x.resolve_or_zero(rb.w),rb.y+y.resolve_or_zero(rb.h)),
+            None => at(m.position,rb,top_left,center),
+        };
+        let a = ray.angle.to_radians();
+        let (dx,dy) = (a.sin(),-a.cos());
+        let sides = [start.x-rb.x, rb.right()-start.x, start.y-rb.y, rb.bottom()-start.y];
+        let corners = [(rb.x,rb.y),(rb.right(),rb.y),(rb.x,rb.bottom()),(rb.right(),rb.bottom())].map(|(x,y)| (x-start.x).hypot(y-start.y));
+        let length = match ray.size {
+            1 => corners.iter().copied().fold(f32::INFINITY,f32::min),
+            2 => sides.iter().copied().fold(f32::NEG_INFINITY,f32::max),
+            3 => corners.iter().copied().fold(f32::NEG_INFINITY,f32::max),
+            4 => {
+                // To the box edge along the ray (zero outside the box).
+                if sides.iter().any(|s| *s < 0.0) { 0.0 } else {
+                    let tx = if dx > 1e-6 { sides[1]/dx } else if dx < -1e-6 { sides[0]/-dx } else { f32::INFINITY };
+                    let ty = if dy > 1e-6 { sides[3]/dy } else if dy < -1e-6 { sides[2]/-dy } else { f32::INFINITY };
+                    tx.min(ty)
+                }
+            }
+            _ => sides.iter().copied().fold(f32::INFINITY,f32::min),
+        }.max(0.0);
+        let d = m.distance.resolve_or_zero(length);
+        let point = Point::new(start.x+d*dx,start.y+d*dy);
+        let tangent = dy.atan2(dx);
+        let angle = m.rotate.degrees.to_radians() + if m.rotate.follows_path { tangent } else { 0.0 };
+        let reference = b.transform_reference_box();
+        let (ox,oy) = b.style.transform_origin;
+        let origin = Point::new(reference.x+ox.resolve_or_zero(reference.w),reference.y+oy.resolve_or_zero(reference.h));
+        let anchor = at(m.anchor,reference,origin,origin);
+        let (sin,cos) = angle.sin_cos();
+        let (ax,ay) = (origin.x-anchor.x,origin.y-anchor.y);
+        return Some([cos,sin,-sin,cos,point.x-origin.x+cos*ax-sin*ay,point.y-origin.y+sin*ax+cos*ay]);
+    }
     let mut ellipse = None;
     let outline = match p {
         ClipPath::Box(_) => path::rounded_rect_path(rb,radii),

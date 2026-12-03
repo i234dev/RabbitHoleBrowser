@@ -66,6 +66,48 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
                 }
                 out
             }
+            "ray" => {
+                // Angle, size (not the default), contain, then the position.
+                let ctx = rabbithole_style::values::LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 };
+                if rabbithole_style::props::motion::Ray::parse(&args, &ctx).is_none() { return tokens_to_css(tokens); }
+                let mut angle = None;
+                let mut size = None;
+                let mut contain = false;
+                let mut at = None;
+                let mut i = 0;
+                while i < args.len() {
+                    match ident(args[i]).as_deref() {
+                        Some("contain") => contain = true,
+                        Some("at") => {
+                            let mut end = i + 1;
+                            while end < args.len() && !matches!(ident(args[end]).as_deref(), Some("contain" | "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" | "sides"))
+                                && !matches!(args[end], [Token::Dimension(_, u)] if ["deg", "rad", "grad", "turn"].contains(&u.to_ascii_lowercase().as_str()))
+                                && !matches!(args[end].first(), Some(Token::Function(_))) {
+                                end += 1;
+                            }
+                            at = Some(specified_position(&args[i + 1..end]));
+                            i = end;
+                            continue;
+                        }
+                        Some(k) if k != "closest-side" && rabbithole_style::props::motion::RAY_SIZES.contains(&k) => size = Some(k.to_string()),
+                        Some(_) => {}
+                        None => {
+                            let t = tokens_to_css(args[i]);
+                            // (A math function keeps its canonical form.)
+                            angle = Some(match rabbithole_style::specified_math::specified("rotate", args[i], &tokens_to_css) {
+                                Some(Some(v)) => v,
+                                _ => t,
+                            });
+                        }
+                    }
+                    i += 1;
+                }
+                let mut out: Vec<String> = angle.into_iter().collect();
+                out.extend(size);
+                if contain { out.push("contain".into()); }
+                if let Some(p) = at { out.push(format!("at {p}")); }
+                out.join(" ")
+            }
             _ => { value = Some(tokens_to_css(comp)); continue; }
         };
         value = Some(format!("{name}({inner})"));
@@ -217,4 +259,24 @@ pub(super) fn computed(value: Option<&ClipPath>, explicit: bool, default_box: Sh
         Some(s) => basic(s,explicit),
         None => name.into(),
     }
+}
+
+/// The computed `ray()` of an `offset-path`.
+pub(super) fn ray(r: &rabbithole_style::props::motion::Ray, reference: ShapeBox) -> String {
+    let deg = (r.angle * 1000.0).round() / 1000.0 + 0.0;
+    let mut out = vec![format!("{deg}deg")];
+    if r.size != 0 {
+        out.push(rabbithole_style::props::motion::RAY_SIZES[r.size as usize % 5].into());
+    }
+    if r.contain {
+        out.push("contain".into());
+    }
+    if let Some((x, y)) = &r.at {
+        out.push(format!("at {}", pair(x, y)));
+    }
+    let b = match reference {
+        ShapeBox::Content => " content-box", ShapeBox::Padding => " padding-box", ShapeBox::Fill => " fill-box",
+        ShapeBox::Stroke => " stroke-box", ShapeBox::View => " view-box", _ => "",
+    };
+    format!("ray({}){b}", out.join(" "))
 }

@@ -1554,3 +1554,13 @@ fn gap_decorations() {
     assert!(!gaps::valid("rule-width", &crate::values::components(&rabbithole_css::Tokenizer::tokenize("repeat(auto, 1px), repeat(auto, 2px)"))));
     assert!(one("rule: medium").rare().gaps.is_none(), "initial rules keep no group");
 }
+
+#[test]
+fn offset_path_ray() {
+    let s = one("offset-path: ray(at 10px 20px 0.25turn sides contain) padding-box");
+    let r = s.motion().ray.expect("ray");
+    assert_eq!((r.angle, r.size, r.contain, r.at), (90.0, 4, true, Some((Length::Px(10.0), Length::Px(20.0)))));
+    assert_eq!(s.motion().path.as_deref(), Some(&ClipPath::Box(ShapeBox::Padding)));
+    assert!(one("offset-path: ray(closest-side)").motion().ray.is_none(), "an angle is required");
+    assert!(one("offset-path: ray(0deg); offset-path: none").motion().ray.is_none());
+}
