@@ -91,7 +91,24 @@ impl Context {
         indices: &[u32],
         instances: u32,
     ) -> Result<()> {
+        self.validate_stencil_faces()?;
         self.with_draw_framebuffer(|ctx| ctx.draw_instances_current(mode, indices, instances))
+    }
+    /// WebGL 1.0 §6.11: with a stencil buffer and the stencil test on, front and back
+    /// must agree on the reference value (clamped) and on both masks within its bits.
+    fn validate_stencil_faces(&self) -> Result<()> {
+        if !self.stencil_test {
+            return Ok(());
+        }
+        if !self.draw_has_stencil() {
+            return Ok(());
+        }
+        let [front, back] = self.stencil_ops;
+        let reference = |r: u32| (r as i32).clamp(0, 255);
+        if reference(front[1]) != reference(back[1]) || front[2] & 0xFF != back[2] & 0xFF || front[6] & 0xFF != back[6] & 0xFF {
+            return Err(Error::InvalidOperation);
+        }
+        Ok(())
     }
     fn draw_instances_current(&mut self, mode: u32, indices: &[u32], instances: u32) -> Result<()> {
         let executable = self

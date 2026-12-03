@@ -372,7 +372,7 @@ fn fragment_precision_and_reserved_names_are_checked() {
     let mut c = Context::new(1, 1).unwrap();
     let f = c.create_shader(FRAGMENT_SHADER).unwrap();
     for src in [
-        "void main(){gl_FragColor=vec4(1.0);}",
+        "void main(){float x=1.0;gl_FragColor=vec4(x);}",
         "precision mediump vec4;void main(){gl_FragColor=vec4(1.0);}",
         "precision mediump float;uniform float if;void main(){gl_FragColor=vec4(if);}",
     ] {

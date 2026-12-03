@@ -1362,7 +1362,8 @@ impl Context {
         if index >= MAX_VERTEX_ATTRIBS || !(1..=4).contains(&size) || stride > 255 {
             return Err(Error::InvalidValue);
         }
-        if stride as usize % bytes != 0 || offset % bytes != 0 || self.array_buffer == 0 {
+        // WebGL 1.0 §6.6: without a bound ARRAY_BUFFER only a zero offset is accepted.
+        if stride as usize % bytes != 0 || offset % bytes != 0 || (self.array_buffer == 0 && offset != 0) {
             return Err(Error::InvalidOperation);
         }
         let a = &mut self.attributes[index as usize];
@@ -1554,10 +1555,19 @@ impl Context {
         }
     }
     fn validate_arrays_for_instances(&self, max_vertex: Option<u32>, instances: u32) -> Result<()> {
-        for a in &self.attributes {
+        // WebGL 1.0 §6.6: only arrays the current program consumes are range checked.
+        let mut consumed = [false; MAX_VERTEX_ATTRIBS as usize];
+        if let Some(e) = self.programs.get(&self.current_program).and_then(|p| p.executable.as_ref()) {
+            for a in &e.attributes {
+                for slot in a.location..(a.location + program::attribute_slots(&a.ty)).min(MAX_VERTEX_ATTRIBS) {
+                    consumed[slot as usize] = true;
+                }
+            }
+        }
+        for (index, a) in self.attributes.iter().enumerate() {
             if a.enabled {
                 let b = self.buffers.get(&a.buffer).ok_or(Error::InvalidOperation)?;
-                if let Some(max_vertex) = max_vertex.filter(|_| instances != 0) {
+                if let Some(max_vertex) = max_vertex.filter(|_| instances != 0 && consumed[index]) {
                     let max = if a.divisor == 0 {
                         max_vertex
                     } else {

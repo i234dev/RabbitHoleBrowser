@@ -401,6 +401,15 @@ impl Context {
         let ay = BlitAxis { source: s[1], source_span: spans[1], destination: d[1], destination_span: spans[3] };
         let (scissor_on, scissor) = (self.scissor_enabled, self.scissor);
         let alpha = self.alpha_channel;
+        // sRGB images are decoded before filtering and encoded on write (ES 3.0 §4.3.3).
+        let srgb = |c: &Context, a: Attach| c.attach_format(a).is_some_and(|f| f.srgb);
+        let src_srgb = src_color.is_some_and(|a| srgb(self, a));
+        let mut dst_srgb = [false; MAX_COLOR_ATTACHMENTS];
+        if draw != 0 {
+            for (i, a) in self.framebuffers[&draw].colors.iter().enumerate() {
+                dst_srgb[i] = srgb(self, *a);
+            }
+        }
         self.with_draw_framebuffer_raw(|ctx| {
             let (w, h) = (ctx.width as i64, ctx.height as i64);
             let mut rect = [d[0].min(d[2]).max(0), d[1].min(d[3]).max(0), d[0].max(d[2]).min(w), d[1].max(d[3]).min(h)];
@@ -413,13 +422,15 @@ impl Context {
                     let Some(sx) = ax.at(x, src_img.width) else { continue };
                     let at = ctx.pixel_index(x, y);
                     if color {
-                        let mut pixel = if filter == gl::LINEAR { blit_linear(&src_img, sx, sy) } else { src_img.at(sx.0, sy.0) };
+                        let mut value = blit_sample(&src_img, sx, sy, filter == gl::LINEAR, src_srgb);
                         if (read == 0 || draw == 0) && !alpha {
-                            pixel[3] = 255;
+                            value[3] = 255.;
                         }
-                        ctx.rgba[at * 4..at * 4 + 4].copy_from_slice(&pixel);
-                        for img in ctx.extra_colors.iter_mut().flatten() {
-                            img[at * 4..at * 4 + 4].copy_from_slice(&pixel);
+                        ctx.rgba[at * 4..at * 4 + 4].copy_from_slice(&blit_store(value, dst_srgb[0]));
+                        for (i, img) in ctx.extra_colors.iter_mut().enumerate() {
+                            if let Some(img) = img {
+                                img[at * 4..at * 4 + 4].copy_from_slice(&blit_store(value, dst_srgb[i + 1]));
+                            }
                         }
                     }
                     if let Some((src, bottom_up)) = &src_depth {
@@ -938,6 +949,13 @@ impl Context {
         let (w, h, _, _) = self.read_buffer()?;
         Ok((w, h))
     }
+    /// Whether the draw framebuffer has a stencil image.
+    pub(super) fn draw_has_stencil(&self) -> bool {
+        if self.draw_framebuffer == 0 {
+            return self.stencil_channel;
+        }
+        self.framebuffers.get(&self.draw_framebuffer).is_some_and(|f| !f.stencil.is_none())
+    }
     pub fn reads_default_framebuffer(&self) -> bool {
         self.read_framebuffer == 0
     }
@@ -1086,17 +1104,36 @@ impl Context {
     }
 }
 
-fn blit_linear(img: &Image, x: (i64, f64), y: (i64, f64)) -> [u8; 4] {
+fn srgb_decode8(v: u8) -> f64 {
+    let c = v as f64 / 255.;
+    255. * if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+fn srgb_encode8(v: f64) -> u8 {
+    let l = (v / 255.).clamp(0., 1.);
+    ((if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1. / 2.4) - 0.055 }) * 255.).round() as u8
+}
+/// A blit source sample in linear space, 0..255 per channel.
+fn blit_sample(img: &Image, x: (i64, f64), y: (i64, f64), linear: bool, srgb: bool) -> [f64; 4] {
+    let texel = |px: i64, py: i64| -> [f64; 4] {
+        let p = img.at(px, py);
+        std::array::from_fn(|k| if srgb && k < 3 { srgb_decode8(p[k]) } else { p[k] as f64 })
+    };
+    if !linear {
+        return texel(x.0, y.0);
+    }
     let axis = |(pixel, fraction): (i64, f64), limit: u32| {
         let (lo, weight) = if fraction < 0.5 { (pixel - 1, fraction + 0.5) } else { (pixel, fraction - 0.5) };
         (lo.clamp(0, limit as i64 - 1), (lo + 1).clamp(0, limit as i64 - 1), weight)
     };
     let (x0, x1, fx) = axis(x, img.width);
     let (y0, y1, fy) = axis(y, img.height);
-    let c = [img.at(x0, y0), img.at(x1, y0), img.at(x0, y1), img.at(x1, y1)];
+    let c = [texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1)];
     std::array::from_fn(|k| {
-        let bottom = c[0][k] as f64 * (1. - fx) + c[1][k] as f64 * fx;
-        let top = c[2][k] as f64 * (1. - fx) + c[3][k] as f64 * fx;
-        (bottom * (1. - fy) + top * fy).round() as u8
+        let bottom = c[0][k] * (1. - fx) + c[1][k] * fx;
+        let top = c[2][k] * (1. - fx) + c[3][k] * fx;
+        bottom * (1. - fy) + top * fy
     })
+}
+fn blit_store(v: [f64; 4], srgb: bool) -> [u8; 4] {
+    std::array::from_fn(|k| if srgb && k < 3 { srgb_encode8(v[k]) } else { v[k].round().clamp(0., 255.) as u8 })
 }
