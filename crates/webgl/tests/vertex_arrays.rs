@@ -155,3 +155,35 @@ fn shader_ceiling_alone_does_not_enable_webgl2_objects_or_index_types() {
         );
     }
 }
+/// Primitive restart applies to point and line modes too (ES 3.0 §2.8.1):
+/// each segment is drawn on its own, and the restart index is never a vertex.
+#[test]
+fn primitive_restart_splits_point_and_line_draws() {
+    let mut c = scene();
+    let b = c.create_buffer();
+    c.bind_buffer(ARRAY_BUFFER, b).unwrap();
+    // Pixel centres of a 4x4 target: (0,0), (2,2), (0,3) and (3,3).
+    let p = [-0.75f32, -0.75, 0.25, 0.25, -0.75, 0.75, 0.75, 0.75];
+    c.buffer_data(ARRAY_BUFFER, &p.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).unwrap();
+    c.vertex_attrib_pointer(0, 2, FLOAT, false, 0, 0).unwrap();
+    c.enable_vertex_attrib_array(0, true).unwrap();
+    let e = c.create_buffer();
+    c.bind_buffer(ELEMENT_ARRAY_BUFFER, e).unwrap();
+    let indices: Vec<u8> = [0u16, 65535, 1].into_iter().flat_map(u16::to_le_bytes).collect();
+    c.buffer_data(ELEMENT_ARRAY_BUFFER, &indices).unwrap();
+    c.draw_elements(POINTS, 3, UNSIGNED_SHORT, 0).unwrap();
+    assert_eq!(c.read_pixels(0, 0, 1, 1).unwrap(), [255, 0, 0, 255]);
+    assert_eq!(c.read_pixels(2, 2, 1, 1).unwrap(), [255, 0, 0, 255]);
+    assert_eq!(c.read_pixels(1, 1, 1, 1).unwrap(), [0, 0, 0, 0]);
+    // A strip, a restart and a loop segment: the top row line from (0,3)
+    // to (3,3) is drawn, and nothing joins (2,2) to (0,3).
+    c.clear(COLOR_BUFFER_BIT).unwrap();
+    let indices: Vec<u8> = [0u16, 1, 65535, 2, 3].into_iter().flat_map(u16::to_le_bytes).collect();
+    c.buffer_data(ELEMENT_ARRAY_BUFFER, &indices).unwrap();
+    for mode in [LINE_STRIP, LINE_LOOP, LINES] {
+        c.clear(COLOR_BUFFER_BIT).unwrap();
+        c.draw_elements(mode, 5, UNSIGNED_SHORT, 0).unwrap();
+        assert_eq!(c.read_pixels(1, 3, 1, 1).unwrap(), [255, 0, 0, 255], "mode {mode:#x}");
+        assert_eq!(c.read_pixels(1, 2, 1, 1).unwrap(), [0, 0, 0, 0], "mode {mode:#x}");
+    }
+}
