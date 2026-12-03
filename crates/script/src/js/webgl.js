@@ -599,7 +599,7 @@
         case GL.RENDERBUFFER_BINDING: return s.renderbuffer;
         default: {
           if (s.version === 2) {
-            const v2 = { 0x8073: 256, 0x88FF: 256, 0x80E8: 1048576, 0x80E9: 1048576, 0x8A2F: 24, 0x8A30: 16384, 0x8A34: 256, 0x8A2E: 24, 0x8A2B: 12, 0x8A2D: 12, 0x8C8A: 64, 0x8C8B: 4, 0x8C80: 4,
+            const v2 = { 0x8073: 2048, 0x88FF: 256, 0x80E8: 1048576, 0x80E9: 1048576, 0x8A2F: 24, 0x8A30: 16384, 0x8A34: 256, 0x8A2E: 24, 0x8A2B: 12, 0x8A2D: 12, 0x8C8A: 64, 0x8C8B: 4, 0x8C80: 4,
               0x9122: 64, 0x9125: 60, 0x8B4A: 1024, 0x8B49: 896, 0x8A31: 1024 * 4 + 16384 * 3, 0x8A33: 896 * 4 + 16384 * 3, 0x8904: -8, 0x8905: 7, 0x8D57: 4, 0x9111: 0, 0x84FD: 2, 0x8B4B: 60, 0x8B4D: 16 };
             if (pname in v2) return v2[pname];
             const tb = (t) => ((s.texBindings || {})[t] || [])[s.activeTexture] || null;
