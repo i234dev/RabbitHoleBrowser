@@ -1884,6 +1884,10 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::VerticalAlign::Super => "super".into(),
             rabbithole_style::VerticalAlign::Length(v) => px(v),
         },
+        "filter" => effects::filters(&s.filters),
+        "backdrop-filter" => effects::filters(&s.backdrop_filters),
+        "box-shadow" => effects::shadows(&s.box_shadow, true),
+        "text-shadow" => effects::shadows(&s.text_shadow, false),
         "word-spacing" => match s.spacing_pct.map(|p| p[1]) {
             // (An animated value no longer matches its percentage.)
             Some((v, p)) if p != 0.0 && (v + p * s.font_size / 100.0 - s.word_spacing).abs() < 1e-3 => {
