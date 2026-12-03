@@ -1234,6 +1234,9 @@ impl Fetcher {
 
     fn request_inner(&self, req: &Request) -> Result<Response, FetchError> {
         let out = self.run_observed(req)?;
+        if req.mode.is_none() && req.dest == Destination::Image && orb_blocks_image(req, &out.url, &out.headers) {
+            return Err(FetchError::Other("Blocked by Opaque Response Blocking".into()));
+        }
         let api = req.mode.is_some();
         let (content_type, charset) = wire_content_type(&out.headers);
         let body = if out.kind == ResponseType::Opaque || out.kind == ResponseType::OpaqueRedirect {
@@ -2006,6 +2009,37 @@ impl Fetcher {
     }
 }
 
+/// Opaque Response Blocking for cross-origin no-cors images: MIME types
+/// that are never sniffed, and HTML, JSON or (non-SVG) XML with
+/// `X-Content-Type-Options: nosniff`, are never image data.
+fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> bool {
+    let Some(client) = req.initiator.as_ref().or(req.referer.as_ref()) else { return false };
+    if client.origin() == url.origin() {
+        return false;
+    }
+    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
+    let essence = mime.split(';').next().unwrap_or("");
+    const NEVER_SNIFFED: &[&str] = &["application/dash+xml", "application/gzip", "application/msexcel", "application/mspowerpoint", "application/msword",
+        "application/msword-template", "application/pdf", "application/vnd.apple.mpegurl", "application/vnd.ces-quickpoint", "application/vnd.ces-quicksheet",
+        "application/vnd.ces-quickword", "application/vnd.ms-excel", "application/vnd.ms-excel.sheet.macroenabled.12", "application/vnd.ms-powerpoint",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12", "application/vnd.ms-word", "application/vnd.ms-word.document.12",
+        "application/vnd.ms-word.document.macroenabled.12", "application/vnd.msword",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/vnd.openxmlformats-officedocument.presentationml.template",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.presentation-openxml", "application/vnd.presentation-openxmlm", "application/vnd.spreadsheet-openxml",
+        "application/vnd.wordprocessing-openxml", "application/x-gzip", "application/x-protobuf", "application/x-protobuffer", "application/zip",
+        "audio/mpegurl", "multipart/byteranges", "multipart/signed", "text/event-stream", "text/csv", "text/vtt"];
+    if NEVER_SNIFFED.contains(&essence) {
+        return true;
+    }
+    let nosniff = headers.iter().find(|(k, _)| k == "x-content-type-options")
+        .is_some_and(|(_, v)| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("nosniff"));
+    let html_json_xml = essence == "text/html" || essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
+        || ((essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")) && essence != "image/svg+xml");
+    nosniff && html_json_xml
+}
+
 fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
     let value = headers.iter().find(|(name, _)| name == "content-type")
         .map_or("", |(_, value)| value.as_str());
@@ -2588,6 +2622,23 @@ mod tests {
         assert_eq!(parse_content_type("text/html;charset=\"gbk\"x").1.as_deref(), Some("gbk"));
         assert_eq!(parse_content_type("text/html;\x0bcharset=gbk").1, None);
         assert_eq!(parse_content_type("text/html;charset= \"\x7f;charset=GBK").1.as_deref(), Some("gbk"));
+    }
+
+    #[test]
+    fn orb_blocks_cross_origin_non_image_types() {
+        let page = Url::parse_absolute("http://a.test/page").unwrap();
+        let other = Url::parse_absolute("http://b.test/img").unwrap();
+        let req = Request::get(other.clone()).with_dest(Destination::Image).with_referer(page.clone());
+        let h = |ct: &str, nosniff: bool| {
+            let mut h = vec![("content-type".to_string(), ct.to_string())];
+            if nosniff { h.push(("x-content-type-options".into(), "nosniff".into())); }
+            h
+        };
+        assert!(orb_blocks_image(&req, &other, &h("application/pdf", false)));
+        assert!(orb_blocks_image(&req, &other, &h("text/html", true)));
+        assert!(!orb_blocks_image(&req, &other, &h("text/html", false)), "sniffed");
+        assert!(!orb_blocks_image(&req, &other, &h("image/svg+xml", true)));
+        assert!(!orb_blocks_image(&req, &page, &h("application/pdf", true)), "same origin");
     }
 
     #[test]
