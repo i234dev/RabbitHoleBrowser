@@ -144,6 +144,7 @@ enum Prop {
     /// An SVG painting property (index into [`SVG_PROPS`]).
     Svg(u8),
     MaskPosition,
+    MaskImage,
 }
 
 /// SVG painting properties the style system keeps as declared tokens:
@@ -436,6 +437,7 @@ const ALL: &[Prop] = &[
     Prop::Svg(14), Prop::Svg(15), Prop::Svg(16), Prop::Svg(17), Prop::Svg(18), Prop::Svg(19), Prop::Svg(20),
     Prop::Svg(21),
     Prop::MaskPosition,
+    Prop::MaskImage,
 ];
 
 impl Prop {
@@ -553,6 +555,7 @@ impl Prop {
             Prop::Y => "y",
             Prop::Svg(i) => SVG_PROPS[i as usize].0,
             Prop::MaskPosition => "mask-position",
+            Prop::MaskImage => "mask-image",
         }
     }
 
@@ -590,7 +593,8 @@ impl Prop {
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => self == OutlineWidth,
             "flex" => matches!(self, FlexGrow | FlexShrink),
-            "mask" | "mask-position-x" | "mask-position-y" => self == MaskPosition,
+            "mask" => matches!(self, MaskPosition | MaskImage),
+            "mask-position-x" | "mask-position-y" => self == MaskPosition,
             "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset),
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => self == BackgroundColor,
@@ -689,6 +693,8 @@ enum Val {
     Svg(SvgVal),
     /// A list of layer positions (`mask-position`).
     Positions(Vec<(Length, Length)>),
+    /// Layer images (`mask-image`, discrete).
+    Imgs(Vec<rabbithole_style::BackgroundImage>),
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -811,6 +817,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
             }
         }
         Svg(i) => Val::Svg(svg_get(s, i as usize)),
+        MaskImage => Val::Imgs(s.mask_layers.iter().map(|l| l.image.clone()).collect()),
         MaskPosition => Val::Positions(if s.mask_layers.is_empty() { vec![(Length::Percent(0.0), Length::Percent(0.0))] } else { s.mask_layers.iter().map(|l| l.position).collect() }),
         Cx | Cy | R | Rx | Ry | X | Y => Val::L(s.svg_geometry.as_deref().copied().unwrap_or_default().get(p.name()).unwrap_or(Length::Px(0.0))),
     }
@@ -1013,6 +1020,15 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
         (Svg(i), Val::Svg(v)) => svg_set(s, i as usize, v),
+        (MaskImage, Val::Imgs(v)) => {
+            // One layer per image: existing layers keep their other values.
+            let mut layers = std::mem::take(&mut s.mask_layers);
+            layers.resize_with(v.len(), || rabbithole_style::BackgroundLayer { origin: rabbithole_style::BoxArea::BorderBox, ..Default::default() });
+            for (l, img) in layers.iter_mut().zip(v) {
+                l.image = img.clone();
+            }
+            s.mask_layers = layers;
+        }
         (MaskPosition, Val::Positions(v)) if !v.is_empty() => {
             if s.mask_layers.is_empty() {
                 s.mask_layers.push(rabbithole_style::BackgroundLayer::default());
