@@ -2485,20 +2485,20 @@ pub fn lang_code(tag: &str) -> u8 {
     }
 }
 
-/// SVG presentation attributes that set the property of the same name on
-/// every SVG element (SVG 2 §6.6; geometry properties are only mapped for
-/// the elements they apply to).
-const SVG_PRESENTATION: &[&str] = &[
-    "alignment-baseline", "baseline-shift", "clip-path", "clip-rule", "color", "color-interpolation",
-    "color-interpolation-filters", "cursor", "direction", "display", "dominant-baseline", "fill", "fill-opacity",
-    "fill-rule", "filter", "flood-color", "flood-opacity", "font-family", "font-size", "font-size-adjust",
-    "font-stretch", "font-style", "font-variant", "font-weight", "glyph-orientation-vertical", "image-rendering",
-    "letter-spacing", "lighting-color", "marker-end", "marker-mid", "marker-start", "mask", "mask-type", "opacity",
-    "overflow", "paint-order", "pointer-events", "shape-rendering", "stop-color", "stop-opacity", "stroke",
-    "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
-    "stroke-opacity", "stroke-width", "text-anchor", "text-decoration", "text-overflow", "text-rendering",
-    "transform-origin", "unicode-bidi", "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode",
-];
+
+/// Whether an SVG presentation attribute maps to its property (SVG 2
+/// §6.6). The painting properties of [`SVG_PROPS`] are left to their
+/// readers (the renderer, getComputedStyle), and geometry attributes,
+/// which differ from shape to shape, to the renderer.
+fn svg_mapped_attribute(name: &str) -> bool {
+    matches!(name,
+        "alignment-baseline" | "baseline-shift" | "clip-path" | "color" | "cursor" | "direction" | "display"
+        | "dominant-baseline" | "filter" | "font-family" | "font-size" | "font-size-adjust" | "font-stretch"
+        | "font-style" | "font-variant" | "font-weight" | "glyph-orientation-vertical" | "image-rendering"
+        | "letter-spacing" | "marker-end" | "marker-mid" | "marker-start" | "mask" | "mask-type" | "opacity"
+        | "overflow" | "pointer-events" | "shape-rendering" | "text-decoration" | "text-overflow" | "text-rendering"
+        | "transform-origin" | "unicode-bidi" | "visibility" | "white-space" | "word-spacing" | "writing-mode")
+}
 
 /// The matrix of an SVG `transform` attribute (`None`: empty or invalid).
 fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
@@ -2541,15 +2541,15 @@ fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
 
 /// The presentation attributes of an SVG element as declarations.
 fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
-    let tag = el.tag.as_str();
-    // (The animation elements' `fill` is their own attribute.)
-    let animation = matches!(tag, "animate" | "animateMotion" | "animateTransform" | "animatemotion" | "animatetransform" | "set");
     // (Geometry attributes, which differ from element to element, are not
     // mapped: every shape would get its own declarations and no shared
     // style. The renderer reads them, and CSS geometry properties, itself.)
     for (name, value) in &el.attrs {
         let name = name.as_str();
-        let mapped = SVG_PRESENTATION.contains(&name) && !(animation && name == "fill");
+        // (The SVG painting properties are not mapped either: the renderer
+        // reads their attributes, and so does getComputedStyle. Mapping them
+        // gave every shape of a chart its own declarations to apply.)
+        let mapped = svg_mapped_attribute(name);
         // (A value cannot add other declarations.)
         if !mapped || value.contains([';', '{', '}', '!']) || value.trim().is_empty() {
             continue;

@@ -42,11 +42,27 @@ pub(super) fn handles(prop: &str) -> bool {
 
 /// The computed value of `prop` for an element whose style is `chain[0]`,
 /// `chain[1..]` being its ancestors' styles (nearest first).
-pub(super) fn computed(prop: &str, chain: &[std::rc::Rc<ComputedStyle>]) -> Option<String> {
+pub(super) fn computed(prop: &str, chain: &[(std::rc::Rc<ComputedStyle>, Option<String>)]) -> Option<String> {
     let &(_, inherited, initial) = PROPS.iter().find(|p| p.0 == prop)?;
     let styles = if inherited { chain } else { &chain[..chain.len().min(1)] };
-    for s in styles {
-        let Some((_, tokens)) = s.svg_props.iter().find(|(n, _)| n == prop) else { continue };
+    for (s, attribute) in styles {
+        // CSS, else the element's presentation attribute (which the
+        // cascade leaves to this lookup and to the SVG renderer).
+        let attr_tokens;
+        let tokens = match s.svg_props.iter().find(|(n, _)| n == prop) {
+            Some((_, t)) => t.as_slice(),
+            None => match attribute {
+                Some(a) => {
+                    attr_tokens = rabbithole_css::Tokenizer::tokenize(a);
+                    match serialize(prop, &attr_tokens, s) {
+                        Some(v) => return Some(v),
+                        // (An invalid attribute is as if absent.)
+                        None => continue,
+                    }
+                }
+                None => continue,
+            },
+        };
         if let Some(v) = serialize(prop, tokens, s) {
             return Some(v);
         }
