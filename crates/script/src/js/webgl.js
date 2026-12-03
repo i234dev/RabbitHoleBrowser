@@ -82,7 +82,7 @@
     else if (s.logicalWidth !== s.surface.width || s.logicalHeight !== s.surface.height) resize(s, s.surface.width, s.surface.height);
   }
   function owned(s, object, kind, nullable = false, deleted = false) {
-    if (object === null && nullable) return { id: 0 };
+    if ((object === null || object === undefined) && nullable) return { id: 0 }; // WebIDL: undefined converts to null
     if (object === null || (typeof object !== 'object' && typeof object !== 'function')) throw new TypeError(`Expected WebGL${kind}`);
     const record = objects.get(object);
     if (!record || record.kind !== kind) throw new TypeError(`Expected WebGL${kind}`);
@@ -104,6 +104,11 @@
     objects.set(object, { context: s, kind, id, deleted: false, ...extra });
     return object;
   }
+  // WebGL 2 §5.1: element-array data and other data never share a buffer. A buffer's
+  // type is fixed by its first bind to a typed target (COPY_READ/WRITE take either).
+  function bufferKind(target) { return target === GL.ELEMENT_ARRAY_BUFFER ? 'element' : (target === 0x8F36 || target === 0x8F37) ? null : 'other'; }
+  function bufferTypeAllows(s, b, target) { const k = bufferKind(target); return s.version !== 2 || !k || !b.bufferType || b.bufferType === k; }
+  function noteBufferType(s, b, target) { if (!b.bufferType) b.bufferType = bufferKind(target) || undefined; }
   function buffer(s, target) {
     target >>>= 0;
     const generic = s.version === 2 && [0x8F36, 0x8F37, 0x8A11, 0x8C8E, 0x88EB, 0x88EC].includes(target);
@@ -325,6 +330,7 @@
     deleteShader(shader) { required('deleteShader', 1, arguments); const s = state(this); if (shader === null) return; const o = owned(s, shader, 'Shader', false, true); if (o && !o.deleted && !call(s, 'deleteShader', o.id).error) o.deleted = true; }
     isShader(shader) { required('isShader', 1, arguments); const s = state(this), o = objects.get(shader); return !!o && o.context === s && o.kind === 'Shader' && !s.lost && !!call(s, 'isShader', o.id).value; }
     createProgram() { const s = state(this), r = call(s, 'createProgram'); return r.error ? null : wrap(s, 'Program', r.value, { shaders: new Set(), generation: 0 }); }
+    detachShader(program, shader) { required('detachShader', 2, arguments); const s = state(this), p = owned(s, program, 'Program', false, true), o = owned(s, shader, 'Shader', false, true); if (p && o && !call(s, 'detachShader', p.id, o.id).error) p.shaders.delete(shader); }
     attachShader(program, shader) { required('attachShader', 2, arguments); const s = state(this), p = owned(s, program, 'Program'), o = owned(s, shader, 'Shader'); if (p && o && !call(s, 'attachShader', p.id, o.id).error) p.shaders.add(shader); }
     getAttachedShaders(program) { const s = state(this), p = owned(s, program, 'Program', false, true); return p ? Array.from(p.shaders) : null; }
     bindAttribLocation(program, location, name) { required('bindAttribLocation', 3, arguments); const s = state(this), p = owned(s, program, 'Program'); name = String(name); if (p && validName(s, name)) call(s, 'bindAttrib', p.id, location >>> 0, name); }
@@ -393,7 +399,8 @@
     createBuffer() { const s = state(this), r = call(s, 'createBuffer'); return r.error ? null : wrap(s, 'Buffer', r.value, { target: null, size: 0, usage: GL.STATIC_DRAW }); }
     bindBuffer(target, object) {
       required('bindBuffer', 2, arguments); const s = state(this), b = owned(s, object, 'Buffer', true); target >>>= 0;
-      if (b && !call(s, 'bindBuffer', target, b.id).error) { s.bindings[target] = object; if (object) b.target = target; }
+      if (b && object && !bufferTypeAllows(s, b, target)) { flag(s, GL.INVALID_OPERATION); return; }
+      if (b && !call(s, 'bindBuffer', target, b.id).error) { s.bindings[target] = object; if (object) { b.target = target; noteBufferType(s, b, target); } }
     }
     bufferData(target, data, usage) {
       required('bufferData', 3, arguments); const s = state(this); target >>>= 0; const b = buffer(s, target); if (!b) return;
@@ -809,7 +816,7 @@
   }
   // These operations are deliberately unavailable until their rendering
   // semantics exist. Libraries get an observable GL error, never fake IDs.
-  for (const name of ['compressedTexImage2D', 'compressedTexSubImage2D', 'detachShader']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
+  for (const name of ['compressedTexImage2D', 'compressedTexSubImage2D']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
   for (const [name, value] of entries(GL)) {
     defineProperty(WebGLRenderingContext, name, { value, enumerable: true });
     defineProperty(WebGLRenderingContext.prototype, name, { value, enumerable: true });
@@ -939,7 +946,11 @@
     };
     gl2('clearBufferfv', clearBuffer(0)); gl2('clearBufferiv', clearBuffer(1)); gl2('clearBufferuiv', clearBuffer(2));
     gl2('clearBufferfi', (s, buffer, drawbuffer, depth, stencil) => { buffer >>>= 0; if (buffer !== 0x84F9) { flag(s, GL.INVALID_ENUM); return; } changed(s, call(s, 'clearBuffer', buffer, drawbuffer | 0, Math.fround(+depth), 0, 0, 0, 0)); });
-    gl2('copyBufferSubData', (s, read, write, ro, wo, size) => { call(s, 'copyBufferSubData', read >>> 0, write >>> 0, +ro, +wo, +size); });
+    gl2('copyBufferSubData', (s, read, write, ro, wo, size) => {
+      const r = objects.get(s.bindings[read >>> 0]), w = objects.get(s.bindings[write >>> 0]);
+      if (r && w && r.bufferType && w.bufferType && r.bufferType !== w.bufferType) { flag(s, GL.INVALID_OPERATION); return; }
+      if (!call(s, 'copyBufferSubData', read >>> 0, write >>> 0, +ro, +wo, +size).error && r && w && !w.bufferType) w.bufferType = r.bufferType;
+    });
     gl2('getBufferSubData', (s, target, srcByteOffset, dst, dstOffset = 0, length = 0) => {
       if (!ArrayBuffer.isView(dst)) throw new TypeError('Expected an ArrayBufferView');
       const view = dataView(dst), unit = dst.BYTES_PER_ELEMENT || 1, start = (dstOffset >>> 0) * unit;
@@ -985,10 +996,15 @@
     gl2('clientWaitSync', (s, y, flags, timeout) => { const o = sync(s, y); if (!o) return 0x911D; if ((flags >>> 0) & ~1) { flag(s, GL.INVALID_VALUE); return 0x911D; } return o.signaled ? 0x911A : 0x911B; });
     gl2('waitSync', (s, y, flags, timeout) => { const o = sync(s, y); if (!o) return; if ((flags >>> 0) !== 0 || timeout !== -1) flag(s, GL.INVALID_VALUE); });
     gl2('getSyncParameter', (s, y, pname) => { const o = sync(s, y); if (!o) return null; switch (pname >>> 0) { case 0x9112: return 0x9116; case 0x9113: return 0x9117; case 0x9114: return o.signaled ? 0x9119 : 0x9118; case 0x9115: return 0; } flag(s, GL.INVALID_ENUM); return null; });
-    const indexed = (s, target, index, object) => { s.indexedBuffers = s.indexedBuffers || {}; (s.indexedBuffers[target] = s.indexedBuffers[target] || [])[index] = object; };
-    gl2('bindBufferBase', (s, target, index, object) => { const b = owned(s, object, 'Buffer', true); if (b && !call(s, 'bindBufferRange', target >>> 0, index >>> 0, b.id, 0, 0).error) { s.bindings[target >>> 0] = object; indexed(s, target >>> 0, index >>> 0, object); if (object) b.target = target >>> 0; } });
-    gl2('bindBufferRange', (s, target, index, object, offset, size) => { const b = owned(s, object, 'Buffer', true); if (!b) return; if (object && (+size) <= 0) { flag(s, GL.INVALID_VALUE); return; } if (!call(s, 'bindBufferRange', target >>> 0, index >>> 0, b.id, +offset, +size).error) { s.bindings[target >>> 0] = object; indexed(s, target >>> 0, index >>> 0, object); if (object) b.target = target >>> 0; } });
-    gl2('getIndexedParameter', (s, pname, index) => { pname >>>= 0; const r = call(s, 'indexedParameter', pname, index >>> 0); if (r.error) return null; if (pname === 0x8A28) return ((s.indexedBuffers || {})[0x8A11] || [])[index >>> 0] || null; return r.value; });
+    // TRANSFORM_FEEDBACK_BUFFER bindings belong to the bound transform feedback object.
+    const feedbackHolder = (s) => (s.feedback ? objects.get(s.feedback) : (s.defaultFeedback = s.defaultFeedback || {}));
+    const indexed = (s, target, index, object) => {
+      if (target === 0x8C8E) { const h = feedbackHolder(s); (h.tfBuffers = h.tfBuffers || [])[index] = object; return; }
+      s.indexedBuffers = s.indexedBuffers || {}; (s.indexedBuffers[target] = s.indexedBuffers[target] || [])[index] = object;
+    };
+    gl2('bindBufferBase', (s, target, index, object) => { const b = owned(s, object, 'Buffer', true); if (b && object && !bufferTypeAllows(s, b, target >>> 0)) { flag(s, GL.INVALID_OPERATION); return; } if (b && !call(s, 'bindBufferRange', target >>> 0, index >>> 0, b.id, 0, 0).error) { if (object) noteBufferType(s, b, target >>> 0); s.bindings[target >>> 0] = object; indexed(s, target >>> 0, index >>> 0, object); if (object) b.target = target >>> 0; } });
+    gl2('bindBufferRange', (s, target, index, object, offset, size) => { const b = owned(s, object, 'Buffer', true); if (!b) return; if (object && !bufferTypeAllows(s, b, target >>> 0)) { flag(s, GL.INVALID_OPERATION); return; } if (object && (+size) <= 0) { flag(s, GL.INVALID_VALUE); return; } if (object) noteBufferType(s, b, target >>> 0); if (!call(s, 'bindBufferRange', target >>> 0, index >>> 0, b.id, +offset, +size).error) { s.bindings[target >>> 0] = object; indexed(s, target >>> 0, index >>> 0, object); if (object) b.target = target >>> 0; } });
+    gl2('getIndexedParameter', (s, pname, index) => { pname >>>= 0; const r = call(s, 'indexedParameter', pname, index >>> 0); if (r.error) return null; if (pname === 0x8A28) return ((s.indexedBuffers || {})[0x8A11] || [])[index >>> 0] || null; if (pname === 0x8C8F) return (feedbackHolder(s).tfBuffers || [])[index >>> 0] || null; return r.value; });
     gl2('getUniformBlockIndex', (s, program, name) => { const p = owned(s, program, 'Program'); if (!p) return 0xFFFFFFFF; const r = call(s, 'uniformBlockIndex', p.id, String(name)); return r.error ? 0xFFFFFFFF : r.value; });
     gl2('getActiveUniformBlockName', (s, program, index) => { const p = owned(s, program, 'Program'); if (!p) return null; const r = call(s, 'uniformBlockName', p.id, index >>> 0); return r.error ? null : r.value; });
     gl2('getActiveUniformBlockParameter', (s, program, index, pname) => {
@@ -1036,6 +1052,21 @@
     for (const [c, r] of [[2, 3], [3, 2], [2, 4], [4, 2], [3, 4], [4, 3]]) gl2('uniformMatrix' + c + 'x' + r + 'fv', (s, l, t, v, o, len) => matrix(s, l, t, v, c, r, o, len));
   }
   for (const C of [WebGLObject, WebGL2RenderingContext, WebGLVertexArrayObject, WebGLSampler, WebGLQuery, WebGLSync, WebGLTransformFeedback, WebGLRenderingContext, WebGLShader, WebGLProgram, WebGLBuffer, WebGLTexture, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat, WebGLContextEvent]) { tag(C, C.name); hidden(exports, C.name, C); }
+  // is*(object) take a nullable WebGL object of one interface (WebIDL): anything else throws.
+  for (const proto of [WebGLRenderingContext.prototype, WebGL2RenderingContext.prototype]) {
+    for (const [name, kind] of [['isBuffer', 'Buffer'], ['isFramebuffer', 'Framebuffer'], ['isProgram', 'Program'], ['isRenderbuffer', 'Renderbuffer'], ['isShader', 'Shader'], ['isTexture', 'Texture'], ['isQuery', 'Query'], ['isSampler', 'Sampler'], ['isSync', 'Sync'], ['isTransformFeedback', 'TransformFeedback'], ['isVertexArray', 'VertexArrayObject']]) {
+      const base = getOwnPropertyDescriptor(proto, name)?.value;
+      if (typeof base !== 'function') continue;
+      hidden(proto, name, { [name](object) {
+        if (arguments.length < 1) return base.apply(this, arguments);
+        if (object !== null && object !== undefined) {
+          const record = objects.get(object);
+          if (!record || record.kind !== kind) throw new TypeError(`Failed to execute '${name}': parameter 1 is not of type 'WebGL${kind === 'VertexArrayObject' ? 'VertexArrayObject' : kind}'.`);
+        }
+        return base.call(this, object === undefined ? null : object);
+      } }[name]);
+    }
+  }
   tag(WEBGL_debug_renderer_info, 'WebGLDebugRendererInfo');
   hidden(exports, 'makeWebGLContext', function (canvas, surface, options, version = 1) {
     if (options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('WebGL context attributes must be a dictionary');

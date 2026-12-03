@@ -267,8 +267,8 @@ pub(crate) fn reserved(name: &str, version: u32) -> bool {
         "sizeof", "cast", "namespace", "using", "sampler1D", "sampler1DShadow", "sampler2DRect", "sampler2DRectShadow",
     ];
     const V100: &[&str] = &[
-        "packed", "switch", "default", "flat", "sampler3D", "sampler2DShadow", "mat2x2", "mat2x3", "mat2x4", "mat3x2",
-        "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4", "uint", "uvec2", "uvec3", "uvec4", "in", "out", "inout", "do",
+        // ESSL 1.0.17 §3.7 (ESSL 3.00 type names such as mat2x2 and uint are free identifiers here).
+        "packed", "switch", "default", "flat", "sampler3D", "sampler2DShadow", "in", "out", "inout", "do",
     ];
     const V300: &[&str] = &[
         "attribute", "varying", "coherent", "restrict", "readonly", "writeonly", "resource", "atomic_uint", "noperspective",

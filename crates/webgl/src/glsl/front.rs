@@ -185,14 +185,38 @@ impl<'a> Front<'a> {
         if s.starts_with("webgl_") || s.starts_with("_webgl_") {
             return err(line, format!("'{s}': identifiers starting with webgl_ are reserved"));
         }
-        if s.contains("__") && self.version >= 300 {
-            // ESSL 3.00 §3.8 reserves names containing two consecutive underscores.
+        if s.contains("__") {
+            // ESSL 1.00 and 3.00 §3.8 reserve names containing two consecutive underscores.
             return err(line, format!("'{s}': identifiers containing __ are reserved"));
         }
         if s.len() > self.limits.max_identifier as usize {
             return err(line, "identifier too long");
         }
         Ok(())
+    }
+
+    /// Whether a non-constant ESSL 1.00 global initializer is acceptable to WebGL.
+    fn webgl_global_init(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Lit(_) => true,
+            ExprKind::Var(id) => {
+                let v = &self.vars[*id];
+                match v.storage {
+                    Storage::VertexIn | Storage::Varying | Storage::FragOut => false,
+                    Storage::Builtin => v.constant.is_some(),
+                    _ => true,
+                }
+            }
+            ExprKind::Assign(..) | ExprKind::IncDec(..) | ExprKind::Call(..) => false,
+            ExprKind::Builtin(b, args) => {
+                !matches!(b, Builtin::Texture(_) | Builtin::TextureSize | Builtin::TexelFetch | Builtin::TexelFetchOffset | Builtin::Dfdx | Builtin::Dfdy | Builtin::Fwidth)
+                    && args.iter().all(|a| self.webgl_global_init(a))
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Logical(_, a, b) | ExprKind::Comma(a, b) => self.webgl_global_init(a) && self.webgl_global_init(b),
+            ExprKind::Field(a, _) | ExprKind::Swizzle(a, _) | ExprKind::Unary(_, a) => self.webgl_global_init(a),
+            ExprKind::Ternary(a, b, c) => self.webgl_global_init(a) && self.webgl_global_init(b) && self.webgl_global_init(c),
+            ExprKind::Construct(args) => args.iter().all(|a| self.webgl_global_init(a)),
+        }
     }
 
     // ---------------------------------------------------------------- scopes
@@ -480,15 +504,14 @@ impl<'a> Front<'a> {
             return err(tline, format!("unexpected token {:?}", self.peek()));
         };
         if self.eat(";") {
-            // Structure declaration without declarators.
-            if !ty.is_struct() {
-                return err(line, "declaration declares nothing");
-            }
+            // Empty declaration (`float;`, or a structure declared without declarators).
             if q.storage != Storage::Plain || q.invariant {
                 return err(line, "qualifier without a variable");
             }
             return Ok(());
         }
+        // `float, a = 0.0;` and `struct S {…}, a;`: an empty declarator before the list.
+        self.eat(",");
         let ty = self.array_suffix(ty)?;
         let name_line = self.line();
         let name = self.ident()?;
@@ -768,9 +791,10 @@ impl<'a> Front<'a> {
             if storage == Storage::Const && !e.constant {
                 return err(*l, "const initializer must be a constant expression");
             }
-            if global && self.version < 300 && !e.constant && storage == Storage::Plain {
-                // ESSL 1.00 §4.3: global initializers must be constant expressions.
-                return err(*l, "global initializer must be a constant expression");
+            if global && self.version < 300 && !e.constant && storage == Storage::Plain && !self.webgl_global_init(e) {
+                // WebGL 1.0 §6.25 relaxes ESSL 1.00 §4.3: uniforms, other globals and built-in math
+                // are allowed; inputs, texture lookups and side effects are not.
+                return err(*l, "global initializer must not read inputs, sample textures or have side effects");
             }
         } else if storage == Storage::Const {
             return err(line, "const variables must be initialized");
@@ -927,7 +951,9 @@ impl<'a> Front<'a> {
         }
         self.expect(")")?;
         let types: Vec<Type> = params.iter().map(|(id, _)| self.vars[*id].ty.clone()).collect();
-        if builtins::resolve(&name, &types, self.version, self.vertex, self.ext).is_some() || is_builtin_name(&name, self.version) {
+        // ESSL 1.00 keeps built-ins in an outer scope, so a user function hides other
+        // overloads of the name; ESSL 3.00 forbids redeclaring built-in function names.
+        if matches!(builtins::resolve(&name, &types, self.version, self.vertex, self.ext), Some(Ok(_))) || (self.version >= 300 && is_builtin_name(&name, self.version)) {
             self.pop_scope();
             return err(line, format!("'{name}' redefines a built-in function"));
         }
@@ -1203,7 +1229,7 @@ impl<'a> Front<'a> {
         }
         let is_type = builtin_type(w, self.version).is_some() || matches!(self.lookup(w), Some(Sym::Struct(_)));
         // `vec3(…)` and `S(…)` are constructor expressions, `T name` / `T[n] name` declarations.
-        is_type && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Punct("["))
+        is_type && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Punct("[") | Tok::Punct(",") | Tok::Punct(";"))
             && !(matches!(self.peek_at(1), Tok::Punct("[")) && matches!(self.peek_at(3), Tok::Punct("]")) && matches!(self.peek_at(4), Tok::Punct("(")))
     }
 
@@ -1213,11 +1239,13 @@ impl<'a> Front<'a> {
         let precision = self.skip_precision_qualifier();
         let Some(ty) = self.try_type()? else { return err(line, "expected a type") };
         if self.eat(";") {
-            if q.storage != Storage::Plain || !ty.is_struct() {
+            // Empty declarations are allowed by the grammar (single_declaration: fully_specified_type).
+            if q.storage != Storage::Plain {
                 return err(line, "declaration declares nothing");
             }
             return Ok(Stmt::Block(Vec::new()));
         }
+        self.eat(",");
         let ty = self.array_suffix(ty)?;
         let nl = self.line();
         let name = self.ident()?;
