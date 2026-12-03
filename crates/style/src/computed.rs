@@ -1383,11 +1383,28 @@ pub struct RareProps {
     pub font_synthesis_position: bool,
     /// Gap decorations (CSS Gaps 1; not inherited; `None` = all initial).
     pub gaps: Option<Box<GapRules>>,
+    /// `scroll-padding-*` / `scroll-margin-*` (not inherited; `None` =
+    /// all initial).
+    pub scroll: Option<Box<ScrollEdges>>,
+}
+
+/// `scroll-padding` (top, right, bottom, left; `Auto` = `auto`) and
+/// `scroll-margin` (px) of a box (CSS Scroll Snap 1 §6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollEdges {
+    pub padding: [Length; 4],
+    pub margin: [f32; 4],
+}
+
+impl Default for ScrollEdges {
+    fn default() -> Self {
+        ScrollEdges { padding: [Length::Auto; 4], margin: [0.0; 4] }
+    }
 }
 
 impl Default for RareProps {
     fn default() -> Self {
-        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, gaps: None }
+        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, gaps: None, scroll: None }
     }
 }
 
@@ -1451,10 +1468,10 @@ impl RareProps {
     /// The inherited part of `rare` (`None` when all initial).
     pub fn inherited(rare: Option<&std::rc::Rc<RareProps>>) -> Option<std::rc::Rc<RareProps>> {
         let r = rare?;
-        if r.will_change.is_none() && r.gaps.is_none() {
+        if r.will_change.is_none() && r.gaps.is_none() && r.scroll.is_none() {
             return Some(r.clone());
         }
-        let own = RareProps { will_change: None, gaps: None, ..(**r).clone() };
+        let own = RareProps { will_change: None, gaps: None, scroll: None, ..(**r).clone() };
         (own != RareProps::default()).then(|| std::rc::Rc::new(own))
     }
 }

@@ -404,7 +404,7 @@
     get selectorText() {
       const selector = this[S].selector;
       const nested = !!styleAncestor(this[S].parentRule, true);
-      if (!nested && !/[\s*|]/.test(selector)) return selector;
+      if (!nested && !/[\s*|]/.test(selector) && !/:nth-/i.test(selector)) return selector;
       return N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
     }
     set selectorText(v) {
@@ -828,6 +828,9 @@
       const name = /^@([-\w]+)/.exec(chunks[0].prelude)?.[1].toLowerCase();
       if (insideStyle && nonNestedRules.has(name)) throw domError('Rule is not permitted inside a style rule.', 'HierarchyRequestError');
       rule = parseChunk(chunks[0], sheet, parent, false);
+      // (A top-level style rule's selector is checked here, not for every
+      // rule of a parsed sheet.)
+      if (rule instanceof CSSStyleRule && !insideStyle && !N.cssomValidSelector(rule[S].selector, false, rule[S].selector.includes('|') ? selectorNamespaces(rule) : '', true)) rule = null;
     }
     if (!rule) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
     if (owner instanceof CSSStyleSheet && rule instanceof CSSImportRule && owner[S].constructed) throw domError("Can't insert @import rules into a constructed stylesheet.", 'SyntaxError');

@@ -164,15 +164,22 @@ fn box_longhands(name: &str) -> Option<&'static [&'static str]> {
         "border-inline-width" => &["border-inline-start-width", "border-inline-end-width"],
         "border-inline-style" => &["border-inline-start-style", "border-inline-end-style"],
         "border-inline-color" => &["border-inline-start-color", "border-inline-end-color"],
+        "scroll-margin" => &["scroll-margin-top", "scroll-margin-right", "scroll-margin-bottom", "scroll-margin-left"],
+        "scroll-padding" => &["scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left"],
+        "scroll-margin-block" => &["scroll-margin-block-start", "scroll-margin-block-end"],
+        "scroll-margin-inline" => &["scroll-margin-inline-start", "scroll-margin-inline-end"],
+        "scroll-padding-block" => &["scroll-padding-block-start", "scroll-padding-block-end"],
+        "scroll-padding-inline" => &["scroll-padding-inline-start", "scroll-padding-inline-end"],
         _ => return None,
     })
 }
 
 /// The box shorthand a longhand belongs to (the first listed).
 fn box_shorthand_of(longhand: &str) -> Option<&'static str> {
-    const SHORTHANDS: [&str; 18] = ["margin", "padding", "inset", "border-width", "border-style", "border-color", "margin-block", "margin-inline",
+    const SHORTHANDS: [&str; 24] = ["margin", "padding", "inset", "border-width", "border-style", "border-color", "margin-block", "margin-inline",
         "padding-block", "padding-inline", "inset-block", "inset-inline", "border-block-width", "border-block-style", "border-block-color",
-        "border-inline-width", "border-inline-style", "border-inline-color"];
+        "border-inline-width", "border-inline-style", "border-inline-color", "scroll-margin", "scroll-padding", "scroll-margin-block",
+        "scroll-margin-inline", "scroll-padding-block", "scroll-padding-inline"];
     SHORTHANDS.into_iter().find(|s| box_longhands(s).is_some_and(|l| l.contains(&longhand)))
 }
 
@@ -646,13 +653,69 @@ fn logical_validation(name: &str) -> Option<(&'static str, usize)> {
     })
 }
 
+fn scroll_edge_property(name: &str) -> bool {
+    name.starts_with("scroll-padding") || name.starts_with("scroll-margin")
+}
+
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+    gaps::handles(name) || scroll_edge_property(name) || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if gaps::handles(name) {
         return gaps::specified(name, tokens);
+    }
+    if matches!(name, "font" | "font-family") && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if", "random-item"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
+                return Some(k);
+            }
+        }
+        return if name == "font" { fonts::specified_font(&parts) } else { fonts::specified_family(&parts).filter(|f| !f.is_empty()) };
+    }
+    if scroll_edge_property(name) && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
+                return Some(k);
+            }
+        }
+        let padding = name.starts_with("scroll-padding");
+        let max = match name.trim_start_matches("scroll-padding").trim_start_matches("scroll-margin") {
+            "" => 4,
+            "-block" | "-inline" => 2,
+            _ => 1,
+        };
+        if parts.is_empty() || parts.len() > max {
+            return None;
+        }
+        let ctx = rabbithole_style::props::ApplyCtx {
+            len: rabbithole_style::values::LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 },
+            pseudo: false, base: None, document_base: "", resolve: &|_, _| None,
+        };
+        let mut out = Vec::new();
+        for c in &parts {
+            rabbithole_style::props::misc::scroll_edge(padding, c, &ctx)?;
+            out.push(if matches!(c, [Token::Number(n)] if *n == 0.0) { "0px".to_string() } else {
+                match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) { Some(Some(v)) => v, _ => tokens_to_css(c) }
+            });
+        }
+        return Some(out.join(" "));
+    }
+    if matches!(name, "appearance" | "-webkit-appearance") {
+        let parts = rabbithole_style::values::components(tokens);
+        let [c] = parts.as_slice() else { return (!parts.is_empty() && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))).then(|| tokens_to_css(tokens)) };
+        return rabbithole_style::values::ident(c).filter(|k| css_wide(k) || rabbithole_style::props::misc::appearance_keyword(k)).or_else(|| matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("var")).then(|| tokens_to_css(c)));
+    }
+    if name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() > 8 && f[f.len() - 8..].eq_ignore_ascii_case("gradient")))
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        // (Math functions first take their canonical form.)
+        return match rabbithole_style::specified_math::specified(name, tokens, &tokens_to_css) {
+            Some(Some(text)) => images::specified_images(&rabbithole_css::Tokenizer::tokenize(&text)),
+            Some(None) => None,
+            None => images::specified_images(tokens),
+        };
     }
     if rabbithole_css::value_uses_custom_function(tokens) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
@@ -780,7 +843,7 @@ pub(crate) fn cssom_serialize_selector(realm: &mut Realm, _: Value, args: &[Valu
     let selector = rabbithole_css::selector::serialize_type_selectors(&selector, &namespaces);
     let nested = realm.to_boolean(&arg(args, 2));
     let selector = if nested { rabbithole_css::selector::serialize_nested_selectors(&selector) } else { selector };
-    Ok(Value::str(&selector))
+    Ok(Value::str(&rabbithole_css::selector::canonical_nth(&selector)))
 }
 
 pub(crate) fn cssom_keyframe_selector(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -800,6 +863,9 @@ pub(crate) fn cssom_valid_selector(realm: &mut Realm, _: Value, args: &[Value]) 
     let tokens = rabbithole_css::Tokenizer::tokenize(&selector);
     let declarations = arg_str(realm, args, 2)?;
     let declarations = rabbithole_css::Tokenizer::tokenize(&declarations);
+    if realm.to_boolean(&arg(args, 3)) {
+        return Ok(Value::Bool(rabbithole_css::selector::valid_top_level_selector(&tokens, &declarations)));
+    }
     Ok(Value::Bool(rabbithole_css::selector::valid_rule_selector_with_namespaces(&tokens, nested, &declarations)))
 }
 
@@ -1004,7 +1070,7 @@ pub(crate) fn cssom_namespace(realm: &mut Realm, _: Value, args: &[Value]) -> Js
 pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let value = arg_str(realm, args, 1)?;
-    if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) && !might_use_math(&value) { return Ok(Value::str(&value)); }
+    if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) && !might_use_math(&value) && !gradient_value(&name, &value) { return Ok(Value::str(&value)); }
     let tokens = rabbithole_css::Tokenizer::tokenize(&value);
     Ok(specified_value(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
 }
@@ -1080,6 +1146,11 @@ fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
     Ok(Value::str(&list.value(&prop).0))
 }
 
+/// A `background-image` with gradients (canonicalized as specified).
+fn gradient_value(prop: &str, value: &str) -> bool {
+    prop == "background-image" && value.contains("gradient(")
+}
+
 fn might_use_anchor(value: &str) -> bool {
     value.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"anchor"))
 }
@@ -1105,7 +1176,7 @@ fn might_use_custom_function(value: &str) -> bool {
 fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool) {
     let value = value.trim();
     let serialized;
-    let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value) || might_use_math(value)) {
+    let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value) || might_use_math(value) || gradient_value(prop, value)) {
         let Some(v) = specified_value(prop, &rabbithole_css::Tokenizer::tokenize(value)) else { return };
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
         serialized.as_str()
@@ -1399,7 +1470,7 @@ fn physical_property(prop: &str, mode: rabbithole_style::WritingMode, rtl: bool)
         "inline-end" => Some(inline_end),
         _ => None,
     };
-    for (prefix, suffix) in [("margin-", ""), ("padding-", ""), ("inset-", ""), ("border-", "-width"), ("border-", "-style"), ("border-", "-color")] {
+    for (prefix, suffix) in [("margin-", ""), ("padding-", ""), ("inset-", ""), ("border-", "-width"), ("border-", "-style"), ("border-", "-color"), ("scroll-margin-", ""), ("scroll-padding-", "")] {
         let Some(rest) = prop.strip_prefix(prefix) else { continue };
         let Some(logical) = rest.strip_suffix(suffix).filter(|_| !suffix.is_empty() || !rest.contains("-width") && !rest.contains("-style") && !rest.contains("-color")) else { continue };
         if let Some(physical) = side(logical) {
@@ -1667,6 +1738,22 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
     if let Some(value) = gaps::computed(s, prop) { return value; }
+    if scroll_edge_property(prop) {
+        let edges = s.rare.as_ref().and_then(|r| r.scroll.as_deref()).cloned().unwrap_or_default();
+        let padding = prop.starts_with("scroll-padding");
+        let one = |i: usize| if padding {
+            match edges.padding[i] { Length::Auto => "auto".to_string(), l => position_css(&l) }
+        } else { px(edges.margin[i]) };
+        let side = match prop.rsplit('-').next() { Some("top") => Some(0), Some("right") => Some(1), Some("bottom") => Some(2), Some("left") => Some(3), _ => None };
+        match side {
+            Some(i) => return one(i),
+            None if matches!(prop, "scroll-padding" | "scroll-margin") => {
+                let v = [one(0), one(1), one(2), one(3)];
+                return combine_box(&[&v[0], &v[1], &v[2], &v[3]]).unwrap_or_default();
+            }
+            None => {}
+        }
+    }
     if let Some(value) = alignment::computed(s, prop) { return value; }
     if let Some(value) = keywords::computed(s, prop) { return value; }
     if let Some(value) = fonts::computed(s, prop, &|| computed_from_style(s, "font-family", r, cb)) { return value; }
@@ -1807,7 +1894,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                     rabbithole_gfx::Family::Mono => "monospace".into(),
                 }
             } else {
-                s.font_family_list.iter().map(|f| if f.contains(' ') { format!("\"{f}\"") } else { f.clone() }).collect::<Vec<_>>().join(", ")
+                s.font_family_list.iter().map(|f| fonts::family_name_css(f)).collect::<Vec<_>>().join(", ")
             }
         }
         "line-height" => s.line_height.map(px).unwrap_or_else(|| "normal".into()),

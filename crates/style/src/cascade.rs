@@ -3534,7 +3534,23 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "table-layout" => to.table_layout_fixed = from.table_layout_fixed,
         "caption-side" => to.caption_side_bottom = from.caption_side_bottom,
         "empty-cells" => to.empty_cells_hide = from.empty_cells_hide,
-        "scroll-margin-top" => to.scroll_margin_top = from.scroll_margin_top,
+        "scroll-margin" | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
+        | "scroll-padding" | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom" | "scroll-padding-left" => {
+            let src = from.rare.as_ref().and_then(|r| r.scroll.as_deref()).cloned().unwrap_or_default();
+            if src == ScrollEdges::default() && to.rare.as_ref().is_none_or(|r| r.scroll.is_none()) {
+                to.scroll_margin_top = from.scroll_margin_top;
+                return;
+            }
+            let mut edges = to.rare.as_ref().and_then(|r| r.scroll.as_deref()).cloned().unwrap_or_default();
+            let padding = prop.starts_with("scroll-padding");
+            let side = match prop.rsplit('-').next() { Some("top") => Some(0), Some("right") => Some(1), Some("bottom") => Some(2), Some("left") => Some(3), _ => None };
+            for i in 0..4 {
+                if side.is_some_and(|s| s != i) { continue; }
+                if padding { edges.padding[i] = src.padding[i]; } else { edges.margin[i] = src.margin[i]; }
+            }
+            to.scroll_margin_top = edges.margin[0];
+            to.rare_mut().scroll = (edges != ScrollEdges::default()).then(|| Box::new(edges));
+        }
         "isolation" | "will-change" => {
             to.creates_stacking_context = from.creates_stacking_context;
             to.isolate = from.isolate;
@@ -4164,6 +4180,10 @@ fn logical_pair(name: &str) -> Option<(&'static str, &'static str, bool)> {
         "border-block-style" => ("border-block-start-style", "border-block-end-style", true),
         "border-inline" => ("border-inline-start", "border-inline-end", false),
         "border-block" => ("border-block-start", "border-block-end", false),
+        "scroll-margin-inline" => ("scroll-margin-inline-start", "scroll-margin-inline-end", true),
+        "scroll-margin-block" => ("scroll-margin-block-start", "scroll-margin-block-end", true),
+        "scroll-padding-inline" => ("scroll-padding-inline-start", "scroll-padding-inline-end", true),
+        "scroll-padding-block" => ("scroll-padding-block-start", "scroll-padding-block-end", true),
         _ => return None,
     })
 }
@@ -4249,7 +4269,7 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
         let is = physical_side(&format!("inline-{i}"), wm, rtl);
         return Some(if vertical { format!("border-{is}-{bs}-radius") } else { format!("border-{bs}-{is}-radius") });
     }
-    for prefix in ["margin-", "padding-", "inset-", "border-"] {
+    for prefix in ["margin-", "padding-", "inset-", "border-", "scroll-margin-", "scroll-padding-"] {
         let Some(rest) = name.strip_prefix(prefix) else { continue };
         for side in ["block-start", "block-end", "inline-start", "inline-end"] {
             let Some(suffix) = rest.strip_prefix(side) else { continue };
