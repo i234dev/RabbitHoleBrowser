@@ -19,6 +19,7 @@ pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_PIXELS: usize = 4_194_304;
 pub const MAX_VERTEX_ATTRIBS: u32 = 16;
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SHADER_SOURCE: usize = 4 * 1024 * 1024;
 /// Index and vertex counts a single draw may process (memory stays bounded by the work guard).
 const MAX_DRAW_VERTICES: u32 = 4_194_304;
 
@@ -700,7 +701,9 @@ impl Context {
         Ok(id)
     }
     pub fn shader_source(&mut self, id: u32, source: &str) -> Result<()> {
-        if source.len() > 65536 {
+        // Real engines (three.js physical materials) send fragment shaders
+        // well above 64 KiB, mostly in disabled `#ifdef` branches.
+        if source.len() > MAX_SHADER_SOURCE {
             return Err(Error::OutOfMemory);
         }
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;

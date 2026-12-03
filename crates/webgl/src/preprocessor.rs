@@ -6,8 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-const MAX_BYTES: usize = 64 * 1024;
-const MAX_TOKENS: usize = 16_384;
+// Engines ship large shaders (three.js physical materials exceed 64 KiB,
+// mostly in disabled branches); the expansion budgets below bound the work.
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BYTES: usize = 1024 * 1024;
+const MAX_TOKENS: usize = 262_144;
 const MAX_MACROS: usize = 256;
 const MAX_ARGUMENTS: usize = 32;
 const MAX_EXPANSION_DEPTH: usize = 32;
@@ -170,7 +173,7 @@ fn tokenize(source: &Mapped, token_limit: usize) -> Result<Vec<Vec<Token>>, Stri
 }
 
 pub(crate) fn preprocess(source: &str, token_limit: usize) -> Result<String, String> {
-    if source.len() > MAX_BYTES { return Err("shader source exceeds 64 KiB".into()); }
+    if source.len() > MAX_SOURCE_BYTES { return Err("shader source exceeds 4 MiB".into()); }
     let normalized = normalize(source);
     let first_line = normalized.text.split('\n').next().unwrap_or("");
     let strict_300 = header_300(first_line) && normalized.text.contains('\n');
@@ -340,7 +343,7 @@ impl Processor {
         for token in tokens {
             if token.text == "#" { return Err(error(token.line, "# must start a directive")); }
             match token.text.as_str() { "{" => self.braces += 1, "}" => self.braces -= 1, _ => {} }
-            if output.len() + token.text.len() + 2 > MAX_BYTES { return Err(error(token.line, "expanded shader exceeds 64 KiB")); }
+            if output.len() + token.text.len() + 2 > MAX_BYTES { return Err(error(token.line, "expanded shader exceeds 1 MiB")); }
             output.push_str(&token.text); output.push(' ');
         }
         if !output.ends_with('\n') { output.push('\n'); }
@@ -657,8 +660,8 @@ mod tests {
         let macros = (0..257).map(|i| format!("#define M{i} 1\n")).collect::<String>(); rejects(&macros, "macro name budget");
         rejects(&format!("{}{}", "#if 1\n".repeat(65), "#endif\n".repeat(65)), "conditional nesting budget");
         let parameters = (0..33).map(|i| format!("x{i}")).collect::<Vec<_>>().join(","); rejects(&format!("#define F({parameters}) 0.5\n"), "parameter budget");
-        let long = "a".repeat(250); rejects(&format!("#define A {long}\n{}", "A ".repeat(300)), "budget");
-        rejects(&" ".repeat(MAX_BYTES + 1), "64 KiB");
+        let long = "a".repeat(250); rejects(&format!("#define A {long}\n{}", "A ".repeat(4200)), "budget");
+        rejects(&" ".repeat(MAX_SOURCE_BYTES + 1), "4 MiB");
     }
 
     #[test]
