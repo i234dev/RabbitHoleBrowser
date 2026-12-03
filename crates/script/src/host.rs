@@ -202,6 +202,9 @@ pub struct HostState {
     pub time_origin: f64,
     /// perf.js function receiving subresource Resource Timing records.
     pub resource_timing_hook: Option<Value>,
+    /// perf.js would keep new resource entries (buffer not full, or a
+    /// bufferfull listener or resource observer exists).
+    pub resource_timing_wanted: bool,
     pub console_marks: HashMap<String, f64>,
     pub console_counts: HashMap<String, u32>,
     pub pending_script_events: Vec<(NodeRef, &'static str)>,

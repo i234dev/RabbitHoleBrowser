@@ -227,6 +227,14 @@ fn set_resource_timing_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> 
     Ok(Value::Undefined)
 }
 
+/// `setResourceTimingWanted(bool)`: false while perf.js would drop every
+/// new resource entry; records are then discarded before any script work.
+fn set_resource_timing_wanted(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let wanted = realm.to_boolean(&arg(args, 0));
+    state().borrow_mut().resource_timing_wanted = wanted;
+    Ok(Value::Undefined)
+}
+
 /// `setRenderObservers(active)`: whether any IntersectionObserver /
 /// ResizeObserver is observing (the host only runs the hook then).
 fn set_render_observers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -896,6 +904,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "idl", 6, idl_function);
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
+    realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "setFactory", 2, set_factory);

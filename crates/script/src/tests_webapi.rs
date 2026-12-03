@@ -4972,6 +4972,14 @@ fn resource_timing_buffer_is_bounded() {
         console.log([performance.getEntriesByType('resource').length, performance.getEntries().length, performance.getEntriesByType('mark').length, performance.getEntriesByName(location.origin + '/4.png').length].join(','));
     "#);
     assert_eq!(out, ["2,5,1,0"]);
+    // Full buffer, no listener or observer: later records are dropped
+    // before any script work; a bufferfull listener brings them back.
+    host.deliver_resource_timings(&mut env, &records);
+    let out = run(&mut env, &mut host, r#"
+        console.log(performance.getEntriesByType('resource').length);
+        performance.addEventListener('resourcetimingbufferfull', () => performance.setResourceTimingBufferSize(10));
+    "#);
+    assert_eq!(out, ["2"]);
 }
 
 /// URLPattern.compareComponent and generate() (tentative, as Chromium):
