@@ -54,7 +54,6 @@
         },
       });
     }
-    return load;
   }
   register('urlpattern', 'URLPattern');
   register('idb', 'IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBRecord indexedDB');
@@ -62,29 +61,6 @@
     'makeWebGLContext resizeWebGLSurface webglSurfacePresented');
   if (N.waVoiceCreate)
     register('webaudio', 'AudioBuffer AudioParam AudioNode AudioDestinationNode GainNode AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode BaseAudioContext AudioContext OfflineAudioContext webkitAudioContext');
-  // CSS Typed OM: the Element / CSSStyleRule members and the CSS.<unit>()
-  // factories are installed now and load the module when used.
-  const typedom = register('typedom', 'CSSStyleValue CSSNumericValue CSSUnitValue CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSNumericArray CSSKeywordValue CSSUnparsedValue CSSVariableReferenceValue CSSImageValue CSSTransformValue CSSTransformComponent CSSTranslate CSSRotate CSSScale CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent StylePropertyMapReadOnly StylePropertyMap');
-  const typedomHooks = () => typedom().__hooks;
-  if (g.Element) {
-    defineProperty(g.Element.prototype, 'attributeStyleMap', {
-      __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(this); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
-    });
-    defineProperty(g.Element.prototype, 'computedStyleMap', {
-      __proto__: null, value: function computedStyleMap() { return typedomHooks().computedStyleMap(this); }, writable: true, configurable: true,
-    });
-  }
-  if (g.CSSStyleRule) {
-    defineProperty(g.CSSStyleRule.prototype, 'styleMap', {
-      __proto__: null, get: getOwnPropertyDescriptor({ get styleMap() { return typedomHooks().styleMap(this); } }, 'styleMap').get, configurable: true, enumerable: true,
-    });
-  }
-  if (g.CSS) {
-    // (Units in the order typedom.js lists them.)
-    const unit = (name) => function (value) { return typedomHooks().unit(name, value); };
-    for (const name of 'number percent em rem ex rex cap rcap ch rch ic ric lh rlh vw svw lvw dvw vh svh lvh dvh vi svi lvi dvi vb svb lvb dvb vmin svmin lvmin dvmin vmax svmax lvmax dvmax cqw cqh cqi cqb cqmin cqmax cm mm Q in pt pc px deg grad rad turn s ms Hz kHz dpi dpcm dppx x fr'.split(' '))
-      defineProperty(g.CSS, name, { __proto__: null, value: unit(name), writable: true, configurable: true, enumerable: true });
-  }
   if (!N.workerInfo())
     register('webrtc', 'RTCSessionDescription RTCIceCandidate RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCError RTCErrorEvent RTCCertificate RTCStatsReport RTCIceTransport RTCIceCandidatePair RTCDtlsTransport RTCSctpTransport RTCDataChannel RTCDataChannelEvent RTCPeerConnection');
 })();

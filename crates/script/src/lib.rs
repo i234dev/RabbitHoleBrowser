@@ -118,6 +118,7 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:perf.js", include_str!("js/perf.js")),
     ("rabbithole:messaging.js", include_str!("js/messaging.js")),
     ("rabbithole:cssom.js", include_str!("js/cssom.js")),
+    ("rabbithole:typedom.js", include_str!("js/typedom.js")),
     ("rabbithole:html.js", include_str!("js/html.js")),
     ("rabbithole:observers.js", include_str!("js/observers.js")),
     ("rabbithole:platform.js", include_str!("js/platform.js")),
