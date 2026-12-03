@@ -59,9 +59,9 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         || text::apply(name, comps, value, style, parent, ctx)
         || content::apply(name, comps, style, ctx)
         || misc::apply(name, comps, style, ctx)
-        || (name.contains("rule") && gaps::handles(name, comps) && gaps::apply(name, comps, style, ctx))
-        // (Last: other properties do not pay for its name match.)
+        // (Last: other properties do not pay for their name matches.)
         || multicol::apply(name, comps, style, ctx)
+        || gaps::apply(name, comps, style, ctx)
 }
 
 // ------------------------------------------------------------ shared helpers
