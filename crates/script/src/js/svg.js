@@ -1029,8 +1029,9 @@
     let r = null;
     for (const c of el.children) {
       if (!(SG && c instanceof SG) || ['defs', 'symbol', 'clipPath', 'mask', 'pattern', 'marker', 'linearGradient', 'radialGradient'].includes(c.localName)) continue;
-      // (Children that are not rendered add nothing.)
-      try { if (g.getComputedStyle(c).display === 'none') continue; } catch (e) { /* rendered */ }
+      // (Children that are not rendered add nothing; read from their
+      // attribute and inline style, not a style flush per child.)
+      if (hiddenByMarkup(c)) continue;
       let cr = bbox(c, depth + 1);
       if (!cr) continue;
       if (c instanceof g.SVGSVGElement) cr = mapRect(cr, new g.DOMMatrix([1, 0, 0, 1, c.x.baseVal.value, c.y.baseVal.value]).multiply(viewBoxMatrix(c)));
@@ -1040,6 +1041,9 @@
     return r;
   }
   let noBoxFor = () => false;
+  // display: none from the element's attribute or inline style (cheap:
+  // no style flush).
+  const hiddenByMarkup = (n) => n.getAttribute('display') === 'none' || (n.style && n.style.display === 'none');
   if (SG) {
     const getBBox = function getBBox() {
       // (A non-rendered element reports an empty box at the origin.)
@@ -1061,22 +1065,14 @@
     const NON_RENDERED = ['mask', 'clipPath', 'clippath', 'marker', 'linearGradient', 'lineargradient', 'radialGradient', 'radialgradient', 'pattern', 'filter', 'symbol', 'defs'];
     // (getBBox measures elements in defs or clip paths as if rendered:
     // only display: none subtrees report nothing.)
-    noBoxFor = (el) => {
-      for (let n = el; n && n.nodeType === 1 && isSvg(n); n = n.parentNode) {
-        try { if (g.getComputedStyle(n).display === 'none') return true; } catch (e) { return false; }
-      }
-      return false;
-    };
+    // (The element itself only: its children measure as if rendered.)
+    noBoxFor = (el) => hiddenByMarkup(el);
     const noBox = (el) => {
       if (!el.isConnected) return true;
-      for (let n = el; n && n.nodeType === 1; n = n.parentNode) {
-        if (n !== el && isSvg(n) && NON_RENDERED.includes(n.localName)) return true;
-        let d = '';
-        try { d = g.getComputedStyle(n).display; } catch (e) { /* none */ }
-        if (d === 'none') return true;
-        if (!isSvg(n)) break;
+      for (let n = el.parentNode; n && n.nodeType === 1 && isSvg(n); n = n.parentNode) {
+        if (NON_RENDERED.includes(n.localName) || hiddenByMarkup(n)) return true;
       }
-      return false;
+      try { return g.getComputedStyle(el).display === 'none'; } catch (e) { return false; }
     };
     const nativeRects = g.Element.prototype.getClientRects;
     if (nativeRects) {
