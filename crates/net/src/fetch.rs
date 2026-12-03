@@ -870,15 +870,9 @@ impl Fetcher {
 pub fn parse_content_type(header: &str) -> (String, Option<String>) {
     let mut parts = header.split(';');
     let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    let charset = parts.find_map(|p| {
-        let p = p.trim();
-        let (k, v) = p.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case("charset") {
-            Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase())
-        } else {
-            None
-        }
-    });
+    // The charset parameter as the MIME Sniffing parser reads it (quoted
+    // strings, invalid parameters dropped, first occurrence wins).
+    let charset = crate::mime::charset(header).map(|v| v.trim_matches(['\t', '\n', '\x0c', '\r', ' ']).to_ascii_lowercase());
     (mime, charset)
 }
 
@@ -2497,6 +2491,12 @@ mod tests {
         );
         assert_eq!(parse_content_type("image/png"), ("image/png".to_string(), None));
         assert_eq!(parse_content_type(""), (String::new(), None));
+        // MIME Sniffing parameter parsing: quoted strings and invalid names.
+        assert_eq!(parse_content_type("text/html;charset='gbk'").1.as_deref(), Some("'gbk'"));
+        assert_eq!(parse_content_type("text/html;charset=\"\\g\\b\\k\"").1.as_deref(), Some("gbk"));
+        assert_eq!(parse_content_type("text/html;charset=\"gbk\"x").1.as_deref(), Some("gbk"));
+        assert_eq!(parse_content_type("text/html;\x0bcharset=gbk").1, None);
+        assert_eq!(parse_content_type("text/html;charset= \"\x7f;charset=GBK").1.as_deref(), Some("gbk"));
     }
 
     #[test]
