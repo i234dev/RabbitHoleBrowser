@@ -391,8 +391,25 @@ fn install_handlers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         return Err(realm.throw_type_error("installHandlers: object expected"));
     };
     let names = string_list(realm, &arg(args, 1))?;
-    let leaked: Vec<&'static str> = names.into_iter().map(|n| &*Box::leak(n.into_boxed_str())).collect();
-    crate::events::install_handler_props(realm, target, &leaked);
+    // Names are interned: every realm installs the same ones.
+    thread_local! {
+        static HANDLER_NAMES: std::cell::RefCell<std::collections::HashSet<&'static str>> = Default::default();
+    }
+    let interned: Vec<&'static str> = HANDLER_NAMES.with(|set| {
+        let mut set = set.borrow_mut();
+        names
+            .into_iter()
+            .map(|n| match set.get(n.as_str()) {
+                Some(&s) => s,
+                None => {
+                    let s: &'static str = Box::leak(n.into_boxed_str());
+                    set.insert(s);
+                    s
+                }
+            })
+            .collect()
+    });
+    crate::events::install_handler_props(realm, target, &interned);
     Ok(Value::Undefined)
 }
 
