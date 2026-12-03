@@ -234,9 +234,9 @@
     return p;
   });
   if (g.XMLHttpRequest) {
-    const open = g.XMLHttpRequest.prototype.open, send = g.XMLHttpRequest.prototype.send;
-    hidden(g.XMLHttpRequest.prototype, 'open', function (method, url) { hidden(this, S, { url: (() => { try { return new URL(url, baseURL()).href; } catch (e) { return String(url); } })() }); return open.apply(this, arguments); });
-    hidden(g.XMLHttpRequest.prototype, 'send', function () { const st = this[S]; if (st) { const start = nativeNow(); this.addEventListener('loadend', () => addResource(st.url, 'xmlhttprequest', start, this.status), { once: true }); } return send.apply(this, arguments); });
+    const nativeOpen = g.XMLHttpRequest.prototype.open, nativeSend = g.XMLHttpRequest.prototype.send;
+    hidden(g.XMLHttpRequest.prototype, 'open', function open(method, url) { hidden(this, S, { url: (() => { try { return new URL(url, baseURL()).href; } catch (e) { return String(url); } })() }); return nativeOpen.apply(this, arguments); });
+    hidden(g.XMLHttpRequest.prototype, 'send', function send() { const st = this[S]; if (st) { const start = nativeNow(); this.addEventListener('loadend', () => addResource(st.url, 'xmlhttprequest', start, this.status), { once: true }); } return nativeSend.apply(this, arguments); });
   }
 
   // ------------------------------------------------- PerformanceObserver

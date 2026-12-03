@@ -4913,6 +4913,25 @@ fn url_pattern_matches_and_canonicalizes() {
     assert_eq!(out, "'https|example.com||/books/:id(\\d+)/*|q=:q|true|12|x/y|rust|false|{:sub.}?xn--caf-dma.com|true|4'");
 }
 
+/// Request and Response attributes are Web IDL getters on the prototypes
+/// over internal slots: no own properties, TypeError on other objects.
+#[test]
+fn fetch_attributes_are_prototype_getters() {
+    let out = result_of("<!doctype html>", r#"
+        const r = new Response('x', { status: 201, statusText: 'Made' });
+        const q = new Request('https://example.test/a', { method: 'POST', mode: 'same-origin', keepalive: true });
+        let thrown = 0;
+        for (const [C, k] of [[Response, 'status'], [Response, 'headers'], [Request, 'url'], [Request, 'signal']]) {
+            try { Object.getOwnPropertyDescriptor(C.prototype, k).get.call(C.prototype); } catch (e) { if (e instanceof TypeError) thrown++; }
+        }
+        const c = r.clone();
+        window.result = [Object.getOwnPropertyNames(r).length, Object.getOwnPropertyNames(q).length, r.status, r.ok, r.statusText, r.type, r.headers instanceof Headers,
+            q.method, q.mode, q.keepalive, q.destination, q.cache, q.signal instanceof AbortSignal, thrown, c.status, c.statusText,
+            Object.getOwnPropertyDescriptor(Response.prototype, 'status').get.name, Response.prototype.text.name].join('|');
+    "#);
+    assert_eq!(out, "'0|0|201|true|Made|default|true|POST|same-origin|true||default|true|4|201|Made|get status|text'");
+}
+
 /// URLPattern.compareComponent and generate() (tentative, as Chromium):
 /// specificity order of parts, and URLs from named segment groups.
 #[test]
