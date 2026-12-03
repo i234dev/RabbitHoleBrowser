@@ -167,6 +167,10 @@ enum Prop {
     RowRuleWidth,
     RowRuleColor,
     BackgroundSize,
+    ShapeImageThreshold,
+    FontStyle,
+    HyphenateLimitChars,
+    HyphenateLimitLines,
     /// A `*-rule-inset-*` longhand: row (else column), and 0 cap-start,
     /// 1 cap-end, 2 junction-start, 3 junction-end.
     RuleInset(bool, u8),
@@ -357,13 +361,13 @@ const DISCRETE: &[&str] = &[
     "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
     "float", "position", "flex-direction", "box-sizing", "text-align", "white-space", "text-transform",
     "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
-    "caption-side", "empty-cells", "font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
+    "caption-side", "empty-cells", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
     "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
     "font-language-override", "counter-reset", "counter-increment", "image-orientation", "quotes",
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
     "text-underline-position", "text-emphasis-position", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
-    "row-rule-visibility-items", "rule-overlap",
+    "row-rule-visibility-items", "rule-overlap", "font-palette",
 ];
 
 /// The properties a declaration of `name` animates.
@@ -381,7 +385,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "overflow" => &["overflow-x", "overflow-y"],
         "overscroll-behavior" => &["overscroll-behavior-x", "overscroll-behavior-y"],
         "font-variant" => VARIANT,
-        "font" => &["font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"],
+        "font" => &["font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"],
         other if out.len() == before => match DISCRETE.iter().find(|n| **n == other) {
             Some(n) => std::slice::from_ref(n),
             None => &[],
@@ -480,6 +484,10 @@ const ALL: &[Prop] = &[
     Prop::RowRuleWidth,
     Prop::RowRuleColor,
     Prop::BackgroundSize,
+    Prop::ShapeImageThreshold,
+    Prop::FontStyle,
+    Prop::HyphenateLimitChars,
+    Prop::HyphenateLimitLines,
     Prop::RuleInset(false, 0),
     Prop::RuleInset(false, 1),
     Prop::RuleInset(false, 2),
@@ -695,6 +703,10 @@ impl Prop {
             Prop::CaretColor => "caret-color",
             Prop::RowRuleWidth => "row-rule-width",
             Prop::BackgroundSize => "background-size",
+            Prop::ShapeImageThreshold => "shape-image-threshold",
+            Prop::FontStyle => "font-style",
+            Prop::HyphenateLimitChars => "hyphenate-limit-chars",
+            Prop::HyphenateLimitLines => "hyphenate-limit-lines",
             Prop::RowRuleColor => "row-rule-color",
             Prop::RuleInset(row, i) => {
                 const NAMES: [&str; 8] = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end",
@@ -754,7 +766,7 @@ impl Prop {
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => matches!(self, BackgroundColor | BackgroundPosition | BackgroundSize),
             "background-position-x" | "background-position-y" => self == BackgroundPosition,
-            "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings),
+            "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings | FontStyle),
             "font-width" => self == FontStretch,
             "columns" => matches!(self, ColumnCount | ColumnWidth | ColumnHeight | ColumnWrap),
             "gap" | "grid-gap" => matches!(self, ColumnGap | RowGap),
@@ -873,6 +885,11 @@ enum Val {
     Basis(Length, bool),
     /// A color or `auto` (`None`, discrete).
     OptColor(Option<Color>),
+    /// `font-style`: kind (0 normal, 1 italic, 2 `oblique`, 3 an oblique
+    /// angle) and angle in degrees.
+    FontStyle(u8, f32),
+    /// `hyphenate-limit-chars` (`HYPHENATE_AUTO` = `auto`).
+    Chars([i32; 3]),
     /// Layer sizes (`background-size`).
     Sizes(Vec<rabbithole_style::BackgroundSize>),
     /// An `offset-path: ray()` in its reference box.
@@ -883,6 +900,11 @@ enum Val {
     GapC(Vec<rabbithole_style::GapEntry<Color>>),
     /// A `*-rule-inset-*` value.
     Inset(rabbithole_style::GapInset),
+}
+
+/// A `font-style` value as it was (an endpoint keeps its form).
+fn a_val(angle: &f32, kind: &u8) -> Val {
+    Val::FontStyle(*kind, *angle)
 }
 
 /// Layer sizes interpolate component by component (`auto` only with
@@ -1191,6 +1213,16 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
+        ShapeImageThreshold => Val::F(s.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold)),
+        // (normal 0, italic 1, `oblique` 2, `oblique <angle>` 3.)
+        FontStyle => match (s.is_italic(), s.rare.as_ref().and_then(|r| r.font_oblique)) {
+            (false, _) => Val::FontStyle(0, 0.0),
+            (true, None) => Val::FontStyle(1, 0.0),
+            (true, Some(None)) => Val::FontStyle(2, 14.0),
+            (true, Some(Some(a))) => Val::FontStyle(3, a),
+        },
+        HyphenateLimitChars => Val::Chars(s.rare.as_ref().map_or([rabbithole_style::HYPHENATE_AUTO; 3], |r| r.hyphenate_limit_chars)),
+        HyphenateLimitLines => Val::Int(s.rare.as_ref().and_then(|r| r.hyphenate_limit_lines).map(|n| n.min(i32::MAX as u32) as i32)),
         BackgroundSize => Val::Sizes(if s.background_layers.is_empty() {
             vec![rabbithole_style::BackgroundSize::Auto]
         } else {
@@ -1318,6 +1350,35 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (CaretColor, Val::OptColor(c)) => {
             if c.is_some() || s.rare.is_some() {
                 s.rare_mut().caret_color = *c;
+            }
+        }
+        (FontStyle, Val::FontStyle(kind, angle)) => {
+            let oblique = match (*kind, *angle) {
+                (0, _) => None,
+                (3, a) if a == 0.0 => None,
+                (1, _) => Some(None),
+                (2, _) => Some(Some(None)),
+                (_, a) => Some(Some(Some(a))),
+            };
+            s.font_style = if oblique.is_some() { rabbithole_style::FontStyle::Italic } else { rabbithole_style::FontStyle::Normal };
+            let angle = oblique.flatten();
+            if angle.is_some() || s.rare.as_ref().is_some_and(|r| r.font_oblique.is_some()) {
+                s.rare_mut().font_oblique = angle;
+            }
+        }
+        (ShapeImageThreshold, Val::F(v)) => {
+            if *v != 0.0 || s.rare.is_some() {
+                s.rare_mut().shape_image_threshold = v.clamp(0.0, 1.0);
+            }
+        }
+        (HyphenateLimitChars, Val::Chars(v)) => {
+            if *v != [rabbithole_style::HYPHENATE_AUTO; 3] || s.rare.is_some() {
+                s.rare_mut().hyphenate_limit_chars = *v;
+            }
+        }
+        (HyphenateLimitLines, Val::Int(v)) => {
+            if v.is_some() || s.rare.is_some() {
+                s.rare_mut().hyphenate_limit_lines = v.map(|n| n.max(0) as u32);
             }
         }
         (BackgroundSize, Val::Sizes(list)) if !list.is_empty() => {
@@ -2714,6 +2775,19 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, t).map(Val::Svg).unwrap_or_else(discrete),
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, t).map(Val::Positions).unwrap_or_else(discrete),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, t)).map(Val::Sizes).unwrap_or_else(discrete),
+        // (Oblique angles interpolate, `normal` as 0deg; `italic` is discrete.)
+        (Val::FontStyle(k, a), Val::FontStyle(l, b)) if *k != 1 && *l != 1 => {
+            if t == 0.0 { a_val(a, k) } else if t == 1.0 { a_val(b, l) } else { Val::FontStyle(3, lerp(*a, *b, t)) }
+        }
+        (Val::Chars(x), Val::Chars(y)) => {
+            // (Integers interpolate; `auto` only with `auto`.)
+            let auto = rabbithole_style::HYPHENATE_AUTO;
+            if (0..3).any(|i| (x[i] == auto) != (y[i] == auto)) {
+                discrete()
+            } else {
+                Val::Chars([0, 1, 2].map(|i| if x[i] == auto { auto } else { (lerp(x[i] as f32, y[i] as f32, t) + 0.5).floor() as i32 }))
+            }
+        }
         // Integers interpolate rounded to the nearest (CSS Values 4 §3.1).
         (Val::Count(Some(x)), Val::Count(Some(y))) => Val::Count(Some((lerp(*x as f32, *y as f32, t) + 0.5 + 1e-4).floor().max(1.0) as u32)),
         (Val::OptPx(Some(x)), Val::OptPx(Some(y))) => Val::OptPx(Some(lerp(*x, *y, t).max(0.0))),
@@ -4200,6 +4274,8 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, 0.5).is_some(),
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
+        (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
+        (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),
         _ => false,
