@@ -1722,8 +1722,24 @@
     acc(V, 'videoWidth', function () { return 0; });
     acc(V, 'videoHeight', function () { return 0; });
     method(V, 'getVideoPlaybackQuality', function () { return { creationTime: performance.now(), droppedVideoFrames: 0, totalVideoFrames: 0, corruptedVideoFrames: 0 }; });
-    method(V, 'requestVideoFrameCallback', function (cb) { return requestAnimationFrame(() => {}); });
-    method(V, 'cancelVideoFrameCallback', function (id) { cancelAnimationFrame(id); });
+    // requestVideoFrameCallback: runs on the first animation frame at which the video has a
+    // current frame (readyState >= HAVE_CURRENT_DATA); ids map to the pending rAF handle.
+    const videoFrameCallbacks = new Map();
+    let nextVideoFrameId = 1, presentedFrames = 0;
+    method(V, 'requestVideoFrameCallback', function (cb) {
+      if (typeof cb !== 'function') throw new TypeError("Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': parameter 1 is not of type 'Function'.");
+      const id = nextVideoFrameId++, video = this;
+      const tick = (now) => {
+        if (!videoFrameCallbacks.has(id)) return;
+        if (video.readyState < 2) { videoFrameCallbacks.set(id, requestAnimationFrame(tick)); return; }
+        videoFrameCallbacks.delete(id);
+        presentedFrames++;
+        cb(now, { presentationTime: now, expectedDisplayTime: now, width: video.videoWidth, height: video.videoHeight, mediaTime: video.currentTime, presentedFrames, processingDuration: 0 });
+      };
+      videoFrameCallbacks.set(id, requestAnimationFrame(tick));
+      return id;
+    });
+    method(V, 'cancelVideoFrameCallback', function (id) { const h = videoFrameCallbacks.get(id); if (h !== undefined) { cancelAnimationFrame(h); videoFrameCallbacks.delete(id); } });
     method(V, 'requestPictureInPicture', function () { return Promise.reject(domError('Picture-in-Picture is not available.', 'NotSupportedError')); });
     acc(V, 'disablePictureInPicture', function () { return this.hasAttribute('disablepictureinpicture'); }, function (v) { this.toggleAttribute('disablepictureinpicture', !!v); });
   }
