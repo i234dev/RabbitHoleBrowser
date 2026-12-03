@@ -3,7 +3,7 @@ use super::*;
 /// Guard against runaway draws; large scenes are slow in software but must still draw.
 const MAX_WORK: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INSTANCES: u32 = 1024;
-const MAX_INSTANCE_VERTICES: usize = 262_144;
+const MAX_INSTANCE_VERTICES: usize = 4_194_304;
 const MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 struct Vertex {

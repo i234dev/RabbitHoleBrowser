@@ -259,6 +259,19 @@ fn image_layout(w: u32, h: u32, d: u32, format: u32, ty: u32, u: &Unpack) -> (us
     (bpp, row, image, needed.max(start))
 }
 
+/// Which of R, G, B and A a layout stores (luminance is read from red).
+fn channels(layout: Layout) -> [bool; 4] {
+    match layout {
+        Layout::Red | Layout::Luminance => [true, false, false, false],
+        Layout::Rg => [true, true, false, false],
+        Layout::Rgb => [true, true, true, false],
+        Layout::Rgba => [true; 4],
+        Layout::Alpha => [false, false, false, true],
+        Layout::LuminanceAlpha => [true, false, false, true],
+        _ => [false; 4],
+    }
+}
+
 fn err_from(code: u32) -> Error {
     match code {
         gl::INVALID_ENUM => Error::InvalidEnum,
@@ -642,6 +655,18 @@ impl Context {
         if matches!(target, gl::TEXTURE_CUBE_MAP_POSITIVE_X..=0x851A) && w != h {
             return Err(Error::InvalidValue);
         }
+        if let Some(src) = self.read_color_format() {
+            // ES 3.0 §3.8.5: the destination may only take channels the source has, and a
+            // sized destination must match the source's channel sizes and encoding.
+            let (need, have) = (channels(fmt.layout), channels(src.layout));
+            if (0..4).any(|i| need[i] && !have[i]) {
+                return Err(Error::InvalidOperation);
+            }
+            let base_format = matches!(internal, gl::RGB | gl::RGBA | gl::LUMINANCE | gl::LUMINANCE_ALPHA | gl::ALPHA);
+            if self.webgl2() && !base_format && (fmt.srgb != src.srgb || (0..4).any(|i| need[i] && fmt.bits[i] != src.bits[i])) {
+                return Err(Error::InvalidOperation);
+            }
+        }
         let (w, h) = (w as u32, h as u32);
         let (fw, fh, img) = self.read_framebuffer_image()?;
         let pixel = |px: i64, py: i64| -> [u8; 4] {
@@ -665,6 +690,12 @@ impl Context {
         let (id, face, l) = self.sub_target(target, level, xoff, yoff, zoff, w, h, 1)?;
         if l.fmt.kind != Kind::Float {
             return Err(Error::InvalidOperation);
+        }
+        if let Some(src) = self.read_color_format() {
+            let (need, have) = (channels(l.fmt.layout), channels(src.layout));
+            if (0..4).any(|i| need[i] && !have[i]) {
+                return Err(Error::InvalidOperation);
+            }
         }
         let (w, h) = (w as u32, h as u32);
         let (fw, fh, img) = self.read_framebuffer_image()?;
