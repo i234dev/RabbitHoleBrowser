@@ -12,6 +12,7 @@ mod alignment;
 mod effects;
 mod grid;
 mod images;
+mod keywords;
 mod shapes;
 
 /// Serialize CSS tokens back to text.
@@ -1535,6 +1536,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
     if let Some(value) = alignment::computed(s, prop) { return value; }
+    if let Some(value) = keywords::computed(s, prop) { return value; }
     match prop {
         "grid-template-columns" => grid::computed(&s.grid_template_columns),
         "grid-template-rows" => grid::computed(&s.grid_template_rows),
