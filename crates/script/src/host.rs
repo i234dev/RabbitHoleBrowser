@@ -155,6 +155,10 @@ pub struct HostState {
     pub root_array: ObjectId,
     /// Scripts already executed (so dynamic insertion doesn't rerun them).
     pub ran_scripts: HashSet<NodeId>,
+    /// Connected script elements prepared without a source or text: they
+    /// are prepared again when they get children (HTML script "children
+    /// changed steps").
+    pub unprepared_scripts: HashSet<NodeId>,
     pub inline_handlers: HashMap<(NodeRef, String), Value>,
     pub observers: Vec<ObserverReg>,
     /// Text controls whose selection changed: `selectionchange` is queued

@@ -492,6 +492,7 @@ impl ScriptHost {
             document_obj: realm.global(),
             root_array: realm.new_array(Vec::new()),
             ran_scripts: HashSet::default(),
+            unprepared_scripts: HashSet::default(),
             inline_handlers: HashMap::default(),
             observers: Vec::new(),
             selection_changes: Vec::new(),
