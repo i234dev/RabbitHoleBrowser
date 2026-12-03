@@ -403,7 +403,9 @@ impl Context {
         let mut stencil = std::mem::take(&mut self.stencil);
         let mut wide = std::mem::take(&mut self.wide_colors);
         let mut extra = std::mem::take(&mut self.extra_colors);
-        let samples = {
+        // A panic while the images are taken out (WebGL calls catch them and
+        // the page keeps running) must still put them back.
+        let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             fn split<T>(v: &mut [T], unit: usize) -> Vec<&mut [T]> {
                 if v.is_empty() || unit == 0 { Vec::new() } else { v.chunks_mut(unit).collect() }
             }
@@ -463,13 +465,16 @@ impl Context {
                 });
                 total.into_inner()
             }
-        };
+        }));
         self.rgba = rgba;
         self.depth = depth;
         self.stencil = stencil;
         self.wide_colors = wide;
         self.extra_colors = extra;
-        self.samples_passed += samples;
+        match pass {
+            Ok(samples) => self.samples_passed += samples,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
     /// Shades the pixels of `t` inside `band`, in row order. With `warm`, the
     /// row above the band is shaded first without output, so derivatives at
