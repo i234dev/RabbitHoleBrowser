@@ -6,7 +6,7 @@
 //! UnicodeData.txt SHA-256: 2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c
 //! DerivedNormalizationProps.txt SHA-256: 71fd6a206a2c0cdd41feb6b7f656aa31091db45e9cedc926985d718397f9e488
 
-pub(super) static COMBINING: &[(u32, u32, u8)] = &[
+pub(crate) static COMBINING: &[(u32, u32, u8)] = &[
     (0x300, 0x314, 230),
     (0x315, 0x315, 232),
     (0x316, 0x319, 220),
@@ -411,7 +411,7 @@ pub(super) static COMBINING: &[(u32, u32, u8)] = &[
     (0x1E944, 0x1E949, 230),
     (0x1E94A, 0x1E94A, 7),
 ];
-pub(super) static DECOMPOSITIONS: &[(u32, u16, u8, bool)] = &[
+pub(crate) static DECOMPOSITIONS: &[(u32, u16, u8, bool)] = &[
     (0xA0, 0, 1, true),
     (0xA8, 1, 2, true),
     (0xAA, 3, 1, true),
@@ -6327,7 +6327,7 @@ pub(super) static DECOMPOSITIONS: &[(u32, u16, u8, bool)] = &[
     (0x2FA1C, 8738, 1, false),
     (0x2FA1D, 8739, 1, false),
 ];
-pub(super) static DECOMPOSED: &[u32] = &[
+pub(crate) static DECOMPOSED: &[u32] = &[
     0x20, 0x20, 0x308, 0x61, 0x20, 0x304, 0x32, 0x33, 0x20, 0x301, 0x3BC, 0x20,
     0x327, 0x31, 0x6F, 0x31, 0x2044, 0x34, 0x31, 0x2044, 0x32, 0x33, 0x2044, 0x34,
     0x41, 0x300, 0x41, 0x301, 0x41, 0x302, 0x41, 0x303, 0x41, 0x308, 0x41, 0x30A,
@@ -7058,7 +7058,7 @@ pub(super) static DECOMPOSED: &[u32] = &[
     0x4CED, 0x9D67, 0x2A0CE, 0x4CF8, 0x2A105, 0x2A20E, 0x2A291, 0x9EBB, 0x4D56, 0x9EF9, 0x9EFE, 0x9F05,
     0x9F0F, 0x9F16, 0x9F3B, 0x2A600,
 ];
-pub(super) static COMPOSITIONS: &[(u64, u32)] = &[
+pub(crate) static COMPOSITIONS: &[(u64, u32)] = &[
     (0x7800338, 0x226E),
     (0x7A00338, 0x2260),
     (0x7C00338, 0x226F),

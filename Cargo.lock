@@ -2260,6 +2260,7 @@ name = "rabbithole-js"
 version = "0.2.59"
 dependencies = [
  "rabbithole-jit",
+ "rabbithole-unicode",
  "windows-sys 0.61.2",
 ]
 
@@ -2358,6 +2359,10 @@ dependencies = [
  "rabbithole-html",
  "rabbithole-style",
 ]
+
+[[package]]
+name = "rabbithole-unicode"
+version = "0.2.59"
 
 [[package]]
 name = "rabbithole-wasm"

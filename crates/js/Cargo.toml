@@ -16,6 +16,7 @@ experimental-private-extensibility = []
 
 [dependencies]
 rabbithole-jit = { path = "../jit", optional = true }
+rabbithole-unicode.workspace = true
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
