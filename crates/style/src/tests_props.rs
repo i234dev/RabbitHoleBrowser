@@ -352,12 +352,13 @@ fn font_stretch_property_and_shorthand() {
         "<p>x</p><span>y</span><b>z</b><i>w</i>",
         "p { font-stretch: semi-expanded } span { font-width: 60% } b { font: condensed bold 12px serif } i { font-stretch: 75%; font: 10px serif } body { font-stretch: expanded }",
     );
-    assert_eq!(style_of(&doc, &t, "p").font_stretch, 112);
-    assert_eq!(style_of(&doc, &t, "span").font_stretch, 60);
-    assert_eq!(style_of(&doc, &t, "b").font_stretch, 75);
+    assert_eq!(style_of(&doc, &t, "p").font_stretch, 112.5);
+    assert_eq!(style_of(&doc, &t, "p").font_stretch_percent(), 112);
+    assert_eq!(style_of(&doc, &t, "span").font_stretch, 60.0);
+    assert_eq!(style_of(&doc, &t, "b").font_stretch, 75.0);
     assert_eq!(style_of(&doc, &t, "b").font_weight, 700);
-    assert_eq!(style_of(&doc, &t, "i").font_stretch, 100, "the shorthand resets the width");
-    assert_eq!(style_of(&doc, &t, "body").font_stretch, 125);
+    assert_eq!(style_of(&doc, &t, "i").font_stretch, 100.0, "the shorthand resets the width");
+    assert_eq!(style_of(&doc, &t, "body").font_stretch, 125.0);
 }
 
 #[test]
