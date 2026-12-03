@@ -32,6 +32,61 @@ pub trait FilterResources {
     fn local_filter_id(&self, url: &str) -> Option<String>;
 }
 
+/// `%XX` escapes decoded.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The region (image px) of a spatial media fragment `xywh=[pixel:|percent:]x,y,w,h`,
+/// clamped to the image; `None` when invalid.
+fn media_fragment(built: &parse::Built, spec: &str) -> Option<Rect> {
+    let (percent, list) = match spec.split_once(':') {
+        Some(("pixel", l)) => (false, l),
+        Some(("percent", l)) => (true, l),
+        Some(_) => return None,
+        None => (false, spec),
+    };
+    // (Pixels are integers; percentages may have decimals.)
+    let n: Vec<f32> = list.split(',').map(|v| {
+        let v = v.trim();
+        if !percent && !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v.parse::<f32>().ok().filter(|v| *v >= 0.0)
+    }).collect::<Option<_>>()?;
+    let [x, y, w, h] = n[..] else { return None };
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (iw, ih) = match (built.width, built.height, built.viewbox) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(vb)) => (w, w * vb.h / vb.w),
+        (None, Some(h), Some(vb)) => (h * vb.w / vb.h, h),
+        (None, None, Some(vb)) => (vb.w, vb.h),
+        _ => (built.width.unwrap_or(300.0), built.height.unwrap_or(150.0)),
+    };
+    let r = if percent { Rect::new(x / 100.0 * iw, y / 100.0 * ih, w / 100.0 * iw, h / 100.0 * ih) } else { Rect::new(x, y, w, h) };
+    // (Clamped to the image.)
+    let x0 = r.x.min(iw);
+    let y0 = r.y.min(ih);
+    let r = Rect::new(x0, y0, (r.x + r.w).min(iw) - x0, (r.y + r.h).min(ih) - y0);
+    (r.w > 0.0 && r.h > 0.0).then_some(r)
+}
+
 /// A parsed, renderable SVG document.
 pub struct SvgTree {
     built: Built,
@@ -74,17 +129,66 @@ impl SvgTree {
         let body = &xml[start..];
         let doc = rabbithole_html::parse(&format!("<!doctype html><html><body>{body}</body></html>"));
         let root = doc.find_element("svg")?;
-        let view = fragment.filter(|f| !f.is_empty()).and_then(|f| {
+        // `#id` of a <view>, `#svgView(...)` or a media fragment
+        // `#xywh=...` (other `&` parts, such as `t=`, are ignored).
+        let fragment = fragment.map(percent_decode).filter(|f| !f.is_empty());
+        let spec = fragment.as_deref().map(|f| f.split('&').next().unwrap_or(""));
+        // (An svgView() may only be followed by a time segment; with a
+        // spatial one the whole fragment is ignored.)
+        let parts: Vec<&str> = fragment.as_deref().map(|f| f.split('&').collect()).unwrap_or_default();
+        let ignored = spec.is_some_and(|f| f.starts_with("svgView(")) && parts[1..].iter().any(|p| !p.starts_with("t="));
+        let spec = spec.filter(|_| !ignored);
+        let svg_view = spec.and_then(|f| f.strip_prefix("svgView(")).and_then(|f| f.strip_suffix(')'));
+        let xywh = if ignored { None } else { parts.iter().find_map(|p| p.strip_prefix("xywh=")) };
+        let view = spec.filter(|_| svg_view.is_none()).and_then(|f| {
             doc.descendants(root).into_iter().find(|&n| doc.is_element(n, "view") && doc.attr(n, "id") == Some(f))
         });
-        let view_box = view.and_then(|v| doc.attr(v, "viewBox").or_else(|| doc.attr(v, "viewbox"))).and_then(units::parse_viewbox);
-        let view_par = view.and_then(|v| doc.attr(v, "preserveAspectRatio").or_else(|| doc.attr(v, "preserveaspectratio")).map(|p| units::parse_aspect_ratio(Some(p))));
+        let mut view_box = view.and_then(|v| doc.attr(v, "viewBox").or_else(|| doc.attr(v, "viewbox"))).and_then(units::parse_viewbox);
+        let mut view_par = view.and_then(|v| doc.attr(v, "preserveAspectRatio").or_else(|| doc.attr(v, "preserveaspectratio")).map(|p| units::parse_aspect_ratio(Some(p))));
+        let mut view_transform = None;
+        let mut zero_view = false;
+        if let Some(params) = svg_view {
+            for part in params.split(';') {
+                let part = part.trim();
+                let Some((name, rest)) = part.split_once('(') else { continue };
+                let arg = rest.strip_suffix(')').unwrap_or(rest).trim();
+                match name.trim() {
+                    "viewBox" => {
+                        let n = units::parse_number_list(arg);
+                        // (Missing numbers or a negative size: ignored.)
+                        if let [x, y, w, h] = n[..] {
+                            if w < 0.0 || h < 0.0 {
+                            } else if w == 0.0 || h == 0.0 {
+                                zero_view = true;
+                            } else {
+                                view_box = Some(units::ViewBox { x, y, w, h });
+                            }
+                        }
+                    }
+                    "preserveAspectRatio" => view_par = Some(units::parse_aspect_ratio(Some(arg))),
+                    "transform" => view_transform = Some(units::parse_transform(arg)),
+                    _ => {}
+                }
+            }
+        }
         let mut built = parse::build_in(&doc, root, &|_, _| None, viewport.or(view_box.map(|v| (v.w, v.h))), resources)?;
         if let Some(vb) = view_box {
             built.viewbox = Some(vb);
         }
         if let Some(par) = view_par {
             built.par = par;
+        }
+        built.zero_viewbox |= zero_view;
+        built.view_transform = view_transform;
+        if let Some(region) = xywh.and_then(|x| media_fragment(&built, x)) {
+            // The image is the region: its natural size, and the part of
+            // the user space it shows.
+            let (iw, ih) = (built.width.unwrap_or(300.0), built.height.unwrap_or(150.0));
+            let vb = built.viewbox.unwrap_or(units::ViewBox { x: 0.0, y: 0.0, w: iw, h: ih });
+            let (sx, sy) = (vb.w / iw, vb.h / ih);
+            built.viewbox = Some(units::ViewBox { x: vb.x + region.x * sx, y: vb.y + region.y * sy, w: region.w * sx, h: region.h * sy });
+            built.width = Some(region.w);
+            built.height = Some(region.h);
         }
         built.background = parse::root_background(&doc, root);
         Some(SvgTree { built })
@@ -289,9 +393,15 @@ impl SvgTree {
             canvas.fill_rect(dest, bg);
         }
         canvas.push_transform(m);
+        if let Some(t) = b.view_transform {
+            canvas.push_transform(t);
+        }
         {
             let mut painter = paint::Painter::new(b, canvas, fonts, (vw, vh));
             painter.paint_root();
+        }
+        if b.view_transform.is_some() {
+            canvas.pop_transform();
         }
         canvas.pop_transform();
         if !b.overflow_visible {
