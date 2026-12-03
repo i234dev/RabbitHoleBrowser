@@ -185,6 +185,10 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
     let Some(c0) = comps.first().copied() else { return false };
     let single = comps.len() == 1;
     match name {
+        // Lists of column rules are CSS Gaps decorations.
+        "column-rule" | "column-rule-width" | "column-rule-style" | "column-rule-color" if super::gaps::handles(name, comps) => {
+            return super::gaps::apply(name, comps, style, ctx);
+        }
         "columns" => {
             // `[<'column-width'> || <'column-count'>] [ / <'column-height'>]?`,
             // each at most once; `auto` leaves the other one to the other
@@ -259,24 +263,6 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             Some("none") => style.column_span_all = false,
             _ => {}
         },
-        "column-rule-width" | "column-rule-style" | "column-rule-color" if !single || matches!(c0.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("repeat")) => {
-            // A list of gap decorations (CSS Gaps 1 §4): kept as a list,
-            // the first value of which is painted.
-            let valid = |c: &[Token]| match name {
-                "column-rule-width" => rule_width(c, ctx).is_some(),
-                "column-rule-style" => values::ident(c).is_some_and(|kw| rule_style(&kw).is_some()),
-                _ => values::parse_color_component(c).is_some(),
-            };
-            let repeat = |c: &[Token]| matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("repeat"));
-            // (Lists may also be comma-separated.)
-            let ok = comps.iter().all(|c| {
-                let c: Vec<Token> = c.iter().filter(|t| !matches!(t, Token::Comma)).cloned().collect();
-                c.is_empty() || valid(&c) || repeat(&c)
-            });
-            if ok {
-                style.column_rule_list |= list_bit(name);
-            }
-        }
         "column-rule-width" if single => {
             if let Some(w) = rule_width(c0, ctx) {
                 style.column_rule_width = w;

@@ -353,8 +353,8 @@ fn rare_properties_inherit_except_will_change() {
         "div { caret-color: red; will-change: Transform, top; quotes: none; font-synthesis: style } span { font-synthesis-position: none }",
     );
     let (div, p, span) = (style_of(&doc, &t, "div"), style_of(&doc, &t, "p"), style_of(&doc, &t, "span"));
-    assert_eq!(div.rare().will_change.as_deref(), Some("Transform, top"));
-    assert_eq!(p.rare().will_change, None);
+    assert_eq!(div.rare().will_change().map(|w| &**w), Some("Transform, top"));
+    assert_eq!(p.rare().will_change(), None);
     assert_eq!(p.rare().caret_color, Some(Color::rgb(255, 0, 0)));
     assert_eq!((p.rare().quotes, p.rare().font_synthesis_weight, p.rare().font_synthesis_position), (1, false, false));
     assert!(!span.rare().font_synthesis_position && span.rare().font_synthesis_weight);
@@ -1536,4 +1536,31 @@ fn image_values_keep_resolution_fallbacks_and_cross_fades() {
     assert!(matches!(&s.background_layers[0].image, BackgroundImage::CrossFade(l) if l.len() == 2 && l[0].1 == Some(50.0) && l[1].1.is_none()));
     let s = one("width: calc(1px / 0)");
     assert_eq!(s.width, Length::Px(1e9));
+}
+
+#[test]
+fn gap_decorations() {
+    use crate::props::gaps;
+    let s = one("row-rule: 4px dotted red, repeat(auto, 2px solid blue); column-rule-width: 1px, 3px; rule-break: none; column-rule-inset: 5px / overlap-join");
+    let g = s.rare().gaps().cloned().expect("gap rules");
+    assert_eq!(g.row.width, vec![GapEntry::One(4.0), GapEntry::Repeat(None, vec![2.0])]);
+    assert_eq!(gaps::column_lists(&s).0, vec![GapEntry::One(1.0), GapEntry::One(3.0)]);
+    assert_eq!((g.column.brk, g.row.brk), (0, 0));
+    assert_eq!(g.column.inset[1], GapInset::Len(Length::Px(5.0)));
+    assert_eq!(g.column.inset[3], GapInset::OverlapJoin);
+    // A leading value, then the auto repeat for the remaining gaps.
+    assert_eq!(gaps::value_for_gap(&g.row.width, 0, 4), Some(4.0));
+    assert_eq!(gaps::value_for_gap(&g.row.width, 3, 4), Some(2.0));
+    assert!(!gaps::valid("rule-width", &crate::values::components(&rabbithole_css::Tokenizer::tokenize("repeat(auto, 1px), repeat(auto, 2px)"))));
+    assert!(one("rule: medium").rare().gaps().is_none(), "initial rules keep no group");
+}
+
+#[test]
+fn offset_path_ray() {
+    let s = one("offset-path: ray(at 10px 20px 0.25turn sides contain) padding-box");
+    let r = s.motion().ray.expect("ray");
+    assert_eq!((r.angle, r.size, r.contain, r.at), (90.0, 4, true, Some((Length::Px(10.0), Length::Px(20.0)))));
+    assert_eq!(s.motion().path.as_deref(), Some(&ClipPath::Box(ShapeBox::Padding)));
+    assert!(one("offset-path: ray(closest-side)").motion().ray.is_none(), "an angle is required");
+    assert!(one("offset-path: ray(0deg); offset-path: none").motion().ray.is_none());
 }

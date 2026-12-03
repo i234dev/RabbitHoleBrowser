@@ -89,6 +89,11 @@ pub fn parse_clip_rect(comps: &[&[Token]], ctx: &LengthContext) -> Option<Option
     Some(Some([one(t)?, one(r)?, one(b)?, one(l)?]))
 }
 
+/// A `<coord-box>` / `<shape-box>` keyword.
+pub fn shape_box_keyword(k: &str) -> Option<ShapeBox> {
+    shape_box(k)
+}
+
 fn shape_box(k: &str) -> Option<ShapeBox> {
     Some(match k {
         "margin-box" => ShapeBox::Margin,

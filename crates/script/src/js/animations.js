@@ -182,6 +182,13 @@
     'border-top-style border-top-width border-width bottom box-decoration-break box-shadow box-sizing break-after break-before break-inside ' +
     'caption-side caret-color clear clip clip-path clip-rule color color-interpolation color-interpolation-filters color-scheme column-count ' +
     'column-fill column-gap column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns content ' +
+    'column-rule-break column-rule-visibility-items column-rule-inset column-rule-inset-cap column-rule-inset-junction column-rule-inset-start ' +
+    'column-rule-inset-end column-rule-inset-cap-start column-rule-inset-cap-end column-rule-inset-junction-start column-rule-inset-junction-end ' +
+    'row-rule row-rule-width row-rule-style row-rule-color row-rule-break row-rule-visibility-items row-rule-inset row-rule-inset-cap ' +
+    'row-rule-inset-junction row-rule-inset-start row-rule-inset-end row-rule-inset-cap-start row-rule-inset-cap-end ' +
+    'row-rule-inset-junction-start row-rule-inset-junction-end rule rule-width rule-style rule-color rule-break rule-visibility-items ' +
+    'rule-inset rule-inset-cap rule-inset-junction rule-inset-start rule-inset-end rule-overlap ' +
+    'hyphenate-limit-chars hyphenate-limit-lines ' +
     'counter-increment counter-reset counter-set cursor cx cy d display dominant-baseline empty-cells fill fill-opacity fill-rule filter flex ' +
     'flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap float flood-color flood-opacity font font-family font-feature-settings ' +
     'font-kerning font-language-override font-optical-sizing font-palette font-size font-size-adjust font-stretch font-style font-synthesis ' +

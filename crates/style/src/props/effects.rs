@@ -140,7 +140,7 @@ fn max_px_radius(radii: &[(Length, Length); 4], font_size: f32) -> f32 {
 
 /// A `<corner-shape-value>`; `superellipse(k)` of a keyword's `k` is that
 /// keyword.
-fn corner_shape(c: &[Token]) -> Option<CornerShape> {
+pub fn corner_shape(c: &[Token]) -> Option<CornerShape> {
     if let Some(k) = values::ident(c) {
         return Some(match k.as_str() {
             "round" => CornerShape::Round,
@@ -707,11 +707,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }).collect();
                 match raw {
                     Some(r) if r.len() == 1 && r[0].eq_ignore_ascii_case("auto") => {
-                        if style.rare.is_some() {
-                            style.rare_mut().will_change = None;
+                        if style.rare.as_ref().is_some_and(|r| r.will_change().is_some()) {
+                            style.rare_mut().set_own(|o| o.will_change = None);
                         }
                     }
-                    Some(r) if !r.is_empty() => style.rare_mut().will_change = Some(std::rc::Rc::from(r.join(", "))),
+                    Some(r) if !r.is_empty() => style.rare_mut().set_own(|o| o.will_change = Some(std::rc::Rc::from(r.join(", ")))),
                     _ => {}
                 }
             }
@@ -796,4 +796,75 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
 /// components; keywords in either order).
 fn parse_origin(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length, Length)> {
     super::parse_position(comps, ctx)
+}
+
+/// The two-corner `corner-*-shape` shorthands and the flow-relative
+/// corners (rare: reached after the other handlers declined).
+pub fn apply_corners(name: &str, comps: &[&[Token]], style: &mut ComputedStyle) -> bool {
+    if !name.starts_with("corner-") || !name.ends_with("-shape") || name == "corner-shape" {
+        return false;
+    }
+    let Some(idx) = corner_indices(name, style) else { return false };
+    let kws: Option<Vec<CornerShape>> = comps.iter().map(|c| corner_shape(c)).collect();
+    match (idx.as_slice(), kws.as_deref()) {
+        ([i], Some([k])) => style.corner_shape[*i] = *k,
+        ([i, j], Some([k])) => { style.corner_shape[*i] = *k; style.corner_shape[*j] = *k; }
+        ([i, j], Some([k, l])) => { style.corner_shape[*i] = *k; style.corner_shape[*j] = *l; }
+        _ => {}
+    }
+    true
+}
+
+/// The physical corners (0 top-left, 1 top-right, 2 bottom-right,
+/// 3 bottom-left) a `corner-*-shape` property other than `corner-shape`
+/// sets, in order.
+pub fn corner_indices(name: &str, style: &ComputedStyle) -> Option<Vec<usize>> {
+    let mid = name.strip_prefix("corner-")?.strip_suffix("-shape")?;
+    let corner = |v: &str, h: &str| -> usize {
+        match (v, h) { ("top", "left") => 0, ("top", "right") => 1, ("bottom", "right") => 2, _ => 3 }
+    };
+    let vertical = style.writing_mode.is_vertical();
+    let rtl = style.direction == Direction::Rtl;
+    let block = |start: bool| -> &'static str {
+        match (style.writing_mode, start) {
+            (WritingMode::HorizontalTb, true) => "top",
+            (WritingMode::HorizontalTb, false) => "bottom",
+            (WritingMode::VerticalRl, true) => "right",
+            (WritingMode::VerticalRl, false) => "left",
+            (_, true) => "left",
+            (_, false) => "right",
+        }
+    };
+    let inline = |start: bool| -> &'static str {
+        match (vertical, start != rtl) {
+            (false, true) => "left",
+            (false, false) => "right",
+            (true, true) => "top",
+            (true, false) => "bottom",
+        }
+    };
+    // A corner from a block side and an inline side.
+    let logical = |b: bool, i: bool| {
+        let (bs, is) = (block(b), inline(i));
+        if matches!(bs, "top" | "bottom") { corner(bs, is) } else { corner(is, bs) }
+    };
+    Some(match mid {
+        "top" => vec![0, 1],
+        "right" => vec![1, 2],
+        "bottom" => vec![3, 2],
+        "left" => vec![0, 3],
+        "top-left" => vec![0],
+        "top-right" => vec![1],
+        "bottom-right" => vec![2],
+        "bottom-left" => vec![3],
+        "start-start" => vec![logical(true, true)],
+        "start-end" => vec![logical(true, false)],
+        "end-start" => vec![logical(false, true)],
+        "end-end" => vec![logical(false, false)],
+        "block-start" => vec![logical(true, true), logical(true, false)],
+        "block-end" => vec![logical(false, true), logical(false, false)],
+        "inline-start" => vec![logical(true, true), logical(false, true)],
+        "inline-end" => vec![logical(true, false), logical(false, false)],
+        _ => return None,
+    })
 }

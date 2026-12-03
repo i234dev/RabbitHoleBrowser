@@ -1531,6 +1531,31 @@ impl<'a> Layouter<'a> {
                 child.translate(2.0 * content_x + cbw - 2.0 * x - w - m.right + m.left, 0.0);
             }
         }
+        // Gap decorations (CSS Gaps 1), only for containers with rules.
+        if crate::gap_rules::has_rules(&style) {
+            // (Collapsed tracks and their gaps are left out; item lines
+            // are renumbered over the remaining tracks.)
+            let track = |list: &TrackList, pos: &[f32]| -> (Vec<(f32, f32)>, Vec<usize>) {
+                let mut kept = Vec::new();
+                let mut index = Vec::with_capacity(list.tracks.len() + 1);
+                for (t, p) in list.tracks.iter().zip(pos) {
+                    index.push(kept.len());
+                    if !t.collapsed {
+                        kept.push((*p, t.base));
+                    }
+                }
+                index.push(kept.len());
+                (kept, index)
+            };
+            let ((col_tracks, col_index), (row_tracks, row_index)) = (track(&cols, &col_pos), track(&rows, &row_pos));
+            let line = |index: &[usize], l: i32| index[(l.max(0) as usize).min(index.len() - 1)];
+            let areas: Vec<(usize, usize, usize, usize)> = items.iter().filter(|it| b.children[it.idx].is_in_flow())
+                .map(|it| (line(&col_index, it.area.col.0), line(&col_index, it.area.col.1), line(&row_index, it.area.row.0), line(&row_index, it.area.row.1))).collect();
+            let rules = crate::gap_rules::grid(&style, &col_tracks, &row_tracks, &areas, (content_x, content_y), cbw, mirror);
+            b.col_rules = (!rules.is_empty()).then(|| Box::new(rules));
+        } else if b.col_rules.is_some() {
+            b.col_rules = None;
+        }
         // Baseline self-alignment (§10.6).
         if items.iter().any(|it| baseline::participates(it, true) || baseline::participates(it, false) || b.children[it.idx].subgrid_baselines.is_some()) {
             self.align_item_baselines(b, &items, (&cols.tracks, &col_pos), (&rows.tracks, &row_pos), (content_x, content_y), mirror, &[true, false]);
@@ -1638,13 +1663,13 @@ impl<'a> Layouter<'a> {
                 let area = c.abs_node().filter(|_| cb_here).and_then(|node| area_of(&c.style).map(|area| (node, area)));
                 let Some((node, area)) = area else {
                     c.static_pos = (content.0, content.1);
-                    c.static_align = Some(crate::tree::StaticAlign { size: (content.2, content.3), factor });
+                    c.static_align = Some(crate::tree::StaticAlign { size: (content.2, content.3), factor, safe: (false, false) });
                     continue;
                 };
                 self.abs_cb.insert(node, area);
                 // With auto insets the item is aligned in its area.
                 c.static_pos = (area.x, area.y);
-                c.static_align = Some(crate::tree::StaticAlign { size: (area.w, area.h), factor });
+                c.static_align = Some(crate::tree::StaticAlign { size: (area.w, area.h), factor, safe: (false, false) });
             }
             // Deeper absolutely positioned descendants whose containing block
             // is this grid are placed by their grid lines too (§9.1).
