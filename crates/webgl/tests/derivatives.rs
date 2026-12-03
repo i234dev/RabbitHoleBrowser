@@ -78,3 +78,22 @@ fn uniform_blocks_read_std140_buffer_data() {
     c.draw_arrays(TRIANGLE_STRIP, 0, 4).unwrap();
     assert_eq!(c.read_pixels(1, 1, 1, 1).unwrap(), [128, 64, 0, 255]);
 }
+
+/// Large draws shade bands of rows on several threads; derivatives on the
+/// first row of each band still see the row below it.
+#[test]
+fn derivatives_are_continuous_across_parallel_bands() {
+    let fs = "#version 300 es\nprecision highp float;in vec2 uv;out vec4 o;void main(){o=vec4(dFdx(uv.x)*256.0,dFdy(uv.y)*256.0,0.0,1.0);}";
+    let size = 1024;
+    let (mut c, _) = setup(size, 300, fs);
+    c.draw_arrays(TRIANGLE_STRIP, 0, 4).unwrap();
+    let pixels = c.read_pixels(0, 0, size, 200).unwrap();
+    // uv changes by 1/1024 per pixel in both directions: 0.25 after scaling.
+    // Skip each triangle's first row and column, and the shared diagonal.
+    for y in 1..200usize {
+        for x in 2..(size as usize - y - 2) {
+            let at = (y * size as usize + x) * 4;
+            assert_eq!(&pixels[at..at + 4], &[64, 64, 0, 255], "pixel ({x}, {y})");
+        }
+    }
+}

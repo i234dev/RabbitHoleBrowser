@@ -19,6 +19,7 @@ pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_PIXELS: usize = 4_194_304;
 pub const MAX_VERTEX_ATTRIBS: u32 = 16;
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SHADER_SOURCE: usize = 4 * 1024 * 1024;
 /// Index and vertex counts a single draw may process (memory stays bounded by the work guard).
 const MAX_DRAW_VERTICES: u32 = 4_194_304;
 
@@ -415,9 +416,18 @@ impl Context {
         if !self.stencil_test || self.stencil.is_empty() || at >= self.stencil.len() {
             return true;
         }
+        let (pass, new) = self.stencil_step(self.stencil[at], front, depth);
+        if let Some(new) = new {
+            self.stencil[at] = new;
+        }
+        pass
+    }
+    /// Stencil test of one fragment over the stored value `cur`: whether it
+    /// passed, and the value to store when the operation writes one.
+    pub(crate) fn stencil_step(&self, cur: u8, front: bool, depth: Option<bool>) -> (bool, Option<u8>) {
         let f = self.stencil_ops[if front { 0 } else { 1 }];
         let (func, r, mask, writemask) = (f[0], (f[1] as i32).clamp(0, 255) as u32, f[2], f[6]);
-        let cur = self.stencil[at] as u32;
+        let cur = cur as u32;
         let (a, b) = (r & mask, cur & mask);
         let pass = match func {
             gl::NEVER => false,
@@ -433,7 +443,7 @@ impl Context {
             (false, _) => f[3],
             (true, Some(false)) => f[4],
             (true, Some(true)) => f[5],
-            (true, None) => return true,
+            (true, None) => return (true, None),
         };
         let new = match op {
             gl::ZERO => 0,
@@ -445,8 +455,7 @@ impl Context {
             gl::DECR_WRAP => cur.wrapping_sub(1) & 255,
             _ => cur,
         };
-        self.stencil[at] = ((cur & !writemask) | (new & writemask)) as u8;
-        pass
+        (pass, Some(((cur & !writemask) | (new & writemask)) as u8))
     }
     pub fn enable_cull_face(&mut self, on: bool) {
         self.cull = on;
@@ -700,7 +709,9 @@ impl Context {
         Ok(id)
     }
     pub fn shader_source(&mut self, id: u32, source: &str) -> Result<()> {
-        if source.len() > 65536 {
+        // Real engines (three.js physical materials) send fragment shaders
+        // well above 64 KiB, mostly in disabled `#ifdef` branches.
+        if source.len() > MAX_SHADER_SOURCE {
             return Err(Error::OutOfMemory);
         }
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
