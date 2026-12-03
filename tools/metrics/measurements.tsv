@@ -5,8 +5,8 @@
 # unrecorded date rather than attributing them to an older run.
 test262	JavaScript / test262	46060/46064	2026-11-30 (Europe/Madrid)	Candidate 5ab2d9b4, corpus 2e58f87, 8 workers, profile ci, WSL2 x86-64, interpreter and forced JIT, 1,200 / 1,200 eligible Intl cases	docs/benchmarks/compatibility-2026-11-29-v0.2.57.md	computed
 css	CSS / WPT pixel tests	17066/19627	2026-11-30 (Europe/Madrid)	Candidate 5ab2d9b4, WPT 831baf28, 8 workers on WSL2 x86-64, profile ci, mouse-actions=auto, any matching reference	docs/benchmarks/compatibility-2026-11-29-v0.2.57.md	computed
-dom	DOM / WPT dom/*	64583/65775	2026-11-30 (Europe/Madrid)	Candidate 5ab2d9b4, DOM directory only, WPT 831baf28, profile ci, 8 workers and loopback HTTP	docs/benchmarks/compatibility-2026-11-29-v0.2.57.md	computed
-wpt	Web platform / WPT	1948419/2119767	2026-11-29 (Europe/Madrid)	0.2.56 snapshot 51dc6a1c, WPT 831baf28, profile ci, native browser manifest; excludes wptserve variants	docs/benchmarks/wpt-2026-11-29-v0.2.56.md	computed
+dom	DOM / WPT dom/*	64786/65783	2026-12-02 (Europe/Madrid)	0.2.59 tag 50b6e45b, full WPT run, WPT 831baf28, profile ci, 8 workers and loopback HTTP	docs/benchmarks/wpt-2026-12-02-v0.2.59.md	computed
+wpt	Web platform / WPT	2009341/2163541	2026-12-02 (Europe/Madrid)	0.2.59 tag 50b6e45b, WPT 831baf28, profile ci, native browser manifest (38,242 pages); excludes wptserve variants	docs/benchmarks/wpt-2026-12-02-v0.2.59.md	computed
 html	HTML / html5lib	1,945 / 1,945	2026-11-30 (Europe/Madrid)	Candidate 5ab2d9b4, WPT 831baf28, profile ci, 1,939 parser cases and 6 with script execution	docs/benchmarks/compatibility-2026-11-29-v0.2.57.md	recorded
 wasm	WebAssembly spec	66,757 / 66,757 (100%)	2026-11-30 (Europe/Madrid)	Candidate 5ab2d9b4, wasm-testsuite 92a3d806, profile ci, spec_full on WSL2 x86-64	docs/benchmarks/compatibility-2026-11-29-v0.2.57.md	recorded
 url	WHATWG URL	899 / 899; 278 / 278 setters	2026-11-29 (Europe/Madrid)	Candidate 51dc6a1c, WPT 831baf28, parser and setter integration tests, profile ci, WSL2 x86-64	docs/benchmarks/conformance-2026-11-29-v0.2.56.md	recorded
