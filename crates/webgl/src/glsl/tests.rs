@@ -95,3 +95,14 @@ fn integer_literal_and_constant_folding() {
 fn literal_constructors_need_no_default_float_precision() {
     assert_eq!(run_frag("void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }"), [0.0, 1.0, 0.0, 1.0]);
 }
+
+#[test]
+fn uniform_packing_fills_columns_and_rejects_overflow() {
+    use crate::program::pack_uniforms_for_tests as pack;
+    assert!(pack(vec![(1, 1); 16], 4));
+    assert!(!pack(vec![(1, 1); 17], 4));
+    assert!(pack(vec![(1, 4)], 4) && !pack(vec![(1, 5)], 4));
+    assert!(pack(vec![(3, 1); 4], 4) && !pack(vec![(3, 1); 5], 4));
+    assert!(pack(vec![(2, 1); 8], 4) && !pack(vec![(2, 1); 9], 4));
+    assert!(pack(vec![(3, 4), (1, 4)], 4));
+}
