@@ -46,6 +46,8 @@
       ['uniformMatrix3fv',transform,true,new Float32Array(9),gl.INVALID_VALUE],
       ['uniformMatrix3fv',transform,false,new Float32Array(18),gl.INVALID_OPERATION]
     ]) {
+      // WebGL 2 accepts transposed matrices; only WebGL 1 rejects them.
+      if(transpose&&version===2)continue;
       gl[name](location,transpose,data);check(gl.getError()===error,'Matrix error code');
       check(Array.from(gl.getUniform(p,shape)).join(',')===shapeValue.join(',')&&Array.from(gl.getUniform(p,transform)).join(',')===beforeTransform,'Atomic matrix update');
       draw();check(pixel(1)==='96,159,0,255'&&pixel(6)==='0,0,255,255','Error changed geometry');
@@ -54,7 +56,7 @@
     for(const name of ['uniformMatrix2fv','uniformMatrix3fv']) {
       gl[name](null,true,[]);check(gl.getError()===gl.NO_ERROR);
       let threw=false;try{gl[name](null,false,[Symbol()]);}catch(e){threw=e instanceof TypeError;}check(threw&&gl.getError()===gl.NO_ERROR,'Null skipped conversion');
-      if(version===2){gl[name](name==='uniformMatrix2fv'?shape:transform,false,new Float32Array(16),0);check(gl.getError()===gl.INVALID_OPERATION,'Unsupported offset overload accepted');}
+      if(version===2){gl[name](name==='uniformMatrix2fv'?shape:transform,false,new Float32Array(16),17);check(gl.getError()===gl.INVALID_VALUE,'Out-of-range source offset accepted');}
     }
     // Matrix3 changes actual coverage; Matrix2 changes actual color.
     gl.uniformMatrix3fv(transform,false,new Float32Array([1,0,0,0,1,0,0.5,0,1]));

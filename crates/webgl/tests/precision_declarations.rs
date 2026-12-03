@@ -29,7 +29,7 @@ fn versioned_default_sampler_precisions_do_not_instantiate_unsupported_uniforms(
             assert!(!context.shader_compile_status(shader).unwrap(), "invalid precision type {ty}");
         }
         let shader = compile(&mut context, FRAGMENT_SHADER, &fragment(version, "precision highp samplerCube;uniform samplerCube cube;"));
-        assert!(!context.shader_compile_status(shader).unwrap(), "unsupported cube uniforms must still fail");
+        assert!(context.shader_compile_status(shader).unwrap(), "{}", context.shader_info_log(shader).unwrap());
     }
 }
 

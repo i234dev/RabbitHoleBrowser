@@ -122,7 +122,8 @@ fn late_instance_ranges_and_overflow_are_checked_before_any_pixel_changes() {
 }
 #[test]
 fn instance_work_budget_rejects_the_entire_batch_atomically() {
-    let mut c = setup(128, 128);
+    // 1024 full-screen instances at 1024×1024 exceed the per-draw work guard.
+    let mut c = setup(1024, 1024);
     attr(&mut c, 0, 2, &[-1., -1., 3., -1., -1., 3.], 0);
     attr(&mut c, 1, 2, &[0., 0.], u32::MAX);
     attr(&mut c, 2, 4, &[1., 0., 0., 1.], u32::MAX);
@@ -157,8 +158,7 @@ fn instancing_is_webgl2_only_and_integer_instance_builtin_is_rejected() {
     )
     .unwrap();
     c.compile_shader(s).unwrap();
-    assert!(!c.shader_compile_status(s).unwrap());
-    assert!(!c.shader_info_log(s).unwrap().is_empty());
+    assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
 }
 
 #[test]

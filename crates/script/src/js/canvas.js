@@ -951,6 +951,19 @@
   // Pixels of a CanvasImageSource: { width, height, data }.
   // (`forDrawing`: drawImage and createPattern draw a same-origin image
   // as stored under `image-orientation: none`.)
+  // Box-filters a raster (an SVG image drawn at device resolution) to its natural size,
+  // which is the size texture uploads see.
+  function resampled(p, w, h) {
+    const src = new Uint8Array(p.data), out = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const x0 = Math.floor(x * p.width / w), x1 = Math.max(x0 + 1, Math.floor((x + 1) * p.width / w));
+      const y0 = Math.floor(y * p.height / h), y1 = Math.max(y0 + 1, Math.floor((y + 1) * p.height / h));
+      const sum = [0, 0, 0, 0]; let n = 0;
+      for (let sy = y0; sy < y1; sy++) for (let sx = x0; sx < x1; sx++) { const i = (sy * p.width + sx) * 4; for (let k = 0; k < 4; k++) sum[k] += src[i + k]; n++; }
+      for (let k = 0; k < 4; k++) out[(y * w + x) * 4 + k] = Math.round(sum[k] / n);
+    }
+    return { width: w, height: h, data: out };
+  }
   function sourcePixels(image, forDrawing) {
     if (isA(image, HTMLCanvasElement)) { const s = surfaceOf(image); if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
     if (image instanceof OffscreenCanvas) { const s = image[S].surface; if (s.lost) throw domError('The WebGL drawing buffer is lost.', 'InvalidStateError'); return s.width && s.height ? { width: s.width, height: s.height, data: pixelsOf(s) } : null; }
@@ -959,9 +972,16 @@
     if (isA(image, HTMLImageElement) || isA(image, g.SVGImageElement)) {
       const p = N.imagePixels(image, !!forDrawing && isA(image, HTMLImageElement) && sourceOriginClean(image));
       if (!p) { if (image.complete && image.naturalWidth === 0 && image.getAttribute('src')) throw domError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError'); return null; }
+      const nw = image.naturalWidth | 0, nh = image.naturalHeight | 0;
+      if (!forDrawing && nw > 0 && nh > 0 && (p.width !== nw || p.height !== nh)) return resampled(p, nw, nh);
       return { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data) };
     }
-    if (isA(image, HTMLVideoElement)) return null;
+    if (isA(image, HTMLVideoElement)) {
+      // The current frame, once one is available (HAVE_CURRENT_DATA).
+      if (image.readyState < 2) return null;
+      const p = N.imagePixels(image, false);
+      return p && p.width && p.height ? { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data) } : null;
+    }
     throw new TypeError("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
   }
 
@@ -1208,6 +1228,23 @@
       else if (rw !== undefined) { ow = rw; oh = Math.ceil(sh * rw / sw); }
       else if (rh !== undefined) { oh = rh; ow = Math.ceil(sw * rh / sh); }
       if (ow * oh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
+      if (ow === sw && oh === sh) {
+        // Unscaled: copy the pixels exactly, so colors of transparent pixels survive.
+        const data = new Uint8ClampedArray(ow * oh * 4), src = px.data;
+        for (let y = 0; y < oh; y++) {
+          const iy = sy + (orientation === 'flipY' ? oh - 1 - y : y); if (iy < 0 || iy >= px.height) continue;
+          for (let x = 0; x < ow; x++) {
+            const ix = sx + x; if (ix < 0 || ix >= px.width) continue;
+            const from = (iy * px.width + ix) * 4, to = (y * ow + x) * 4;
+            data[to] = src[from]; data[to + 1] = src[from + 1]; data[to + 2] = src[from + 2]; data[to + 3] = src[from + 3];
+          }
+        }
+        const bm = makeBitmap(ow, oh, data);
+        bm[S].originClean = clean;
+        bm[S].colorSpace = space;
+        bm[S].premultiplyAlpha = premultiply;
+        return bm;
+      }
       const id = N.canvasNew(ow, oh);
       try {
         // Pixels outside the source are transparent black.
@@ -1222,6 +1259,7 @@
         const bm = makeBitmap(ow, oh, data);
         bm[S].originClean = clean;
         bm[S].colorSpace = space;
+        bm[S].premultiplyAlpha = premultiply;
         return bm;
       } finally { N.canvasFree(id); }
     };

@@ -158,7 +158,7 @@ fn versioned_interfaces_and_legacy_builtin_names_are_checked() {
 #[test]
 fn mrt_and_unsupported_layouts_fail_explicitly() {
     let mut c = Context::new_with_glsl_version(1, 1, 300).unwrap();
-    for src in ["#version 300 es\nprecision mediump float;out vec4 a;out vec4 b;void main(){a=vec4(1.0);b=vec4(0.0);}","#version 300 es\nprecision mediump float;layout(location=1) out vec4 a;void main(){a=vec4(1.0);}","#version 300 es\nprecision mediump float;out vec3 a;void main(){a=vec3(1.0);}","#version 300 es\nprecision mediump float;void main(){vec4 a=vec4(1.0);}","#version 300 es\nprecision mediump float;layout(location=0) in vec4 v;out vec4 a;void main(){a=v;}"]{rejects(&mut c,FRAGMENT_SHADER,src);}
+    for src in ["#version 300 es\nprecision mediump float;out vec4 a;out vec4 b;void main(){a=vec4(1.0);b=vec4(0.0);}","#version 300 es\nprecision mediump float;layout(location=4) out vec4 a;void main(){a=vec4(1.0);}","#version 300 es\nprecision mediump float;layout(location=0) in vec4 v;out vec4 a;void main(){a=v;}"]{rejects(&mut c,FRAGMENT_SHADER,src);}
     for src in ["#version 300 es\nlayout(location=16) in vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}","#version 300 es\nlayout(location=0.0) in vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}","#version 300 es\nlayout(location=0) out vec2 v;void main(){gl_Position=vec4(1.0);v=vec2(0.0);}"]{rejects(&mut c,VERTEX_SHADER,src);}
 }
 #[test]

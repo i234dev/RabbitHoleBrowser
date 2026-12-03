@@ -187,10 +187,12 @@ fn linear_mixed_filters_and_mipmaps_fail_before_touching_pixels() {
         c.clear_color([0., 0., 1., 1.]);
         c.clear(COLOR_BUFFER_BIT).unwrap();
         c.tex_parameter_i(TEXTURE_2D, name, NEAREST as i32).unwrap();
-        assert_eq!(c.draw_arrays(TRIANGLES, 0, 3), Err(Error::InvalidOperation));
-        assert_eq!(pixel(&c, 0, 0), [0, 0, 255, 255]);
+        // Mixed minification and magnification filters are valid.
+        assert_eq!(c.draw_arrays(TRIANGLES, 0, 3), Ok(()));
         c.tex_parameter_i(TEXTURE_2D, name, LINEAR as i32).unwrap();
         for value in [0, -1, NEAREST_MIPMAP_LINEAR as i32] {
+            // Mipmapped filters are valid for minification only.
+            if value == NEAREST_MIPMAP_LINEAR as i32 && name == TEXTURE_MIN_FILTER { continue; }
             assert_eq!(
                 c.tex_parameter_i(TEXTURE_2D, name, value),
                 Err(Error::InvalidEnum)

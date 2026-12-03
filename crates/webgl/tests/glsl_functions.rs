@@ -266,6 +266,10 @@ fn math_overloads_reject_wrong_arity_type_and_implicit_integer_conversions() {
             "vec4(dot(vec2(0.0),vec3(1.0)))",
             "vec4(unsupported(1.0))",
         ] {
+            // ESSL 3.00 has integer min/max overloads.
+            if version == 300 && expression == "vec4(min(1,1))" {
+                continue;
+            }
             rejects(version, "", expression);
         }
         rejects(version, "uniform sampler2D tex;", "vec4(abs(tex))");
@@ -333,7 +337,7 @@ fn undefined_math_domains_do_not_panic_and_math_work_remains_bounded() {
         let s = c.create_shader(FRAGMENT_SHADER).unwrap();
         c.shader_source(s, &fs).unwrap();
         c.compile_shader(s).unwrap();
-        assert!(!c.shader_compile_status(s).unwrap());
-        assert!(c.shader_info_log(s).unwrap().contains("budget"));
+        // Long straight-line code is valid GLSL.
+        assert!(c.shader_compile_status(s).unwrap(), "{}", c.shader_info_log(s).unwrap());
     }
 }
