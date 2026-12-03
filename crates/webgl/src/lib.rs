@@ -1356,8 +1356,11 @@ impl Context {
         offset: usize,
     ) -> Result<()> {
         let bytes = scalar_size(kind)?;
-        if self.max_glsl_version < 300 && matches!(kind, gl::INT | gl::UNSIGNED_INT | gl::HALF_FLOAT) {
+        if self.max_glsl_version < 300 && (matches!(kind, gl::INT | gl::UNSIGNED_INT | gl::HALF_FLOAT) || packed_kind(kind)) {
             return Err(Error::InvalidEnum);
+        }
+        if packed_kind(kind) && size != 4 {
+            return Err(Error::InvalidOperation);
         }
         if index >= MAX_VERTEX_ATTRIBS || !(1..=4).contains(&size) || stride > 255 {
             return Err(Error::InvalidValue);
@@ -1564,6 +1567,34 @@ impl Context {
                 }
             }
         }
+        // WebGL 2 §5.22: each active input's base type must match its array or current value.
+        if self.max_glsl_version >= 300 {
+            if let Some(e) = self.programs.get(&self.current_program).and_then(|p| p.executable.as_ref()) {
+                for input in &e.attributes {
+                    let Some(kind) = input.ty.element().scalar_kind() else { continue };
+                    let want = match kind {
+                        glsl::types::Scalar::Int => 1,
+                        glsl::types::Scalar::Uint => 2,
+                        _ => 0,
+                    };
+                    for slot in input.location..(input.location + program::attribute_slots(&input.ty)).min(MAX_VERTEX_ATTRIBS) {
+                        let a = &self.attributes[slot as usize];
+                        let have = if a.enabled {
+                            if !a.integer { 0 } else if matches!(a.kind, gl::BYTE | gl::SHORT | gl::INT) { 1 } else { 2 }
+                        } else {
+                            match self.attribute_int_constants[slot as usize] {
+                                None => 0,
+                                Some((_, true)) => 1,
+                                Some((_, false)) => 2,
+                            }
+                        };
+                        if have != want {
+                            return Err(Error::InvalidOperation);
+                        }
+                    }
+                }
+            }
+        }
         for (index, a) in self.attributes.iter().enumerate() {
             if a.enabled {
                 let b = self.buffers.get(&a.buffer).ok_or(Error::InvalidOperation)?;
@@ -1573,16 +1604,12 @@ impl Context {
                     } else {
                         (instances - 1) / a.divisor
                     };
-                    let unit = scalar_size(a.kind)?;
-                    let stride = if a.stride == 0 {
-                        a.size as usize * unit
-                    } else {
-                        a.stride as usize
-                    };
+                    let bytes = attribute_bytes(a.kind, a.size)?;
+                    let stride = if a.stride == 0 { bytes } else { a.stride as usize };
                     let end = (max as usize)
                         .checked_mul(stride)
                         .and_then(|v| v.checked_add(a.offset))
-                        .and_then(|v| v.checked_add(a.size as usize * unit))
+                        .and_then(|v| v.checked_add(bytes))
                         .ok_or(Error::InvalidOperation)?;
                     if end > b.bytes.len() {
                         return Err(Error::InvalidOperation);
@@ -1655,7 +1682,7 @@ impl Context {
             v = [0., 0., 0., 1.];
             let unit = scalar_size(a.kind).unwrap();
             let stride = if a.stride == 0 {
-                a.size as usize * unit
+                attribute_bytes(a.kind, a.size).unwrap()
             } else {
                 a.stride as usize
             };
@@ -1666,6 +1693,10 @@ impl Context {
             };
             let offset = a.offset + element as usize * stride;
             let b = &self.buffers[&a.buffer].bytes;
+            if packed_kind(a.kind) {
+                let word = u32::from_le_bytes(b[offset..offset + 4].try_into().unwrap());
+                return unpack_2_10_10_10(word, a.kind == PACKED_INT, a.normalized);
+            }
             for i in 0..a.size as usize {
                 let p = offset + i * unit;
                 v[i] = match a.kind {
@@ -1717,9 +1748,34 @@ impl Context {
         v
     }
 }
+/// INT_2_10_10_10_REV and UNSIGNED_INT_2_10_10_10_REV (WebGL 2): four components in one 32-bit word.
+const PACKED_INT: u32 = 0x8D9F;
+fn packed_kind(kind: u32) -> bool {
+    matches!(kind, PACKED_INT | gl::UNSIGNED_INT_2_10_10_10_REV)
+}
+/// Bytes of one vertex's value of an attribute.
+fn attribute_bytes(kind: u32, size: u32) -> Result<usize> {
+    Ok(if packed_kind(kind) { 4 } else { size as usize * scalar_size(kind)? })
+}
+/// Decodes a 2_10_10_10 word into x, y, z, w (ES 3.0 §2.9 and §2.1.6).
+fn unpack_2_10_10_10(word: u32, signed: bool, normalized: bool) -> [f32; 4] {
+    std::array::from_fn(|i| {
+        let bits = if i == 3 { 2 } else { 10 };
+        let raw = (word >> (10 * i)) & ((1 << bits) - 1);
+        if signed {
+            let v = ((raw << (32 - bits)) as i32) >> (32 - bits);
+            if normalized { (v as f32 / ((1 << (bits - 1)) - 1) as f32).max(-1.) } else { v as f32 }
+        } else if normalized {
+            raw as f32 / ((1 << bits) - 1) as f32
+        } else {
+            raw as f32
+        }
+    })
+}
 fn scalar_size(kind: u32) -> Result<usize> {
     match kind {
         gl::FLOAT => Ok(4),
+        PACKED_INT | gl::UNSIGNED_INT_2_10_10_10_REV => Ok(4),
         gl::BYTE | gl::UNSIGNED_BYTE => Ok(1),
         gl::SHORT | gl::UNSIGNED_SHORT | gl::HALF_FLOAT => Ok(2),
         gl::INT | gl::UNSIGNED_INT => Ok(4),
@@ -1731,5 +1787,18 @@ fn validate_mode(mode: u32) -> Result<()> {
         Ok(())
     } else {
         Err(Error::InvalidEnum)
+    }
+}
+
+#[cfg(test)]
+mod packed_attribute_tests {
+    use super::unpack_2_10_10_10;
+    #[test]
+    fn packed_words_decode_signed_unsigned_and_normalized() {
+        let word = 1023 | (512 << 10) | (1 << 20) | (3 << 30);
+        assert_eq!(unpack_2_10_10_10(word, false, false), [1023., 512., 1., 3.]);
+        assert_eq!(unpack_2_10_10_10(word, true, false), [-1., -512., 1., -1.]);
+        assert_eq!(unpack_2_10_10_10(word, true, true), [-1. / 511., -1., 1. / 511., -1.]);
+        assert_eq!(unpack_2_10_10_10(1023, false, true)[0], 1.);
     }
 }

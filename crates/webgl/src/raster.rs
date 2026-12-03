@@ -1,6 +1,7 @@
 //! Homogeneous clipping, perspective interpolation and triangle rasterization.
 use super::*;
-const MAX_WORK: usize = 32 * 1024 * 1024;
+/// Guard against runaway draws; large scenes are slow in software but must still draw.
+const MAX_WORK: usize = 2 * 1024 * 1024 * 1024;
 const MAX_INSTANCES: u32 = 1024;
 const MAX_INSTANCE_VERTICES: usize = 262_144;
 const MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
@@ -385,6 +386,10 @@ impl Context {
             inclusive(&v[2], &v[0]),
             inclusive(&v[0], &v[1]),
         ];
+        // A fragment shader that reads no per-fragment input produces the same result
+        // for every fragment: run it once per triangle.
+        let uniform_shader = e.varyings.is_empty() && e.frag_coord.is_none() && e.front_facing.is_none() && e.frag_depth.is_none() && e.point_coord.is_none();
+        let mut uniform_outcome: Option<bool> = None;
         for y in t.bounds[1]..t.bounds[3] {
             for x in t.bounds[0]..t.bounds[2] {
                 let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -449,7 +454,17 @@ impl Context {
                 if let Some(a) = e.frag_depth {
                     fmem[a as usize] = depth.to_bits();
                 }
-                if e.fragment.run(fmem, &TexAccess(self, Some(&derivs))) != glsl::Outcome::Done {
+                let done = match uniform_outcome {
+                    Some(done) => done,
+                    None => {
+                        let done = e.fragment.run(fmem, &TexAccess(self, Some(&derivs))) == glsl::Outcome::Done;
+                        if uniform_shader {
+                            uniform_outcome = Some(done);
+                        }
+                        done
+                    }
+                };
+                if !done {
                     continue;
                 }
                 if let Some(a) = e.frag_depth {
