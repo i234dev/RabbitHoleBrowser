@@ -157,8 +157,22 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
     let module = front::parse(&toks, version, vertex, limits, ext, &fold)?;
     if version >= 300 && !vertex {
         let outs: Vec<_> = module.interface.iter().filter(|v| module.vars[**v].storage == Storage::FragOut).collect();
-        if outs.iter().any(|v| module.vars[**v].location.unwrap_or(0) > 0 || module.vars[**v].ty.is_array()) {
-            return Err("ERROR: 0:1: fragment outputs other than location 0 (multiple render targets) are not supported".into());
+        for v in &outs {
+            let var = &module.vars[**v];
+            let last = var.location.unwrap_or(0) + var.ty.array.unwrap_or(1) - 1;
+            if last >= limits.draw_buffers {
+                return Err(format!("ERROR: 0:1: fragment output '{}' location exceeds MAX_DRAW_BUFFERS", var.name));
+            }
+        }
+        let mut used_locations = Vec::new();
+        for v in &outs {
+            let var = &module.vars[**v];
+            for l in var.location.unwrap_or(0)..var.location.unwrap_or(0) + var.ty.array.unwrap_or(1) {
+                if used_locations.contains(&l) {
+                    return Err(format!("ERROR: 0:1: fragment output location {l} is used twice"));
+                }
+                used_locations.push(l);
+            }
         }
         if outs.len() > 1 && outs.iter().any(|v| module.vars[**v].location.is_none()) {
             return Err("ERROR: 0:1: multiple fragment outputs require explicit locations".into());

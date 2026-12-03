@@ -91,3 +91,33 @@ fn transform_feedback_captures_vertex_outputs() {
     assert_eq!(values, [0.0, 2.0, 4.0]);
     assert_eq!(c.feedback_primitives(), 3);
 }
+
+#[test]
+fn multiple_render_targets_and_cube_faces_receive_their_outputs() {
+    let mut c = Context::new_webgl2(2, 2).unwrap();
+    let vs = "#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}";
+    let fs = "#version 300 es\nprecision mediump float;layout(location=0) out vec4 a;layout(location=1) out vec4 b;void main(){a=vec4(1.0,0.0,0.0,1.0);b=vec4(0.0,0.0,1.0,1.0);}";
+    let p = program(&mut c, vs, fs);
+    positions(&mut c, p, &[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+    let tex = |c: &mut Context, target: u32| {
+        let t = c.create_texture();
+        c.bind_texture(target, t).unwrap();
+        t
+    };
+    let t0 = tex(&mut c, TEXTURE_2D);
+    c.tex_image_2d(TEXTURE_2D, 0, RGBA, 2, 2, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+    let cube = tex(&mut c, 0x8513);
+    for f in 0..6 {
+        c.tex_image_2d(0x8515 + f, 0, RGBA, 2, 2, 0, RGBA, UNSIGNED_BYTE, None).unwrap();
+    }
+    let fb = c.create_framebuffer();
+    c.bind_framebuffer(FRAMEBUFFER, fb).unwrap();
+    c.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, t0, 0).unwrap();
+    c.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0 + 1, 0x8517, cube, 0).unwrap();
+    c.draw_buffers(&[COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1]).unwrap();
+    assert_eq!(c.check_framebuffer_status(FRAMEBUFFER).unwrap(), 0x8CD5);
+    c.draw_arrays(TRIANGLES, 0, 3).unwrap();
+    assert_eq!(c.read_pixels(0, 0, 1, 1).unwrap(), [255, 0, 0, 255]);
+    c.read_buffer_select(COLOR_ATTACHMENT0 + 1).unwrap();
+    assert_eq!(c.read_pixels(1, 1, 1, 1).unwrap(), [0, 0, 255, 255]);
+}

@@ -242,3 +242,5 @@ pub const DECR: u32 = 0x1E03;
 pub const INVERT: u32 = 0x150A;
 pub const INCR_WRAP: u32 = 0x8507;
 pub const DECR_WRAP: u32 = 0x8508;
+pub const STENCIL_INDEX8: u32 = 0x8D48;
+pub const UNSIGNED_NORMALIZED: u32 = 0x8C17;

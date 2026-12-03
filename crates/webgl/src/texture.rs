@@ -139,6 +139,9 @@ impl Texture {
         }
         self.pixels = l.texels.iter().flat_map(|t| t.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
     }
+    pub(super) fn refresh_surface_public(&mut self) {
+        self.refresh_surface();
+    }
     /// Copies rendered bytes back into level 0 texels.
     pub(super) fn pull_surface(&mut self) {
         let pixels = std::mem::take(&mut self.pixels);
@@ -574,17 +577,16 @@ impl Context {
         Ok(())
     }
 
-    /// Reads one RGBA8 pixel of the read framebuffer in GL coordinates (zero outside).
-    fn read_framebuffer_pixel(&self, x: i64, y: i64) -> [u8; 4] {
-        let Ok((w, h, bytes, texture)) = self.read_buffer() else { return [0; 4] };
-        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-            return [0; 4];
+    /// The read framebuffer's color image in GL orientation, and a reader that returns zero outside it.
+    fn read_framebuffer_image(&self) -> Result<(u32, u32, Vec<u8>)> {
+        let (w, h, bytes, bottom_up) = self.read_buffer()?;
+        let mut out = vec![0u8; w as usize * h as usize * 4];
+        for y in 0..h as usize {
+            let src = if bottom_up { y } else { h as usize - 1 - y } * w as usize * 4;
+            out[y * w as usize * 4..(y + 1) * w as usize * 4].copy_from_slice(&bytes[src..src + w as usize * 4]);
         }
-        let row = if texture { y } else { h as i64 - 1 - y };
-        let i = ((row * w as i64 + x) * 4) as usize;
-        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+        Ok((w, h, out))
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_image_2d(&mut self, target: u32, level: i32, internal: u32, x: i32, y: i32, w: i32, h: i32, border: i32) -> Result<()> {
         self.read_buffer()?;
@@ -604,10 +606,16 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let (w, h) = (w as u32, h as u32);
+        let (fw, fh, img) = self.read_framebuffer_image()?;
+        let pixel = |px: i64, py: i64| -> [u8; 4] {
+            if px < 0 || py < 0 || px >= fw as i64 || py >= fh as i64 { return [0; 4]; }
+            let i = ((py * fw as i64 + px) * 4) as usize;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
         let mut texels = filled(w as usize * h as usize, [0u32; 4])?;
         for j in 0..h {
             for i in 0..w {
-                let p = self.read_framebuffer_pixel(x as i64 + i as i64, y as i64 + j as i64);
+                let p = pixel(x as i64 + i as i64, y as i64 + j as i64);
                 texels[(j * w + i) as usize] = format::from_rgba(format::rgba8_to_float(&p), &fmt);
             }
         }
@@ -622,10 +630,16 @@ impl Context {
             return Err(Error::InvalidOperation);
         }
         let (w, h) = (w as u32, h as u32);
+        let (fw, fh, img) = self.read_framebuffer_image()?;
+        let pixel = |px: i64, py: i64| -> [u8; 4] {
+            if px < 0 || py < 0 || px >= fw as i64 || py >= fh as i64 { return [0; 4]; }
+            let i = ((py * fw as i64 + px) * 4) as usize;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
         let mut texels = Vec::with_capacity(w as usize * h as usize);
         for j in 0..h {
             for i in 0..w {
-                let p = self.read_framebuffer_pixel(x as i64 + i as i64, y as i64 + j as i64);
+                let p = pixel(x as i64 + i as i64, y as i64 + j as i64);
                 texels.push(format::from_rgba(format::rgba8_to_float(&p), &l.fmt));
             }
         }
@@ -831,7 +845,7 @@ impl Context {
         for (unit, ty) in e.samplers() {
             let slot = sampler_slot(&ty);
             let id = self.unit_texture(unit as usize, slot);
-            if id != 0 && self.draw_color_texture() == Some(id) {
+            if id != 0 && self.draw_textures().contains(&id) {
                 return Err(Error::InvalidOperation);
             }
         }

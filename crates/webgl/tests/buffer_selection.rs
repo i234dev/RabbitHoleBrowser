@@ -80,13 +80,14 @@ fn none_suppresses_color_clears_and_draws_while_depth_still_changes() {
 fn selection_errors_are_atomic_and_webgl1_does_not_accept_the_commands() {
     let mut c = Context::new_webgl2(1, 1).unwrap();
     for (buffers, error) in [(&[][..], Error::InvalidOperation), (&[COLOR_ATTACHMENT0][..], Error::InvalidOperation),
-        (&[BACK,BACK][..], Error::InvalidValue), (&[123][..], Error::InvalidEnum)] {
+        (&[BACK,BACK][..], Error::InvalidOperation), (&[123][..], Error::InvalidEnum)] {
         assert_eq!(c.draw_buffers(buffers), Err(error)); assert_eq!(c.draw_buffer_selection().unwrap(), BACK);
     }
     assert_eq!(c.read_buffer_select(COLOR_ATTACHMENT0), Err(Error::InvalidOperation));
     assert_eq!(c.read_buffer_select(123), Err(Error::InvalidEnum)); assert_eq!(c.read_buffer_selection().unwrap(), BACK);
     fbo(&mut c, false);
-    for selection in [BACK, COLOR_ATTACHMENT0 + 1] {
+    // COLOR_ATTACHMENT1–3 are valid selections now that there are four color attachments.
+    for selection in [BACK] {
         assert_eq!(c.read_buffer_select(selection), Err(Error::InvalidOperation));
         assert_eq!(c.draw_buffers(&[selection]), Err(Error::InvalidOperation));
     }

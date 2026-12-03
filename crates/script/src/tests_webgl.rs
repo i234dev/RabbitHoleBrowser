@@ -1212,7 +1212,7 @@ gl.readBuffer(gl.COLOR_ATTACHMENT0);gl.blitFramebuffer(0,0,1,1,0,0,1,1,gl.COLOR_
 gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,f);gl.drawBuffers([]);gl.clearColor(0,1,0,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,f);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);console.log(Array.from(p).join(','),gl.getParameter(gl.DRAW_BUFFER0)===gl.NONE);
 gl.drawBuffers([gl.COLOR_ATTACHMENT0]);gl.clear(gl.COLOR_BUFFER_BIT);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);console.log(Array.from(p).join(','),gl.getError());
 "#);
-    assert_eq!(out, ["true true 1 1", "0,0,255,255", "true 7,7,7,7", "true true", "0", "true", "255,0,0,255 0", "255,0,0,255 true", "0,255,0,255 0"]);
+    assert_eq!(out, ["true true 4 4", "0,0,255,255", "true 7,7,7,7", "true true", "0", "true", "255,0,0,255 0", "255,0,0,255 true", "0,255,0,255 0"]);
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
 
@@ -1223,7 +1223,7 @@ fn webgl2_buffer_selection_validates_sequences_and_allows_conversion_reentry() {
 const gl=document.getElementById('a').getContext('webgl2'),old=document.getElementById('b').getContext('webgl');
 console.log(typeof old.readBuffer,typeof old.drawBuffers);
 let thrown=0;for(const value of [null,{},'none']){try{gl.drawBuffers(value);}catch(e){thrown+=e instanceof TypeError;}}console.log(thrown);
-gl.drawBuffers([]);console.log(gl.getError()===gl.INVALID_OPERATION);gl.drawBuffers([gl.BACK,gl.BACK]);console.log(gl.getError()===gl.INVALID_VALUE);
+gl.drawBuffers([]);console.log(gl.getError()===gl.INVALID_OPERATION);gl.drawBuffers([gl.BACK,gl.BACK]);console.log(gl.getError()===gl.INVALID_OPERATION);
 gl.drawBuffers([123]);console.log(gl.getError()===gl.INVALID_ENUM,gl.getParameter(gl.DRAW_BUFFER0)===gl.BACK);
 const a=gl.createFramebuffer(),b=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,a);
 gl.drawBuffers([{valueOf(){gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,b);return gl.NONE;}}]);
@@ -1232,7 +1232,7 @@ gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,a);console.log(gl.getParameter(gl.DRAW_BU
 gl.readBuffer({valueOf(){gl.bindFramebuffer(gl.READ_FRAMEBUFFER,b);return gl.NONE;}});
 console.log(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING)===b,gl.getParameter(gl.READ_BUFFER)===gl.NONE);
 gl.bindFramebuffer(gl.READ_FRAMEBUFFER,a);console.log(gl.getParameter(gl.READ_BUFFER)===gl.COLOR_ATTACHMENT0);
-gl.readBuffer(gl.COLOR_ATTACHMENT0+1);console.log(gl.getError()===gl.INVALID_OPERATION,gl.getParameter(gl.READ_BUFFER)===gl.COLOR_ATTACHMENT0);
+gl.readBuffer(gl.COLOR_ATTACHMENT0+4);console.log(gl.getError()===gl.INVALID_OPERATION,gl.getParameter(gl.READ_BUFFER)===gl.COLOR_ATTACHMENT0);
 gl.drawBuffers(new Uint32Array([gl.NONE]));console.log(gl.getParameter(gl.DRAW_BUFFER0)===gl.NONE,gl.getError());
 "#);
     assert_eq!(out, ["undefined undefined", "3", "true", "true", "true true", "true true", "true", "true true", "true", "true true", "true 0"]);
