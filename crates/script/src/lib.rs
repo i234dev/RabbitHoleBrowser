@@ -10,6 +10,11 @@ pub use modules::module_script_text;
 pub use agent::Agent;
 mod aria;
 mod cssom;
+/// The computed value of `prop` in `style`, as `getComputedStyle` would
+/// serialize it without a layout box.
+pub fn computed_style_value(style: &rabbithole_style::ComputedStyle, prop: &str) -> String {
+    cssom::computed_value_of_style(style, prop)
+}
 mod docparser;
 mod document;
 mod element;

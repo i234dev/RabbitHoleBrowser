@@ -150,6 +150,23 @@ enum Prop {
     Svg(u8),
     MaskPosition,
     MaskImage,
+    OutlineColor,
+    TabSize,
+    ObjectPosition,
+    TransformOrigin,
+    PerspectiveOrigin,
+    FontWeight,
+    FontStretch,
+    FontSizeAdjust,
+    FontVariationSettings,
+    RowGap,
+    FlexBasis,
+    BackgroundPosition,
+    AccentColor,
+    CaretColor,
+    /// A property that only animates discretely (one of [`DISCRETE`]):
+    /// its value is copied from the computed style of a keyframe.
+    Discrete(&'static str),
 }
 
 /// SVG painting properties the style system keeps as declared tokens:
@@ -324,6 +341,64 @@ fn lerp_svg(a: &SvgVal, b: &SvgVal, t: f32) -> Option<SvgVal> {
         }
         _ => return None,
     })
+
+/// Discretely animated properties without a dedicated [`Prop`]. They take
+/// part in transitions only with `transition-behavior: allow-discrete`.
+const DISCRETE: &[&str] = &[
+    "clear", "object-fit", "resize", "user-select", "flex-wrap", "list-style-position", "text-overflow",
+    "word-break", "overflow-wrap", "text-decoration-style", "overscroll-behavior-x", "overscroll-behavior-y",
+    "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
+    "float", "position", "flex-direction", "box-sizing", "text-align", "white-space", "text-transform",
+    "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
+    "caption-side", "empty-cells", "font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
+    "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
+    "font-language-override", "counter-reset", "counter-increment", "image-orientation", "quotes",
+    "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
+    "text-underline-position", "text-emphasis-position", "hyphenate-character", "text-decoration-skip-ink", "line-break",
+    "text-wrap-style",
+];
+
+/// The properties a declaration of `name` animates.
+fn props_declared(name: &str, out: &mut Vec<Prop>) {
+    let before = out.len();
+    for &p in ALL {
+        if !out.contains(&p) && p.covered_by(name) {
+            out.push(p);
+        }
+    }
+    const VARIANT: &[&str] = &["font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates"];
+    let lower = name.trim().to_ascii_lowercase();
+    let discrete: &[&str] = match lower.as_str() {
+        "word-wrap" => &["overflow-wrap"],
+        "overflow" => &["overflow-x", "overflow-y"],
+        "overscroll-behavior" => &["overscroll-behavior-x", "overscroll-behavior-y"],
+        "font-variant" => VARIANT,
+        "font" => &["font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"],
+        other if out.len() == before => match DISCRETE.iter().find(|n| **n == other) {
+            Some(n) => std::slice::from_ref(n),
+            None => &[],
+        },
+        _ => &[],
+    };
+    for &n in discrete {
+        if !out.contains(&Prop::Discrete(n)) {
+            out.push(Prop::Discrete(n));
+        }
+    }
+}
+
+/// A discretely animated value: its serialization (which decides
+/// equality) and the style it comes from.
+#[derive(Debug, Clone)]
+struct DiscreteValue {
+    css: String,
+    style: Rc<ComputedStyle>,
+}
+
+impl PartialEq for DiscreteValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.css == other.css
+    }
 }
 
 const ALL: &[Prop] = &[
@@ -448,6 +523,20 @@ const ALL: &[Prop] = &[
     Prop::Svg(21),
     Prop::MaskPosition,
     Prop::MaskImage,
+    Prop::OutlineColor,
+    Prop::TabSize,
+    Prop::ObjectPosition,
+    Prop::TransformOrigin,
+    Prop::PerspectiveOrigin,
+    Prop::FontWeight,
+    Prop::FontStretch,
+    Prop::FontSizeAdjust,
+    Prop::FontVariationSettings,
+    Prop::RowGap,
+    Prop::FlexBasis,
+    Prop::BackgroundPosition,
+    Prop::AccentColor,
+    Prop::CaretColor,
 ];
 
 impl Prop {
@@ -571,6 +660,21 @@ impl Prop {
             Prop::Svg(i) => SVG_PROPS[i as usize].0,
             Prop::MaskPosition => "mask-position",
             Prop::MaskImage => "mask-image",
+            Prop::OutlineColor => "outline-color",
+            Prop::TabSize => "tab-size",
+            Prop::ObjectPosition => "object-position",
+            Prop::TransformOrigin => "transform-origin",
+            Prop::PerspectiveOrigin => "perspective-origin",
+            Prop::FontWeight => "font-weight",
+            Prop::FontStretch => "font-stretch",
+            Prop::FontSizeAdjust => "font-size-adjust",
+            Prop::FontVariationSettings => "font-variation-settings",
+            Prop::RowGap => "row-gap",
+            Prop::FlexBasis => "flex-basis",
+            Prop::BackgroundPosition => "background-position",
+            Prop::AccentColor => "accent-color",
+            Prop::CaretColor => "caret-color",
+            Prop::Discrete(name) => name,
         }
     }
 
@@ -580,8 +684,15 @@ impl Prop {
         if name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case(self.name()) {
             return true;
         }
-        let n = name.to_ascii_lowercase();
-        let n = n.strip_prefix("-webkit-").unwrap_or(&n);
+        self.covered_by_lower(&name.to_ascii_lowercase())
+    }
+
+    /// [`Prop::covered_by`] for a trimmed, lowercase name.
+    fn covered_by_lower(self, n: &str) -> bool {
+        if n == "all" || n == self.name() {
+            return true;
+        }
+        let n = n.strip_prefix("-webkit-").unwrap_or(n);
         if n == self.name() {
             return true;
         }
@@ -606,16 +717,22 @@ impl Prop {
             "border-bottom" => matches!(self, BorderBottomColor | BorderBottomWidth),
             "border-left" => matches!(self, BorderLeftColor | BorderLeftWidth),
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
-            "outline" => self == OutlineWidth,
-            "flex" => matches!(self, FlexGrow | FlexShrink),
+            "outline" => matches!(self, OutlineWidth | OutlineColor),
+            "-moz-tab-size" => self == TabSize,
+            "flex" => matches!(self, FlexGrow | FlexShrink | FlexBasis),
+            "-webkit-flex-basis" => self == FlexBasis,
             "mask" => matches!(self, MaskPosition | MaskImage),
             "mask-position-x" | "mask-position-y" => self == MaskPosition,
             "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset),
             "inset" => matches!(self, Top | Right | Bottom | Left),
-            "background" => self == BackgroundColor,
-            "font" => matches!(self, FontSize | LineHeight),
+            "background" => matches!(self, BackgroundColor | BackgroundPosition),
+            "background-position-x" | "background-position-y" => self == BackgroundPosition,
+            "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings),
+            "font-width" => self == FontStretch,
             "columns" => matches!(self, ColumnCount | ColumnWidth | ColumnHeight | ColumnWrap),
-            "gap" | "grid-gap" | "grid-column-gap" => self == ColumnGap,
+            "gap" | "grid-gap" => matches!(self, ColumnGap | RowGap),
+            "grid-column-gap" => self == ColumnGap,
+            "grid-row-gap" => self == RowGap,
             "page-break-before" => self == BreakBefore,
             "page-break-after" => self == BreakAfter,
             "page-break-inside" => self == BreakInside,
@@ -706,10 +823,56 @@ enum Val {
     Biw([BorderImageWidth; 4]),
     /// An SVG painting property.
     Svg(SvgVal),
-    /// A list of layer positions (`mask-position`).
+    /// A list of layer positions (`mask-position`, `background-position`).
     Positions(Vec<(Length, Length)>),
     /// Layer images (`mask-image`, discrete).
     Imgs(Vec<rabbithole_style::BackgroundImage>),
+    Discrete(DiscreteValue),
+    /// `tab-size`: a number of spaces, or a length (px) when `true`.
+    Tab(f32, bool),
+    /// A position (`object-position`, `transform-origin` without its z,
+    /// `perspective-origin`).
+    Pair((Length, Length)),
+    /// `transform-origin`: x, y and z (px).
+    Origin((Length, Length), f32),
+    /// `font-size-adjust` (`None` = `none`; a `None` value is `from-font`).
+    Adjust(Option<(rabbithole_style::FontSizeAdjust, Option<f32>)>),
+    /// `font-variation-settings`, sorted by tag (one value per tag).
+    Axes(Vec<([u8; 4], f32)>),
+    /// `flex-basis`: a length or keyword, or `content` (when `true`).
+    Basis(Length, bool),
+    /// A color or `auto` (`None`, discrete).
+    OptColor(Option<Color>),
+}
+
+/// Combine two lists repeated to their least common length (CSS Values 4
+/// §3.2: repeatable lists).
+fn zip_lists<T, R>(a: &[T], b: &[T], f: impl Fn(&T, &T) -> Option<R>) -> Option<Vec<R>> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let gcd = |mut x: usize, mut y: usize| { while y != 0 { (x, y) = (y, x % y); } x };
+    let n = a.len() / gcd(a.len(), b.len()) * b.len();
+    if n > 256 {
+        return None;
+    }
+    (0..n).map(|i| f(&a[i % a.len()], &b[i % b.len()])).collect()
+}
+
+/// Variation settings sorted by tag, the last value of a tag winning.
+fn axes_of(list: &[([u8; 4], f32)]) -> Vec<([u8; 4], f32)> {
+    let mut out: Vec<([u8; 4], f32)> = Vec::with_capacity(list.len());
+    for &(t, v) in list {
+        out.retain(|(u, _)| *u != t);
+        out.push((t, v));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Combine variation settings of the same axes value by value.
+fn zip_axes(a: &[([u8; 4], f32)], b: &[([u8; 4], f32)], f: impl Fn(f32, f32) -> f32) -> Option<Vec<([u8; 4], f32)>> {
+    (a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0)).then(|| a.iter().zip(b).map(|(x, y)| (x.0, f(x.1, y.1))).collect())
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -841,6 +1004,25 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         MaskImage => Val::Imgs(s.mask_layers.iter().map(|l| l.image.clone()).collect()),
         MaskPosition => Val::Positions(if s.mask_layers.is_empty() { vec![(Length::Percent(0.0), Length::Percent(0.0))] } else { s.mask_layers.iter().map(|l| l.position).collect() }),
         Cx | Cy | R | Rx | Ry | X | Y => Val::L(s.svg_geometry.as_deref().copied().unwrap_or_default().get(p.name()).unwrap_or(Length::Px(0.0))),
+        OutlineColor => Val::C(s.outline_color.unwrap_or(s.color)),
+        TabSize => Val::Tab(s.tab_size, s.tab_size_length),
+        ObjectPosition => Val::Pair(s.object_position),
+        TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
+        PerspectiveOrigin => Val::Pair(s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin)),
+        FontWeight => Val::F(f32::from(s.font_weight)),
+        FontStretch => Val::F(s.font_stretch),
+        FontSizeAdjust => Val::Adjust(s.font_size_adjust),
+        FontVariationSettings => Val::Axes(axes_of(&s.font_variation_settings)),
+        RowGap => Val::Tolerance((!s.row_gap_normal).then_some(s.row_gap)),
+        FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
+        AccentColor => Val::OptColor(s.accent_color),
+        CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
+        BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
+            vec![(Length::Percent(0.0), Length::Percent(0.0))]
+        } else {
+            s.background_layers.iter().map(|l| l.position).collect()
+        }),
+        Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
     }
 }
 
@@ -925,6 +1107,36 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (ColumnGap, Val::Tolerance(l)) => {
             s.column_gap_normal = l.is_none();
             s.column_gap = match l.unwrap_or(Length::ZERO) {
+                Length::Px(v) => Length::Px(v.max(0.0)),
+                Length::Percent(v) => Length::Percent(v.max(0.0)),
+                other => other,
+            };
+        }
+        (RowGap, Val::Tolerance(l)) => {
+            s.row_gap_normal = l.is_none();
+            s.row_gap = match l.unwrap_or(Length::ZERO) {
+                Length::Px(v) => Length::Px(v.max(0.0)),
+                Length::Percent(v) => Length::Percent(v.max(0.0)),
+                other => other,
+            };
+        }
+        (AccentColor, Val::OptColor(c)) => s.accent_color = *c,
+        (CaretColor, Val::OptColor(c)) => {
+            if c.is_some() || s.rare.is_some() {
+                s.rare_mut().caret_color = *c;
+            }
+        }
+        (BackgroundPosition, Val::Positions(list)) if !list.is_empty() => {
+            if s.background_layers.is_empty() {
+                s.background_layers.push(rabbithole_style::BackgroundLayer::default());
+            }
+            for (i, layer) in s.background_layers.iter_mut().enumerate() {
+                layer.position = list[i % list.len()];
+            }
+        }
+        (FlexBasis, Val::Basis(l, content)) => {
+            s.flex_basis_content = *content;
+            s.flex_basis = match *l {
                 Length::Px(v) => Length::Px(v.max(0.0)),
                 Length::Percent(v) => Length::Percent(v.max(0.0)),
                 other => other,
@@ -1041,6 +1253,26 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (OutlineWidth, Val::F(w)) => s.outline_width = snap_line_width(*w),
         (BoxShadow, Val::Sh(v)) => s.box_shadow = v.clone(),
         (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
+        (OutlineColor, Val::C(c)) => s.outline_color = Some(*c),
+        (OutlineColor, Val::Cw(c)) => s.outline_color = Some(c.to_gfx()),
+        (TabSize, Val::Tab(v, length)) => (s.tab_size, s.tab_size_length) = (v.max(0.0), *length),
+        (ObjectPosition, Val::Pair(p)) => s.object_position = *p,
+        (TransformOrigin, Val::Origin(p, z)) => {
+            s.transform_origin = *p;
+            if *z != 0.0 || s.transform3d.is_some() {
+                s.transform3d_mut().origin_z = *z;
+            }
+        }
+        (PerspectiveOrigin, Val::Pair(p)) => {
+            if s.transform3d.is_some() || *p != (Length::Percent(50.0), Length::Percent(50.0)) {
+                s.transform3d_mut().perspective_origin = *p;
+            }
+        }
+        (FontWeight, Val::F(w)) => s.font_weight = w.round().clamp(1.0, 1000.0) as u16,
+        (FontStretch, Val::F(w)) => s.font_stretch = w.max(0.0),
+        (FontSizeAdjust, Val::Adjust(a)) => s.font_size_adjust = a.map(|(m, v)| (m, v.map(|v| v.max(0.0)))),
+        (FontVariationSettings, Val::Axes(a)) => s.font_variation_settings.clone_from(a),
+        (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
         (TextIndent, Val::Indent(l, flags)) => {
@@ -1094,7 +1326,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (FlexShrink, Val::F(g)) => s.flex_shrink = g.max(0.0),
         (Filter, Val::Fl(f)) => {
-            s.filters = f.clone();
+            s.filters = f.iter().cloned().map(clamp_filter).collect();
             if !f.is_empty() {
                 s.creates_stacking_context = true;
             }
@@ -1124,7 +1356,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             }
         }
         (BackdropFilter, Val::Fl(f)) => {
-            s.backdrop_filters = f.clone();
+            s.backdrop_filters = f.iter().cloned().map(clamp_filter).collect();
             s.backdrop = !f.is_empty();
             if !f.is_empty() {
                 s.creates_stacking_context = true;
@@ -1385,14 +1617,53 @@ fn lerp_pair(a: &(Length, Length), b: &(Length, Length), t: f32) -> Option<(Leng
     Some((lerp_lp(&a.0, &b.0, t)?, lerp_lp(&a.1, &b.1, t)?))
 }
 
+/// A length-percentage kept non-negative (radii).
+fn non_negative(l: Length) -> Length {
+    match l {
+        Length::Px(v) => Length::Px(v.max(0.0)),
+        Length::Percent(v) => Length::Percent(v.max(0.0)),
+        other => other,
+    }
+}
+
 fn lerp_radii(a: &[(Length, Length); 4], b: &[(Length, Length); 4], t: f32) -> Option<[(Length, Length); 4]> {
-    Some([lerp_pair(&a[0], &b[0], t)?, lerp_pair(&a[1], &b[1], t)?, lerp_pair(&a[2], &b[2], t)?, lerp_pair(&a[3], &b[3], t)?])
+    let corner = |i: usize| lerp_pair(&a[i], &b[i], t).map(|(x, y)| (non_negative(x), non_negative(y)));
+    Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
+}
+
+fn add_radii(a: &[(Length, Length); 4], b: &[(Length, Length); 4]) -> Option<[(Length, Length); 4]> {
+    let corner = |i: usize| Some((add_lp(a[i].0, b[i].0)?, add_lp(a[i].1, b[i].1)?));
+    Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
+}
+
+/// A basic shape added to another of the same kind, component by
+/// component (CSS Shapes 1 §4.1: shapes are added as their lists of
+/// values).
+fn add_shape(a: &BasicShape, b: &BasicShape) -> Option<BasicShape> {
+    use BasicShape::*;
+    let pair = |p: &(Length, Length), q: &(Length, Length)| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?));
+    let radius = |p: &ShapeRadius, q: &ShapeRadius| match (p, q) {
+        (ShapeRadius::Len(x), ShapeRadius::Len(y)) => Some(ShapeRadius::Len(add_lp(*x, *y)?)),
+        _ => None,
+    };
+    Some(match (a, b) {
+        (Inset { insets: ai, radii: ar }, Inset { insets: bi, radii: br }) => Inset {
+            insets: [add_lp(ai[0], bi[0])?, add_lp(ai[1], bi[1])?, add_lp(ai[2], bi[2])?, add_lp(ai[3], bi[3])?],
+            radii: add_radii(ar, br)?,
+        },
+        (Circle { r: ar, at: aa }, Circle { r: br, at: ba }) => Circle { r: radius(ar, br)?, at: pair(aa, ba)? },
+        (Ellipse { rx: ax, ry: ay, at: aa }, Ellipse { rx: bx, ry: by, at: ba }) => Ellipse { rx: radius(ax, bx)?, ry: radius(ay, by)?, at: pair(aa, ba)? },
+        (Polygon { evenodd: ae, points: ap, round: ar }, Polygon { evenodd: be, points: bp, round: br }) if ae == be && ap.len() == bp.len() => {
+            Polygon { evenodd: *ae, points: ap.iter().zip(bp).map(|(p, q)| pair(p, q)).collect::<Option<Vec<_>>>()?, round: ar + br }
+        }
+        _ => return None,
+    })
 }
 
 fn lerp_radius(a: &ShapeRadius, b: &ShapeRadius, t: f32) -> Option<ShapeRadius> {
     match (a, b) {
-        (ShapeRadius::Len(x), ShapeRadius::Len(y)) => Some(ShapeRadius::Len(lerp_lp(x, y, t)?)),
-        _ if a == b => Some(*a),
+        (ShapeRadius::Len(x), ShapeRadius::Len(y)) => Some(ShapeRadius::Len(non_negative(lerp_lp(x, y, t)?))),
+        // (Radius keywords only animate discretely.)
         _ => None,
     }
 }
@@ -1409,8 +1680,9 @@ fn lerp_seg(a: &rabbithole_gfx::PathSeg, b: &rabbithole_gfx::PathSeg, t: f32) ->
         (QuadTo(p1, p), QuadTo(q1, q)) => QuadTo(lerp_point(*p1, *q1, t), lerp_point(*p, *q, t)),
         (CubicTo(p1, p2, p), CubicTo(q1, q2, q)) => CubicTo(lerp_point(*p1, *q1, t), lerp_point(*p2, *q2, t), lerp_point(*p, *q, t)),
         (ArcTo { rx: arx, ry: ary, rotation: ar, large_arc: al, sweep: asw, to: at }, ArcTo { rx: brx, ry: bry, rotation: br, large_arc: bl, sweep: bsw, to: bt }) => {
-            // Flags are discrete (SVG paths interpolate them as booleans).
-            let pick = |x: bool, y: bool| if t < 0.5 { x } else { y };
+            // Arc flags are set in between when either end sets them (as
+            // engines blend them); outside, the nearer end's flags.
+            let pick = |x: bool, y: bool| if t <= 0.0 { x } else if t >= 1.0 { y } else { x || y };
             ArcTo { rx: lerp(*arx, *brx, t), ry: lerp(*ary, *bry, t), rotation: lerp(*ar, *br, t), large_arc: pick(*al, *bl), sweep: pick(*asw, *bsw), to: lerp_point(*at, *bt, t) }
         }
         (Close, Close) => Close,
@@ -1420,12 +1692,24 @@ fn lerp_seg(a: &rabbithole_gfx::PathSeg, b: &rabbithole_gfx::PathSeg, t: f32) ->
 
 fn lerp_control(a: &ControlPoint, b: &ControlPoint, t: f32) -> Option<ControlPoint> {
     (a.anchor == b.anchor).then_some(())?;
-    Some(ControlPoint { x: lerp_lp(&a.x, &b.x, t)?, y: lerp_lp(&a.y, &b.y, t)?, anchor: a.anchor })
+    Some(ControlPoint { x: lerp_end(&a.x, &b.x, t)?, y: lerp_end(&a.y, &b.y, t)?, anchor: a.anchor })
+}
+
+/// [`lerp_lp`], with the ends exactly as given (`0%` stays a percentage
+/// where mixed units would make it `0px`).
+fn lerp_end(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    if t == 0.0 && len_parts(b).is_some() {
+        return Some(*a);
+    }
+    if t == 1.0 && len_parts(a).is_some() {
+        return Some(*b);
+    }
+    lerp_lp(a, b, t)
 }
 
 fn lerp_command(a: &ShapeCommand, b: &ShapeCommand, t: f32) -> Option<ShapeCommand> {
     use ShapeCommand::*;
-    let l = |x: &Length, y: &Length| lerp_lp(x, y, t);
+    let l = |x: &Length, y: &Length| lerp_end(x, y, t);
     Some(match (a, b) {
         (Move { by: ab, x: ax, y: ay }, Move { by: bb, x: bx, y: by }) if ab == bb => Move { by: *ab, x: l(ax, bx)?, y: l(ay, by)? },
         (Line { by: ab, x: ax, y: ay }, Line { by: bb, x: bx, y: by }) if ab == bb => Line { by: *ab, x: l(ax, bx)?, y: l(ay, by)? },
@@ -1453,7 +1737,9 @@ fn lerp_command(a: &ShapeCommand, b: &ShapeCommand, t: f32) -> Option<ShapeComma
                 (None, None) => None,
                 _ => return None,
             };
-            let pick = |x: bool, y: bool| if t < 0.5 { x } else { y };
+            // Arc flags are set in between when either end sets them (as
+            // engines blend them); outside, the nearer end's flags.
+            let pick = |x: bool, y: bool| if t <= 0.0 { x } else if t >= 1.0 { y } else { x || y };
             Arc { by: *ab, x: l(ax, bx)?, y: l(ay, by)?, rx: l(arx, brx)?, ry, cw: pick(*acw, *bcw), large: pick(*al, *bl), rotation: lerp(*ar, *br, t) }
         }
         (Close, Close) => Close,
@@ -1485,9 +1771,9 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             let points: Option<Vec<(Length, Length)>> = ap.iter().zip(bp).map(|(p, q)| lerp_pair(p, q, t)).collect();
             Polygon { evenodd: *ae, points: points?, round: lerp(*ar, *br, t).max(0.0) }
         }
-        (Path { evenodd: ae, path: ap }, Path { evenodd: be, path: bp }) if ae == be && ap.len() == bp.len() => {
+        (Path { evenodd: ae, path: ap, .. }, Path { evenodd: be, path: bp, .. }) if ae == be && ap.len() == bp.len() => {
             let path: Option<Vec<rabbithole_gfx::PathSeg>> = ap.iter().zip(bp).map(|(p, q)| lerp_seg(p, q, t)).collect();
-            Path { evenodd: *ae, path: path? }
+            Path { evenodd: *ae, path: path?, source: None }
         }
         (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) if ae == be && ac.len() == bc.len() => {
             let direct: Option<Vec<ShapeCommand>> = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect();
@@ -1505,8 +1791,16 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             Shape { evenodd: *ae, from: lerp_pair(af, bf, t)?, cmds }
         }
         // `path()` interpolates with `shape()` as its equivalent shape.
-        (Path { .. }, Shape { .. }) => return lerp_shape(&path_as_shape(a)?, b, t),
-        (Shape { .. }, Path { .. }) => return lerp_shape(a, &path_as_shape(b)?, t),
+        // (Their commands must then agree as written, `by` with `by`.)
+        (Path { .. }, Shape { .. }) | (Shape { .. }, Path { .. }) => {
+            let (x, y) = if matches!(a, Path { .. }) { (path_as_shape(a)?, b.clone()) } else { (a.clone(), path_as_shape(b)?) };
+            let (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) = (&x, &y) else { return None };
+            if ae != be || ac.len() != bc.len() {
+                return None;
+            }
+            let cmds = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?;
+            Shape { evenodd: *ae, from: (lerp_end(&af.0, &bf.0, t)?, lerp_end(&af.1, &bf.1, t)?), cmds }
+        }
         _ => return None,
     })
 }
@@ -1603,7 +1897,10 @@ fn unify_lines(mut a: Vec<ShapeCommand>, af: (Length, Length), mut b: Vec<ShapeC
 fn path_as_shape(p: &BasicShape) -> Option<BasicShape> {
     use rabbithole_gfx::PathSeg;
     use rabbithole_style::ControlAnchor;
-    let BasicShape::Path { evenodd, path } = p else { return None };
+    let BasicShape::Path { evenodd, path, source } = p else { return None };
+    if let Some(shape) = source.as_deref().and_then(|d| path_data_as_shape(*evenodd, d)) {
+        return Some(shape);
+    }
     let px = |v: f32| Length::Px(v);
     let ctl = |q: rabbithole_gfx::Point| ControlPoint { x: px(q.x), y: px(q.y), anchor: ControlAnchor::Origin };
     let (first, rest) = path.split_first()?;
@@ -1622,6 +1919,100 @@ fn path_as_shape(p: &BasicShape) -> Option<BasicShape> {
         })
         .collect();
     Some(BasicShape::Shape { evenodd: *evenodd, from: (px(f.x), px(f.y)), cmds })
+}
+
+/// SVG path data as the equivalent `shape()`, keeping its relative and
+/// horizontal / vertical commands (CSS Shapes 2 §4.2.1).
+fn path_data_as_shape(evenodd: bool, d: &str) -> Option<BasicShape> {
+    // Tokens: command letters and numbers (flags may be packed: "0,0" / "01").
+    let bytes = d.as_bytes();
+    let mut i = 0;
+    let skip = |i: &mut usize| while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') { *i += 1 };
+    let number = |i: &mut usize| -> Option<f32> {
+        skip(i);
+        let start = *i;
+        if *i < bytes.len() && (bytes[*i] == b'+' || bytes[*i] == b'-') { *i += 1; }
+        let mut dot = false;
+        while *i < bytes.len() && (bytes[*i].is_ascii_digit() || (bytes[*i] == b'.' && !dot)) {
+            dot |= bytes[*i] == b'.';
+            *i += 1;
+        }
+        if *i < bytes.len() && (bytes[*i] == b'e' || bytes[*i] == b'E') {
+            *i += 1;
+            if *i < bytes.len() && (bytes[*i] == b'+' || bytes[*i] == b'-') { *i += 1; }
+            while *i < bytes.len() && bytes[*i].is_ascii_digit() { *i += 1; }
+        }
+        d.get(start..*i)?.parse().ok()
+    };
+    let flag = |i: &mut usize| -> Option<bool> {
+        skip(i);
+        let f = match bytes.get(*i)? { b'0' => false, b'1' => true, _ => return None };
+        *i += 1;
+        Some(f)
+    };
+    let px = Length::Px;
+    let mut from = None;
+    let mut cmds = Vec::new();
+    let mut cmd = 0u8;
+    loop {
+        skip(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        } else if cmd == 0 {
+            return None;
+        }
+        let by = cmd.is_ascii_lowercase();
+        let anchor = if by { rabbithole_style::ControlAnchor::Start } else { rabbithole_style::ControlAnchor::Origin };
+        let ctl = |x: f32, y: f32| ControlPoint { x: px(x), y: px(y), anchor };
+        let c = match cmd.to_ascii_uppercase() {
+            b'M' => {
+                let (x, y) = (number(&mut i)?, number(&mut i)?);
+                // Further pairs are lines.
+                cmd = if by { b'l' } else { b'L' };
+                if from.is_none() {
+                    from = Some((px(x), px(y)));
+                    continue;
+                }
+                ShapeCommand::Move { by, x: px(x), y: px(y) }
+            }
+            b'L' => ShapeCommand::Line { by, x: px(number(&mut i)?), y: px(number(&mut i)?) },
+            b'H' => ShapeCommand::HLine { by, x: px(number(&mut i)?) },
+            b'V' => ShapeCommand::VLine { by, y: px(number(&mut i)?) },
+            b'C' => {
+                let (x1, y1, x2, y2, x, y) = (number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Curve { by, x: px(x), y: px(y), c1: ctl(x1, y1), c2: Some(ctl(x2, y2)) }
+            }
+            b'Q' => {
+                let (x1, y1, x, y) = (number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Curve { by, x: px(x), y: px(y), c1: ctl(x1, y1), c2: None }
+            }
+            b'S' => {
+                let (x2, y2, x, y) = (number(&mut i)?, number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Smooth { by, x: px(x), y: px(y), c: Some(ctl(x2, y2)) }
+            }
+            b'T' => ShapeCommand::Smooth { by, x: px(number(&mut i)?), y: px(number(&mut i)?), c: None },
+            b'A' => {
+                let (rx, ry, rotation) = (number(&mut i)?, number(&mut i)?, number(&mut i)?);
+                let (large, cw) = (flag(&mut i)?, flag(&mut i)?);
+                let (x, y) = (number(&mut i)?, number(&mut i)?);
+                ShapeCommand::Arc { by, x: px(x), y: px(y), rx: px(rx), ry: Some(px(ry)), cw, large, rotation: rotation.to_radians() }
+            }
+            b'Z' => {
+                cmd = 0;
+                ShapeCommand::Close
+            }
+            _ => return None,
+        };
+        if from.is_none() {
+            return None;
+        }
+        cmds.push(c);
+    }
+    Some(BasicShape::Shape { evenodd, from: from?, cmds })
 }
 
 fn lerp_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
@@ -1745,6 +2136,24 @@ fn filter_identity(op: &FilterOp) -> FilterOp {
     }
 }
 
+/// A filter function's amount kept in its range (Filter Effects §5: the
+/// result of interpolation and accumulation is clamped).
+fn clamp_filter(op: FilterOp) -> FilterOp {
+    use FilterOp::*;
+    match op {
+        Blur(v) => Blur(v.max(0.0)),
+        Brightness(v) => Brightness(v.max(0.0)),
+        Contrast(v) => Contrast(v.max(0.0)),
+        Saturate(v) => Saturate(v.max(0.0)),
+        Grayscale(v) => Grayscale(v.clamp(0.0, 1.0)),
+        Sepia(v) => Sepia(v.clamp(0.0, 1.0)),
+        Invert(v) => Invert(v.clamp(0.0, 1.0)),
+        Opacity(v) => Opacity(v.clamp(0.0, 1.0)),
+        DropShadow { x, y, blur, color, current } => DropShadow { x, y, blur: blur.max(0.0), color, current },
+        other => other,
+    }
+}
+
 fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
     use FilterOp::*;
     Some(match (a, b) {
@@ -1758,11 +2167,55 @@ fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
         (Invert(x), Invert(y)) => Invert(lerp(*x, *y, t)),
         (Opacity(x), Opacity(y)) => Opacity(lerp(*x, *y, t)),
         (DropShadow { x: ax, y: ay, blur: ab, color: ac, current: cur_a }, DropShadow { x: bx, y: by, blur: bb, color: bc, current: cur_b }) => {
-            let ch = |p: u8, q: u8| lerp(p as f32, q as f32, t).round().clamp(0.0, 255.0) as u8;
-            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: *cur_a || *cur_b }
+            // (Colors in premultiplied sRGB, as other colors.)
+            let color = match interpolate_colors(&Val::C(*ac), &Val::C(*bc), t) {
+                Val::C(c) => c,
+                _ => *bc,
+            };
+            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a || *cur_b }
         }
         _ => return None,
     })
+}
+
+/// Interpolate filter lists (Filter Effects §8): a missing list is the
+/// identity of the other, and the shorter list is padded with the
+/// identities of the longer one's remaining functions; the functions must
+/// then agree pairwise.
+fn lerp_filters(x: &[FilterOp], y: &[FilterOp], t: f32) -> Option<Vec<FilterOp>> {
+    let n = x.len().max(y.len());
+    (0..n).map(|i| {
+        let p = x.get(i).cloned().unwrap_or_else(|| filter_identity(&y[i]));
+        let q = y.get(i).cloned().unwrap_or_else(|| filter_identity(&x[i]));
+        lerp_filter(&p, &q, t)
+    }).collect()
+}
+
+/// Accumulate filter lists of the same functions (Filter Effects §8.3):
+/// amounts add, those whose identity is 1 as `a + b - 1`.
+fn accumulate_filters(x: &[FilterOp], y: &[FilterOp]) -> Option<Vec<FilterOp>> {
+    use FilterOp::*;
+    let n = x.len().max(y.len());
+    (0..n).map(|i| {
+        let p = x.get(i).cloned().unwrap_or_else(|| filter_identity(&y[i]));
+        let q = y.get(i).cloned().unwrap_or_else(|| filter_identity(&x[i]));
+        Some(match (p, q) {
+            (Blur(a), Blur(b)) => Blur(a + b),
+            (Brightness(a), Brightness(b)) => Brightness(a + b - 1.0),
+            (Contrast(a), Contrast(b)) => Contrast(a + b - 1.0),
+            (Saturate(a), Saturate(b)) => Saturate(a + b - 1.0),
+            (Opacity(a), Opacity(b)) => Opacity(a + b - 1.0),
+            (Grayscale(a), Grayscale(b)) => Grayscale(a + b),
+            (Sepia(a), Sepia(b)) => Sepia(a + b),
+            (Invert(a), Invert(b)) => Invert(a + b),
+            (HueRotate(a), HueRotate(b)) => HueRotate(a + b),
+            (DropShadow { x: ax, y: ay, blur: ab, color: ac, current: ca }, DropShadow { x: bx, y: by, blur: bb, color: bc, current: cb }) => {
+                let ch = |p: u8, q: u8| (p as u16 + q as u16).min(255) as u8;
+                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca || cb }
+            }
+            _ => return None,
+        })
+    }).collect()
 }
 
 /// Interpolate two transform lists (CSS Transforms 2 §interpolation):
@@ -1892,7 +2345,7 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
 /// transparent zero shadows of the other's kind (CSS Backgrounds 3 §7.3);
 /// inset and outset shadows do not interpolate together.
 fn lerp_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow], t: f32) -> Option<Vec<rabbithole_style::Shadow>> {
-    let blank = |s: &rabbithole_style::Shadow| rabbithole_style::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::TRANSPARENT, inset: s.inset };
+    let blank = |s: &rabbithole_style::Shadow| rabbithole_style::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::TRANSPARENT, inset: s.inset, wide: false };
     let n = a.len().max(b.len());
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -1901,10 +2354,21 @@ fn lerp_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow], 
         if p.inset != q.inset {
             return None;
         }
+        // (Colors in Oklab when either is not a legacy color.)
+        if p.wide || q.wide {
+            let abs = |c: rabbithole_gfx::Color| Val::Cw(rabbithole_style::color_model::Abs::from_gfx(c));
+            let color = match interpolate_colors(&abs(p.color), &abs(q.color), t) {
+                Val::Cw(c) => c.to_gfx(),
+                Val::C(c) => c,
+                _ => q.color,
+            };
+            out.push(rabbithole_style::Shadow { x: lerp(p.x, q.x, t), y: lerp(p.y, q.y, t), blur: lerp(p.blur, q.blur, t).max(0.0), spread: lerp(p.spread, q.spread, t), color, inset: p.inset, wide: true });
+            continue;
+        }
         // (Colors in premultiplied sRGB.)
         let pa = p.color.a as f32 / 255.0;
         let qa = q.color.a as f32 / 255.0;
-        let alpha = lerp(pa, qa, t);
+        let alpha = lerp(pa, qa, t).clamp(0.0, 1.0);
         let ch = |x: u8, y: u8| if alpha <= 0.0 { 0 } else { ((lerp(x as f32 * pa, y as f32 * qa, t) / alpha).round().clamp(0.0, 255.0)) as u8 };
         out.push(rabbithole_style::Shadow {
             x: lerp(p.x, q.x, t),
@@ -1913,6 +2377,7 @@ fn lerp_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow], 
             spread: lerp(p.spread, q.spread, t),
             color: rabbithole_gfx::Color { r: ch(p.color.r, q.color.r), g: ch(p.color.g, q.color.g), b: ch(p.color.b, q.color.b), a: (alpha * 255.0).round().clamp(0.0, 255.0) as u8 },
             inset: p.inset,
+            wide: false,
         });
     }
     Some(out)
@@ -2007,6 +2472,17 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(*x, *y, t)))
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
+        (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
+        (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, t).map(|l| Val::Basis(l, false)).unwrap_or_else(discrete),
+        (Val::OptColor(Some(x)), Val::OptColor(Some(y))) => match interpolate_colors(&Val::C(*x), &Val::C(*y), t) {
+            Val::C(c) => Val::OptColor(Some(c)),
+            Val::Cw(c) => Val::OptColor(Some(c.to_gfx())),
+            _ => discrete(),
+        },
+        (Val::Adjust(Some((m, Some(x)))), Val::Adjust(Some((n, Some(y))))) if m == n => Val::Adjust(Some((*m, Some(lerp(*x, *y, t))))),
+        (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
+        (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
+        (Val::Tab(x, f), Val::Tab(y, g)) if f == g => Val::Tab(lerp(*x, *y, t).max(0.0), *f),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
@@ -2019,24 +2495,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::L(x), Val::L(y)) => lerp_lp(x, y, t).map(Val::L).unwrap_or_else(discrete),
         (Val::Indent(x, f), Val::Indent(y, g)) if f == g => lerp_lp(x, y, t).map(|l| Val::Indent(l, *f)).unwrap_or_else(discrete),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, t).map(Val::T).unwrap_or_else(discrete),
-        (Val::Fl(x), Val::Fl(y)) => {
-            // Filter Effects §8: a missing list is the identity of the other;
-            // lists of the same functions interpolate pairwise.
-            let (x, y): (Vec<FilterOp>, Vec<FilterOp>) = if x.is_empty() {
-                (y.iter().map(filter_identity).collect(), y.clone())
-            } else if y.is_empty() {
-                (x.clone(), x.iter().map(filter_identity).collect())
-            } else {
-                (x.clone(), y.clone())
-            };
-            if x.len() == y.len() {
-                let ops: Option<Vec<FilterOp>> = x.iter().zip(y.iter()).map(|(p, q)| lerp_filter(p, q, t)).collect();
-                if let Some(ops) = ops {
-                    return Val::Fl(ops);
-                }
-            }
-            discrete()
-        }
+        (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, t).map(Val::Fl).unwrap_or_else(discrete),
         (Val::Cp(Some(x), a_at), Val::Cp(Some(y), b_at)) => match lerp_clip(x, y, t) {
             Some(c) => Val::Cp(Some(std::sync::Arc::new(c)), *a_at || *b_at),
             None => discrete(),
@@ -2409,17 +2868,6 @@ fn now_ms(engine: &Engine) -> f64 {
 }
 
 /// The transition entry (duration s, delay s, easing) covering `p`.
-/// The properties (in [`ALL`] order) some of the declared `names` cover.
-fn props_declared<'a>(names: impl Iterator<Item = &'a str>) -> impl Iterator<Item = Prop> {
-    let mut wanted = vec![false; ALL.len()];
-    for name in names {
-        for (w, c) in wanted.iter_mut().zip(covered_props(name).iter()) {
-            *w |= *c;
-        }
-    }
-    ALL.iter().copied().zip(wanted).filter(|(_, w)| *w).map(|(p, _)| p)
-}
-
 /// The transition of the property at index `i` of [`ALL`], if any.
 fn transition_for(style: &ComputedStyle, i: usize) -> Option<&rabbithole_style::Transition> {
     style.transitions.iter().rev().find(|t| covered_props(&t.property)[i])
@@ -2563,17 +3011,35 @@ impl Engine {
                 wanted[i] = true;
             }
         }
-        for (pi, &p) in ALL.iter().enumerate() {
-            if !wanted[pi] {
-                continue;
+        // Discrete properties transition only with `allow-discrete`.
+        let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_))).map(|t| t.prop).collect();
+        for t in after.transitions.iter().filter(|t| t.allow_discrete) {
+            if t.property.trim().eq_ignore_ascii_case("all") {
+                discrete.extend(DISCRETE.iter().map(|n| Prop::Discrete(n)));
+            } else {
+                let mut declared = Vec::new();
+                props_declared(&t.property, &mut declared);
+                discrete.extend(declared.into_iter().filter(|p| matches!(p, Prop::Discrete(_))));
             }
+        }
+        let mut seen = Vec::with_capacity(discrete.len());
+        discrete.retain(|p| if seen.contains(p) { false } else { seen.push(*p); true });
+        // (`transition-property` names lowercased once, and only when a discrete
+        // property needs them.)
+        let names: Vec<String> = if discrete.is_empty() { Vec::new() } else { after.transitions.iter().map(|t| t.property.trim().to_ascii_lowercase()).collect() };
+        let candidates = ALL.iter().copied().enumerate().filter(|(i, _)| wanted[*i]).map(|(i, p)| (Some(i), p)).chain(discrete.into_iter().map(|p| (None, p)));
+        for (pi, p) in candidates {
             // A script animation overrides both the before- and the
             // after-change value: no transition.
             if scripted.contains(&p) {
                 continue;
             }
             let running = page.anim.transitions.iter().position(|t| t.node == node && t.prop == p);
-            let spec = transition_for(after, pi).filter(|t| t.duration.max(0.0) + t.delay > 0.0);
+            let spec = match pi {
+                Some(pi) => transition_for(after, pi),
+                None => names.iter().rposition(|n| p.covered_by_lower(n)).map(|i| &after.transitions[i]),
+            }
+            .filter(|t| t.duration.max(0.0) + t.delay > 0.0);
             if running.is_none() && spec.is_none() { continue; }
             let to = get(after, p);
             let from = match running {
@@ -2662,7 +3128,10 @@ impl Engine {
                     |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
                 );
                 let styled = rabbithole_style::cascade::apply_over(after, &parent, &decls, root_fs, viewport);
-                let declared: Vec<Prop> = props_declared(decls.iter().map(|d| d.name.as_str())).collect();
+                let mut declared: Vec<Prop> = Vec::new();
+                for d in decls.iter() {
+                    props_declared(&d.name, &mut declared);
+                }
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, after.interpolate_size_keywords))).collect();
                 for &o in offsets {
@@ -2832,7 +3301,11 @@ impl Engine {
                 let text: String = f.decls.iter().filter(|(p, _)| !p.starts_with("--")).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
                 let styled = rabbithole_style::cascade::apply_over(base, &parent, &decls, root_fs, viewport);
-                let values = props_declared(decls.iter().map(|d| d.name.as_str())).map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                let mut declared: Vec<Prop> = Vec::new();
+                for d in decls.iter() {
+                    props_declared(&d.name, &mut declared);
+                }
+                let values = declared.into_iter().map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
             .collect()
@@ -2924,10 +3397,8 @@ impl Engine {
         let mut out = Vec::new();
         for e in reg.effects_of(node) {
             for f in e.frames.iter() {
-                for p in props_declared(f.decls.iter().map(|(name, _)| name.as_str())) {
-                    if !out.contains(&p) {
-                        out.push(p);
-                    }
+                for (name, _) in &f.decls {
+                    props_declared(name, &mut out);
                 }
             }
         }
@@ -3179,7 +3650,16 @@ fn rendered(page: &Page, node: NodeId) -> bool {
     page.doc.is_connected(node) && page.styles.get(node).is_some_and(|s| !s.display.is_none())
 }
 
-/// `under` composited with `v` (`add` / `accumulate`).
+/// `under` accumulated with `v`: as `add`, except that lists combine
+/// their items pairwise.
+fn accumulate_values(under: &Val, v: &Val) -> Val {
+    match (under, v) {
+        (Val::Fl(a), Val::Fl(b)) => accumulate_filters(a, b).map(Val::Fl).unwrap_or_else(|| v.clone()),
+        _ => add_values(under, v),
+    }
+}
+
+/// `under` composited with `v` (`add`).
 fn add_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
         (Val::Tracks(a), Val::Tracks(b)) => GridOperation::Add.tracks(a, b).map(Val::Tracks).unwrap_or_else(|| v.clone()),
@@ -3215,10 +3695,6 @@ fn add_values(under: &Val, v: &Val) -> Val {
             }).collect();
             sum.map_or_else(|| v.clone(), |s| Val::Slice([s[0], s[1], s[2], s[3]], *f))
         }
-        (Val::Positions(a), Val::Positions(b)) if a.len() == b.len() => {
-            let sum: Option<Vec<(Length, Length)>> = a.iter().zip(b).map(|(p, q)| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?))).collect();
-            sum.map_or_else(|| v.clone(), Val::Positions)
-        }
         (Val::Svg(SvgVal::Len(a)), Val::Svg(SvgVal::Len(b))) => add_lp(*a, *b).map(|l| Val::Svg(SvgVal::Len(l))).unwrap_or_else(|| v.clone()),
         (Val::Svg(SvgVal::Num(a)), Val::Svg(SvgVal::Num(b))) => Val::Svg(SvgVal::Num(a + b)),
         (Val::Svg(SvgVal::Color(_)), Val::Svg(SvgVal::Color(_))) => match add_values(&match under { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }, &match v { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }) {
@@ -3233,6 +3709,31 @@ fn add_values(under: &Val, v: &Val) -> Val {
             }).collect();
             sum.map_or_else(|| v.clone(), |s| Val::Biw([s[0], s[1], s[2], s[3]]))
         }
+        (Val::Sh(a), Val::Sh(b)) => Val::Sh(a.iter().chain(b.iter()).copied().collect()),
+        (Val::Cp(Some(a), ae), Val::Cp(Some(b), be)) => match (&**a, &**b) {
+            (ClipPath::Shape(x, xb), ClipPath::Shape(y, yb)) if xb == yb => match add_shape(x, y) {
+                Some(s) => Val::Cp(Some(std::sync::Arc::new(ClipPath::Shape(s, *xb))), *ae || *be),
+                None => v.clone(),
+            },
+            _ => v.clone(),
+        },
+        (Val::Pair(a), Val::Pair(b)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
+            (Some(x), Some(y)) => Val::Pair((x, y)),
+            _ => v.clone(),
+        },
+        (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
+        (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
+        (Val::OptColor(Some(a)), Val::OptColor(Some(b))) => match add_values(&Val::C(*a), &Val::C(*b)) {
+            Val::C(c) => Val::OptColor(Some(c)),
+            _ => v.clone(),
+        },
+        (Val::Positions(a), Val::Positions(b)) => zip_lists(a, b, |p, q| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?))).map(Val::Positions).unwrap_or_else(|| v.clone()),
+        (Val::Adjust(Some((m, Some(a)))), Val::Adjust(Some((n, Some(b))))) if m == n => Val::Adjust(Some((*m, Some(a + b)))),
+        (Val::Axes(a), Val::Axes(b)) => zip_axes(a, b, |p, q| p + q).map(Val::Axes).unwrap_or_else(|| v.clone()),
+        (Val::Origin(a, az), Val::Origin(b, bz)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
+            (Some(x), Some(y)) => Val::Origin((x, y), az + bz),
+            _ => v.clone(),
+        },
         _ => v.clone(),
     }
 }
@@ -3271,7 +3772,8 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
             let Some((_, v)) = f.values.iter().find(|(q, _)| *q == pr) else { continue };
             let v = match f.composite.unwrap_or(composite) {
                 Composite::Replace => v.clone(),
-                Composite::Add | Composite::Accumulate => add_values(&underlying, v),
+                Composite::Add => add_values(&underlying, v),
+                Composite::Accumulate => accumulate_values(&underlying, v),
             };
             ks.push((f.offset, &f.easing, v));
         }
@@ -3320,7 +3822,13 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
-        (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, 0.5).is_some(),
+        (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
+        (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
+        (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),
+        (Val::OptColor(Some(_)), Val::OptColor(Some(_))) => true,
+        (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,
+        (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, _| p).is_some(),
+        (Val::Origin(x, _), Val::Origin(y, _)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::MotionPosition(MotionPosition::Coordinates(x,y)), Val::MotionPosition(MotionPosition::Coordinates(u,v))) =>
             lerp_pair(&(*x,*y),&(*u,*v),0.5).is_some(),
         (Val::MotionRotation(a), Val::MotionRotation(b)) => a.follows_path == b.follows_path,
@@ -3334,6 +3842,8 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, 0.5).is_some(),
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
+        (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
+        (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),
         _ => false,
     }
 }
@@ -3393,7 +3903,8 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
-                Composite::Add | Composite::Accumulate => add_values(&underlying, value),
+                Composite::Add => add_values(&underlying, value),
+                Composite::Accumulate => accumulate_values(&underlying, value),
             };
             Some((f.offset, composed))
         }).collect();
@@ -3470,9 +3981,70 @@ mod tests {
     }
 
     #[test]
+    fn discrete_properties_copy_keyframe_values() {
+        let mut declared = Vec::new();
+        props_declared("overflow", &mut declared);
+        props_declared("float", &mut declared);
+        props_declared("Float", &mut declared);
+        assert_eq!(declared, vec![Prop::Discrete("overflow-x"), Prop::Discrete("overflow-y"), Prop::Discrete("float")]);
+        let mut right = ComputedStyle::initial();
+        right.float = rabbithole_style::Float::Right;
+        let (a, b) = (get(&ComputedStyle::initial(), Prop::Discrete("float")), get(&right, Prop::Discrete("float")));
+        assert!(!interpolable(&a, &b));
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.6));
+        assert_eq!(s.float, rabbithole_style::Float::Right);
+        set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.4));
+        assert_eq!(s.float, rabbithole_style::Float::None);
+    }
+
+    #[test]
+    fn path_data_keeps_its_commands() {
+        use rabbithole_style::{BasicShape, ShapeCommand};
+        let Some(BasicShape::Shape { from, cmds, .. }) = path_data_as_shape(false, "M10 10 h 5 L 1,2 a 30,30 30 1,1 15,-5 z") else { panic!() };
+        assert_eq!(from, (Length::Px(10.0), Length::Px(10.0)));
+        assert_eq!(cmds[0], ShapeCommand::HLine { by: true, x: Length::Px(5.0) });
+        assert_eq!(cmds[1], ShapeCommand::Line { by: false, x: Length::Px(1.0), y: Length::Px(2.0) });
+        assert!(matches!(cmds[2], ShapeCommand::Arc { by: true, cw: true, large: true, .. }));
+        assert_eq!(cmds[3], ShapeCommand::Close);
+        assert!(path_data_as_shape(false, "M 0 0 z 5").is_none());
+    }
+
+    #[test]
+    fn font_values_interpolate() {
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::FontWeight, &interpolate(&Val::F(100.0), &Val::F(900.0), 0.3));
+        assert_eq!(s.font_weight, 340);
+        set(&mut s, Prop::FontStretch, &interpolate(&Val::F(100.0), &Val::F(200.0), -2.0));
+        assert_eq!(s.font_stretch, 0.0);
+        let axes = |v: &[([u8; 4], f32)]| Val::Axes(axes_of(v));
+        assert_eq!(interpolate(&axes(&[(*b"wght", 100.0), (*b"wdth", 50.0)]), &axes(&[(*b"wdth", 150.0), (*b"wght", 300.0)]), 0.5), axes(&[(*b"wdth", 100.0), (*b"wght", 200.0)]));
+        assert!(!interpolable(&axes(&[(*b"wght", 1.0)]), &axes(&[(*b"wdth", 1.0)])));
+        let mut declared = Vec::new();
+        props_declared("font", &mut declared);
+        assert!(declared.contains(&Prop::FontWeight) && declared.contains(&Prop::Discrete("font-variant-caps")));
+    }
+
+    #[test]
+    fn filters_pad_accumulate_and_clamp() {
+        use rabbithole_style::FilterOp::*;
+        // The shorter list takes the identities of the longer one's tail.
+        assert_eq!(lerp_filters(&[Brightness(0.5)], &[Brightness(0.0), Brightness(1.5)], 0.25), Some(vec![Brightness(0.375), Brightness(1.125)]));
+        assert_eq!(lerp_filters(&[Blur(1.0)], &[Sepia(1.0)], 0.5), None);
+        assert!(interpolable(&Val::Fl(vec![]), &Val::Fl(vec![HueRotate(1.0)])));
+        // Amounts whose identity is 1 accumulate as a + b - 1; the result is
+        // clamped only when applied.
+        assert_eq!(accumulate_values(&Val::Fl(vec![Brightness(0.25)]), &Val::Fl(vec![Brightness(0.5)])), Val::Fl(vec![Brightness(-0.25)]));
+        assert_eq!(add_values(&Val::Fl(vec![Blur(1.0)]), &Val::Fl(vec![Blur(2.0)])), Val::Fl(vec![Blur(1.0), Blur(2.0)]));
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::Filter, &Val::Fl(vec![Sepia(-1.0), Brightness(-0.25), Blur(-2.0)]));
+        assert_eq!(s.filters, vec![Sepia(0.0), Brightness(0.0), Blur(0.0)]);
+    }
+
+    #[test]
     fn shadows_interpolate_pairwise() {
         use rabbithole_style::Shadow;
-        let black = Shadow { x: 100.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::BLACK, inset: false };
+        let black = Shadow { x: 100.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::BLACK, inset: false, wide: false };
         let lime = Shadow { color: rabbithole_gfx::Color::rgb(0, 255, 0), ..black };
         let mid = lerp_shadows(&[black], &[lime], 0.5).unwrap();
         assert_eq!(mid[0].color, rabbithole_gfx::Color::rgb(0, 128, 0));
@@ -3480,6 +4052,15 @@ mod tests {
         assert_eq!((fade[0].x, fade[0].color.a), (50.0, 128));
         let inset = Shadow { inset: true, ..lime };
         assert!(lerp_shadows(&[black], &[inset], 0.5).is_none());
+        // Premultiplied channels divide by the clamped alpha.
+        let out = lerp_shadows(&[lime], &[], -0.3).unwrap();
+        assert_eq!(out[0].color, rabbithole_gfx::Color::rgb(0, 255, 0));
+        // A color that is not legacy interpolates in Oklab.
+        let wide = Shadow { color: rabbithole_gfx::Color::WHITE, wide: true, ..black };
+        let mid = lerp_shadows(&[black], &[wide], 0.6).unwrap();
+        assert_eq!(mid[0].color, rabbithole_gfx::Color::rgb(128, 128, 128));
+        // Adding shadows appends them.
+        assert_eq!(add_values(&Val::Sh(vec![black]), &Val::Sh(vec![lime])), Val::Sh(vec![black, lime]));
     }
 
     #[test]

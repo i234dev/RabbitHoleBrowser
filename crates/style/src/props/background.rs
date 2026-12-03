@@ -1269,6 +1269,22 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             let vals: Option<Vec<Length>> = values::split_commas(comps)
                 .iter()
                 .map(|l| {
+                    // An edge and an offset from it (`right 10px`).
+                    if let [edge, offset] = l.as_slice() {
+                        let offset = super::len_no_auto(offset, ctx)?;
+                        let (px, pct) = match offset {
+                            Length::Px(v) => (v, 0.0),
+                            Length::Percent(p) => (0.0, p),
+                            Length::Calc(v, p) => (v, p),
+                            _ => return None,
+                        };
+                        return match values::ident(edge)?.as_str() {
+                            "left" | "top" => Some(offset),
+                            "right" | "bottom" if px == 0.0 => Some(Length::Percent(100.0 - pct)),
+                            "right" | "bottom" => Some(Length::Calc(-px, 100.0 - pct)),
+                            _ => None,
+                        };
+                    }
                     if l.len() != 1 {
                         return None;
                     }

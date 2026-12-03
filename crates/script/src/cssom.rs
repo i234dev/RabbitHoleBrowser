@@ -9,9 +9,12 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
+mod effects;
+mod fonts;
 mod grid;
 mod images;
 mod svg;
+mod keywords;
 mod shapes;
 
 /// Serialize CSS tokens back to text.
@@ -1196,7 +1199,8 @@ fn color_css(c: rabbithole_gfx::Color) -> String {
 }
 
 fn px(v: f32) -> String {
-    format!("{}px", (v * 1000.0).round() / 1000.0)
+    // (`+ 0.0` turns a negative zero into zero.)
+    format!("{}px", (v * 1000.0).round() / 1000.0 + 0.0)
 }
 
 fn length_css(l: &Length, base: f32) -> String {
@@ -1416,7 +1420,7 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         }
     }
     // Flow-relative box shorthands combine their longhands.
-    if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline")) {
+    if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline") || matches!(prop, "margin" | "inset" | "border-width" | "border-style")) {
         let values: Vec<String> = longhands.iter().map(|l| computed_value(n, l)).collect::<Option<_>>()?;
         let texts: Vec<&str> = values.iter().map(String::as_str).collect();
         return Some(combine_box(&texts).unwrap_or_default());
@@ -1459,6 +1463,8 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         "grid-template-columns" | "grid-template-rows" => true,
         "width" | "height" | "inline-size" | "block-size" => true,
         "transform" => !s.transform.is_empty(),
+        "transform-origin" => pct(&s.transform_origin.0) || pct(&s.transform_origin.1),
+        "perspective-origin" => s.transform3d.as_ref().is_some_and(|t| pct(&t.perspective_origin.0) || pct(&t.perspective_origin.1)),
         "margin-top" => pct(&s.margin.top),
         "margin-right" => pct(&s.margin.right),
         "margin-bottom" => pct(&s.margin.bottom),
@@ -1622,6 +1628,8 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
     if let Some(value) = alignment::computed(s, prop) { return value; }
+    if let Some(value) = keywords::computed(s, prop) { return value; }
+    if let Some(value) = fonts::computed(s, prop, &|| computed_from_style(s, "font-family", r, cb)) { return value; }
     match prop {
         "grid-template-columns" => grid::computed(&s.grid_template_columns),
         "grid-template-rows" => grid::computed(&s.grid_template_rows),
@@ -1689,9 +1697,18 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "break-inside" => rabbithole_style::props::multicol::break_css(s.break_inside).into(),
         "orphans" => s.orphans.to_string(),
         "widows" => s.widows.to_string(),
-        "column-gap" => {
-            if s.column_gap_normal { "normal".into() } else { length_css(&s.column_gap, cb.w) }
+        "column-gap" | "grid-column-gap" => {
+            if s.column_gap_normal { "normal".into() } else { position_css(&s.column_gap) }
         }
+        "row-gap" | "grid-row-gap" => {
+            if s.row_gap_normal { "normal".into() } else { position_css(&s.row_gap) }
+        }
+        "gap" | "grid-gap" => {
+            let (row, column) = (computed_from_style(s, "row-gap", r, cb), computed_from_style(s, "column-gap", r, cb));
+            if row == column { row } else { format!("{row} {column}") }
+        }
+        "flex-basis" => if s.flex_basis_content { "content".into() } else { position_css(&s.flex_basis) },
+        "flex" => format!("{} {} {}", effects::num(s.flex_grow), effects::num(s.flex_shrink), computed_from_style(s, "flex-basis", r, cb)),
         "shape-outside" => shapes::computed(s.shape_outside.as_deref(), s.shape_outside_position_explicit, rabbithole_style::ShapeBox::Margin),
         "shape-margin" => position_css(&s.shape_margin),
         "offset-path" => shapes::computed(s.motion().path.as_deref(),s.motion().explicit_center,rabbithole_style::ShapeBox::Border),
@@ -1942,10 +1959,18 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             Some(rabbithole_style::BackgroundSize::Explicit(w, h)) => format!("{} {}", position_css(w), position_css(h)),
             _ => "auto".into(),
         },
-        "background-position" => match s.background_layers.first() {
-            Some(l) => format!("{} {}", position_css(&l.position.0), position_css(&l.position.1)),
-            None => "0% 0%".into(),
-        },
+        "background-position" | "background-position-x" | "background-position-y" => {
+            let one = |p: &(Length, Length)| match prop {
+                "background-position-x" => position_css(&p.0),
+                "background-position-y" => position_css(&p.1),
+                _ => format!("{} {}", position_css(&p.0), position_css(&p.1)),
+            };
+            if s.background_layers.is_empty() {
+                one(&(Length::Percent(0.0), Length::Percent(0.0)))
+            } else {
+                s.background_layers.iter().map(|l| one(&l.position)).collect::<Vec<_>>().join(", ")
+            }
+        }
         "direction" => if s.direction == rabbithole_style::Direction::Rtl { "rtl".into() } else { "ltr".into() },
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),
@@ -1983,36 +2008,45 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::VerticalAlign::Super => "super".into(),
             rabbithole_style::VerticalAlign::Length(v) => px(v),
         },
-        "word-spacing" => match s.spacing_pct.map(|p| p[1]).filter(|p| p.1 != 0.0) {
-            Some((v, p)) if v == 0.0 => format!("{}%", images::number(p)),
-            Some((v, p)) => format!("calc({}% + {})", images::number(p), px(v)),
-            None => px(s.word_spacing),
+        "filter" => effects::filters(&s.filters),
+        "backdrop-filter" => effects::filters(&s.backdrop_filters),
+        "box-shadow" => effects::shadows(&s.box_shadow, true),
+        "clip-path" => match s.clip_path.as_deref() {
+            Some(rabbithole_style::ClipPath::Url(id)) if id.contains(':') => format!("url(\"{id}\")"),
+            Some(rabbithole_style::ClipPath::Url(id)) => format!("url(\"#{id}\")"),
+            other => shapes::computed(other, true, rabbithole_style::ShapeBox::Border),
         },
-        "writing-mode" => match (s.writing_mode, s.writing_sideways) {
-            (rabbithole_style::WritingMode::HorizontalTb, _) => "horizontal-tb",
-            (rabbithole_style::WritingMode::VerticalRl, false) => "vertical-rl",
-            (rabbithole_style::WritingMode::VerticalRl, true) => "sideways-rl",
-            (rabbithole_style::WritingMode::VerticalLr, _) => "vertical-lr",
-            (rabbithole_style::WritingMode::SidewaysLr, _) => "sideways-lr",
-        }
-        .into(),
-        "unicode-bidi" => match s.unicode_bidi {
-            rabbithole_style::UnicodeBidi::Normal => "normal",
-            rabbithole_style::UnicodeBidi::Embed => "embed",
-            rabbithole_style::UnicodeBidi::Isolate => "isolate",
-            rabbithole_style::UnicodeBidi::BidiOverride => "bidi-override",
-            rabbithole_style::UnicodeBidi::IsolateOverride => "isolate-override",
-            rabbithole_style::UnicodeBidi::Plaintext => "plaintext",
-        }
-        .into(),
-        "text-overflow" => match &s.text_overflow {
-            rabbithole_style::TextOverflow::Clip => "clip".into(),
-            rabbithole_style::TextOverflow::Ellipsis => "ellipsis".into(),
-            rabbithole_style::TextOverflow::String(t) => tokens_to_css(&[Token::String(t.clone())]),
+        "text-shadow" => effects::shadows(&s.text_shadow, false),
+        "word-spacing" => match s.spacing_pct.map(|p| p[1]) {
+            // (An animated value no longer matches its percentage.)
+            Some((v, p)) if p != 0.0 && (v + p * s.font_size / 100.0 - s.word_spacing).abs() < 1e-3 => {
+                if v == 0.0 { format!("{}%", effects::num(p)) } else { position_css(&Length::Calc(v, p)) }
+            }
+            _ => px(s.word_spacing),
         },
+        "outline-width" => px(s.outline_width),
+        "outline-color" => color_css(s.outline_color.unwrap_or(s.color)),
+        "tab-size" => if s.tab_size_length { px(s.tab_size) } else { effects::num(s.tab_size) },
+        "object-position" => format!("{} {}", position_css(&s.object_position.0), position_css(&s.object_position.1)),
+        // (Percentages resolve against the border box when there is one.)
+        "transform-origin" | "perspective-origin" => {
+            let (x, y) = if prop == "transform-origin" { s.transform_origin } else { s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin) };
+            let side = |l: &Length, base: f32| if r.w > 0.0 || r.h > 0.0 { length_css(l, base) } else { position_css(l) };
+            let mut out = format!("{} {}", side(&x, r.w), side(&y, r.h));
+            let z = if prop == "transform-origin" { s.transform3d.as_ref().map_or(0.0, |t| t.origin_z) } else { 0.0 };
+            if z != 0.0 {
+                out.push(' ');
+                out.push_str(&px(z));
+            }
+            out
+        }
+        "outline-offset" => if s.outline_offset_inset { "inset".into() } else { px(s.outline_offset) },
+        "flex-grow" => effects::num(s.flex_grow),
+        "flex-shrink" => effects::num(s.flex_shrink),
+        "order" => s.order.to_string(),
         "user-select" => "auto".into(),
         "content" => "normal".into(),
-        p if p.starts_with("transition-") || p.starts_with("animation-") => timing_css(s, p).unwrap_or_default(),
+        p if p.starts_with("transition") || p.starts_with("animation") => timing_css(s, p).unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -2140,6 +2174,28 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
         "animation-direction" => list(s.animations.iter().map(|a| a.direction.clone()).collect(), "normal"),
         "animation-fill-mode" => list(s.animations.iter().map(|a| a.fill_mode.clone()).collect(), "none"),
         "animation-play-state" => list(s.animations.iter().map(|a| if a.paused { "paused" } else { "running" }.to_string()).collect(), "running"),
+        // Shorthands: the values that differ from the initial ones.
+        "transition" => list(s.transitions.iter().map(|t| {
+            let mut parts: Vec<String> = Vec::new();
+            if t.property != "all" { parts.push(t.property.clone()); }
+            if t.duration != 0.0 || t.delay != 0.0 { parts.push(secs(t.duration)); }
+            if t.timing != "ease" { parts.push(t.timing.clone()); }
+            if t.delay != 0.0 { parts.push(secs(t.delay)); }
+            if t.allow_discrete { parts.push("allow-discrete".into()); }
+            if parts.is_empty() { "all".into() } else { parts.join(" ") }
+        }).collect(), "all"),
+        "animation" => list(s.animations.iter().map(|a| {
+            let mut parts: Vec<String> = Vec::new();
+            if a.duration != 0.0 || a.delay != 0.0 { parts.push(secs(a.duration)); }
+            if a.timing != "ease" { parts.push(a.timing.clone()); }
+            if a.delay != 0.0 { parts.push(secs(a.delay)); }
+            match a.iterations { Some(n) if n == 1.0 => {}, Some(n) => parts.push(format!("{n}")), None => parts.push("infinite".into()) }
+            if a.direction != "normal" { parts.push(a.direction.clone()); }
+            if a.fill_mode != "none" { parts.push(a.fill_mode.clone()); }
+            if a.paused { parts.push("paused".into()); }
+            if a.name != "none" || parts.is_empty() { parts.push(a.name.clone()); }
+            parts.join(" ")
+        }).collect(), "none"),
         _ => return None,
     })
 }

@@ -214,6 +214,11 @@ fn shadows_outline_filter() {
     // opacity() among other filter functions stays in the filter chain.
     assert!((s.opacity - 0.8).abs() < 1e-5);
     assert_eq!(s.filters, vec![FilterOp::Opacity(0.5), FilterOp::Blur(2.0)]);
+    // Calculated amounts are clamped and percentages are fractions.
+    let s = one("filter: brightness(calc(300%)) contrast(calc(-10)) grayscale(calc(2)) hue-rotate(calc(90deg))");
+    assert_eq!(s.filters, vec![FilterOp::Brightness(3.0), FilterOp::Contrast(0.0), FilterOp::Grayscale(1.0), FilterOp::HueRotate(std::f32::consts::FRAC_PI_2)]);
+    let s = one("box-shadow: color(srgb 0 0 0) 1px 1px, rgb(0 0 0) 1px 1px");
+    assert!(s.box_shadow[0].wide && !s.box_shadow[1].wide);
     // A lone opacity() is folded into opacity.
     let s = one("opacity: 0.8; filter: opacity(0.5)");
     assert!((s.opacity - 0.4).abs() < 1e-5 && s.filters.is_empty());
@@ -342,17 +347,33 @@ fn hover_state_matching() {
 }
 
 #[test]
+fn rare_properties_inherit_except_will_change() {
+    let (doc, t) = styled(
+        "<div><p>x</p></div><span>y</span>",
+        "div { caret-color: red; will-change: Transform, top; quotes: none; font-synthesis: style } span { font-synthesis-position: none }",
+    );
+    let (div, p, span) = (style_of(&doc, &t, "div"), style_of(&doc, &t, "p"), style_of(&doc, &t, "span"));
+    assert_eq!(div.rare().will_change.as_deref(), Some("Transform, top"));
+    assert_eq!(p.rare().will_change, None);
+    assert_eq!(p.rare().caret_color, Some(Color::rgb(255, 0, 0)));
+    assert_eq!((p.rare().quotes, p.rare().font_synthesis_weight, p.rare().font_synthesis_position), (1, false, false));
+    assert!(!span.rare().font_synthesis_position && span.rare().font_synthesis_weight);
+    assert!(style_of(&doc, &t, "body").rare.is_none(), "untouched styles keep no rare group");
+}
+
+#[test]
 fn font_stretch_property_and_shorthand() {
     let (doc, t) = styled(
         "<p>x</p><span>y</span><b>z</b><i>w</i>",
         "p { font-stretch: semi-expanded } span { font-width: 60% } b { font: condensed bold 12px serif } i { font-stretch: 75%; font: 10px serif } body { font-stretch: expanded }",
     );
-    assert_eq!(style_of(&doc, &t, "p").font_stretch, 112);
-    assert_eq!(style_of(&doc, &t, "span").font_stretch, 60);
-    assert_eq!(style_of(&doc, &t, "b").font_stretch, 75);
+    assert_eq!(style_of(&doc, &t, "p").font_stretch, 112.5);
+    assert_eq!(style_of(&doc, &t, "p").font_stretch_percent(), 112);
+    assert_eq!(style_of(&doc, &t, "span").font_stretch, 60.0);
+    assert_eq!(style_of(&doc, &t, "b").font_stretch, 75.0);
     assert_eq!(style_of(&doc, &t, "b").font_weight, 700);
-    assert_eq!(style_of(&doc, &t, "i").font_stretch, 100, "the shorthand resets the width");
-    assert_eq!(style_of(&doc, &t, "body").font_stretch, 125);
+    assert_eq!(style_of(&doc, &t, "i").font_stretch, 100.0, "the shorthand resets the width");
+    assert_eq!(style_of(&doc, &t, "body").font_stretch, 125.0);
 }
 
 #[test]
@@ -759,13 +780,16 @@ fn clip_path_basic_shapes() {
     );
     assert_eq!(
         clip("rect(auto 10px 20px auto)"),
-        Some(ClipPath::Shape(BasicShape::Rect { edges: [Length::Auto, px(10.0), px(20.0), Length::Auto], radii: [zero; 4] }, ShapeBox::Border))
+        Some(ClipPath::Shape(BasicShape::Inset { insets: [pc(0.0), Length::Calc(-10.0, 100.0), Length::Calc(-20.0, 100.0), pc(0.0)], radii: [zero; 4] }, ShapeBox::Border))
     );
     assert_eq!(
         clip("polygon(evenodd, 0 0, 100% 0, 50% 100%)"),
         Some(ClipPath::Shape(BasicShape::Polygon { evenodd: true, points: vec![(px(0.0), px(0.0)), (pc(100.0), px(0.0)), (pc(50.0), pc(100.0))], round: 0.0 }, ShapeBox::Border))
     );
     assert!(matches!(clip("path(evenodd, 'M0 0 L10 0 L10 10 Z')"), Some(ClipPath::Shape(BasicShape::Path { evenodd: true, .. }, _))));
+    // xywh() and rect() compute to inset().
+    assert!(matches!(clip("xywh(0 1% 2px 3%)"), Some(ClipPath::Shape(BasicShape::Inset { insets: [Length::Percent(1.0), Length::Calc(-2.0, 100.0), Length::Percent(96.0), Length::Px(0.0)], .. }, _))));
+    assert!(matches!(clip("rect(auto 1% auto 2px)"), Some(ClipPath::Shape(BasicShape::Inset { insets: [Length::Percent(0.0), Length::Percent(99.0), Length::Percent(0.0), Length::Px(2.0)], .. }, _))));
     for invalid in ["path('')", "path('M1 2 L3')", "path(evenodd extra, 'M1 2')"] {
         assert!(clip(invalid).is_none(), "{invalid}");
     }

@@ -2895,12 +2895,20 @@ fn is_inherited(name: &str) -> bool {
             | "caption-side" | "empty-cells" | "list-style-image" | "text-align-last" | "hyphens" | "font-family-x"
             | "accent-color" | "color-scheme" | "font-variation-settings" | "text-emphasis" | "text-emphasis-style"
             | "text-emphasis-color" | "text-emphasis-position" | "ruby-position" | "line-break" | "text-wrap-style" | "text-autospace"
-            | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
+            | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
+            | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
+            | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing" | "font-width"
             | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
 }
 
 /// Copy the field(s) named by `prop` from `from` into `to`.
+/// Copy the computed value of `prop` from `from` to `to` (discretely
+/// animated properties).
+pub fn copy_computed_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
+    copy_property(prop, from, to);
+}
+
 fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
     match prop {
         "display" => {
@@ -3075,6 +3083,22 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "font-synthesis" => {
             to.font_synthesis_style = from.font_synthesis_style;
             to.font_synthesis_small_caps = from.font_synthesis_small_caps;
+            if from.rare.is_some() || to.rare.is_some() {
+                let (weight, position) = (from.rare().font_synthesis_weight, from.rare().font_synthesis_position);
+                let t = to.rare_mut();
+                (t.font_synthesis_weight, t.font_synthesis_position) = (weight, position);
+            }
+        }
+        "font-synthesis-weight" | "font-synthesis-position" | "caret-color" => {
+            if from.rare.is_some() || to.rare.is_some() {
+                let r = from.rare().into_owned();
+                let t = to.rare_mut();
+                match prop {
+                    "font-synthesis-weight" => t.font_synthesis_weight = r.font_synthesis_weight,
+                    "font-synthesis-position" => t.font_synthesis_position = r.font_synthesis_position,
+                    _ => t.caret_color = r.caret_color,
+                }
+            }
         }
         "font-synthesis-style" => to.font_synthesis_style = from.font_synthesis_style,
         "font-synthesis-small-caps" => to.font_synthesis_small_caps = from.font_synthesis_small_caps,
@@ -3262,6 +3286,18 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         | "background-origin" | "background-clip" => {
             to.background_layers = from.background_layers.clone();
             to.background_image = from.background_image.clone();
+        }
+        "background-position-x" | "background-position-y" => {
+            let x = prop.ends_with('x');
+            let initial = [BackgroundLayer::default()];
+            let src: &[BackgroundLayer] = if from.background_layers.is_empty() { &initial } else { &from.background_layers };
+            if to.background_layers.is_empty() {
+                to.background_layers.push(BackgroundLayer::default());
+            }
+            for (i, layer) in to.background_layers.iter_mut().enumerate() {
+                let p = src[i % src.len()].position;
+                if x { layer.position.0 = p.0 } else { layer.position.1 = p.1 }
+            }
         }
         "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" | "mask-size" | "-webkit-mask-size" | "mask-position" | "-webkit-mask-position"
         | "mask-repeat" | "-webkit-mask-repeat" | "mask-origin" | "-webkit-mask-origin" | "mask-clip" | "-webkit-mask-clip"
@@ -3463,7 +3499,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "content" => to.content = from.content.clone(),
         "counter-reset" | "counter-set" => to.counter_reset = from.counter_reset.clone(),
         "counter-increment" => to.counter_increment = from.counter_increment.clone(),
-        "quotes" => to.quotes = from.quotes.clone(),
+        "quotes" => {
+            to.quotes = from.quotes.clone();
+            if from.rare.is_some() || to.rare.is_some() {
+                to.rare_mut().quotes = from.rare().quotes;
+            }
+        }
         "pointer-events" => to.pointer_events = from.pointer_events,
         "user-select" => to.user_select = from.user_select,
         "resize" => to.resize = from.resize,
@@ -3494,6 +3535,9 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "isolation" | "will-change" => {
             to.creates_stacking_context = from.creates_stacking_context;
             to.isolate = from.isolate;
+            if prop == "will-change" && (from.rare.is_some() || to.rare.is_some()) {
+                to.rare_mut().will_change = from.rare().will_change.clone();
+            }
         }
         "mix-blend-mode" => {
             to.creates_stacking_context = from.creates_stacking_context;
@@ -4679,7 +4723,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "font-stretch" | "font-width" => {
-            if let Some(w) = values::font_stretch(c0) {
+            if let Some(w) = values::font_stretch_value(c0) {
                 style.font_stretch = w;
             }
         }
@@ -4696,7 +4740,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             if let Some(f) = parse_font_shorthand(value) {
                 // Size was applied in pass 1; reset the rest to initial first.
                 style.font_style = f.style.unwrap_or(FontStyle::Normal);
-                style.font_stretch = f.stretch.unwrap_or(100);
+                style.font_stretch = f.stretch.map_or(100.0, values::keyword_stretch_exact);
                 style.font_weight = match &f.weight {
                     Some(w) => weight_of(w, parent).unwrap_or(400),
                     None => 400,
