@@ -533,15 +533,16 @@ impl Context {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_rgba8(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: u32, h: u32, format: u32, ty: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
-        let (id, face, l) = self.sub_target(target, level, x, y, z, w as i32, h as i32, 1)?;
+    pub fn tex_sub_image_rgba8(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: u32, h: u32, d: u32, format: u32, ty: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
+        let d = d.max(1);
+        let (id, face, l) = self.sub_target(target, level, x, y, z, w as i32, h as i32, d as i32)?;
         format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
         if !matches!(l.fmt.kind, Kind::Float | Kind::Uint) {
             return Err(Error::InvalidOperation);
         }
         let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
-        let texels = self.decode_rgba8(w, h, 1, &l.fmt, rgba, &unpack)?;
-        self.write_region(id, face, level as u32, [x, y, z], [w, h, 1], &texels);
+        let texels = self.decode_rgba8(w, h, d, &l.fmt, rgba, &unpack)?;
+        self.write_region(id, face, level as u32, [x, y, z], [w, h, d], &texels);
         Ok(())
     }
 

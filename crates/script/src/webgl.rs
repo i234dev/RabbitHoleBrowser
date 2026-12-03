@@ -345,7 +345,7 @@ enum Command {
     /// target, level, internal, format, type, w, h, d, rgba, flip, premultiply
     TexImageDom(u32, i32, u32, u32, u32, u32, u32, u32, Vec<u8>, bool, bool),
     /// target, level, x, y, z, w, h, format, type, rgba, flip, premultiply
-    TexSubImageDom(u32, i32, i32, i32, i32, u32, u32, u32, u32, Vec<u8>, bool, bool),
+    TexSubImageDom(u32, i32, i32, i32, i32, u32, u32, u32, u32, u32, Vec<u8>, bool, bool),
     TexStorage(u32, i32, u32, i32, i32, i32),
     CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
     CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
@@ -597,7 +597,7 @@ impl Command {
                 Self::TexSubImageX(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32, u!(10), u!(11), byte_source(realm, &arg(args, 12))?, unpack)
             }
             "texImageDom" => Self::TexImageDom(u!(2), n!(3) as i32, u!(4), u!(5), u!(6), u!(7), u!(8), u!(9), byte_source(realm, &arg(args, 10))?, b!(11), b!(12)),
-            "texSubImageDom" => Self::TexSubImageDom(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, u!(7), u!(8), u!(9), u!(10), byte_source(realm, &arg(args, 11))?, b!(12), b!(13)),
+            "texSubImageDom" => Self::TexSubImageDom(u!(2), n!(3) as i32, n!(4) as i32, n!(5) as i32, n!(6) as i32, u!(7), u!(8), u!(9), u!(10), u!(11), byte_source(realm, &arg(args, 12))?, b!(13), b!(14)),
             "getTexParameter" => Self::GetTexParameter(u!(2), u!(3)),
             "texImage" => Self::TexImage(
                 u!(2),
@@ -1108,8 +1108,8 @@ impl Command {
                     ctx.tex_image_rgba8(target, level, internal, format, ty, w, h, d, &rgba, flip, premultiply)?;
                     Reply::Void
                 }
-                Self::TexSubImageDom(target, level, x, y, z, w, h, format, ty, rgba, flip, premultiply) => {
-                    ctx.tex_sub_image_rgba8(target, level, x, y, z, w, h, format, ty, &rgba, flip, premultiply)?;
+                Self::TexSubImageDom(target, level, x, y, z, w, h, d, format, ty, rgba, flip, premultiply) => {
+                    ctx.tex_sub_image_rgba8(target, level, x, y, z, w, h, d, format, ty, &rgba, flip, premultiply)?;
                     Reply::Void
                 }
                 Self::TexParameter(target, name, value) => {
