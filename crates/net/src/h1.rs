@@ -158,7 +158,9 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
             line.clear();
             let n = io.read_until(b'\n', &mut line)?;
             if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed in response head"));
+                // A close after the status line ends the head, as in
+                // browsers (servers and `.asis` files omit the blank line).
+                break;
             }
             total += n;
             if total > 256 * 1024 {
@@ -433,6 +435,15 @@ mod tests {
         assert!(head.http10);
         assert_eq!(body, b"until close");
         assert!(!reused);
+    }
+
+    #[test]
+    fn close_after_header_lines_ends_the_head() {
+        let port = serve_once(b"HTTP/1.1 444 HI\ndouble-trouble:\ndouble-trouble:\n");
+        let (head, body, _) = get(port);
+        assert_eq!(head.status, 444);
+        assert_eq!(head.headers, vec![("double-trouble".to_string(), String::new()), ("double-trouble".to_string(), String::new())]);
+        assert!(body.is_empty());
     }
 
     #[test]
