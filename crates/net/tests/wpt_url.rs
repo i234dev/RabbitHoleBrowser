@@ -27,7 +27,37 @@ fn components(u: &Url) -> Vec<(&'static str, String)> {
 
 fn load(name: &str) -> Option<Value> {
     let text = std::fs::read_to_string(root().join("url/resources").join(name)).ok()?;
-    serde_json::from_str(&text).ok()
+    serde_json::from_str(&text).ok().or_else(|| serde_json::from_str(&replace_lone_surrogates(&text)).ok())
+}
+
+/// serde_json rejects escaped lone surrogates (IdnaTestV2.json has some);
+/// replace them with U+FFFD as a USVString conversion would.
+fn replace_lone_surrogates(text: &str) -> String {
+    let unit = |s: &str| s.get(2..6).and_then(|h| u16::from_str_radix(h, 16).ok()).filter(|_| s.starts_with("\\u"));
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("\\u") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        // An escaped backslash before "u" is not an escape.
+        let escaped = out.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1;
+        match unit(rest) {
+            Some(0xD800..=0xDBFF) if !escaped && matches!(unit(&rest[6..]), Some(0xDC00..=0xDFFF)) => {
+                out.push_str(&rest[..12]);
+                rest = &rest[12..];
+            }
+            Some(0xD800..=0xDFFF) if !escaped => {
+                out.push_str("\\uFFFD");
+                rest = &rest[6..];
+            }
+            _ => {
+                out.push_str(&rest[..2]);
+                rest = &rest[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[test]
@@ -118,8 +148,19 @@ fn setters() {
 }
 
 #[test]
+fn toascii() {
+    host_cases("toascii.json", 99);
+}
+
+#[test]
 fn idna_v2() {
-    let Some(data) = load("IdnaTestV2.json") else { return };
+    host_cases("IdnaTestV2.json", 99);
+}
+
+/// Host test data (`input` and `output`, null on failure), run through the
+/// URL parser as `https://{input}/x`.
+fn host_cases(name: &str, min_percent: usize) {
+    let Some(data) = load(name) else { return };
     let verbose = std::env::var_os("RH_URL_VERBOSE").is_some();
     let (mut pass, mut total) = (0, 0);
     for case in data.as_array().unwrap() {
@@ -136,9 +177,9 @@ fn idna_v2() {
         if ok {
             pass += 1;
         } else if verbose {
-            eprintln!("IDNA FAIL {input:?}: got {got:?} expected {:?}", case["output"]);
+            eprintln!("{name} FAIL {input:?}: got {got:?} expected {:?}", case["output"]);
         }
     }
-    eprintln!("IdnaTestV2: {pass}/{total}");
-    assert!(pass * 100 >= total * 50, "IDNA regressed: {pass}/{total}");
+    eprintln!("{name}: {pass}/{total}");
+    assert!(pass * 100 >= total * min_percent, "IDNA regressed: {name} {pass}/{total}");
 }

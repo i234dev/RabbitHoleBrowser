@@ -218,6 +218,23 @@ fn set_render_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     Ok(Value::Undefined)
 }
 
+/// `setResourceTimingHook(fn)`: receives arrays of subresource timing
+/// records (see `ScriptHost::deliver_resource_timings`).
+fn set_resource_timing_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let f = arg(args, 0);
+    root_value(realm, &f);
+    state().borrow_mut().resource_timing_hook = Some(f);
+    Ok(Value::Undefined)
+}
+
+/// `setResourceTimingWanted(bool)`: false while perf.js would drop every
+/// new resource entry; records are then discarded before any script work.
+fn set_resource_timing_wanted(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let wanted = realm.to_boolean(&arg(args, 0));
+    state().borrow_mut().resource_timing_wanted = wanted;
+    Ok(Value::Undefined)
+}
+
 /// `setRenderObservers(active)`: whether any IntersectionObserver /
 /// ResizeObserver is observing (the host only runs the hook then).
 fn set_render_observers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -800,6 +817,7 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
+        "resourcetiming" => (include_str!("js/resource_timing.js"), "rabbithole:resource_timing.js"),
         "typedom" => (include_str!("js/typedom.js"), "rabbithole:typedom.js"),
         "canvas" => (include_str!("js/canvas.js"), "rabbithole:canvas.js"),
         "sanitizer" => (include_str!("js/sanitizer.js"), "rabbithole:sanitizer.js"),
@@ -852,6 +870,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "idb", 5, crate::indexed_db::operation);
     realm.define_method(o, "inflate", 2, native_inflate);
     realm.define_method(o, "deflate", 2, native_deflate);
+    realm.define_method(o, "codecNew", 2, crate::compression::codec_new);
+    realm.define_method(o, "codecPush", 2, crate::compression::codec_push);
+    realm.define_method(o, "codecFinish", 1, crate::compression::codec_finish);
     crate::webcrypto::install(realm, o);
     crate::sockets::install(realm, o);
     crate::rtc::install(realm, o);
@@ -883,6 +904,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "registerProto", 2, register_proto);
     realm.define_method(o, "idl", 6, idl_function);
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
+    realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
+    realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
+    realm.define_method(o, "hasEventListener", 2, crate::events::has_event_listener);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "setFactory", 2, set_factory);

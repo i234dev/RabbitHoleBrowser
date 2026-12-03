@@ -114,6 +114,8 @@ pub struct HostState {
     /// Private property keys for URL <-> query-list GC edges. The keys do
     /// not root any instances; the owning objects hold the traced values.
     pub url_links: (rabbithole_js::SymbolId, rabbithole_js::SymbolId),
+    /// Request/Response internal slots (`fetch::FETCH_SLOTS` order).
+    pub fetch_slots: Vec<rabbithole_js::SymbolId>,
     /// Private GC edges for files in form entries and the source of each iterator.
     pub form_data_files: rabbithole_js::SymbolId,
     /// Forms currently constructing their entry list in this realm.
@@ -198,6 +200,11 @@ pub struct HostState {
     pub session_changes: Vec<SessionChange>,
     pub event_stack: Vec<ObjectId>,
     pub time_origin: f64,
+    /// perf.js function receiving subresource Resource Timing records.
+    pub resource_timing_hook: Option<Value>,
+    /// perf.js would keep new resource entries (buffer not full, or a
+    /// bufferfull listener or resource observer exists).
+    pub resource_timing_wanted: bool,
     pub console_marks: HashMap<String, f64>,
     pub console_counts: HashMap<String, u32>,
     pub pending_script_events: Vec<(NodeRef, &'static str)>,

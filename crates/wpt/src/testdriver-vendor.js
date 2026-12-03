@@ -46,11 +46,11 @@
       get() { return win.document && win.__rhTestDriverRealm === installed ? client : undefined; },
     });
   }, true);
-  self.__rhTestDriverDone = function (id, error) {
+  self.__rhTestDriverDone = function (id, error, value) {
     const p = pending.get(id);
     if (!p) return;
     pending.delete(id);
-    if (error) p.reject(new Error(error)); else p.resolve();
+    if (error) p.reject(new Error(error)); else p.resolve(value === null ? undefined : value);
   };
   function request(action, data, target = self) {
     const id = ++seq;
@@ -71,6 +71,16 @@
     return { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
   }
   internal.in_automation = true;
+  // WebDriver cookie commands on the context's associated cookies.
+  internal.delete_all_cookies = function (context) {
+    return request("delete_all_cookies", {}, context || self);
+  };
+  internal.get_all_cookies = function (context) {
+    return request("get_all_cookies", {}, context || self);
+  };
+  internal.get_named_cookie = function (name, context) {
+    return request("get_named_cookie", { name: String(name) }, context || self);
+  };
   internal.click = async function (element, coords) {
     const c = coords || inViewCenter(element);
     return request("click", { x: c.x, y: c.y }, element.ownerDocument.defaultView);

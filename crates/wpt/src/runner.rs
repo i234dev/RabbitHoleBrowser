@@ -167,6 +167,40 @@ fn apply_click_navigation(engine: &Engine, page: &mut Page, up: PointerUp) {
 }
 
 /// Perform one test_driver request with the engine's input pipeline.
+/// WebDriver cookie commands on the target document's associated cookies
+/// (None: not a cookie command).
+fn cookie_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Option<Result<Value, String>> {
+    let action = req["action"].as_str().unwrap_or("");
+    if !matches!(action, "delete_all_cookies" | "get_all_cookies" | "get_named_cookie") {
+        return None;
+    }
+    let Some(jar) = &engine.loader.fetcher.cookies else { return Some(Err("No cookie store".to_owned())) };
+    let mut jar = jar.lock().unwrap();
+    if action == "delete_all_cookies" {
+        jar.delete_associated(&page.url);
+        return Some(Ok(Value::Null));
+    }
+    let serialize = |c: &rabbithole_engine::net::Cookie| {
+        let mut o = serde_json::json!({
+            "name": c.name, "value": c.value, "path": c.path,
+            "domain": if c.host_only { c.domain.clone() } else { format!(".{}", c.domain) },
+            "secure": c.secure, "httpOnly": c.http_only,
+            "sameSite": match c.same_site.as_str() { "Strict" => "Strict", "None" => "None", _ => "Lax" },
+        });
+        if let Some(expiry) = c.expires {
+            o["expiry"] = Value::from(expiry);
+        }
+        o
+    };
+    let cookies = jar.associated(&page.url);
+    Some(Ok(if action == "get_all_cookies" {
+        Value::Array(cookies.iter().map(serialize).collect())
+    } else {
+        let name = req["name"].as_str().unwrap_or("");
+        cookies.iter().find(|c| c.name == name).map_or(Value::Null, serialize)
+    }))
+}
+
 fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<(), String> {
     let num = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
     let mut m = rabbithole_engine::Modifiers::default();
@@ -265,6 +299,8 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
     let mut engine = Engine::new_bundled_fonts_only();
     // Pages load their @font-face fonts, as in a browser.
     engine.loader.load_fonts = true;
+    // A cookie store for this test only (each test runs in its own child).
+    engine.loader.fetcher.cookies = Some(Arc::new(Mutex::new(rabbithole_engine::net::CookieJar::new())));
     // Like the reference browsers' WPT setups (and the reftest runner),
     // the Ahem test font is installed as a family.
     if let Some(data) = std::env::var_os("RH_WPT_AHEM").and_then(|p| std::fs::read(p).ok()) {
@@ -312,14 +348,17 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
                         return Err("Target document navigated".to_owned());
                     }
                 }
-                perform_test_driver(&engine, child, &req)
+                if let Some(result) = cookie_test_driver(&engine, child, &req) {
+                    return result;
+                }
+                perform_test_driver(&engine, child, &req).map(|()| Value::Null)
             })).unwrap_or_else(|| Err("Target browsing context was removed".to_owned()));
-            let err = match res {
-                Ok(()) => "null".to_string(),
-                Err(e) => Value::from(e).to_string(),
+            let (err, value) = match res {
+                Ok(value) => ("null".to_string(), value.to_string()),
+                Err(e) => (Value::from(e).to_string(), "null".to_string()),
             };
             if let Some(realm) = req["realm"].as_str() {
-                let complete = format!("self.__rhTestDriverRealm === {} && self.__rhTestDriverDone({id}, {err}); 0", Value::from(realm));
+                let complete = format!("self.__rhTestDriverRealm === {} && self.__rhTestDriverDone({id}, {err}, {value}); 0", Value::from(realm));
                 engine.with_browsing_context(&mut page, sender, |child| engine.eval_in_page(child, &complete));
             }
         }

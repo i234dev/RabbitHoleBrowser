@@ -1946,7 +1946,55 @@ impl Engine {
         ScriptOutcome::default()
     }
 
+    /// Resource Timing: hand finished subresource fetches to the top-level
+    /// page (frames' fetches included; one lock when nothing finished).
+    fn deliver_resource_timings(&self, page: &mut Page) {
+        if page.frame_depth != 0 {
+            return;
+        }
+        let events = {
+            let mut queue = self.loader.resource_timings.lock().unwrap();
+            if queue.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *queue)
+        };
+        let Some(mut host) = page.script.host.take() else { return };
+        let ms = |at: std::time::Instant| at.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
+        let records: Vec<_> = events.into_iter().map(|e| rabbithole_script::ResourceTiming {
+            name: e.request_url.to_string(),
+            url: e.url.to_string(),
+            initiator_type: match e.dest {
+                rabbithole_net::Destination::Image => "img",
+                rabbithole_net::Destination::Style => "link",
+                rabbithole_net::Destination::Script => "script",
+                rabbithole_net::Destination::Font => "css",
+                rabbithole_net::Destination::IFrame => "iframe",
+                rabbithole_net::Destination::Frame => "frame",
+                rabbithole_net::Destination::Audio => "audio",
+                rabbithole_net::Destination::Video => "video",
+                _ => "other",
+            },
+            start_ms: ms(e.started),
+            response_ms: ms(e.response_at),
+            status: e.status,
+            response_type: e.response_type,
+            redirected: e.redirected,
+            cross_origin_redirect: e.cross_origin_redirect,
+            content_type: e.content_type,
+            content_encoding: e.content_encoding,
+            content_length: e.content_length,
+            timing_allow_origin: e.timing_allow_origin,
+        }).collect();
+        {
+            let mut env = EngineEnv { engine: self, page };
+            host.deliver_resource_timings(&mut env, &records);
+        }
+        page.script.host = Some(host);
+    }
+
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
+        self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their
         // events and advance animations.
         let mut images_changed = self.poll_images(page);

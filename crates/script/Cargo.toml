@@ -21,6 +21,7 @@ rabbithole-style.workspace = true
 rabbithole-gfx.workspace = true
 rabbithole-net.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli-decompressor = "4"
 rabbithole-wasm-js.workspace = true
 rabbithole-media.workspace = true
 

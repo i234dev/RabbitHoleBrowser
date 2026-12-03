@@ -870,6 +870,16 @@ fn ev_init_mouse_event(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
 
 // -------------------------------------------------------------- EventTarget
 
+/// `hasEventListener(target, type)`: whether any listener (or IDL handler)
+/// for `type` is registered on `target`.
+pub(crate) fn has_event_listener(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(key) = target_key(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    let ty = arg_str(realm, args, 1)?;
+    let st = state();
+    let st = st.borrow();
+    Ok(Value::Bool(st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.ty == ty))))
+}
+
 /// Resolve `this` of an EventTarget method to a key.
 pub(crate) fn target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
     match this.v() {

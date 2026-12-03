@@ -91,11 +91,11 @@
   class PerformanceResourceTiming extends PerformanceEntry {
     get serverTiming() { return Object.freeze([]); }
   }
-  for (const k of RT_FIELDS) Object.defineProperty(PerformanceResourceTiming.prototype, k, { get() { return this[S][k] ?? (typeof this[S].fetchStart === 'number' && /Start|End|Size|Status/.test(k) ? 0 : ''); }, configurable: true, enumerable: true });
+  for (const k of RT_FIELDS) Object.defineProperty(PerformanceResourceTiming.prototype, k, { get: Object.getOwnPropertyDescriptor({ get [k]() { return this[S][k] ?? (typeof this[S].fetchStart === 'number' && /Start|End|Size|Status/.test(k) ? 0 : ''); } }, k).get, configurable: true, enumerable: true });
   tag(PerformanceResourceTiming, 'PerformanceResourceTiming');
   class PerformanceNavigationTiming extends PerformanceResourceTiming {}
   const NT_FIELDS = ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd', 'type', 'redirectCount', 'criticalCHRestart', 'activationStart', 'notRestoredReasons', 'confidence'];
-  for (const k of NT_FIELDS) Object.defineProperty(PerformanceNavigationTiming.prototype, k, { get() { return this[S][k] ?? (k === 'type' ? 'navigate' : k === 'notRestoredReasons' || k === 'confidence' ? null : 0); }, configurable: true, enumerable: true });
+  for (const k of NT_FIELDS) Object.defineProperty(PerformanceNavigationTiming.prototype, k, { get: Object.getOwnPropertyDescriptor({ get [k]() { return this[S][k] ?? (k === 'type' ? 'navigate' : k === 'notRestoredReasons' || k === 'confidence' ? null : 0); } }, k).get, configurable: true, enumerable: true });
   tag(PerformanceNavigationTiming, 'PerformanceNavigationTiming');
   class PerformanceTimingConfidence { constructor() { ILLEGAL(); } get randomizedTriggerRate() { return 0; } get value() { return 'high'; } toJSON() { return { randomizedTriggerRate: 0, value: 'high' }; } }
   tag(PerformanceTimingConfidence, 'PerformanceTimingConfidence');
@@ -171,9 +171,11 @@
   Object.defineProperty(P.prototype, 'interactionCount', { get() { return 0; }, configurable: true, enumerable: true });
   const eventCounts = new Map();
   pm('toJSON', function toJSON() { return { timeOrigin: origin, timing: timingObj.toJSON(), navigation: navigationObj.toJSON(), eventCounts: {} }; });
-  const visible = () => entries.filter((e) => e.entryType !== 'resource' || resourceBuffer.includes(e));
-  pm('getEntries', function getEntries() { return visible().slice().sort((a, b) => a.startTime - b.startTime); });
-  pm('getEntriesByType', function getEntriesByType(type) { return visible().filter((e) => e.entryType === String(type)); });
+  // Resource entries live only in the (bounded) resource timing buffer;
+  // `entries` holds the other types.
+  const visible = () => entries.concat(resourceBuffer);
+  pm('getEntries', function getEntries() { return visible().sort((a, b) => a.startTime - b.startTime); });
+  pm('getEntriesByType', function getEntriesByType(type) { type = String(type); return type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type); });
   pm('getEntriesByName', function getEntriesByName(name, type) { return visible().filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); });
   pm('mark', function mark(name, options) {
     if (TIMING_FIELDS.includes(String(name))) throw new SyntaxError(`Failed to execute 'mark' on 'Performance': '${name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`);
@@ -209,19 +211,24 @@
   pm('clearMeasures', clear('measure'));
   let resourceBuffer = [];
   let bufferSize = 250;
-  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; });
-  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { bufferSize = n >>> 0; });
+  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; if (rtImpl) rtImpl.wake(); });
+  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { bufferSize = n >>> 0; if (rtImpl) rtImpl.wake(); });
   pm('measureUserAgentSpecificMemory', function () { return Promise.resolve({ bytes: 0, breakdown: [] }); });
   N.installHandlers(P.prototype, ['resourcetimingbufferfull']);
-  // Resource entries for fetch() / XMLHttpRequest.
-  function addResource(name, initiatorType, start, status) {
-    const end = nativeNow();
-    const e = entry(PerformanceResourceTiming, { name, entryType: 'resource', startTime: start, duration: end - start, initiatorType, deliveryType: '', nextHopProtocol: 'http/1.1', fetchStart: start, requestStart: start, responseStart: end, responseEnd: end, transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, responseStatus: status || 0, contentType: '', contentEncoding: '' });
-    entries.push(e);
-    if (resourceBuffer.length < bufferSize) resourceBuffer.push(e);
-    else perf.dispatchEvent(new Event('resourcetimingbufferfull'));
-    for (const o of observers) if (o[S].types.has('resource')) { o[S].queue.push(e); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
+  // Resource Timing entries are built by a lazy module (resource_timing.js)
+  // the first time a fetch()/XHR finishes or the engine reports
+  // subresources; `rtOn` turns false while nobody could see new entries.
+  let rtImpl = null, rtOn = true;
+  const rt = () => rtImpl || (rtImpl = loadResourceTiming());
+  function loadResourceTiming() {
+    const exports = Object.create(null);
+    N.lazyInitializer('resourcetiming')({
+      g, N, S, perf, nativeNow, entry, PerformanceResourceTiming, observers, deliver, setTimeout,
+      buffer: () => resourceBuffer, size: () => bufferSize, setOn: (v) => { rtOn = v; },
+    }, exports);
+    return exports;
   }
+  if (N.setResourceTimingHook && g.document) N.setResourceTimingHook((list) => rt().records(list));
   const nativeFetch = g.fetch;
   // Workers have no document: their URLs resolve against their location.
   const baseURL = () => (g.document ? g.document.baseURI : String(g.location && g.location.href));
@@ -230,13 +237,13 @@
     let url;
     try { url = new URL(input instanceof g.Request ? input.url : String(input), baseURL()).href; } catch (e) { url = String(input); }
     const p = nativeFetch.call(this, input, init);
-    p.then((r) => addResource(url, 'fetch', start, r.status), () => addResource(url, 'fetch', start, 0));
+    p.then((r) => { if (rtOn) rt().fetched(url, start, r); }, () => { if (rtOn) rt().fetched(url, start, null); });
     return p;
   });
   if (g.XMLHttpRequest) {
-    const open = g.XMLHttpRequest.prototype.open, send = g.XMLHttpRequest.prototype.send;
-    hidden(g.XMLHttpRequest.prototype, 'open', function (method, url) { hidden(this, S, { url: (() => { try { return new URL(url, baseURL()).href; } catch (e) { return String(url); } })() }); return open.apply(this, arguments); });
-    hidden(g.XMLHttpRequest.prototype, 'send', function () { const st = this[S]; if (st) { const start = nativeNow(); this.addEventListener('loadend', () => addResource(st.url, 'xmlhttprequest', start, this.status), { once: true }); } return send.apply(this, arguments); });
+    const nativeOpen = g.XMLHttpRequest.prototype.open, nativeSend = g.XMLHttpRequest.prototype.send;
+    hidden(g.XMLHttpRequest.prototype, 'open', function open(method, url) { hidden(this, S, { url: (() => { try { return new URL(url, baseURL()).href; } catch (e) { return String(url); } })() }); return nativeOpen.apply(this, arguments); });
+    hidden(g.XMLHttpRequest.prototype, 'send', function send() { const st = this[S]; if (st) { const start = nativeNow(); this.addEventListener('loadend', () => { if (rtOn) rt().xhrDone(st.url, start, this); }, { once: true }); } return nativeSend.apply(this, arguments); });
   }
 
   // ------------------------------------------------- PerformanceObserver
@@ -267,8 +274,9 @@
       if (options.entryTypes) this[S].types.clear();
       for (const t of supported) this[S].types.add(t);
       observers.add(this);
+      if (rtImpl && this[S].types.has('resource')) rtImpl.wake();
       if (options.buffered && options.type !== undefined) {
-        const buffered = entries.filter((e) => e.entryType === String(options.type));
+        const buffered = String(options.type) === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === String(options.type));
         if (buffered.length) { this[S].queue.push(...buffered); if (!this[S].scheduled) { this[S].scheduled = true; setTimeout(() => deliver(this), 0); } }
       }
     }
