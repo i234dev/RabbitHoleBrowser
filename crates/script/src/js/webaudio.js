@@ -93,11 +93,21 @@
     get numberOfInputs() { return this[S].inputs; }
     get numberOfOutputs() { return this[S].outputs; }
     get channelCount() { return this[S].channelCount; }
-    set channelCount(v) { this[S].channelCount = v >>> 0; }
+    set channelCount(v) {
+      v = v >>> 0;
+      if (v < 1 || v > 32) throw domError(`Failed to set the 'channelCount' property on 'AudioNode': The channel count provided (${v}) is outside the range [1, 32].`, 'NotSupportedError');
+      if (this[S].fixedCount && v !== this[S].channelCount) throw domError(`Failed to set the 'channelCount' property on 'AudioNode': The channelCount cannot be changed from ${this[S].channelCount}.`, this[S].fixedCount);
+      this[S].channelCount = v;
+    }
     get channelCountMode() { return this[S].countMode; }
-    set channelCountMode(v) { this[S].countMode = v; }
+    set channelCountMode(v) {
+      v = String(v);
+      if (!['max', 'clamped-max', 'explicit'].includes(v)) return;
+      if (this[S].fixedMode && v !== this[S].countMode) throw domError(`Failed to set the 'channelCountMode' property on 'AudioNode': The channelCountMode cannot be changed from '${this[S].countMode}'.`, this[S].fixedMode);
+      this[S].countMode = v;
+    }
     get channelInterpretation() { return this[S].interp; }
-    set channelInterpretation(v) { this[S].interp = v; }
+    set channelInterpretation(v) { v = String(v); if (v === 'speakers' || v === 'discrete') this[S].interp = v; }
     connect(dest, output = 0, input = 0) {
       if (dest instanceof AudioParam) { this[S].out.add(dest); return undefined; }
       if (!(dest instanceof AudioNode)) throw new TypeError("Failed to execute 'connect' on 'AudioNode': Overload resolution failed.");
@@ -112,8 +122,9 @@
     }
   }
   tag(AudioNode, 'AudioNode');
-  function initNode(node, ctx, inputs, outputs) {
-    defineProperty(node, S, { value: { ctx, inputs, outputs, out: new Set(), channelCount: 2, countMode: 'max', interp: 'speakers' } });
+  function initNode(node, ctx, inputs, outputs, options, dflt) {
+    const d = dflt || {};
+    defineProperty(node, S, { value: { ctx, inputs, outputs, out: new Set(), channelCount: d.channelCount || 2, countMode: d.countMode || 'max', interp: d.interp || 'speakers' } });
     ctx[S].nodes.add(node);
     return node;
   }
@@ -326,9 +337,24 @@
       return s.state === 'running' ? s.base + (performance.now() - s.since) / 1000 : s.base;
     }
     get state() { return this[S].state; }
-    get listener() { return null; }
-    get audioWorklet() { return undefined; }
+    get listener() { const s = this[S]; return s.listener || (s.listener = makeListener(this)); }
+    get audioWorklet() { const s = this[S]; return s.worklet || (s.worklet = makeWorklet(this)); }
+    get renderQuantumSize() { return 128; }
     createGain() { return new GainNode(this); }
+    createAnalyser() { return new AnalyserNode(this); }
+    createBiquadFilter() { return new BiquadFilterNode(this); }
+    createChannelMerger(numberOfInputs = 6) { return new ChannelMergerNode(this, { numberOfInputs }); }
+    createChannelSplitter(numberOfOutputs = 6) { return new ChannelSplitterNode(this, { numberOfOutputs }); }
+    createConstantSource() { return new ConstantSourceNode(this); }
+    createConvolver() { return new ConvolverNode(this); }
+    createDelay(maxDelayTime = 1) { return new DelayNode(this, { maxDelayTime }); }
+    createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+    createIIRFilter(feedforward, feedback) { return new IIRFilterNode(this, { feedforward, feedback }); }
+    createPanner() { return new PannerNode(this); }
+    createPeriodicWave(real, imag, constraints) { return new PeriodicWave(this, { real, imag, disableNormalization: !!(constraints && constraints.disableNormalization) }); }
+    createScriptProcessor(bufferSize = 0, numberOfInputChannels = 2, numberOfOutputChannels = 2) { return makeScriptProcessor(this, bufferSize, numberOfInputChannels, numberOfOutputChannels); }
+    createStereoPanner() { return new StereoPannerNode(this); }
+    createWaveShaper() { return new WaveShaperNode(this); }
     createBufferSource() { return new AudioBufferSourceNode(this); }
     createOscillator() { return new OscillatorNode(this); }
     createBuffer(channels, length, rate) { return new AudioBuffer({ numberOfChannels: channels, length, sampleRate: rate }); }
@@ -350,7 +376,7 @@
   N.installHandlers(BaseAudioContext.prototype, ['statechange']);
 
   function initContext(c, rate, state) {
-    defineProperty(c, S, { value: { rate, state, base: 0, since: performance.now(), voices: new Set(), nodes: new Set(), pumpTimer: 0, destination: null } });
+    defineProperty(c, S, { value: { rate, state, base: 0, since: performance.now(), voices: new Set(), nodes: new Set(), pumpTimer: 0, destination: null, processors: new Map() } });
     const d = Object.create(AudioDestinationNode.prototype);
     initNode(d, c, 1, 0);
     c[S].destination = d;
@@ -388,7 +414,10 @@
     }
     getOutputTimestamp() { return { contextTime: this.currentTime, performanceTime: performance.now() }; }
     setSinkId() { return Promise.resolve(); }
-    createMediaElementSource() { throw domError("Failed to execute 'createMediaElementSource' on 'AudioContext': not supported.", 'NotSupportedError'); }
+    createMediaElementSource(mediaElement) { return new MediaElementAudioSourceNode(this, { mediaElement }); }
+    createMediaStreamSource(mediaStream) { return new MediaStreamAudioSourceNode(this, { mediaStream }); }
+    createMediaStreamTrackSource(mediaStreamTrack) { return new MediaStreamTrackAudioSourceNode(this, { mediaStreamTrack }); }
+    createMediaStreamDestination(options) { return new MediaStreamAudioDestinationNode(this, options); }
   }
   tag(AudioContext, 'AudioContext');
 
@@ -429,8 +458,523 @@
   tag(OfflineAudioContext, 'OfflineAudioContext');
   N.installHandlers(OfflineAudioContext.prototype, ['complete']);
 
+  // ------------------------------------------------------ more node types
+  // The graph model above plays sources through gains only: the nodes
+  // below have their Web IDL shape, parameters and validation, and pass
+  // audio through unchanged (analysers read silence).
+  const FLT_MAX = 3.4028234663852886e38;
+  const dict = (o, name) => {
+    if (o === undefined || o === null) return {};
+    if (typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`Failed to construct '${name}': The provided value is not of type '${name}Options'.`);
+    return o;
+  };
+  const num = (v, d, what) => {
+    if (v === undefined) return d;
+    const n = +v;
+    if (!Number.isFinite(n)) throw new TypeError(`The provided ${what || 'float'} value is non-finite.`);
+    return n;
+  };
+  function nodeOf(C, ctx, name, inputs, outputs, options, dflt) {
+    checkCtx(ctx, name);
+    const o = dict(options, name);
+    const n = Object.create(C.prototype);
+    initNode(n, ctx, inputs, outputs, undefined, dflt);
+    return [n, o];
+  }
+  const applyChannels = (n, o) => {
+    if (o.channelCount !== undefined) n.channelCount = o.channelCount;
+    if (o.channelCountMode !== undefined) n.channelCountMode = o.channelCountMode;
+    if (o.channelInterpretation !== undefined) n.channelInterpretation = o.channelInterpretation;
+  };
+  const param = (n, key, o, d, min, max) => { n[S][key] = newParam(n[S].ctx, num(o[key], d), min, max); };
+
+  class AnalyserNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'AnalyserNode', 1, 1, options, { channelCount: 2 });
+      Object.assign(n[S], { fftSize: 2048, minDecibels: -100, maxDecibels: -30, smoothing: 0.8 });
+      if (o.fftSize !== undefined) n.fftSize = o.fftSize;
+      const min = num(o.minDecibels, -100), max = num(o.maxDecibels, -30);
+      if (min >= max) throw domError("Failed to construct 'AnalyserNode': minDecibels must be less than maxDecibels.", 'IndexSizeError');
+      n[S].minDecibels = min; n[S].maxDecibels = max;
+      if (o.smoothingTimeConstant !== undefined) n.smoothingTimeConstant = o.smoothingTimeConstant;
+      applyChannels(n, o);
+      return n;
+    }
+    get fftSize() { return this[S].fftSize; }
+    set fftSize(v) {
+      v = v >>> 0;
+      if (v < 32 || v > 32768 || (v & (v - 1))) throw domError(`Failed to set the 'fftSize' property on 'AnalyserNode': The value provided (${v}) is not a power of two in the range [32, 32768].`, 'IndexSizeError');
+      this[S].fftSize = v;
+    }
+    get frequencyBinCount() { return this[S].fftSize / 2; }
+    get minDecibels() { return this[S].minDecibels; }
+    set minDecibels(v) { v = num(v); if (v >= this[S].maxDecibels) throw domError('minDecibels must be less than maxDecibels.', 'IndexSizeError'); this[S].minDecibels = v; }
+    get maxDecibels() { return this[S].maxDecibels; }
+    set maxDecibels(v) { v = num(v); if (v <= this[S].minDecibels) throw domError('maxDecibels must be greater than minDecibels.', 'IndexSizeError'); this[S].maxDecibels = v; }
+    get smoothingTimeConstant() { return this[S].smoothing; }
+    set smoothingTimeConstant(v) { v = num(v); if (v < 0 || v > 1) throw domError(`The smoothing value provided (${v}) is outside the range [0, 1].`, 'IndexSizeError'); this[S].smoothing = v; }
+    getFloatFrequencyData(a) { a.fill(-Infinity, 0, Math.min(a.length, this.frequencyBinCount)); }
+    getByteFrequencyData(a) { a.fill(0, 0, Math.min(a.length, this.frequencyBinCount)); }
+    getFloatTimeDomainData(a) { a.fill(0, 0, Math.min(a.length, this.fftSize)); }
+    getByteTimeDomainData(a) { a.fill(128, 0, Math.min(a.length, this.fftSize)); }
+  }
+
+  const BIQUAD_TYPES = ['lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass'];
+  function frequencyResponse(name, freq, mag, phase) {
+    if (!(freq instanceof Float32Array) || !(mag instanceof Float32Array) || !(phase instanceof Float32Array)) throw new TypeError(`Failed to execute 'getFrequencyResponse' on '${name}': parameters must be Float32Arrays.`);
+    if (mag.length < freq.length || phase.length < freq.length) throw domError(`Failed to execute 'getFrequencyResponse' on '${name}': the magnitude and phase arrays must be at least as long as the frequency array.`, 'InvalidAccessError');
+    mag.fill(1, 0, freq.length);
+    phase.fill(0, 0, freq.length);
+  }
+  class BiquadFilterNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'BiquadFilterNode', 1, 1, options);
+      const nyquist = ctx.sampleRate / 2;
+      n[S].type = 'lowpass';
+      if (o.type !== undefined) { if (!BIQUAD_TYPES.includes(String(o.type))) throw new TypeError(`Failed to construct 'BiquadFilterNode': The provided value '${o.type}' is not a valid enum value of type BiquadFilterType.`); n[S].type = String(o.type); }
+      param(n, 'Q', o, 1, -FLT_MAX, FLT_MAX);
+      param(n, 'detune', o, 0, -1200 * Math.log2(FLT_MAX), 1200 * Math.log2(FLT_MAX));
+      param(n, 'frequency', o, 350, 0, nyquist);
+      param(n, 'gain', o, 0, -FLT_MAX, 40 * Math.log10(FLT_MAX));
+      applyChannels(n, o);
+      return n;
+    }
+    get type() { return this[S].type; }
+    set type(v) { v = String(v); if (BIQUAD_TYPES.includes(v)) this[S].type = v; }
+    get frequency() { return this[S].frequency; }
+    get detune() { return this[S].detune; }
+    get Q() { return this[S].Q; }
+    get gain() { return this[S].gain; }
+    getFrequencyResponse(freq, mag, phase) { frequencyResponse('BiquadFilterNode', freq, mag, phase); }
+  }
+
+  class ChannelMergerNode extends AudioNode {
+    constructor(ctx, options) {
+      checkCtx(ctx, 'ChannelMergerNode');
+      const o = dict(options, 'ChannelMergerNode');
+      const inputs = o.numberOfInputs === undefined ? 6 : o.numberOfInputs >>> 0;
+      if (inputs < 1 || inputs > 32) throw domError(`Failed to construct 'ChannelMergerNode': The number of inputs provided (${inputs}) is outside the range [1, 32].`, 'IndexSizeError');
+      const n = Object.create(new.target.prototype);
+      initNode(n, ctx, inputs, 1, undefined, { channelCount: 1, countMode: 'explicit' });
+      applyChannels(n, o);
+      n[S].fixedCount = 'InvalidStateError'; n[S].fixedMode = 'InvalidStateError';
+      return n;
+    }
+  }
+
+  class ChannelSplitterNode extends AudioNode {
+    constructor(ctx, options) {
+      checkCtx(ctx, 'ChannelSplitterNode');
+      const o = dict(options, 'ChannelSplitterNode');
+      const outputs = o.numberOfOutputs === undefined ? 6 : o.numberOfOutputs >>> 0;
+      if (outputs < 1 || outputs > 32) throw domError(`Failed to construct 'ChannelSplitterNode': The number of outputs provided (${outputs}) is outside the range [1, 32].`, 'IndexSizeError');
+      const n = Object.create(new.target.prototype);
+      initNode(n, ctx, 1, outputs, undefined, { channelCount: outputs, countMode: 'explicit', interp: 'discrete' });
+      applyChannels(n, o);
+      n[S].fixedCount = 'InvalidStateError'; n[S].fixedMode = 'InvalidStateError';
+      return n;
+    }
+    set channelInterpretation(v) { if (String(v) !== 'discrete') throw domError("Failed to set the 'channelInterpretation' property on 'AudioNode': channelInterpretation must be 'discrete'.", 'InvalidStateError'); }
+    get channelInterpretation() { return 'discrete'; }
+  }
+
+  // Scheduled sources without a native voice (silent).
+  const silentStart = (name) => function start(when = 0) {
+    const st = this[S];
+    if (!Number.isFinite(+when)) throw new TypeError(`Failed to execute 'start' on '${name}': The provided double value is non-finite.`);
+    if (+when < 0) throw new RangeError(`Failed to execute 'start' on '${name}': The start time provided (${when}) is less than the minimum bound (0).`);
+    if (st.started) throw domError(`Failed to execute 'start' on '${name}': cannot call start more than once.`, 'InvalidStateError');
+    st.started = true;
+  };
+  const silentStop = (name) => function stop(when = 0) {
+    const st = this[S];
+    if (!Number.isFinite(+when)) throw new TypeError(`Failed to execute 'stop' on '${name}': The provided double value is non-finite.`);
+    if (+when < 0) throw new RangeError(`Failed to execute 'stop' on '${name}': The stop time provided (${when}) is less than the minimum bound (0).`);
+    if (!st.started) throw domError(`Failed to execute 'stop' on '${name}': cannot call stop without calling start first.`, 'InvalidStateError');
+    if (st.stopped) return;
+    st.stopped = true;
+    const delay = Math.max(0, (+when - st.ctx.currentTime) * 1000);
+    setTimeout(() => this.dispatchEvent(new Event('ended')), delay);
+  };
+  class ConstantSourceNode extends AudioScheduledSourceNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'ConstantSourceNode', 0, 1, options);
+      param(n, 'offset', o, 1, -FLT_MAX, FLT_MAX);
+      return n;
+    }
+    get offset() { return this[S].offset; }
+  }
+  defineProperty(ConstantSourceNode.prototype, 'start', { value: silentStart('ConstantSourceNode'), writable: true, configurable: true });
+  defineProperty(ConstantSourceNode.prototype, 'stop', { value: silentStop('ConstantSourceNode'), writable: true, configurable: true });
+
+  class ConvolverNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'ConvolverNode', 1, 1, options, { countMode: 'clamped-max' });
+      n[S].normalize = !o.disableNormalization;
+      n[S].buffer = null;
+      if (o.buffer !== undefined && o.buffer !== null) n.buffer = o.buffer;
+      applyChannels(n, o);
+      return n;
+    }
+    get buffer() { return this[S].buffer; }
+    set buffer(b) {
+      if (b !== null && !(b instanceof AudioBuffer)) throw new TypeError("Failed to set the 'buffer' property on 'ConvolverNode': The provided value is not of type 'AudioBuffer'.");
+      if (b) {
+        if (![1, 2, 4].includes(b.numberOfChannels)) throw domError(`Failed to set the 'buffer' property on 'ConvolverNode': The buffer must have 1, 2, or 4 channels, not ${b.numberOfChannels}.`, 'NotSupportedError');
+        if (b.sampleRate !== this[S].ctx.sampleRate) throw domError("Failed to set the 'buffer' property on 'ConvolverNode': The buffer sample rate does not match the context rate.", 'NotSupportedError');
+      }
+      this[S].buffer = b;
+    }
+    get normalize() { return this[S].normalize; }
+    set normalize(v) { this[S].normalize = !!v; }
+    set channelCount(v) { v = v >>> 0; if (v !== 1 && v !== 2) throw domError(`Failed to set the 'channelCount' property on 'ConvolverNode': The channel count must be 1 or 2, not ${v}.`, 'NotSupportedError'); this[S].channelCount = v; }
+    get channelCount() { return this[S].channelCount; }
+    set channelCountMode(v) { v = String(v); if (v === 'max') throw domError("Failed to set the 'channelCountMode' property on 'ConvolverNode': 'max' is not allowed.", 'NotSupportedError'); if (v === 'clamped-max' || v === 'explicit') this[S].countMode = v; }
+    get channelCountMode() { return this[S].countMode; }
+  }
+
+  class DelayNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'DelayNode', 1, 1, options);
+      const max = num(o.maxDelayTime, 1);
+      if (!(max > 0 && max < 180)) throw domError(`Failed to construct 'DelayNode': The max delay time provided (${max}) is outside the range (0, 180).`, 'NotSupportedError');
+      param(n, 'delayTime', o, 0, 0, max);
+      applyChannels(n, o);
+      return n;
+    }
+    get delayTime() { return this[S].delayTime; }
+  }
+
+  class DynamicsCompressorNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'DynamicsCompressorNode', 1, 1, options, { countMode: 'clamped-max' });
+      param(n, 'attack', o, 0.003, 0, 1);
+      param(n, 'knee', o, 30, 0, 40);
+      param(n, 'ratio', o, 12, 1, 20);
+      param(n, 'release', o, 0.25, 0, 1);
+      param(n, 'threshold', o, -24, -100, 0);
+      applyChannels(n, o);
+      return n;
+    }
+    get threshold() { return this[S].threshold; }
+    get knee() { return this[S].knee; }
+    get ratio() { return this[S].ratio; }
+    get reduction() { return 0; }
+    get attack() { return this[S].attack; }
+    get release() { return this[S].release; }
+    set channelCount(v) { v = v >>> 0; if (v > 2 || v < 1) throw domError(`Failed to set the 'channelCount' property on 'DynamicsCompressorNode': The channel count must be 1 or 2, not ${v}.`, 'NotSupportedError'); this[S].channelCount = v; }
+    get channelCount() { return this[S].channelCount; }
+    set channelCountMode(v) { v = String(v); if (v === 'max') throw domError("Failed to set the 'channelCountMode' property on 'DynamicsCompressorNode': 'max' is not allowed.", 'NotSupportedError'); if (v === 'clamped-max' || v === 'explicit') this[S].countMode = v; }
+    get channelCountMode() { return this[S].countMode; }
+  }
+
+  class IIRFilterNode extends AudioNode {
+    constructor(ctx, options) {
+      checkCtx(ctx, 'IIRFilterNode');
+      if (options === undefined || options === null || typeof options !== 'object') throw new TypeError("Failed to construct 'IIRFilterNode': 2 arguments required.");
+      if (options.feedforward === undefined || options.feedback === undefined) throw new TypeError("Failed to construct 'IIRFilterNode': required member feedforward or feedback is undefined.");
+      const ff = Array.from(options.feedforward, Number), fb = Array.from(options.feedback, Number);
+      if (ff.length < 1 || ff.length > 20) throw domError(`Failed to construct 'IIRFilterNode': The number of feedforward coefficients (${ff.length}) is outside the range [1, 20].`, 'NotSupportedError');
+      if (fb.length < 1 || fb.length > 20) throw domError(`Failed to construct 'IIRFilterNode': The number of feedback coefficients (${fb.length}) is outside the range [1, 20].`, 'NotSupportedError');
+      if (ff.every((v) => v === 0)) throw domError("Failed to construct 'IIRFilterNode': at least one feedforward coefficient must be non-zero.", 'InvalidStateError');
+      if (fb[0] === 0) throw domError("Failed to construct 'IIRFilterNode': the first feedback coefficient must be non-zero.", 'InvalidStateError');
+      const n = Object.create(new.target.prototype);
+      initNode(n, ctx, 1, 1);
+      applyChannels(n, options);
+      n[S].ff = ff; n[S].fb = fb;
+      return n;
+    }
+    getFrequencyResponse(freq, mag, phase) { frequencyResponse('IIRFilterNode', freq, mag, phase); }
+  }
+
+  class MediaElementAudioSourceNode extends AudioNode {
+    constructor(ctx, options) {
+      if (!(ctx instanceof AudioContext)) throw new TypeError("Failed to construct 'MediaElementAudioSourceNode': parameter 1 is not of type 'AudioContext'.");
+      const o = dict(options, 'MediaElementAudioSourceNode');
+      if (!(o.mediaElement instanceof g.HTMLMediaElement)) throw new TypeError("Failed to construct 'MediaElementAudioSourceNode': required member mediaElement is not an HTMLMediaElement.");
+      const n = Object.create(new.target.prototype);
+      initNode(n, ctx, 0, 1);
+      n[S].element = o.mediaElement;
+      return n;
+    }
+    get mediaElement() { return this[S].element; }
+  }
+  const streamSource = (name, key, test) => class extends AudioNode {
+    constructor(ctx, options) {
+      if (!(ctx instanceof AudioContext)) throw new TypeError(`Failed to construct '${name}': parameter 1 is not of type 'AudioContext'.`);
+      const o = dict(options, name);
+      if (!test(o[key])) throw new TypeError(`Failed to construct '${name}': required member ${key} is not valid.`);
+      const n = Object.create(new.target.prototype);
+      initNode(n, ctx, 0, 1);
+      n[S].source = o[key];
+      return n;
+    }
+  };
+  const MediaStreamAudioSourceNode = streamSource('MediaStreamAudioSourceNode', 'mediaStream', (s) => !!g.MediaStream && s instanceof g.MediaStream);
+  defineProperty(MediaStreamAudioSourceNode.prototype, 'mediaStream', { get: Object.getOwnPropertyDescriptor({ get mediaStream() { return this[S].source; } }, 'mediaStream').get, configurable: true, enumerable: true });
+  const MediaStreamTrackAudioSourceNode = streamSource('MediaStreamTrackAudioSourceNode', 'mediaStreamTrack', (t) => !!g.MediaStreamTrack && t instanceof g.MediaStreamTrack && t.kind === 'audio');
+  class MediaStreamAudioDestinationNode extends AudioNode {
+    constructor(ctx, options) {
+      if (!(ctx instanceof AudioContext)) throw new TypeError("Failed to construct 'MediaStreamAudioDestinationNode': parameter 1 is not of type 'AudioContext'.");
+      const o = dict(options, 'MediaStreamAudioDestinationNode');
+      const n = Object.create(new.target.prototype);
+      initNode(n, ctx, 1, 0, undefined, { countMode: 'explicit' });
+      applyChannels(n, o);
+      n[S].stream = g.MediaStream ? new g.MediaStream() : null;
+      return n;
+    }
+    get stream() { return this[S].stream; }
+  }
+
+  class PeriodicWave {
+    constructor(ctx, options) {
+      checkCtx(ctx, 'PeriodicWave');
+      const o = dict(options, 'PeriodicWave');
+      const floats = (list, what) => Array.from(list, (v) => { v = Number(v); if (!Number.isFinite(v)) throw new TypeError(`Failed to construct 'PeriodicWave': The provided float value in ${what} is non-finite.`); return v; });
+      const real = o.real === undefined ? undefined : floats(o.real, 'real');
+      const imag = o.imag === undefined ? undefined : floats(o.imag, 'imag');
+      if (real && imag && real.length !== imag.length) throw domError("Failed to construct 'PeriodicWave': real and imag must have the same length.", 'IndexSizeError');
+      if ((real || imag || [0, 0]).length < 2) throw domError("Failed to construct 'PeriodicWave': the arrays must have at least 2 elements.", 'IndexSizeError');
+      defineProperty(this, S, { value: { real, imag, normalize: !o.disableNormalization } });
+    }
+  }
+
+  const PANNING = ['equalpower', 'HRTF'], DISTANCE = ['linear', 'inverse', 'exponential'];
+  class PannerNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'PannerNode', 1, 1, options, { countMode: 'clamped-max' });
+      Object.assign(n[S], { panningModel: 'equalpower', distanceModel: 'inverse', refDistance: 1, maxDistance: 10000, rolloffFactor: 1, coneInnerAngle: 360, coneOuterAngle: 360, coneOuterGain: 0 });
+      for (const [k, d] of [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['orientationX', 1], ['orientationY', 0], ['orientationZ', 0]]) param(n, k, o, d, -FLT_MAX, FLT_MAX);
+      for (const k of ['panningModel', 'distanceModel', 'refDistance', 'maxDistance', 'rolloffFactor', 'coneInnerAngle', 'coneOuterAngle', 'coneOuterGain']) if (o[k] !== undefined) n[k] = o[k];
+      applyChannels(n, o);
+      return n;
+    }
+    get panningModel() { return this[S].panningModel; }
+    set panningModel(v) { v = String(v); if (PANNING.includes(v)) this[S].panningModel = v; }
+    get distanceModel() { return this[S].distanceModel; }
+    set distanceModel(v) { v = String(v); if (DISTANCE.includes(v)) this[S].distanceModel = v; }
+    get refDistance() { return this[S].refDistance; }
+    set refDistance(v) { v = num(v, 0, 'double'); if (v < 0) throw new RangeError(`The refDistance provided (${v}) is less than the minimum bound (0).`); this[S].refDistance = v; }
+    get maxDistance() { return this[S].maxDistance; }
+    set maxDistance(v) { v = num(v, 0, 'double'); if (v <= 0) throw new RangeError(`The maxDistance provided (${v}) must be positive.`); this[S].maxDistance = v; }
+    get rolloffFactor() { return this[S].rolloffFactor; }
+    set rolloffFactor(v) { v = num(v, 0, 'double'); if (v < 0) throw new RangeError(`The rolloffFactor provided (${v}) is less than the minimum bound (0).`); this[S].rolloffFactor = v; }
+    get coneInnerAngle() { return this[S].coneInnerAngle; }
+    set coneInnerAngle(v) { this[S].coneInnerAngle = num(v, 0, 'double'); }
+    get coneOuterAngle() { return this[S].coneOuterAngle; }
+    set coneOuterAngle(v) { this[S].coneOuterAngle = num(v, 0, 'double'); }
+    get coneOuterGain() { return this[S].coneOuterGain; }
+    set coneOuterGain(v) { v = num(v, 0, 'double'); if (v < 0 || v > 1) throw domError(`The coneOuterGain provided (${v}) is outside the range [0, 1].`, 'InvalidStateError'); this[S].coneOuterGain = v; }
+    get positionX() { return this[S].positionX; }
+    get positionY() { return this[S].positionY; }
+    get positionZ() { return this[S].positionZ; }
+    get orientationX() { return this[S].orientationX; }
+    get orientationY() { return this[S].orientationY; }
+    get orientationZ() { return this[S].orientationZ; }
+    setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+    setOrientation(x, y, z) { this.orientationX.value = x; this.orientationY.value = y; this.orientationZ.value = z; }
+    set channelCount(v) { v = v >>> 0; if (v > 2 || v < 1) throw domError(`Failed to set the 'channelCount' property on 'PannerNode': The channel count must be 1 or 2, not ${v}.`, 'NotSupportedError'); this[S].channelCount = v; }
+    get channelCount() { return this[S].channelCount; }
+    set channelCountMode(v) { v = String(v); if (v === 'max') throw domError("Failed to set the 'channelCountMode' property on 'PannerNode': 'max' is not allowed.", 'NotSupportedError'); if (v === 'clamped-max' || v === 'explicit') this[S].countMode = v; }
+    get channelCountMode() { return this[S].countMode; }
+  }
+
+  class StereoPannerNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'StereoPannerNode', 1, 1, options, { countMode: 'clamped-max' });
+      param(n, 'pan', o, 0, -1, 1);
+      applyChannels(n, o);
+      return n;
+    }
+    get pan() { return this[S].pan; }
+    set channelCount(v) { v = v >>> 0; if (v > 2 || v < 1) throw domError(`Failed to set the 'channelCount' property on 'StereoPannerNode': The channel count must be 1 or 2, not ${v}.`, 'NotSupportedError'); this[S].channelCount = v; }
+    get channelCount() { return this[S].channelCount; }
+    set channelCountMode(v) { v = String(v); if (v === 'max') throw domError("Failed to set the 'channelCountMode' property on 'StereoPannerNode': 'max' is not allowed.", 'NotSupportedError'); if (v === 'clamped-max' || v === 'explicit') this[S].countMode = v; }
+    get channelCountMode() { return this[S].countMode; }
+  }
+
+  class WaveShaperNode extends AudioNode {
+    constructor(ctx, options) {
+      const [n, o] = nodeOf(new.target, ctx, 'WaveShaperNode', 1, 1, options);
+      n[S].curve = null; n[S].oversample = 'none';
+      if (o.curve !== undefined && o.curve !== null) n.curve = Float32Array.from(o.curve);
+      if (o.oversample !== undefined) n.oversample = o.oversample;
+      applyChannels(n, o);
+      return n;
+    }
+    get curve() { return this[S].curve; }
+    set curve(v) {
+      if (v === null) { this[S].curve = null; return; }
+      if (!(v instanceof Float32Array)) throw new TypeError("Failed to set the 'curve' property on 'WaveShaperNode': The provided value is not of type 'Float32Array'.");
+      if (v.length < 2) throw domError(`Failed to set the 'curve' property on 'WaveShaperNode': The curve length provided (${v.length}) is less than the minimum bound (2).`, 'InvalidStateError');
+      if (this[S].curve) throw domError("Failed to set the 'curve' property on 'WaveShaperNode': A curve has already been set.", 'InvalidStateError');
+      this[S].curve = new Float32Array(v);
+    }
+    get oversample() { return this[S].oversample; }
+    set oversample(v) { v = String(v); if (['none', '2x', '4x'].includes(v)) this[S].oversample = v; }
+  }
+
+  class ScriptProcessorNode extends AudioNode {
+    constructor() { super(); ILLEGAL(); }
+    get bufferSize() { return this[S].bufferSize; }
+  }
+  N.installHandlers(ScriptProcessorNode.prototype, ['audioprocess']);
+  function makeScriptProcessor(ctx, size, inCh, outCh) {
+    size >>>= 0; inCh >>>= 0; outCh >>>= 0;
+    if (size === 0) size = 1024;
+    if (![256, 512, 1024, 2048, 4096, 8192, 16384].includes(size)) throw domError(`Failed to execute 'createScriptProcessor' on 'BaseAudioContext': buffer size (${size}) must be 0 or a power of two between 256 and 16384.`, 'IndexSizeError');
+    if (inCh === 0 && outCh === 0) throw domError("Failed to execute 'createScriptProcessor' on 'BaseAudioContext': number of input channels and output channels cannot both be zero.", 'IndexSizeError');
+    if (inCh > 32 || outCh > 32) throw domError("Failed to execute 'createScriptProcessor' on 'BaseAudioContext': too many channels.", 'IndexSizeError');
+    const n = Object.create(ScriptProcessorNode.prototype);
+    initNode(n, ctx, 1, 1, undefined, { channelCount: inCh || 1, countMode: 'explicit' });
+    n[S].bufferSize = size;
+    n[S].fixedCount = 'NotSupportedError'; n[S].fixedMode = 'NotSupportedError';
+    return n;
+  }
+
+  // AudioListener: the context's listener position and orientation.
+  class AudioListener {
+    constructor() { ILLEGAL(); }
+    get positionX() { return this[S].positionX; }
+    get positionY() { return this[S].positionY; }
+    get positionZ() { return this[S].positionZ; }
+    get forwardX() { return this[S].forwardX; }
+    get forwardY() { return this[S].forwardY; }
+    get forwardZ() { return this[S].forwardZ; }
+    get upX() { return this[S].upX; }
+    get upY() { return this[S].upY; }
+    get upZ() { return this[S].upZ; }
+    setPosition(x, y, z) { this.positionX.value = x; this.positionY.value = y; this.positionZ.value = z; }
+    setOrientation(x, y, z, ux, uy, uz) { this.forwardX.value = x; this.forwardY.value = y; this.forwardZ.value = z; this.upX.value = ux; this.upY.value = uy; this.upZ.value = uz; }
+  }
+  function makeListener(ctx) {
+    const l = Object.create(AudioListener.prototype);
+    const st = {};
+    for (const [k, d] of [['positionX', 0], ['positionY', 0], ['positionZ', 0], ['forwardX', 0], ['forwardY', 0], ['forwardZ', -1], ['upX', 0], ['upY', 1], ['upZ', 0]]) st[k] = newParam(ctx, d, -FLT_MAX, FLT_MAX);
+    defineProperty(l, S, { value: st });
+    return l;
+  }
+
+  // AudioWorklet: modules are evaluated with a registerProcessor() that
+  // records each processor's parameter descriptors; processors never run.
+  const Worklet = g.Worklet || class {};
+  class AudioWorklet extends Worklet {
+    constructor() { super(); ILLEGAL(); }
+    addModule(url) {
+      const ctx = this[S].ctx;
+      let href;
+      try { href = new g.URL(String(url), g.document ? g.document.baseURI : g.location.href).href; } catch (e) { return Promise.reject(domError('Invalid module URL.', 'SyntaxError')); }
+      return g.fetch(href).then((r) => { if (!r.ok) throw domError('Unable to load a worklet\'s module.', 'AbortError'); return r.text(); }).then((src) => {
+        const registry = ctx[S].processors;
+        const registerProcessor = (name, proc) => {
+          name = String(name);
+          if (name === '') throw domError('The processor name is empty.', 'NotSupportedError');
+          if (registry.has(name)) throw domError(`A processor named '${name}' is already registered.`, 'NotSupportedError');
+          if (typeof proc !== 'function') throw new TypeError('The processor is not a constructor.');
+          const descriptors = proc.parameterDescriptors;
+          registry.set(name, descriptors ? Array.from(descriptors) : []);
+        };
+        class AudioWorkletProcessor { constructor() { this.port = new g.MessageChannel().port1; } }
+        try {
+          new Function('registerProcessor', 'AudioWorkletProcessor', 'sampleRate', 'currentTime', 'currentFrame', src)(registerProcessor, AudioWorkletProcessor, ctx.sampleRate, 0, 0);
+        } catch (e) {
+          // Module syntax or worklet-only globals: register the names only.
+          for (const m of src.matchAll(/registerProcessor\s*\(\s*(['"`])([^'"`]+)\1/g)) if (!registry.has(m[2])) registry.set(m[2], []);
+        }
+      });
+    }
+  }
+  function makeWorklet(ctx) {
+    const w = Object.create(AudioWorklet.prototype);
+    defineProperty(w, S, { value: { ctx } });
+    return w;
+  }
+
+  class AudioParamMap {
+    constructor() { ILLEGAL(); }
+    get size() { return this[S].size; }
+    get(k) { return this[S].get(String(k)); }
+    has(k) { return this[S].has(String(k)); }
+    entries() { return this[S].entries(); }
+    keys() { return this[S].keys(); }
+    values() { return this[S].values(); }
+    forEach(cb, thisArg) { for (const [k, v] of this[S]) cb.call(thisArg, v, k, this); }
+  }
+  defineProperty(AudioParamMap.prototype, Symbol.iterator, { value: AudioParamMap.prototype.entries, writable: true, configurable: true });
+
+  class AudioWorkletNode extends AudioNode {
+    constructor(ctx, name, options) {
+      checkCtx(ctx, 'AudioWorkletNode');
+      if (arguments.length < 2) throw new TypeError("Failed to construct 'AudioWorkletNode': 2 arguments required.");
+      name = String(name);
+      const o = dict(options, 'AudioWorkletNode');
+      const descriptors = ctx[S].processors.get(name);
+      if (!descriptors) throw domError(`Failed to construct 'AudioWorkletNode': AudioWorkletNode cannot be created: The node name '${name}' is not defined in AudioWorkletGlobalScope.`, 'InvalidStateError');
+      const inputs = o.numberOfInputs === undefined ? 1 : o.numberOfInputs >>> 0;
+      const outputs = o.numberOfOutputs === undefined ? 1 : o.numberOfOutputs >>> 0;
+      if (inputs === 0 && outputs === 0) throw domError("Failed to construct 'AudioWorkletNode': AudioWorkletNode cannot be created: number of inputs and outputs cannot be both zero.", 'NotSupportedError');
+      if (o.outputChannelCount !== undefined) {
+        const counts = Array.from(o.outputChannelCount, (v) => v >>> 0);
+        if (counts.some((c) => c < 1 || c > 32)) throw domError("Failed to construct 'AudioWorkletNode': AudioWorkletNode cannot be created: invalid output channel count.", 'NotSupportedError');
+        if (counts.length !== outputs) throw domError("Failed to construct 'AudioWorkletNode': AudioWorkletNode cannot be created: outputChannelCount must match numberOfOutputs.", 'IndexSizeError');
+      }
+      const n = Object.create(new.target.prototype);
+      initNode(n, ctx, inputs, outputs);
+      applyChannels(n, o);
+      const values = o.parameterData || {};
+      const params = new Map();
+      for (const d of descriptors) {
+        const dflt = d.defaultValue === undefined ? 0 : +d.defaultValue;
+        const p = newParam(ctx, values[d.name] !== undefined ? +values[d.name] : dflt, d.minValue === undefined ? -FLT_MAX : +d.minValue, d.maxValue === undefined ? FLT_MAX : +d.maxValue);
+        p[S].dflt = dflt;
+        if (d.automationRate === 'k-rate') p[S].rateMode = 'k-rate';
+        params.set(String(d.name), p);
+      }
+      const map = Object.create(AudioParamMap.prototype);
+      defineProperty(map, S, { value: params });
+      n[S].parameters = map;
+      n[S].port = new g.MessageChannel().port1;
+      return n;
+    }
+    get parameters() { return this[S].parameters; }
+    get port() { return this[S].port; }
+  }
+  N.installHandlers(AudioWorkletNode.prototype, ['processorerror']);
+
+  // Events.
+  class OfflineAudioCompletionEvent extends Event {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeError("Failed to construct 'OfflineAudioCompletionEvent': 2 arguments required.");
+      if (!init || !(init.renderedBuffer instanceof AudioBuffer)) throw new TypeError("Failed to construct 'OfflineAudioCompletionEvent': required member renderedBuffer is not an AudioBuffer.");
+      super(type, init);
+      defineProperty(this, S, { value: { renderedBuffer: init.renderedBuffer } });
+    }
+    get renderedBuffer() { return this[S].renderedBuffer; }
+  }
+  class AudioProcessingEvent extends Event {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeError("Failed to construct 'AudioProcessingEvent': 2 arguments required.");
+      for (const k of ['inputBuffer', 'outputBuffer']) if (!init || !(init[k] instanceof AudioBuffer)) throw new TypeError(`Failed to construct 'AudioProcessingEvent': required member ${k} is not an AudioBuffer.`);
+      if (init.playbackTime === undefined) throw new TypeError("Failed to construct 'AudioProcessingEvent': required member playbackTime is undefined.");
+      super(type, init);
+      defineProperty(this, S, { value: { playbackTime: num(init.playbackTime, 0, 'double'), inputBuffer: init.inputBuffer, outputBuffer: init.outputBuffer } });
+    }
+    get playbackTime() { return this[S].playbackTime; }
+    get inputBuffer() { return this[S].inputBuffer; }
+    get outputBuffer() { return this[S].outputBuffer; }
+  }
+
+  const EXTRA = [['AnalyserNode', AnalyserNode], ['BiquadFilterNode', BiquadFilterNode], ['ChannelMergerNode', ChannelMergerNode], ['ChannelSplitterNode', ChannelSplitterNode],
+    ['ConstantSourceNode', ConstantSourceNode], ['ConvolverNode', ConvolverNode], ['DelayNode', DelayNode], ['DynamicsCompressorNode', DynamicsCompressorNode],
+    ['IIRFilterNode', IIRFilterNode], ['MediaElementAudioSourceNode', MediaElementAudioSourceNode], ['MediaStreamAudioSourceNode', MediaStreamAudioSourceNode],
+    ['MediaStreamTrackAudioSourceNode', MediaStreamTrackAudioSourceNode], ['MediaStreamAudioDestinationNode', MediaStreamAudioDestinationNode], ['PeriodicWave', PeriodicWave],
+    ['PannerNode', PannerNode], ['StereoPannerNode', StereoPannerNode], ['WaveShaperNode', WaveShaperNode], ['ScriptProcessorNode', ScriptProcessorNode],
+    ['AudioListener', AudioListener], ['AudioWorklet', AudioWorklet], ['AudioParamMap', AudioParamMap], ['AudioWorkletNode', AudioWorkletNode],
+    ['OfflineAudioCompletionEvent', OfflineAudioCompletionEvent], ['AudioProcessingEvent', AudioProcessingEvent]];
+  for (const [n, C] of EXTRA) tag(C, n);
+
   // Node constructors taking the context first (`new GainNode(ctx)`)
   // already work; the AudioNode bases are not constructible.
-  for (const [n, C] of [['AudioBuffer', AudioBuffer], ['AudioParam', AudioParam], ['AudioNode', AudioNode], ['AudioDestinationNode', AudioDestinationNode], ['GainNode', GainNode], ['AudioScheduledSourceNode', AudioScheduledSourceNode], ['AudioBufferSourceNode', AudioBufferSourceNode], ['OscillatorNode', OscillatorNode], ['BaseAudioContext', BaseAudioContext], ['AudioContext', AudioContext], ['OfflineAudioContext', OfflineAudioContext]]) define(n, C);
+  for (const [n, C] of [['AudioBuffer', AudioBuffer], ['AudioParam', AudioParam], ['AudioNode', AudioNode], ['AudioDestinationNode', AudioDestinationNode], ['GainNode', GainNode], ['AudioScheduledSourceNode', AudioScheduledSourceNode], ['AudioBufferSourceNode', AudioBufferSourceNode], ['OscillatorNode', OscillatorNode], ['BaseAudioContext', BaseAudioContext], ['AudioContext', AudioContext], ['OfflineAudioContext', OfflineAudioContext], ...EXTRA]) define(n, C);
   define('webkitAudioContext', AudioContext);
 })
