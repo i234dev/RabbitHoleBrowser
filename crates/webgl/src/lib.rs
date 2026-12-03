@@ -1650,9 +1650,26 @@ impl Context {
                 2 => u16::MAX as u32,
                 _ => u32::MAX,
             };
+            // Primitive restart (always on in WebGL 2, ES 3.0 §2.8.1): each
+            // segment becomes independent primitives of the base mode.
+            let base = match mode {
+                gl::TRIANGLES | gl::TRIANGLE_FAN | gl::TRIANGLE_STRIP => gl::TRIANGLES,
+                gl::LINES | gl::LINE_STRIP | gl::LINE_LOOP => gl::LINES,
+                _ => gl::POINTS,
+            };
             let mut triangles = Vec::new();
             for segment in indices.split(|index| *index == restart) {
                 match mode {
+                    gl::POINTS => triangles.extend_from_slice(segment),
+                    gl::LINES => triangles.extend(segment.chunks_exact(2).flatten().copied()),
+                    gl::LINE_STRIP | gl::LINE_LOOP => {
+                        for pair in segment.windows(2) {
+                            triangles.extend_from_slice(pair);
+                        }
+                        if mode == gl::LINE_LOOP && segment.len() > 2 {
+                            triangles.extend([segment[segment.len() - 1], segment[0]]);
+                        }
+                    }
                     gl::TRIANGLES => triangles.extend(segment.chunks_exact(3).flatten().copied()),
                     gl::TRIANGLE_FAN => {
                         for i in 2..segment.len() {
@@ -1680,7 +1697,7 @@ impl Context {
                     .max(),
                 instances,
             )?;
-            self.draw_instances(gl::TRIANGLES, &triangles, instances)
+            self.draw_instances(base, &triangles, instances)
         } else {
             self.draw_instances(mode, &indices, instances)
         }
