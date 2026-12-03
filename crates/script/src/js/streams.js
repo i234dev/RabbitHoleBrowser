@@ -5,11 +5,13 @@
 // DecompressionStream (deflate, deflate-raw, gzip).
 (function () {
   'use strict';
+  // Internal state keys shared by the realms of the agent (see agentSymbol).
+  const agentSymbol = (name) => (globalThis.__rhNative && globalThis.__rhNative.agentSymbol) ? globalThis.__rhNative.agentSymbol(name) : Symbol(name);
   const g = globalThis;
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-  const S = Symbol('stream');
+  const S = agentSymbol('streams.stream');
   const transferBuffer = ArrayBuffer.prototype.transfer;
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const queueTask = (f) => Promise.resolve().then(f);

@@ -468,6 +468,20 @@ fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     }
 }
 
+/// `agentSymbol(name)`: the symbol `name` shared by the agent's realms
+/// (a new symbol in a realm outside a page agent, such as a worker's).
+fn agent_symbol(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let name = arg_str(realm, args, 0)?;
+    if let Some(id) = crate::agent::table(realm).and_then(|t| t.agent_symbols.get(&name).copied()) {
+        return Ok(Value::Symbol(id));
+    }
+    let id = realm.new_symbol(Some(rabbithole_js::JsStr::new(&name)));
+    if let Some(t) = crate::agent::table_mut(realm) {
+        t.agent_symbols.insert(name, id);
+    }
+    Ok(Value::Symbol(id))
+}
+
 /// `setScriptFontFaces(cssText)`: @font-face rules of `document.fonts`.
 fn set_script_font_faces(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
@@ -797,6 +811,7 @@ pub(crate) fn install(realm: &mut Realm) {
     crate::canvas2d::install(realm, o);
     crate::webgl::install(realm, o);
     crate::webanim::install(realm, o);
+    realm.define_method(o, "agentSymbol", 1, agent_symbol);
     realm.define_method(o, "setScriptFontFaces", 1, set_script_font_faces);
     realm.define_method(o, "cssFontFaces", 0, css_font_faces);
     realm.define_method(o, "flushStyles", 0, flush_styles);
