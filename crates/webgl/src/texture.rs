@@ -126,16 +126,17 @@ pub(super) struct Params {
     pub max_lod: f32,
     pub compare_mode: u32,
     pub compare_func: u32,
+    pub anisotropy: f32,
 }
 impl Default for Params {
     fn default() -> Self {
-        Params { min: gl::NEAREST_MIPMAP_LINEAR, mag: gl::LINEAR, wrap_s: gl::REPEAT, wrap_t: gl::REPEAT, wrap_r: gl::REPEAT, min_lod: -1000.0, max_lod: 1000.0, compare_mode: gl::NONE, compare_func: gl::LEQUAL }
+        Params { min: gl::NEAREST_MIPMAP_LINEAR, mag: gl::LINEAR, wrap_s: gl::REPEAT, wrap_t: gl::REPEAT, wrap_r: gl::REPEAT, min_lod: -1000.0, max_lod: 1000.0, compare_mode: gl::NONE, compare_func: gl::LEQUAL, anisotropy: 1.0 }
     }
 }
 
 impl Texture {
     pub(super) fn params(&self) -> Params {
-        Params { min: self.min, mag: self.mag, wrap_s: self.wrap_s, wrap_t: self.wrap_t, wrap_r: self.wrap_r, min_lod: self.min_lod, max_lod: self.max_lod, compare_mode: self.compare_mode, compare_func: self.compare_func }
+        Params { min: self.min, mag: self.mag, wrap_s: self.wrap_s, wrap_t: self.wrap_t, wrap_r: self.wrap_r, min_lod: self.min_lod, max_lod: self.max_lod, compare_mode: self.compare_mode, compare_func: self.compare_func, anisotropy: self.anisotropy }
     }
     pub(super) fn level(&self, face: usize, level: u32) -> Option<&Level> {
         self.faces.get(face)?.get(level as usize)?.as_ref()
@@ -1240,6 +1241,7 @@ impl Context {
         Ok(())
     }
     pub fn sampler_parameter(&mut self, id: u32, pname: u32, fvalue: f32, ivalue: i32) -> Result<()> {
+        let anisotropic = self.has_ext("EXT_texture_filter_anisotropic");
         let p = self.samplers.get_mut(&id).ok_or(Error::InvalidOperation)?;
         let value = ivalue as u32;
         let wrap = |v: u32| matches!(v, gl::CLAMP_TO_EDGE | gl::REPEAT | gl::MIRRORED_REPEAT);
@@ -1253,6 +1255,12 @@ impl Context {
             gl::TEXTURE_MAX_LOD => p.max_lod = fvalue,
             gl::TEXTURE_COMPARE_MODE if matches!(value, gl::NONE | gl::COMPARE_REF_TO_TEXTURE) => p.compare_mode = value,
             gl::TEXTURE_COMPARE_FUNC if (gl::NEVER..=gl::ALWAYS).contains(&value) => p.compare_func = value,
+            0x84FE if anisotropic => {
+                if fvalue < 1.0 {
+                    return Err(Error::InvalidValue);
+                }
+                p.anisotropy = fvalue;
+            }
             gl::TEXTURE_MIN_FILTER | gl::TEXTURE_MAG_FILTER | gl::TEXTURE_WRAP_S | gl::TEXTURE_WRAP_T | gl::TEXTURE_WRAP_R | gl::TEXTURE_COMPARE_MODE | gl::TEXTURE_COMPARE_FUNC => return Err(Error::InvalidEnum),
             _ => return Err(Error::InvalidEnum),
         }
@@ -1270,6 +1278,7 @@ impl Context {
             gl::TEXTURE_MAX_LOD => p.max_lod as f64,
             gl::TEXTURE_COMPARE_MODE => p.compare_mode as f64,
             gl::TEXTURE_COMPARE_FUNC => p.compare_func as f64,
+            0x84FE if self.has_ext("EXT_texture_filter_anisotropic") => p.anisotropy as f64,
             _ => return Err(Error::InvalidEnum),
         })
     }
