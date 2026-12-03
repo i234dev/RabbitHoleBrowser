@@ -765,13 +765,16 @@ fn clip_path_basic_shapes() {
     );
     assert_eq!(
         clip("rect(auto 10px 20px auto)"),
-        Some(ClipPath::Shape(BasicShape::Rect { edges: [Length::Auto, px(10.0), px(20.0), Length::Auto], radii: [zero; 4] }, ShapeBox::Border))
+        Some(ClipPath::Shape(BasicShape::Inset { insets: [pc(0.0), Length::Calc(-10.0, 100.0), Length::Calc(-20.0, 100.0), pc(0.0)], radii: [zero; 4] }, ShapeBox::Border))
     );
     assert_eq!(
         clip("polygon(evenodd, 0 0, 100% 0, 50% 100%)"),
         Some(ClipPath::Shape(BasicShape::Polygon { evenodd: true, points: vec![(px(0.0), px(0.0)), (pc(100.0), px(0.0)), (pc(50.0), pc(100.0))], round: 0.0 }, ShapeBox::Border))
     );
     assert!(matches!(clip("path(evenodd, 'M0 0 L10 0 L10 10 Z')"), Some(ClipPath::Shape(BasicShape::Path { evenodd: true, .. }, _))));
+    // xywh() and rect() compute to inset().
+    assert!(matches!(clip("xywh(0 1% 2px 3%)"), Some(ClipPath::Shape(BasicShape::Inset { insets: [Length::Percent(1.0), Length::Calc(-2.0, 100.0), Length::Percent(96.0), Length::Px(0.0)], .. }, _))));
+    assert!(matches!(clip("rect(auto 1% auto 2px)"), Some(ClipPath::Shape(BasicShape::Inset { insets: [Length::Percent(0.0), Length::Percent(99.0), Length::Percent(0.0), Length::Px(2.0)], .. }, _))));
     for invalid in ["path('')", "path('M1 2 L3')", "path(evenodd extra, 'M1 2')"] {
         assert!(clip(invalid).is_none(), "{invalid}");
     }
