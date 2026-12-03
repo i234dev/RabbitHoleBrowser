@@ -90,3 +90,8 @@ fn integer_literal_and_constant_folding() {
     let v = run_frag(&es3("const int A = 3 * 4; float arr[A / 2]; void main() { o = vec4(float(arr.length()), float(A), 0.0, 0.0); }"));
     assert_eq!(v, [6.0, 12.0, 0.0, 0.0]);
 }
+
+#[test]
+fn literal_constructors_need_no_default_float_precision() {
+    assert_eq!(run_frag("void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }"), [0.0, 1.0, 0.0, 1.0]);
+}

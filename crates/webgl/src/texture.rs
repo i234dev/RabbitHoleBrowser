@@ -34,6 +34,17 @@ pub struct Unpack {
     pub flip_y: bool,
     pub premultiply: bool,
 }
+/// ES 3.0 §3.8.3: the skipped pixels and rows must fit in UNPACK_ROW_LENGTH and
+/// (for 3D uploads) UNPACK_IMAGE_HEIGHT when those are set.
+fn check_unpack_rect(w: u32, h: u32, three: bool, unpack: &Unpack) -> Result<()> {
+    if unpack.row_length > 0 && unpack.skip_pixels as u64 + w as u64 > unpack.row_length as u64 {
+        return Err(Error::InvalidOperation);
+    }
+    if three && unpack.image_height > 0 && unpack.skip_rows as u64 + h as u64 > unpack.image_height as u64 {
+        return Err(Error::InvalidOperation);
+    }
+    Ok(())
+}
 impl Default for Unpack {
     fn default() -> Self {
         Unpack { alignment: 4, row_length: 0, image_height: 0, skip_pixels: 0, skip_rows: 0, skip_images: 0, flip_y: false, premultiply: false }
@@ -342,6 +353,9 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let (w, h, d) = (w as u32, h as u32, if three { d as u32 } else { 1 });
+        if data.is_some() {
+            check_unpack_rect(w, h, three, unpack)?;
+        }
         let max = if target == gl::TEXTURE_3D { MAX_3D } else { MAX_DIMENSION } >> level;
         if w > max || h > max || (target == gl::TEXTURE_3D && d > max) || (target == gl::TEXTURE_2D_ARRAY && d > MAX_LAYERS) {
             return Err(Error::InvalidValue);
@@ -442,7 +456,7 @@ impl Context {
         // The first source row becomes texture row 0, as with client arrays.
         let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
         let fmt = self.resolve_format(internal, format, ty)?;
-        if fmt.kind != Kind::Float {
+        if !matches!(fmt.kind, Kind::Float | Kind::Uint) {
             return Err(Error::InvalidOperation);
         }
         let (id, face) = self.bound_texture(target)?;
@@ -470,6 +484,16 @@ impl Context {
                 let sy = if unpack.flip_y { h as usize - 1 - y } else { y };
                 for x in 0..w as usize {
                     let at = ((z * h as usize + sy) * w as usize + x) * 4;
+                    if fmt.kind == Kind::Uint {
+                        // WebGL 2 §5.14.8: integer formats take the 8-bit values as is.
+                        let p = &rgba[at..at + 4];
+                        let a = p[3] as u32;
+                        let c = |i: usize| if unpack.premultiply { (p[i] as u32 * a + 127) / 255 } else { p[i] as u32 };
+                        let mut v = [c(0), c(1), c(2), a];
+                        format::mask_layout(&mut v, fmt.layout, 0, 1);
+                        out[(z * h as usize + y) * w as usize + x] = v;
+                        continue;
+                    }
                     let mut v = format::rgba8_to_float(&rgba[at..at + 4]);
                     if unpack.premultiply {
                         for c in 0..3 {
@@ -491,6 +515,7 @@ impl Context {
     pub fn tex_sub_image(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, ty: u32, data: &[u8], unpack: &Unpack) -> Result<()> {
         let (id, face, l) = self.sub_target(target, level, x, y, z, w, h, d)?;
         format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
+        check_unpack_rect(w as u32, h as u32, matches!(target, gl::TEXTURE_3D | gl::TEXTURE_2D_ARRAY), unpack)?;
         let texels = self.decode(w as u32, h as u32, d.max(1) as u32, format, ty, &l.fmt, Some(data), unpack)?;
         self.write_region(id, face, level as u32, [x, y, z], [w as u32, h as u32, d.max(1) as u32], &texels);
         Ok(())
@@ -500,7 +525,7 @@ impl Context {
     pub fn tex_sub_image_rgba8(&mut self, target: u32, level: i32, x: i32, y: i32, z: i32, w: u32, h: u32, format: u32, ty: u32, rgba: &[u8], flip_y: bool, premultiply: bool) -> Result<()> {
         let (id, face, l) = self.sub_target(target, level, x, y, z, w as i32, h as i32, 1)?;
         format::resolve(l.fmt.internal, format, ty, self.webgl2()).map_err(err_from)?;
-        if l.fmt.kind != Kind::Float {
+        if !matches!(l.fmt.kind, Kind::Float | Kind::Uint) {
             return Err(Error::InvalidOperation);
         }
         let unpack = Unpack { alignment: 1, flip_y, premultiply, ..Unpack::default() };
@@ -616,7 +641,7 @@ impl Context {
         for j in 0..h {
             for i in 0..w {
                 let p = pixel(x as i64 + i as i64, y as i64 + j as i64);
-                texels[(j * w + i) as usize] = format::from_rgba(format::rgba8_to_float(&p), &fmt);
+                texels[(j * w + i) as usize] = format::from_framebuffer_rgba(format::rgba8_to_float(&p), &fmt);
             }
         }
         self.store_level(id, face, level as u32, Level { w, h, d: 1, fmt, texels })
@@ -640,7 +665,7 @@ impl Context {
         for j in 0..h {
             for i in 0..w {
                 let p = pixel(x as i64 + i as i64, y as i64 + j as i64);
-                texels.push(format::from_rgba(format::rgba8_to_float(&p), &l.fmt));
+                texels.push(format::from_framebuffer_rgba(format::rgba8_to_float(&p), &l.fmt));
             }
         }
         self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w, h, 1], &texels);

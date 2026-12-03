@@ -164,7 +164,7 @@ pub(crate) fn gl_kind(t: &Type) -> u32 {
 }
 
 /// Number of attribute locations a vertex input occupies.
-fn attribute_slots(t: &Type) -> u32 {
+pub(crate) fn attribute_slots(t: &Type) -> u32 {
     match t.base {
         Base::Matrix(c, _) => c as u32,
         _ => 1,

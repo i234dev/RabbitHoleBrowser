@@ -1902,9 +1902,8 @@ impl<'a> Front<'a> {
         if ty.is_void() || ty.is_sampler() {
             return err(line, format!("cannot construct {ty}"));
         }
-        if matches!(ty.element().base, Base::Vector(Scalar::Float, _) | Base::Matrix(..)) && self.precision_of(&Type::float()).is_none() {
-            return err(line, "no precision specified for float");
-        }
+        // Constructors take their precision from their arguments; literals have none
+        // (ESSL 1.00 §4.5.2), so `vec4(0.0)` needs no default precision.
         let constant = args.iter().all(|a| a.constant);
         if let Some(n) = ty.array {
             let elem = ty.element();

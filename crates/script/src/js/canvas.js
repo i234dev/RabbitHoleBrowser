@@ -1216,6 +1216,23 @@
       else if (rw !== undefined) { ow = rw; oh = Math.ceil(sh * rw / sw); }
       else if (rh !== undefined) { oh = rh; ow = Math.ceil(sw * rh / sh); }
       if (ow * oh * 4 > 0x7fffffff) throw domError('The ImageBitmap could not be allocated.', 'InvalidStateError');
+      if (ow === sw && oh === sh) {
+        // Unscaled: copy the pixels exactly, so colors of transparent pixels survive.
+        const data = new Uint8ClampedArray(ow * oh * 4), src = px.data;
+        for (let y = 0; y < oh; y++) {
+          const iy = sy + (orientation === 'flipY' ? oh - 1 - y : y); if (iy < 0 || iy >= px.height) continue;
+          for (let x = 0; x < ow; x++) {
+            const ix = sx + x; if (ix < 0 || ix >= px.width) continue;
+            const from = (iy * px.width + ix) * 4, to = (y * ow + x) * 4;
+            data[to] = src[from]; data[to + 1] = src[from + 1]; data[to + 2] = src[from + 2]; data[to + 3] = src[from + 3];
+          }
+        }
+        const bm = makeBitmap(ow, oh, data);
+        bm[S].originClean = clean;
+        bm[S].colorSpace = space;
+        bm[S].premultiplyAlpha = premultiply;
+        return bm;
+      }
       const id = N.canvasNew(ow, oh);
       try {
         // Pixels outside the source are transparent black.
@@ -1230,6 +1247,7 @@
         const bm = makeBitmap(ow, oh, data);
         bm[S].originClean = clean;
         bm[S].colorSpace = space;
+        bm[S].premultiplyAlpha = premultiply;
         return bm;
       } finally { N.canvasFree(id); }
     };

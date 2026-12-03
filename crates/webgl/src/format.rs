@@ -360,6 +360,15 @@ pub(crate) fn texel(src: &[u8], format: u32, ty: u32, fmt: &Format) -> [u32; 4] 
     }
 }
 
+/// Converts an RGBA framebuffer pixel into a texel of `fmt` (copyTex*Image):
+/// luminance takes red and alpha takes alpha.
+pub(crate) fn from_framebuffer_rgba(mut v: [f64; 4], fmt: &Format) -> [u32; 4] {
+    if fmt.layout == Layout::LuminanceAlpha {
+        v[1] = v[3];
+    }
+    from_rgba(v, fmt)
+}
+
 /// Converts straight RGBA (0..1 or float) into a canonical texel of `fmt`
 /// (DOM sources and copies from the framebuffer).
 pub(crate) fn from_rgba(v: [f64; 4], fmt: &Format) -> [u32; 4] {
@@ -393,7 +402,7 @@ pub(crate) fn from_rgba(v: [f64; 4], fmt: &Format) -> [u32; 4] {
     out
 }
 
-fn mask_layout(v: &mut [u32; 4], layout: Layout, zero: u32, one: u32) {
+pub(crate) fn mask_layout(v: &mut [u32; 4], layout: Layout, zero: u32, one: u32) {
     let keep = match layout {
         Layout::Red => 1,
         Layout::Rg => 2,
