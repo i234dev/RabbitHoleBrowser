@@ -707,11 +707,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }).collect();
                 match raw {
                     Some(r) if r.len() == 1 && r[0].eq_ignore_ascii_case("auto") => {
-                        if style.rare.is_some() {
-                            style.rare_mut().will_change = None;
+                        if style.rare.as_ref().is_some_and(|r| r.will_change().is_some()) {
+                            style.rare_mut().set_own(|o| o.will_change = None);
                         }
                     }
-                    Some(r) if !r.is_empty() => style.rare_mut().will_change = Some(std::rc::Rc::from(r.join(", "))),
+                    Some(r) if !r.is_empty() => style.rare_mut().set_own(|o| o.will_change = Some(std::rc::Rc::from(r.join(", ")))),
                     _ => {}
                 }
             }
@@ -737,19 +737,6 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             let kws: Option<Vec<CornerShape>> = comps.iter().map(|c| corner_shape(c)).collect();
             if let Some(v) = kws.as_deref().and_then(super::four_corners) {
                 style.corner_shape = v;
-            }
-        }
-        "corner-top-shape" | "corner-right-shape" | "corner-bottom-shape" | "corner-left-shape" | "corner-start-start-shape"
-        | "corner-start-end-shape" | "corner-end-start-shape" | "corner-end-end-shape" | "corner-block-start-shape"
-        | "corner-block-end-shape" | "corner-inline-start-shape" | "corner-inline-end-shape" => {
-            // Two-corner shorthands and flow-relative corners.
-            let idx = corner_indices(name, style).unwrap_or_default();
-            let kws: Option<Vec<CornerShape>> = comps.iter().map(|c| corner_shape(c)).collect();
-            match (idx.as_slice(), kws.as_deref()) {
-                ([i], Some([k])) => style.corner_shape[*i] = *k,
-                ([i, j], Some([k])) => { style.corner_shape[*i] = *k; style.corner_shape[*j] = *k; }
-                ([i, j], Some([k, l])) => { style.corner_shape[*i] = *k; style.corner_shape[*j] = *l; }
-                _ => {}
             }
         }
         "corner-top-left-shape" | "corner-top-right-shape" | "corner-bottom-right-shape" | "corner-bottom-left-shape" => {
@@ -809,6 +796,23 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
 /// components; keywords in either order).
 fn parse_origin(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length, Length)> {
     super::parse_position(comps, ctx)
+}
+
+/// The two-corner `corner-*-shape` shorthands and the flow-relative
+/// corners (rare: reached after the other handlers declined).
+pub fn apply_corners(name: &str, comps: &[&[Token]], style: &mut ComputedStyle) -> bool {
+    if !name.starts_with("corner-") || !name.ends_with("-shape") || name == "corner-shape" {
+        return false;
+    }
+    let Some(idx) = corner_indices(name, style) else { return false };
+    let kws: Option<Vec<CornerShape>> = comps.iter().map(|c| corner_shape(c)).collect();
+    match (idx.as_slice(), kws.as_deref()) {
+        ([i], Some([k])) => style.corner_shape[*i] = *k,
+        ([i, j], Some([k])) => { style.corner_shape[*i] = *k; style.corner_shape[*j] = *k; }
+        ([i, j], Some([k, l])) => { style.corner_shape[*i] = *k; style.corner_shape[*j] = *l; }
+        _ => {}
+    }
+    true
 }
 
 /// The physical corners (0 top-left, 1 top-right, 2 bottom-right,

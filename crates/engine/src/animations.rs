@@ -907,6 +907,44 @@ fn a_val(angle: &f32, kind: &u8) -> Val {
     Val::FontStyle(*kind, *angle)
 }
 
+/// [`get_as`] for the rarely animated properties (out of its common path).
+#[cold]
+#[inline(never)]
+fn get_rare(s: &ComputedStyle, p: Prop) -> Val {
+    use Prop::*;
+    match p {
+        ColumnRuleWidth => Val::GapW(rabbithole_style::props::gaps::column_lists(s).0),
+        ColumnRuleColor => Val::GapC(gap_colors(s, &rabbithole_style::props::gaps::column_lists(s).2)),
+        RowRuleWidth => match rabbithole_style::props::gaps::row_width(s) {
+            None => Val::F(3.0),
+            Some([rabbithole_style::GapEntry::One(w)]) => Val::F(*w),
+            Some(list) => Val::GapW(list.to_vec()),
+        },
+        RowRuleColor => match rabbithole_style::props::gaps::row_color(s) {
+            None => Val::C(s.color),
+            Some([rabbithole_style::GapEntry::One(c)]) => Val::C(c.unwrap_or(s.color)),
+            Some(list) => Val::GapC(gap_colors(s, list)),
+        },
+        RuleInset(row, i) => Val::Inset(rabbithole_style::props::gaps::inset_of(s, !row, i as usize)),
+        ShapeImageThreshold => Val::F(s.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold())),
+        // (normal 0, italic 1, `oblique` 2, `oblique <angle>` 3.)
+        FontStyle => match (s.is_italic(), s.rare.as_ref().and_then(|r| r.font_oblique())) {
+            (false, _) => Val::FontStyle(0, 0.0),
+            (true, None) => Val::FontStyle(1, 0.0),
+            (true, Some(None)) => Val::FontStyle(2, 14.0),
+            (true, Some(Some(a))) => Val::FontStyle(3, a),
+        },
+        HyphenateLimitChars => Val::Chars(s.rare.as_ref().map_or([rabbithole_style::HYPHENATE_AUTO; 3], |r| r.hyphenate_limit_chars())),
+        HyphenateLimitLines => Val::Int(s.rare.as_ref().and_then(|r| r.hyphenate_limit_lines()).map(|n| n.min(i32::MAX as u32) as i32)),
+        BackgroundSize => Val::Sizes(if s.background_layers.is_empty() {
+            vec![rabbithole_style::BackgroundSize::Auto]
+        } else {
+            s.background_layers.iter().map(|l| l.size).collect()
+        }),
+        _ => unreachable!("not a rare property"),
+    }
+}
+
 /// Layer sizes interpolate component by component (`auto` only with
 /// `auto`, keywords discretely); results are not negative.
 fn lerp_bg_size(a: &rabbithole_style::BackgroundSize, b: &rabbithole_style::BackgroundSize, t: f32) -> Option<rabbithole_style::BackgroundSize> {
@@ -1133,21 +1171,11 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FitTolerance => Val::Tolerance(s.fit_tolerance),
         ColumnCount => Val::Count(s.column_count),
         ColumnWidth => Val::OptPx(s.column_width),
-        ColumnRuleWidth if s.column_rule_list & 1 != 0 => Val::GapW(rabbithole_style::props::gaps::column_lists(s).0),
+        ColumnRuleWidth if s.column_rule_list & 1 != 0 => get_rare(s, p),
+        ColumnRuleColor if s.column_rule_list & 4 != 0 => get_rare(s, p),
         ColumnRuleWidth => Val::F(s.column_rule_width),
-        ColumnRuleColor if s.column_rule_list & 4 != 0 => Val::GapC(gap_colors(s, &rabbithole_style::props::gaps::column_lists(s).2)),
         ColumnRuleColor => Val::C(s.column_rule_color.unwrap_or(s.color)),
-        RowRuleWidth => match rabbithole_style::props::gaps::row_width(s) {
-            None => Val::F(3.0),
-            Some([rabbithole_style::GapEntry::One(w)]) => Val::F(*w),
-            Some(list) => Val::GapW(list.to_vec()),
-        },
-        RowRuleColor => match rabbithole_style::props::gaps::row_color(s) {
-            None => Val::C(s.color),
-            Some([rabbithole_style::GapEntry::One(c)]) => Val::C(c.unwrap_or(s.color)),
-            Some(list) => Val::GapC(gap_colors(s, list)),
-        },
-        RuleInset(row, i) => Val::Inset(rabbithole_style::props::gaps::inset_of(s, !row, i as usize)),
+        RowRuleWidth | RowRuleColor | RuleInset(..) | ShapeImageThreshold | FontStyle | HyphenateLimitChars | HyphenateLimitLines | BackgroundSize => get_rare(s, p),
         ColumnRuleStyle => Val::Keyword(s.column_rule_style_kw),
         ColumnFill => Val::Keyword(s.column_fill_auto as u8),
         // (Horizontal and vertical spacing interpolate as a pair.)
@@ -1213,21 +1241,6 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
-        ShapeImageThreshold => Val::F(s.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold)),
-        // (normal 0, italic 1, `oblique` 2, `oblique <angle>` 3.)
-        FontStyle => match (s.is_italic(), s.rare.as_ref().and_then(|r| r.font_oblique)) {
-            (false, _) => Val::FontStyle(0, 0.0),
-            (true, None) => Val::FontStyle(1, 0.0),
-            (true, Some(None)) => Val::FontStyle(2, 14.0),
-            (true, Some(Some(a))) => Val::FontStyle(3, a),
-        },
-        HyphenateLimitChars => Val::Chars(s.rare.as_ref().map_or([rabbithole_style::HYPHENATE_AUTO; 3], |r| r.hyphenate_limit_chars)),
-        HyphenateLimitLines => Val::Int(s.rare.as_ref().and_then(|r| r.hyphenate_limit_lines).map(|n| n.min(i32::MAX as u32) as i32)),
-        BackgroundSize => Val::Sizes(if s.background_layers.is_empty() {
-            vec![rabbithole_style::BackgroundSize::Auto]
-        } else {
-            s.background_layers.iter().map(|l| l.size).collect()
-        }),
         BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
             vec![(Length::Percent(0.0), Length::Percent(0.0))]
         } else {
@@ -1362,23 +1375,23 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             };
             s.font_style = if oblique.is_some() { rabbithole_style::FontStyle::Italic } else { rabbithole_style::FontStyle::Normal };
             let angle = oblique.flatten();
-            if angle.is_some() || s.rare.as_ref().is_some_and(|r| r.font_oblique.is_some()) {
-                s.rare_mut().font_oblique = angle;
+            if angle.is_some() || s.rare.as_ref().is_some_and(|r| r.font_oblique().is_some()) {
+                s.rare_mut().set_more(|m| m.font_oblique = angle);
             }
         }
         (ShapeImageThreshold, Val::F(v)) => {
             if *v != 0.0 || s.rare.is_some() {
-                s.rare_mut().shape_image_threshold = v.clamp(0.0, 1.0);
+                s.rare_mut().set_own(|o| o.shape_image_threshold = v.clamp(0.0, 1.0));
             }
         }
         (HyphenateLimitChars, Val::Chars(v)) => {
             if *v != [rabbithole_style::HYPHENATE_AUTO; 3] || s.rare.is_some() {
-                s.rare_mut().hyphenate_limit_chars = *v;
+                s.rare_mut().set_more(|m| m.hyphenate_limit_chars = *v);
             }
         }
         (HyphenateLimitLines, Val::Int(v)) => {
             if v.is_some() || s.rare.is_some() {
-                s.rare_mut().hyphenate_limit_lines = v.map(|n| n.max(0) as u32);
+                s.rare_mut().set_more(|m| m.hyphenate_limit_lines = v.map(|n| n.max(0) as u32));
             }
         }
         (BackgroundSize, Val::Sizes(list)) if !list.is_empty() => {

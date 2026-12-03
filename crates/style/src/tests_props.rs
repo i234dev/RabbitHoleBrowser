@@ -353,8 +353,8 @@ fn rare_properties_inherit_except_will_change() {
         "div { caret-color: red; will-change: Transform, top; quotes: none; font-synthesis: style } span { font-synthesis-position: none }",
     );
     let (div, p, span) = (style_of(&doc, &t, "div"), style_of(&doc, &t, "p"), style_of(&doc, &t, "span"));
-    assert_eq!(div.rare().will_change.as_deref(), Some("Transform, top"));
-    assert_eq!(p.rare().will_change, None);
+    assert_eq!(div.rare().will_change().map(|w| &**w), Some("Transform, top"));
+    assert_eq!(p.rare().will_change(), None);
     assert_eq!(p.rare().caret_color, Some(Color::rgb(255, 0, 0)));
     assert_eq!((p.rare().quotes, p.rare().font_synthesis_weight, p.rare().font_synthesis_position), (1, false, false));
     assert!(!span.rare().font_synthesis_position && span.rare().font_synthesis_weight);
@@ -1542,7 +1542,7 @@ fn image_values_keep_resolution_fallbacks_and_cross_fades() {
 fn gap_decorations() {
     use crate::props::gaps;
     let s = one("row-rule: 4px dotted red, repeat(auto, 2px solid blue); column-rule-width: 1px, 3px; rule-break: none; column-rule-inset: 5px / overlap-join");
-    let g = s.rare().gaps.clone().expect("gap rules");
+    let g = s.rare().gaps().cloned().expect("gap rules");
     assert_eq!(g.row.width, vec![GapEntry::One(4.0), GapEntry::Repeat(None, vec![2.0])]);
     assert_eq!(gaps::column_lists(&s).0, vec![GapEntry::One(1.0), GapEntry::One(3.0)]);
     assert_eq!((g.column.brk, g.row.brk), (0, 0));
@@ -1552,7 +1552,7 @@ fn gap_decorations() {
     assert_eq!(gaps::value_for_gap(&g.row.width, 0, 4), Some(4.0));
     assert_eq!(gaps::value_for_gap(&g.row.width, 3, 4), Some(2.0));
     assert!(!gaps::valid("rule-width", &crate::values::components(&rabbithole_css::Tokenizer::tokenize("repeat(auto, 1px), repeat(auto, 2px)"))));
-    assert!(one("rule: medium").rare().gaps.is_none(), "initial rules keep no group");
+    assert!(one("rule: medium").rare().gaps().is_none(), "initial rules keep no group");
 }
 
 #[test]

@@ -28,7 +28,7 @@ pub(crate) fn has_rules(style: &ComputedStyle) -> bool {
     if style.column_rule_style.is_visible() || style.column_rule_list & 2 != 0 {
         return true;
     }
-    style.rare.as_ref().and_then(|r| r.gaps.as_deref()).is_some_and(|g| visible_styles(&g.row.style))
+    style.rare.as_ref().and_then(|r| r.gaps()).is_some_and(|g| visible_styles(&g.row.style))
 }
 
 fn visible_styles(list: &[GapEntry<u8>]) -> bool {

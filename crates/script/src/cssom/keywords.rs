@@ -82,7 +82,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "text-justify" => ["auto", "none", "inter-word", "inter-character"].get(usize::from(s.text_justify)).copied().unwrap_or("auto").into(),
         "text-align-last" => s.text_align_last.map_or("auto", text_align).into(),
         "caret-color" => color_css(s.rare().caret_color.unwrap_or(s.color)),
-        "will-change" => s.rare().will_change.as_deref().unwrap_or("auto").into(),
+        "will-change" => s.rare().will_change().map_or("auto", |w| &**w).into(),
         "quotes" => match s.rare().quotes {
             1 => "none".into(),
             2 => "match-parent".into(),

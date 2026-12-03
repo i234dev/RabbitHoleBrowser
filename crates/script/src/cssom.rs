@@ -1879,14 +1879,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
     }
     if let Some(value) = gaps::computed(s, prop) { return value; }
     match prop {
-        "font-palette" => return s.rare.as_ref().and_then(|r| r.font_palette.as_deref()).unwrap_or("normal").to_string(),
-        "hyphenate-limit-chars" => return hyphenate_chars_css(s.rare().hyphenate_limit_chars),
-        "hyphenate-limit-lines" => return s.rare.as_ref().and_then(|r| r.hyphenate_limit_lines).map_or_else(|| "no-limit".to_string(), |n| n.to_string()),
-        "shape-image-threshold" => return images::number(s.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold)),
+        "font-palette" => return s.rare.as_ref().and_then(|r| r.font_palette().map(|p| &**p)).unwrap_or("normal").to_string(),
+        "hyphenate-limit-chars" => return hyphenate_chars_css(s.rare().hyphenate_limit_chars()),
+        "hyphenate-limit-lines" => return s.rare.as_ref().and_then(|r| r.hyphenate_limit_lines()).map_or_else(|| "no-limit".to_string(), |n| n.to_string()),
+        "shape-image-threshold" => return images::number(s.rare.as_ref().map_or(0.0, |r| r.shape_image_threshold())),
         _ => {}
     }
     if scroll_edge_property(prop) {
-        let edges = s.rare.as_ref().and_then(|r| r.scroll.as_deref()).cloned().unwrap_or_default();
+        let edges = s.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
         let padding = prop.starts_with("scroll-padding");
         let one = |i: usize| if padding {
             match edges.padding[i] { Length::Auto => "auto".to_string(), l => position_css(&l) }
