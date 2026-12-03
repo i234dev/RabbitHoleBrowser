@@ -1331,7 +1331,7 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         }
     }
     // Flow-relative box shorthands combine their longhands.
-    if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline")) {
+    if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline") || matches!(prop, "margin" | "inset" | "border-width" | "border-style")) {
         let values: Vec<String> = longhands.iter().map(|l| computed_value(n, l)).collect::<Option<_>>()?;
         let texts: Vec<&str> = values.iter().map(String::as_str).collect();
         return Some(combine_box(&texts).unwrap_or_default());
@@ -1923,7 +1923,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "order" => s.order.to_string(),
         "user-select" => "auto".into(),
         "content" => "normal".into(),
-        p if p.starts_with("transition-") || p.starts_with("animation-") => timing_css(s, p).unwrap_or_default(),
+        p if p.starts_with("transition") || p.starts_with("animation") => timing_css(s, p).unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -2015,6 +2015,28 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
         "animation-direction" => list(s.animations.iter().map(|a| a.direction.clone()).collect(), "normal"),
         "animation-fill-mode" => list(s.animations.iter().map(|a| a.fill_mode.clone()).collect(), "none"),
         "animation-play-state" => list(s.animations.iter().map(|a| if a.paused { "paused" } else { "running" }.to_string()).collect(), "running"),
+        // Shorthands: the values that differ from the initial ones.
+        "transition" => list(s.transitions.iter().map(|t| {
+            let mut parts: Vec<String> = Vec::new();
+            if t.property != "all" { parts.push(t.property.clone()); }
+            if t.duration != 0.0 || t.delay != 0.0 { parts.push(secs(t.duration)); }
+            if t.timing != "ease" { parts.push(t.timing.clone()); }
+            if t.delay != 0.0 { parts.push(secs(t.delay)); }
+            if t.allow_discrete { parts.push("allow-discrete".into()); }
+            if parts.is_empty() { "all".into() } else { parts.join(" ") }
+        }).collect(), "all"),
+        "animation" => list(s.animations.iter().map(|a| {
+            let mut parts: Vec<String> = Vec::new();
+            if a.duration != 0.0 || a.delay != 0.0 { parts.push(secs(a.duration)); }
+            if a.timing != "ease" { parts.push(a.timing.clone()); }
+            if a.delay != 0.0 { parts.push(secs(a.delay)); }
+            match a.iterations { Some(n) if n == 1.0 => {}, Some(n) => parts.push(format!("{n}")), None => parts.push("infinite".into()) }
+            if a.direction != "normal" { parts.push(a.direction.clone()); }
+            if a.fill_mode != "none" { parts.push(a.fill_mode.clone()); }
+            if a.paused { parts.push("paused".into()); }
+            if a.name != "none" || parts.is_empty() { parts.push(a.name.clone()); }
+            parts.join(" ")
+        }).collect(), "none"),
         _ => return None,
     })
 }
