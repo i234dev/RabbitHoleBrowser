@@ -2364,8 +2364,42 @@ fn now_ms(engine: &Engine) -> f64 {
 }
 
 /// The transition entry (duration s, delay s, easing) covering `p`.
-fn transition_for(style: &ComputedStyle, p: Prop) -> Option<&rabbithole_style::Transition> {
-    style.transitions.iter().rev().find(|t| p.covered_by(&t.property))
+/// The properties (in [`ALL`] order) some of the declared `names` cover.
+fn props_declared<'a>(names: impl Iterator<Item = &'a str>) -> impl Iterator<Item = Prop> {
+    let mut wanted = vec![false; ALL.len()];
+    for name in names {
+        for (w, c) in wanted.iter_mut().zip(covered_props(name).iter()) {
+            *w |= *c;
+        }
+    }
+    ALL.iter().copied().zip(wanted).filter(|(_, w)| *w).map(|(p, _)| p)
+}
+
+/// The transition of the property at index `i` of [`ALL`], if any.
+fn transition_for(style: &ComputedStyle, i: usize) -> Option<&rabbithole_style::Transition> {
+    style.transitions.iter().rev().find(|t| covered_props(&t.property)[i])
+}
+
+thread_local! {
+    /// Which properties of [`ALL`] each `transition-property` name covers.
+    static COVERED: std::cell::RefCell<HashMap<String, Rc<[bool]>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Which properties (by index in [`ALL`]) the `transition-property` name
+/// covers.
+fn covered_props(name: &str) -> Rc<[bool]> {
+    COVERED.with(|c| {
+        if let Some(v) = c.borrow().get(name) {
+            return v.clone();
+        }
+        let v: Rc<[bool]> = ALL.iter().map(|p| p.covered_by(name)).collect();
+        let mut c = c.borrow_mut();
+        if c.len() > 4096 {
+            c.clear();
+        }
+        c.insert(name.to_string(), v.clone());
+        v
+    })
 }
 
 impl Engine {
@@ -2471,14 +2505,30 @@ impl Engine {
 
     fn sync_transitions(&self, page: &mut Page, node: NodeId, before: &ComputedStyle, after: &ComputedStyle, now: f64) {
         let scripted = self.script_animated(page, node);
-        for &p in ALL {
+        // Only the transitioned properties and those with a running
+        // transition on the node can start or cancel one.
+        let mut wanted = vec![false; ALL.len()];
+        for t in &after.transitions {
+            for (w, c) in wanted.iter_mut().zip(covered_props(&t.property).iter()) {
+                *w |= *c;
+            }
+        }
+        for t in page.anim.transitions.iter().filter(|t| t.node == node) {
+            if let Some(i) = ALL.iter().position(|q| *q == t.prop) {
+                wanted[i] = true;
+            }
+        }
+        for (pi, &p) in ALL.iter().enumerate() {
+            if !wanted[pi] {
+                continue;
+            }
             // A script animation overrides both the before- and the
             // after-change value: no transition.
             if scripted.contains(&p) {
                 continue;
             }
             let running = page.anim.transitions.iter().position(|t| t.node == node && t.prop == p);
-            let spec = transition_for(after, p).filter(|t| t.duration.max(0.0) + t.delay > 0.0);
+            let spec = transition_for(after, pi).filter(|t| t.duration.max(0.0) + t.delay > 0.0);
             if running.is_none() && spec.is_none() { continue; }
             let to = get(after, p);
             let from = match running {
@@ -2567,7 +2617,7 @@ impl Engine {
                     |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
                 );
                 let styled = rabbithole_style::cascade::apply_over(after, &parent, &decls, root_fs, viewport);
-                let declared: Vec<Prop> = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).collect();
+                let declared: Vec<Prop> = props_declared(decls.iter().map(|d| d.name.as_str())).collect();
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
                 let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, after.interpolate_size_keywords))).collect();
                 for &o in offsets {
@@ -2737,7 +2787,7 @@ impl Engine {
                 let text: String = f.decls.iter().filter(|(p, _)| !p.starts_with("--")).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
                 let styled = rabbithole_style::cascade::apply_over(base, &parent, &decls, root_fs, viewport);
-                let values = ALL.iter().copied().filter(|p| decls.iter().any(|d| p.covered_by(&d.name))).map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                let values = props_declared(decls.iter().map(|d| d.name.as_str())).map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
             .collect()
@@ -2829,11 +2879,9 @@ impl Engine {
         let mut out = Vec::new();
         for e in reg.effects_of(node) {
             for f in e.frames.iter() {
-                for (name, _) in &f.decls {
-                    for &p in ALL {
-                        if !out.contains(&p) && p.covered_by(name) {
-                            out.push(p);
-                        }
+                for p in props_declared(f.decls.iter().map(|(name, _)| name.as_str())) {
+                    if !out.contains(&p) {
+                        out.push(p);
                     }
                 }
             }

@@ -36,7 +36,8 @@ const PROPS: &[(&str, bool, &str)] = &[
 
 /// Whether `prop` is one of these properties.
 pub(super) fn handles(prop: &str) -> bool {
-    PROPS.iter().any(|p| p.0 == prop)
+    // (Cheap rejection: every name starts with one of these letters.)
+    matches!(prop.as_bytes().first(), Some(b'f' | b's' | b't' | b'p' | b'c' | b'v' | b'l')) && PROPS.iter().any(|p| p.0 == prop)
 }
 
 /// The computed value of `prop` for an element whose style is `chain[0]`,
