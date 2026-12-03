@@ -455,6 +455,7 @@ impl Context {
                         self.rgba[at * 4 + k] = byte(color[k]);
                     }
                 }
+                self.write_extra_outputs(e, fmem, at);
                 self.samples_passed += 1;
                 self.stencil_apply(at, t.front_facing, Some(true));
                 if self.depth_test && self.depth_mask {
@@ -466,6 +467,22 @@ impl Context {
 }
 
 impl Context {
+    /// Writes fragment outputs 1–3 to their draw buffers (MRT), blended like output 0.
+    fn write_extra_outputs(&mut self, e: &Executable, fmem: &[u32], at: usize) {
+        for &(buffer, addr) in &e.extra_outputs {
+            let Some(Some(img)) = self.extra_colors.get(buffer - 1) else { continue };
+            let source: [f32; 4] = std::array::from_fn(|k| clamp(f32::from_bits(fmem[addr as usize + k])));
+            let destination: [f32; 4] = std::array::from_fn(|k| img[at * 4 + k] as f32 / 255.);
+            let color = self.blend.apply(source, destination);
+            let mask = self.color_mask;
+            let Some(Some(img)) = self.extra_colors.get_mut(buffer - 1) else { continue };
+            for k in 0..4 {
+                if mask[k] {
+                    img[at * 4 + k] = byte(color[k]);
+                }
+            }
+        }
+    }
     /// Writes captured vertices as independent primitives (GLES 3.0 §2.15.2).
     fn write_feedback(&mut self, e: &Executable, mode: u32, per_instance: usize, instances: u32, captured: &[Vec<u32>]) -> Result<()> {
         // Expand strips, fans and loops into the vertex order of independent primitives.
@@ -610,6 +627,7 @@ impl Context {
                 self.rgba[at * 4 + k] = byte(color[k]);
             }
         }
+        self.write_extra_outputs(e, fmem, at);
         self.samples_passed += 1;
         self.stencil_apply(at, true, Some(true));
         if self.depth_test && self.depth_mask {

@@ -115,6 +115,8 @@ pub(crate) struct Executable {
     pub point_size: Option<u32>,
     /// Fragment colour output address and whether it holds floats, ints or uints.
     pub color: Option<(u32, Scalar)>,
+    /// Outputs for draw buffers 1–3: (draw buffer, address).
+    pub extra_outputs: Vec<(usize, u32)>,
     pub frag_depth: Option<u32>,
     pub frag_coord: Option<u32>,
     pub front_facing: Option<u32>,
@@ -358,6 +360,19 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         let written = |n: &str| fragment.builtins.iter().find(|b| b.0 == n).filter(|b| b.3).map(|b| b.1);
         written("gl_FragColor").or_else(|| written("gl_FragData")).map(|a| (a, Scalar::Float))
     };
+    let mut extra_outputs = Vec::new();
+    if es3 {
+        for o in used(&fragment, Storage::FragOut) {
+            let base = o.location.unwrap_or(0);
+            let stride = o.ty.element().cells() as u32;
+            for i in 0..o.ty.array.unwrap_or(1) {
+                let loc = (base + i) as usize;
+                if loc > 0 {
+                    extra_outputs.push((loc, o.addr + i * stride));
+                }
+            }
+        }
+    }
     let b = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n).map(|x| x.1);
     let bu = |c: &Compiled, n: &str| c.builtins.iter().find(|x| x.0 == n && x.3).map(|x| x.1);
     Ok(Executable {
@@ -366,6 +381,7 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         position: b(&vertex, "gl_Position").unwrap_or(0),
         point_size: bu(&vertex, "gl_PointSize"),
         color,
+        extra_outputs,
         frag_depth: bu(&fragment, "gl_FragDepth").or_else(|| bu(&fragment, "gl_FragDepthEXT")),
         frag_coord: bu(&fragment, "gl_FragCoord"),
         front_facing: bu(&fragment, "gl_FrontFacing"),

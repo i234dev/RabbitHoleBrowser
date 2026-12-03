@@ -133,6 +133,10 @@ pub struct Context {
     depth: Vec<f32>,
     /// Default framebuffer stencil (empty without a stencil channel).
     stencil: Vec<u8>,
+    /// Color images of draw buffers 1–3 while drawing to a framebuffer object.
+    extra_colors: Vec<Option<Vec<u8>>>,
+    /// Depth precision of the current depth image (16, 24 or 32).
+    depth_bits: u8,
     stencil_channel: bool,
     stencil_test: bool,
     /// Per face (front, back): func, ref, value mask, fail, zfail, zpass, write mask.
@@ -236,6 +240,8 @@ impl Context {
             rgba: filled(n * 4, 0)?,
             depth: filled(n, 1.)?,
             stencil: Vec::new(),
+            extra_colors: vec![None, None, None],
+            depth_bits: 32,
             stencil_channel: false,
             stencil_test: false,
             stencil_ops: [[gl::ALWAYS, 0, u32::MAX, gl::KEEP, gl::KEEP, gl::KEEP, u32::MAX]; 2],
@@ -494,6 +500,9 @@ impl Context {
                     for (k, &v) in col.iter().enumerate() {
                         if self.color_mask[k] {
                             self.rgba[i * 4 + k] = v;
+                            for img in self.extra_colors.iter_mut().flatten() {
+                                img[i * 4 + k] = v;
+                            }
                         }
                     }
                 }

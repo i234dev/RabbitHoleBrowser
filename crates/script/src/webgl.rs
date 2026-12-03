@@ -304,7 +304,10 @@ enum Command {
     ReadPixels(i32, i32, u32, u32),
     BlitFramebuffer([i32; 4], [i32; 4], u32, u32),
     ReadBuffer(u32),
-    DrawBuffers(u32, u32),
+    DrawBuffers(u32, [u32; 4]),
+    DrawBufferAt(u32),
+    FramebufferTextureLayer(u32, u32, u32, i32, i32),
+    RenderbufferMultisample(u32, u32, u32, u32, u32),
     BufferSelection(bool),
     Width,
     Height,
@@ -501,7 +504,10 @@ impl Command {
                 [n!(2) as i32, n!(3) as i32, n!(4) as i32, n!(5) as i32],
                 [n!(6) as i32, n!(7) as i32, n!(8) as i32, n!(9) as i32], u!(10), u!(11)),
             "readBuffer" => Self::ReadBuffer(u!(2)),
-            "drawBuffers" => Self::DrawBuffers(u!(2), u!(3)),
+            "drawBuffers" => Self::DrawBuffers(u!(2), [u!(3), u!(4), u!(5), u!(6)]),
+            "drawBufferAt" => Self::DrawBufferAt(u!(2)),
+            "framebufferTextureLayer" => Self::FramebufferTextureLayer(u!(2), u!(3), u!(4), n!(5) as i32, n!(6) as i32),
+            "renderbufferMultisample" => Self::RenderbufferMultisample(u!(2), u!(3), u!(4), u!(5), u!(6)),
             "bufferSelection" => Self::BufferSelection(b!(2)),
             "width" => Self::Width,
             "height" => Self::Height,
@@ -865,12 +871,20 @@ impl Command {
                     ctx.read_buffer_select(selection)?;
                     Reply::Void
                 }
-                Self::DrawBuffers(count, selection) => {
-                    match count {
-                        0 => ctx.draw_buffers(&[])?,
-                        1 => ctx.draw_buffers(&[selection])?,
-                        _ => return Err(rabbithole_webgl::Error::InvalidValue),
+                Self::DrawBuffers(count, list) => {
+                    if count > 4 {
+                        return Err(rabbithole_webgl::Error::InvalidValue);
                     }
+                    ctx.draw_buffers(&list[..count as usize])?;
+                    Reply::Void
+                }
+                Self::DrawBufferAt(i) => Reply::Number(ctx.draw_buffer_selection_at(i as usize)? as f64),
+                Self::FramebufferTextureLayer(target, attachment, texture, level, layer) => {
+                    ctx.framebuffer_texture_layer(target, attachment, texture, level, layer)?;
+                    Reply::Void
+                }
+                Self::RenderbufferMultisample(target, samples, format, w, h) => {
+                    ctx.renderbuffer_storage_multisample(target, samples, format, w, h)?;
                     Reply::Void
                 }
                 Self::BufferSelection(read) => Reply::Number(if read {
