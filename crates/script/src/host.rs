@@ -200,6 +200,8 @@ pub struct HostState {
     pub session_changes: Vec<SessionChange>,
     pub event_stack: Vec<ObjectId>,
     pub time_origin: f64,
+    /// perf.js function receiving subresource Resource Timing records.
+    pub resource_timing_hook: Option<Value>,
     pub console_marks: HashMap<String, f64>,
     pub console_counts: HashMap<String, u32>,
     pub pending_script_events: Vec<(NodeRef, &'static str)>,

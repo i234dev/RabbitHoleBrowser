@@ -4932,6 +4932,27 @@ fn fetch_attributes_are_prototype_getters() {
     assert_eq!(out, "'0|0|201|true|Made|default|true|POST|same-origin|true||default|true|4|201|Made|get status|text'");
 }
 
+/// Resource Timing records from the embedder: same-origin responses get
+/// the detailed marks and sizes; cross-origin no-cors ones only start, end
+/// and name, unless Timing-Allow-Origin allows them.
+#[test]
+fn resource_timing_records_from_the_embedder() {
+    use crate::ResourceTiming;
+    let (mut env, mut host) = setup("<!doctype html>");
+    let record = |name: &str, tao: Option<&str>| ResourceTiming {
+        name: name.into(), url: name.into(), initiator_type: "img", start_ms: 1.0, response_ms: 2.0, status: 404,
+        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: "application/x-javascript".into(),
+        content_encoding: String::new(), content_length: Some(10), timing_allow_origin: tao.map(Into::into),
+    };
+    let origin = env.url.origin();
+    let records = [record(&format!("{origin}/a.png"), None), record("https://other.test/b.png", None), record("https://other.test/c.png", Some("*"))];
+    host.deliver_resource_timings(&mut env, &records);
+    let out = run(&mut env, &mut host, r#"
+        console.log(performance.getEntriesByType('resource').map(e => [e.initiatorType, e.responseStatus, e.contentType, e.transferSize, e.nextHopProtocol, e.responseEnd >= e.startTime].join(',')).join(' '));
+    "#);
+    assert_eq!(out, ["img,404,text/javascript,310,http/1.1,true img,0,,0,,true img,0,,310,http/1.1,true"]);
+}
+
 /// URLPattern.compareComponent and generate() (tentative, as Chromium):
 /// specificity order of parts, and URLs from named segment groups.
 #[test]

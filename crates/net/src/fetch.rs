@@ -716,6 +716,8 @@ pub struct Fetcher {
     pub log: Option<Arc<crate::netlog::NetLog>>,
     /// Called after every HTTP request (devtools network view).
     pub observer: Option<NetObserver>,
+    /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
+    pub timing: Option<TimingObserver>,
 }
 
 /// One finished HTTP request, for a network log.
@@ -744,6 +746,45 @@ impl std::fmt::Debug for NetObserver {
     }
 }
 
+
+/// One HTTP request for Resource Timing: when it started and when its
+/// final response's headers arrived, with what a timing entry exposes.
+#[derive(Debug, Clone)]
+pub struct TimingEvent {
+    /// The request's URL before redirects (the entry's name).
+    pub request_url: Url,
+    /// The final URL.
+    pub url: Url,
+    pub dest: Destination,
+    /// The requesting client's origin or document URL (`initiator`, else
+    /// `referer`).
+    pub client: Option<Url>,
+    pub started: std::time::Instant,
+    pub response_at: std::time::Instant,
+    /// 0 for a network error.
+    pub status: u16,
+    /// `basic`, `cors`, `opaque`, `opaqueredirect`, or `error`.
+    pub response_type: &'static str,
+    pub redirected: bool,
+    /// A redirect left the request URL's origin.
+    pub cross_origin_redirect: bool,
+    /// MIME type essence of the response.
+    pub content_type: String,
+    pub content_encoding: String,
+    pub content_length: Option<u64>,
+    pub timing_allow_origin: Option<String>,
+}
+
+/// Callback receiving [`TimingEvent`]s (shared by fetcher clones). It runs
+/// on the fetching thread and should only queue the event.
+#[derive(Clone)]
+pub struct TimingObserver(pub Arc<dyn Fn(TimingEvent) + Send + Sync>);
+
+impl std::fmt::Debug for TimingObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimingObserver")
+    }
+}
 
 /// The identity a [`Fetcher`] presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -777,6 +818,7 @@ impl Default for Fetcher {
             respect_robots: false,
             log: None,
             observer: None,
+            timing: None,
         }
     }
 }
@@ -1067,9 +1109,15 @@ impl Fetcher {
     }
 
     fn run_observed_with_cancel(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
-        let Some(obs) = &self.observer else { return self.run(req, cancellable) };
+        if self.observer.is_none() && self.timing.is_none() {
+            return self.run(req, cancellable);
+        }
         let start = std::time::Instant::now();
         let out = self.run(req, cancellable);
+        if let Some(timing) = &self.timing {
+            (timing.0)(self.timing_event(req, &out, start));
+        }
+        let Some(obs) = &self.observer else { return out };
         let ev = match &out {
             Ok(o) => NetEvent {
                 method: req.method.to_ascii_uppercase(),
@@ -1094,6 +1142,49 @@ impl Fetcher {
         };
         (obs.0)(&ev);
         out
+    }
+
+    fn timing_event(&self, req: &Request, out: &Result<Outcome, FetchError>, started: std::time::Instant) -> TimingEvent {
+        let header = |o: &Outcome, name: &str| o.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let mut event = TimingEvent {
+            request_url: req.url.clone(),
+            url: req.url.clone(),
+            dest: req.dest,
+            client: req.initiator.clone().or_else(|| req.referer.clone()),
+            started,
+            response_at: std::time::Instant::now(),
+            status: 0,
+            response_type: "error",
+            redirected: false,
+            cross_origin_redirect: false,
+            content_type: String::new(),
+            content_encoding: String::new(),
+            content_length: None,
+            timing_allow_origin: None,
+        };
+        if let Ok(o) = out {
+            let mime = crate::mime::from_content_type_headers(o.headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
+            event.url = o.url.clone();
+            event.status = o.status;
+            event.response_type = match o.kind {
+                // Legacy (mode-less) subresource fetches: a response that
+                // allows CORS stands for a CORS-mode one.
+                ResponseType::Default if header(o, "access-control-allow-origin").is_some() => "cors",
+                ResponseType::Basic | ResponseType::Default => "basic",
+                ResponseType::Cors => "cors",
+                ResponseType::Opaque => "opaque",
+                ResponseType::OpaqueRedirect => "opaqueredirect",
+            };
+            event.redirected = o.url_list.len() > 1 || o.url != req.url;
+            let origin = req.url.origin();
+            event.cross_origin_redirect = o.url_list.iter().chain(std::iter::once(&o.url)).any(|u| u.origin() != origin);
+            event.content_type = mime.split(';').next().unwrap_or("").to_string();
+            event.content_encoding = header(o, "content-encoding").unwrap_or_default();
+            event.content_length = header(o, "content-length").and_then(|v| v.trim().parse().ok());
+            let tao: Vec<&str> = o.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
+            event.timing_allow_origin = (!tao.is_empty()).then(|| tao.join(", "));
+        }
+        event
     }
 
     /// Fetch any supported URL: http/https (redirects followed, content
