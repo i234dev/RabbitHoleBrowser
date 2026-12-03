@@ -1,8 +1,10 @@
 # Unicode tables
 
-The JavaScript engine implements normalization itself over UTF-16. Its generated
-normalization data uses Unicode 17.0.0, matching the existing RegExp tables;
-it does not depend on the host Python Unicode database or a runtime library.
+Unicode normalization is implemented in the `rabbithole-unicode` crate over
+code points and shared by the JavaScript engine (which adapts it to UTF-16) and
+the URL host parser. Its generated data uses Unicode 17.0.0, matching the
+existing RegExp tables; it does not depend on the host Python Unicode database
+or a runtime library.
 The Unicode data notice is in [LICENSE-UNICODE.txt](LICENSE-UNICODE.txt).
 
 `gen_normalization_tables.py` consumes `UnicodeData.txt` and
@@ -12,7 +14,20 @@ nonzero combining classes and non-excluded composition pairs. Hangul is handled
 algorithmically. Regenerate with:
 
 ```sh
-python3 tools/unicode/gen_normalization_tables.py /path/to/ucd-17.0.0 > crates/js/src/builtins/string/normalization_data.rs
+python3 tools/unicode/gen_normalization_tables.py /path/to/ucd-17.0.0 > crates/unicode/src/normalization_data.rs
+```
+
+`gen_idna_tables.py` produces the UTS #46 data of the URL host parser
+(`crates/net/src/idna_table.rs`): the IDNA mapping table, Bidi_Class (for
+CheckBidi, RFC 5893), Joining_Type (for the ContextJ rules of RFC 5892) and
+General_Category=Mark ranges. It reads `IdnaMappingTable.txt` from
+<https://www.unicode.org/Public/17.0.0/idna/> and `DerivedBidiClass.txt`,
+`DerivedJoiningType.txt` and `DerivedGeneralCategory.txt` from the `extracted/`
+directory of the Unicode 17 UCD, all placed in one directory, and checks their
+hashes:
+
+```sh
+python3 tools/unicode/gen_idna_tables.py /path/to/ucd-17.0.0 > crates/net/src/idna_table.rs
 ```
 
 The library regressions cover Hangul, composition exclusions, equal-class

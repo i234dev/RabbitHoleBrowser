@@ -4913,6 +4913,96 @@ fn url_pattern_matches_and_canonicalizes() {
     assert_eq!(out, "'https|example.com||/books/:id(\\d+)/*|q=:q|true|12|x/y|rust|false|{:sub.}?xn--caf-dma.com|true|4'");
 }
 
+/// Request and Response attributes are Web IDL getters on the prototypes
+/// over internal slots: no own properties, TypeError on other objects.
+#[test]
+fn fetch_attributes_are_prototype_getters() {
+    let out = result_of("<!doctype html>", r#"
+        const r = new Response('x', { status: 201, statusText: 'Made' });
+        const q = new Request('https://example.test/a', { method: 'POST', mode: 'same-origin', keepalive: true });
+        let thrown = 0;
+        for (const [C, k] of [[Response, 'status'], [Response, 'headers'], [Request, 'url'], [Request, 'signal']]) {
+            try { Object.getOwnPropertyDescriptor(C.prototype, k).get.call(C.prototype); } catch (e) { if (e instanceof TypeError) thrown++; }
+        }
+        const c = r.clone();
+        window.result = [Object.getOwnPropertyNames(r).length, Object.getOwnPropertyNames(q).length, r.status, r.ok, r.statusText, r.type, r.headers instanceof Headers,
+            q.method, q.mode, q.keepalive, q.destination, q.cache, q.signal instanceof AbortSignal, thrown, c.status, c.statusText,
+            Object.getOwnPropertyDescriptor(Response.prototype, 'status').get.name, Response.prototype.text.name].join('|');
+    "#);
+    assert_eq!(out, "'0|0|201|true|Made|default|true|POST|same-origin|true||default|true|4|201|Made|get status|text'");
+}
+
+/// Resource Timing records from the embedder: same-origin responses get
+/// the detailed marks and sizes; cross-origin no-cors ones only start, end
+/// and name, unless Timing-Allow-Origin allows them.
+#[test]
+fn resource_timing_records_from_the_embedder() {
+    use crate::ResourceTiming;
+    let (mut env, mut host) = setup("<!doctype html>");
+    let record = |name: &str, tao: Option<&str>| ResourceTiming {
+        name: name.into(), url: name.into(), initiator_type: "img", start_ms: 1.0, response_ms: 2.0, status: 404,
+        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: "application/x-javascript".into(),
+        content_encoding: String::new(), content_length: Some(10), timing_allow_origin: tao.map(Into::into),
+    };
+    let origin = env.url.origin();
+    let records = [record(&format!("{origin}/a.png"), None), record("https://other.test/b.png", None), record("https://other.test/c.png", Some("*"))];
+    host.deliver_resource_timings(&mut env, &records);
+    let out = run(&mut env, &mut host, r#"
+        console.log(performance.getEntriesByType('resource').map(e => [e.initiatorType, e.responseStatus, e.contentType, e.transferSize, e.nextHopProtocol, e.responseEnd >= e.startTime].join(',')).join(' '));
+    "#);
+    assert_eq!(out, ["img,404,text/javascript,310,http/1.1,true img,0,,0,,true img,0,,310,http/1.1,true"]);
+}
+
+/// The resource timing buffer is bounded: entries past its size wait in a
+/// secondary buffer for resourcetimingbufferfull and never reach the
+/// other entry lists.
+#[test]
+fn resource_timing_buffer_is_bounded() {
+    use crate::ResourceTiming;
+    let (mut env, mut host) = setup("<!doctype html>");
+    run(&mut env, &mut host, "performance.setResourceTimingBufferSize(2); performance.mark('m');");
+    let origin = env.url.origin();
+    let records: Vec<_> = (0..5).map(|i| ResourceTiming {
+        name: format!("{origin}/{i}.png"), url: format!("{origin}/{i}.png"), initiator_type: "img", start_ms: 1.0, response_ms: 2.0, status: 200,
+        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: String::new(),
+        content_encoding: String::new(), content_length: None, timing_allow_origin: None,
+    }).collect();
+    host.deliver_resource_timings(&mut env, &records);
+    let out = run(&mut env, &mut host, r#"
+        console.log([performance.getEntriesByType('resource').length, performance.getEntries().length, performance.getEntriesByType('mark').length, performance.getEntriesByName(location.origin + '/4.png').length].join(','));
+    "#);
+    assert_eq!(out, ["2,5,1,0"]);
+    // Full buffer, no listener or observer: later records are dropped
+    // before any script work; a bufferfull listener brings them back.
+    host.deliver_resource_timings(&mut env, &records);
+    let out = run(&mut env, &mut host, r#"
+        console.log(performance.getEntriesByType('resource').length);
+        performance.addEventListener('resourcetimingbufferfull', () => performance.setResourceTimingBufferSize(10));
+    "#);
+    assert_eq!(out, ["2"]);
+}
+
+/// URLPattern.compareComponent and generate() (tentative, as Chromium):
+/// specificity order of parts, and URLs from named segment groups.
+#[test]
+fn url_pattern_compares_and_generates() {
+    let out = result_of("<!doctype html>", r#"
+        const cmp = (a, b) => URLPattern.compareComponent('pathname', new URLPattern({ pathname: a }), new URLPattern({ pathname: b }));
+        const parts = [cmp('/foo/bar', '/foo/:bar'), cmp('/foo/:bar', '/foo/*'), cmp('*/foo', '*'), cmp('/foo/{bar}/baz', '/foo/bar/baz'), cmp('/foo/a', '/foo/b')];
+        parts.push(new URLPattern({ pathname: '/:foo/:bar' }).generate('pathname', { foo: 'a b', bar: '🍅' }));
+        parts.push(new URLPattern({ hostname: '{:foo}.example.com' }).generate('hostname', { foo: '🍅' }));
+        parts.push(new URLPattern('original-scheme://example.com/:foo').generate('pathname', { foo: ' ' }));
+        let errors = 0;
+        for (const [p, g] of [['/:foo', {}], ['/:foo', { foo: 'a/b' }], ['/{foo}?', {}], ['/([^\\/]+?)', {}], ['*', {}]]) {
+            try { new URLPattern({ pathname: p }).generate('pathname', g); } catch (e) { if (e instanceof TypeError) errors++; }
+        }
+        try { URLPattern.compareComponent('invalid', new URLPattern({}), new URLPattern({})); } catch (e) { if (e instanceof TypeError) errors++; }
+        parts.push(errors);
+        window.result = parts.join('|');
+    "#);
+    assert_eq!(out, "'1|1|1|0|-1|/a%20b/%F0%9F%8D%85|xn--fi8h.example.com|/ |6'");
+}
+
 /// Content Security Policy from <meta>: script-src blocks a cross-origin
 /// script element and connect-src a fetch, each with a
 /// securitypolicyviolation event; same-origin requests are not reported.

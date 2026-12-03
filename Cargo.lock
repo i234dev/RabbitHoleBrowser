@@ -2260,6 +2260,7 @@ name = "rabbithole-js"
 version = "0.2.60"
 dependencies = [
  "rabbithole-jit",
+ "rabbithole-unicode",
  "windows-sys 0.61.2",
 ]
 
@@ -2295,6 +2296,7 @@ version = "0.2.60"
 dependencies = [
  "brotli-decompressor",
  "flate2",
+ "rabbithole-unicode",
  "rustls",
  "ruzstd",
  "serde_json",
@@ -2319,6 +2321,7 @@ dependencies = [
  "aes 0.8.4",
  "aws-lc-rs",
  "aws-lc-sys",
+ "brotli-decompressor",
  "curve25519-dalek",
  "flate2",
  "ghash",
@@ -2358,6 +2361,10 @@ dependencies = [
  "rabbithole-html",
  "rabbithole-style",
 ]
+
+[[package]]
+name = "rabbithole-unicode"
+version = "0.2.60"
 
 [[package]]
 name = "rabbithole-wasm"

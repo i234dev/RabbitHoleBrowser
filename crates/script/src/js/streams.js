@@ -20,15 +20,17 @@
   const rejectedHandled = (e) => { let rej; const p = new Promise((_, r) => { rej = r; }); p.catch(() => {}); rej(e); return p; };
 
   // ------------------------------------------------------ queuing strategies
+  const hasSlot = (o) => o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, S);
+  const notBranded = (name) => Promise.reject(new TypeError(`Illegal invocation: ${name} called on an object that is not of the right type`));
   class CountQueuingStrategy {
     constructor(init) { if (!init || init.highWaterMark === undefined) throw new TypeError("Failed to construct 'CountQueuingStrategy': required member highWaterMark is undefined."); hidden(this, S, +init.highWaterMark); }
-    get highWaterMark() { return this[S]; }
-    get size() { return function size() { return 1; }; }
+    get highWaterMark() { if (!hasSlot(this)) throw new TypeError('Illegal invocation'); return this[S]; }
+    get size() { if (!hasSlot(this)) throw new TypeError('Illegal invocation'); return function size() { return 1; }; }
   }
   class ByteLengthQueuingStrategy {
     constructor(init) { if (!init || init.highWaterMark === undefined) throw new TypeError("Failed to construct 'ByteLengthQueuingStrategy': required member highWaterMark is undefined."); hidden(this, S, +init.highWaterMark); }
-    get highWaterMark() { return this[S]; }
-    get size() { return function size(chunk) { return chunk.byteLength; }; }
+    get highWaterMark() { if (!hasSlot(this)) throw new TypeError('Illegal invocation'); return this[S]; }
+    get size() { if (!hasSlot(this)) throw new TypeError('Illegal invocation'); return function size(chunk) { return chunk.byteLength; }; }
   }
   tag(CountQueuingStrategy, 'CountQueuingStrategy');
   tag(ByteLengthQueuingStrategy, 'ByteLengthQueuingStrategy');
@@ -58,7 +60,8 @@
       }, { highWaterMark: 0 });
     }
     get locked() { return !!this[S].reader; }
-    cancel(reason) {
+    cancel(reason = undefined) {
+      if (!hasSlot(this)) return notBranded('cancel');
       if (this[S].reader) return Promise.reject(new TypeError('Cannot cancel a locked stream'));
       return cancelStream(this, reason);
     }
@@ -345,8 +348,8 @@
     constructor() { ILLEGAL(); }
     get desiredSize() { return desiredSize(this); }
     close() { closeController(this); }
-    enqueue(chunk) { enqueue(this, chunk); }
-    error(e) { errorStream(this[S].stream, e); }
+    enqueue(chunk = undefined) { enqueue(this, chunk); }
+    error(e = undefined) { errorStream(this[S].stream, e); }
   }
   tag(ReadableStreamDefaultController, 'ReadableStreamDefaultController');
   class ReadableByteStreamController {
@@ -362,7 +365,7 @@
     }
     get desiredSize() { return desiredSize(this); }
     close() { closeController(this); }
-    enqueue(chunk) {
+    enqueue(chunk = undefined) {
       if (!ArrayBuffer.isView(chunk)) throw new TypeError("Failed to execute 'enqueue' on 'ReadableByteStreamController': parameter 1 is not of type 'ArrayBufferView'.");
       const { buffer, byteOffset, byteLength } = chunk;
       if (!byteLength) throw new TypeError('Cannot enqueue an empty byte stream chunk');
@@ -370,13 +373,14 @@
       if (state.closeRequested || state.stream[S].state !== 'readable') throw new TypeError('Cannot enqueue a chunk into a closed or errored stream');
       enqueue(this, new Uint8Array(transferBuffer.call(buffer), byteOffset, byteLength));
     }
-    error(e) { errorStream(this[S].stream, e); }
+    error(e = undefined) { errorStream(this[S].stream, e); }
   }
   tag(ReadableByteStreamController, 'ReadableByteStreamController');
   class ReadableStreamBYOBRequest {
     constructor() { ILLEGAL(); }
     get view() { return this[S].req.view; }
     respond(bytesWritten) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'respond' on 'ReadableStreamBYOBRequest': 1 argument required, but only 0 present.");
       const { req, ctrl } = this[S];
       if (req.closed && bytesWritten === 0) {
         req.closed = false;
@@ -390,6 +394,7 @@
       req.resolve(new Ctor(v.buffer, v.byteOffset, bytesWritten / (Ctor.BYTES_PER_ELEMENT || 1)), false);
     }
     respondWithNewView(view) {
+      if (arguments.length < 1 || !ArrayBuffer.isView(view)) throw new TypeError("Failed to execute 'respondWithNewView' on 'ReadableStreamBYOBRequest': parameter 1 is not of type 'ArrayBufferView'.");
       const { req, ctrl } = this[S];
       ctrl[S].stream[S].reader[S].requests.shift();
       req.resolve(view, false);
@@ -398,8 +403,8 @@
   tag(ReadableStreamBYOBRequest, 'ReadableStreamBYOBRequest');
 
   class ReaderBase {
-    get closed() { return this[S].closed; }
-    cancel(reason) { if (!this[S].stream) return Promise.reject(new TypeError('This readable stream reader has been released and cannot be used to cancel its previous owner stream')); return cancelStream(this[S].stream, reason); }
+    get closed() { if (!hasSlot(this)) return notBranded('closed'); return this[S].closed; }
+    cancel(reason = undefined) { if (!hasSlot(this)) return notBranded('cancel'); if (!this[S].stream) return Promise.reject(new TypeError('This readable stream reader has been released and cannot be used to cancel its previous owner stream')); return cancelStream(this[S].stream, reason); }
     releaseLock() {
       const st = this[S];
       if (!st.stream) return;
@@ -470,7 +475,7 @@
       if (!(stream instanceof ReadableStream)) throw new TypeError("Failed to construct 'ReadableStreamDefaultReader': parameter 1 is not of type 'ReadableStream'.");
       initReader(this, stream);
     }
-    read() { return read(this, null); }
+    read() { if (!hasSlot(this)) return notBranded('read'); return read(this, null); }
   }
   tag(ReadableStreamDefaultReader, 'ReadableStreamDefaultReader');
   class ReadableStreamBYOBReader extends ReaderBase {
@@ -479,7 +484,8 @@
       if (!(stream instanceof ReadableStream) || !(stream[S].controller instanceof ReadableByteStreamController)) throw new TypeError("Failed to construct 'ReadableStreamBYOBReader': Cannot construct a ReadableStreamBYOBReader for a stream not constructed with a byte source.");
       initReader(this, stream);
     }
-    read(view, options) {
+    read(view, options = undefined) {
+      if (!hasSlot(this)) return notBranded('read');
       if (!ArrayBuffer.isView(view) || view.byteLength === 0) return Promise.reject(new TypeError("Failed to execute 'read' on 'ReadableStreamBYOBReader': This readable stream reader cannot read into an empty view."));
       void options;
       return read(this, view);
@@ -507,8 +513,8 @@
       Promise.resolve(start).then(() => { this[S].started = true; advance(this); }, (e) => wsError(this, e));
     }
     get locked() { return !!this[S].writer; }
-    abort(reason) { if (this.locked) return Promise.reject(new TypeError('Cannot abort a locked stream')); return wsAbort(this, reason); }
-    close() { if (this.locked) return Promise.reject(new TypeError('Cannot close a locked stream')); return wsClose(this); }
+    abort(reason = undefined) { if (!hasSlot(this)) return notBranded('abort'); if (this.locked) return Promise.reject(new TypeError('Cannot abort a locked stream')); return wsAbort(this, reason); }
+    close() { if (!hasSlot(this)) return notBranded('close'); if (this.locked) return Promise.reject(new TypeError('Cannot close a locked stream')); return wsClose(this); }
     getWriter() { return new WritableStreamDefaultWriter(this); }
   }
   tag(WritableStream, 'WritableStream');
@@ -578,7 +584,7 @@
   class WritableStreamDefaultController {
     constructor() { ILLEGAL(); }
     get signal() { return this[S].abort.signal; }
-    error(e) { wsError(this[S].stream, e); }
+    error(e = undefined) { wsError(this[S].stream, e); }
   }
   tag(WritableStreamDefaultController, 'WritableStreamDefaultController');
   class WritableStreamDefaultWriter {
@@ -594,11 +600,11 @@
       if (stream[S].state === 'errored') { st.rejectClosed(stream[S].storedError); st.ready = rejectedHandled(stream[S].storedError); }
       updateReady(stream);
     }
-    get closed() { return this[S].closed; }
-    get ready() { return this[S].ready; }
+    get closed() { if (!hasSlot(this)) return notBranded('closed'); return this[S].closed; }
+    get ready() { if (!hasSlot(this)) return notBranded('ready'); return this[S].ready; }
     get desiredSize() { if (!this[S].stream) throw new TypeError('This writable stream writer has been released and cannot be used to get the desired size'); return wsDesired(this[S].stream); }
-    abort(reason) { if (!this[S].stream) return Promise.reject(new TypeError('released writer')); return wsAbort(this[S].stream, reason); }
-    close() { if (!this[S].stream) return Promise.reject(new TypeError('released writer')); return wsClose(this[S].stream); }
+    abort(reason = undefined) { if (!hasSlot(this)) return notBranded('abort'); if (!this[S].stream) return Promise.reject(new TypeError('released writer')); return wsAbort(this[S].stream, reason); }
+    close() { if (!hasSlot(this)) return notBranded('close'); if (!this[S].stream) return Promise.reject(new TypeError('released writer')); return wsClose(this[S].stream); }
     releaseLock() {
       const st = this[S];
       if (!st.stream) return;
@@ -608,7 +614,8 @@
       st.stream[S].writer = null;
       st.stream = null;
     }
-    write(chunk) {
+    write(chunk = undefined) {
+      if (!hasSlot(this)) return notBranded('write');
       const ws = this[S].stream;
       if (!ws) return Promise.reject(new TypeError('This writable stream writer has been released and cannot be used to write to its previous owner stream'));
       const s = ws[S];
@@ -641,15 +648,21 @@
         cancel(reason) { if (transformer.cancel) return transformer.cancel.call(transformer, reason); return undefined; },
       }, readableStrategy.highWaterMark === undefined ? { highWaterMark: 0 } : readableStrategy);
       hidden(c, S, { readable: () => readableController, ts: this });
+      const failReadable = (e) => { try { readableController.error(e); } catch (err) { /* already closed or errored */ } };
       const writable = new WritableStream({
         start() { return started; },
+        // A failing transform or flush errors the readable side too
+        // (TransformStreamError), rejecting pending reads.
         write(chunk) {
-          if (transformer.transform) return transformer.transform.call(transformer, chunk, c);
-          c.enqueue(chunk);
-          return undefined;
+          if (!transformer.transform) { c.enqueue(chunk); return undefined; }
+          let r;
+          try { r = transformer.transform.call(transformer, chunk, c); } catch (e) { failReadable(e); throw e; }
+          return r !== null && typeof r === 'object' && typeof r.then === 'function' ? Promise.resolve(r).catch((e) => { failReadable(e); throw e; }) : r;
         },
         close() {
-          return Promise.resolve(transformer.flush ? transformer.flush.call(transformer, c) : undefined).then(() => { try { readableController.close(); } catch (e) {} });
+          let r;
+          try { r = transformer.flush ? transformer.flush.call(transformer, c) : undefined; } catch (e) { failReadable(e); throw e; }
+          return Promise.resolve(r).then(() => { try { readableController.close(); } catch (e) {} }, (e) => { failReadable(e); throw e; });
         },
         abort(reason) { readableController.error(reason); if (transformer.cancel) return transformer.cancel.call(transformer, reason); return undefined; },
       }, writableStrategy);
@@ -664,8 +677,8 @@
   class TransformStreamDefaultController {
     constructor() { ILLEGAL(); }
     get desiredSize() { return this[S].readable().desiredSize; }
-    enqueue(chunk) { this[S].readable().enqueue(chunk); }
-    error(e) { this[S].readable().error(e); wsError(this[S].ts[S].writable, e); }
+    enqueue(chunk = undefined) { this[S].readable().enqueue(chunk); }
+    error(e = undefined) { this[S].readable().error(e); wsError(this[S].ts[S].writable, e); }
     terminate() { try { this[S].readable().close(); } catch (e) {} wsError(this[S].ts[S].writable, new TypeError('The transform stream has been terminated')); }
   }
   tag(TransformStreamDefaultController, 'TransformStreamDefaultController');
@@ -710,41 +723,39 @@
   tag(TextDecoderStream, 'TextDecoderStream');
 
   // ------------------------------------------------- compression streams
-  // Compression and decompression run natively (zlib / DEFLATE / gzip).
+  // Compression and decompression run natively and incrementally: each
+  // written chunk yields the output available so far (DEFLATE, zlib,
+  // gzip, Brotli). Errors (invalid, truncated or trailing data) error the
+  // stream after the output decoded before them.
   const N = g.__rhNative;
-  const FORMATS = ['deflate', 'deflate-raw', 'gzip'];
+  const FORMATS = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
   const toBytes = (chunk) => {
     if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
     if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (g.SharedArrayBuffer && chunk instanceof g.SharedArrayBuffer) throw new TypeError('The provided value is a SharedArrayBuffer.');
     throw new TypeError('The provided value is not of type \'(ArrayBuffer or ArrayBufferView)\'');
   };
-  const concat = (parts) => { const n = parts.reduce((s, p) => s + p.length, 0); const o = new Uint8Array(n); let i = 0; for (const p of parts) { o.set(p, i); i += p.length; } return o; };
+  function codecStream(self, iface, format, compress) {
+    format = String(format);
+    if (!FORMATS.includes(format)) throw new TypeError(`Failed to construct '${iface}': Unsupported compression format: '${format}'`);
+    const codec = N.codecNew(format, compress);
+    const emit = (r, c) => {
+      if (r.output.byteLength) c.enqueue(new Uint8Array(r.output));
+      if (r.error !== null) throw new TypeError(`Failed to execute '${compress ? 'compress' : 'decompress'}': ${r.error}`);
+    };
+    hidden(self, S, new TransformStream({
+      transform(chunk, c) { emit(N.codecPush(codec, toBytes(chunk)), c); },
+      flush(c) { emit(N.codecFinish(codec), c); },
+    }));
+  }
   class CompressionStream {
-    constructor(format) {
-      if (!FORMATS.includes(format)) throw new TypeError(`Failed to construct 'CompressionStream': Unsupported compression format: '${format}'`);
-      const parts = [];
-      hidden(this, S, new TransformStream({
-        transform(chunk) { parts.push(toBytes(chunk).slice()); },
-        flush(c) {
-          c.enqueue(new Uint8Array(N.deflate(concat(parts), format)));
-        },
-      }));
-    }
+    constructor(format) { codecStream(this, 'CompressionStream', format, true); }
     get readable() { return this[S].readable; }
     get writable() { return this[S].writable; }
   }
   tag(CompressionStream, 'CompressionStream');
   class DecompressionStream {
-    constructor(format) {
-      if (!FORMATS.includes(format)) throw new TypeError(`Failed to construct 'DecompressionStream': Unsupported compression format: '${format}'`);
-      const parts = [];
-      hidden(this, S, new TransformStream({
-        transform(chunk) { parts.push(toBytes(chunk).slice()); },
-        flush(c) {
-          c.enqueue(new Uint8Array(N.inflate(concat(parts), format)));
-        },
-      }));
-    }
+    constructor(format) { codecStream(this, 'DecompressionStream', format, false); }
     get readable() { return this[S].readable; }
     get writable() { return this[S].writable; }
   }

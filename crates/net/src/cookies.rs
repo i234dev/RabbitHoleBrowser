@@ -249,18 +249,15 @@ impl Cookie {
     /// (RFC 6265bis §5.6 and the storage requirements of §5.7 that only
     /// depend on the cookie and the request URL).
     pub fn parse(header: &str, url: &Url) -> Option<Cookie> {
-        // A CR, LF or NUL truncates the line; other controls void it.
-        let header = match header.find(['\r', '\n', '\0']) {
-            Some(i) => &header[..i],
-            None => header,
-        };
+        // RFC 6265bis §5.7: a control character other than HTAB anywhere
+        // (attributes included) voids the whole line.
+        if has_forbidden_ctl(header) {
+            return None;
+        }
         let (nv, attrs) = match header.find(';') {
             Some(i) => (&header[..i], &header[i + 1..]),
             None => (header, ""),
         };
-        if has_forbidden_ctl(nv) {
-            return None;
-        }
         // A pair without `=` is a nameless cookie (the whole text is the
         // value), as in RFC 6265bis and browsers.
         let (name, value) = match nv.find('=') {
@@ -641,6 +638,26 @@ impl CookieJar {
         &self.cookies
     }
 
+    /// WebDriver's associated cookies of a document at `url`: the cookies
+    /// a request to it would send (Partitioned ones of its own top-level
+    /// site), HttpOnly included.
+    pub fn associated(&self, url: &Url) -> Vec<Cookie> {
+        let partition = format!("{}://{}", url.scheme, crate::url::site_of(&url.host));
+        self.matching(url, |c| c.partition_key.as_ref().is_none_or(|p| *p == partition)).into_iter().cloned().collect()
+    }
+
+    /// WebDriver Delete All Cookies: remove the associated cookies of a
+    /// document at `url`.
+    pub fn delete_associated(&mut self, url: &Url) {
+        let gone: HashSet<CookieKey> = self.associated(url).iter().map(key_of).collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.cookies.retain(|c| !gone.contains(&key_of(c)));
+        self.touched.extend(gone);
+        self.dirty = true;
+    }
+
     pub fn len(&self) -> usize {
         self.cookies.len()
     }
@@ -916,6 +933,22 @@ mod tests {
     }
 
     #[test]
+    fn webdriver_associated_cookies() {
+        let u = url("https://www.example.com/a/b");
+        let mut jar = CookieJar::new();
+        jar.store(Cookie::parse("sid=1; Path=/a; HttpOnly", &u).unwrap());
+        jar.store(Cookie::parse("pref=2; Domain=example.com; Path=/", &u).unwrap());
+        jar.store(Cookie::parse("other=3; Path=/z", &u).unwrap());
+        jar.store(Cookie::parse("elsewhere=4", &url("https://example.org/")).unwrap());
+        let names: Vec<_> = jar.associated(&u).into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["sid", "pref"]);
+        jar.delete_associated(&u);
+        let mut left: Vec<_> = jar.cookies().iter().map(|c| c.name.clone()).collect();
+        left.sort();
+        assert_eq!(left, ["elsewhere", "other"]);
+    }
+
+    #[test]
     fn rejects_foreign_domain_and_expires() {
         let u = url("http://a.example.com/");
         assert!(Cookie::parse("x=1; Domain=evil.com", &u).is_none());
@@ -1024,9 +1057,11 @@ mod tests {
         assert_eq!(c.pair(), "justvalue");
         assert!(Cookie::parse("=", &u).is_none());
         assert!(Cookie::parse("__Host-x", &u).is_none(), "nameless value with a prefix");
-        // Controls: CR/LF truncate, others void the cookie.
-        assert_eq!(Cookie::parse("a=1\r\nSet-Cookie: b=2", &u).unwrap().value, "1");
+        // Controls other than HTAB void the cookie, in attributes too.
+        assert!(Cookie::parse("a=1\r\nSet-Cookie: b=2", &u).is_none());
         assert!(Cookie::parse("a=1\x01", &u).is_none());
+        assert!(Cookie::parse("a=1; Path=/x\x00", &u).is_none());
+        assert_eq!(Cookie::parse("a=1\t; Path=/", &u).unwrap().value, "1");
         // Size limits.
         assert!(Cookie::parse(&format!("a={}", "v".repeat(4096)), &u).is_none());
         assert!(Cookie::parse(&format!("a={}", "v".repeat(4095)), &u).is_some());

@@ -716,6 +716,8 @@ pub struct Fetcher {
     pub log: Option<Arc<crate::netlog::NetLog>>,
     /// Called after every HTTP request (devtools network view).
     pub observer: Option<NetObserver>,
+    /// Receives a [`TimingEvent`] per HTTP request (Resource Timing).
+    pub timing: Option<TimingObserver>,
 }
 
 /// One finished HTTP request, for a network log.
@@ -744,6 +746,45 @@ impl std::fmt::Debug for NetObserver {
     }
 }
 
+
+/// One HTTP request for Resource Timing: when it started and when its
+/// final response's headers arrived, with what a timing entry exposes.
+#[derive(Debug, Clone)]
+pub struct TimingEvent {
+    /// The request's URL before redirects (the entry's name).
+    pub request_url: Url,
+    /// The final URL.
+    pub url: Url,
+    pub dest: Destination,
+    /// The requesting client's origin or document URL (`initiator`, else
+    /// `referer`).
+    pub client: Option<Url>,
+    pub started: std::time::Instant,
+    pub response_at: std::time::Instant,
+    /// 0 for a network error.
+    pub status: u16,
+    /// `basic`, `cors`, `opaque`, `opaqueredirect`, or `error`.
+    pub response_type: &'static str,
+    pub redirected: bool,
+    /// A redirect left the request URL's origin.
+    pub cross_origin_redirect: bool,
+    /// MIME type essence of the response.
+    pub content_type: String,
+    pub content_encoding: String,
+    pub content_length: Option<u64>,
+    pub timing_allow_origin: Option<String>,
+}
+
+/// Callback receiving [`TimingEvent`]s (shared by fetcher clones). It runs
+/// on the fetching thread and should only queue the event.
+#[derive(Clone)]
+pub struct TimingObserver(pub Arc<dyn Fn(TimingEvent) + Send + Sync>);
+
+impl std::fmt::Debug for TimingObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimingObserver")
+    }
+}
 
 /// The identity a [`Fetcher`] presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -777,6 +818,7 @@ impl Default for Fetcher {
             respect_robots: false,
             log: None,
             observer: None,
+            timing: None,
         }
     }
 }
@@ -870,15 +912,9 @@ impl Fetcher {
 pub fn parse_content_type(header: &str) -> (String, Option<String>) {
     let mut parts = header.split(';');
     let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    let charset = parts.find_map(|p| {
-        let p = p.trim();
-        let (k, v) = p.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case("charset") {
-            Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase())
-        } else {
-            None
-        }
-    });
+    // The charset parameter as the MIME Sniffing parser reads it (quoted
+    // strings, invalid parameters dropped, first occurrence wins).
+    let charset = crate::mime::charset(header).map(|v| v.trim_matches(['\t', '\n', '\x0c', '\r', ' ']).to_ascii_lowercase());
     (mime, charset)
 }
 
@@ -1073,9 +1109,15 @@ impl Fetcher {
     }
 
     fn run_observed_with_cancel(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
-        let Some(obs) = &self.observer else { return self.run(req, cancellable) };
+        if self.observer.is_none() && self.timing.is_none() {
+            return self.run(req, cancellable);
+        }
         let start = std::time::Instant::now();
         let out = self.run(req, cancellable);
+        if let Some(timing) = &self.timing {
+            (timing.0)(self.timing_event(req, &out, start));
+        }
+        let Some(obs) = &self.observer else { return out };
         let ev = match &out {
             Ok(o) => NetEvent {
                 method: req.method.to_ascii_uppercase(),
@@ -1100,6 +1142,49 @@ impl Fetcher {
         };
         (obs.0)(&ev);
         out
+    }
+
+    fn timing_event(&self, req: &Request, out: &Result<Outcome, FetchError>, started: std::time::Instant) -> TimingEvent {
+        let header = |o: &Outcome, name: &str| o.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let mut event = TimingEvent {
+            request_url: req.url.clone(),
+            url: req.url.clone(),
+            dest: req.dest,
+            client: req.initiator.clone().or_else(|| req.referer.clone()),
+            started,
+            response_at: std::time::Instant::now(),
+            status: 0,
+            response_type: "error",
+            redirected: false,
+            cross_origin_redirect: false,
+            content_type: String::new(),
+            content_encoding: String::new(),
+            content_length: None,
+            timing_allow_origin: None,
+        };
+        if let Ok(o) = out {
+            let mime = crate::mime::from_content_type_headers(o.headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
+            event.url = o.url.clone();
+            event.status = o.status;
+            event.response_type = match o.kind {
+                // Legacy (mode-less) subresource fetches: a response that
+                // allows CORS stands for a CORS-mode one.
+                ResponseType::Default if header(o, "access-control-allow-origin").is_some() => "cors",
+                ResponseType::Basic | ResponseType::Default => "basic",
+                ResponseType::Cors => "cors",
+                ResponseType::Opaque => "opaque",
+                ResponseType::OpaqueRedirect => "opaqueredirect",
+            };
+            event.redirected = o.url_list.len() > 1 || o.url != req.url;
+            let origin = req.url.origin();
+            event.cross_origin_redirect = o.url_list.iter().chain(std::iter::once(&o.url)).any(|u| u.origin() != origin);
+            event.content_type = mime.split(';').next().unwrap_or("").to_string();
+            event.content_encoding = header(o, "content-encoding").unwrap_or_default();
+            event.content_length = header(o, "content-length").and_then(|v| v.trim().parse().ok());
+            let tao: Vec<&str> = o.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();
+            event.timing_allow_origin = (!tao.is_empty()).then(|| tao.join(", "));
+        }
+        event
     }
 
     /// Fetch any supported URL: http/https (redirects followed, content
@@ -1149,6 +1234,9 @@ impl Fetcher {
 
     fn request_inner(&self, req: &Request) -> Result<Response, FetchError> {
         let out = self.run_observed(req)?;
+        if req.mode.is_none() && req.dest == Destination::Image && orb_blocks_image(req, &out.url, &out.headers) {
+            return Err(FetchError::Other("Blocked by Opaque Response Blocking".into()));
+        }
         let api = req.mode.is_some();
         let (content_type, charset) = wire_content_type(&out.headers);
         let body = if out.kind == ResponseType::Opaque || out.kind == ResponseType::OpaqueRedirect {
@@ -1921,10 +2009,48 @@ impl Fetcher {
     }
 }
 
+/// Opaque Response Blocking for cross-origin no-cors images: MIME types
+/// that are never sniffed, and HTML, JSON or (non-SVG) XML with
+/// `X-Content-Type-Options: nosniff`, are never image data.
+fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> bool {
+    let Some(client) = req.initiator.as_ref().or(req.referer.as_ref()) else { return false };
+    if client.origin() == url.origin() {
+        return false;
+    }
+    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
+    let essence = mime.split(';').next().unwrap_or("");
+    const NEVER_SNIFFED: &[&str] = &["application/dash+xml", "application/gzip", "application/msexcel", "application/mspowerpoint", "application/msword",
+        "application/msword-template", "application/pdf", "application/vnd.apple.mpegurl", "application/vnd.ces-quickpoint", "application/vnd.ces-quicksheet",
+        "application/vnd.ces-quickword", "application/vnd.ms-excel", "application/vnd.ms-excel.sheet.macroenabled.12", "application/vnd.ms-powerpoint",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12", "application/vnd.ms-word", "application/vnd.ms-word.document.12",
+        "application/vnd.ms-word.document.macroenabled.12", "application/vnd.msword",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/vnd.openxmlformats-officedocument.presentationml.template",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.presentation-openxml", "application/vnd.presentation-openxmlm", "application/vnd.spreadsheet-openxml",
+        "application/vnd.wordprocessing-openxml", "application/x-gzip", "application/x-protobuf", "application/x-protobuffer", "application/zip",
+        "audio/mpegurl", "multipart/byteranges", "multipart/signed", "text/event-stream", "text/csv", "text/vtt"];
+    if NEVER_SNIFFED.contains(&essence) {
+        return true;
+    }
+    let nosniff = headers.iter().find(|(k, _)| k == "x-content-type-options")
+        .is_some_and(|(_, v)| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("nosniff"));
+    let html_json_xml = essence == "text/html" || essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
+        || ((essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")) && essence != "image/svg+xml");
+    nosniff && html_json_xml
+}
+
 fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
-    let value = headers.iter().find(|(name, _)| name == "content-type")
-        .map_or("", |(_, value)| value.as_str());
-    parse_content_type(&native_response_value(value))
+    let mut values = headers.iter().filter(|(name, _)| name == "content-type").map(|(_, value)| value.as_str()).peekable();
+    let Some(&first) = values.peek() else { return parse_content_type("") };
+    // Fetch's "extract a MIME type" over every Content-Type value (the
+    // last valid type wins; a charset carries over within one essence).
+    // Without a valid type, the first value is read leniently as before.
+    let extracted = crate::mime::from_content_type_headers(values);
+    if extracted.is_empty() {
+        return parse_content_type(&native_response_value(first));
+    }
+    parse_content_type(&native_response_value(&extracted))
 }
 
 fn wire_validators(headers: Vec<(String, String)>) -> impl Iterator<Item = (String, RequestHeaderValue)> {
@@ -2497,6 +2623,29 @@ mod tests {
         );
         assert_eq!(parse_content_type("image/png"), ("image/png".to_string(), None));
         assert_eq!(parse_content_type(""), (String::new(), None));
+        // MIME Sniffing parameter parsing: quoted strings and invalid names.
+        assert_eq!(parse_content_type("text/html;charset='gbk'").1.as_deref(), Some("'gbk'"));
+        assert_eq!(parse_content_type("text/html;charset=\"\\g\\b\\k\"").1.as_deref(), Some("gbk"));
+        assert_eq!(parse_content_type("text/html;charset=\"gbk\"x").1.as_deref(), Some("gbk"));
+        assert_eq!(parse_content_type("text/html;\x0bcharset=gbk").1, None);
+        assert_eq!(parse_content_type("text/html;charset= \"\x7f;charset=GBK").1.as_deref(), Some("gbk"));
+    }
+
+    #[test]
+    fn orb_blocks_cross_origin_non_image_types() {
+        let page = Url::parse_absolute("http://a.test/page").unwrap();
+        let other = Url::parse_absolute("http://b.test/img").unwrap();
+        let req = Request::get(other.clone()).with_dest(Destination::Image).with_referer(page.clone());
+        let h = |ct: &str, nosniff: bool| {
+            let mut h = vec![("content-type".to_string(), ct.to_string())];
+            if nosniff { h.push(("x-content-type-options".into(), "nosniff".into())); }
+            h
+        };
+        assert!(orb_blocks_image(&req, &other, &h("application/pdf", false)));
+        assert!(orb_blocks_image(&req, &other, &h("text/html", true)));
+        assert!(!orb_blocks_image(&req, &other, &h("text/html", false)), "sniffed");
+        assert!(!orb_blocks_image(&req, &other, &h("image/svg+xml", true)));
+        assert!(!orb_blocks_image(&req, &page, &h("application/pdf", true)), "same origin");
     }
 
     #[test]
