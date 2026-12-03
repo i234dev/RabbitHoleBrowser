@@ -394,6 +394,9 @@ impl<'a> Builder<'a> {
         if depth > MAX_DEPTH {
             return None;
         }
+        if !is_root && !conditions_pass(self.doc, n) {
+            return None;
+        }
         if let Some(&idx) = self.built.get(&n) {
             return Some(idx);
         }
@@ -1197,4 +1200,22 @@ pub fn root_background(doc: &Document, root: NodeId) -> Option<Color> {
         _ => None,
     };
     color(&v).or_else(|| v.split_whitespace().find_map(color))
+}
+
+/// The user's languages for `systemLanguage` (as navigator.languages).
+const USER_LANGUAGES: [&str; 2] = ["en-US", "en"];
+
+/// Conditional processing (SVG 2 §5.8.3): `systemLanguage` matches when a
+/// listed tag is one of the user's languages or a prefix of one (BCP 47
+/// basic filtering); `requiredExtensions` names no supported extension.
+pub(crate) fn conditions_pass(doc: &Document, n: NodeId) -> bool {
+    if let Some(list) = attr_ci(doc, n, "systemlanguage") {
+        let matches = list.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|t| {
+            USER_LANGUAGES.iter().any(|l| l.eq_ignore_ascii_case(t) || (l.len() > t.len() && l[..t.len()].eq_ignore_ascii_case(t) && l.as_bytes()[t.len()] == b'-'))
+        });
+        if !matches {
+            return false;
+        }
+    }
+    attr_ci(doc, n, "requiredextensions").is_none()
 }
