@@ -183,6 +183,9 @@ pub struct Built {
     pub background: Option<Color>,
     /// The root's `viewBox` has a zero width or height: nothing renders.
     pub zero_viewbox: bool,
+    /// `transform()` of an `svgView()` fragment, applied inside the root's
+    /// viewBox transform.
+    pub view_transform: Option<rabbithole_gfx::Matrix>,
 }
 
 const MAX_DEPTH: usize = 64;
@@ -252,7 +255,7 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
     b.resolve_patterns();
     let overflow_visible = b.nodes[root_idx].spec.overflow_visible.unwrap_or(false);
     let zero_viewbox = attr_ci(doc, root, "viewbox").map(crate::units::parse_number_list).is_some_and(|n| n.len() == 4 && n[2] >= 0.0 && n[3] >= 0.0 && (n[2] == 0.0 || n[3] == 0.0));
-    let mut built = Built { nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size };
+    let mut built = Built { nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
     compute_bboxes(&mut built);
     if built.nodes.iter().any(|n| n.xform.is_some()) {
         for i in 0..built.nodes.len() {
