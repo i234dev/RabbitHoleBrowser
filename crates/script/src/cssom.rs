@@ -1926,7 +1926,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "direction" => if s.direction == rabbithole_style::Direction::Rtl { "rtl".into() } else { "ltr".into() },
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),
-        "mask-repeat" | "mask-size" | "mask-position" | "mask-origin" | "mask-clip" => mask_layers_css(&s.mask_layers, prop),
+        "mask-repeat" | "mask-size" | "mask-position" | "mask-origin" | "mask-clip" | "mask-composite" | "mask-mode" => mask_layers_css(&s.mask_layers, prop),
         "min-width" => length_css(&s.min_width, cb.w),
         "max-width" => if s.max_width.is_auto() { "none".into() } else { length_css(&s.max_width, cb.w) },
         "min-height" => length_css(&s.min_height, cb.h),
@@ -2015,6 +2015,8 @@ fn mask_layers_css(layers: &[rabbithole_style::BackgroundLayer], prop: &str) -> 
                 }
             },
             "mask-position" => format!("{} {}", position_css(&l.position.0), position_css(&l.position.1)),
+            "mask-composite" => rabbithole_style::MASK_COMPOSITE[l.mask_composite as usize % 4].into(),
+            "mask-mode" => rabbithole_style::MASK_MODE[l.mask_mode as usize % 3].into(),
             "mask-origin" => box_area_css(if layers.len() == 1 && *l == initial { rabbithole_style::BoxArea::BorderBox } else { l.origin }).into(),
             _ => box_area_css(l.clip).into(),
         }

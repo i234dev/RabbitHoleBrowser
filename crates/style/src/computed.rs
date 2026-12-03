@@ -1336,7 +1336,16 @@ pub struct BackgroundLayer {
     pub fixed: bool,
     /// `background-attachment: local`
     pub local: bool,
+    /// `mask-composite` of a mask layer: add, subtract, intersect, exclude.
+    pub mask_composite: u8,
+    /// `mask-mode` of a mask layer: match-source, alpha, luminance.
+    pub mask_mode: u8,
 }
+
+/// `mask-composite` keywords by value.
+pub const MASK_COMPOSITE: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
+/// `mask-mode` keywords by value.
+pub const MASK_MODE: [&str; 3] = ["match-source", "alpha", "luminance"];
 
 impl Default for BackgroundLayer {
     fn default() -> Self {
@@ -1351,6 +1360,8 @@ impl Default for BackgroundLayer {
             clip_border_area: false,
             clip_text: false,
             fixed: false,
+            mask_composite: 0,
+            mask_mode: 0,
         }
     }
 }

@@ -803,9 +803,60 @@ pub fn paint_items(items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontConte
 /// items: they are painted over black and over white with the current
 /// transform; where a pixel ends up the same on both, the mask is opaque.
 fn layer_mask_alpha(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<Vec<u8>> {
+    if let [DisplayItem::MaskComposite(layers)] = items {
+        return composite_mask(layers, canvas, fonts, st);
+    }
+    let (black, white) = mask_renders(items, canvas, fonts, st)?;
+    Some(
+        black
+            .iter()
+            .zip(white.iter())
+            .map(|(b, wh)| {
+                // Per channel: white - black = 255·(1 - alpha).
+                let g = |v: u32| ((v >> 8) & 0xff) as i32;
+                (255 - (g(*wh) - g(*b))).clamp(0, 255) as u8
+            })
+            .collect(),
+    )
+}
+
+/// Mask layers combined with their compositing operators (CSS Masking 1
+/// §7.6): from the bottom layer up, each layer is the source and the
+/// layers below are the destination.
+fn composite_mask(layers: &[(Vec<DisplayItem>, u8, bool)], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<Vec<u8>> {
+    let mut acc: Option<Vec<f32>> = None;
+    for (items, op, luminance) in layers.iter().rev() {
+        let (black, white) = mask_renders(items, canvas, fonts, st)?;
+        let src: Vec<f32> = black.iter().zip(white.iter()).map(|(b, wh)| {
+            if *luminance {
+                // Over black, the colors are premultiplied: their luminance
+                // is luminance × alpha.
+                let c = |v: u32, s: u32| ((v >> s) & 0xff) as f32 / 255.0;
+                (0.2125 * c(*b, 16) + 0.7154 * c(*b, 8) + 0.0721 * c(*b, 0)).clamp(0.0, 1.0)
+            } else {
+                let g = |v: u32| ((v >> 8) & 0xff) as f32;
+                (1.0 - (g(*wh) - g(*b)) / 255.0).clamp(0.0, 1.0)
+            }
+        }).collect();
+        acc = Some(match acc {
+            None => src,
+            Some(dst) => src.iter().zip(dst.iter()).map(|(&s, &d)| match op {
+                1 => s * (1.0 - d),
+                2 => s * d,
+                3 => s * (1.0 - d) + d * (1.0 - s),
+                _ => s + d * (1.0 - s),
+            }).collect(),
+        });
+    }
+    Some(acc.unwrap_or_default().iter().map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8).collect())
+}
+
+/// `items` rendered over black and over white, in the current layer's
+/// device bounds.
+fn mask_renders(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<(Vec<u32>, Vec<u32>)> {
     let (x0, y0, w, h) = canvas.layer_bounds()?;
     if w == 0 || h == 0 {
-        return Some(Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
     let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
     // Without a canvas transform the offset goes into the painter's own
@@ -827,17 +878,7 @@ fn layer_mask_alpha(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext,
     };
     let black = render(Color::BLACK);
     let white = render(Color::WHITE);
-    Some(
-        black
-            .iter()
-            .zip(white.iter())
-            .map(|(b, wh)| {
-                // Per channel: white - black = 255·(1 - alpha).
-                let g = |v: u32| ((v >> 8) & 0xff) as i32;
-                (255 - (g(*wh) - g(*b))).clamp(0, 255) as u8
-            })
-            .collect(),
-    )
+    Some((black, white))
 }
 
 /// Device pixel bounds of a local rect under the canvas transform, within
@@ -1297,6 +1338,8 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
                 st.blend = *mode;
             }
         }
+        // (Read by the enclosing LayerMask only.)
+        DisplayItem::MaskComposite(_) => {}
         DisplayItem::LayerMask(items) => {
             st.mask = None;
             if st.layers.last() == Some(&true) {

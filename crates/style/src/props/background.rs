@@ -838,7 +838,24 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
         "mask-repeat" => "background-repeat",
         "mask-origin" => "background-origin",
         "mask-clip" => "background-clip",
-        "mask-mode" | "mask-composite" | "mask-type" | "mask-box-image" | "mask-box-image-source" => return true,
+        "mask-mode" | "mask-composite" => {
+            // A keyword per layer (repeated over the layers).
+            let table: &[&str] = if name.ends_with("composite") { &MASK_COMPOSITE } else { &MASK_MODE };
+            let vals: Option<Vec<u8>> = values::split_commas(comps).iter().map(|l| match l.as_slice() {
+                [c] => values::ident(c).and_then(|k| table.iter().position(|t| *t == k)).map(|i| i as u8),
+                _ => None,
+            }).collect();
+            let Some(vals) = vals.filter(|v| !v.is_empty()) else { return true };
+            if style.mask_layers.is_empty() {
+                style.mask_layers = vec![BackgroundLayer { origin: BoxArea::BorderBox, ..BackgroundLayer::default() }; vals.len()];
+            }
+            let composite = name.ends_with("composite");
+            for (i, l) in style.mask_layers.iter_mut().enumerate() {
+                if composite { l.mask_composite = vals[i % vals.len()] } else { l.mask_mode = vals[i % vals.len()] }
+            }
+            return true;
+        }
+        "mask-type" | "mask-box-image" | "mask-box-image-source" => return true,
         _ => return false,
     };
     const IGNORED: &[&str] = &["alpha", "luminance", "match-source", "add", "subtract", "intersect", "exclude", "source-over", "source-in", "source-out", "xor", "no-clip"];
@@ -862,6 +879,17 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
             match parse_layer(&layer, style.color, ctx) {
                 Some((l, None)) => out.push(l),
                 _ => return true,
+            }
+        }
+        // Each layer's composite operator and mode (not background syntax).
+        for (l, layer) in out.iter_mut().zip(values::split_commas(comps)) {
+            for c in layer {
+                let Some(k) = values::ident(c) else { continue };
+                if let Some(i) = MASK_COMPOSITE.iter().position(|t| *t == k) {
+                    l.mask_composite = i as u8;
+                } else if let Some(i) = MASK_MODE.iter().position(|t| *t == k) {
+                    l.mask_mode = i as u8;
+                }
             }
         }
         style.mask_layers = out;

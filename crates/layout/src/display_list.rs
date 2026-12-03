@@ -111,6 +111,10 @@ pub enum DisplayItem {
     /// Mask of the layer closed by the next `PopLayer` (`mask-image`):
     /// the alpha of these items scales the layer's contribution.
     LayerMask(Vec<DisplayItem>),
+    /// Inside a `LayerMask`: mask layers combined with their
+    /// `mask-composite` operators, bottom layer first in the list's end
+    /// (CSS order), each as (items, operator, luminance).
+    MaskComposite(Vec<(Vec<DisplayItem>, u8, bool)>),
     /// Blend mode (`mix-blend-mode`) of the layer closed by the next
     /// `PopLayer`.
     LayerBlend(u8),
@@ -1311,6 +1315,19 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         style.background_image = None;
         let geom = BoxGeometry { border: b.rect, padding: b.padding_rect(), content: b.content_rect, radii: [(0.0, 0.0); 4], border_width: style.border_width, scrolled: None };
         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
+        // Layers combined by other operators than `add`, or read by their
+        // luminance, are rendered one by one.
+        let layers = &b.style.mask_layers;
+        if layers.iter().any(|l| l.mask_composite != 0 || l.mask_mode == 2) {
+            let parts = layers.iter().map(|l| {
+                let mut one = style.clone();
+                one.background_layers = vec![l.clone()];
+                let mut tmp = DisplayList::default();
+                background::paint_backgrounds(&mut tmp, &geom, &one, self.ctx.background_images, vp);
+                (tmp.items, l.mask_composite, l.mask_mode == 2)
+            }).collect();
+            return Some(vec![DisplayItem::MaskComposite(parts)]);
+        }
         let mut tmp = DisplayList::default();
         background::paint_backgrounds(&mut tmp, &geom, &style, self.ctx.background_images, vp);
         Some(tmp.items)
