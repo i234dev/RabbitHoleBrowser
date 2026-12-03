@@ -106,3 +106,34 @@ fn uniform_packing_fills_columns_and_rejects_overflow() {
     assert!(pack(vec![(2, 1); 8], 4) && !pack(vec![(2, 1); 9], 4));
     assert!(pack(vec![(3, 4), (1, 4)], 4));
 }
+
+/// Values the IR optimizer must keep when it forwards writes and propagates
+/// copies: self-referencing updates, swaps through temporaries, loop-carried
+/// values and overlapping swizzles.
+#[test]
+fn optimized_code_keeps_aliasing_semantics() {
+    let cases: [(&str, [f32; 4]); 6] = [
+        ("vec3 v = vec3(1.0, 2.0, 3.0); v = v.yzx + v; o = vec4(v, 1.0);", [3.0, 5.0, 4.0, 1.0]),
+        ("float s = 2.0; vec3 v = vec3(1.0); v = s * v; s = s + v.x; o = vec4(v, s);", [2.0, 2.0, 2.0, 4.0]),
+        ("float a = 1.0, b = 0.0; for (int i = 0; i < 3; i++) { float t = a; a = a + b; b = t; } o = vec4(a, b, 0.0, 1.0);", [3.0, 2.0, 0.0, 1.0]),
+        ("vec2 p = vec2(1.0, 2.0); if (p.x < p.y) { float t = p.x; p.x = p.y; p.y = t; } o = vec4(p, 0.0, 1.0);", [2.0, 1.0, 0.0, 1.0]),
+        ("vec4 v = vec4(1.0, 2.0, 3.0, 4.0); v.yzw = v.xyz; o = v;", [1.0, 1.0, 2.0, 3.0]),
+        ("float c = 1.0; float r = c > 0.5 ? c + 1.0 : c - 1.0; vec2 q = vec2(r); q.x = q.y * 3.0; o = vec4(r, q, 1.0);", [2.0, 6.0, 2.0, 1.0]),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(run_frag(&es3(&format!("void main() {{ {body} }}"))), expected, "{body}");
+    }
+}
+
+/// Function parameters are copied in and out around calls; copies of
+/// variables must not be read after the variable changes.
+#[test]
+fn optimized_code_reads_variables_before_they_change() {
+    let v = run_frag(&es3(
+        "void bump(inout vec2 p) { p += vec2(1.0, 10.0); }
+         float g = 1.0;
+         float next() { g = g * 2.0; return g; }
+         void main() { vec2 p = vec2(0.0); vec2 before = p; bump(p); float a = g; float b = next(); o = vec4(before.x, p.y, a, b + g); }",
+    ));
+    assert_eq!(v, [0.0, 10.0, 1.0, 4.0]);
+}

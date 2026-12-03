@@ -33,3 +33,15 @@ fn a_shared_twelve_light_material_produces_the_analytic_pixel_in_both_versions()
         assert_eq!(c.read_pixels(10,10,1,1).unwrap(),[43,87,143,255]);
     }
 }
+#[test]
+fn a_fragment_shader_above_64_kib_with_disabled_branches_compiles() {
+    let mut c=context(300);
+    let (header,input,declaration,output)=prefix(300);
+    let vertex=compile(&mut c,VERTEX_SHADER,&format!("{header}{input} vec2 position;void main(){{gl_Position=vec4(position,0.0,1.0);}}"));
+    let disabled:String=(0..600).map(|i|format!("#ifdef USE_FEATURE_{i}\n\tuniform vec3 feature{i};\n\tvec3 apply{i}(vec3 c){{ return c*feature{i}+vec3(0.25,0.5,0.75); }}\n#endif\n// feature {i}: padding that real engines keep in their shader chunks\n")).collect();
+    let fragment=format!("{header}precision highp float;{declaration}\n{disabled}void main(){{{output}=vec4(0.0,1.0,0.0,1.0);}}");
+    assert!(fragment.len()>65536,"{}",fragment.len());
+    let fragment=compile(&mut c,FRAGMENT_SHADER,&fragment);
+    for shader in [vertex,fragment] {assert!(c.shader_compile_status(shader).unwrap(),"{}",c.shader_info_log(shader).unwrap());}
+    assert_eq!(c.shader_source_text(fragment).map(|s|s.len()>65536).ok(),Some(true));
+}

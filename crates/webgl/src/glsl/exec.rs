@@ -112,6 +112,40 @@ fn arith(op: AOp, k: Scalar, x: u32, y: u32) -> u32 {
     }
 }
 
+/// Copies `n` cells from `s` to `d` (ranges may overlap). Shader values are
+/// one to four cells almost always; fixed-size moves avoid a memmove call.
+#[inline(always)]
+fn mov(mem: &mut [u32], d: usize, s: usize, n: usize) {
+    match n {
+        1 => mem[d] = mem[s],
+        2 => {
+            let t: [u32; 2] = mem[s..s + 2].try_into().unwrap();
+            mem[d..d + 2].copy_from_slice(&t);
+        }
+        3 => {
+            let t: [u32; 3] = mem[s..s + 3].try_into().unwrap();
+            mem[d..d + 3].copy_from_slice(&t);
+        }
+        4 => {
+            let t: [u32; 4] = mem[s..s + 4].try_into().unwrap();
+            mem[d..d + 4].copy_from_slice(&t);
+        }
+        _ => mem.copy_within(s..s + n, d),
+    }
+}
+
+/// Writes the first `n` cells of `t` at `d`.
+#[inline(always)]
+fn put<const N: usize>(mem: &mut [u32], d: usize, t: &[u32; N], n: usize) {
+    match n {
+        1 => mem[d] = t[0],
+        2 => mem[d..d + 2].copy_from_slice(&t[..2]),
+        3 => mem[d..d + 3].copy_from_slice(&t[..3]),
+        4 => mem[d..d + 4].copy_from_slice(&t[..4]),
+        _ => mem[d..d + n].copy_from_slice(&t[..n]),
+    }
+}
+
 /// Runs `prog` from `prog.entry` on `mem`, which must start as (or be reset from) `prog.init`.
 pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u64) -> Outcome {
     let code = &prog.code;
@@ -127,8 +161,7 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
         pc += 1;
         match op {
             Op::Copy { dst, src, n } => {
-                let (d, s, n) = (*dst as usize, *src as usize, *n as usize);
-                mem.copy_within(s..s + n, d);
+                mov(mem, *dst as usize, *src as usize, *n as usize);
             }
             Op::Conv { dst, src, n, from, to, splat } => {
                 for i in 0..*n as usize {
@@ -141,7 +174,7 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                 for i in 0..*n as usize {
                     t[i] = mem[*src as usize + comps[i] as usize];
                 }
-                mem[*dst as usize..*dst as usize + *n as usize].copy_from_slice(&t[..*n as usize]);
+                put(mem, *dst as usize, &t, *n as usize);
             }
             Op::Arith { op, k, dst, a, b, n, sa, sb } => {
                 for i in 0..*n as usize {
@@ -231,16 +264,13 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                 }
             }
             Op::Call1 { b, dst, args, ret } => {
-                let mut buf = [0u32; 64];
-                let mut spans = [(0usize, 0usize); 3];
-                let mut at = 0;
+                // Arguments are read in place: results go to `out` first.
+                let m: &[u32] = mem;
+                let mut views: [(&[u32], &Type); 3] = [(&[], ret); 3];
                 for (i, (a, t)) in args.iter().enumerate() {
-                    let n = t.cells();
-                    buf[at..at + n].copy_from_slice(&mem[*a as usize..*a as usize + n]);
-                    spans[i] = (at, n);
-                    at += n;
+                    views[i] = (&m[*a as usize..*a as usize + t.cells()], t);
                 }
-                let views: Vec<(&[u32], &Type)> = args.iter().enumerate().map(|(i, (_, t))| (&buf[spans[i].0..spans[i].0 + spans[i].1], t)).collect();
+                let views = &views[..args.len()];
                 let n = ret.cells();
                 let mut out = [0u32; 16];
                 if matches!(b, Builtin::Dfdx | Builtin::Dfdy | Builtin::Fwidth) {
@@ -257,14 +287,14 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                         });
                     }
                 } else {
-                    builtins::eval(*b, &views, ret, &mut out[..n]);
+                    builtins::eval(*b, views, ret, &mut out[..n]);
                 }
-                mem[*dst as usize..*dst as usize + n].copy_from_slice(&out[..n]);
+                put(mem, *dst as usize, &out, n);
             }
             Op::Tex { t, b, dst, args, result, shadow } => {
                 let v = texture(*t, *b, args, mem, tex, *result, *shadow, (pc - 1) as u32);
                 let n = if *shadow && *b != Builtin::TextureSize { 1 } else if *b == Builtin::TextureSize { args_size_len(args) } else { 4 };
-                mem[*dst as usize..*dst as usize + n].copy_from_slice(&v[..n]);
+                put(mem, *dst as usize, &v, n);
             }
             Op::Index { acc, idx, stride, len, unsigned, first } => {
                 let raw = mem[*idx as usize];
@@ -280,9 +310,9 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                         for i in 0..*k as usize {
                             t[i] = mem[at + c[i] as usize];
                         }
-                        mem[*dst as usize..*dst as usize + *k as usize].copy_from_slice(&t[..*k as usize]);
+                        put(mem, *dst as usize, &t, *k as usize);
                     }
-                    None => mem.copy_within(at..at + *n as usize, *dst as usize),
+                    None => mov(mem, *dst as usize, at, *n as usize),
                 }
             }
             Op::Store { base, off, src, n, comps } => {
@@ -295,7 +325,7 @@ pub(crate) fn run(prog: &Program, mem: &mut [u32], tex: &dyn Textures, budget: u
                             mem[at + c[i] as usize] = t[i];
                         }
                     }
-                    None => mem.copy_within(*src as usize..*src as usize + *n as usize, at),
+                    None => mov(mem, at, *src as usize, *n as usize),
                 }
             }
             Op::Jmp(t) => pc = *t as usize,
