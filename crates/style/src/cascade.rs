@@ -3217,7 +3217,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.background_image = from.background_image.clone();
         }
         "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" | "mask-size" | "-webkit-mask-size" | "mask-position" | "-webkit-mask-position"
-        | "mask-repeat" | "-webkit-mask-repeat" | "mask-origin" | "-webkit-mask-origin" | "mask-clip" | "-webkit-mask-clip" => {
+        | "mask-repeat" | "-webkit-mask-repeat" | "mask-origin" | "-webkit-mask-origin" | "mask-clip" | "-webkit-mask-clip"
+        | "mask-composite" | "-webkit-mask-composite" | "mask-mode" => {
             to.mask_layers = from.mask_layers.clone();
             if matches!(prop, "mask" | "-webkit-mask") {
                 to.mask_border = from.mask_border.clone();
