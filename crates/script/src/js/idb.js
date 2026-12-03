@@ -6,7 +6,8 @@
 (function (bindings, exports) {
   'use strict';
   // Internal state keys shared by the realms of the agent (see agentSymbol).
-  const agentSymbol = (name) => (globalThis.__rhNative && globalThis.__rhNative.agentSymbol) ? globalThis.__rhNative.agentSymbol(name) : Symbol(name);
+  // (Loaded lazily, after __rhNative left the global: the bindings carry it.)
+  const agentSymbol = (name) => (bindings.N && bindings.N.agentSymbol) ? bindings.N.agentSymbol(name) : Symbol(name);
   const { g, N, EventTarget, Symbol, Map, setTimeout, defineProperty, cloneCodec, stringify, parse } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
