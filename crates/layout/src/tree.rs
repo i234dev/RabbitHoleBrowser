@@ -888,6 +888,8 @@ pub(crate) fn sticky_offset_for(inset: &Edges<rabbithole_style::Length>, br: Rec
 pub struct StaticAlign {
     pub size: (f32, f32),
     pub factor: (f32, f32),
+    /// `safe` alignment per axis: an overflowing box goes to the start.
+    pub safe: (bool, bool),
 }
 
 impl LayoutBox {
