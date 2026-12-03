@@ -10,7 +10,8 @@ use rabbithole_style::{ComputedStyle, GapEntry, GapInset, Length};
 /// Whether a property belongs to CSS Gaps decorations (the multi-column
 /// `column-rule*` included).
 pub(super) fn handles(name: &str) -> bool {
-    name.contains("rule") && g::property(name).is_some()
+    // (Prefix checks only: this runs for every property name.)
+    matches!(name.as_bytes().first(), Some(b'c' | b'r')) && g::property(name).is_some()
 }
 
 fn substituted(tokens: &[Token]) -> bool {
@@ -122,7 +123,7 @@ const ROW: [&str; 9] = ["row-rule-width", "row-rule-style", "row-rule-color", "r
 /// The longhand declarations of a gap shorthand (None for a longhand, an
 /// invalid value or one left as written).
 pub(super) fn expand(name: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
-    if !name.contains("rule") || g::is_longhand(name) {
+    if !handles(name) || g::is_longhand(name) {
         return None;
     }
     let (axis, part) = g::property(name)?;
@@ -221,7 +222,7 @@ fn combine_rule(w: &str, s: &str, c: &str) -> Option<String> {
 /// A gap shorthand's value from its longhands' values (None when they
 /// cannot form one).
 pub(super) fn shorthand(name: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    if !name.contains("rule") || g::is_longhand(name) {
+    if !handles(name) || g::is_longhand(name) {
         return None;
     }
     let (axis, part) = g::property(name)?;

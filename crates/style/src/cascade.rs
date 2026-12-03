@@ -2910,9 +2910,6 @@ pub fn copy_computed_property(prop: &str, from: &ComputedStyle, to: &mut Compute
 }
 
 fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
-    if matches!(prop.as_bytes().first(), Some(b'c' | b'r' | b'-')) && prop.contains("rule") && props::gaps::copy(prop.strip_prefix("-webkit-").or_else(|| prop.strip_prefix("-moz-")).unwrap_or(prop), from, to) {
-        return;
-    }
     match prop {
         "display" => {
             to.display = from.display;
@@ -3120,22 +3117,11 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "column-wrap" => to.column_wrap = from.column_wrap,
         "column-fill" | "-webkit-column-fill" | "-moz-column-fill" => to.column_fill_auto = from.column_fill_auto,
         "column-span" | "-webkit-column-span" => to.column_span_all = from.column_span_all,
-        "column-rule" | "-webkit-column-rule" | "-moz-column-rule" => {
-            to.column_rule_width = from.column_rule_width;
-            to.column_rule_style = from.column_rule_style;
-            to.column_rule_style_kw = from.column_rule_style_kw;
-            to.column_rule_color = from.column_rule_color;
-            to.column_rule_list = from.column_rule_list;
-        }
-        "column-rule-width" | "-webkit-column-rule-width" | "-moz-column-rule-width" => {
-            to.column_rule_width = from.column_rule_width;
-            to.column_rule_list = from.column_rule_list;
-        }
-        "column-rule-style" | "-webkit-column-rule-style" | "-moz-column-rule-style" => {
-            to.column_rule_style = from.column_rule_style;
-            to.column_rule_style_kw = from.column_rule_style_kw;
-        }
-        "column-rule-color" | "-webkit-column-rule-color" | "-moz-column-rule-color" => to.column_rule_color = from.column_rule_color,
+        // (With the CSS Gaps lists.)
+        "column-rule" | "-webkit-column-rule" | "-moz-column-rule" => { props::gaps::copy("column-rule", from, to); }
+        "column-rule-width" | "-webkit-column-rule-width" | "-moz-column-rule-width" => { props::gaps::copy("column-rule-width", from, to); }
+        "column-rule-style" | "-webkit-column-rule-style" | "-moz-column-rule-style" => { props::gaps::copy("column-rule-style", from, to); }
+        "column-rule-color" | "-webkit-column-rule-color" | "-moz-column-rule-color" => { props::gaps::copy("column-rule-color", from, to); }
         "break-before" | "page-break-before" | "-webkit-column-break-before" => to.break_before = from.break_before,
         "break-after" | "page-break-after" | "-webkit-column-break-after" => to.break_after = from.break_after,
         "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => to.break_inside = from.break_inside,
@@ -3562,7 +3548,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.creates_stacking_context = from.creates_stacking_context;
             to.mix_blend_mode = from.mix_blend_mode;
         }
-        _ => {}
+        // (Other CSS Gaps properties; anything else is ignored.)
+        p => { props::gaps::copy(p, from, to); }
     }
 }
 

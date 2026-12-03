@@ -184,6 +184,10 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
     };
     let Some(c0) = comps.first().copied() else { return false };
     let single = comps.len() == 1;
+    // Lists of column rules are CSS Gaps decorations.
+    if matches!(name, "column-rule" | "column-rule-width" | "column-rule-style" | "column-rule-color") && super::gaps::handles(name, comps) {
+        return super::gaps::apply(name, comps, style, ctx);
+    }
     match name {
         "columns" => {
             // `[<'column-width'> || <'column-count'>] [ / <'column-height'>]?`,
