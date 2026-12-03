@@ -10,6 +10,7 @@ use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
 mod effects;
+mod fonts;
 mod grid;
 mod images;
 mod keywords;
@@ -1539,6 +1540,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
     }
     if let Some(value) = alignment::computed(s, prop) { return value; }
     if let Some(value) = keywords::computed(s, prop) { return value; }
+    if let Some(value) = fonts::computed(s, prop, &|| computed_from_style(s, "font-family", r, cb)) { return value; }
     match prop {
         "grid-template-columns" => grid::computed(&s.grid_template_columns),
         "grid-template-rows" => grid::computed(&s.grid_template_rows),

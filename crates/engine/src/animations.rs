@@ -135,6 +135,10 @@ enum Prop {
     ObjectPosition,
     TransformOrigin,
     PerspectiveOrigin,
+    FontWeight,
+    FontStretch,
+    FontSizeAdjust,
+    FontVariationSettings,
     /// A property that only animates discretely (one of [`DISCRETE`]):
     /// its value is copied from the computed style of a keyframe.
     Discrete(&'static str),
@@ -148,7 +152,9 @@ const DISCRETE: &[&str] = &[
     "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
     "float", "position", "flex-direction", "box-sizing", "text-align", "white-space", "text-transform",
     "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
-    "caption-side", "empty-cells",
+    "caption-side", "empty-cells", "font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
+    "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
+    "font-language-override",
 ];
 
 /// The properties a declaration of `name` animates.
@@ -159,18 +165,23 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
             out.push(p);
         }
     }
-    if out.len() == before {
-        let lower = name.trim().to_ascii_lowercase();
-        let lower = match lower.as_str() {
-            "word-wrap" => "overflow-wrap",
-            "overflow" => return out.extend(["overflow-x", "overflow-y"].map(Prop::Discrete).into_iter().filter(|p| !out.contains(p)).collect::<Vec<_>>()),
-            "overscroll-behavior" => return out.extend(["overscroll-behavior-x", "overscroll-behavior-y"].map(Prop::Discrete).into_iter().filter(|p| !out.contains(p)).collect::<Vec<_>>()),
-            other => other,
-        };
-        if let Some(&n) = DISCRETE.iter().find(|n| **n == lower) {
-            if !out.contains(&Prop::Discrete(n)) {
-                out.push(Prop::Discrete(n));
-            }
+    const VARIANT: &[&str] = &["font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates"];
+    let lower = name.trim().to_ascii_lowercase();
+    let discrete: &[&str] = match lower.as_str() {
+        "word-wrap" => &["overflow-wrap"],
+        "overflow" => &["overflow-x", "overflow-y"],
+        "overscroll-behavior" => &["overscroll-behavior-x", "overscroll-behavior-y"],
+        "font-variant" => VARIANT,
+        "font" => &["font-style", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"],
+        other if out.len() == before => match DISCRETE.iter().find(|n| **n == other) {
+            Some(n) => std::slice::from_ref(n),
+            None => &[],
+        },
+        _ => &[],
+    };
+    for &n in discrete {
+        if !out.contains(&Prop::Discrete(n)) {
+            out.push(Prop::Discrete(n));
         }
     }
 }
@@ -294,6 +305,10 @@ const ALL: &[Prop] = &[
     Prop::ObjectPosition,
     Prop::TransformOrigin,
     Prop::PerspectiveOrigin,
+    Prop::FontWeight,
+    Prop::FontStretch,
+    Prop::FontSizeAdjust,
+    Prop::FontVariationSettings,
 ];
 
 impl Prop {
@@ -403,6 +418,10 @@ impl Prop {
             Prop::ObjectPosition => "object-position",
             Prop::TransformOrigin => "transform-origin",
             Prop::PerspectiveOrigin => "perspective-origin",
+            Prop::FontWeight => "font-weight",
+            Prop::FontStretch => "font-stretch",
+            Prop::FontSizeAdjust => "font-size-adjust",
+            Prop::FontVariationSettings => "font-variation-settings",
             Prop::Discrete(name) => name,
         }
     }
@@ -451,7 +470,8 @@ impl Prop {
             "flex" => matches!(self, FlexGrow | FlexShrink),
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => self == BackgroundColor,
-            "font" => matches!(self, FontSize | LineHeight),
+            "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings),
+            "font-width" => self == FontStretch,
             "columns" => matches!(self, ColumnCount | ColumnWidth | ColumnHeight | ColumnWrap),
             "gap" | "grid-gap" | "grid-column-gap" => self == ColumnGap,
             "page-break-before" => self == BreakBefore,
@@ -543,6 +563,26 @@ enum Val {
     Pair((Length, Length)),
     /// `transform-origin`: x, y and z (px).
     Origin((Length, Length), f32),
+    /// `font-size-adjust` (`None` = `none`; a `None` value is `from-font`).
+    Adjust(Option<(rabbithole_style::FontSizeAdjust, Option<f32>)>),
+    /// `font-variation-settings`, sorted by tag (one value per tag).
+    Axes(Vec<([u8; 4], f32)>),
+}
+
+/// Variation settings sorted by tag, the last value of a tag winning.
+fn axes_of(list: &[([u8; 4], f32)]) -> Vec<([u8; 4], f32)> {
+    let mut out: Vec<([u8; 4], f32)> = Vec::with_capacity(list.len());
+    for &(t, v) in list {
+        out.retain(|(u, _)| *u != t);
+        out.push((t, v));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Combine variation settings of the same axes value by value.
+fn zip_axes(a: &[([u8; 4], f32)], b: &[([u8; 4], f32)], f: impl Fn(f32, f32) -> f32) -> Option<Vec<([u8; 4], f32)>> {
+    (a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0)).then(|| a.iter().zip(b).map(|(x, y)| (x.0, f(x.1, y.1))).collect())
 }
 
 fn get(s: &ComputedStyle, p: Prop) -> Val {
@@ -660,6 +700,10 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ObjectPosition => Val::Pair(s.object_position),
         TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
         PerspectiveOrigin => Val::Pair(s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin)),
+        FontWeight => Val::F(f32::from(s.font_weight)),
+        FontStretch => Val::F(s.font_stretch),
+        FontSizeAdjust => Val::Adjust(s.font_size_adjust),
+        FontVariationSettings => Val::Axes(axes_of(&s.font_variation_settings)),
         Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
     }
 }
@@ -868,6 +912,10 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 s.transform3d_mut().perspective_origin = *p;
             }
         }
+        (FontWeight, Val::F(w)) => s.font_weight = w.round().clamp(1.0, 1000.0) as u16,
+        (FontStretch, Val::F(w)) => s.font_stretch = w.max(0.0),
+        (FontSizeAdjust, Val::Adjust(a)) => s.font_size_adjust = a.map(|(m, v)| (m, v.map(|v| v.max(0.0)))),
+        (FontVariationSettings, Val::Axes(a)) => s.font_variation_settings.clone_from(a),
         (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
@@ -1827,6 +1875,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
+        (Val::Adjust(Some((m, Some(x)))), Val::Adjust(Some((n, Some(y))))) if m == n => Val::Adjust(Some((*m, Some(lerp(*x, *y, t))))),
+        (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
         (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
         (Val::Tab(x, f), Val::Tab(y, g)) if f == g => Val::Tab(lerp(*x, *y, t).max(0.0), *f),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
@@ -2988,6 +3038,8 @@ fn add_values(under: &Val, v: &Val) -> Val {
             _ => v.clone(),
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
+        (Val::Adjust(Some((m, Some(a)))), Val::Adjust(Some((n, Some(b))))) if m == n => Val::Adjust(Some((*m, Some(a + b)))),
+        (Val::Axes(a), Val::Axes(b)) => zip_axes(a, b, |p, q| p + q).map(Val::Axes).unwrap_or_else(|| v.clone()),
         (Val::Origin(a, az), Val::Origin(b, bz)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
             (Some(x), Some(y)) => Val::Origin((x, y), az + bz),
             _ => v.clone(),
@@ -3082,6 +3134,8 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
+        (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,
+        (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, _| p).is_some(),
         (Val::Origin(x, _), Val::Origin(y, _)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::MotionPosition(MotionPosition::Coordinates(x,y)), Val::MotionPosition(MotionPosition::Coordinates(u,v))) =>
             lerp_pair(&(*x,*y),&(*u,*v),0.5).is_some(),
@@ -3246,6 +3300,21 @@ mod tests {
         assert_eq!(s.float, rabbithole_style::Float::Right);
         set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.4));
         assert_eq!(s.float, rabbithole_style::Float::None);
+    }
+
+    #[test]
+    fn font_values_interpolate() {
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::FontWeight, &interpolate(&Val::F(100.0), &Val::F(900.0), 0.3));
+        assert_eq!(s.font_weight, 340);
+        set(&mut s, Prop::FontStretch, &interpolate(&Val::F(100.0), &Val::F(200.0), -2.0));
+        assert_eq!(s.font_stretch, 0.0);
+        let axes = |v: &[([u8; 4], f32)]| Val::Axes(axes_of(v));
+        assert_eq!(interpolate(&axes(&[(*b"wght", 100.0), (*b"wdth", 50.0)]), &axes(&[(*b"wdth", 150.0), (*b"wght", 300.0)]), 0.5), axes(&[(*b"wdth", 100.0), (*b"wght", 200.0)]));
+        assert!(!interpolable(&axes(&[(*b"wght", 1.0)]), &axes(&[(*b"wdth", 1.0)])));
+        let mut declared = Vec::new();
+        props_declared("font", &mut declared);
+        assert!(declared.contains(&Prop::FontWeight) && declared.contains(&Prop::Discrete("font-variant-caps")));
     }
 
     #[test]
