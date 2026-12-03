@@ -2501,7 +2501,7 @@ fn svg_mapped_attribute(name: &str) -> bool {
 }
 
 /// The matrix of an SVG `transform` attribute (`None`: empty or invalid).
-fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
+pub fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
     let mul = |a: [f64; 6], b: [f64; 6]| [
         a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
         a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
