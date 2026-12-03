@@ -4284,6 +4284,32 @@ fn complete_html_replacement_commits_filtered_children_before_running_callbacks(
 }
 
 #[test]
+fn sanitizer_configuration_and_sanitization_follow_the_html_standard() {
+    let out = logs_of("<body><div id=host></div>", r#"
+        const host = document.getElementById('host');
+        const s = new Sanitizer({ elements: ['div', { name: 'a', attributes: ['href'] }], comments: true });
+        const c = s.get();
+        console.log(c.elements.map(e => e.name + ':' + e.namespace).join(','), c.attributes === undefined, c.removeAttributes.length, c.comments);
+        console.log(s.allowElement('p'), s.allowElement('p'), s.removeElement('div'), s.replaceElementWithChildren('html'));
+        try { new Sanitizer({ elements: [], removeElements: [] }); } catch (e) { console.log(e.name); }
+        host.setHTML('<a href="java&#9;script:x" title=t>a</a><!--c--><b onclick=1>b</b>', { sanitizer: { comments: true } });
+        console.log(host.innerHTML);
+        host.setHTMLUnsafe('<i>x<span>y</span>z</i><!--c-->', { sanitizer: { replaceWithChildrenElements: ['span'], comments: false } });
+        console.log(host.innerHTML, host.firstChild.childNodes.length);
+        const doc = Document.parseHTML('<p>text<script>bad()</script></p>');
+        console.log(doc.body.innerHTML, typeof new Sanitizer().get().elements.length);
+    "#);
+    assert_eq!(out, [
+        "a:http://www.w3.org/1999/xhtml,div:http://www.w3.org/1999/xhtml true 0 true",
+        "true false true false",
+        "TypeError",
+        "<a title=\"t\">a</a><!--c--><b>b</b>",
+        "<i>xyz</i> 1",
+        "<p>text</p> number",
+    ]);
+}
+
+#[test]
 fn rtc_signaling_values_keep_local_metadata_out_of_signaling() {
     let result = result_of("<body>", r#"
         const line = 'candidate:aB/7 2 TCP 1024 2001:db8::8 9 typ srflx raddr local.example rport 5000 tcptype active';

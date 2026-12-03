@@ -55,7 +55,6 @@
     DataTransfer: { setDragImage: 3, clearData: 0 },
     DataTransferItemList: { add: 1 },
     Navigation: { updateCurrentEntry: 1 },
-    Sanitizer: { allowProcessingInstruction: 1, removeProcessingInstruction: 1, setJavascriptURLs: 1, setComments: 1, setDataAttributes: 1 },
     Origin: { isSameOrigin: 1, isSameSite: 1 },
     Element: { insertAdjacentHTML: 2, beforeHTML: 1, afterHTML: 1, replaceWithHTML: 1, beforeHTMLUnsafe: 1, afterHTMLUnsafe: 1, replaceWithHTMLUnsafe: 1 },
     CharacterData: { beforeHTML: 1, afterHTML: 1, replaceWithHTML: 1, beforeHTMLUnsafe: 1, afterHTMLUnsafe: 1, replaceWithHTMLUnsafe: 1 },
