@@ -13,6 +13,20 @@ fn color(c: &[Token], current: Color) -> Option<Color> {
     }
 }
 
+/// A `<number> | <percentage>` math function, as a number (percentages
+/// as fractions).
+fn number_or_percentage(c: &[Token]) -> Option<f32> {
+    use crate::color_calc::Ty;
+    let node = crate::color_calc::parse_tree(c)?;
+    let v = node.eval(&|_| None, &values::calc_relative_px)?;
+    let v = if v.is_nan() { 0.0 } else { v };
+    match node.ty_with(Ty::PERCENT)? {
+        t if t == Ty::NUMBER => Some(v as f32),
+        t if t == Ty::PERCENT => Some((v / 100.0) as f32),
+        _ => None,
+    }
+}
+
 /// A `<filter-value-list>`: filter functions and `url()` references
 /// (the fragment of the URL names the `<filter>` element).
 pub fn parse_filter_list(comps: &[&[Token]], current: Color, ctx: &LengthContext) -> Option<Vec<FilterOp>> {
@@ -39,6 +53,8 @@ pub fn parse_filter_list(comps: &[&[Token]], current: Color, ctx: &LengthContext
                 None => Some(default),
                 Some([Token::Number(n)]) if *n >= 0.0 => Some(*n),
                 Some([Token::Percentage(p)]) if *p >= 0.0 => Some(p / 100.0),
+                // A calculation is clamped to the range (CSS Values 4 §10.12).
+                Some(c @ [Token::Function(_), ..]) => number_or_percentage(c).map(|v| v.max(0.0)),
                 _ => None,
             }
         };
@@ -180,6 +196,7 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
         let mut lens = Vec::new();
         let mut col = None;
         let mut inset = false;
+        let mut wide = false;
         for c in item {
             if values::is_ident(c, "inset") {
                 if !allow_spread_inset {
@@ -188,6 +205,7 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
                 inset = true;
             } else if let Some(cc) = color(c, current) {
                 col = Some(cc);
+                wide = crate::ComputedColor::parse(c).is_some_and(|w| !w.0.legacy);
             } else if let Some(v) = super::px(c, ctx) {
                 lens.push(v);
             } else {
@@ -205,6 +223,7 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
             spread: lens.get(3).copied().unwrap_or(0.0),
             color: col.unwrap_or(current),
             inset,
+            wide,
         });
     }
     Some(out)

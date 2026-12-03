@@ -772,7 +772,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
         (FlexShrink, Val::F(g)) => s.flex_shrink = g.max(0.0),
         (Filter, Val::Fl(f)) => {
-            s.filters = f.clone();
+            s.filters = f.iter().cloned().map(clamp_filter).collect();
             if !f.is_empty() {
                 s.creates_stacking_context = true;
             }
@@ -802,7 +802,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             }
         }
         (BackdropFilter, Val::Fl(f)) => {
-            s.backdrop_filters = f.clone();
+            s.backdrop_filters = f.iter().cloned().map(clamp_filter).collect();
             s.backdrop = !f.is_empty();
             if !f.is_empty() {
                 s.creates_stacking_context = true;
@@ -1423,6 +1423,24 @@ fn filter_identity(op: &FilterOp) -> FilterOp {
     }
 }
 
+/// A filter function's amount kept in its range (Filter Effects §5: the
+/// result of interpolation and accumulation is clamped).
+fn clamp_filter(op: FilterOp) -> FilterOp {
+    use FilterOp::*;
+    match op {
+        Blur(v) => Blur(v.max(0.0)),
+        Brightness(v) => Brightness(v.max(0.0)),
+        Contrast(v) => Contrast(v.max(0.0)),
+        Saturate(v) => Saturate(v.max(0.0)),
+        Grayscale(v) => Grayscale(v.clamp(0.0, 1.0)),
+        Sepia(v) => Sepia(v.clamp(0.0, 1.0)),
+        Invert(v) => Invert(v.clamp(0.0, 1.0)),
+        Opacity(v) => Opacity(v.clamp(0.0, 1.0)),
+        DropShadow { x, y, blur, color, current } => DropShadow { x, y, blur: blur.max(0.0), color, current },
+        other => other,
+    }
+}
+
 fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
     use FilterOp::*;
     Some(match (a, b) {
@@ -1436,11 +1454,55 @@ fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
         (Invert(x), Invert(y)) => Invert(lerp(*x, *y, t)),
         (Opacity(x), Opacity(y)) => Opacity(lerp(*x, *y, t)),
         (DropShadow { x: ax, y: ay, blur: ab, color: ac, current: cur_a }, DropShadow { x: bx, y: by, blur: bb, color: bc, current: cur_b }) => {
-            let ch = |p: u8, q: u8| lerp(p as f32, q as f32, t).round().clamp(0.0, 255.0) as u8;
-            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: *cur_a || *cur_b }
+            // (Colors in premultiplied sRGB, as other colors.)
+            let color = match interpolate_colors(&Val::C(*ac), &Val::C(*bc), t) {
+                Val::C(c) => c,
+                _ => *bc,
+            };
+            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a || *cur_b }
         }
         _ => return None,
     })
+}
+
+/// Interpolate filter lists (Filter Effects §8): a missing list is the
+/// identity of the other, and the shorter list is padded with the
+/// identities of the longer one's remaining functions; the functions must
+/// then agree pairwise.
+fn lerp_filters(x: &[FilterOp], y: &[FilterOp], t: f32) -> Option<Vec<FilterOp>> {
+    let n = x.len().max(y.len());
+    (0..n).map(|i| {
+        let p = x.get(i).cloned().unwrap_or_else(|| filter_identity(&y[i]));
+        let q = y.get(i).cloned().unwrap_or_else(|| filter_identity(&x[i]));
+        lerp_filter(&p, &q, t)
+    }).collect()
+}
+
+/// Accumulate filter lists of the same functions (Filter Effects §8.3):
+/// amounts add, those whose identity is 1 as `a + b - 1`.
+fn accumulate_filters(x: &[FilterOp], y: &[FilterOp]) -> Option<Vec<FilterOp>> {
+    use FilterOp::*;
+    let n = x.len().max(y.len());
+    (0..n).map(|i| {
+        let p = x.get(i).cloned().unwrap_or_else(|| filter_identity(&y[i]));
+        let q = y.get(i).cloned().unwrap_or_else(|| filter_identity(&x[i]));
+        Some(match (p, q) {
+            (Blur(a), Blur(b)) => Blur(a + b),
+            (Brightness(a), Brightness(b)) => Brightness(a + b - 1.0),
+            (Contrast(a), Contrast(b)) => Contrast(a + b - 1.0),
+            (Saturate(a), Saturate(b)) => Saturate(a + b - 1.0),
+            (Opacity(a), Opacity(b)) => Opacity(a + b - 1.0),
+            (Grayscale(a), Grayscale(b)) => Grayscale(a + b),
+            (Sepia(a), Sepia(b)) => Sepia(a + b),
+            (Invert(a), Invert(b)) => Invert(a + b),
+            (HueRotate(a), HueRotate(b)) => HueRotate(a + b),
+            (DropShadow { x: ax, y: ay, blur: ab, color: ac, current: ca }, DropShadow { x: bx, y: by, blur: bb, color: bc, current: cb }) => {
+                let ch = |p: u8, q: u8| (p as u16 + q as u16).min(255) as u8;
+                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca || cb }
+            }
+            _ => return None,
+        })
+    }).collect()
 }
 
 /// Interpolate two transform lists (CSS Transforms 2 §interpolation):
@@ -1570,7 +1632,7 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
 /// transparent zero shadows of the other's kind (CSS Backgrounds 3 §7.3);
 /// inset and outset shadows do not interpolate together.
 fn lerp_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow], t: f32) -> Option<Vec<rabbithole_style::Shadow>> {
-    let blank = |s: &rabbithole_style::Shadow| rabbithole_style::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::TRANSPARENT, inset: s.inset };
+    let blank = |s: &rabbithole_style::Shadow| rabbithole_style::Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::TRANSPARENT, inset: s.inset, wide: false };
     let n = a.len().max(b.len());
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -1579,10 +1641,21 @@ fn lerp_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow], 
         if p.inset != q.inset {
             return None;
         }
+        // (Colors in Oklab when either is not a legacy color.)
+        if p.wide || q.wide {
+            let abs = |c: rabbithole_gfx::Color| Val::Cw(rabbithole_style::color_model::Abs::from_gfx(c));
+            let color = match interpolate_colors(&abs(p.color), &abs(q.color), t) {
+                Val::Cw(c) => c.to_gfx(),
+                Val::C(c) => c,
+                _ => q.color,
+            };
+            out.push(rabbithole_style::Shadow { x: lerp(p.x, q.x, t), y: lerp(p.y, q.y, t), blur: lerp(p.blur, q.blur, t).max(0.0), spread: lerp(p.spread, q.spread, t), color, inset: p.inset, wide: true });
+            continue;
+        }
         // (Colors in premultiplied sRGB.)
         let pa = p.color.a as f32 / 255.0;
         let qa = q.color.a as f32 / 255.0;
-        let alpha = lerp(pa, qa, t);
+        let alpha = lerp(pa, qa, t).clamp(0.0, 1.0);
         let ch = |x: u8, y: u8| if alpha <= 0.0 { 0 } else { ((lerp(x as f32 * pa, y as f32 * qa, t) / alpha).round().clamp(0.0, 255.0)) as u8 };
         out.push(rabbithole_style::Shadow {
             x: lerp(p.x, q.x, t),
@@ -1591,6 +1664,7 @@ fn lerp_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow], 
             spread: lerp(p.spread, q.spread, t),
             color: rabbithole_gfx::Color { r: ch(p.color.r, q.color.r), g: ch(p.color.g, q.color.g), b: ch(p.color.b, q.color.b), a: (alpha * 255.0).round().clamp(0.0, 255.0) as u8 },
             inset: p.inset,
+            wide: false,
         });
     }
     Some(out)
@@ -1654,24 +1728,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::L(x), Val::L(y)) => lerp_lp(x, y, t).map(Val::L).unwrap_or_else(discrete),
         (Val::Indent(x, f), Val::Indent(y, g)) if f == g => lerp_lp(x, y, t).map(|l| Val::Indent(l, *f)).unwrap_or_else(discrete),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, t).map(Val::T).unwrap_or_else(discrete),
-        (Val::Fl(x), Val::Fl(y)) => {
-            // Filter Effects §8: a missing list is the identity of the other;
-            // lists of the same functions interpolate pairwise.
-            let (x, y): (Vec<FilterOp>, Vec<FilterOp>) = if x.is_empty() {
-                (y.iter().map(filter_identity).collect(), y.clone())
-            } else if y.is_empty() {
-                (x.clone(), x.iter().map(filter_identity).collect())
-            } else {
-                (x.clone(), y.clone())
-            };
-            if x.len() == y.len() {
-                let ops: Option<Vec<FilterOp>> = x.iter().zip(y.iter()).map(|(p, q)| lerp_filter(p, q, t)).collect();
-                if let Some(ops) = ops {
-                    return Val::Fl(ops);
-                }
-            }
-            discrete()
-        }
+        (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, t).map(Val::Fl).unwrap_or_else(discrete),
         (Val::Cp(Some(x), a_at), Val::Cp(Some(y), b_at)) => match lerp_clip(x, y, t) {
             Some(c) => Val::Cp(Some(std::sync::Arc::new(c)), *a_at || *b_at),
             None => discrete(),
@@ -2766,7 +2823,16 @@ fn rendered(page: &Page, node: NodeId) -> bool {
     page.doc.is_connected(node) && page.styles.get(node).is_some_and(|s| !s.display.is_none())
 }
 
-/// `under` composited with `v` (`add` / `accumulate`).
+/// `under` accumulated with `v`: as `add`, except that lists combine
+/// their items pairwise.
+fn accumulate_values(under: &Val, v: &Val) -> Val {
+    match (under, v) {
+        (Val::Fl(a), Val::Fl(b)) => accumulate_filters(a, b).map(Val::Fl).unwrap_or_else(|| v.clone()),
+        _ => add_values(under, v),
+    }
+}
+
+/// `under` composited with `v` (`add`).
 fn add_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
         (Val::Tracks(a), Val::Tracks(b)) => GridOperation::Add.tracks(a, b).map(Val::Tracks).unwrap_or_else(|| v.clone()),
@@ -2794,6 +2860,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
             Val::C(Color { r: ch(a.r, b.r), g: ch(a.g, b.g), b: ch(a.b, b.b), a: ch(a.a, b.a) })
         }
         (Val::Fl(a), Val::Fl(b)) => Val::Fl(a.iter().chain(b.iter()).cloned().collect()),
+        (Val::Sh(a), Val::Sh(b)) => Val::Sh(a.iter().chain(b.iter()).copied().collect()),
         _ => v.clone(),
     }
 }
@@ -2832,7 +2899,8 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
             let Some((_, v)) = f.values.iter().find(|(q, _)| *q == pr) else { continue };
             let v = match f.composite.unwrap_or(composite) {
                 Composite::Replace => v.clone(),
-                Composite::Add | Composite::Accumulate => add_values(&underlying, v),
+                Composite::Add => add_values(&underlying, v),
+                Composite::Accumulate => accumulate_values(&underlying, v),
             };
             ks.push((f.offset, &f.easing, v));
         }
@@ -2891,6 +2959,8 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
+        (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
+        (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),
         _ => false,
     }
 }
@@ -2950,7 +3020,8 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
-                Composite::Add | Composite::Accumulate => add_values(&underlying, value),
+                Composite::Add => add_values(&underlying, value),
+                Composite::Accumulate => accumulate_values(&underlying, value),
             };
             Some((f.offset, composed))
         }).collect();
@@ -3027,9 +3098,25 @@ mod tests {
     }
 
     #[test]
+    fn filters_pad_accumulate_and_clamp() {
+        use rabbithole_style::FilterOp::*;
+        // The shorter list takes the identities of the longer one's tail.
+        assert_eq!(lerp_filters(&[Brightness(0.5)], &[Brightness(0.0), Brightness(1.5)], 0.25), Some(vec![Brightness(0.375), Brightness(1.125)]));
+        assert_eq!(lerp_filters(&[Blur(1.0)], &[Sepia(1.0)], 0.5), None);
+        assert!(interpolable(&Val::Fl(vec![]), &Val::Fl(vec![HueRotate(1.0)])));
+        // Amounts whose identity is 1 accumulate as a + b - 1; the result is
+        // clamped only when applied.
+        assert_eq!(accumulate_values(&Val::Fl(vec![Brightness(0.25)]), &Val::Fl(vec![Brightness(0.5)])), Val::Fl(vec![Brightness(-0.25)]));
+        assert_eq!(add_values(&Val::Fl(vec![Blur(1.0)]), &Val::Fl(vec![Blur(2.0)])), Val::Fl(vec![Blur(1.0), Blur(2.0)]));
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::Filter, &Val::Fl(vec![Sepia(-1.0), Brightness(-0.25), Blur(-2.0)]));
+        assert_eq!(s.filters, vec![Sepia(0.0), Brightness(0.0), Blur(0.0)]);
+    }
+
+    #[test]
     fn shadows_interpolate_pairwise() {
         use rabbithole_style::Shadow;
-        let black = Shadow { x: 100.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::BLACK, inset: false };
+        let black = Shadow { x: 100.0, y: 0.0, blur: 0.0, spread: 0.0, color: rabbithole_gfx::Color::BLACK, inset: false, wide: false };
         let lime = Shadow { color: rabbithole_gfx::Color::rgb(0, 255, 0), ..black };
         let mid = lerp_shadows(&[black], &[lime], 0.5).unwrap();
         assert_eq!(mid[0].color, rabbithole_gfx::Color::rgb(0, 128, 0));
@@ -3037,6 +3124,15 @@ mod tests {
         assert_eq!((fade[0].x, fade[0].color.a), (50.0, 128));
         let inset = Shadow { inset: true, ..lime };
         assert!(lerp_shadows(&[black], &[inset], 0.5).is_none());
+        // Premultiplied channels divide by the clamped alpha.
+        let out = lerp_shadows(&[lime], &[], -0.3).unwrap();
+        assert_eq!(out[0].color, rabbithole_gfx::Color::rgb(0, 255, 0));
+        // A color that is not legacy interpolates in Oklab.
+        let wide = Shadow { color: rabbithole_gfx::Color::WHITE, wide: true, ..black };
+        let mid = lerp_shadows(&[black], &[wide], 0.6).unwrap();
+        assert_eq!(mid[0].color, rabbithole_gfx::Color::rgb(128, 128, 128));
+        // Adding shadows appends them.
+        assert_eq!(add_values(&Val::Sh(vec![black]), &Val::Sh(vec![lime])), Val::Sh(vec![black, lime]));
     }
 
     #[test]

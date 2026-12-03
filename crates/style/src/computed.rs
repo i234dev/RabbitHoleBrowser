@@ -1289,6 +1289,9 @@ pub struct Shadow {
     pub spread: f32,
     pub color: Color,
     pub inset: bool,
+    /// The color is not a legacy sRGB color: it interpolates in Oklab
+    /// (CSS Color 4 §12.1).
+    pub wide: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
