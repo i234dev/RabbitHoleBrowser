@@ -672,6 +672,35 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             },
             _ => {}
         },
+        "font-palette" => {
+            if let Some(v) = font_palette(comps) {
+                if v.is_some() || style.rare.as_ref().is_some_and(|r| r.font_palette.is_some()) {
+                    style.rare_mut().font_palette = v.map(std::rc::Rc::from);
+                }
+            }
+        }
+        "hyphenate-limit-chars" => {
+            if let Some(v) = hyphenate_limit_chars(comps) {
+                if v != [HYPHENATE_AUTO; 3] || style.rare.is_some() {
+                    style.rare_mut().hyphenate_limit_chars = v;
+                }
+            }
+        }
+        "hyphenate-limit-lines" => {
+            if let Some(v) = hyphenate_limit_lines(comps) {
+                if v.is_some() || style.rare.is_some() {
+                    style.rare_mut().hyphenate_limit_lines = v;
+                }
+            }
+        }
+        "shape-image-threshold" => {
+            if let Some(v) = shape_image_threshold(comps) {
+                let v = v.clamp(0.0, 1.0);
+                if v != 0.0 || style.rare.is_some() {
+                    style.rare_mut().shape_image_threshold = v;
+                }
+            }
+        }
         "interpolate-size" => {
             if let [c] = comps {
                 match values::ident(c).as_deref() {
@@ -768,5 +797,69 @@ fn apply_scroll_edges(name: &str, comps: &[&[Token]], style: &mut ComputedStyle,
         }
     } else {
         style.rare_mut().scroll = Some(Box::new(edges));
+    }
+}
+
+/// `font-palette`: `normal` (`Some(None)`), `light`, `dark` or a
+/// `<dashed-ident>`.
+pub fn font_palette(comps: &[&[Token]]) -> Option<Option<String>> {
+    let [[Token::Ident(k)]] = comps else { return None };
+    let l = k.to_ascii_lowercase();
+    match l.as_str() {
+        "normal" => Some(None),
+        "light" | "dark" => Some(Some(l)),
+        _ if k.starts_with("--") => Some(Some(k.clone())),
+        _ => None,
+    }
+}
+
+/// `hyphenate-limit-chars`: `[auto | <integer>]{1,3}` (a missing second
+/// value is `auto`, a missing third one the second).
+pub fn hyphenate_limit_chars(comps: &[&[Token]]) -> Option<[i32; 3]> {
+    if comps.is_empty() || comps.len() > 3 {
+        return None;
+    }
+    let one = |c: &[Token]| -> Option<i32> {
+        if values::is_ident(c, "auto") {
+            return Some(HYPHENATE_AUTO);
+        }
+        match c {
+            [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i32),
+            [Token::Function(_), ..] => values::number(c).map(|n| n.round() as i32),
+            _ => None,
+        }
+    };
+    let v: Vec<i32> = comps.iter().map(|c| one(c)).collect::<Option<_>>()?;
+    Some(match v.as_slice() {
+        [a] => [*a, HYPHENATE_AUTO, HYPHENATE_AUTO],
+        [a, b] => [*a, *b, *b],
+        [a, b, c] => [*a, *b, *c],
+        _ => return None,
+    })
+}
+
+/// `hyphenate-limit-lines`: `no-limit` (`Some(None)`) or a non-negative
+/// integer.
+pub fn hyphenate_limit_lines(comps: &[&[Token]]) -> Option<Option<u32>> {
+    let [c] = comps else { return None };
+    if values::is_ident(c, "no-limit") {
+        return Some(None);
+    }
+    let n = match c {
+        [Token::Number(n)] if n.fract() == 0.0 => *n,
+        [Token::Function(_), ..] => values::number(c)?.round(),
+        _ => return None,
+    };
+    (n >= 0.0).then(|| Some(n.min(u32::MAX as f32) as u32))
+}
+
+/// `shape-image-threshold`: a number or percentage (unclamped).
+pub fn shape_image_threshold(comps: &[&[Token]]) -> Option<f32> {
+    let [c] = comps else { return None };
+    match c {
+        [Token::Number(n)] => Some(*n),
+        [Token::Percentage(p)] => Some(*p / 100.0),
+        [Token::Function(_), ..] => values::number(c),
+        _ => None,
     }
 }

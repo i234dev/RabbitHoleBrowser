@@ -1386,7 +1386,24 @@ pub struct RareProps {
     /// `scroll-padding-*` / `scroll-margin-*` (not inherited; `None` =
     /// all initial).
     pub scroll: Option<Box<ScrollEdges>>,
+    /// `font-palette` (inherited): `None` = `normal`, else the keyword or
+    /// palette name as written.
+    pub font_palette: Option<std::rc::Rc<str>>,
+    /// `hyphenate-limit-chars` (inherited): word, before, after
+    /// ([`HYPHENATE_AUTO`] = `auto`).
+    pub hyphenate_limit_chars: [i32; 3],
+    /// `hyphenate-limit-lines` (inherited; `None` = `no-limit`).
+    pub hyphenate_limit_lines: Option<u32>,
+    /// `shape-image-threshold` (not inherited), clamped to [0, 1].
+    pub shape_image_threshold: f32,
+    /// `font-style: oblique` (inherited; the style is then italic for
+    /// font selection): `Some(None)` for the bare keyword, else its angle
+    /// in degrees.
+    pub font_oblique: Option<Option<f32>>,
 }
+
+/// `auto` in [`RareProps::hyphenate_limit_chars`].
+pub const HYPHENATE_AUTO: i32 = i32::MIN;
 
 /// `scroll-padding` (top, right, bottom, left; `Auto` = `auto`) and
 /// `scroll-margin` (px) of a box (CSS Scroll Snap 1 §6).
@@ -1404,7 +1421,8 @@ impl Default for ScrollEdges {
 
 impl Default for RareProps {
     fn default() -> Self {
-        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, gaps: None, scroll: None }
+        RareProps { caret_color: None, will_change: None, quotes: 0, font_synthesis_weight: true, font_synthesis_position: true, gaps: None, scroll: None,
+            font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, shape_image_threshold: 0.0, font_oblique: None }
     }
 }
 
@@ -1468,10 +1486,10 @@ impl RareProps {
     /// The inherited part of `rare` (`None` when all initial).
     pub fn inherited(rare: Option<&std::rc::Rc<RareProps>>) -> Option<std::rc::Rc<RareProps>> {
         let r = rare?;
-        if r.will_change.is_none() && r.gaps.is_none() && r.scroll.is_none() {
+        if r.will_change.is_none() && r.gaps.is_none() && r.scroll.is_none() && r.shape_image_threshold == 0.0 {
             return Some(r.clone());
         }
-        let own = RareProps { will_change: None, gaps: None, scroll: None, ..(**r).clone() };
+        let own = RareProps { will_change: None, gaps: None, scroll: None, shape_image_threshold: 0.0, ..(**r).clone() };
         (own != RareProps::default()).then(|| std::rc::Rc::new(own))
     }
 }

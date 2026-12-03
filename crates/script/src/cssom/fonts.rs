@@ -184,7 +184,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str, family: &dyn Fn() -> Strin
             let Some(stretch) = stretch_keyword(s.font_stretch) else { return Some(String::new()) };
             let mut parts: Vec<String> = Vec::new();
             if s.is_italic() {
-                parts.push("italic".into());
+                parts.push(style_css(s));
             }
             if variant != "normal" {
                 parts.push(variant.into());
@@ -360,4 +360,16 @@ pub(super) fn family_name_css(name: &str) -> String {
     };
     let plain = words.iter().all(|w| ident(w) && !keyword(w)) && !(words.len() == 1 && GENERIC.contains(&words[0].to_ascii_lowercase().as_str()));
     if plain { name.to_string() } else { quoted(name) }
+}
+
+/// The computed `font-style`.
+pub(super) fn style_css(s: &ComputedStyle) -> String {
+    if !s.is_italic() {
+        return "normal".into();
+    }
+    match s.rare.as_ref().and_then(|r| r.font_oblique) {
+        None => "italic".into(),
+        Some(None) => "oblique".into(),
+        Some(Some(a)) => format!("oblique {}deg", num(a)),
+    }
 }
