@@ -420,7 +420,7 @@
     scissor(x, y, width, height) { required('scissor', 4, arguments); const s = state(this); width |= 0; height |= 0; if (width < 0 || height < 0) { flag(s, GL.INVALID_VALUE); return; } x |= 0; y |= 0; if (!call(s, 'scissor', x, y, width, height).error) s.scissor = [x, y, width, height]; }
     enable(cap) { required('enable', 1, arguments); capability(state(this), cap >>> 0, true); }
     disable(cap) { required('disable', 1, arguments); capability(state(this), cap >>> 0, false); }
-    isEnabled(cap) { required('isEnabled', 1, arguments); const s = state(this); cap >>>= 0; syncSize(s); if (s.lost) return false; if (cap === GL.SCISSOR_TEST) return s.scissorEnabled; if (cap === GL.DEPTH_TEST) return s.depthEnabled; if (cap === GL.BLEND) return s.blendEnabled; flag(s, GL.INVALID_ENUM); return false; }
+    isEnabled(cap) { required('isEnabled', 1, arguments); const s = state(this); cap >>>= 0; syncSize(s); if (s.lost) return false; if (cap === GL.SCISSOR_TEST) return s.scissorEnabled; if (cap === GL.DEPTH_TEST) return s.depthEnabled; if (cap === GL.BLEND) return s.blendEnabled; if (cap in rasterState(s).caps) return rasterState(s).caps[cap]; if (cap === 0x8C89 && s.version === 2) return !!s.rasterizerDiscard; flag(s, GL.INVALID_ENUM); return false; }
     blendFunc(source, destination) {
       required('blendFunc', 2, arguments); const s = state(this); source >>>= 0; destination >>>= 0;
       if (!call(s, 'blendFunc', source, destination, source, destination).error) s.blendFactors = [source, destination, source, destination];
@@ -447,6 +447,26 @@
     depthMask(value) { required('depthMask', 1, arguments); const s = state(this); if (!call(s, 'depthMask', !!value).error) s.depthMask = !!value; }
     depthFunc(func) { required('depthFunc', 1, arguments); const s = state(this); if (!call(s, 'depthFunc', func >>> 0).error) s.depthFunc = func >>> 0; }
     frontFace(winding) { required('frontFace', 1, arguments); const s = state(this); winding >>>= 0; if (!call(s, 'frontFace', winding).error) s.frontFace = winding; }
+    cullFace(mode) { required('cullFace', 1, arguments); const s = state(this); mode >>>= 0; if (!call(s, 'cullFace', mode).error) rasterState(s).cullMode = mode; }
+    polygonOffset(factor, units) { required('polygonOffset', 2, arguments); const s = state(this); factor = Math.fround(+factor); units = Math.fround(+units); if (!call(s, 'polygonOffset', factor, units).error) rasterState(s).polygonOffset = [factor, units]; }
+    depthRange(near, far) { required('depthRange', 2, arguments); const s = state(this); near = Math.fround(Math.min(1, Math.max(0, +near))); far = Math.fround(Math.min(1, Math.max(0, +far))); if (!call(s, 'depthRange', near, far).error) rasterState(s).depthRange = [near, far]; }
+    lineWidth(width) { required('lineWidth', 1, arguments); const s = state(this); width = Math.fround(+width); if (!(width > 0)) { flag(s, GL.INVALID_VALUE); return; } rasterState(s).lineWidth = width; }
+    sampleCoverage(value, invert) { required('sampleCoverage', 2, arguments); const s = state(this); rasterState(s).sampleCoverage = [Math.fround(Math.min(1, Math.max(0, +value))), !!invert]; }
+    clearStencil(value) { required('clearStencil', 1, arguments); const s = state(this); rasterState(s).clearStencil = value | 0; call(s, 'clearStencil', value | 0); }
+    stencilFunc(func, ref, mask) { required('stencilFunc', 3, arguments); this.stencilFuncSeparate(GL.FRONT_AND_BACK, func, ref, mask); }
+    stencilFuncSeparate(face, func, ref, mask) {
+      required('stencilFuncSeparate', 4, arguments); const s = state(this); func >>>= 0; const faces = stencilFaces(s, face); if (!faces) return;
+      if (!stencilFuncs.includes(func)) { flag(s, GL.INVALID_ENUM); return; }
+      for (const f of faces) Object.assign(rasterState(s).stencil[f], { func, ref: ref | 0, mask: mask >>> 0 }); syncStencil(s);
+    }
+    stencilOp(fail, zfail, zpass) { required('stencilOp', 3, arguments); this.stencilOpSeparate(GL.FRONT_AND_BACK, fail, zfail, zpass); }
+    stencilOpSeparate(face, fail, zfail, zpass) {
+      required('stencilOpSeparate', 4, arguments); const s = state(this); const faces = stencilFaces(s, face); if (!faces) return; fail >>>= 0; zfail >>>= 0; zpass >>>= 0;
+      if (![fail, zfail, zpass].every((o) => stencilOps.includes(o))) { flag(s, GL.INVALID_ENUM); return; }
+      for (const f of faces) Object.assign(rasterState(s).stencil[f], { fail, zfail, zpass }); syncStencil(s);
+    }
+    stencilMask(mask) { required('stencilMask', 1, arguments); this.stencilMaskSeparate(GL.FRONT_AND_BACK, mask); }
+    stencilMaskSeparate(face, mask) { required('stencilMaskSeparate', 2, arguments); const s = state(this); const faces = stencilFaces(s, face); if (!faces) return; for (const f of faces) rasterState(s).stencil[f].writemask = mask >>> 0; syncStencil(s); }
     clear(mask) { required('clear', 1, arguments); const s = state(this); changed(s, call(s, 'clear', mask >>> 0)); }
     drawArrays(mode, first, count) { required('drawArrays', 3, arguments); const s = state(this); first |= 0; count |= 0; if (first < 0 || count < 0) { flag(s, GL.INVALID_VALUE); return; } changed(s, call(s, 'drawArrays', mode >>> 0, first, count)); }
     drawElements(mode, count, type, byteOffset) { required('drawElements', 4, arguments); const s = state(this); count |= 0; byteOffset = offset(s, byteOffset); if (count < 0) { flag(s, GL.INVALID_VALUE); return; } if (byteOffset !== null) changed(s, call(s, 'drawElements', mode >>> 0, count, type >>> 0, byteOffset)); }
@@ -470,7 +490,7 @@
     }
     createTexture() { const s = state(this), r = call(s, 'createTexture'); return r.error ? null : wrap(s, 'Texture', r.value, { bound: false }); }
     activeTexture(unit) { required('activeTexture', 1, arguments); const s = state(this); unit >>>= 0; if (!call(s, 'activeTexture', unit).error) s.activeTexture = unit - GL.TEXTURE0; }
-    bindTexture(target, object) { required('bindTexture', 2, arguments); const s = state(this), t = owned(s, object, 'Texture', true); target >>>= 0; if (t && !call(s, 'bindTexture', target, t.id).error) { s.textures[s.activeTexture] = object; if (object) t.bound = true; } }
+    bindTexture(target, object) { required('bindTexture', 2, arguments); const s = state(this), t = owned(s, object, 'Texture', true); target >>>= 0; if (t && !call(s, 'bindTexture', target, t.id).error) { if (target === GL.TEXTURE_2D) s.textures[s.activeTexture] = object; else { s.texBindings = s.texBindings || {}; (s.texBindings[target] = s.texBindings[target] || [])[s.activeTexture] = object; } if (object) t.bound = true; } }
     deleteTexture(object) { required('deleteTexture', 1, arguments); const s = state(this); if (object === null) return; const t = owned(s, object, 'Texture', false, true); if (t && !t.deleted && !call(s, 'deleteTexture', t.id).error) { t.deleted = true; for (let i = 0; i < s.textures.length; i++) if (s.textures[i] === object) s.textures[i] = null; detachBoundAttachment(s, object, GL.COLOR_ATTACHMENT0); } }
     isTexture(object) { required('isTexture', 1, arguments); const s = state(this), t = objects.get(object); return !!t && t.context === s && t.kind === 'Texture' && t.bound && !t.deleted && !s.lost; }
     texParameteri(target, pname, value) { required('texParameteri', 3, arguments); call(state(this), 'texParameter', target >>> 0, pname >>> 0, value | 0); }
@@ -533,6 +553,27 @@
         case GL.COLOR_CLEAR_VALUE: return new Float32Array(s.clearColor); case GL.COLOR_WRITEMASK: return s.colorMask.slice();
         case GL.DEPTH_CLEAR_VALUE: return s.clearDepth; case GL.DEPTH_WRITEMASK: return s.depthMask; case GL.DEPTH_FUNC: return s.depthFunc;
         case GL.FRONT_FACE: return s.frontFace;
+        case GL.CULL_FACE: case GL.DITHER: case GL.POLYGON_OFFSET_FILL: case GL.SAMPLE_ALPHA_TO_COVERAGE: case GL.SAMPLE_COVERAGE: case GL.STENCIL_TEST: return rasterState(s).caps[pname];
+        case GL.CULL_FACE_MODE: return rasterState(s).cullMode;
+        case GL.LINE_WIDTH: return rasterState(s).lineWidth;
+        case GL.ALIASED_LINE_WIDTH_RANGE: return new Float32Array([1, 1]);
+        case GL.ALIASED_POINT_SIZE_RANGE: return new Float32Array([1, 64]);
+        case GL.DEPTH_RANGE: return new Float32Array(rasterState(s).depthRange);
+        case GL.POLYGON_OFFSET_FACTOR: return rasterState(s).polygonOffset[0]; case GL.POLYGON_OFFSET_UNITS: return rasterState(s).polygonOffset[1];
+        case GL.SAMPLE_COVERAGE_VALUE: return rasterState(s).sampleCoverage[0]; case GL.SAMPLE_COVERAGE_INVERT: return rasterState(s).sampleCoverage[1];
+        case GL.STENCIL_CLEAR_VALUE: return rasterState(s).clearStencil;
+        case GL.STENCIL_FUNC: return rasterState(s).stencil[0].func; case GL.STENCIL_REF: return rasterState(s).stencil[0].ref; case GL.STENCIL_VALUE_MASK: return rasterState(s).stencil[0].mask;
+        case GL.STENCIL_FAIL: return rasterState(s).stencil[0].fail; case GL.STENCIL_PASS_DEPTH_FAIL: return rasterState(s).stencil[0].zfail; case GL.STENCIL_PASS_DEPTH_PASS: return rasterState(s).stencil[0].zpass; case GL.STENCIL_WRITEMASK: return rasterState(s).stencil[0].writemask;
+        case GL.STENCIL_BACK_FUNC: return rasterState(s).stencil[1].func; case GL.STENCIL_BACK_REF: return rasterState(s).stencil[1].ref; case GL.STENCIL_BACK_VALUE_MASK: return rasterState(s).stencil[1].mask;
+        case GL.STENCIL_BACK_FAIL: return rasterState(s).stencil[1].fail; case GL.STENCIL_BACK_PASS_DEPTH_FAIL: return rasterState(s).stencil[1].zfail; case GL.STENCIL_BACK_PASS_DEPTH_PASS: return rasterState(s).stencil[1].zpass; case GL.STENCIL_BACK_WRITEMASK: return rasterState(s).stencil[1].writemask;
+        case GL.GENERATE_MIPMAP_HINT: return s.mipmapHint || 0x1100;
+        case GL.SUBPIXEL_BITS: return 4;
+        case GL.MAX_CUBE_MAP_TEXTURE_SIZE: return limits.maxDimension;
+        case GL.MAX_VERTEX_TEXTURE_IMAGE_UNITS: return limits.maxTextureUnits;
+        case GL.MAX_VARYING_VECTORS: return s.version === 2 ? 15 : 8;
+        case GL.MAX_VERTEX_UNIFORM_VECTORS: return 256; case GL.MAX_FRAGMENT_UNIFORM_VECTORS: return 224;
+        case GL.TEXTURE_BINDING_CUBE_MAP: return ((s.texBindings || {})[GL.TEXTURE_CUBE_MAP] || [])[s.activeTexture] || null;
+        case GL.COMPRESSED_TEXTURE_FORMATS: return new Uint32Array(0);
         case GL.CURRENT_PROGRAM: return s.program;
         case GL.ARRAY_BUFFER_BINDING: return s.bindings[GL.ARRAY_BUFFER] || null; case GL.ELEMENT_ARRAY_BUFFER_BINDING: return s.bindings[GL.ELEMENT_ARRAY_BUFFER] || null;
         case GL.PACK_ALIGNMENT: return s.packAlignment; case GL.UNPACK_ALIGNMENT: return s.unpackAlignment;
@@ -543,11 +584,28 @@
           return pname === GL.IMPLEMENTATION_COLOR_READ_FORMAT ? GL.RGBA : GL.UNSIGNED_BYTE;
         }
         case GL.RED_BITS: case GL.GREEN_BITS: case GL.BLUE_BITS: return 8; case GL.ALPHA_BITS: return s.attrs.alpha ? 8 : 0;
-        case GL.DEPTH_BITS: return s.attrs.depth ? 24 : 0; case GL.STENCIL_BITS: case GL.SAMPLES: case GL.SAMPLE_BUFFERS: return 0;
+        case GL.DEPTH_BITS: return s.attrs.depth ? 24 : 0; case GL.STENCIL_BITS: return s.attrs.stencil ? 8 : 0; case GL.SAMPLES: case GL.SAMPLE_BUFFERS: return 0;
         case GL.FRAMEBUFFER_BINDING: return s.drawFramebuffer;
         case 0x8CAA: if (s.version === 2) return s.readFramebuffer; flag(s, GL.INVALID_ENUM); return null;
         case GL.RENDERBUFFER_BINDING: return s.renderbuffer;
-        default: flag(s, GL.INVALID_ENUM); return null;
+        default: {
+          if (s.version === 2) {
+            const v2 = { 0x8073: 256, 0x88FF: 256, 0x80E8: 1048576, 0x80E9: 1048576, 0x8A2F: 24, 0x8A30: 16384, 0x8A34: 256, 0x8A2E: 24, 0x8A2B: 12, 0x8A2D: 12, 0x8C8A: 64, 0x8C8B: 4, 0x8C80: 4,
+              0x9122: 64, 0x9125: 60, 0x8B4A: 1024, 0x8B49: 896, 0x8A31: 1024 * 4 + 16384 * 3, 0x8A33: 896 * 4 + 16384 * 3, 0x8904: -8, 0x8905: 7, 0x8D57: 4, 0x9111: 0, 0x84FD: 2, 0x8B4B: 60, 0x8B4D: 16 };
+            if (pname in v2) return v2[pname];
+            const tb = (t) => ((s.texBindings || {})[t] || [])[s.activeTexture] || null;
+            switch (pname) {
+              case 0x806A: return tb(0x806F); case 0x8C1D: return tb(0x8C1A);
+              case 0x8919: return (s.samplerBindings || [])[s.activeTexture] || null;
+              case 0x8F36: return s.bindings[0x8F36] || null; case 0x8F37: return s.bindings[0x8F37] || null;
+              case 0x8A28: return s.bindings[0x8A11] || null; case 0x8C8F: return s.bindings[0x8C8E] || null;
+              case 0x88ED: return s.bindings[0x88EB] || null; case 0x88EF: return s.bindings[0x88EC] || null;
+              case 0x8E25: return s.feedback || null;
+              case 0x8C89: return !!s.rasterizerDiscard;
+            }
+          }
+          flag(s, GL.INVALID_ENUM); return null;
+        }
       }
     }
     getShaderPrecisionFormat(shaderType, precisionType) {
@@ -679,12 +737,30 @@
     else call(s, 'texImageDom', target, level, internal, format, type, w, h, depth, data, flip, premult);
   }
 
+  // Fixed-function state that only JS reports (the native side mirrors what it renders with).
+  function rasterState(s) {
+    return s.raster || (s.raster = {
+      caps: { [GL.CULL_FACE]: false, [GL.DITHER]: true, [GL.POLYGON_OFFSET_FILL]: false, [GL.SAMPLE_ALPHA_TO_COVERAGE]: false, [GL.SAMPLE_COVERAGE]: false, [GL.STENCIL_TEST]: false },
+      cullMode: GL.BACK, lineWidth: 1, depthRange: [0, 1], polygonOffset: [0, 0], sampleCoverage: [1, false],
+      stencil: [{ func: GL.ALWAYS, ref: 0, mask: 0xFFFFFFFF, fail: GL.KEEP, zfail: GL.KEEP, zpass: GL.KEEP, writemask: 0xFFFFFFFF }, { func: GL.ALWAYS, ref: 0, mask: 0xFFFFFFFF, fail: GL.KEEP, zfail: GL.KEEP, zpass: GL.KEEP, writemask: 0xFFFFFFFF }],
+      clearStencil: 0,
+    });
+  }
+  function stencilFaces(s, face) { face >>>= 0; if (face === GL.FRONT) return [0]; if (face === GL.BACK) return [1]; if (face === GL.FRONT_AND_BACK) return [0, 1]; flag(s, GL.INVALID_ENUM); return null; }
+  function syncStencil(s) { const st = rasterState(s).stencil; call(s, 'stencilState', ...[0, 1].flatMap((i) => [st[i].func, st[i].ref, st[i].mask >>> 0, st[i].fail, st[i].zfail, st[i].zpass, st[i].writemask >>> 0])); }
+  const stencilFuncs = [GL.NEVER, GL.LESS, GL.EQUAL, GL.LEQUAL, GL.GREATER, GL.NOTEQUAL, GL.GEQUAL, GL.ALWAYS];
+  const stencilOps = [GL.ZERO, GL.KEEP, GL.REPLACE, GL.INCR, GL.DECR, GL.INVERT, GL.INCR_WRAP, GL.DECR_WRAP];
   function capability(s, cap, enabled) {
     if (cap === GL.SCISSOR_TEST) { if (!call(s, 'enableScissor', enabled).error) s.scissorEnabled = enabled; return; }
     if (cap === GL.BLEND) { if (!call(s, 'enableBlend', enabled).error) s.blendEnabled = enabled; return; }
     if (cap === 0x8C89 && s.version === 2) { if (!call(s, 'rasterizerDiscard', enabled).error) s.rasterizerDiscard = enabled; return; }
     if (cap === GL.DEPTH_TEST) { if (!call(s, 'enableDepth', enabled).error) s.depthEnabled = enabled; return; }
-    flag(s, [GL.BLEND, GL.CULL_FACE, GL.STENCIL_TEST, GL.DITHER, GL.POLYGON_OFFSET_FILL, GL.SAMPLE_ALPHA_TO_COVERAGE, GL.SAMPLE_COVERAGE].includes(cap) ? GL.INVALID_OPERATION : GL.INVALID_ENUM);
+    const st = rasterState(s);
+    if (cap === GL.CULL_FACE) { if (!call(s, 'enableCull', enabled).error) st.caps[cap] = enabled; return; }
+    if (cap === GL.POLYGON_OFFSET_FILL) { if (!call(s, 'enablePolygonOffset', enabled).error) st.caps[cap] = enabled; return; }
+    if (cap === GL.STENCIL_TEST) { if (!call(s, 'enableStencil', enabled).error) st.caps[cap] = enabled; return; }
+    if ([GL.DITHER, GL.SAMPLE_ALPHA_TO_COVERAGE, GL.SAMPLE_COVERAGE].includes(cap)) { st.caps[cap] = enabled; return; }
+    flag(s, GL.INVALID_ENUM);
   }
   for (let size = 1; size <= 4; size++) {
     hidden(WebGLRenderingContext.prototype, 'vertexAttrib' + size + 'f', function (location, ...values) {
@@ -696,7 +772,7 @@
   }
   // These operations are deliberately unavailable until their rendering
   // semantics exist. Libraries get an observable GL error, never fake IDs.
-  for (const name of ['compressedTexImage2D', 'compressedTexSubImage2D', 'cullFace', 'polygonOffset', 'sampleCoverage', 'stencilFunc', 'stencilFuncSeparate', 'stencilMask', 'stencilMaskSeparate', 'stencilOp', 'stencilOpSeparate', 'clearStencil', 'depthRange', 'lineWidth', 'detachShader']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
+  for (const name of ['compressedTexImage2D', 'compressedTexSubImage2D', 'detachShader']) hidden(WebGLRenderingContext.prototype, name, function () { flag(state(this), GL.INVALID_OPERATION); });
   for (const [name, value] of entries(GL)) {
     defineProperty(WebGLRenderingContext, name, { value, enumerable: true });
     defineProperty(WebGLRenderingContext.prototype, name, { value, enumerable: true });
@@ -861,7 +937,7 @@
     gl2('createSampler', (s) => { const r = call(s, 'createSampler'); return r.error ? null : wrap(s, 'Sampler', r.value, {}); });
     gl2('deleteSampler', (s, object) => { if (object === null) return; const o = owned(s, object, 'Sampler', false, true); if (o && !o.deleted && !call(s, 'deleteSampler', o.id).error) o.deleted = true; });
     gl2('isSampler', (s, object) => { const o = objects.get(object); return !!o && o.context === s && o.kind === 'Sampler' && !o.deleted; });
-    gl2('bindSampler', (s, unit, object) => { const o = owned(s, object, 'Sampler', true); if (o) call(s, 'bindSampler', unit >>> 0, o.id); });
+    gl2('bindSampler', (s, unit, object) => { const o = owned(s, object, 'Sampler', true); if (o && !call(s, 'bindSampler', unit >>> 0, o.id).error) (s.samplerBindings = s.samplerBindings || [])[unit >>> 0] = object; });
     gl2('samplerParameteri', (s, object, pname, value) => { const o = owned(s, object, 'Sampler'); if (o) call(s, 'samplerParameter', o.id, pname >>> 0, value | 0); });
     gl2('samplerParameterf', (s, object, pname, value) => { const o = owned(s, object, 'Sampler'); if (o) call(s, 'samplerParameter', o.id, pname >>> 0, Math.fround(+value)); });
     gl2('getSamplerParameter', (s, object, pname) => { const o = owned(s, object, 'Sampler'); if (!o) return null; const r = call(s, 'getSamplerParameter', o.id, pname >>> 0); return r.error ? null : r.value; });
@@ -882,14 +958,14 @@
   hidden(exports, 'makeWebGLContext', function (canvas, surface, options, version = 1) {
     if (options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('WebGL context attributes must be a dictionary');
     const alpha = options.alpha, depth = options.depth, premultipliedAlpha = options.premultipliedAlpha, powerPreference = options.powerPreference;
-    const attrs = { alpha: alpha === undefined ? true : !!alpha, depth: depth === undefined ? true : !!depth, stencil: false, antialias: false, premultipliedAlpha: premultipliedAlpha === undefined ? true : !!premultipliedAlpha, preserveDrawingBuffer: !!options.preserveDrawingBuffer, powerPreference: powerPreference === undefined ? 'default' : String(powerPreference), failIfMajorPerformanceCaveat: !!options.failIfMajorPerformanceCaveat, desynchronized: false };
+    const attrs = { alpha: alpha === undefined ? true : !!alpha, depth: depth === undefined ? true : !!depth, stencil: !!options.stencil, antialias: false, premultipliedAlpha: premultipliedAlpha === undefined ? true : !!premultipliedAlpha, preserveDrawingBuffer: !!options.preserveDrawingBuffer, powerPreference: powerPreference === undefined ? 'default' : String(powerPreference), failIfMajorPerformanceCaveat: !!options.failIfMajorPerformanceCaveat, desynchronized: false };
     if (!['default', 'high-performance', 'low-power'].includes(attrs.powerPreference)) throw new TypeError('Invalid WebGL powerPreference');
     // Dictionary getters may have recursively selected another context.
     if (surface.ctx) return null;
     const w = surface.width, h = surface.height;
     if (Math.max(w, 1) > limits.maxDimension || Math.max(h, 1) > limits.maxDimension || Math.max(w, 1) * Math.max(h, 1) > limits.maxPixels) return null;
     if (attrs.failIfMajorPerformanceCaveat) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'The software renderer is a major performance caveat' })); return null; }
-    const result = N.webglNew(surface.id, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth);
+    const result = N.webglNew(surface.id, w, h, attrs.alpha, attrs.premultipliedAlpha, version, attrs.depth, attrs.stencil);
     if (result.error) { canvas.dispatchEvent(new WebGLContextEvent('webglcontextcreationerror', { cancelable: true, statusMessage: 'Software drawing buffer creation failed' })); return null; }
     const ctx = Object.create(version === 2 ? WebGL2RenderingContext.prototype : WebGLRenderingContext.prototype);
     const s = { canvas, surface, attrs, version, drawFramebuffer: null, readFramebuffer: null, renderbuffer: null, currentVAO: null, defaultVAO: null, lost: false, errors: [], logicalWidth: w, logicalHeight: h, viewport: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissor: [0, 0, Math.max(w, 1), Math.max(h, 1)], scissorEnabled: false, depthEnabled: false, blendEnabled: false, blendFactors: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO], blendEquations: [GL.FUNC_ADD, GL.FUNC_ADD], blendColor: [0, 0, 0, 0], clearColor: [0, 0, 0, 0], clearDepth: 1, depthMask: true, depthFunc: GL.LESS, frontFace: GL.CCW, colorMask: [true, true, true, true], program: null, bindings: {}, activeTexture: 0, textures: Array.from({ length: limits.maxTextureUnits }, () => null), packAlignment: 4, unpackAlignment: 4, flipY: false, unpackPremultiplied: false, unpackColorspace: GL.BROWSER_DEFAULT_WEBGL, attribs: Array.from({ length: limits.maxVertexAttribs }, () => ({ enabled: false, buffer: null, size: 4, type: GL.FLOAT, normalized: false, stride: 0, offset: 0, divisor: 0, current: [0, 0, 0, 1] })) };

@@ -131,6 +131,13 @@ pub struct Context {
     height: u32,
     rgba: Vec<u8>,
     depth: Vec<f32>,
+    /// Default framebuffer stencil (empty without a stencil channel).
+    stencil: Vec<u8>,
+    stencil_channel: bool,
+    stencil_test: bool,
+    /// Per face (front, back): func, ref, value mask, fail, zfail, zpass, write mask.
+    stencil_ops: [[u32; 7]; 2],
+    clear_stencil: i32,
     viewport: [i64; 4],
     scissor: [i64; 4],
     scissor_enabled: bool,
@@ -146,6 +153,11 @@ pub struct Context {
     depth_test: bool,
     depth_func: u32,
     front_face: u32,
+    cull: bool,
+    cull_mode: u32,
+    polygon_offset: bool,
+    polygon_offset_values: (f32, f32),
+    depth_range: (f32, f32),
     context_version: u32,
     /// Transform feedback objects; 0 is the default one.
     feedbacks: BTreeMap<u32, Feedback>,
@@ -223,6 +235,11 @@ impl Context {
             height,
             rgba: filled(n * 4, 0)?,
             depth: filled(n, 1.)?,
+            stencil: Vec::new(),
+            stencil_channel: false,
+            stencil_test: false,
+            stencil_ops: [[gl::ALWAYS, 0, u32::MAX, gl::KEEP, gl::KEEP, gl::KEEP, u32::MAX]; 2],
+            clear_stencil: 0,
             viewport: [0, 0, width as i64, height as i64],
             scissor: [0, 0, width as i64, height as i64],
             scissor_enabled: false,
@@ -238,6 +255,11 @@ impl Context {
             depth_test: false,
             depth_func: gl::LESS,
             front_face: gl::CCW,
+            cull: false,
+            cull_mode: gl::BACK,
+            polygon_offset: false,
+            polygon_offset_values: (0.0, 0.0),
+            depth_range: (0.0, 1.0),
             context_version: 1,
             feedbacks: BTreeMap::from([(0, Feedback::default())]),
             current_feedback: 0,
@@ -316,6 +338,7 @@ impl Context {
             }
         }
         self.depth = depth;
+        self.stencil = if self.stencil_channel { filled(n, 0u8)? } else { Vec::new() };
         self.width = width;
         self.height = height;
         Ok(())
@@ -360,6 +383,82 @@ impl Context {
     pub fn depth_mask(&mut self, on: bool) {
         self.depth_mask = on;
     }
+    pub fn set_stencil_channel(&mut self, on: bool) {
+        self.stencil_channel = on;
+        let n = self.width as usize * self.height as usize;
+        self.stencil = if on { vec![0; n] } else { Vec::new() };
+    }
+    pub fn enable_stencil(&mut self, on: bool) {
+        self.stencil_test = on;
+    }
+    pub fn stencil_state(&mut self, faces: [[u32; 7]; 2]) {
+        self.stencil_ops = faces;
+    }
+    pub fn clear_stencil_value(&mut self, v: i32) {
+        self.clear_stencil = v;
+    }
+    /// Stencil test and update for one fragment; returns whether it passed the stencil test.
+    /// `depth` is None before the depth test (stencil fail), Some(pass) after it.
+    pub(crate) fn stencil_apply(&mut self, at: usize, front: bool, depth: Option<bool>) -> bool {
+        if !self.stencil_test || self.stencil.is_empty() || at >= self.stencil.len() {
+            return true;
+        }
+        let f = self.stencil_ops[if front { 0 } else { 1 }];
+        let (func, r, mask, writemask) = (f[0], (f[1] as i32).clamp(0, 255) as u32, f[2], f[6]);
+        let cur = self.stencil[at] as u32;
+        let (a, b) = (r & mask, cur & mask);
+        let pass = match func {
+            gl::NEVER => false,
+            gl::LESS => a < b,
+            gl::LEQUAL => a <= b,
+            gl::GREATER => a > b,
+            gl::GEQUAL => a >= b,
+            gl::EQUAL => a == b,
+            gl::NOTEQUAL => a != b,
+            _ => true,
+        };
+        let op = match (pass, depth) {
+            (false, _) => f[3],
+            (true, Some(false)) => f[4],
+            (true, Some(true)) => f[5],
+            (true, None) => return true,
+        };
+        let new = match op {
+            gl::ZERO => 0,
+            gl::REPLACE => r,
+            gl::INCR => (cur + 1).min(255),
+            gl::DECR => cur.saturating_sub(1),
+            gl::INVERT => !cur & 255,
+            gl::INCR_WRAP => (cur + 1) & 255,
+            gl::DECR_WRAP => cur.wrapping_sub(1) & 255,
+            _ => cur,
+        };
+        self.stencil[at] = ((cur & !writemask) | (new & writemask)) as u8;
+        pass
+    }
+    pub fn enable_cull_face(&mut self, on: bool) {
+        self.cull = on;
+    }
+    pub fn cull_face(&mut self, mode: u32) -> Result<()> {
+        if !matches!(mode, gl::FRONT | gl::BACK | gl::FRONT_AND_BACK) {
+            return Err(Error::InvalidEnum);
+        }
+        self.cull_mode = mode;
+        Ok(())
+    }
+    pub fn enable_polygon_offset(&mut self, on: bool) {
+        self.polygon_offset = on;
+    }
+    pub fn polygon_offset_values(&mut self, factor: f32, units: f32) {
+        self.polygon_offset_values = (factor, units);
+    }
+    pub fn depth_range(&mut self, near: f32, far: f32) -> Result<()> {
+        if near > far && self.max_glsl_version < 300 {
+            return Err(Error::InvalidOperation);
+        }
+        self.depth_range = (near.clamp(0.0, 1.0), far.clamp(0.0, 1.0));
+        Ok(())
+    }
     pub fn enable_depth_test(&mut self, on: bool) {
         self.depth_test = on;
     }
@@ -400,6 +499,11 @@ impl Context {
                 }
                 if mask & gl::DEPTH_BUFFER_BIT != 0 && self.depth_mask {
                     self.depth[i] = depth;
+                }
+                if mask & gl::STENCIL_BUFFER_BIT != 0 && i < self.stencil.len() {
+                    let w = self.stencil_ops[0][6] & 255;
+                    let v = (self.clear_stencil as u32) & 255;
+                    self.stencil[i] = ((self.stencil[i] as u32 & !w) | (v & w)) as u8;
                 }
             }
         }

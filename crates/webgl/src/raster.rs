@@ -260,6 +260,9 @@ impl Context {
                     // Preserve the projected polygon's original orientation.
                     // The swap below only canonicalizes coverage edge tests.
                     let front_facing = (area > 0.) == (self.front_face == gl::CCW);
+                    if self.cull && (self.cull_mode == gl::FRONT_AND_BACK || (self.cull_mode == gl::FRONT) == front_facing) {
+                        continue;
+                    }
                     if area < 0. {
                         v.swap(1, 2);
                         area = -area;
@@ -346,6 +349,17 @@ impl Context {
     fn rasterize(&mut self, t: &Triangle, e: &Executable, fmem: &mut [u32]) {
         let derivs = std::cell::RefCell::new(Derivs::default());
         let v = &t.vertices;
+        // Polygon offset: factor × max depth slope + units × the smallest resolvable step.
+        let offset = if self.polygon_offset {
+            let (factor, units) = self.polygon_offset_values;
+            let z = |i: usize| v[i].position[2] * 0.5;
+            let (x1, y1, x2, y2) = (v[1].position[0] - v[0].position[0], v[1].position[1] - v[0].position[1], v[2].position[0] - v[0].position[0], v[2].position[1] - v[0].position[1]);
+            let det = x1 * y2 - x2 * y1;
+            let (dzdx, dzdy) = if det != 0.0 { (((z(1) - z(0)) * y2 - (z(2) - z(0)) * y1) / det, ((z(2) - z(0)) * x1 - (z(1) - z(0)) * x2) / det) } else { (0.0, 0.0) };
+            factor as f64 * dzdx.abs().max(dzdy.abs()) + units as f64 / 65536.0
+        } else {
+            0.0
+        };
         let inc = [
             inclusive(&v[1], &v[2]),
             inclusive(&v[2], &v[0]),
@@ -367,31 +381,17 @@ impl Context {
                     continue;
                 }
                 let bary = edges.map(|a| a / t.area);
-                let depth = (bary
-                    .iter()
-                    .zip(v)
-                    .map(|(b, v)| b * v.position[2])
-                    .sum::<f64>()
-                    * 0.5
-                    + 0.5)
-                    .clamp(0., 1.) as f32;
+                let ndc = bary.iter().zip(v).map(|(b, v)| b * v.position[2]).sum::<f64>() * 0.5 + 0.5;
+                let (near, far) = (self.depth_range.0 as f64, self.depth_range.1 as f64);
+                let depth = ((near + (far - near) * ndc) + offset).clamp(0., 1.) as f32;
                 let at = self.pixel_index(x, y);
                 let mut stored_depth = self.stored_depth(depth);
-                if self.depth_test && e.frag_depth.is_none() {
-                    let old = self.depth[at];
-                    let pass = match self.depth_func {
-                        gl::NEVER => false,
-                        gl::LESS => stored_depth < old,
-                        gl::EQUAL => stored_depth == old,
-                        gl::LEQUAL => stored_depth <= old,
-                        gl::GREATER => stored_depth > old,
-                        gl::NOTEQUAL => stored_depth != old,
-                        gl::GEQUAL => stored_depth >= old,
-                        _ => true,
-                    };
-                    if !pass {
-                        continue;
-                    }
+                if !self.stencil_apply(at, t.front_facing, None) {
+                    continue;
+                }
+                if self.depth_test && e.frag_depth.is_none() && !self.depth_passes(stored_depth, at) {
+                    self.stencil_apply(at, t.front_facing, Some(false));
+                    continue;
                 }
                 let iw = bary
                     .iter()
@@ -436,6 +436,7 @@ impl Context {
                     // Shader-written depth: late depth test (GLES 3.0 §4.1.5).
                     stored_depth = self.stored_depth(f32::from_bits(fmem[a as usize]).clamp(0.0, 1.0));
                     if self.depth_test && !self.depth_passes(stored_depth, at) {
+                        self.stencil_apply(at, t.front_facing, Some(false));
                         continue;
                     }
                 }
@@ -455,6 +456,7 @@ impl Context {
                     }
                 }
                 self.samples_passed += 1;
+                self.stencil_apply(at, t.front_facing, Some(true));
                 if self.depth_test && self.depth_mask {
                     self.depth[at] = stored_depth;
                 }
@@ -546,7 +548,7 @@ impl Context {
         Some([
             self.viewport[0] as f64 + (p[0] * iw + 1.0) * 0.5 * self.viewport[2] as f64,
             self.viewport[1] as f64 + (p[1] * iw + 1.0) * 0.5 * self.viewport[3] as f64,
-            (p[2] * iw * 0.5 + 0.5).clamp(0.0, 1.0),
+            (self.depth_range.0 as f64 + (self.depth_range.1 - self.depth_range.0) as f64 * (p[2] * iw * 0.5 + 0.5)).clamp(0.0, 1.0),
             iw,
         ])
     }
@@ -559,21 +561,12 @@ impl Context {
         }
         let at = self.pixel_index(x, y);
         let mut stored_depth = self.stored_depth(depth);
-        if self.depth_test && e.frag_depth.is_none() {
-            let old = self.depth[at];
-            let pass = match self.depth_func {
-                gl::NEVER => false,
-                gl::LESS => stored_depth < old,
-                gl::EQUAL => stored_depth == old,
-                gl::LEQUAL => stored_depth <= old,
-                gl::GREATER => stored_depth > old,
-                gl::NOTEQUAL => stored_depth != old,
-                gl::GEQUAL => stored_depth >= old,
-                _ => true,
-            };
-            if !pass {
-                return;
-            }
+        if !self.stencil_apply(at, true, None) {
+            return;
+        }
+        if self.depth_test && e.frag_depth.is_none() && !self.depth_passes(stored_depth, at) {
+            self.stencil_apply(at, true, Some(false));
+            return;
         }
         let mut offset = 0;
         for var in &e.varyings {
@@ -618,6 +611,7 @@ impl Context {
             }
         }
         self.samples_passed += 1;
+        self.stencil_apply(at, true, Some(true));
         if self.depth_test && self.depth_mask {
             self.depth[at] = stored_depth;
         }

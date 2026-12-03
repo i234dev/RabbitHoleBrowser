@@ -162,6 +162,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let premultiplied = realm.to_boolean(&arg(args, 4));
     let version = number(realm, args, 5)? as u32;
     let depth = realm.to_boolean(&arg(args, 6));
+    let stencil = realm.to_boolean(&arg(args, 7));
     let result = match version {
         1 => Context::new(w, h),
         2 => Context::new_webgl2(w, h),
@@ -171,6 +172,7 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     .and_then(|mut ctx| {
         ctx.set_alpha_channel(alpha);
         ctx.set_depth_channel(depth);
+        ctx.set_stencil_channel(stencil);
         canvas2d::store(|store| {
             if !store.surfaces.contains_key(&id) || store.webgl.contexts.contains_key(&id) {
                 return Err(INVALID_OPERATION);
@@ -345,6 +347,14 @@ enum Command {
     CopyTexImage(u32, i32, u32, i32, i32, i32, i32, i32),
     CopyTexSubImage(u32, i32, i32, i32, i32, i32, i32, i32, i32),
     GenerateMipmap(u32),
+    EnableCull(bool),
+    CullFace(u32),
+    EnablePolygonOffset(bool),
+    PolygonOffset(f64, f64),
+    DepthRange(f64, f64),
+    EnableStencil(bool),
+    StencilState([u32; 14]),
+    ClearStencil(i32),
     FeedbackVaryings(u32, String, u32),
     FeedbackVarying(u32, u32),
     FeedbackVaryingCount(u32),
@@ -529,6 +539,14 @@ impl Command {
             "texParameter" => Self::TexParameter(u!(2), u!(3), n!(4) as i32),
             "texParameterF" => Self::TexParameterF(u!(2), u!(3), n!(4)),
             "generateMipmap" => Self::GenerateMipmap(u!(2)),
+            "enableCull" => Self::EnableCull(b!(2)),
+            "cullFace" => Self::CullFace(u!(2)),
+            "enablePolygonOffset" => Self::EnablePolygonOffset(b!(2)),
+            "polygonOffset" => Self::PolygonOffset(n!(2), n!(3)),
+            "depthRange" => Self::DepthRange(n!(2), n!(3)),
+            "enableStencil" => Self::EnableStencil(b!(2)),
+            "stencilState" => Self::StencilState([u!(2), n!(3) as i32 as u32, u!(4), u!(5), u!(6), u!(7), u!(8), u!(9), n!(10) as i32 as u32, u!(11), u!(12), u!(13), u!(14), u!(15)]),
+            "clearStencil" => Self::ClearStencil(n!(2) as i32),
             "feedbackVaryings" => Self::FeedbackVaryings(u!(2), arg_str(realm, args, 3)?, u!(4)),
             "feedbackVarying" => Self::FeedbackVarying(u!(2), u!(3)),
             "feedbackVaryingCount" => Self::FeedbackVaryingCount(u!(2)),
@@ -1014,6 +1032,38 @@ impl Command {
                 Self::FeedbackPrimitives => Reply::Number(ctx.feedback_primitives() as f64),
                 Self::RasterizerDiscard(on) => {
                     ctx.enable_rasterizer_discard(on);
+                    Reply::Void
+                }
+                Self::EnableCull(on) => {
+                    ctx.enable_cull_face(on);
+                    Reply::Void
+                }
+                Self::CullFace(mode) => {
+                    ctx.cull_face(mode)?;
+                    Reply::Void
+                }
+                Self::EnablePolygonOffset(on) => {
+                    ctx.enable_polygon_offset(on);
+                    Reply::Void
+                }
+                Self::PolygonOffset(f, u) => {
+                    ctx.polygon_offset_values(f as f32, u as f32);
+                    Reply::Void
+                }
+                Self::DepthRange(n, f) => {
+                    ctx.depth_range(n as f32, f as f32)?;
+                    Reply::Void
+                }
+                Self::EnableStencil(on) => {
+                    ctx.enable_stencil(on);
+                    Reply::Void
+                }
+                Self::StencilState(v) => {
+                    ctx.stencil_state([[v[0], v[1], v[2], v[3], v[4], v[5], v[6]], [v[7], v[8], v[9], v[10], v[11], v[12], v[13]]]);
+                    Reply::Void
+                }
+                Self::ClearStencil(v) => {
+                    ctx.clear_stencil_value(v);
                     Reply::Void
                 }
                 Self::GenerateMipmap(target) => {
