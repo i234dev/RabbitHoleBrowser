@@ -929,6 +929,8 @@
       if (packBuffer || typeof dst === 'number') {
         if (!packBuffer || typeof dst !== 'number') { flag(s, GL.INVALID_OPERATION); return; }
         if (dst < 0) { flag(s, GL.INVALID_VALUE); return; }
+        const [formats, types] = readEnums[1];
+        if (!formats.includes(format >>> 0) || !types.includes(type >>> 0)) { flag(s, GL.INVALID_ENUM); return; }
         if ((format >>> 0) !== GL.RGBA || (type >>> 0) !== GL.UNSIGNED_BYTE) { flag(s, GL.INVALID_OPERATION); return; }
         const layout = packLayout(s, width | 0, height | 0); if (!layout) return;
         const b = objects.get(packBuffer), off = Math.floor(dst);

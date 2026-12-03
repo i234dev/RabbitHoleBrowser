@@ -513,6 +513,13 @@ impl Context {
         if depth && read != 0 && draw != 0 && depth_attach(self, read) == depth_attach(self, draw) {
             return Err(Error::InvalidOperation);
         }
+        // The same stencil image cannot be both source and destination.
+        if mask & gl::STENCIL_BUFFER_BIT != 0 && read != 0 && draw != 0 {
+            let (rs, ds) = (self.framebuffers[&read].stencil, self.framebuffers[&draw].stencil);
+            if !rs.is_none() && rs == ds {
+                return Err(Error::InvalidOperation);
+            }
+        }
         if (!color && !depth) || spans.contains(&0) {
             return Ok(());
         }
@@ -1015,7 +1022,8 @@ impl Context {
             }
         }
         if sizes.windows(2).any(|p| p[0] != p[1]) {
-            return if self.webgl2() { gl::FRAMEBUFFER_UNSUPPORTED } else { gl::FRAMEBUFFER_INCOMPLETE_DIMENSIONS };
+            // WebGL 2 keeps WebGL 1's rule: all attachments have the same size.
+            return gl::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
         }
         // Separate depth and stencil images are unsupported (WebGL requires one depth-stencil image).
         if !fb.depth.is_none() && !fb.stencil.is_none() && fb.depth != fb.stencil {
@@ -1252,7 +1260,9 @@ impl Context {
         self.depth_test &= !depth_a.is_none();
         self.depth_mask &= !depth_a.is_none();
         self.depth_bits = depth_bits;
-        if primary.is_none() && self.wide_colors[0].is_none() {
+        // Without any color image nothing is written (draw buffer 0 may be NONE while
+        // later ones still take outputs).
+        if primary.is_none() && self.extra_colors.iter().all(|e| e.is_none()) && self.wide_colors.iter().all(|w| w.is_none()) {
             self.color_mask = [false; 4];
         }
         self.drawing_to_texture = true;
