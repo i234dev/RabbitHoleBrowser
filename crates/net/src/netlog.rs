@@ -52,7 +52,7 @@ impl NetLogEntry {
         }
         match self.dest {
             Destination::Document | Destination::Frame | Destination::IFrame => "document",
-            Destination::Script => "script",
+            Destination::Script | Destination::AudioWorklet | Destination::PaintWorklet => "script",
             Destination::Worker => "worker",
             Destination::SharedWorker => "sharedworker",
             Destination::Style => "stylesheet",

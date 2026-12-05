@@ -526,6 +526,8 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
 pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     const MAX_MODULES: usize = 64;
     let href = host::arg_str(realm, args, 0)?;
+    // Worklet module requests: CORS, with credentials for the same origin.
+    let destination = if host::arg_str(realm, args, 1)? == "audio" { rabbithole_net::Destination::AudioWorklet } else { rabbithole_net::Destination::PaintWorklet };
     let Some(top) = Url::parse_absolute(&href) else { return Ok(Value::Null) };
     let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
     let mut queue = vec![top];
@@ -547,7 +549,7 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
         let resp = if local {
             crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
         } else {
-            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript);
+            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript).with_dest(destination).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
             if let Some((check, g)) = crate::csp::redirect_check(crate::csp::RedirectKind::Url("script-src-elem")) {
                 request.redirect_check = Some(check);
                 guard = Some(g);

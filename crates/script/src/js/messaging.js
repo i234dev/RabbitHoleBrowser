@@ -270,8 +270,10 @@
     addModule(url) {
       let href;
       try { href = new URL(String(url), document.baseURI).href; } catch (e) { return Promise.reject(domError(`The URL '${url}' is invalid.`, 'SyntaxError')); }
-      const src = N.workletLoad(href);
-      return src === null ? Promise.reject(domError('Unable to load a worklet\'s module.', 'AbortError')) : Promise.resolve();
+      const src = N.workletLoad(href, 'paint');
+      // Settled in a later task, as after an asynchronous fetch (the
+      // requests' Resource Timing entries are delivered by then).
+      return new Promise((resolve, reject) => setTimeout(() => (src === null ? reject(domError('Unable to load a worklet\'s module.', 'AbortError')) : resolve()), 0));
     }
   }
   tag(Worklet, 'Worklet');
