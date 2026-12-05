@@ -147,6 +147,10 @@ pub(crate) struct RuleIndex {
     /// Rightmost compound keyed only by an attribute selector.
     by_attr: FxMap<String, Vec<usize>>,
     universal: Vec<usize>,
+    /// Otherwise universal rules whose subject needs a top-layer state
+    /// (`:fullscreen`, `:popover-open`, `:modal`): only candidates while the
+    /// document's top layer is not empty.
+    top_layer: Vec<usize>,
     /// Rules whose subject is `:host...` (applied to the shadow host).
     host: Vec<usize>,
     /// `::slotted(...)` rules (applied to elements assigned to slots).
@@ -259,6 +263,8 @@ impl RuleIndex {
                             SubjectKey::Attr(attr) => self.by_attr.entry(attr).or_default().push(idx),
                         }
                     }
+                } else if last.pseudos.iter().any(|p| matches!(p, Pseudo::Fullscreen | Pseudo::PopoverOpen | Pseudo::Modal)) {
+                    self.top_layer.push(idx);
                 } else { self.universal.push(idx); }
             }
         }
@@ -272,6 +278,7 @@ impl RuleIndex {
             None => return,
         };
         out.extend_from_slice(&self.universal);
+        if !doc.top_layer.is_empty() { out.extend_from_slice(&self.top_layer); }
         // The selector matcher compares SVG/XML local names without ASCII
         // case; parent-derived tag covers must use the same lookup semantics.
         let folded;
