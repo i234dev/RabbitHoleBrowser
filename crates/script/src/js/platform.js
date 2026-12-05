@@ -407,6 +407,7 @@
       const target = el && el.isConnected && fsDoc(el) === doc ? el : doc;
       target.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
     }
+    fsWatchEscape();
     if (fsKnown.size) fsSchedule();
   }
   function fsTrack(doc) { fsKnown.set(doc, fsList(doc)); fsSchedule(); }
@@ -528,8 +529,9 @@
   }, true);
   // With a keyboard lock, a tap of Escape goes to the page; holding it
   // (repeated keydowns) still exits.
-  let fsLock = 'none';
-  g.addEventListener('keydown', (e) => {
+  // (Listened for only while this window has a fullscreen element.)
+  let fsLock = 'none', fsEscapeOn = false;
+  function fsEscape(e) {
     if (!e.isTrusted || e.key !== 'Escape') return;
     if ((fsLock === 'browser' || fsLock === 'system') && !e.repeat) return;
     const doc = g.document;
@@ -537,7 +539,11 @@
     for (const el of fsList(doc)) { N.fullscreenState(el, false); fsPending.push(['fullscreenchange', el, doc]); }
     fsKnown.set(doc, fsList(doc));
     fsSchedule();
-  }, true);
+  }
+  function fsWatchEscape() {
+    const on = fsTop(g.document) !== null;
+    if (on !== fsEscapeOn) { fsEscapeOn = on; (on ? g.addEventListener : g.removeEventListener).call(g, 'keydown', fsEscape, true); }
+  }
   method(g.Document, 'webkitExitFullscreen', function () { return this.exitFullscreen(); }, true);
   method(g.Element, 'webkitRequestFullscreen', function () { return this.requestFullscreen(); }, true);
   N.installHandlers(g.Element.prototype, ['fullscreenchange', 'fullscreenerror'].filter((n) => !Object.prototype.hasOwnProperty.call(g.Element.prototype, 'on' + n)));
