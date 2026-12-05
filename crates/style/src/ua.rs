@@ -184,9 +184,9 @@ html|dialog:popover-open { display: block; }
 ::backdrop { position: fixed; inset: 0; }
 :popover-open::backdrop { pointer-events: none !important; background: transparent; }
 dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
-:not(:root):fullscreen { object-fit: contain; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; }
+:fullscreen:not(:root) { object-fit: contain; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; }
 iframe:fullscreen { border: none !important; padding: 0 !important; }
-:not(:root):fullscreen::backdrop { background: black; }
+:fullscreen:not(:root)::backdrop { background: black; }
 details > summary::marker { content: "\25B8 "; }
 details[open] > summary::marker { content: "\25BE "; }
 ::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; }
