@@ -108,6 +108,7 @@ pub fn resource_type(ev: &rabbithole_engine::net::NetEvent) -> &'static str {
         D::Style => "stylesheet",
         D::Script => "script",
         D::Worker => "worker",
+        D::AudioWorklet | D::PaintWorklet => "worklet",
         D::SharedWorker => "sharedworker",
         D::Font => "font",
         D::Image => "image",
