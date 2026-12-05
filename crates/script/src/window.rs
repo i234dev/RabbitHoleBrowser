@@ -905,7 +905,10 @@ fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
 
 // ----------------------------------------------------------------- timers
 
-fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsResult<(Value, f64, Vec<Value>)> {
+/// The callback, delay and arguments of setTimeout/setInterval; `None`
+/// when Content Security Policy refuses to compile string code (the timer
+/// is not created and the call returns 0).
+fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsResult<Option<(Value, f64, Vec<Value>)>> {
     let cb = arg(args, 0);
     let cb = if realm.is_callable(&cb) {
         cb
@@ -915,6 +918,9 @@ fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsRes
         let worker = state().borrow().worker_info.is_some();
         let sink = format!("{} {method}", if worker { "WorkerGlobalScope" } else { "Window" });
         let code = crate::csp::trusted_string(realm, "TrustedScript", cb, &sink)?;
+        if crate::csp::ensure_can_compile_strings(realm, "timer", &code).is_err() {
+            return Ok(None);
+        }
         let src = format!("(function() {{\n{}\n}})", code);
         realm.eval(&src, "timer")?
     };
@@ -924,7 +930,7 @@ fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsRes
     };
     let delay = if delay.is_nan() || delay < 0.0 { 0.0 } else { delay };
     let extra: Vec<Value> = args.iter().skip(2).cloned().collect();
-    Ok((cb, delay, extra))
+    Ok(Some((cb, delay, extra)))
 }
 
 pub(crate) fn add_timer(realm: &mut Realm, cb: Value, delay: f64, args: Vec<Value>, repeat: bool) -> u32 {
@@ -948,12 +954,12 @@ pub(crate) fn queue_task(realm: &mut Realm, name: &str, f: rabbithole_js::Native
 }
 
 fn set_timeout(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (cb, delay, extra) = timer_callback_args(realm, args, "setTimeout")?;
+    let Some((cb, delay, extra)) = timer_callback_args(realm, args, "setTimeout")? else { return Ok(Value::Number(0.0)) };
     Ok(Value::Number(add_timer(realm, cb, delay, extra, false) as f64))
 }
 
 fn set_interval(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (cb, delay, extra) = timer_callback_args(realm, args, "setInterval")?;
+    let Some((cb, delay, extra)) = timer_callback_args(realm, args, "setInterval")? else { return Ok(Value::Number(0.0)) };
     Ok(Value::Number(add_timer(realm, cb, delay, extra, true) as f64))
 }
 

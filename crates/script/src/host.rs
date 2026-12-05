@@ -244,7 +244,7 @@ pub struct HostState {
     pub worker_graph_csp: Option<(Vec<rabbithole_net::csp::Policy>, Vec<(rabbithole_net::csp::Violation, rabbithole_net::Url)>)>,
     /// Whether Trusted Types are required, for a state of document 0's
     /// `<head>` (see [`crate::csp::trusted_types_required`]).
-    pub trusted_types_cache: std::cell::Cell<Option<(crate::csp::HeadKey, bool)>>,
+    pub trusted_types_cache: std::cell::Cell<Option<(crate::csp::HeadKey, crate::csp::CspFlags)>>,
     /// A worker realm's referrer policy (its script response's
     /// Referrer-Policy, or its creator's for data: and blob: workers).
     pub worker_referrer_policy: Option<rabbithole_net::ReferrerPolicy>,

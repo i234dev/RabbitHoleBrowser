@@ -121,6 +121,7 @@ impl NormalizedMap {
 pub(crate) fn install(realm: &mut Realm) {
     realm.set_module_loader(Box::new(load_module));
     realm.set_import_meta_hook(Box::new(decorate_import_meta));
+    realm.set_compile_strings_hook(crate::csp::ensure_can_compile_strings);
 }
 
 // ------------------------------------------------------------- import maps
@@ -535,6 +536,16 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
         top_source.get_or_insert(text);
     }
     Ok(top_source.map_or(Value::Null, |s| Value::str(&s)))
+}
+
+/// `N.workletFunction(params, source, url)`: a worklet module's code (already
+/// allowed as a script-src request) as a function of `params`, compiled
+/// without the string-compilation check of `new Function`.
+pub(crate) fn worklet_function_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let params = host::arg_str(realm, args, 0)?;
+    let source = host::arg_str(realm, args, 1)?;
+    let url = host::arg_str(realm, args, 2)?;
+    realm.eval(&format!("(function({params}) {{\n{source}\n}})"), &url)
 }
 
 /// A module script request with the document's referrer policy.

@@ -5003,6 +5003,24 @@ fn url_pattern_compares_and_generates() {
     assert_eq!(out, "'1|1|1|0|-1|/a%20b/%F0%9F%8D%85|xn--fi8h.example.com|/ |6'");
 }
 
+/// Content Security Policy without 'unsafe-eval' refuses eval, the
+/// Function constructors and string timers, with violation events;
+/// 'unsafe-eval' (or no script-src) allows them.
+#[test]
+fn csp_unsafe_eval_governs_string_compilation() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push(e.blockedURI + ' ' + e.effectiveDirective));
+        const t = (f) => { try { f(); return 'ran'; } catch (e) { return e.name; } };
+        const r = [t(() => eval('1')), t(() => (0, eval)('1')), t(() => new Function('return 1')), t(() => Function.prototype.constructor.call(null, '')), setTimeout('1')];
+        window.result = r.join(',') + '|' + log.join(',');
+    "#);
+    assert_eq!(out, "'EvalError,EvalError,EvalError,EvalError,0|eval script-src,eval script-src,eval script-src,eval script-src,eval script-src'");
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline' 'unsafe-eval'; img-src 'none'\"></head>";
+    assert_eq!(result_of(html, "window.result = eval('1 + 1') + new Function('return 3')();"), "'5'");
+}
+
 /// Content Security Policy from <meta>: script-src blocks a cross-origin
 /// script element and connect-src a fetch, each with a
 /// securitypolicyviolation event; same-origin requests are not reported.

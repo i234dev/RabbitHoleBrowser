@@ -388,6 +388,7 @@ fn eval(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         V::String(s) => s.to_source_string(),
         other => return Ok(other.to_value()),
     };
+    realm.ensure_can_compile_strings("eval", &src)?;
     // Indirect eval: global scope, but its lexical declarations stay in
     // an environment of their own and its vars are deletable globals.
     let program = match crate::parser::parse_program_in(&src, false, &Default::default()) {

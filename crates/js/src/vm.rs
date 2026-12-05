@@ -5211,6 +5211,7 @@ impl Realm {
             V::String(s) => s.to_source_string(),
             other => return Ok(other.to_value()),
         };
+        self.ensure_can_compile_strings("eval", &src)?;
         let Some(site) = site else {
             let src = if strict { format!("\"use strict\";{}", src) } else { src };
             let code = self.compile_escaped(&src, "eval", false, true)?;

@@ -878,7 +878,7 @@
         };
         class AudioWorkletProcessor { constructor() { this.port = new g.MessageChannel().port1; } }
         try {
-          new Function('registerProcessor', 'AudioWorkletProcessor', 'sampleRate', 'currentTime', 'currentFrame', src)(registerProcessor, AudioWorkletProcessor, ctx.sampleRate, 0, 0);
+          N.workletFunction('registerProcessor, AudioWorkletProcessor, sampleRate, currentTime, currentFrame', src, href)(registerProcessor, AudioWorkletProcessor, ctx.sampleRate, 0, 0);
         } catch (e) {
           // Module syntax or worklet-only globals: register the names only.
           for (const m of src.matchAll(/registerProcessor\s*\(\s*(['"`])([^'"`]+)\1/g)) if (!registry.has(m[2])) registry.set(m[2], []);

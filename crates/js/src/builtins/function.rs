@@ -194,6 +194,7 @@ pub fn create_dynamic_function(realm: &mut Realm, args: &[Value], kind: &str) ->
     }
     let params = params.join(",");
     let src = format!("({} anonymous({}\n) {{\n{}\n}})", kind, params, body);
+    realm.ensure_can_compile_strings("Function", &src)?;
     // CreateDynamicFunction parses the parameters and the body on their
     // own: neither may close or reopen the other (`/*` in the parameters,
     // `}); x(); (function(){` in the body).
