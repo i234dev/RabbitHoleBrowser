@@ -43,7 +43,7 @@
     s.dispatching = false;
     queueMicrotask(() => finish(e));
   });
-  const fetchState = new WeakMap(), fetchSignals = new Map();
+  const fetchState = new WeakMap(), fetchSignals = new Map(), fetchPreloads = new Map();
   class FetchEvent extends ExtendableEvent {
     constructor(type, init = {}) {
       super(type, init);
@@ -51,13 +51,17 @@
       let resolve, reject;
       const handled = new Promise((a, b) => { resolve = a; reject = b; });
       handled.catch(() => {});
-      fetchState.set(this, { request: init.request, clientId: init.clientId || '', resultingClientId: init.resultingClientId || '', handled, resolve, reject, entered: false });
+      fetchState.set(this, { request: init.request, clientId: init.clientId || '', resultingClientId: init.resultingClientId || '', handled, resolve, reject, entered: false, preload: undefined });
     }
     get request() { return fetchState.get(this).request; }
     get clientId() { return fetchState.get(this).clientId; }
     get resultingClientId() { return fetchState.get(this).resultingClientId; }
     get replacesClientId() { return ''; }
-    get preloadResponse() { return Promise.resolve(undefined); }
+    get preloadResponse() {
+      const state = fetchState.get(this);
+      if (!state.preload) state.preload = Promise.resolve(undefined);
+      return state.preload;
+    }
     get handled() { return fetchState.get(this).handled; }
     respondWith(value) {
       const state = fetchState.get(this), event = lifetime.get(this);
@@ -77,12 +81,18 @@
   }
   Object.defineProperty(FetchEvent.prototype, Symbol.toStringTag, { value: 'FetchEvent', configurable: true });
   Object.defineProperty(g, 'FetchEvent', { value: FetchEvent, configurable: true, writable: true });
-  N.registerProto('__sw_fetch', function (id, request, clientId, resultingClientId) {
+  N.registerProto('__sw_fetch', function (id, request, clientId, resultingClientId, hasPreload) {
     const controller = new g.AbortController();
     Object.defineProperty(request, 'signal', { value: controller.signal, configurable: true, enumerable: true });
     fetchSignals.set(id, controller);
     const event = new FetchEvent('fetch', { request, clientId, resultingClientId, cancelable: true });
     const state = fetchState.get(event), life = lifetime.get(event);
+    // Navigation preload: preloadResponse settles with the preload
+    // request's response (a network error rejects it).
+    if (hasPreload) {
+      state.preload = new Promise((resolve, reject) => fetchPreloads.set(id, { resolve, reject }));
+      state.preload.catch(() => {});
+    }
     life.dispatching = true; life.fetchId = id;
     dispatch.call(g, event);
     life.dispatching = false;
@@ -106,6 +116,13 @@
     controller.abort(reason);
   });
   N.registerProto('__sw_fetch_complete', function (id) { fetchSignals.delete(id); });
+  N.registerProto('__sw_preload', function (id, response) {
+    const p = fetchPreloads.get(id);
+    fetchPreloads.delete(id);
+    if (!p) return;
+    if (response === null) p.reject(new TypeError('Navigation preload request failed.'));
+    else p.resolve(response);
+  });
   Object.defineProperty(g, 'registration', { get() { return api.registration(info.registration); }, configurable: true });
   Object.defineProperty(g, 'serviceWorker', { get() { return api.worker(info.worker); }, configurable: true });
   Object.defineProperty(g, 'skipWaiting', { value: function skipWaiting() { N.swSkipWaiting(); return Promise.resolve(); }, configurable: true, writable: true });
