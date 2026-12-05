@@ -5259,6 +5259,22 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));
     }
+    if matches!(name, "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-inline-size" | "contain-intrinsic-block-size") {
+        // [ auto? [ none | <length [0,∞]> ] ]{1,2} (one for the longhands).
+        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let comps = values::components(value);
+        let (mut i, mut n) = (0, 0);
+        while i < comps.len() {
+            if values::is_ident(comps[i], "auto") { i += 1; }
+            let Some(c) = comps.get(i) else { return Some(false) };
+            let ok = values::is_ident(c, "none") || (!matches!(c, [Token::Percentage(_)]) && props::px(c, &ctx).is_some_and(|v| v >= 0.0));
+            if !ok { return Some(false); }
+            i += 1;
+            n += 1;
+        }
+        let max = if name == "contain-intrinsic-size" { 2 } else { 1 };
+        return Some(n >= 1 && n <= max);
+    }
     if let Some(result) = props::anchor_length::specified(name,value,&|_| String::new()) {
         return Some(result.is_some());
     }
