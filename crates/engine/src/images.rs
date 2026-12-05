@@ -603,6 +603,9 @@ pub struct ImageState {
     pub(crate) script_nodes: Vec<NodeId>,
     /// `load` / `error` events waiting to be fired.
     pub(crate) events: Vec<(NodeId, &'static str)>,
+    /// Image requests Content Security Policy refused (img-src), to report
+    /// before their error events.
+    csp_violations: Vec<(NodeId, Url)>,
     /// Loads completed by prefetch before the document had a script host.
     initial_loads: Vec<(NodeId, String)>,
     /// While fetches are in flight, the poll deadline stays fixed until
@@ -636,6 +639,7 @@ impl Default for ImageState {
             script_nodes: Vec::new(),
             image_nodes: None,
             events: Vec::new(),
+            csp_violations: Vec::new(),
             initial_loads: Vec::new(),
             next_poll: None,
             next_frame: None,
@@ -820,6 +824,8 @@ impl Engine {
         let view = Rect::new(page.page_scroll.0 - LAZY_MARGIN, page.page_scroll.1 - LAZY_MARGIN, vp.width + 2.0 * LAZY_MARGIN, vp.height + 2.0 * LAZY_MARGIN);
         let mut changed = false;
         let mut to_fetch: Vec<Url> = Vec::new();
+        // The page's CSP list, built when the first new request needs it.
+        let mut csp: Option<Vec<rabbithole_net::csp::Policy>> = None;
         for n in nodes {
             let layout_w = rects.get(&n).map(|r| r.w);
             // (Dangling markup: not fetched.)
@@ -882,6 +888,18 @@ impl Engine {
             }
             let delays_load = !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.delays_load);
             let mut request = Req { url: key, density, status: Status::Loading, delays_load };
+            // Content Security Policy (img-src): a refused request fails.
+            let policies = csp.get_or_insert_with(|| crate::page_csp(page));
+            if !policies.is_empty() {
+                let violations = rabbithole_net::csp::check_url(policies, "img-src", &url, false);
+                if !violations.is_empty() {
+                    page.image_state.csp_violations.push((n, url.clone()));
+                }
+                if violations.iter().any(|v| !v.report_only) {
+                    changed |= install(page, n, Some(None), request, false);
+                    continue;
+                }
+            }
             match self.loader.cached_image(&request.url) {
                 Some(None) if environment_update => {
                     request.status = Status::Failed;
@@ -1136,6 +1154,16 @@ impl Engine {
         let mut out = crate::ScriptOutcome::default();
         if page.script.host.is_none() {
             return out;
+        }
+        // Violations first: the report task was queued before the error.
+        for (n, url) in std::mem::take(&mut page.image_state.csp_violations) {
+            let Some(mut host) = page.script.host.take() else { break };
+            {
+                let mut env = crate::scripting::EngineEnv { engine: self, page };
+                host.csp_report_url(&mut env, "img-src", n, &url);
+                host.run_jobs(&mut env);
+            }
+            page.script.host = Some(host);
         }
         let initial = initial_loads.into_iter().map(|(node, url)| (node, "load", Some(url)));
         let later = events.into_iter().map(|(node, event)| (node, event, None));

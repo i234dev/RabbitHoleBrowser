@@ -1393,6 +1393,14 @@ impl ScriptHost {
         })
     }
 
+    /// Report the Content Security Policy violations of a request for
+    /// `url` made by element `node` (`effective`: its effective directive,
+    /// e.g. `img-src`) at the element; returns whether a policy blocks it.
+    pub fn csp_report_url(&mut self, env: &mut dyn HostEnv, effective: &str, node: NodeId, url: &Url) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, false, Some(n)))
+    }
+
     /// The referrer policy of requests from this realm: a worker's own,
     /// else the document's.
     pub(crate) fn request_referrer_policy(&self, env: &dyn HostEnv) -> rabbithole_net::ReferrerPolicy {
