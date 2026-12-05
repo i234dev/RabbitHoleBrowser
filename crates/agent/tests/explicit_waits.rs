@@ -94,6 +94,22 @@ fn explicit_find_waits_two_seconds_and_timeout_preserves_pending_timer() {
 }
 
 #[test]
+fn observer_deadlines_do_not_abort_page_callbacks() {
+    // Each step busies the page for 150 ms, longer than the 10 ms background
+    // pump of a tool call and than what remains of the short wait below:
+    // stopping a step at an observer's deadline would end the chain.
+    let server = Server::start();
+    let mut agent = server.agent();
+    run(&mut agent, "debug", json!({"eval":"(function step(n){var t=Date.now();while(Date.now()-t<150){} if(n<6) setTimeout(function(){step(n+1)},0); else document.getElementById('result').textContent='Busy chain done'})(0)"}));
+    let early = run(&mut agent, "find", json!({"text":"Busy chain done","wait":200}));
+    assert!(early.failed, "{}", early.text);
+    let done = run(&mut agent, "find", json!({"text":"Busy chain done","wait":5000}));
+    assert!(!done.failed && done.text.contains("Busy chain done"), "{}", done.text);
+    let console = run(&mut agent, "debug", json!({"console":true}));
+    assert!(!console.text.contains("timed out"), "{}", console.text);
+}
+
+#[test]
 fn explicit_click_wait_returns_the_complete_action_to_condition_delta() {
     let server = Server::start();
     let mut agent = server.agent();

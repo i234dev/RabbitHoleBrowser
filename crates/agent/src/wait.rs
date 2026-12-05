@@ -215,7 +215,7 @@ fn observe(agent: &mut crate::browser::Agent, ti: usize, timeout: Duration, mut 
                 if let Some(navigation) = page.script.pending_navigation.take() {
                     (Ok(()), rabbithole_engine::ScriptOutcome { navigation: Some(navigation), ..Default::default() })
                 } else {
-                    agent.engine.pump_console_tasks(page, deadline)
+                    agent.engine.observe_page_tasks(page, deadline)
                 }
             };
             // Side effects must be delivered once, even when a callback times

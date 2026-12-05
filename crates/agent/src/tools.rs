@@ -1781,7 +1781,9 @@ fn advance_background(agent: &mut Agent) {
     let mut events = Vec::new();
     if let Some(page)=agent.tabs[ti].frames.root_mut() {
         if page.script.pending_navigation.is_none() && Instant::now()<deadline {
-            let (_,mut out)=agent.engine.pump_console_tasks(page,deadline);
+            // Observe, not bound: a page callback that starts here keeps its
+            // own watchdog budget (a 10 ms cap would abort its work).
+            let (_,mut out)=agent.engine.observe_page_tasks(page,deadline);
             if let Some(nav)=&out.navigation {
                 events.push(format!("Background script requested navigation to {}; follow with debug follow=true.",nav.request.url));
             }

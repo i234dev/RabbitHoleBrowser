@@ -2378,6 +2378,18 @@ impl Engine {
         (result, outcome)
     }
 
+    /// Advance the page as the UI loop does ([`Engine::tick`]) for an
+    /// observer that waits for the page (an agent's `wait`). The deadline
+    /// only decides whether page work starts: callbacks that start keep
+    /// their own watchdog budget, since stopping page code at an observer's
+    /// deadline would break the page with an uncatchable error in the
+    /// middle of its work. Console evaluations use
+    /// [`Engine::pump_console_tasks`], which bounds the work they start.
+    pub fn observe_page_tasks(&self, page: &mut Page, deadline: std::time::Instant) -> (Result<(), String>, ScriptOutcome) {
+        if std::time::Instant::now() >= deadline { return (Err("Observation deadline expired".into()), ScriptOutcome::default()); }
+        (Ok(()), self.tick(page))
+    }
+
     /// Advance ready jobs, timers and network responses, with no quiet-period wait.
     pub fn pump_console_tasks(&self, page: &mut Page, deadline: std::time::Instant) -> (Result<(), String>, ScriptOutcome) {
         let wall = rabbithole_script::ConsoleDeadline::new(deadline);
