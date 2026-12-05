@@ -72,10 +72,14 @@ impl RealmRecord {
 
 impl Realm {
     /// Mark freshly compiled code (and the functions in it) as the running
-    /// realm's.
+    /// realm's. Copies of code cached on this thread can come from another
+    /// agent, whose realm indices mean nothing here: a copy made in realm 1
+    /// of a frame's agent and reused by an agent with one realm (0) must
+    /// become realm 0's, or each call keeps switching to a realm that does
+    /// not exist (and recurses until the stack overflows).
     #[inline]
     pub(crate) fn adopt_code(&self, code: &FunctionCode) {
-        if self.current_realm != 0 {
+        if code.realm.get() != self.current_realm {
             code.set_realm(self.current_realm);
         }
     }

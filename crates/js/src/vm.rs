@@ -854,7 +854,8 @@ impl Realm {
                     Ok(c) => c,
                     Err(e) => return Err(self.new_error("SyntaxError", &e.message)),
                 };
-                if code.realm.get() != 0 {
+                // (The shared compilation may carry another agent's realm.)
+                if c.realm.get() != code.realm.get() {
                     c.set_realm(code.realm.get());
                 }
                 let _ = code.compiled.set(c.clone());
@@ -1137,8 +1138,13 @@ impl Realm {
         };
         if code.realm.get() != self.current_realm {
             // `this` wrappers, the global, `arguments` objects: the callee's
-            // realm's.
-            return self.in_realm(code.realm.get(), |r| r.prepare_frame(id, this, args, new_target, is_construct));
+            // realm's. (Only a realm this agent has: switching to a missing
+            // one does nothing, and retrying would recurse forever. Code
+            // naming another agent's realm runs in the running one.)
+            let target = code.realm.get();
+            if self.realms.get(target as usize).is_some_and(Option::is_some) {
+                return self.in_realm(target, |r| r.prepare_frame(id, this, args, new_target, is_construct));
+            }
         }
         let flags = code.flags;
         // this binding

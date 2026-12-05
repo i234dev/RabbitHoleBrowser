@@ -156,3 +156,27 @@ fn bound_constructor_fallback_uses_the_targets_foreign_intrinsics() {
     let current_proto = realm.intrinsics.object_proto;
     assert_eq!(realm.proto_from_ctor(target.value(), current_proto).unwrap(), foreign_proto);
 }
+
+#[test]
+fn code_copied_from_another_agents_realm_is_adopted_and_still_runs() {
+    // Code cached on this thread may carry the realm index of another
+    // agent (realm 1 of a frame's agent). Adopting a copy in an agent with
+    // one realm makes it realm 0's...
+    let mut single = Realm::new();
+    let code = single.compile("(function f(x) { return function g() { return x * 2; }; })", "copied.js", false).unwrap();
+    let copy = crate::bytecode::FunctionCode::fresh_copy(&code);
+    copy.set_realm(1);
+    single.adopt_code(&copy);
+    assert_eq!(copy.realm.get(), 0);
+    assert!(copy.functions.iter().all(|f| f.realm.get() == 0));
+    // ...and a function whose code still names a realm this agent lacks
+    // runs in the running realm instead of retrying the switch forever.
+    let stale = crate::bytecode::FunctionCode::fresh_copy(&code);
+    stale.set_realm(1);
+    let f = single.run_script(stale).unwrap();
+    let f = single.root(f);
+    let g = single.call(f.value(), crate::value::Value::Undefined, &[crate::value::Value::Number(21.0)]).unwrap();
+    let g = single.root(g);
+    let answer = single.call(g.value(), crate::value::Value::Undefined, &[]).unwrap();
+    assert!(matches!(answer.v(), crate::value::V::Number(n) if n == 42.0));
+}
