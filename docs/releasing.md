@@ -114,3 +114,7 @@ runs before claiming an improvement; a changed profile also creates a separate
 artifact cache on its first run. See the Cargo references for
 [target selection](https://doc.rust-lang.org/cargo/commands/cargo-test.html#target-selection)
 and [profile settings](https://doc.rust-lang.org/cargo/reference/profiles.html).
+
+The history was rewritten on 5 December 2026 to attribute commits to the
+`i234dev` account; [the mapping](history-rewrite-2026-12-05.md) translates
+earlier commit identifiers cited in records and release manifests.
