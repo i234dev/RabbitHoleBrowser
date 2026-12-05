@@ -78,7 +78,13 @@ pub const LOOP_WEIGHT: u32 = 100;
 pub(crate) const LOOP_OSR: bool = true;
 /// Loop-free functions shorter than this are entered from interpreted
 /// callers only when they are already running natively (see
-/// `Slot::from_interp`).
+/// `Slot::from_interp`). Measured per architecture with Speedometer 3.1
+/// on 5 December 2026: on AArch64 (MacBook Air M5) 4 was 0.66 % faster
+/// than 24 (8 of 8 rounds), on x86-64 (i7-12700H) about 1.5 % slower (3 of
+/// 12 pairs faster).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ENTRY_MIN_OPS: usize = 4;
+#[cfg(not(target_arch = "aarch64"))]
 pub(crate) const ENTRY_MIN_OPS: usize = 24;
 /// Functions longer than this stay interpreted.
 pub const MAX_OPS: usize = 20_000;
