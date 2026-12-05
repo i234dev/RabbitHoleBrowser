@@ -236,6 +236,9 @@ pub(crate) struct StaticRect {
     w: f32,
     rtl: bool,
     justify_items: (ItemAlign, rabbithole_style::AlignMods),
+    /// The parent's inline axis is horizontal (`justify-self` aligns
+    /// horizontally).
+    horizontal: bool,
 }
 
 /// Where an explicitly aligned absolutely positioned box goes in its free
@@ -2277,6 +2280,7 @@ impl<'a> Layouter<'a> {
                     w: b.content_rect.w,
                     rtl: b.style.direction == rabbithole_style::Direction::Rtl,
                     justify_items: (b.style.justify_items, rabbithole_style::AlignMods::of_item(b.style.justify_items, b.style.justify_items_flags)),
+                    horizontal: b.style.writing_mode == rabbithole_style::WritingMode::HorizontalTb,
                 });
                 self.layout_absolute(&mut b.children[i], area.unwrap_or(cb), static_right, static_rect);
                 found = true;
@@ -2315,6 +2319,7 @@ impl<'a> Layouter<'a> {
                 w: cb.w,
                 rtl: self.abs_cb_rtl,
                 justify_items: (ItemAlign::Normal, Default::default()),
+                horizontal: true,
             };
             (cb, Some(sr))
         } else {
@@ -2358,6 +2363,12 @@ impl<'a> Layouter<'a> {
         let table = matches!(c.formatting, Formatting::Table | Formatting::TableWrapper);
         let (mut mode, mut avail) = match (l, r, style.width.is_auto()) {
             (Some(l), Some(r), true) if table || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
+            // An auto width between two insets is fit-content when
+            // `justify-self` aligns the box (CSS Align §6.1, Position §4).
+            (Some(l), Some(r), true) if static_rect.as_ref().is_some_and(|sr| sr.horizontal)
+                && !matches!(style.justify_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
+                && abs_align_fraction(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some()
+                => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             (Some(l), Some(r), true) => (WidthMode::Fixed((cb.w - l - r - ml - mr - pb_h).max(0.0)), cb.w),
             _ => {
                 // With both insets auto the box starts at its static
@@ -2525,7 +2536,14 @@ impl<'a> Layouter<'a> {
                 }
                 (Some(l), Some(r)) if sized_w && !style.margin.left.is_auto() && !style.margin.right.is_auto() => {
                     if let Some(f) = abs_align_fraction(js, jm, sr.rtl, own_rtl, true) {
-                        x = cb.x + l + (cb.w - l - r - outer_w) * f + ml;
+                        let free = cb.w - l - r - outer_w;
+                        // Default overflow alignment: a box larger than the
+                        // inset-modified containing block starts at its
+                        // start edge unless `unsafe` is given (CSS Align §4.4).
+                        let f = if free < 0.0 && !jm.safe && style.justify_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE == 0 {
+                            if sr.rtl { 1.0 } else { 0.0 }
+                        } else { f };
+                        x = cb.x + l + free * f + ml;
                     }
                 }
                 _ => {}
