@@ -1059,6 +1059,23 @@ impl Context {
             if !self.webgl2() {
                 return Err(Error::InvalidOperation);
             }
+            // A depth or stencil buffer the context was created without is
+            // an attachment of type NONE: only its type and name (zero) can
+            // be queried (OpenGL ES 3.0 §6.1.13).
+            let present = match attachment {
+                gl::BACK => true,
+                gl::DEPTH => self.default_depth_channel,
+                gl::STENCIL => self.stencil_channel,
+                _ => return Err(Error::InvalidEnum),
+            };
+            if !present {
+                return match pname {
+                    gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE => Ok(gl::NONE),
+                    gl::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME => Ok(0),
+                    0x8210..=0x8217 => Err(Error::InvalidOperation),
+                    _ => Err(Error::InvalidEnum),
+                };
+            }
             return match (attachment, pname) {
                 (gl::BACK | gl::DEPTH | gl::STENCIL, gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) => Ok(0x8218),
                 (gl::BACK, 0x8212..=0x8215) => Ok(if pname == 0x8215 && !self.alpha_channel { 0 } else { 8 }),
@@ -1077,7 +1094,9 @@ impl Context {
             gl::DEPTH_ATTACHMENT => f.depth,
             gl::STENCIL_ATTACHMENT => f.stencil,
             _ => {
-                if f.depth != f.stencil {
+                // DEPTH_STENCIL_ATTACHMENT: one image for both, and no single
+                // component type (OpenGL ES 3.0 §6.1.13).
+                if f.depth != f.stencil || (pname == 0x8211 && self.webgl2()) {
                     return Err(Error::InvalidOperation);
                 }
                 f.depth
