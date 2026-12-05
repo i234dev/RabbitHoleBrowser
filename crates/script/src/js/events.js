@@ -169,6 +169,7 @@
     PromiseRejectionEvent: [2, { promise: undefined, reason: undefined }],
     SubmitEvent: [1, { submitter: null }],
     ProgressEvent: [1, { lengthComputable: false, loaded: 0, total: 0 }],
+    SecurityPolicyViolationEvent: [1, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 }],
   };
   // double (ProgressEvent.loaded/total): finite numbers only.
   const finiteDouble = (v) => { const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('The provided double value is non-finite.'); return n; };
