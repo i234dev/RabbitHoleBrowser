@@ -585,6 +585,7 @@
       ws.dispatchEvent(new g.CloseEvent('close', { wasClean: false, code: 1006, reason: '' }));
     }, 0);
   }
+  const wsState = (o) => { const st = o != null && typeof o === 'object' ? o[S] : undefined; if (!st || !('binaryType' in st)) throw new TypeError('Illegal invocation'); return st; };
   class WebSocket extends g.EventTarget {
     constructor(url, protocols = []) {
       super();
@@ -616,7 +617,7 @@
     get extensions() { return this[S].extensions; }
     get protocol() { return this[S].protocol; }
     get binaryType() { return this[S].binaryType; }
-    set binaryType(v) { if (v === 'blob' || v === 'arraybuffer') this[S].binaryType = v; }
+    set binaryType(v) { const st = wsState(this); if (v === 'blob' || v === 'arraybuffer') st.binaryType = v; }
     send(data) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
       const st = this[S];
@@ -631,6 +632,7 @@
       N.wsSend(st.id, data, isText);
     }
     close(code = undefined, reason = undefined) {
+      wsState(this);
       if (code !== undefined) {
         // WebIDL [Clamp] unsigned short.
         code = Number(code);

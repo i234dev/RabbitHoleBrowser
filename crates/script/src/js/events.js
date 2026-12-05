@@ -169,6 +169,7 @@
     PromiseRejectionEvent: [2, { promise: undefined, reason: undefined }],
     SubmitEvent: [1, { submitter: null }],
     ProgressEvent: [1, { lengthComputable: false, loaded: 0, total: 0 }],
+    CloseEvent: [1, { wasClean: false, code: 0, reason: '' }],
     SecurityPolicyViolationEvent: [1, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 }],
   };
   // double (ProgressEvent.loaded/total): finite numbers only.
@@ -242,6 +243,7 @@
     ['ContentVisibilityAutoStateChangeEvent', g.Event, { skipped: false }],
   ];
   for (const [name, Parent, members] of NEW_EVENTS) {
+    if (SLOTTED[name]) continue;
     if (g[name]) { defaults(g[name], members); continue; }
     define(name, eventClass(name, Parent, members));
   }
