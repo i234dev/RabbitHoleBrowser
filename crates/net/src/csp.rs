@@ -374,6 +374,10 @@ mod tests {
         let plain = u("http://example.test/");
         let p = parse_header("img-src 'self'", &plain, false);
         assert!(check_url(&p, "img-src", &u("https://example.test/i.png"), false).is_empty());
+        // 'self' needs a scheme source for local schemes.
+        let p = parse_header("worker-src 'self'", &me, false);
+        assert!(!check_url(&p, "worker-src", &u("blob:http://example.test:8000/1"), false).is_empty());
+        assert!(!check_url(&p, "worker-src", &u("data:text/javascript,"), false).is_empty());
         assert!(parse_header(" ; ,", &me, false).is_empty());
         // Inline content: nonces, hashes and 'unsafe-inline'.
         let none = |_: &str| None;

@@ -526,6 +526,10 @@ mod tests {
         assert!(is_safelisted_request_header("accept", "*/*"));
         assert!(!is_safelisted_request_header("x-custom", "1"));
         assert!(is_safelisted_request_header("range", "bytes=0-100"));
+        assert!(is_safelisted_request_header("range", "bytes=200-"));
+        for bad in ["bytes=-200", "bytes=200-100", "bytes= 0-100", "bytes=0-100,200-300", "Bytes=0-1", "bytes=+0-1", "bytes=0-1x"] {
+            assert!(!is_safelisted_request_header("range", bad), "{bad}");
+        }
         assert_eq!(unsafe_request_header_names(&hv(&[("X-B", "1"), ("accept", "a"), ("Content-Type", "application/json")])), vec!["content-type", "x-b"]);
         assert!(is_forbidden_request_header("Sec-Fetch-Mode"));
         assert!(is_forbidden_request_header("Cookie"));
@@ -563,6 +567,11 @@ mod tests {
         let f = filter_cors_headers(&h, false);
         assert!(f.iter().any(|(k, _)| k == "content-type") && f.iter().any(|(k, _)| k == "x-pub"));
         assert!(!f.iter().any(|(k, _)| k == "x-secret" || k == "set-cookie"));
+        // Every header line counts; an invalid element exposes nothing.
+        let h = hv(&[("x-pub", "2"), ("access-control-expose-headers", ""), ("access-control-expose-headers", "x-pub")]);
+        assert!(filter_cors_headers(&h, false).iter().any(|(k, _)| k == "x-pub"));
+        let h = hv(&[("x-pub", "2"), ("access-control-expose-headers", "x-pub, no no")]);
+        assert!(!filter_cors_headers(&h, false).iter().any(|(k, _)| k == "x-pub"));
     }
 }
 
