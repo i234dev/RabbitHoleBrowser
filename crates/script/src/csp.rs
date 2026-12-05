@@ -84,6 +84,72 @@ pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected: 
     blocked
 }
 
+/// How the redirect targets of a request are checked: by URL for an
+/// effective directive, or as an external script element's request.
+#[derive(Clone)]
+pub(crate) enum RedirectKind {
+    Url(&'static str),
+    ScriptElement { nonce: Option<String>, integrity: Option<String>, parser_inserted: bool },
+}
+
+/// The redirect targets a request's [`rabbithole_net::RedirectCheck`]
+/// found in violation (blocked or report-only), to report once the fetch
+/// returns.
+pub(crate) struct RedirectGuard {
+    hits: std::sync::Arc<std::sync::Mutex<Vec<Url>>>,
+}
+
+impl RedirectGuard {
+    /// The redirect targets in violation, in order.
+    pub(crate) fn take(&self) -> Vec<Url> {
+        std::mem::take(&mut *self.hits.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// A check of each redirect target of a request against the realm's CSP
+/// list (Fetch runs "should request be blocked" before following a
+/// redirect). `None` without policies (a cached flag), or when no policy
+/// has a directive for the request.
+pub(crate) fn redirect_check(kind: RedirectKind) -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+    if !has_policies() {
+        return None;
+    }
+    redirect_check_with(policies(), kind)
+}
+
+/// During a module worker's top-level graph fetch: a check of the
+/// redirects of a static import against the creator's policies, as
+/// worker-src requests.
+pub(crate) fn worker_graph_redirect_check() -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+    let st = crate::host::try_state()?;
+    let policies = st.try_borrow().ok()?.worker_graph_csp.as_ref()?.0.clone();
+    redirect_check_with(policies, RedirectKind::Url("worker-src"))
+}
+
+fn redirect_check_with(policies: Vec<Policy>, kind: RedirectKind) -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+    let effective = match &kind {
+        RedirectKind::Url(d) => d,
+        RedirectKind::ScriptElement { .. } => "script-src-elem",
+    };
+    if !policies.iter().any(|p| csp::fallback_list(effective).iter().any(|n| p.directive(n).is_some())) {
+        return None;
+    }
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let found = hits.clone();
+    let check = move |url: &Url| {
+        let violations = match &kind {
+            RedirectKind::Url(d) => csp::check_url(&policies, d, url, true),
+            RedirectKind::ScriptElement { nonce, integrity, parser_inserted } => csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), *parser_inserted, true),
+        };
+        if violations.is_empty() {
+            return false;
+        }
+        found.lock().unwrap_or_else(|e| e.into_inner()).push(url.clone());
+        violations.iter().any(|v| !v.report_only)
+    };
+    Some((rabbithole_net::RedirectCheck(std::sync::Arc::new(check)), RedirectGuard { hits }))
+}
+
 /// During a module worker's top-level graph fetch, check a static import
 /// of `url` as a worker-src request of the worker's creator (HTML's
 /// "fetch a module worker script graph" fetches with the outside

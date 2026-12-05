@@ -406,6 +406,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
             return Ok(id);
         }
     }
+    let mut guard = None;
     let resp = if url.scheme == "blob" {
         crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
     } else if let Some(r) = if kind == ModuleKind::JavaScript { wait_prefetched(realm, &key) } else { None } {
@@ -413,15 +414,47 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     } else {
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         let mut request = module_request(&url, referer, kind);
+        // Content Security Policy for each redirect, before it is
+        // followed (during a module worker's graph fetch, against its
+        // creator's policies).
+        let in_worker_graph = !realm.is_dynamic_module_load() && crate::host::try_state().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.worker_graph_csp.is_some()));
+        let checked = if in_worker_graph {
+            crate::csp::worker_graph_redirect_check()
+        } else if crate::csp::has_policies() {
+            let redirect_kind = match kind {
+                ModuleKind::JavaScript => crate::csp::RedirectKind::ScriptElement { nonce: nonce.clone(), integrity: None, parser_inserted: false },
+                _ => crate::csp::RedirectKind::Url(directive),
+            };
+            crate::csp::redirect_check(redirect_kind)
+        } else {
+            None
+        };
+        if let Some((check, g)) = checked {
+            request.redirect_check = Some(check);
+            guard = Some(g);
+        }
         // Imports use the fetch options of the script that imports them.
         if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
             request.referrer_policy = p;
         }
         with_env(|env| env.fetch(request))
     };
-    // Content Security Policy after a redirect: the final URL is checked
-    // too (with the directive of the module's type).
-    if let Ok(r) = &resp {
+    // Content Security Policy after a redirect: the redirect targets in
+    // violation are reported, else the final URL is checked (with the
+    // directive of the module's type).
+    let targets = guard.map(|g| g.take()).unwrap_or_default();
+    let mut redirect_blocked = false;
+    for target in &targets {
+        redirect_blocked |= graph_check(realm, target, true);
+    }
+    if redirect_blocked {
+        let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
+        if !realm.is_dynamic_module_load() {
+            host::log("error", &msg);
+        }
+        return Err(realm.throw_type_error(&msg));
+    }
+    if let (Ok(r), true) = (&resp, targets.is_empty()) {
         let redirected = r.url.without_fragment() != url.without_fragment();
         if redirected && graph_check(realm, &r.url, true) {
             let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
@@ -510,14 +543,25 @@ pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value
             return Ok(Value::Null);
         }
         let key = url.to_string();
+        let mut guard = None;
         let resp = if local {
             crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
         } else {
-            let request = module_request(&url, referer.clone(), ModuleKind::JavaScript);
+            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript);
+            if let Some((check, g)) = crate::csp::redirect_check(crate::csp::RedirectKind::Url("script-src-elem")) {
+                request.redirect_check = Some(check);
+                guard = Some(g);
+            }
             with_env(|env| env.fetch(request))
         };
+        // Redirects refused (or reported) by a policy, else the final URL.
+        let targets = guard.map(|g| g.take()).unwrap_or_default();
+        let mut blocked = false;
+        for target in &targets {
+            blocked |= crate::csp::blocks(realm, "script-src-elem", target, true, None);
+        }
         let Ok(resp) = resp else { return Ok(Value::Null) };
-        if !local && resp.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, "script-src-elem", &resp.url, true, None) {
+        if blocked || (targets.is_empty() && !local && resp.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, "script-src-elem", &resp.url, true, None)) {
             return Ok(Value::Null);
         }
         if resp.status >= 400 || !ModuleKind::JavaScript.accepts(&url, &resp.content_type) {

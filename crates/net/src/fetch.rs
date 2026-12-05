@@ -313,6 +313,18 @@ pub struct NavigationRedirectContext {
     same_site_chain: bool,
 }
 
+/// A check of each redirect target before it is fetched (Fetch "main
+/// fetch" runs Content Security Policy's "should request be blocked" for
+/// every redirect): `true` blocks the request with a network error.
+#[derive(Clone)]
+pub struct RedirectCheck(pub std::sync::Arc<dyn Fn(&Url) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for RedirectCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedirectCheck")
+    }
+}
+
 /// A request: method, URL, optional body, extra headers and referer.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -344,6 +356,8 @@ pub struct Request {
     pub cache: CacheMode,
     /// Override the destination's default priority.
     pub priority: Option<Priority>,
+    /// Checked for every redirect target (`None`: nothing to check).
+    pub redirect_check: Option<RedirectCheck>,
 }
 
 impl Request {
@@ -364,6 +378,7 @@ impl Request {
             referrer_policy: ReferrerPolicy::default(),
             cache: CacheMode::Default,
             priority: None,
+            redirect_check: None,
         }
     }
     /// Continue a manually followed GET navigation with the same privacy,
@@ -412,6 +427,10 @@ impl Request {
     }
     pub fn with_redirect(mut self, r: RedirectMode) -> Request {
         self.redirect = r;
+        self
+    }
+    pub fn with_redirect_check(mut self, check: Option<RedirectCheck>) -> Request {
+        self.redirect_check = check;
         self
     }
     pub fn with_referrer_policy(mut self, p: ReferrerPolicy) -> Request {
@@ -1754,6 +1773,9 @@ impl Fetcher {
                             policy = p;
                         }
                         let next = next.without_fragment();
+                        if req.redirect_check.as_ref().is_some_and(|check| (check.0)(&next)) {
+                            return Err(FetchError::Other(format!("redirect to {next} blocked by Content Security Policy")));
+                        }
                         // Fetch §4.4 (HTTP-redirect fetch): any request
                         // redirected away from a cross-origin URL has a
                         // tainted origin (`Origin: null` from then on).
