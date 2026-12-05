@@ -292,9 +292,34 @@ pub fn is_safelisted_request_header_bytes(name: &str, value: &[u8]) -> bool {
             [b"application/x-www-form-urlencoded".as_slice(), b"multipart/form-data", b"text/plain"]
                 .iter().any(|name| mime.eq_ignore_ascii_case(name))
         }
-        "range" => value.trim_ascii().strip_prefix(b"bytes=").is_some_and(|range| !range.contains(&b',') && range.contains(&b'-')),
+        "range" => simple_range_start(value).is_some(),
         _ => false,
     }
+}
+
+/// Fetch "parse a single range header value" without whitespace, for the
+/// `Range` safelist: `bytes=<start>-[<end>]` with a start, and an end not
+/// before it. Returns the start.
+fn simple_range_start(value: &[u8]) -> Option<u64> {
+    let rest = value.strip_prefix(b"bytes=")?;
+    let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let n = digits(rest);
+    if n == 0 {
+        return None;
+    }
+    let start: u64 = std::str::from_utf8(&rest[..n]).ok()?.parse().ok()?;
+    let rest = rest[n..].strip_prefix(b"-")?;
+    let m = digits(rest);
+    if m != rest.len() {
+        return None;
+    }
+    if m > 0 {
+        let end: u64 = std::str::from_utf8(rest).ok()?.parse().ok()?;
+        if start > end {
+            return None;
+        }
+    }
+    Some(start)
 }
 
 /// Names of the (author) request headers that are not safelisted, sorted
@@ -416,7 +441,7 @@ const SAFELISTED_RESPONSE: &[&str] = &["cache-control", "content-language", "con
 
 /// Headers visible to script for a `cors` response.
 pub fn filter_cors_headers(headers: &[(String, String)], include_credentials: bool) -> Vec<(String, String)> {
-    let exposed = split_list(headers.iter().find(|(k, _)| k == "access-control-expose-headers").map(|(_, v)| v.as_str()));
+    let exposed = expose_headers(headers);
     let all = exposed.iter().any(|e| e == "*") && !include_credentials;
     headers
         .iter()
@@ -424,6 +449,31 @@ pub fn filter_cors_headers(headers: &[(String, String)], include_credentials: bo
         .filter(|(k, _)| all || SAFELISTED_RESPONSE.contains(&k.as_str()) || exposed.iter().any(|e| e.eq_ignore_ascii_case(k)))
         .cloned()
         .collect()
+}
+
+/// `Access-Control-Expose-Headers` as a list of field names (Fetch,
+/// "extract header list values": every header line, combined); any
+/// element that is not a token makes the whole list a failure (nothing
+/// exposed).
+fn expose_headers(headers: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, value) in headers.iter().filter(|(k, _)| k == "access-control-expose-headers") {
+        for item in value.split(',') {
+            let item = item.trim_matches([' ', '\t']);
+            if item.is_empty() {
+                continue;
+            }
+            if !item.bytes().all(is_token_byte) {
+                return Vec::new();
+            }
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 /// Headers visible for a `basic` response (everything but Set-Cookie).
