@@ -1,7 +1,8 @@
 # Delivery conventions
 
-- All commits must use `i234dev` as both author and committer, with empty email
-  addresses. Do not add co-author, contributor or assistant attribution trailers.
+- All commits must use `i234dev <contact@i234.dev>` as both author and
+  committer, so that GitHub attributes them to the `i234dev` account. Do not
+  add co-author, contributor or assistant attribution trailers.
 - Every new delivery published to `main` increments the workspace patch version.
   Patch numbers are integers: `0.1.9` is followed by `0.1.10`. When the project
   owner opens a new minor series, prepare with `--next-series`: the minor number
