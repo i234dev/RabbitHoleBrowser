@@ -817,6 +817,7 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
+        "websocketstream" => (include_str!("js/websocketstream.js"), "rabbithole:websocketstream.js"),
         "resourcetiming" => (include_str!("js/resource_timing.js"), "rabbithole:resource_timing.js"),
         "typedom" => (include_str!("js/typedom.js"), "rabbithole:typedom.js"),
         "canvas" => (include_str!("js/canvas.js"), "rabbithole:canvas.js"),
