@@ -373,6 +373,15 @@
     }
     return out;
   }
+  // Keyframe values that do not parse are dropped (for properties the
+  // style system knows; custom properties take any value).
+  const knownProps = new Map();
+  function validValue(css, v) {
+    if (css.startsWith('--') || !g.CSS || typeof g.CSS.supports !== 'function') return true;
+    let known = knownProps.get(css);
+    if (known === undefined) { known = g.CSS.supports(css, 'inherit'); knownProps.set(css, known); }
+    return !known || g.CSS.supports(css, v);
+  }
   // -> [{ offset, easing, composite, props: Map(css -> value) }]
   function processKeyframes(input) {
     if (input === undefined || input === null) return [];
@@ -387,7 +396,7 @@
         const composite = readComposite(o.composite);
         const easing = o.easing === undefined ? 'linear' : String(o.easing);
         const offset = readOffset(o.offset);
-        const props = new Map(readProps(o, false));
+        const props = new Map(readProps(o, false).filter(([css, v]) => validValue(css, v)));
         frames.push({ offset, easing, composite, props });
       }
       let last = -Infinity;
@@ -412,7 +421,7 @@
         const off = list.length === 1 ? 1 : i / (list.length - 1);
         let f = byOffset.find((x) => x.computed === off);
         if (!f) { f = { computed: off, offset: null, easing: 'linear', composite: 'auto', props: new Map() }; byOffset.push(f); }
-        f.props.set(css, v);
+        if (validValue(css, v)) f.props.set(css, v);
       });
     }
     byOffset.sort((a, b) => a.computed - b.computed);
@@ -497,7 +506,7 @@
       const out = this.getTiming();
       out.duration = r.dur;
       out.fill = t.fill === 'auto' ? 'none' : t.fill;
-      return Object.assign(out, { activeDuration: r.active, currentIteration: r.iteration, endTime: r.end, localTime: local, progress: r.progress });
+      return Object.assign(out, { activeDuration: r.active, currentIteration: r.iteration, endTime: r.end, localTime: local, progress: r.progress, startTime: 0 });
     }
     updateTiming(timing) {
       const st = this[S];
