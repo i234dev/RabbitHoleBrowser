@@ -37,6 +37,7 @@ impl HostEnv for NavigationEnv<'_> {
         std::thread::spawn(move || { let _ = tx.send(fetcher.request(&request).map_err(|e| e.to_string())); });
         Some(rx)
     }
+    fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> { Some(self.engine.loader.fetcher.clone()) }
     fn font_context(&mut self) -> Option<Rc<rabbithole_gfx::FontContext>> { Some(self.engine.fonts.clone()) }
     fn navigate(&mut self, _: Url, _: bool) {}
     fn cookies(&mut self) -> String { String::new() }

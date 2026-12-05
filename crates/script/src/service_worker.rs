@@ -128,6 +128,8 @@ struct FetchTask {
     result: Option<Result<crate::fetch::FetchReply, String>>,
     network: Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>>,
     lifetime_done: bool,
+    /// The navigation preload request's response, while it is awaited.
+    preload: Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>>,
 }
 struct Client {
     execution_ready: bool,
@@ -148,6 +150,10 @@ struct Registration {
     installing: Option<u64>,
     waiting: Option<u64>,
     active: Option<u64>,
+    /// Navigation preload: enabled, and the value of its
+    /// `Service-Worker-Navigation-Preload` request header.
+    preload_enabled: bool,
+    preload_header: String,
 }
 struct Worker {
     registration: u64,
@@ -410,6 +416,46 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "swClaim", 0, claim);
     realm.define_method(n, "swPostMessage", 3, post_message);
     realm.define_method(n, "swClients", 3, list_clients);
+    realm.define_method(n, "swPreload", 3, navigation_preload);
+}
+
+/// `N.swPreload(registration, op, value)`: NavigationPreloadManager.
+/// `op` "enable" / "disable" (InvalidStateError without an active worker),
+/// "header" (set the header value) or "state" (`{enabled, headerValue}`).
+fn navigation_preload(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let id = realm.to_number(arg(args, 0))? as u64;
+    let op = arg_str(realm, args, 1)?;
+    let value = arg_str(realm, args, 2)?;
+    let store = registry(realm)?;
+    let mut s = store.borrow_mut();
+    let Some(r) = s.registrations.get_mut(&id) else { return Err(exception(realm, "InvalidStateError", "The registration was unregistered.")) };
+    match op.as_str() {
+        "enable" | "disable" => {
+            if r.active.is_none() {
+                return Err(exception(realm, "InvalidStateError", "The registration does not have an active worker."));
+            }
+            r.preload_enabled = op == "enable";
+            Ok(Value::Undefined)
+        }
+        "header" => {
+            // A header value: no leading or trailing whitespace, no NUL,
+            // CR or LF.
+            if value.trim_matches([' ', '\t']) != value || value.chars().any(|c| matches!(c, '\0' | '\r' | '\n') || c as u32 > 0xff) {
+                drop(s);
+                return Err(realm.throw_type_error("The header value is invalid."));
+            }
+            r.preload_header = value;
+            Ok(Value::Undefined)
+        }
+        _ => {
+            let (enabled, header) = (r.preload_enabled, r.preload_header.clone());
+            drop(s);
+            let o = realm.new_object();
+            realm.set_str(Value::Object(o), "enabled", Value::Bool(enabled))?;
+            realm.set_str(Value::Object(o), "headerValue", Value::str(&header))?;
+            Ok(Value::Object(o))
+        }
+    }
 }
 
 /// `N.swPostMessage(kind, id, json)`: queue a serialized message for the
@@ -504,7 +550,7 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
     if !matches!(s.workers.get(&worker)?.state, "activating" | "activated") { return None; }
     let id = s.id(); let (tx, rx) = std::sync::mpsc::channel();
     let token = Rc::new(FetchCancellation::default());
-    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request: request.clone(), sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false });
+    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request: request.clone(), sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
     Some((rx, token))
 }
 fn fetch_identity(realm: &mut Realm, args: &[Value]) -> JsResult<(Rc<RefCell<Store>>, u64)> {
@@ -578,10 +624,10 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
     registry.0.borrow_mut().fetches.retain(|_, f| retain_fetch(f));
     let ids: Vec<u64> = registry.0.borrow().fetches.iter().filter(|(_, f)| f.worker == worker && !f.dispatched).map(|(&id, _)| id).collect();
     for id in ids {
-        let (req, client, navigation) = {
+        let (req, client, navigation, has_preload) = {
             let mut s = registry.0.borrow_mut();
             let f = s.fetches.get_mut(&id).unwrap(); f.dispatched = true;
-            (f.request.clone(), f.client, f.navigation)
+            (f.request.clone(), f.client, f.navigation, f.preload.is_some())
         };
         let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
         runtime.host.enter(&mut wenv, |realm| {
@@ -599,9 +645,42 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             let client_id = client.to_string();
             let hook = state().borrow().protos.get("__sw_fetch").copied();
             if let Some(hook) = hook {
-                if let Err(e) = realm.call(Value::Object(hook), Value::Undefined, &[Value::Number(id as f64), request, Value::str(if navigation { "" } else { &client_id }), Value::str(if navigation { &client_id } else { "" })]) {
+                if let Err(e) = realm.call(Value::Object(hook), Value::Undefined, &[Value::Number(id as f64), request, Value::str(if navigation { "" } else { &client_id }), Value::str(if navigation { &client_id } else { "" }), Value::Bool(has_preload)]) {
                     crate::host::report_error(realm, &e, "service worker fetch event");
                     if let Some(f) = registry.0.borrow_mut().fetches.get_mut(&id) { f.result = Some(Err("Service worker fetch dispatch failed".into())); f.lifetime_done = true; }
+                }
+                realm.run_jobs();
+            }
+            realm.native_roots.truncate(root_mark);
+        });
+    }
+    // Navigation preload responses that arrived: resolve preloadResponse.
+    let ready: Vec<(u64, Result<rabbithole_net::Response, String>)> = {
+        let mut s = registry.0.borrow_mut();
+        s.fetches.iter_mut().filter(|(_, f)| f.worker == worker && f.dispatched).filter_map(|(&id, f)| {
+            let result = match f.preload.as_ref()?.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Navigation preload failed".into()),
+            };
+            f.preload = None;
+            Some((id, result))
+        }).collect()
+    };
+    for (id, result) in ready {
+        let mut wenv = WorkerEnv { outer: env, doc: &mut runtime.doc, url: runtime.url.clone(), errors: runtime.errors.clone(), service_worker: None };
+        runtime.host.enter(&mut wenv, |realm| {
+            realm.begin_task();
+            let root_mark = realm.native_roots.len();
+            let response = match result {
+                Ok(r) => crate::fetch::make_network_response(realm, &r),
+                Err(_) => Value::Null,
+            };
+            realm.native_root(response.clone());
+            let hook = state().borrow().protos.get("__sw_preload").copied();
+            if let Some(hook) = hook {
+                if let Err(e) = realm.call(Value::Object(hook), Value::Undefined, &[Value::Number(id as f64), response]) {
+                    crate::host::report_error(realm, &e, "service worker navigation preload");
                 }
                 realm.run_jobs();
             }
@@ -827,7 +906,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
             id
         } else {
             let id = s.id();
-            s.registrations.insert(id, Registration { id, scope: job.scope.clone(), script: job.script.clone(), cache: job.cache.clone(), registered: true, installing: None, waiting: None, active: None });
+            s.registrations.insert(id, Registration { id, scope: job.scope.clone(), script: job.script.clone(), cache: job.cache.clone(), registered: true, installing: None, waiting: None, active: None, preload_enabled: false, preload_header: "true".into() });
             id
         }
     };
@@ -1012,11 +1091,13 @@ impl ServiceWorkerNavigationHandle {
         }
         if self.pending.is_none() {
             let client = self.client.as_ref().unwrap().0.id;
-            let worker = {
+            let (worker, preload_header) = {
                 let mut s = self.registry.0.borrow_mut();
-                let worker = s.matching(&self.target).and_then(|id| s.registrations[&id].active).filter(|id| matches!(s.workers[id].state, "activating" | "activated"));
+                let registration = s.matching(&self.target);
+                let worker = registration.and_then(|id| s.registrations[&id].active).filter(|id| matches!(s.workers[id].state, "activating" | "activated"));
+                let preload = registration.map(|id| &s.registrations[&id]).filter(|r| r.preload_enabled).map(|r| r.preload_header.clone());
                 let reserved = s.clients.get_mut(&client).unwrap(); reserved.url = self.target.clone(); reserved.controller = worker;
-                worker
+                (worker, preload)
             };
             // Main fetch applies referrer policy before exposing the Request
             // to a worker. Discarded path/query cannot reappear after cloning,
@@ -1032,9 +1113,16 @@ impl ServiceWorkerNavigationHandle {
             request.redirect = rabbithole_net::RedirectMode::Manual;
             request.follow_redirects = false;
             self.pending = if let Some(worker) = worker {
+                // Navigation preload: the same request, fetched in parallel
+                // with the fetch event (GET navigations only).
+                let preload = preload_header.filter(|_| request.method == "GET").and_then(|value| {
+                    let mut preload = request.clone();
+                    preload.headers.push(("Service-Worker-Navigation-Preload".into(), value.into()));
+                    start_preload(env, preload)
+                });
                 let (tx, rx) = std::sync::mpsc::channel(); let token = Rc::new(FetchCancellation::default());
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
-                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false });
+                s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload });
                 Some(NavigationPending::Worker(rx, token))
             } else {
                 match env.fetch_background(request) {
@@ -1076,6 +1164,23 @@ impl ServiceWorkerNavigationHandle {
         response.url = self.target.clone();
         self.finish(Ok(response))
     }
+}
+
+/// Fetch a navigation preload request in the background. preloadResponse
+/// settles with the response headers: a body that fails part way (broken
+/// chunked encoding) keeps what was received.
+fn start_preload(env: &mut dyn HostEnv, request: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>> {
+    let Some(fetcher) = env.media_fetcher() else { return env.fetch_background(request) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = fetcher.request_stream(&request).map_err(|e| e.to_string()).map(|mut s| {
+            let mut body = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s.reader, &mut body);
+            rabbithole_net::Response { url: s.url, status: s.status, content_type: s.content_type, charset: s.charset, body, headers: s.headers, status_text: s.status_text }
+        });
+        let _ = tx.send(result);
+    });
+    Some(rx)
 }
 
 impl ScriptHost {

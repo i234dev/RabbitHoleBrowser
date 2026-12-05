@@ -240,6 +240,11 @@ fn matches_expression(url: &Url, expr: &str, self_url: &Url, redirected: bool) -
         return matches!(url.scheme.as_str(), "http" | "https" | "ws" | "wss") || url.scheme == self_url.scheme;
     }
     if expr.eq_ignore_ascii_case("'self'") {
+        // Local schemes need a scheme source (`blob:`, `data:`), even
+        // when the URL's origin is the protected resource's.
+        if matches!(url.scheme.as_str(), "blob" | "data" | "filesystem") {
+            return false;
+        }
         if url.origin() != "null" && url.origin() == self_url.origin() {
             return true;
         }
@@ -369,6 +374,10 @@ mod tests {
         let plain = u("http://example.test/");
         let p = parse_header("img-src 'self'", &plain, false);
         assert!(check_url(&p, "img-src", &u("https://example.test/i.png"), false).is_empty());
+        // 'self' needs a scheme source for local schemes.
+        let p = parse_header("worker-src 'self'", &me, false);
+        assert!(!check_url(&p, "worker-src", &u("blob:http://example.test:8000/1"), false).is_empty());
+        assert!(!check_url(&p, "worker-src", &u("data:text/javascript,"), false).is_empty());
         assert!(parse_header(" ; ,", &me, false).is_empty());
         // Inline content: nonces, hashes and 'unsafe-inline'.
         let none = |_: &str| None;

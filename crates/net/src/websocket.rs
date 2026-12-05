@@ -60,7 +60,7 @@ struct Shared {
     extensions: Mutex<String>,
     waker: Option<Waker>,
     /// Write half, once connected (for shutdown on close).
-    writer: Mutex<Option<WriteHalf>>,
+    writer: Mutex<Option<WsWriter>>,
     close_sent: AtomicU8,
 }
 
@@ -406,12 +406,139 @@ fn fail(sh: &Shared, tx: &Sender<WsEvent>, msg: String) {
     emit(sh, tx, WsEvent::Close { code: 1006, reason: String::new(), was_clean: false });
 }
 
-fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<(Box<dyn Read + Send>, WriteHalf, String, String, Option<Deflate>), String> {
+/// The sending side of a connection: the socket, or an HTTP/2 extended
+/// CONNECT tunnel (RFC 8441).
+#[derive(Clone)]
+enum WsWriter {
+    Tcp(WriteHalf),
+    H2(crate::h2::H2Tunnel),
+}
+
+impl WsWriter {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            WsWriter::Tcp(w) => w.send(data),
+            WsWriter::H2(t) => t.send(data),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            WsWriter::Tcp(w) => w.shutdown(),
+            WsWriter::H2(t) => t.shutdown(),
+        }
+    }
+}
+
+type Handshake = (Box<dyn Read + Send>, WsWriter, String, String, Option<Deflate>);
+
+/// The opening handshake: HTTP/1.1 Upgrade, or for a `wss:` server that
+/// does not speak HTTP/1.1 (the connection fails before any response), an
+/// HTTP/2 extended CONNECT.
+fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
+    match handshake_h1(fetcher, url, protocols, initiator) {
+        Err(HandshakeError::Connection(e)) if url.scheme == "wss" => handshake_h2(fetcher, url, protocols, initiator).map_err(|h2| if h2.is_empty() { e } else { h2 }),
+        Err(HandshakeError::Connection(e) | HandshakeError::Response(e)) => Err(e),
+        Ok(h) => Ok(h),
+    }
+}
+
+enum HandshakeError {
+    /// No HTTP/1.1 response.
+    Connection(String),
+    /// The server answered and refused.
+    Response(String),
+}
+
+/// The request headers both handshakes send (besides the HTTP/1.1
+/// Upgrade/Connection/Sec-WebSocket-Key ones), with the cookie context.
+fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], initiator: Option<&Url>) -> (Vec<(String, String)>, CookieContext) {
+    let mut headers: Vec<(String, String)> = vec![("Pragma".into(), "no-cache".into()), ("Cache-Control".into(), "no-cache".into()), ("User-Agent".into(), fetcher.user_agent.clone())];
+    if let Some(i) = initiator.filter(|i| i.is_http()) {
+        headers.push(("Origin".into(), i.origin()));
+    }
+    headers.push(("Sec-WebSocket-Version".into(), "13".into()));
+    headers.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
+    headers.push(("Accept-Language".into(), fetcher.accept_language.clone()));
+    let ctx = CookieContext::new(initiator, http_url, false, "GET");
+    if let Some(jar) = &fetcher.cookies {
+        if let Some(c) = jar.lock().unwrap().header_for_context(http_url, &ctx) {
+            headers.push(("Cookie".into(), c));
+        }
+    }
+    headers.push(("Sec-WebSocket-Extensions".into(), "permessage-deflate".into()));
+    if !protocols.is_empty() {
+        headers.push(("Sec-WebSocket-Protocol".into(), protocols.join(", ")));
+    }
+    (headers, ctx)
+}
+
+/// Store the response cookies, and check the negotiated subprotocol and
+/// extensions.
+fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, protocols: &[String], headers: &[(String, String)]) -> Result<(String, String, Option<Deflate>), String> {
+    let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+    if let Some(jar) = &fetcher.cookies {
+        let set: Vec<String> = headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
+        if !set.is_empty() {
+            jar.lock().unwrap().store_from_response(http_url, &set, ctx);
+        }
+    }
+    let protocol = get("sec-websocket-protocol").unwrap_or("").to_string();
+    if !protocol.is_empty() && !protocols.contains(&protocol) {
+        return Err("Error during WebSocket handshake: Sent non-empty 'Sec-WebSocket-Protocol' header but no response was received".into());
+    }
+    let extensions = get("sec-websocket-extensions").unwrap_or("").to_string();
+    let deflate = parse_extensions(&extensions).map_err(|e| format!("Error during WebSocket handshake: {e}"))?;
+    Ok((protocol, extensions, deflate))
+}
+
+/// RFC 8441 over a connection of its own. An empty error means HTTP/2 was
+/// not available (the HTTP/1.1 error is reported instead).
+fn handshake_h2(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, String> {
+    let port = url.port.or(url.default_port()).unwrap_or(443);
+    let Ok(c) = transport::connect(&url.scheme, &url.host, port, Alpn::H2OrHttp1, fetcher.timeout) else { return Err(String::new()) };
+    if !c.h2 {
+        return Err(String::new());
+    }
+    let conn = crate::h2::H2Conn::handshake(c.stream, fetcher.timeout).map_err(|e| e.to_string())?;
+    let mut http_url = url.clone();
+    http_url.scheme = "https".into();
+    let (headers, ctx) = handshake_headers(fetcher, &http_url, protocols, initiator);
+    let headers: Vec<(String, crate::RequestHeaderValue)> = headers.into_iter().map(|(k, v)| (k, v.into())).collect();
+    let mut path = if url.path.is_empty() { "/".to_string() } else { url.path.clone() };
+    if let Some(q) = &url.query {
+        path.push('?');
+        path.push_str(q);
+    }
+    let result = conn.open_tunnel("websocket", "https", &url.host_with_port(), &path, &headers);
+    let (status, response_headers, body, tunnel) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            conn.close();
+            return Err(format!("Error during WebSocket handshake: {e}"));
+        }
+    };
+    if status != 200 {
+        tunnel.shutdown();
+        return Err(format!("Error during WebSocket handshake: Unexpected response code: {status}"));
+    }
+    let (protocol, extensions, deflate) = match handshake_response(fetcher, &http_url, &ctx, protocols, &response_headers) {
+        Ok(r) => r,
+        Err(e) => {
+            tunnel.shutdown();
+            return Err(e);
+        }
+    };
+    Ok((Box::new(body), WsWriter::H2(tunnel), protocol, extensions, deflate))
+}
+
+fn handshake_h1(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<Handshake, HandshakeError> {
+    use HandshakeError::{Connection, Response};
     if fetcher.block_trackers && is_tracker_host(&url.host) {
-        return Err(format!("blocked ad/tracker host: {}", url.host));
+        return Err(Response(format!("blocked ad/tracker host: {}", url.host)));
     }
     let port = url.port.or(url.default_port()).unwrap_or(80);
-    let c = transport::connect(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout).map_err(|e| e.to_string())?;
+    let c = transport::connect(&url.scheme, &url.host, port, Alpn::Http1, fetcher.timeout).map_err(|e| Connection(e.to_string()))?;
     let mut conn = H1Conn::new(c.stream, false);
     let mut key_bytes = [0u8; 16];
     random_bytes(&mut key_bytes);
@@ -421,65 +548,40 @@ fn handshake(fetcher: &Fetcher, url: &Url, protocols: &[String], initiator: Opti
         u.scheme = if url.scheme == "wss" { "https".into() } else { "http".into() };
         u
     };
-    let mut headers: Vec<(String, String)> = vec![
-        ("Upgrade".into(), "websocket".into()),
-        ("Pragma".into(), "no-cache".into()),
-        ("Cache-Control".into(), "no-cache".into()),
-        ("User-Agent".into(), fetcher.user_agent.clone()),
-    ];
-    if let Some(i) = initiator.filter(|i| i.is_http()) {
-        headers.push(("Origin".into(), i.origin()));
-    }
-    headers.push(("Sec-WebSocket-Version".into(), "13".into()));
-    headers.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
-    headers.push(("Accept-Language".into(), fetcher.accept_language.clone()));
-    let ctx = CookieContext::new(initiator, &http_url, false, "GET");
-    if let Some(jar) = &fetcher.cookies {
-        if let Some(c) = jar.lock().unwrap().header_for_context(&http_url, &ctx) {
-            headers.push(("Cookie".into(), c));
+    let (common, ctx) = handshake_headers(fetcher, &http_url, protocols, initiator);
+    let mut headers: Vec<(String, String)> = vec![("Upgrade".into(), "websocket".into())];
+    for (k, v) in common {
+        if k == "Sec-WebSocket-Extensions" {
+            headers.push(("Sec-WebSocket-Key".into(), key.clone()));
         }
-    }
-    headers.push(("Sec-WebSocket-Key".into(), key.clone()));
-    headers.push(("Sec-WebSocket-Extensions".into(), "permessage-deflate".into()));
-    if !protocols.is_empty() {
-        headers.push(("Sec-WebSocket-Protocol".into(), protocols.join(", ")));
+        headers.push((k, v));
     }
     // write_request adds "Connection: keep-alive"; WebSocket needs Upgrade.
     let mut req_url = url.clone();
     req_url.fragment = None;
-    write_upgrade(&mut conn, &req_url, &headers).map_err(|e| e.to_string())?;
-    let head = h1::read_head(&mut conn.io).map_err(|e| e.to_string())?.ok_or("connection closed during handshake")?;
-    if let Some(jar) = &fetcher.cookies {
-        let set: Vec<String> = head.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
-        if !set.is_empty() {
-            jar.lock().unwrap().store_from_response(&http_url, &set, &ctx);
-        }
-    }
+    write_upgrade(&mut conn, &req_url, &headers).map_err(|e| Connection(e.to_string()))?;
+    let head = h1::read_head(&mut conn.io).map_err(|e| Connection(e.to_string()))?.ok_or_else(|| Connection("connection closed during handshake".into()))?;
     if head.status != 101 {
-        return Err(format!("Error during WebSocket handshake: Unexpected response code: {}", head.status));
+        let _ = handshake_response(fetcher, &http_url, &ctx, &[], &head.headers);
+        return Err(Response(format!("Error during WebSocket handshake: Unexpected response code: {}", head.status)));
     }
     if !head.get("upgrade").map(|v| v.eq_ignore_ascii_case("websocket")).unwrap_or(false) {
-        return Err("Error during WebSocket handshake: 'Upgrade' header is missing".into());
+        return Err(Response("Error during WebSocket handshake: 'Upgrade' header is missing".into()));
     }
     if !head.get("connection").map(|v| v.to_ascii_lowercase().split(',').any(|t| t.trim() == "upgrade")).unwrap_or(false) {
-        return Err("Error during WebSocket handshake: 'Connection' header is missing".into());
+        return Err(Response("Error during WebSocket handshake: 'Connection' header is missing".into()));
     }
     if head.get("sec-websocket-accept") != Some(accept_key(&key).as_str()) {
-        return Err("Error during WebSocket handshake: Incorrect 'Sec-WebSocket-Accept' header value".into());
+        return Err(Response("Error during WebSocket handshake: Incorrect 'Sec-WebSocket-Accept' header value".into()));
     }
-    let protocol = head.get("sec-websocket-protocol").unwrap_or("").to_string();
-    if !protocol.is_empty() && !protocols.contains(&protocol) {
-        return Err("Error during WebSocket handshake: Sent non-empty 'Sec-WebSocket-Protocol' header but no response was received".into());
-    }
-    let extensions = head.get("sec-websocket-extensions").unwrap_or("").to_string();
-    let deflate = parse_extensions(&extensions).map_err(|e| format!("Error during WebSocket handshake: {e}"))?;
+    let (protocol, extensions, deflate) = handshake_response(fetcher, &http_url, &ctx, protocols, &head.headers).map_err(Response)?;
     let leftover = conn.io.buffer().to_vec();
     let stream = conn.io.into_inner();
-    let (r, w): (ReadHalf, WriteHalf) = stream.split().map_err(|e| e.to_string())?;
+    let (r, w): (ReadHalf, WriteHalf) = stream.split().map_err(|e| Response(e.to_string()))?;
     r.set_read_timeout(None);
     w.set_write_timeout(Some(Duration::from_secs(30)));
     let reader: Box<dyn Read + Send> = Box::new(io::Cursor::new(leftover).chain(r));
-    Ok((reader, w, protocol, extensions, deflate))
+    Ok((reader, WsWriter::Tcp(w), protocol, extensions, deflate))
 }
 
 fn write_upgrade(conn: &mut H1Conn, url: &Url, headers: &[(String, String)]) -> io::Result<()> {

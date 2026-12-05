@@ -214,6 +214,9 @@ fn media_create(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
             Some(h) => PlayerSource::Mse(h),
             None => return Ok(Value::str("MediaSource not found")),
         }
+    } else if rabbithole_net::Url::parse_absolute(&url).is_some_and(|u| crate::csp::has_policies() && crate::csp::blocks(realm, "media-src", &u, false, None)) {
+        // Content Security Policy (media-src).
+        return Ok(Value::str("Refused to load media: Content Security Policy media-src"));
     } else if url.starts_with("blob:") {
         match crate::fetch::blob_url_response(&url) {
             Some(r) => PlayerSource::Bytes { data: r.body, mime: r.content_type },

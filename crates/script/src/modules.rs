@@ -121,6 +121,7 @@ impl NormalizedMap {
 pub(crate) fn install(realm: &mut Realm) {
     realm.set_module_loader(Box::new(load_module));
     realm.set_import_meta_hook(Box::new(decorate_import_meta));
+    realm.set_compile_strings_hook(crate::csp::ensure_can_compile_strings);
 }
 
 // ------------------------------------------------------------- import maps
@@ -378,7 +379,11 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     };
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
-    if url.scheme != "blob" && crate::csp::blocks_module(realm, directive, &url, nonce.as_deref(), false) {
+    let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, redirected: bool| match crate::csp::worker_graph_blocks(realm, u, redirected) {
+        Some(blocked) => blocked,
+        None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), redirected),
+    };
+    if url.scheme != "blob" && graph_check(realm, &url, false) {
         let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
         if !realm.is_dynamic_module_load() {
             host::log("error", &msg);
@@ -401,6 +406,7 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
             return Ok(id);
         }
     }
+    let mut guard = None;
     let resp = if url.scheme == "blob" {
         crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
     } else if let Some(r) = if kind == ModuleKind::JavaScript { wait_prefetched(realm, &key) } else { None } {
@@ -408,17 +414,49 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     } else {
         let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
         let mut request = module_request(&url, referer, kind);
+        // Content Security Policy for each redirect, before it is
+        // followed (during a module worker's graph fetch, against its
+        // creator's policies).
+        let in_worker_graph = !realm.is_dynamic_module_load() && crate::host::try_state().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.worker_graph_csp.is_some()));
+        let checked = if in_worker_graph {
+            crate::csp::worker_graph_redirect_check()
+        } else if crate::csp::has_policies() {
+            let redirect_kind = match kind {
+                ModuleKind::JavaScript => crate::csp::RedirectKind::ScriptElement { nonce: nonce.clone(), integrity: None, parser_inserted: false },
+                _ => crate::csp::RedirectKind::Url(directive),
+            };
+            crate::csp::redirect_check(redirect_kind)
+        } else {
+            None
+        };
+        if let Some((check, g)) = checked {
+            request.redirect_check = Some(check);
+            guard = Some(g);
+        }
         // Imports use the fetch options of the script that imports them.
         if let Some(p) = state().borrow().script_referrer_policies.get(referrer).copied() {
             request.referrer_policy = p;
         }
         with_env(|env| env.fetch(request))
     };
-    // Content Security Policy after a redirect: the final URL is checked
-    // too (with the directive of the module's type).
-    if let Ok(r) = &resp {
+    // Content Security Policy after a redirect: the redirect targets in
+    // violation are reported, else the final URL is checked (with the
+    // directive of the module's type).
+    let targets = guard.map(|g| g.take()).unwrap_or_default();
+    let mut redirect_blocked = false;
+    for target in &targets {
+        redirect_blocked |= graph_check(realm, target, true);
+    }
+    if redirect_blocked {
+        let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
+        if !realm.is_dynamic_module_load() {
+            host::log("error", &msg);
+        }
+        return Err(realm.throw_type_error(&msg));
+    }
+    if let (Ok(r), true) = (&resp, targets.is_empty()) {
         let redirected = r.url.without_fragment() != url.without_fragment();
-        if redirected && crate::csp::blocks_module(realm, directive, &r.url, nonce.as_deref(), true) {
+        if redirected && graph_check(realm, &r.url, true) {
             let msg = format!("Refused to load the module '{key}' because it violates the Content Security Policy");
             if !realm.is_dynamic_module_load() {
                 host::log("error", &msg);
@@ -478,6 +516,82 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
         prefetch_requests(realm, id);
     }
     Ok(id)
+}
+
+/// `N.workletLoad(url)`: fetch a worklet's module script graph (HTML
+/// "fetch a worklet script graph"): every module of the graph is a
+/// script-src-elem request of the document (checked before the request and
+/// after a redirect), and is compiled but not evaluated. Returns the
+/// top-level module's source, or null when a request is blocked or fails.
+pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    const MAX_MODULES: usize = 64;
+    let href = host::arg_str(realm, args, 0)?;
+    // Worklet module requests: CORS, with credentials for the same origin.
+    let destination = if host::arg_str(realm, args, 1)? == "audio" { rabbithole_net::Destination::AudioWorklet } else { rabbithole_net::Destination::PaintWorklet };
+    let Some(top) = Url::parse_absolute(&href) else { return Ok(Value::Null) };
+    let referer = crate::window::referrer_source(with_env(|env| env.document_url()));
+    let mut queue = vec![top];
+    let mut seen = HashSet::new();
+    let mut top_source = None;
+    while let Some(url) = queue.pop() {
+        if !seen.insert(url.without_fragment().to_string()) {
+            continue;
+        }
+        if seen.len() > MAX_MODULES {
+            return Ok(Value::Null);
+        }
+        let local = url.scheme == "blob";
+        if !local && crate::csp::blocks(realm, "script-src-elem", &url, false, None) {
+            return Ok(Value::Null);
+        }
+        let key = url.to_string();
+        let mut guard = None;
+        let resp = if local {
+            crate::fetch::blob_url_response(&key).ok_or_else(|| format!("no blob for {key}"))
+        } else {
+            let mut request = module_request(&url, referer.clone(), ModuleKind::JavaScript).with_dest(destination).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            if let Some((check, g)) = crate::csp::redirect_check(crate::csp::RedirectKind::Url("script-src-elem")) {
+                request.redirect_check = Some(check);
+                guard = Some(g);
+            }
+            with_env(|env| env.fetch(request))
+        };
+        // Redirects refused (or reported) by a policy, else the final URL.
+        let targets = guard.map(|g| g.take()).unwrap_or_default();
+        let mut blocked = false;
+        for target in &targets {
+            blocked |= crate::csp::blocks(realm, "script-src-elem", target, true, None);
+        }
+        let Ok(resp) = resp else { return Ok(Value::Null) };
+        if blocked || (targets.is_empty() && !local && resp.url.without_fragment() != url.without_fragment() && crate::csp::blocks(realm, "script-src-elem", &resp.url, true, None)) {
+            return Ok(Value::Null);
+        }
+        if resp.status >= 400 || !ModuleKind::JavaScript.accepts(&url, &resp.content_type) {
+            return Ok(Value::Null);
+        }
+        let text = utf8_decode(&resp.body);
+        let base = if local { key.clone() } else { resp.url.to_string() };
+        let Ok(id) = realm.compile_module(&text, &base) else { return Ok(Value::Null) };
+        for request in realm.module_requests(id).to_vec() {
+            let (specifier, _) = rabbithole_js::modules::split_module_request(&request);
+            match resolve_from(&base, specifier) {
+                Ok(u) => queue.push(u),
+                Err(_) => return Ok(Value::Null),
+            }
+        }
+        top_source.get_or_insert(text);
+    }
+    Ok(top_source.map_or(Value::Null, |s| Value::str(&s)))
+}
+
+/// `N.workletFunction(params, source, url)`: a worklet module's code (already
+/// allowed as a script-src request) as a function of `params`, compiled
+/// without the string-compilation check of `new Function`.
+pub(crate) fn worklet_function_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let params = host::arg_str(realm, args, 0)?;
+    let source = host::arg_str(realm, args, 1)?;
+    let url = host::arg_str(realm, args, 2)?;
+    realm.eval(&format!("(function({params}) {{\n{source}\n}})"), &url)
 }
 
 /// A module script request with the document's referrer policy.

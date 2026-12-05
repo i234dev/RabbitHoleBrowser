@@ -1023,6 +1023,13 @@ fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, m
     Value::Object(o)
 }
 
+/// A `basic` Response object for a network response (a service worker's
+/// navigation preload response).
+pub(crate) fn make_network_response(realm: &mut Realm, r: &rabbithole_net::Response) -> Value {
+    let text = r.status_text.clone().unwrap_or_else(|| status_text(r.status).to_string());
+    make_response(realm, &r.url.to_string(), r.status, &text, r.headers.clone(), Some(r.body.clone()), "basic")
+}
+
 fn status_text(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1553,9 +1560,28 @@ pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: 
 
 /// The request's Web IDL Headers view interprets every wire octet
 /// independently, even when the sequence would also decode as UTF-8.
+/// The Request a service worker's FetchEvent exposes for `source`: its
+/// mode, credentials mode, redirect mode, destination, referrer policy and
+/// referrer (after the policy is applied, as main fetch does before
+/// handling the fetch).
 pub(crate) fn make_network_request(realm: &mut Realm, source: &Request) -> Value {
     let headers = source.headers.iter().map(|(name, value)| (name.clone(), value.to_byte_string())).collect();
-    make_request(realm, &source.url.to_string(), &source.method, headers, source.body.as_ref().map(|body| body.data.clone()))
+    let request = make_request(realm, &source.url.to_string(), &source.method, headers, source.body.as_ref().map(|body| body.data.clone()));
+    let Some(id) = request.as_object() else { return request };
+    realm.native_root(request.clone());
+    let referrer = source.referer.as_ref().and_then(|r| rabbithole_net::cors::referrer_for(r, &source.url, source.referrer_policy)).unwrap_or_default();
+    let mode = source.mode.map_or("no-cors", rabbithole_net::RequestMode::as_str);
+    for (name, value) in [
+        ("mode", mode),
+        ("credentials", credentials_name(source.credentials)),
+        ("redirect", redirect_name(source.redirect)),
+        ("destination", source.dest.as_str()),
+        ("referrerPolicy", source.referrer_policy.as_str()),
+        ("referrer", referrer.as_str()),
+    ] {
+        set_slot(realm, id, name, Value::str(value));
+    }
+    request
 }
 
 fn navigation_of(realm: &mut Realm, input: &Value) -> JsResult<Option<Request>> {

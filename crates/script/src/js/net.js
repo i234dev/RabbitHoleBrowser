@@ -585,20 +585,22 @@
       ws.dispatchEvent(new g.CloseEvent('close', { wasClean: false, code: 1006, reason: '' }));
     }, 0);
   }
+  const wsState = (o) => { const st = o != null && typeof o === 'object' ? o[S] : undefined; if (!st || !('binaryType' in st)) throw new TypeError('Illegal invocation'); return st; };
   class WebSocket extends g.EventTarget {
     constructor(url, protocols = []) {
       super();
       if (arguments.length < 1) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
       let u;
-      try { u = new URL(url, document.baseURI); } catch (e) { throw domError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError'); }
+      try { u = new URL(url, g.document ? g.document.baseURI : g.location.href); } catch (e) { throw domError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError'); }
       if (u.protocol === 'http:') u.protocol = 'ws:';
       if (u.protocol === 'https:') u.protocol = 'wss:';
       if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw domError(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
-      if (u.hash) throw domError("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash + "'). Fragment identifiers are not allowed in WebSocket URLs.", 'SyntaxError');
+      // (An empty fragment counts: `hash` is then empty, `href` ends in '#'.)
+      if (u.href.includes('#')) throw domError("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash + "'). Fragment identifiers are not allowed in WebSocket URLs.", 'SyntaxError');
       const list = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
-      if (new Set(list).size !== list.length) throw domError("Failed to construct 'WebSocket': The subprotocol is duplicated.", 'SyntaxError');
+      if (new Set(list.map(p => p.toLowerCase())).size !== list.length) throw domError("Failed to construct 'WebSocket': The subprotocol is duplicated.", 'SyntaxError');
       for (const p of list) if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw domError(`Failed to construct 'WebSocket': The subprotocol '${p}' is invalid.`, 'SyntaxError');
-      hidden(this, S, { url: u.href, state: 0, binaryType: 'blob', protocol: '', extensions: '', buffered: 0, id: null });
+      hidden(this, S, { url: u.href, state: 0, binaryType: 'blob', protocol: '', extensions: '', buffered: 0, recent: 0, id: null });
       const id = N.wsOpen(this, u.href, list);
       if (typeof id === 'number') this[S].id = id;
       else failSocket(this);
@@ -608,12 +610,14 @@
     get bufferedAmount() {
       const st = this[S];
       const info = st.id !== null && st.state === 1 ? N.connInfo(st.id) : null;
-      return st.buffered + (info ? info.bufferedAmount : 0);
+      // Bytes sent in the current task count until a later task, however
+      // fast the connection drains them.
+      return st.buffered + Math.max(info ? info.bufferedAmount : 0, st.recent);
     }
     get extensions() { return this[S].extensions; }
     get protocol() { return this[S].protocol; }
     get binaryType() { return this[S].binaryType; }
-    set binaryType(v) { if (v === 'blob' || v === 'arraybuffer') this[S].binaryType = v; }
+    set binaryType(v) { const st = wsState(this); if (v === 'blob' || v === 'arraybuffer') st.binaryType = v; }
     send(data) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
       const st = this[S];
@@ -623,11 +627,18 @@
       // After close() the data only counts towards bufferedAmount.
       if (st.state > 1 || st.id === null) { st.buffered += byteLen(data); return; }
       if (data instanceof DataView) data = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (!st.recent) setTimeout(() => { st.recent = 0; }, 0);
+      st.recent += byteLen(data);
       N.wsSend(st.id, data, isText);
     }
-    close(code, reason) {
+    close(code = undefined, reason = undefined) {
+      wsState(this);
       if (code !== undefined) {
-        code = Number(code) & 0xffff;
+        // WebIDL [Clamp] unsigned short.
+        code = Number(code);
+        code = Number.isNaN(code) ? 0 : Math.min(Math.max(code, 0), 0xffff);
+        const f = Math.floor(code);
+        code = code - f > 0.5 || (code - f === 0.5 && f % 2) ? f + 1 : f;
         if (code !== 1000 && !(code >= 3000 && code <= 4999)) throw domError(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
       }
       if (reason !== undefined && new TextEncoder().encode(String(reason)).length > 123) throw domError("Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes.", 'SyntaxError');
@@ -652,7 +663,7 @@
       super();
       if (arguments.length < 1) throw new TypeError("Failed to construct 'EventSource': 1 argument required, but only 0 present.");
       let u;
-      try { u = new URL(url, document.baseURI); } catch (e) { throw domError(`Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`, 'SyntaxError'); }
+      try { u = new URL(url, g.document ? g.document.baseURI : g.location.href); } catch (e) { throw domError(`Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`, 'SyntaxError'); }
       const creds = !!(init && init.withCredentials);
       hidden(this, S, { url: u.href, state: 0, withCredentials: creds, lastId: '', retry: 3000, ctrl: null, id: null });
       const id = N.sseOpen(this, u.href, creds);

@@ -762,12 +762,21 @@
     if (!swWorkers.has(id)) swWorkers.set(id, make(ServiceWorker, { id }));
     return swWorkers.get(id);
   };
+  // WebIDL: a promise-returning operation called on the wrong object, or
+  // with too few arguments, rejects with a TypeError.
+  const swBrand = (o, C) => o instanceof C && o[S] !== undefined;
+  const illegal = () => Promise.reject(new TypeError('Illegal invocation'));
+  const tooFew = (name, n) => Promise.reject(new TypeError(`Failed to execute '${name}': ${n} argument${n === 1 ? '' : 's'} required.`));
   class NavigationPreloadManager {
     constructor() { ILLEGAL(); }
-    enable() { return Promise.reject(domError('Navigation preload is not implemented.', 'NotSupportedError')); }
-    disable() { return Promise.resolve(); }
-    setHeaderValue() { return Promise.reject(domError('Navigation preload is not implemented.', 'NotSupportedError')); }
-    getState() { return Promise.resolve({ enabled: false, headerValue: 'true' }); }
+    enable() { if (!swBrand(this, NavigationPreloadManager)) return illegal(); return Promise.resolve().then(() => { N.swPreload(this[S].registration, 'enable', ''); }); }
+    disable() { if (!swBrand(this, NavigationPreloadManager)) return illegal(); return Promise.resolve().then(() => { N.swPreload(this[S].registration, 'disable', ''); }); }
+    setHeaderValue(value) {
+      if (!swBrand(this, NavigationPreloadManager)) return illegal();
+      if (!arguments.length) return tooFew('setHeaderValue', 1);
+      return Promise.resolve().then(() => { N.swPreload(this[S].registration, 'header', String(value)); });
+    }
+    getState() { if (!swBrand(this, NavigationPreloadManager)) return illegal(); return Promise.resolve().then(() => N.swPreload(this[S].registration, 'state', '')); }
   }
   tag(NavigationPreloadManager, 'NavigationPreloadManager');
   function swRegister(url, options, update) {
@@ -797,11 +806,12 @@
     get updateViaCache() { const r = swRegData(this[S].id); return r ? r.cache : 'imports'; }
     get cookies() { return null; }
     update() {
+      if (!swBrand(this, ServiceWorkerRegistration)) return illegal();
       const r = swRegData(this[S].id);
       if (!r || !r.registered) return Promise.reject(domError('The registration was unregistered.', 'InvalidStateError'));
       return swRegister(r.script, { scope: r.scope, updateViaCache: r.cache }, true);
     }
-    unregister() { return Promise.resolve(N.swUnregister(this[S].id)); }
+    unregister() { if (!swBrand(this, ServiceWorkerRegistration)) return illegal(); return Promise.resolve(N.swUnregister(this[S].id)); }
     showNotification() { return Promise.reject(new TypeError('No notification permission has been granted for this origin.')); }
     getNotifications() { return Promise.resolve([]); }
   }
@@ -809,15 +819,16 @@
   N.installHandlers(ServiceWorkerRegistration.prototype, ['updatefound']);
   const swRegistration = id => {
     if (id === null || id === undefined) return null;
-    if (!swRegistrations.has(id)) swRegistrations.set(id, make(ServiceWorkerRegistration, { id, preload: make(NavigationPreloadManager) }));
+    if (!swRegistrations.has(id)) swRegistrations.set(id, make(ServiceWorkerRegistration, { id, preload: make(NavigationPreloadManager, { registration: id }) }));
     return swRegistrations.get(id);
   };
   class ServiceWorkerContainer extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
-    get controller() { return swWorker(swSnapshot().controller); }
+    get controller() { if (!swBrand(this, ServiceWorkerContainer)) throw new TypeError('Illegal invocation'); return swWorker(swSnapshot().controller); }
     get ready() { swReady(); return this[S].ready; }
     register(url, options = {}) { if (!arguments.length) return Promise.reject(new TypeError('A service worker script URL is required.')); return swRegister(url, options, false); }
     getRegistration(url = undefined) {
+      if (!swBrand(this, ServiceWorkerContainer)) return illegal();
       return Promise.resolve().then(() => {
         const target = new URL(url === undefined ? g.location.href : `${url}`, swBase());
         if (target.origin !== g.location.origin) throw domError('The client URL has a different origin.', 'SecurityError');
@@ -826,14 +837,14 @@
         return regs.length ? swRegistration(regs[0].id) : undefined;
       });
     }
-    getRegistrations() { return Promise.resolve(swSnapshot().registrations.filter(r => r.registered).map(r => swRegistration(r.id))); }
+    getRegistrations() { if (!swBrand(this, ServiceWorkerContainer)) return illegal(); return Promise.resolve(swSnapshot().registrations.filter(r => r.registered).map(r => swRegistration(r.id))); }
     startMessages() { this[S].enabled = true; swFlushMessages(); }
   }
   tag(ServiceWorkerContainer, 'ServiceWorkerContainer');
   N.installHandlers(ServiceWorkerContainer.prototype, ['controllerchange', 'message', 'messageerror']);
   // Setting onmessage enables the client message queue, like startMessages().
   const swOnMessage = Object.getOwnPropertyDescriptor(ServiceWorkerContainer.prototype, 'onmessage');
-  Object.defineProperty(ServiceWorkerContainer.prototype, 'onmessage', { get: swOnMessage.get, set(v) { swOnMessage.set.call(this, v); this.startMessages(); }, configurable: true, enumerable: true });
+  Object.defineProperty(ServiceWorkerContainer.prototype, 'onmessage', { get: swOnMessage.get, set: Object.getOwnPropertyDescriptor({ set onmessage(v) { swOnMessage.set.call(this, v); this.startMessages(); } }, 'onmessage').set, configurable: true, enumerable: true });
   for (const [n, C] of [['ServiceWorker', ServiceWorker], ['ServiceWorkerRegistration', ServiceWorkerRegistration], ['ServiceWorkerContainer', ServiceWorkerContainer], ['NavigationPreloadManager', NavigationPreloadManager]]) define(n, C);
   let readyResolve;
   const swContainer = make(ServiceWorkerContainer, { ready: new Promise(resolve => { readyResolve = resolve; }), settled: false, enabled: false, queue: [], scheduled: false });
@@ -962,15 +973,22 @@
   };
   class Cache {
     constructor() { ILLEGAL(); }
-    match(req, opts = {}) { return this.matchAll(req, opts).then(list => list[0]); }
-    matchAll(req, opts = {}) {
+    match(req, opts = {}) {
+      if (!swBrand(this, Cache)) return illegal();
+      if (!arguments.length) return tooFew('match', 1);
+      return this.matchAll(req, opts).then(list => list[0]);
+    }
+    matchAll(req = undefined, opts = {}) {
+      if (!swBrand(this, Cache)) return illegal();
       return Promise.resolve().then(() => {
         const request = req === undefined ? null : cacheRequest(req);
         return cacheEntries(this[S], request, opts, true).entries.filter(e => cacheMatches(e.record, request, opts)).map(cacheDecode);
       });
     }
-    add(req) { return this.addAll([req]); }
+    add(req) { if (!swBrand(this, Cache)) return illegal(); if (!arguments.length) return tooFew('add', 1); return this.addAll([req]); }
     addAll(reqs) {
+      if (!swBrand(this, Cache)) return illegal();
+      if (!arguments.length) return tooFew('addAll', 1);
       return Promise.resolve().then(() => {
         const requests = Array.from(reqs, cacheRequest);
         const urls = requests.map(cacheURL);
@@ -984,6 +1002,8 @@
     }
     put(req, response) { return Promise.resolve().then(() => cacheEncode(req, response)).then(e => cacheStoreBatch(this[S], [e])); }
     delete(req, opts = {}) {
+      if (!swBrand(this, Cache)) return illegal();
+      if (!arguments.length) return tooFew('delete', 1);
       return Promise.resolve().then(() => {
         const request = cacheRequest(req);
         for (;;) {
@@ -993,7 +1013,8 @@
         }
       });
     }
-    keys(req, opts = {}) {
+    keys(req = undefined, opts = {}) {
+      if (!swBrand(this, Cache)) return illegal();
       return Promise.resolve().then(() => {
         const request = req === undefined ? null : cacheRequest(req);
         return cacheEntries(this[S], request, opts).entries.filter(e => cacheMatches(e.record, request, opts)).map(e => new g.Request(e.record.request.url, { headers: e.record.request.headers }));
@@ -1004,6 +1025,8 @@
   class CacheStorage {
     constructor() { ILLEGAL(); }
     match(req, opts = {}) {
+      if (!(this instanceof CacheStorage)) return illegal();
+      if (!arguments.length) return tooFew('match', 1);
       return Promise.resolve().then(() => {
         const names = opts.cacheName !== undefined ? [String(opts.cacheName)] : cacheOp('names');
         return names.reduce((p, name) => p.then(hit => {
@@ -1013,16 +1036,16 @@
         }), Promise.resolve(undefined));
       });
     }
-    has(name) { return Promise.resolve().then(() => cacheOp('names').includes(String(name))); }
-    open(name) { return Promise.resolve().then(() => make(Cache, cacheOp('open', 0, String(name)))); }
-    delete(name) { return Promise.resolve().then(() => cacheOp('delete', 0, String(name))); }
-    keys() { return Promise.resolve().then(() => cacheOp('names')); }
+    has(name) { if (!(this instanceof CacheStorage)) return illegal(); if (!arguments.length) return tooFew('has', 1); return Promise.resolve().then(() => cacheOp('names').includes(String(name))); }
+    open(name) { if (!(this instanceof CacheStorage)) return illegal(); if (!arguments.length) return tooFew('open', 1); return Promise.resolve().then(() => make(Cache, cacheOp('open', 0, String(name)))); }
+    delete(name) { if (!(this instanceof CacheStorage)) return illegal(); if (!arguments.length) return tooFew('delete', 1); return Promise.resolve().then(() => cacheOp('delete', 0, String(name))); }
+    keys() { if (!(this instanceof CacheStorage)) return illegal(); return Promise.resolve().then(() => cacheOp('names')); }
   }
   tag(CacheStorage, 'CacheStorage');
   define('Cache', Cache);
   define('CacheStorage', CacheStorage);
   const caches = make(CacheStorage);
-  Object.defineProperty(g, 'caches', { get() { return caches; }, configurable: true, enumerable: true });
+  Object.defineProperty(g, 'caches', { get: Object.getOwnPropertyDescriptor({ get caches() { if (this !== g && this !== undefined && this !== null) throw new TypeError('Illegal invocation'); return caches; } }, 'caches').get, configurable: true, enumerable: true });
 
   // Scroll methods return a promise settled when the scroll completes
   // (CSSOM View): scrolling here is instant, so it is already settled.

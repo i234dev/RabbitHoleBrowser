@@ -251,6 +251,9 @@ pub enum Destination {
     Script,
     Worker,
     SharedWorker,
+    /// Worklet module scripts (`Worklet.addModule()`).
+    AudioWorklet,
+    PaintWorklet,
     Font,
     Audio,
     Video,
@@ -269,6 +272,8 @@ impl Destination {
             Self::Script => "script",
             Self::Worker => "worker",
             Self::SharedWorker => "sharedworker",
+            Self::AudioWorklet => "audioworklet",
+            Self::PaintWorklet => "paintworklet",
             Self::Font => "font",
             Self::Audio => "audio",
             Self::Video => "video",
@@ -286,7 +291,7 @@ impl Destination {
         match self {
             Destination::Document | Destination::Frame | Destination::IFrame => Priority::Highest,
             Destination::Style => Priority::Highest,
-            Destination::Script | Destination::Worker | Destination::SharedWorker => Priority::High,
+            Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet => Priority::High,
             Destination::Font => Priority::High,
             Destination::Empty => Priority::Medium,
             Destination::Image | Destination::Audio | Destination::Video => Priority::Low,
@@ -298,7 +303,7 @@ impl Destination {
         match self {
             Destination::Document | Destination::Frame | Destination::IFrame => 0,
             Destination::Style => 1,
-            Destination::Script | Destination::Worker | Destination::SharedWorker => 2,
+            Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet => 2,
             Destination::Font => 3,
             Destination::Empty => 4,
             Destination::Image | Destination::Audio | Destination::Video => 5,
@@ -311,6 +316,18 @@ impl Destination {
 pub struct NavigationRedirectContext {
     site: &'static str,
     same_site_chain: bool,
+}
+
+/// A check of each redirect target before it is fetched (Fetch "main
+/// fetch" runs Content Security Policy's "should request be blocked" for
+/// every redirect): `true` blocks the request with a network error.
+#[derive(Clone)]
+pub struct RedirectCheck(pub std::sync::Arc<dyn Fn(&Url) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for RedirectCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedirectCheck")
+    }
 }
 
 /// A request: method, URL, optional body, extra headers and referer.
@@ -344,6 +361,8 @@ pub struct Request {
     pub cache: CacheMode,
     /// Override the destination's default priority.
     pub priority: Option<Priority>,
+    /// Checked for every redirect target (`None`: nothing to check).
+    pub redirect_check: Option<RedirectCheck>,
 }
 
 impl Request {
@@ -364,6 +383,7 @@ impl Request {
             referrer_policy: ReferrerPolicy::default(),
             cache: CacheMode::Default,
             priority: None,
+            redirect_check: None,
         }
     }
     /// Continue a manually followed GET navigation with the same privacy,
@@ -412,6 +432,10 @@ impl Request {
     }
     pub fn with_redirect(mut self, r: RedirectMode) -> Request {
         self.redirect = r;
+        self
+    }
+    pub fn with_redirect_check(mut self, check: Option<RedirectCheck>) -> Request {
+        self.redirect_check = check;
         self
     }
     pub fn with_referrer_policy(mut self, p: ReferrerPolicy) -> Request {
@@ -1754,6 +1778,9 @@ impl Fetcher {
                             policy = p;
                         }
                         let next = next.without_fragment();
+                        if req.redirect_check.as_ref().is_some_and(|check| (check.0)(&next)) {
+                            return Err(FetchError::Other(format!("redirect to {next} blocked by Content Security Policy")));
+                        }
                         // Fetch §4.4 (HTTP-redirect fetch): any request
                         // redirected away from a cross-origin URL has a
                         // tainted origin (`Origin: null` from then on).
@@ -1774,7 +1801,7 @@ impl Fetcher {
             }
             // Fetch §4.1 (main fetch): script-like destinations refuse
             // audio/*, image/*, video/* and text/csv responses.
-            if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker) && script_mime_blocked(&hop.headers) {
+            if matches!(req.dest, Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet) && script_mime_blocked(&hop.headers) {
                 return Err(FetchError::Other(format!("{url}: MIME type not allowed for scripts")));
             }
             let (status, headers, body, kind) = match tainting {
@@ -2078,7 +2105,7 @@ fn default_mode(dest: Destination) -> &'static str {
         Destination::Document | Destination::Frame | Destination::IFrame => "navigate",
         Destination::Image | Destination::Style | Destination::Script | Destination::Audio | Destination::Video => "no-cors",
         Destination::Worker | Destination::SharedWorker => "same-origin",
-        Destination::Font | Destination::Empty => "cors",
+        Destination::Font | Destination::Empty | Destination::AudioWorklet | Destination::PaintWorklet => "cors",
     }
 }
 
@@ -2087,7 +2114,7 @@ fn default_accept(dest: Destination) -> &'static str {
         Destination::Document | Destination::Frame | Destination::IFrame => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::Style => "text/css,*/*;q=0.1",
-        Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::Font | Destination::Empty => "*/*",
+        Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet | Destination::Font | Destination::Empty => "*/*",
         Destination::Audio | Destination::Video => "*/*",
     }
 }

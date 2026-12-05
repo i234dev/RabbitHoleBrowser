@@ -563,6 +563,7 @@ impl ScriptHost {
             workers: Default::default(),
             worker_info: worker.clone(),
             worker_csp: None,
+            worker_graph_csp: None,
             trusted_types_cache: std::cell::Cell::new(None),
             worker_referrer_policy: None,
             script_referrer_policies: HashMap::default(),
@@ -1392,6 +1393,14 @@ impl ScriptHost {
         })
     }
 
+    /// Report the Content Security Policy violations of a request for
+    /// `url` made by element `node` (`effective`: its effective directive,
+    /// e.g. `img-src`) at the element; returns whether a policy blocks it.
+    pub fn csp_report_url(&mut self, env: &mut dyn HostEnv, effective: &str, node: NodeId, url: &Url) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, false, Some(n)))
+    }
+
     /// The referrer policy of requests from this realm: a worker's own,
     /// else the document's.
     pub(crate) fn request_referrer_policy(&self, env: &dyn HostEnv) -> rabbithole_net::ReferrerPolicy {
@@ -1416,9 +1425,26 @@ impl ScriptHost {
         self.state.borrow_mut().worker_csp = Some(policies);
     }
 
-    /// `document_url` as a request's referrer source: the URL scripts moved
-    /// the document to (same origin), else `document_url`.
-    pub(crate) fn referrer_source(&self, document_url: rabbithole_net::Url) -> rabbithole_net::Url {
+    /// Start (`Some(creator policies)`) or end (`None`, returning the
+    /// violations found) a module worker's top-level graph fetch.
+    pub(crate) fn set_worker_graph_csp(&self, creator: Option<Vec<rabbithole_net::csp::Policy>>) -> Vec<(rabbithole_net::csp::Violation, rabbithole_net::Url)> {
+        let mut st = self.state.borrow_mut();
+        let old = std::mem::replace(&mut st.worker_graph_csp, creator.map(|p| (p, Vec::new())));
+        old.map(|(_, v)| v).unwrap_or_default()
+    }
+
+    /// The document's URL as a request's referrer source: the URL scripts
+    /// moved the document to (same origin), else the document URL; an
+    /// about:srcdoc document's requests are referred by its creator (its
+    /// fallback base URL).
+    pub(crate) fn referrer_source(&self, env: &mut dyn HostEnv) -> rabbithole_net::Url {
+        let document_url = env.document_url();
+        if document_url.scheme == "about" && document_url.path == "srcdoc" {
+            let base = env.base_url();
+            if base.is_http() {
+                return base;
+            }
+        }
         self.location_override()
             .and_then(|href| rabbithole_net::Url::parse_absolute(&href))
             .filter(|url| url.origin() == document_url.origin())

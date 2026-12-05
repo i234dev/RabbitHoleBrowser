@@ -148,6 +148,11 @@ impl std::fmt::Debug for Root {
 
 pub type ConsoleSink = Box<dyn FnMut(&str, String)>;
 
+/// HostEnsureCanCompileStrings: called with the compilation type
+/// (`"eval"` or `"Function"`) and the source before code is compiled from
+/// strings (`eval`, the Function constructors); an error refuses it.
+pub type CompileStringsHook = fn(&mut Realm, &str, &str) -> crate::interop::JsResult<()>;
+
 /// Smallest growth of the thread's memory that triggers a collection (see
 /// [`Realm::maybe_gc`]).
 pub const GC_MIN_BYTES: isize = 4 << 20;
@@ -244,6 +249,8 @@ pub struct Realm {
     pub frames: Vec<Frame>,
     roots: Rc<RefCell<RootTable>>,
     pub console_sink: Option<ConsoleSink>,
+    /// See [`CompileStringsHook`]; `None`: always allowed.
+    pub compile_strings_hook: Option<CompileStringsHook>,
     /// Template objects by (code, site), with the realm of the code.
     pub template_cache: HashMap<(usize, u32), (ObjectId, u16)>,
     /// Depth of native calls currently on the Rust stack.
@@ -561,6 +568,7 @@ impl Realm {
             frames: Vec::new(),
             roots: Rc::new(RefCell::new(RootTable::default())),
             console_sink: None,
+            compile_strings_hook: None,
             template_cache: HashMap::new(),
             native_depth: 0,
             gc_block: 0,
@@ -1003,6 +1011,20 @@ impl Realm {
 
     pub fn root_object(&mut self, id: ObjectId) -> Root {
         self.root(Value::Object(id))
+    }
+
+    /// Install the host's HostEnsureCanCompileStrings check.
+    pub fn set_compile_strings_hook(&mut self, hook: CompileStringsHook) {
+        self.compile_strings_hook = Some(hook);
+    }
+
+    /// HostEnsureCanCompileStrings for `kind` (`"eval"`, `"Function"`).
+    #[inline]
+    pub fn ensure_can_compile_strings(&mut self, kind: &str, source: &str) -> crate::interop::JsResult<()> {
+        match self.compile_strings_hook {
+            None => Ok(()),
+            Some(hook) => hook(self, kind, source),
+        }
     }
 
     // ------------------------------------------------------------ console

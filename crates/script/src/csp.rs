@@ -23,6 +23,9 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
         return list;
     }
     let (url, headers) = with_env(|env| (env.document_url(), env.csp_headers()));
+    // An about:srcdoc document's 'self' is its creator's (its fallback
+    // base URL).
+    let url = if url.scheme == "about" && url.path == "srcdoc" { Some(with_env(|env| env.base_url())).filter(|b| b.is_http()).unwrap_or(url) } else { url };
     let mut out: Vec<Policy> = headers.iter().flat_map(|(value, report_only)| csp::parse_header(value, &url, *report_only)).collect();
     // <meta http-equiv> policies count only as children of <head>.
     let metas: Vec<String> = with_doc(0, |doc| {
@@ -84,6 +87,95 @@ pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected: 
     blocked
 }
 
+/// How the redirect targets of a request are checked: by URL for an
+/// effective directive, or as an external script element's request.
+#[derive(Clone)]
+pub(crate) enum RedirectKind {
+    Url(&'static str),
+    ScriptElement { nonce: Option<String>, integrity: Option<String>, parser_inserted: bool },
+}
+
+/// The redirect targets a request's [`rabbithole_net::RedirectCheck`]
+/// found in violation (blocked or report-only), to report once the fetch
+/// returns.
+pub(crate) struct RedirectGuard {
+    hits: std::sync::Arc<std::sync::Mutex<Vec<Url>>>,
+}
+
+impl RedirectGuard {
+    /// The redirect targets in violation, in order.
+    pub(crate) fn take(&self) -> Vec<Url> {
+        std::mem::take(&mut *self.hits.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// A check of each redirect target of a request against the realm's CSP
+/// list (Fetch runs "should request be blocked" before following a
+/// redirect). `None` without policies (a cached flag), or when no policy
+/// has a directive for the request.
+pub(crate) fn redirect_check(kind: RedirectKind) -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+    if !has_policies() {
+        return None;
+    }
+    redirect_check_with(policies(), kind)
+}
+
+/// During a module worker's top-level graph fetch: a check of the
+/// redirects of a static import against the creator's policies, as
+/// worker-src requests.
+pub(crate) fn worker_graph_redirect_check() -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+    let st = crate::host::try_state()?;
+    let policies = st.try_borrow().ok()?.worker_graph_csp.as_ref()?.0.clone();
+    redirect_check_with(policies, RedirectKind::Url("worker-src"))
+}
+
+fn redirect_check_with(policies: Vec<Policy>, kind: RedirectKind) -> Option<(rabbithole_net::RedirectCheck, RedirectGuard)> {
+    let effective = match &kind {
+        RedirectKind::Url(d) => d,
+        RedirectKind::ScriptElement { .. } => "script-src-elem",
+    };
+    if !policies.iter().any(|p| csp::fallback_list(effective).iter().any(|n| p.directive(n).is_some())) {
+        return None;
+    }
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let found = hits.clone();
+    let check = move |url: &Url| {
+        let violations = match &kind {
+            RedirectKind::Url(d) => csp::check_url(&policies, d, url, true),
+            RedirectKind::ScriptElement { nonce, integrity, parser_inserted } => csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), *parser_inserted, true),
+        };
+        if violations.is_empty() {
+            return false;
+        }
+        found.lock().unwrap_or_else(|e| e.into_inner()).push(url.clone());
+        violations.iter().any(|v| !v.report_only)
+    };
+    Some((rabbithole_net::RedirectCheck(std::sync::Arc::new(check)), RedirectGuard { hits }))
+}
+
+/// During a module worker's top-level graph fetch, check a static import
+/// of `url` as a worker-src request of the worker's creator (HTML's
+/// "fetch a module worker script graph" fetches with the outside
+/// settings); violations are queued for the creator. `None` otherwise.
+pub(crate) fn worker_graph_blocks(realm: &Realm, url: &Url, redirected: bool) -> Option<bool> {
+    if realm.is_dynamic_module_load() {
+        return None;
+    }
+    let st = crate::host::try_state()?;
+    let mut s = st.try_borrow_mut().ok()?;
+    let (policies, queue) = s.worker_graph_csp.as_mut()?;
+    let violations = csp::check_url(policies, "worker-src", url, redirected);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    queue.extend(violations.into_iter().map(|v| (v, url.clone())));
+    Some(blocked)
+}
+
+/// Report a violation found elsewhere (a worker's graph fetch) in the
+/// running realm.
+pub(crate) fn report_violation(realm: &mut Realm, violation: &Violation, blocked: &Url) {
+    report(realm, violation, blocked, None);
+}
+
 /// Check an external `<script>` element's request for `url` (its nonce
 /// and integrity attributes count, see `csp::check_script_element`).
 pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected: bool) -> bool {
@@ -91,7 +183,8 @@ pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, pa
     if policies.is_empty() {
         return false;
     }
-    let (nonce, integrity) = with_doc(n.doc, |doc| (doc.attr(n.node, "nonce").map(str::to_owned), doc.attr(n.node, "integrity").map(str::to_owned)));
+    let nonce = crate::reflect::element_nonce(n);
+    let integrity = with_doc(n.doc, |doc| doc.attr(n.node, "integrity").map(str::to_owned));
     let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected);
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
@@ -108,7 +201,7 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
     if policies.is_empty() {
         return false;
     }
-    let nonce = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").map(str::to_owned));
+    let nonce = crate::reflect::element_nonce(n);
     let hash = |alg: &str| {
         use ring::digest;
         let alg = match alg {
@@ -194,6 +287,55 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
             crate::host::report_error(realm, &e, "securitypolicyviolation");
         }
     }
+    send_reports(violation, &strip(&document_url), blocked_uri, sample);
+}
+
+/// Send a violation report to each `report-uri` endpoint of the violated
+/// policy (CSP3 §5.3, the deprecated `application/csp-report` format): a
+/// background POST whose response is ignored. Endpoints are resolved
+/// against the document's URL, not its base URL.
+fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sample: &str) {
+    let Some(policy) = policies().into_iter().find(|p| p.serialized == violation.original_policy && p.report_only == violation.report_only) else { return };
+    let Some(endpoints) = policy.directive("report-uri").filter(|e| !e.is_empty()) else { return };
+    let document_url = with_env(|env| env.document_url());
+    let status = if document_url.is_http() { 200 } else { 0 };
+    let field = |k: &str, v: &str| format!("\"{k}\":{}", json_string(v));
+    let body = format!(
+        "{{\"csp-report\":{{{},{},{},{},{},{},{},\"status-code\":{status},\"line-number\":0,\"column-number\":0,{}}}}}",
+        field("document-uri", document_uri),
+        field("referrer", ""),
+        field("violated-directive", &violation.effective_directive),
+        field("effective-directive", &violation.effective_directive),
+        field("original-policy", &violation.original_policy),
+        field("disposition", if violation.report_only { "report" } else { "enforce" }),
+        field("blocked-uri", blocked_uri),
+        field("script-sample", sample),
+    );
+    for endpoint in endpoints {
+        let Some(url) = document_url.join(endpoint).filter(|u| u.is_http()) else { continue };
+        let request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
+            .with_referer(document_url.clone())
+            .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin);
+        let mut request = request;
+        request.redirect = rabbithole_net::RedirectMode::Error;
+        request.dest = rabbithole_net::Destination::Empty;
+        let _ = with_env(|env| env.fetch_background(request));
+    }
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The CSP list a worker started from `url` gets: its response's policies,
@@ -280,13 +422,35 @@ pub(crate) fn nonce_for(realm: &Realm, referrer: &str) -> Option<String> {
 /// policies do not change. A policy inserted in the middle of `<head>`
 /// applies once `<head>` next changes at either end.
 pub(crate) fn trusted_types_required() -> bool {
-    let Some(st) = crate::host::try_state() else { return compute_trusted_types_required() };
+    csp_flags().trusted_types
+}
+
+/// What the realm's CSP list restricts beyond URLs, for checks on hot
+/// paths (see [`trusted_types_required`] for the caching).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CspFlags {
+    /// Trusted Types are required for `'script'` sinks.
+    pub trusted_types: bool,
+    /// A policy has a script-src (or default-src) without
+    /// `'unsafe-eval'`: compiling strings must be checked.
+    pub eval: bool,
+    /// The CSP list is not empty.
+    pub any: bool,
+}
+
+/// Whether the realm has any policy (cached, see [`CspFlags`]).
+pub(crate) fn has_policies() -> bool {
+    csp_flags().any
+}
+
+fn csp_flags() -> CspFlags {
+    let Some(st) = crate::host::try_state() else { return compute_flags() };
     let (worker, cached) = match st.try_borrow() {
         Ok(s) => (s.worker_info.is_some() || s.worker_csp.is_some(), s.trusted_types_cache.get()),
-        Err(_) => return compute_trusted_types_required(),
+        Err(_) => return compute_flags(),
     };
     if worker {
-        return compute_trusted_types_required();
+        return compute_flags();
     }
     let key = with_doc(0, |doc| {
         let html = doc.child_elements(Document::ROOT).next();
@@ -298,21 +462,91 @@ pub(crate) fn trusted_types_required() -> bool {
             return required;
         }
     }
-    let required = compute_trusted_types_required();
+    let flags = compute_flags();
     if let Ok(s) = st.try_borrow() {
-        s.trusted_types_cache.set(Some((key, required)));
+        s.trusted_types_cache.set(Some((key, flags)));
     }
-    required
+    flags
 }
 
 /// The state of document 0's `<head>` the Trusted Types cache is valid for.
 pub(crate) type HeadKey = Option<(rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>, Option<rabbithole_dom::NodeId>)>;
 
-fn compute_trusted_types_required() -> bool {
+fn compute_flags() -> CspFlags {
     if !may_have_policies() {
-        return false;
+        return CspFlags::default();
     }
-    policies().iter().any(|p| p.directive("require-trusted-types-for").is_some_and(|v| v.iter().any(|t| t.eq_ignore_ascii_case("'script'"))))
+    let policies = policies();
+    let trusted_types = policies.iter().any(|p| p.directive("require-trusted-types-for").is_some_and(|v| v.iter().any(|t| t.eq_ignore_ascii_case("'script'"))));
+    CspFlags {
+        any: !policies.is_empty(),
+        trusted_types,
+        eval: policies.iter().any(|p| eval_list(p).is_some_and(|l| !allows_all_eval(l, trusted_types))),
+    }
+}
+
+/// The source list governing string compilation: script-src, else
+/// default-src (CSP3 §4.2.3, EnsureCSPDoesNotBlockStringCompilation).
+fn eval_list(p: &Policy) -> Option<&[String]> {
+    p.directive("script-src").or_else(|| p.directive("default-src"))
+}
+
+/// `'unsafe-eval'` allows compiling any string. With Trusted Types
+/// required, `'trusted-types-eval'` does too (the Trusted Types checks of
+/// the sinks apply instead).
+fn allows_all_eval(list: &[String], trusted_types: bool) -> bool {
+    list.iter().any(|e| e.eq_ignore_ascii_case("'unsafe-eval'")) || (trusted_types && list.iter().any(|e| e.eq_ignore_ascii_case("'trusted-types-eval'")))
+}
+
+/// Whether `list` allows compiling `source`: [`allows_all_eval`], or an
+/// `'eval-sha256-…'` (sha384, sha512) source matching its digest
+/// (tentative CSP extension).
+fn allows_eval(list: &[String], source: &str, trusted_types: bool) -> bool {
+    if allows_all_eval(list, trusted_types) {
+        return true;
+    }
+    list.iter().any(|e| {
+        let Some(rest) = e.strip_prefix("'eval-").and_then(|r| r.strip_suffix('\'')) else { return false };
+        let Some((alg, value)) = rest.split_once('-') else { return false };
+        use ring::digest;
+        let alg = match alg.to_ascii_lowercase().as_str() {
+            "sha256" => &digest::SHA256,
+            "sha384" => &digest::SHA384,
+            "sha512" => &digest::SHA512,
+            _ => return false,
+        };
+        let actual = rabbithole_net::transport::base64_encode(digest::digest(alg, source.as_bytes()).as_ref());
+        let value = value.replace('-', "+").replace('_', "/");
+        actual.trim_end_matches('=') == value.trim_end_matches('=')
+    })
+}
+
+/// HostEnsureCanCompileStrings (installed on every realm): with a policy
+/// whose script-src lacks `'unsafe-eval'`, report a violation (blocked
+/// URI "eval", a sample with `'report-sample'`) and refuse enforced ones
+/// with an EvalError. Without such a policy, one cached flag test.
+pub(crate) fn ensure_can_compile_strings(realm: &mut Realm, _kind: &str, source: &str) -> rabbithole_js::JsResult<()> {
+    if !csp_flags().eval {
+        return Ok(());
+    }
+    let mut blocked = false;
+    let trusted_types = trusted_types_required();
+    for p in policies() {
+        let Some(list) = eval_list(&p) else { continue };
+        if allows_eval(list, source, trusted_types) {
+            continue;
+        }
+        let name = if p.directive("script-src").is_some() { "script-src" } else { "default-src" };
+        let violation = Violation { effective_directive: "script-src".into(), violated_directive: name.into(), original_policy: p.serialized.clone(), report_only: p.report_only };
+        let sample: String = if list.iter().any(|e| e.eq_ignore_ascii_case("'report-sample'")) { source.chars().take(40).collect() } else { String::new() };
+        let url = with_env(|env| env.document_url());
+        report_with_uri(realm, &violation, &url, "eval", &sample, None);
+        blocked |= !p.report_only;
+    }
+    if blocked {
+        return Err(realm.new_error("EvalError", "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the Content Security Policy."));
+    }
+    Ok(())
 }
 
 /// A cheap test before building the CSP list: no worker policies, no

@@ -321,6 +321,28 @@ impl Loader {
     }
 }
 
+/// The page's Content Security Policy list: its header policies and the
+/// `<meta http-equiv>` policies among the children of `<head>`. Empty, after
+/// a header check and a walk of `<head>`'s children, for most pages.
+pub(crate) fn page_csp(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
+    use rabbithole_net::csp::parse_header;
+    // An about:srcdoc document's 'self' is its creator's URL.
+    let self_url = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
+    let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
+    let doc = &page.doc;
+    let head = doc.child_elements(Document::ROOT).next().and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
+    if let Some(head) = head {
+        for n in doc.child_elements(head) {
+            if doc.is_element(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")) {
+                if let Some(content) = doc.attr(n, "content") {
+                    out.extend(parse_header(content, self_url, false));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Original document resource and about base URL of a loaded srcdoc.
 struct SrcdocDocument {
     html: String,

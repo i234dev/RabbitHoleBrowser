@@ -600,6 +600,12 @@ pub(crate) fn nonce_attribute_changed(n: NodeRef, value: Option<&str>) {
     NONCES.with(|m| m.borrow_mut().insert(n, value.unwrap_or("").to_string()));
 }
 
+/// Element `n`'s [[CryptographicNonce]] (what Content Security Policy
+/// checks): the value the IDL setter or the attribute last set.
+pub(crate) fn element_nonce(n: NodeRef) -> Option<String> {
+    NONCES.with(|m| m.borrow().get(&n).cloned()).or_else(|| crate::host::with_doc(n.doc, |doc| doc.attr(n.node, "nonce").map(str::to_owned)))
+}
+
 /// `nonce` (HTMLOrSVGElement): the element's [[CryptographicNonce]], which
 /// the IDL setter changes without touching the content attribute.
 fn nonce_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

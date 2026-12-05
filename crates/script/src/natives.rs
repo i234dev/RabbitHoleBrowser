@@ -817,6 +817,7 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
+        "websocketstream" => (include_str!("js/websocketstream.js"), "rabbithole:websocketstream.js"),
         "resourcetiming" => (include_str!("js/resource_timing.js"), "rabbithole:resource_timing.js"),
         "typedom" => (include_str!("js/typedom.js"), "rabbithole:typedom.js"),
         "canvas" => (include_str!("js/canvas.js"), "rabbithole:canvas.js"),
@@ -1000,6 +1001,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setAttributeValue", 3, crate::element::set_attribute_value_native);
     realm.define_method(o, "cspList", 0, crate::csp::csp_list_native);
     realm.define_method(o, "cspReport", 5, crate::csp::csp_report_native);
+    realm.define_method(o, "workletLoad", 1, crate::modules::worklet_load_native);
+    realm.define_method(o, "workletFunction", 3, crate::modules::worklet_function_native);
     let g = realm.global();
     realm.define_property(g, "__rhNative", Value::Object(o), rabbithole_js::CONFIGURABLE | rabbithole_js::WRITABLE);
 }

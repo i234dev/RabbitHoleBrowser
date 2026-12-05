@@ -864,7 +864,8 @@
       const ctx = this[S].ctx;
       let href;
       try { href = new g.URL(String(url), g.document ? g.document.baseURI : g.location.href).href; } catch (e) { return Promise.reject(domError('Invalid module URL.', 'SyntaxError')); }
-      return g.fetch(href).then((r) => { if (!r.ok) throw domError('Unable to load a worklet\'s module.', 'AbortError'); return r.text(); }).then((src) => {
+      const loaded = N.workletLoad(href, 'audio');
+      return new Promise((resolve, reject) => setTimeout(() => (loaded === null ? reject(domError('Unable to load a worklet\'s module.', 'AbortError')) : resolve(loaded)), 0)).then((src) => {
         const registry = ctx[S].processors;
         const registerProcessor = (name, proc) => {
           name = String(name);
@@ -876,7 +877,7 @@
         };
         class AudioWorkletProcessor { constructor() { this.port = new g.MessageChannel().port1; } }
         try {
-          new Function('registerProcessor', 'AudioWorkletProcessor', 'sampleRate', 'currentTime', 'currentFrame', src)(registerProcessor, AudioWorkletProcessor, ctx.sampleRate, 0, 0);
+          N.workletFunction('registerProcessor, AudioWorkletProcessor, sampleRate, currentTime, currentFrame', src, href)(registerProcessor, AudioWorkletProcessor, ctx.sampleRate, 0, 0);
         } catch (e) {
           // Module syntax or worklet-only globals: register the names only.
           for (const m of src.matchAll(/registerProcessor\s*\(\s*(['"`])([^'"`]+)\1/g)) if (!registry.has(m[2])) registry.set(m[2], []);

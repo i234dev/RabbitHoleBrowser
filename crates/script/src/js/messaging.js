@@ -165,17 +165,6 @@
   // ---------------------------------------------------------------- workers
   // Each worker runs in its own realm (see workers.rs): messages are
   // structured clones serialized to JSON; MessagePorts are bridged by id.
-  function loadScript(url) {
-    if (/^data:/i.test(url)) {
-      const m = /^data:([^,]*?)(;base64)?,(.*)$/is.exec(url);
-      if (!m) return null;
-      return m[2] ? g.atob(m[3]) : decodeURIComponent(m[3]);
-    }
-    const xhr = new g.XMLHttpRequest();
-    xhr.open('GET', url, false);
-    try { xhr.send(); } catch (e) { return null; }
-    return xhr.status >= 200 && xhr.status < 300 ? xhr.responseText : null;
-  }
   const workerObjects = new Map();
   const workerBridges = new Map();
   let nextWorkerBridge = 0;
@@ -273,13 +262,18 @@
   N.installHandlers(SharedWorker.prototype, ['error']);
   define('SharedWorker', SharedWorker);
 
-  // Worklets (CSS paint / audio): modules load but there is no rendering
-  // pipeline to call them.
+  // Worklets (CSS paint / audio): module graphs are fetched (with the
+  // document's Content Security Policy) but there is no rendering pipeline
+  // to call them.
   class Worklet {
     constructor() { ILLEGAL(); }
     addModule(url) {
-      const src = loadScript(new URL(String(url), document.baseURI).href);
-      return src === null ? Promise.reject(domError('Unable to load a worklet\'s module.', 'AbortError')) : Promise.resolve();
+      let href;
+      try { href = new URL(String(url), document.baseURI).href; } catch (e) { return Promise.reject(domError(`The URL '${url}' is invalid.`, 'SyntaxError')); }
+      const src = N.workletLoad(href, 'paint');
+      // Settled in a later task, as after an asynchronous fetch (the
+      // requests' Resource Timing entries are delivered by then).
+      return new Promise((resolve, reject) => setTimeout(() => (src === null ? reject(domError('Unable to load a worklet\'s module.', 'AbortError')) : resolve()), 0));
     }
   }
   tag(Worklet, 'Worklet');
