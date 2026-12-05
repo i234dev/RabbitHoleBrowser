@@ -99,6 +99,10 @@ struct ConnState {
     last_used: Instant,
     /// Highest stream id we have opened.
     last_opened: u32,
+    /// The server's first SETTINGS frame arrived.
+    peer_settings: bool,
+    /// The server sent SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 (RFC 8441).
+    connect_protocol: bool,
 }
 
 struct Writer {
@@ -211,6 +215,8 @@ impl H2Conn {
                 http11_required: false,
                 last_used: Instant::now(),
                 last_opened: 0,
+                peer_settings: false,
+                connect_protocol: false,
             }),
             cv: Condvar::new(),
             timeout,
@@ -396,7 +402,7 @@ impl H2Conn {
             if let Some((status, headers)) = &s.head {
                 let (status, headers) = (*status, headers.clone());
                 drop(st);
-                return Ok(H2Response { status, headers, body: H2Body { conn: self.clone(), id, done: false } });
+                return Ok(H2Response { status, headers, body: H2Body { conn: self.clone(), id, done: false, tunnel: false } });
             }
             if let Some(code) = s.reset {
                 Inner::remove_stream(&mut st, id);
@@ -442,6 +448,169 @@ impl H2Conn {
     }
 }
 
+/// The sending side of an extended CONNECT tunnel (RFC 8441): DATA frames
+/// on its stream, within the peer's flow-control windows.
+#[derive(Clone)]
+pub struct H2Tunnel {
+    conn: H2Conn,
+    id: u32,
+}
+
+impl H2Conn {
+    /// Open an extended CONNECT tunnel for `protocol` (e.g. `websocket`)
+    /// once the server's SETTINGS allow it. Returns the response status
+    /// and headers, the receiving side (no read deadline) and the sending
+    /// side.
+    pub fn open_tunnel(&self, protocol: &str, scheme: &str, authority: &str, path: &str, headers: &[(String, crate::RequestHeaderValue)]) -> Result<(u16, Vec<(String, String)>, H2Body, H2Tunnel), H2Error> {
+        let inner = &self.inner;
+        let deadline = Instant::now() + inner.timeout;
+        {
+            let mut st = inner.st.lock().unwrap();
+            loop {
+                if let Some(e) = &st.closed {
+                    return Err(H2Error::Io(e.clone()));
+                }
+                if st.peer_settings && st.open < st.max_concurrent.max(1) {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(H2Error::Timeout);
+                }
+                st = inner.cv.wait_timeout(st, deadline - now).unwrap().0;
+            }
+            if !st.connect_protocol {
+                return Err(H2Error::Protocol("the server does not support extended CONNECT".into()));
+            }
+            st.open += 1;
+            st.last_used = Instant::now();
+        }
+        let mut fields: Vec<(String, crate::RequestHeaderValue)> = vec![
+            (":method".into(), "CONNECT".into()),
+            (":protocol".into(), protocol.into()),
+            (":scheme".into(), scheme.into()),
+            (":path".into(), if path.is_empty() { "/".into() } else { path.into() }),
+            (":authority".into(), authority.into()),
+        ];
+        for (name, value) in headers {
+            let name = name.to_ascii_lowercase();
+            if matches!(name.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "host" | "te")
+                || !crate::headers::valid_wire_header(&name, value.as_bytes())
+            {
+                continue;
+            }
+            fields.push((name, value.clone()));
+        }
+        let id;
+        {
+            let mut w = inner.writer.lock().unwrap();
+            id = w.next_id;
+            w.next_id += 2;
+            let max_frame = {
+                let mut st = inner.st.lock().unwrap();
+                st.last_opened = id;
+                let send_window = st.peer_initial_window;
+                st.streams.insert(id, StreamState { send_window, counted: true, ..Default::default() });
+                st.peer_max_frame
+            };
+            let block = w.encoder.encode_bytes(fields.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
+            let mut out = Vec::with_capacity(block.len() + 32);
+            header_frames(id, &block, false, max_frame, None, &mut out);
+            if let Err(e) = inner.send_frames(&out) {
+                drop(w);
+                inner.fail(e.to_string(), false);
+                return Err(H2Error::Io(e.to_string()));
+            }
+        }
+        let mut st = inner.st.lock().unwrap();
+        loop {
+            let Some(s) = st.streams.get(&id) else { return Err(H2Error::Io("stream vanished".into())) };
+            if let Some((status, headers)) = &s.head {
+                let (status, headers) = (*status, headers.clone());
+                drop(st);
+                return Ok((status, headers, H2Body { conn: self.clone(), id, done: false, tunnel: true }, H2Tunnel { conn: self.clone(), id }));
+            }
+            if let Some(code) = s.reset {
+                Inner::remove_stream(&mut st, id);
+                return Err(reset_error(code, false));
+            }
+            if let Some(e) = &st.closed {
+                let e = e.clone();
+                Inner::remove_stream(&mut st, id);
+                return Err(H2Error::Io(e));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(st);
+                self.cancel(id);
+                return Err(H2Error::Timeout);
+            }
+            st = inner.cv.wait_timeout(st, deadline - now).unwrap().0;
+        }
+    }
+}
+
+impl H2Tunnel {
+    /// Send `data` on the tunnel (blocking while the windows are full,
+    /// up to the connection's timeout per wait).
+    pub fn send(&self, data: &[u8]) -> io::Result<()> {
+        let inner = &self.conn.inner;
+        let mut off = 0;
+        while off < data.len() {
+            let n;
+            {
+                let mut st = inner.st.lock().unwrap();
+                let deadline = Instant::now() + inner.timeout;
+                loop {
+                    if let Some(e) = &st.closed {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e.clone()));
+                    }
+                    let Some(s) = st.streams.get(&self.id) else { return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stream closed")) };
+                    if s.reset.is_some() || s.local_closed {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionReset, "stream closed"));
+                    }
+                    if s.send_window.min(st.conn_send_window) > 0 {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 send window stayed closed"));
+                    }
+                    st = inner.cv.wait_timeout(st, deadline - now).unwrap().0;
+                }
+                let avail = st.streams[&self.id].send_window.min(st.conn_send_window) as usize;
+                n = avail.min(data.len() - off).min(st.peer_max_frame);
+                st.conn_send_window -= n as i64;
+                st.streams.get_mut(&self.id).unwrap().send_window -= n as i64;
+            }
+            inner.send_frame(Frame::new(DATA, 0, self.id, data[off..off + n].to_vec()))?;
+            off += n;
+        }
+        Ok(())
+    }
+
+    /// End the sending side (an empty DATA frame with END_STREAM).
+    pub fn finish(&self) {
+        let inner = &self.conn.inner;
+        {
+            let mut st = inner.st.lock().unwrap();
+            match st.streams.get_mut(&self.id) {
+                Some(s) if !s.local_closed => s.local_closed = true,
+                _ => return,
+            }
+            Inner::close_stream_if_done(&mut st, self.id);
+        }
+        let _ = inner.send_frame(Frame::new(DATA, FLAG_END_STREAM, self.id, Vec::new()));
+    }
+
+    /// Abandon the tunnel (RST_STREAM CANCEL) and close its connection
+    /// (a tunnel has a connection of its own).
+    pub fn shutdown(&self) {
+        self.conn.cancel(self.id);
+        self.conn.close();
+    }
+}
+
 fn reset_error(code: u32, had_head: bool) -> H2Error {
     match code {
         HTTP_1_1_REQUIRED => H2Error::Http11Required,
@@ -455,6 +624,8 @@ pub struct H2Body {
     conn: H2Conn,
     id: u32,
     done: bool,
+    /// An extended CONNECT tunnel: reads wait without a deadline.
+    tunnel: bool,
 }
 
 impl H2Body {
@@ -517,6 +688,10 @@ impl Read for H2Body {
             }
             if let Some(e) = &st.closed {
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e.clone()));
+            }
+            if self.tunnel {
+                st = inner.cv.wait(st).unwrap();
+                continue;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -692,9 +867,11 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
                                     }
                                     st.peer_max_frame = v as usize;
                                 }
+                                SETTINGS_ENABLE_CONNECT_PROTOCOL => st.connect_protocol = v == 1,
                                 _ => {}
                             }
                         }
+                        st.peer_settings = true;
                     }
                     if let Some(sz) = table_size {
                         inner.writer.lock().unwrap().encoder.set_peer_max_size(sz);
