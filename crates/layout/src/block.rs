@@ -2043,7 +2043,13 @@ impl<'a> Layouter<'a> {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, ratio.map(|r| w / r).unwrap_or(ih)),
             (None, Some(h)) => (ratio.map(|r| h * r).unwrap_or(iw), h),
-            (None, None) => (iw, ih),
+            // `aspect-ratio` without `auto` replaces the natural ratio: the
+            // natural width stays and the height follows (CSS Sizing 4 §2).
+            (None, None) => match css_ratio.filter(|_| !style.aspect_ratio_auto) {
+                Some(r) if iw > 0.0 => (iw, iw / r),
+                Some(r) if ih > 0.0 => (ih * r, ih),
+                _ => (iw, ih),
+            },
         };
         let cbw_v = cbw.unwrap_or(0.0);
         // Intrinsic keywords of min/max-width: the width transferred from
