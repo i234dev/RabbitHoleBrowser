@@ -3170,6 +3170,8 @@ struct ScriptFrames {
     version: u64,
     /// Style the values were computed from (pointer identity).
     base: usize,
+    /// The parent's style they inherit from (pointer identity).
+    parent: usize,
     frames: Vec<ScriptKeyframe>,
 }
 
@@ -3618,6 +3620,7 @@ impl Engine {
         let Some(reg) = page.anim.script.clone() else { return };
         let reg = reg.borrow();
         let base_key = Rc::as_ptr(base) as usize;
+        let parent_key = page.doc.parent(node).and_then(|p| page.styles.get(p)).map_or(0, |s| Rc::as_ptr(s) as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
         let indexed: Vec<usize> = if page.anim.script_index_gen == reg.generation {
@@ -3630,10 +3633,10 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
-            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key);
+            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key);
             if !fresh {
                 let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, frames });
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
