@@ -1000,6 +1000,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setAttributeValue", 3, crate::element::set_attribute_value_native);
     realm.define_method(o, "cspList", 0, crate::csp::csp_list_native);
     realm.define_method(o, "cspReport", 5, crate::csp::csp_report_native);
+    realm.define_method(o, "workletLoad", 1, crate::modules::worklet_load_native);
     let g = realm.global();
     realm.define_property(g, "__rhNative", Value::Object(o), rabbithole_js::CONFIGURABLE | rabbithole_js::WRITABLE);
 }

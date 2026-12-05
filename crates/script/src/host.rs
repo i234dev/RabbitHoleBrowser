@@ -238,6 +238,10 @@ pub struct HostState {
     pub worker_info: Option<(String, bool, u32)>,
     /// A worker realm's Content Security Policy list (see [`crate::csp`]).
     pub worker_csp: Option<Vec<rabbithole_net::csp::Policy>>,
+    /// While a module worker's top-level script graph is fetched: its
+    /// creator's CSP list (the static imports are the creator's
+    /// worker-src requests) and the violations to report at the creator.
+    pub worker_graph_csp: Option<(Vec<rabbithole_net::csp::Policy>, Vec<(rabbithole_net::csp::Violation, rabbithole_net::Url)>)>,
     /// Whether Trusted Types are required, for a state of document 0's
     /// `<head>` (see [`crate::csp::trusted_types_required`]).
     pub trusted_types_cache: std::cell::Cell<Option<(crate::csp::HeadKey, bool)>>,

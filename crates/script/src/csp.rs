@@ -84,6 +84,29 @@ pub(crate) fn blocks(realm: &mut Realm, effective: &str, url: &Url, redirected: 
     blocked
 }
 
+/// During a module worker's top-level graph fetch, check a static import
+/// of `url` as a worker-src request of the worker's creator (HTML's
+/// "fetch a module worker script graph" fetches with the outside
+/// settings); violations are queued for the creator. `None` otherwise.
+pub(crate) fn worker_graph_blocks(realm: &Realm, url: &Url, redirected: bool) -> Option<bool> {
+    if realm.is_dynamic_module_load() {
+        return None;
+    }
+    let st = crate::host::try_state()?;
+    let mut s = st.try_borrow_mut().ok()?;
+    let (policies, queue) = s.worker_graph_csp.as_mut()?;
+    let violations = csp::check_url(policies, "worker-src", url, redirected);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    queue.extend(violations.into_iter().map(|v| (v, url.clone())));
+    Some(blocked)
+}
+
+/// Report a violation found elsewhere (a worker's graph fetch) in the
+/// running realm.
+pub(crate) fn report_violation(realm: &mut Realm, violation: &Violation, blocked: &Url) {
+    report(realm, violation, blocked, None);
+}
+
 /// Check an external `<script>` element's request for `url` (its nonce
 /// and integrity attributes count, see `csp::check_script_element`).
 pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected: bool) -> bool {

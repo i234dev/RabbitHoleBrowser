@@ -422,15 +422,18 @@ impl ScriptHost {
             return;
         };
         let inline = url.starts_with("blob:") || u.scheme == "data";
-        if !inline && u.origin() != env.document_url().origin() {
-            let origin = env.document_url().origin();
+        // The creator's origin: an about:srcdoc or about:blank document's
+        // is inherited, not its URL's.
+        let origin = env.security_origin();
+        if !inline && u.origin() != origin {
             fail(self, env, format!("Script at '{url}' cannot be accessed from origin '{origin}'"));
             return;
         }
         // Content Security Policy: worker-src (and its fallbacks) of the
-        // creator governs the worker script request.
+        // creator governs the worker script request, data: and blob: URLs
+        // included.
         let (creator_csp, blocked) = self.enter(env, |realm| {
-            let blocked = !inline && crate::csp::blocks(realm, "worker-src", &u, false, None);
+            let blocked = crate::csp::blocks(realm, "worker-src", &u, false, None);
             (crate::csp::policies(), blocked)
         });
         if blocked {
@@ -444,7 +447,7 @@ impl ScriptHost {
             let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
             let request = Request::get(start.url.clone())
                 .with_dest(destination)
-                .with_referer(self.referrer_source(env.document_url()))
+                .with_referer(self.referrer_source(env))
                 .with_referrer_policy(self.request_referrer_policy(env))
                 .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
             match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
@@ -508,12 +511,26 @@ impl ScriptHost {
         let host = {
             let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
             let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
+            let graph_csp = (module && !creator_csp.is_empty()).then(|| creator_csp.clone());
+            let graph_checked = graph_csp.is_some();
             host.set_worker_csp(crate::csp::worker_policies(&url, &response.headers, creator_csp));
             host.set_worker_referrer_policy(referrer_policy);
+            if graph_checked {
+                host.set_worker_graph_csp(graph_csp);
+            }
             let _ = host.run_script(&mut wenv, &source, &source_url, module);
+            let graph_violations = if graph_checked { host.set_worker_graph_csp(None) } else { Vec::new() };
             host.run_jobs(&mut wenv);
-            host
+            (host, graph_violations)
         };
+        let (host, graph_violations) = host;
+        if !graph_violations.is_empty() {
+            self.enter(env, |realm| {
+                for (violation, blocked) in &graph_violations {
+                    crate::csp::report_violation(realm, violation, blocked);
+                }
+            });
+        }
         self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors });
     }
 

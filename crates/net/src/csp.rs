@@ -240,6 +240,11 @@ fn matches_expression(url: &Url, expr: &str, self_url: &Url, redirected: bool) -
         return matches!(url.scheme.as_str(), "http" | "https" | "ws" | "wss") || url.scheme == self_url.scheme;
     }
     if expr.eq_ignore_ascii_case("'self'") {
+        // Local schemes need a scheme source (`blob:`, `data:`), even
+        // when the URL's origin is the protected resource's.
+        if matches!(url.scheme.as_str(), "blob" | "data" | "filesystem") {
+            return false;
+        }
         if url.origin() != "null" && url.origin() == self_url.origin() {
             return true;
         }

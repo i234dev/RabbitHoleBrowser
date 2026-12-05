@@ -864,7 +864,9 @@
       const ctx = this[S].ctx;
       let href;
       try { href = new g.URL(String(url), g.document ? g.document.baseURI : g.location.href).href; } catch (e) { return Promise.reject(domError('Invalid module URL.', 'SyntaxError')); }
-      return g.fetch(href).then((r) => { if (!r.ok) throw domError('Unable to load a worklet\'s module.', 'AbortError'); return r.text(); }).then((src) => {
+      const loaded = N.workletLoad(href);
+      if (loaded === null) return Promise.reject(domError('Unable to load a worklet\'s module.', 'AbortError'));
+      return Promise.resolve(loaded).then((src) => {
         const registry = ctx[S].processors;
         const registerProcessor = (name, proc) => {
           name = String(name);
