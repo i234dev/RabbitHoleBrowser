@@ -594,11 +594,12 @@
       if (u.protocol === 'http:') u.protocol = 'ws:';
       if (u.protocol === 'https:') u.protocol = 'wss:';
       if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw domError(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
-      if (u.hash) throw domError("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash + "'). Fragment identifiers are not allowed in WebSocket URLs.", 'SyntaxError');
+      // (An empty fragment counts: `hash` is then empty, `href` ends in '#'.)
+      if (u.href.includes('#')) throw domError("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash + "'). Fragment identifiers are not allowed in WebSocket URLs.", 'SyntaxError');
       const list = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
-      if (new Set(list).size !== list.length) throw domError("Failed to construct 'WebSocket': The subprotocol is duplicated.", 'SyntaxError');
+      if (new Set(list.map(p => p.toLowerCase())).size !== list.length) throw domError("Failed to construct 'WebSocket': The subprotocol is duplicated.", 'SyntaxError');
       for (const p of list) if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw domError(`Failed to construct 'WebSocket': The subprotocol '${p}' is invalid.`, 'SyntaxError');
-      hidden(this, S, { url: u.href, state: 0, binaryType: 'blob', protocol: '', extensions: '', buffered: 0, id: null });
+      hidden(this, S, { url: u.href, state: 0, binaryType: 'blob', protocol: '', extensions: '', buffered: 0, recent: 0, id: null });
       const id = N.wsOpen(this, u.href, list);
       if (typeof id === 'number') this[S].id = id;
       else failSocket(this);
@@ -608,7 +609,9 @@
     get bufferedAmount() {
       const st = this[S];
       const info = st.id !== null && st.state === 1 ? N.connInfo(st.id) : null;
-      return st.buffered + (info ? info.bufferedAmount : 0);
+      // Bytes sent in the current task count until a later task, however
+      // fast the connection drains them.
+      return st.buffered + Math.max(info ? info.bufferedAmount : 0, st.recent);
     }
     get extensions() { return this[S].extensions; }
     get protocol() { return this[S].protocol; }
@@ -623,6 +626,8 @@
       // After close() the data only counts towards bufferedAmount.
       if (st.state > 1 || st.id === null) { st.buffered += byteLen(data); return; }
       if (data instanceof DataView) data = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (!st.recent) setTimeout(() => { st.recent = 0; }, 0);
+      st.recent += byteLen(data);
       N.wsSend(st.id, data, isText);
     }
     close(code = undefined, reason = undefined) {
