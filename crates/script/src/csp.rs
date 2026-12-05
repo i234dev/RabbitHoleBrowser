@@ -183,7 +183,8 @@ pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, pa
     if policies.is_empty() {
         return false;
     }
-    let (nonce, integrity) = with_doc(n.doc, |doc| (doc.attr(n.node, "nonce").map(str::to_owned), doc.attr(n.node, "integrity").map(str::to_owned)));
+    let nonce = crate::reflect::element_nonce(n);
+    let integrity = with_doc(n.doc, |doc| doc.attr(n.node, "integrity").map(str::to_owned));
     let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected);
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
@@ -200,7 +201,7 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
     if policies.is_empty() {
         return false;
     }
-    let nonce = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").map(str::to_owned));
+    let nonce = crate::reflect::element_nonce(n);
     let hash = |alg: &str| {
         use ring::digest;
         let alg = match alg {
@@ -286,6 +287,55 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
             crate::host::report_error(realm, &e, "securitypolicyviolation");
         }
     }
+    send_reports(violation, &strip(&document_url), blocked_uri, sample);
+}
+
+/// Send a violation report to each `report-uri` endpoint of the violated
+/// policy (CSP3 §5.3, the deprecated `application/csp-report` format): a
+/// background POST whose response is ignored. Endpoints are resolved
+/// against the document's URL, not its base URL.
+fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sample: &str) {
+    let Some(policy) = policies().into_iter().find(|p| p.serialized == violation.original_policy && p.report_only == violation.report_only) else { return };
+    let Some(endpoints) = policy.directive("report-uri").filter(|e| !e.is_empty()) else { return };
+    let document_url = with_env(|env| env.document_url());
+    let status = if document_url.is_http() { 200 } else { 0 };
+    let field = |k: &str, v: &str| format!("\"{k}\":{}", json_string(v));
+    let body = format!(
+        "{{\"csp-report\":{{{},{},{},{},{},{},{},\"status-code\":{status},\"line-number\":0,\"column-number\":0,{}}}}}",
+        field("document-uri", document_uri),
+        field("referrer", ""),
+        field("violated-directive", &violation.effective_directive),
+        field("effective-directive", &violation.effective_directive),
+        field("original-policy", &violation.original_policy),
+        field("disposition", if violation.report_only { "report" } else { "enforce" }),
+        field("blocked-uri", blocked_uri),
+        field("script-sample", sample),
+    );
+    for endpoint in endpoints {
+        let Some(url) = document_url.join(endpoint).filter(|u| u.is_http()) else { continue };
+        let request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
+            .with_referer(document_url.clone())
+            .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin);
+        let mut request = request;
+        request.redirect = rabbithole_net::RedirectMode::Error;
+        request.dest = rabbithole_net::Destination::Empty;
+        let _ = with_env(|env| env.fetch_background(request));
+    }
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The CSP list a worker started from `url` gets: its response's policies,

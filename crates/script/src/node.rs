@@ -1139,7 +1139,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     };
     let prev = state().borrow().current_script;
     state().borrow_mut().current_script = current_script_for(n, is_module);
-    if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
+    if let Some(nonce) = crate::reflect::element_nonce(n).filter(|v| !v.is_empty()) {
         crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
     }
     state().borrow_mut().modules.fetch_failed = false;
@@ -1185,7 +1185,8 @@ fn script_redirect_check(n: NodeRef, parser_inserted: bool) -> (Option<rabbithol
     if !crate::csp::has_policies() {
         return (None, None);
     }
-    let (nonce, integrity) = with_doc(n.doc, |doc| (doc.attr(n.node, "nonce").map(str::to_owned), doc.attr(n.node, "integrity").map(str::to_owned)));
+    let nonce = crate::reflect::element_nonce(n);
+    let integrity = with_doc(n.doc, |doc| doc.attr(n.node, "integrity").map(str::to_owned));
     match crate::csp::redirect_check(crate::csp::RedirectKind::ScriptElement { nonce, integrity, parser_inserted }) {
         Some((check, guard)) => (Some(check), Some(guard)),
         None => (None, None),
@@ -1247,7 +1248,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 } else {
                     rabbithole_net::decode_text(&resp.body, resp.charset.as_deref())
                 };
-                if let Some(nonce) = with_doc(n.doc, |doc| doc.attr(n.node, "nonce").filter(|v| !v.is_empty()).map(str::to_owned)) {
+                if let Some(nonce) = crate::reflect::element_nonce(n).filter(|v| !v.is_empty()) {
                     crate::csp::note_nonce(realm as *const Realm, realm.current_realm, &url, &nonce);
                 }
                 let prev = state().borrow().current_script;
