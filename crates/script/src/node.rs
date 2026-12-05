@@ -1083,11 +1083,12 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             }
             let policy = attribute.unwrap_or(document_policy);
             let (redirect_check, guard) = script_redirect_check(n, sync);
+            let integrity = script_integrity(n);
             let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
             // Like browsers, download injected scripts without blocking the
             // inserting script; they run when the download completes.
             if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
-                state().borrow_mut().pending_script_fetches.push((n, url.to_string(), is_module, rx, guard));
+                state().borrow_mut().pending_script_fetches.push((n, url.to_string(), is_module, rx, guard, integrity));
                 return;
             }
             let resp = with_env(|env| env.fetch(req));
@@ -1099,6 +1100,11 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     return;
                 }
                 Ok(r) if redirect_blocked.is_none() && r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, sync, true) => {
+                    state().borrow_mut().pending_script_events.push((n, "error"));
+                    schedule_script_events(realm);
+                    return;
+                }
+                Ok(r) if r.status < 400 && !integrity_ok(integrity.as_ref(), &r) => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
                     return;
@@ -1179,6 +1185,46 @@ fn current_script_for(n: NodeRef, is_module: bool) -> Option<NodeRef> {
     Some(n)
 }
 
+/// A script element's integrity metadata and `crossorigin` attribute,
+/// read when its request starts.
+pub(crate) type ScriptIntegrity = (String, Option<String>);
+
+fn script_integrity(n: NodeRef) -> Option<ScriptIntegrity> {
+    with_doc(n.doc, |doc| {
+        let integrity = doc.attr(n.node, "integrity").filter(|v| !v.trim().is_empty())?;
+        Some((integrity.to_owned(), doc.attr(n.node, "crossorigin").map(str::to_owned)))
+    })
+}
+
+/// Subresource Integrity for a script element's response (SRI §3.3.5):
+/// with hashes in its metadata, the response must be CORS-same-origin (same
+/// origin, or allowed by Access-Control-Allow-Origin for a `crossorigin`
+/// element) and match them.
+fn integrity_ok(integrity: Option<&ScriptIntegrity>, resp: &rabbithole_net::Response) -> bool {
+    let Some((metadata, crossorigin)) = integrity else { return true };
+    let known = metadata.split_ascii_whitespace().any(|item| {
+        let alg = item.split('-').next().unwrap_or("");
+        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
+    });
+    if !known {
+        return true;
+    }
+    let origin = with_env(|env| env.security_origin());
+    if resp.url.scheme != "data" && resp.url.origin() != origin {
+        let Some(mode) = crossorigin else { return false };
+        let credentials = mode.eq_ignore_ascii_case("use-credentials");
+        let allowed = match resp.header("access-control-allow-origin").map(str::trim) {
+            Some("*") => !credentials,
+            Some(o) => o == origin && (!credentials || resp.header("access-control-allow-credentials").map(str::trim) == Some("true")),
+            None => false,
+        };
+        if !allowed {
+            return false;
+        }
+    }
+    crate::webcrypto::integrity_matches(metadata, &resp.body)
+}
+
 /// A Content Security Policy check of the redirects of script element
 /// `n`'s request, when a policy has a directive for scripts.
 fn script_redirect_check(n: NodeRef, parser_inserted: bool) -> (Option<rabbithole_net::RedirectCheck>, Option<crate::csp::RedirectGuard>) {
@@ -1211,7 +1257,7 @@ fn report_redirects(realm: &mut Realm, n: NodeRef, parser_inserted: bool, guard:
 /// Run dynamically inserted scripts whose background download finished.
 /// Returns whether any ran.
 pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
-    let ready: Vec<(NodeRef, String, bool, Result<rabbithole_net::Response, String>, Option<crate::csp::RedirectGuard>)> = {
+    let ready: Vec<(NodeRef, String, bool, Result<rabbithole_net::Response, String>, Option<crate::csp::RedirectGuard>, Option<ScriptIntegrity>)> = {
         let st = state();
         let mut st = st.borrow_mut();
         let mut ready = Vec::new();
@@ -1219,12 +1265,12 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
         while i < st.pending_script_fetches.len() {
             match st.pending_script_fetches[i].3.try_recv() {
                 Ok(r) => {
-                    let (n, url, m, _, guard) = st.pending_script_fetches.remove(i);
-                    ready.push((n, url, m, r, guard));
+                    let (n, url, m, _, guard, integrity) = st.pending_script_fetches.remove(i);
+                    ready.push((n, url, m, r, guard, integrity));
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let (n, url, m, _, guard) = st.pending_script_fetches.remove(i);
-                    ready.push((n, url, m, Err("download failed".into()), guard));
+                    let (n, url, m, _, guard, integrity) = st.pending_script_fetches.remove(i);
+                    ready.push((n, url, m, Err("download failed".into()), guard, integrity));
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
             }
@@ -1232,7 +1278,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
         ready
     };
     let any = !ready.is_empty();
-    for (n, url, is_module, r, guard) in ready {
+    for (n, url, is_module, r, guard, integrity) in ready {
         let redirect_blocked = report_redirects(realm, n, false, guard.as_ref());
         let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| match redirect_blocked {
             Some(blocked) => blocked,
@@ -1242,7 +1288,7 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
             }
         };
         match r {
-            Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) && (!is_module || crate::modules::module_script_text(&resp).is_some()) => {
+            Ok(resp) if resp.status < 400 && !redirected_away(realm, &resp) && integrity_ok(integrity.as_ref(), &resp) && (!is_module || crate::modules::module_script_text(&resp).is_some()) => {
                 let source = if is_module {
                     crate::modules::module_script_text(&resp).unwrap_or_default()
                 } else {
