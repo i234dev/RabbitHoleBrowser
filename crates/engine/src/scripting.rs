@@ -1253,6 +1253,37 @@ impl HostEnv for EngineEnv<'_> {
         let node = parent.frames.children.iter().find(|c| c.id == self.page.frame_id)?.node;
         Some((parent.frame_id, node))
     }
+    fn fullscreen_allowed(&mut self) -> bool {
+        // Each frame on the way up must be allowed by its container: the
+        // `allowfullscreen` attribute or an `allow` directive for
+        // "fullscreen" (`'none'` disables it), else the default allowlist
+        // `'self'` (same origin as the parent).
+        let mut child: *const Page = self.page;
+        for parent in crate::frames::ancestors() {
+            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
+            let (parent, page) = unsafe { (&*parent, &*child) };
+            let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
+            let directive = parent.doc.attr(node, "allow").and_then(|allow| allow.split(';').map(str::trim)
+                .find(|d| d.split_ascii_whitespace().next().is_some_and(|name| name.eq_ignore_ascii_case("fullscreen")))
+                .map(str::to_string));
+            let same_origin = crate::frames::page_origin(parent) == crate::frames::page_origin(page);
+            let allowed = match directive {
+                Some(d) => {
+                    let values: Vec<&str> = d.split_ascii_whitespace().skip(1).collect();
+                    let child_origin = crate::frames::page_origin(page);
+                    values.is_empty() || values.iter().any(|v| {
+                        *v == "*" || v.eq_ignore_ascii_case("'src'")
+                            || v.eq_ignore_ascii_case("'self'") && same_origin
+                            || v.trim_end_matches('/').eq_ignore_ascii_case(&child_origin)
+                    })
+                }
+                None => parent.doc.attr(node, "allowfullscreen").is_some() || same_origin,
+            };
+            if !allowed { return false; }
+            child = parent;
+        }
+        true
+    }
     fn post_message(&mut self, target: u64, data: String, target_origin: String) {
         self.queue_message(target, data, target_origin);
     }

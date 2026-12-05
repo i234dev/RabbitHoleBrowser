@@ -4788,6 +4788,33 @@ pub(crate) fn popover_state(realm: &mut Realm, _: Value, args: &[Value]) -> JsRe
     Ok(Value::Bool(with_doc(n.doc, |doc| doc.popover_open(n.node))))
 }
 
+/// `N.fullscreenState(element[, on])`: set (when `on` is given) and return
+/// the element's fullscreen flag. Setting it requires a connected element.
+pub(crate) fn fullscreen_state(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "fullscreen")?;
+    if let Some(value) = args.get(1) {
+        let on = realm.to_boolean(value);
+        with_doc(n.doc, |doc| if !on || doc.is_connected(n.node) { doc.set_fullscreen(n.node, on) });
+        mark_dirty();
+    }
+    Ok(Value::Bool(with_doc(n.doc, |doc| doc.is_fullscreen(n.node))))
+}
+
+/// `N.fullscreenElements(node)`: the elements of `node`'s document whose
+/// fullscreen flag is set, bottom to top of the top layer.
+pub(crate) fn fullscreen_elements(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &arg(args, 0), "fullscreen")?;
+    let nodes: Vec<_> = with_doc(n.doc, |doc| doc.top_layer.iter().copied().filter(|&id| doc.is_fullscreen(id)).collect());
+    let values = nodes.into_iter().map(|node| wrap(realm, NodeRef { doc: n.doc, node })).collect();
+    Ok(realm.new_array_value(values))
+}
+
+/// `N.fullscreenAllowed()`: the "fullscreen" permissions-policy feature
+/// is enabled in this document.
+pub(crate) fn fullscreen_allowed(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(with_env(|env| env.fullscreen_allowed())))
+}
+
 pub(crate) fn open_popovers(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &arg(args, 0), "popover")?;
     let mode = arg_str(realm, args, 1)?;

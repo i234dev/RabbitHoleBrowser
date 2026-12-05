@@ -2353,7 +2353,7 @@ fn platform_apis() {
             "storage true false",
             "sw TypeError body! 1",
             "dt drag text/plain 1",
-            "misc true application/pdf number landscape-primary false denied true undefined true false true true",
+            "misc true application/pdf number landscape-primary true denied true undefined true false true true",
             "geo 1 true",
         ]
     );
@@ -5059,4 +5059,18 @@ fn csp_inline_scripts_need_a_nonce_or_hash() {
         window.result = [a, b, h, violations].join();
     "#);
     assert_eq!(out, "'1,0,1,1'");
+}
+
+#[test]
+fn fullscreen_requires_activation_and_tracks_the_fullscreen_element() {
+    let (mut env, mut host) = setup("<div id=a>A</div><dialog id=d></dialog><button>Go</button>");
+    let button = env.doc.find_element("button").unwrap();
+    run(&mut env, &mut host, "globalThis.log=[]; a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join(), document.fullscreenElement, document.fullscreenEnabled)"), vec!["rejected TypeError null true"]);
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, "log=[]; a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join(), document.fullscreenElement===a, a.matches(':fullscreen'), document.fullscreen, navigator.userActivation.isActive)"), vec!["resolved true true true false"]);
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, "log=[]; d.requestFullscreen().catch(e=>log.push('dialog '+e.name)); document.exitFullscreen().then(()=>log.push('exited'))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join(), document.fullscreenElement, a.matches(':fullscreen'))"), vec!["dialog TypeError,exited null false"]);
 }

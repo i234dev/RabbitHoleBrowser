@@ -473,6 +473,12 @@ pub struct Document {
     pub base_url_override: Option<String>,
     /// Elements painted above the document, in opening order.
     pub top_layer: Vec<NodeId>,
+    /// Elements whose fullscreen flag is set, in the order they entered
+    /// fullscreen (they are also in the top layer).
+    pub fullscreen: Vec<NodeId>,
+    /// Fullscreen elements that were modal dialogs before (they stay in the
+    /// top layer when they leave fullscreen).
+    fullscreen_modal: std::collections::HashSet<NodeId>,
     pending_pointer_capture: Option<NodeId>,
     close_order: HashMap<NodeId, u64>,
     next_close_sequence: u64,
@@ -594,6 +600,8 @@ impl Document {
             fallback_base: None,
             base_url_override: None,
             top_layer: Vec::new(),
+            fullscreen: Vec::new(),
+            fullscreen_modal: Default::default(),
             pending_pointer_capture: None,
             close_order: HashMap::new(),
             next_close_sequence: 0,
@@ -1049,7 +1057,41 @@ impl Document {
     }
 
     pub fn is_modal(&self, node: NodeId) -> bool {
-        self.top_layer.contains(&node) && !self.popover_open(node)
+        self.top_layer.contains(&node) && !self.popover_open(node) && !self.is_fullscreen(node)
+    }
+
+    /// Is the element's fullscreen flag set?
+    pub fn is_fullscreen(&self, node: NodeId) -> bool {
+        !self.fullscreen.is_empty() && self.fullscreen.contains(&node)
+    }
+
+    /// The topmost element whose fullscreen flag is set (the document's
+    /// fullscreen element before retargeting).
+    pub fn fullscreen_element(&self) -> Option<NodeId> {
+        self.top_layer.iter().rev().copied().find(|&node| self.is_fullscreen(node))
+    }
+
+    /// Set or unset an element's fullscreen flag. Setting it moves the
+    /// element to the top of the top layer (fullscreen an element);
+    /// unsetting it removes it from the top layer unless it is still a
+    /// modal dialog or an open popover.
+    pub fn set_fullscreen(&mut self, node: NodeId, on: bool) {
+        if on {
+            let modal = self.top_layer.contains(&node) && !self.popover_open(node) && !self.is_fullscreen(node);
+            self.fullscreen.retain(|&id| id != node);
+            self.fullscreen.push(node);
+            if modal { self.fullscreen_modal.insert(node); }
+            self.top_layer.retain(|&id| id != node);
+            self.top_layer.push(node);
+        } else {
+            if !self.is_fullscreen(node) { return; }
+            self.fullscreen.retain(|&id| id != node);
+            if !self.fullscreen_modal.remove(&node) && !self.popover_open(node) {
+                self.top_layer.retain(|&id| id != node);
+            }
+        }
+        // `:fullscreen` and the top layer changed for this element.
+        self.record(Mutation::Node { node });
     }
 
     pub fn dialog_closed_by(&self, node: NodeId) -> &'static str {
@@ -1096,7 +1138,7 @@ impl Document {
     /// document inert and escapes inertness inherited above the dialog.
     pub fn is_inert(&self, node: NodeId) -> bool {
         let modal = self.top_layer.iter().rev().copied().find(|&node| {
-            !self.popover_open(node) && self.is_connected(node)
+            !self.popover_open(node) && !self.is_fullscreen(node) && self.is_connected(node)
         });
         let mut current = Some(node);
         while let Some(node) = current {
@@ -1238,6 +1280,14 @@ impl Document {
                 self.is_shadow_including_inclusive_ancestor(child, node)
             }).collect();
             for node in removed {
+                if self.is_fullscreen(node) {
+                    // Removing steps: unfullscreen the element (its
+                    // document's fullscreen state is reconciled by script).
+                    self.fullscreen.retain(|&id| id != node);
+                    self.fullscreen_modal.remove(&node);
+                    self.top_layer.retain(|&top| top != node);
+                    continue;
+                }
                 if self.popover_open(node) {
                     self.hide_popover_without_events(node);
                 } else if self.is_element(node, "dialog") {

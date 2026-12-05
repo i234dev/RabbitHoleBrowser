@@ -355,6 +355,11 @@ pub trait HostEnv {
     fn frame_element(&mut self) -> Option<(u64, NodeId)> {
         None
     }
+    /// Is the "fullscreen" permissions-policy feature enabled in this
+    /// document (default allowlist `'self'`)? Top-level documents: yes.
+    fn fullscreen_allowed(&mut self) -> bool {
+        true
+    }
     /// Computed value of custom property `name` (`--*`) on an element of
     /// this document. None: not set (or unsupported).
     fn computed_custom_property(&mut self, _node: NodeId, _pseudo: Option<rabbithole_css::PseudoElement>, _name: &str) -> Option<Vec<rabbithole_css::Token>> {

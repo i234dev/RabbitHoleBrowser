@@ -373,12 +373,173 @@
   hidden(g, '__rhTrustedWriteSink', function (list, sink) { return N.ttWrite(list, sink); });
 
   // ------------------------------------------------------------- Fullscreen
-  acc(g.Document, 'fullscreenEnabled', function () { return false; });
-  acc(g.Document, 'fullscreen', function () { return false; });
-  acc(g.Document, 'webkitFullscreenEnabled', function () { return false; });
-  acc(g.Document, 'webkitIsFullScreen', function () { return false; });
-  method(g.Document, 'exitFullscreen', function () { return Promise.reject(new TypeError('Document not active')); }, true);
-  method(g.Element, 'requestFullscreen', function () { const el = this; setTimeout(() => { el.dispatchEvent(new Event('fullscreenerror', { bubbles: true, composed: true })); }, 0); return Promise.reject(new TypeError('Permissions check failed')); }, true);
+  // Fullscreen API: the flag and the top layer live in the DOM
+  // (N.fullscreenState); events run in the next animation frame, as the
+  // specification's "run the fullscreen steps" do.
+  const fsPending = [];
+  let fsFrameQueued = false;
+  const fsKnown = new Map();
+  const fsDoc = (n) => (n.nodeType === 9 ? n : n.ownerDocument);
+  const fsActive = (doc) => !!doc && doc.defaultView === g && g.document === doc;
+  const fsList = (doc) => N.fullscreenElements(doc);
+  const fsTop = (doc) => { const l = fsList(doc); return l.length ? l[l.length - 1] : null; };
+  function fsSchedule() {
+    if (fsFrameQueued) return;
+    fsFrameQueued = true;
+    requestAnimationFrame(fsRun);
+  }
+  function fsRun() {
+    fsFrameQueued = false;
+    // Elements unfullscreened by removal: their document gets the event.
+    for (const [doc, known] of fsKnown) {
+      let now = fsList(doc);
+      const gone = known.filter((el) => !now.includes(el));
+      // Removing the document's fullscreen element exits fullscreen.
+      if (gone.length && known[known.length - 1] && gone.includes(known[known.length - 1])) {
+        for (const el of now) { N.fullscreenState(el, false); gone.push(el); }
+        now = fsList(doc);
+      }
+      for (const el of gone) if (!fsPending.some((e) => e[1] === el && e[0] === 'fullscreenchange')) fsPending.push(['fullscreenchange', el, doc]);
+      if (now.length) fsKnown.set(doc, now); else fsKnown.delete(doc);
+    }
+    const batch = fsPending.splice(0);
+    for (const [type, el, doc] of batch) {
+      const target = el && el.isConnected && fsDoc(el) === doc ? el : doc;
+      target.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
+    }
+    if (fsKnown.size) fsSchedule();
+  }
+  function fsTrack(doc) { fsKnown.set(doc, fsList(doc)); fsSchedule(); }
+  function fsReady(el) {
+    if (!el.isConnected || !fsDoc(el).fullscreenEnabled) return false;
+    if (N.popoverState && el.hasAttribute && el.hasAttribute('popover') && N.popoverState(el)) return false;
+    const ns = el.namespaceURI;
+    if (ns === 'http://www.w3.org/1999/xhtml') return el.localName !== 'dialog';
+    if (ns === 'http://www.w3.org/2000/svg') return el.localName === 'svg';
+    if (ns === 'http://www.w3.org/1998/Math/MathML') return el.localName === 'math';
+    return false;
+  }
+  function fsRetarget(el, root) {
+    // The fullscreen element as seen from `root` (a document or shadow root).
+    let node = el;
+    while (node) {
+      const r = node.getRootNode();
+      if (r === root) return node;
+      if (!(r instanceof g.ShadowRoot)) return null;
+      node = r.host;
+    }
+    return null;
+  }
+  function fsElement() {
+    const top = fsTop(fsDoc(this));
+    return top ? fsRetarget(top, this) : null;
+  }
+  // (The policy is read once per document; later changes to the
+  // container's attributes apply to the next document.)
+  let fsAllowed;
+  const fsPolicy = () => (fsAllowed === undefined ? (fsAllowed = N.fullscreenAllowed()) : fsAllowed);
+  acc(g.Document, 'fullscreenEnabled', function () { return fsActive(this) && fsPolicy(); });
+  acc(g.Document, 'fullscreen', function () { return fsActive(this) && fsTop(this) !== null; });
+  acc(g.Document, 'webkitFullscreenEnabled', function () { return this.fullscreenEnabled; });
+  acc(g.Document, 'webkitIsFullScreen', function () { return this.fullscreen; });
+  acc(g.Document, 'fullscreenElement', fsElement);
+  if (g.ShadowRoot) acc(g.ShadowRoot, 'fullscreenElement', fsElement);
+  method(g.Element, 'requestFullscreen', function requestFullscreen(options = undefined) {
+    const el = this, doc = fsDoc(el);
+    if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function')
+      return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': The provided value is not of type 'FullscreenOptions'."));
+    const navUI = options == null ? undefined : options.navigationUI;
+    if (navUI !== undefined && !['auto', 'show', 'hide'].includes(String(navUI)))
+      return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': The provided value is not a valid FullscreenNavigationUI."));
+    const lock = options == null || options.keyboardLock === undefined ? 'none' : String(options.keyboardLock);
+    let error = !fsReady(el);
+    // A request consumes the user activation it needs (activation reaches
+    // a frame's same-origin ancestors and descendants).
+    const active = [];
+    try {
+      for (let w = g; w; w = w.parent === w ? null : w.parent) {
+        const ua = w.navigator && w.navigator.userActivation;
+        if (ua && ua.isActive) active.push(w);
+        if (w.parent === w) break;
+      }
+    } catch (_) {}
+    if (!active.length) error = true;
+    if (N.consumeUserActivation) N.consumeUserActivation();
+    return new Promise((resolve, reject) => {
+      queueMicrotask(() => {
+        if (error || !fsActive(doc) || !fsReady(el)) {
+          fsPending.push(['fullscreenerror', el, doc]); fsSchedule();
+          reject(new TypeError('Fullscreen request denied'));
+          return;
+        }
+        // Auto and hint popovers close; the containers of this document
+        // in same-origin ancestors become fullscreen too.
+        for (const p of el.ownerDocument.querySelectorAll(':popover-open')) {
+          const mode = (p.getAttribute('popover') || '').toLowerCase();
+          if (mode !== 'manual' && p !== el && !p.contains(el)) try { p.hidePopover(); } catch (_) {}
+        }
+        const chain = [[el, doc]];
+        try {
+          let w = g;
+          while (w.frameElement) { const f = w.frameElement; chain.push([f, f.ownerDocument]); w = f.ownerDocument.defaultView; }
+        } catch (_) {}
+        for (let i = chain.length - 1; i >= 0; --i) {
+          const [node, d] = chain[i];
+          const already = fsTop(d) === node;
+          if (!already) { N.fullscreenState(node, true); fsPending.push(['fullscreenchange', node, d]); }
+          fsKnown.set(d, fsList(d));
+        }
+        fsLock = lock;
+        fsSchedule();
+        resolve(undefined);
+      });
+    });
+  }, true);
+  method(g.Document, 'exitFullscreen', function exitFullscreen() {
+    const doc = this;
+    if (!fsActive(doc) || fsTop(doc) === null) return Promise.reject(new TypeError('Document not active or not in fullscreen'));
+    return new Promise((resolve) => {
+      queueMicrotask(() => {
+        // Unfullscreen this document's top element; when it is the only
+        // one, the ancestors' containers leave fullscreen as well.
+        const list = fsList(doc);
+        const top = list[list.length - 1];
+        const docs = [[doc, list.length === 1 ? list : [top]]];
+        if (list.length === 1) {
+          try {
+            let w = doc.defaultView;
+            while (w && w.frameElement) {
+              const f = w.frameElement, d = f.ownerDocument, l = fsList(d);
+              if (!l.length || l[l.length - 1] !== f) break;
+              docs.push([d, l.length === 1 ? l : [f]]);
+              if (l.length > 1) break;
+              w = d.defaultView;
+            }
+          } catch (_) {}
+        }
+        for (const [d, els] of docs) {
+          for (const el of els) { N.fullscreenState(el, false); fsPending.push(['fullscreenchange', el, d]); }
+          fsKnown.set(d, fsList(d));
+        }
+        fsSchedule();
+        resolve(undefined);
+      });
+    });
+  }, true);
+  // With a keyboard lock, a tap of Escape goes to the page; holding it
+  // (repeated keydowns) still exits.
+  let fsLock = 'none';
+  g.addEventListener('keydown', (e) => {
+    if (!e.isTrusted || e.key !== 'Escape') return;
+    if ((fsLock === 'browser' || fsLock === 'system') && !e.repeat) return;
+    const doc = g.document;
+    if (!fsActive(doc) || fsTop(doc) === null) return;
+    for (const el of fsList(doc)) { N.fullscreenState(el, false); fsPending.push(['fullscreenchange', el, doc]); }
+    fsKnown.set(doc, fsList(doc));
+    fsSchedule();
+  }, true);
+  method(g.Document, 'webkitExitFullscreen', function () { return this.exitFullscreen(); }, true);
+  method(g.Element, 'webkitRequestFullscreen', function () { return this.requestFullscreen(); }, true);
   N.installHandlers(g.Element.prototype, ['fullscreenchange', 'fullscreenerror'].filter((n) => !Object.prototype.hasOwnProperty.call(g.Element.prototype, 'on' + n)));
   N.installHandlers(g.Document.prototype, ['fullscreenchange', 'fullscreenerror'].filter((n) => !Object.prototype.hasOwnProperty.call(g.Document.prototype, 'on' + n)));
 

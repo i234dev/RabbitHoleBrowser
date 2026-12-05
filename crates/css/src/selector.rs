@@ -100,6 +100,7 @@ pub enum Pseudo {
     /// A modal dialog in the top layer.
     Modal,
     PopoverOpen,
+    Fullscreen,
     /// `:fullscreen`, `:autofill`, ... states
     /// we are never in, but which are valid selectors.
     NeverState,
@@ -816,7 +817,8 @@ impl<'a> SelectorParser<'a> {
                     "scope" => Pseudo::Scope,
                     "modal" => Pseudo::Modal,
                     "popover-open" => Pseudo::PopoverOpen,
-                    "fullscreen" | "-webkit-full-screen" | "picture-in-picture" | "autofill" | "-webkit-autofill"
+                    "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
+                    "picture-in-picture" | "autofill" | "-webkit-autofill"
                     | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
                     | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
                     | "active-view-transition" | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
@@ -2132,6 +2134,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::Open => matches!(el.tag.as_str(), "details" | "dialog") && el.attr("open").is_some(),
             Pseudo::Modal => doc.is_modal(node),
             Pseudo::PopoverOpen => doc.popover_open(node),
+            Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
             Pseudo::Scope => match state.scope {
                 Some(scope) => node == scope,

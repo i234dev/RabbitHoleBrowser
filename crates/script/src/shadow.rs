@@ -1775,7 +1775,6 @@ pub(crate) fn install(realm: &mut Realm) {
         ("serializable", sr_serializable),
         ("activeElement", sr_active_element),
         ("styleSheets", sr_style_sheets),
-        ("fullscreenElement", sr_null),
         ("pointerLockElement", sr_null),
         ("pictureInPictureElement", sr_null),
     ] {

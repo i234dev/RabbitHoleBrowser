@@ -1123,7 +1123,6 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "styleSheets", d_style_sheets, None);
     acc(realm, "implementation", d_implementation, None);
     acc(realm, "hidden", d_hidden, None);
-    acc(realm, "fullscreenElement", d_null, None);
     acc(realm, "pointerLockElement", d_null, None);
     acc(realm, "pictureInPictureElement", d_null, None);
     acc(realm, "fonts", d_fonts, None);

@@ -985,6 +985,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "parseHTMLDocument", 1, crate::document::parse_html_document);
     realm.define_method(o, "popoverState", 1, crate::element::popover_state);
     realm.define_method(o, "openPopovers", 2, crate::element::open_popovers);
+    realm.define_method(o, "fullscreenState", 1, crate::element::fullscreen_state);
+    realm.define_method(o, "fullscreenElements", 1, crate::element::fullscreen_elements);
+    realm.define_method(o, "fullscreenAllowed", 0, crate::element::fullscreen_allowed);
     realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);
     realm.define_method(o, "popoverAncestor", 2, crate::element::popover_ancestor);
     realm.define_method(o, "popoverHintParent", 1, crate::element::popover_hint_parent);
