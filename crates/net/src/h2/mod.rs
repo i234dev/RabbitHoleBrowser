@@ -78,6 +78,8 @@ struct StreamState {
     send_window: i64,
     /// Counted in `open` until both sides are closed.
     counted: bool,
+    /// An extended CONNECT tunnel (see [`H2Conn::open_tunnel`]).
+    tunnel: bool,
 }
 
 #[derive(Debug)]
@@ -510,7 +512,7 @@ impl H2Conn {
                 let mut st = inner.st.lock().unwrap();
                 st.last_opened = id;
                 let send_window = st.peer_initial_window;
-                st.streams.insert(id, StreamState { send_window, counted: true, ..Default::default() });
+                st.streams.insert(id, StreamState { send_window, counted: true, tunnel: true, ..Default::default() });
                 st.peer_max_frame
             };
             let block = w.encoder.encode_bytes(fields.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
@@ -525,14 +527,14 @@ impl H2Conn {
         let mut st = inner.st.lock().unwrap();
         loop {
             let Some(s) = st.streams.get(&id) else { return Err(H2Error::Io("stream vanished".into())) };
+            if let Some(code) = s.reset {
+                Inner::remove_stream(&mut st, id);
+                return Err(reset_error(code, false));
+            }
             if let Some((status, headers)) = &s.head {
                 let (status, headers) = (*status, headers.clone());
                 drop(st);
                 return Ok((status, headers, H2Body { conn: self.clone(), id, done: false, tunnel: true }, H2Tunnel { conn: self.clone(), id }));
-            }
-            if let Some(code) = s.reset {
-                Inner::remove_stream(&mut st, id);
-                return Err(reset_error(code, false));
             }
             if let Some(e) = &st.closed {
                 let e = e.clone();
@@ -761,6 +763,12 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
                     let mut st = inner.st.lock().unwrap();
                     let mut rst = None;
                     match st.streams.get_mut(&f.stream) {
+                        // A tunnel's data before its response headers: a
+                        // malformed response (RFC 9113 §8.1.1).
+                        Some(s) if s.tunnel && s.head.is_none() && s.reset.is_none() => {
+                            s.reset = Some(PROTOCOL_ERROR);
+                            rst = Some((f.stream, PROTOCOL_ERROR));
+                        }
                         Some(s) if s.reset.is_none() && !s.remote_closed => {
                             // Padding is flow-controlled but never delivered.
                             s.unacked += (f.payload.len() - data.len()) as u32;
@@ -776,14 +784,14 @@ fn reader_loop(inner: Arc<Inner>, mut r: ReadHalf) {
                             if f.stream > st.last_opened {
                                 return Err((PROTOCOL_ERROR, "DATA on idle stream".into()));
                             }
-                            rst = Some(f.stream);
+                            rst = Some((f.stream, STREAM_CLOSED));
                         }
                     }
                     Inner::close_stream_if_done(&mut st, f.stream);
                     drop(st);
                     inner.cv.notify_all();
-                    if let Some(id) = rst {
-                        let _ = inner.send_frame(rst_stream(id, STREAM_CLOSED));
+                    if let Some((id, code)) = rst {
+                        let _ = inner.send_frame(rst_stream(id, code));
                     }
                     if conn_unacked >= CONN_WINDOW / 4 {
                         let _ = inner.send_frame(window_update(0, conn_unacked));
