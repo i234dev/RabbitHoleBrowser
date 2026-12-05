@@ -590,7 +590,7 @@
       super();
       if (arguments.length < 1) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
       let u;
-      try { u = new URL(url, document.baseURI); } catch (e) { throw domError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError'); }
+      try { u = new URL(url, g.document ? g.document.baseURI : g.location.href); } catch (e) { throw domError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError'); }
       if (u.protocol === 'http:') u.protocol = 'ws:';
       if (u.protocol === 'https:') u.protocol = 'wss:';
       if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw domError(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
@@ -625,9 +625,13 @@
       if (data instanceof DataView) data = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       N.wsSend(st.id, data, isText);
     }
-    close(code, reason) {
+    close(code = undefined, reason = undefined) {
       if (code !== undefined) {
-        code = Number(code) & 0xffff;
+        // WebIDL [Clamp] unsigned short.
+        code = Number(code);
+        code = Number.isNaN(code) ? 0 : Math.min(Math.max(code, 0), 0xffff);
+        const f = Math.floor(code);
+        code = code - f > 0.5 || (code - f === 0.5 && f % 2) ? f + 1 : f;
         if (code !== 1000 && !(code >= 3000 && code <= 4999)) throw domError(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
       }
       if (reason !== undefined && new TextEncoder().encode(String(reason)).length > 123) throw domError("Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes.", 'SyntaxError');
@@ -652,7 +656,7 @@
       super();
       if (arguments.length < 1) throw new TypeError("Failed to construct 'EventSource': 1 argument required, but only 0 present.");
       let u;
-      try { u = new URL(url, document.baseURI); } catch (e) { throw domError(`Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`, 'SyntaxError'); }
+      try { u = new URL(url, g.document ? g.document.baseURI : g.location.href); } catch (e) { throw domError(`Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`, 'SyntaxError'); }
       const creds = !!(init && init.withCredentials);
       hidden(this, S, { url: u.href, state: 0, withCredentials: creds, lastId: '', retry: 3000, ctrl: null, id: null });
       const id = N.sseOpen(this, u.href, creds);
