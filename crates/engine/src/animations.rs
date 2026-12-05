@@ -3636,8 +3636,12 @@ impl Engine {
                 page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, frames });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
-            let effect_composite = Composite::parse(&e.composite).unwrap_or(Composite::Replace);
-            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style) {
+            // (`composite`, then ` accumulate` for an accumulating
+            // iteration composite.)
+            let (comp, iter_comp) = e.composite.split_once(' ').unwrap_or((e.composite.as_str(), ""));
+            let effect_composite = Composite::parse(comp).unwrap_or(Composite::Replace);
+            let iterations = if iter_comp == "accumulate" && e.iteration >= 1.0 { e.iteration.min(1e9) as u64 } else { 0 };
+            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style, iterations) {
                 if base.important.as_ref().is_some_and(|names| names.iter().any(|n| p.covered_by(n))) {
                     continue;
                 }
@@ -4260,7 +4264,30 @@ fn ease_ext(e: &Easing, x: f32) -> f32 {
 
 /// Values of a script keyframe effect at (eased) iteration `progress`
 /// over the underlying style `under` (Web Animations §5.3).
-fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle) -> Vec<(Prop, Val)> {
+/// `v` accumulated `n` times onto itself (by doubling); `None` for `n = 0`.
+fn accumulate_times(v: &Val, mut n: u64) -> Option<Val> {
+    let mut out: Option<Val> = None;
+    let mut pow = v.clone();
+    while n > 0 {
+        if n & 1 == 1 {
+            out = Some(match out {
+                Some(o) => accumulate_values(&o, &pow),
+                None => pow.clone(),
+            });
+        }
+        n >>= 1;
+        if n > 0 {
+            pow = accumulate_values(&pow, &pow);
+        }
+    }
+    out
+}
+
+/// Values of a script keyframe effect at `progress`. `iterations` is the
+/// current iteration when the iteration composite is `accumulate` (else
+/// 0): the final keyframe's value accumulates that many times onto each
+/// keyframe value.
+fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle, iterations: u64) -> Vec<(Prop, Val)> {
     let p = progress as f32;
     let mut props: Vec<Prop> = Vec::new();
     for f in frames {
@@ -4276,8 +4303,22 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
         // Property-specific keyframes, composited with the underlying value;
         // neutral keyframes at 0 / 1 where missing.
         let mut ks: Vec<(f32, &Easing, Val)> = Vec::new();
+        // (The final keyframe's value, or the underlying value when no
+        // keyframe at offset 1 sets the property, times the iteration.)
+        let extra = if iterations > 0 {
+            let last = frames.iter().rev().find(|f| f.offset == 1.0 && f.values.iter().any(|(q, _)| *q == pr)).and_then(|f| f.values.iter().find(|(q, _)| *q == pr)).map(|(_, v)| v);
+            let last = match last { Some(v) => v.clone(), None => underlying.clone() };
+            accumulate_times(&last, iterations)
+        } else {
+            None
+        };
         for f in frames {
             let Some((_, v)) = f.values.iter().find(|(q, _)| *q == pr) else { continue };
+            let accumulated;
+            let v = match &extra {
+                Some(x) => { accumulated = accumulate_values(x, v); &accumulated }
+                None => v,
+            };
             let v = match f.composite.unwrap_or(composite) {
                 Composite::Replace => v.clone(),
                 Composite::Add => compose_values(pr, &underlying, v, false),
@@ -4622,7 +4663,7 @@ mod tests {
         let base = ComputedStyle::initial();
         let kf = |offset: f32, v: f32, easing: Easing, composite: Option<Composite>| ScriptKeyframe { offset, easing, composite, values: vec![(Prop::Opacity, Val::F(v))] };
         let frames = vec![kf(0.0, 0.0, Easing::Linear, None), kf(0.5, 1.0, Easing::Steps(1, false, 0), None), kf(1.0, 0.0, Easing::Linear, None)];
-        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base)[0].1.clone();
+        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base, 0)[0].1.clone();
         assert_eq!(at(0.25, Composite::Replace), Val::F(0.5));
         // steps(1) on the second interval holds its start value.
         assert_eq!(at(0.75, Composite::Replace), Val::F(1.0));
@@ -4633,6 +4674,6 @@ mod tests {
         assert_eq!(at(0.25, Composite::Add), Val::F(1.5));
         // A missing 0% keyframe takes the underlying value.
         let single = vec![kf(1.0, 0.0, Easing::Linear, None)];
-        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base)[0].1, Val::F(0.5));
+        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base, 0)[0].1, Val::F(0.5));
     }
 }

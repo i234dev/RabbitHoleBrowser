@@ -561,7 +561,7 @@
     get composite() { return this[S].composite; }
     set composite(v) { this[S].composite = checkComposite(v, 'CompositeOperation'); if (this[S].animation) touch(this[S].animation); }
     get iterationComposite() { return this[S].iterationComposite; }
-    set iterationComposite(v) { this[S].iterationComposite = checkComposite(v, 'IterationCompositeOperation'); }
+    set iterationComposite(v) { this[S].iterationComposite = checkComposite(v, 'IterationCompositeOperation'); if (this[S].animation) touch(this[S].animation); }
     getKeyframes() {
       const a = this[S].animation;
       if (a && a[S].external) cssRefresh(a);
@@ -854,7 +854,7 @@
       N.animFrames(es.id, target, framesForEngine(e));
       es.pushed = true; es.pushedVersion = es.version; es.pushedTarget = target;
     }
-    N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.composite);
+    N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.iterationComposite === 'accumulate' ? es.composite + ' accumulate' : es.composite);
   }
 
   // Effect is current or in effect (getAnimations).
