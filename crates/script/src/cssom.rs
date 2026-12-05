@@ -1878,6 +1878,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
     if let Some(value) = gaps::computed(s, prop) { return value; }
+    if let Some(value) = rabbithole_style::props::keyword_props::computed(s, prop) { return value; }
     match prop {
         "font-palette" => return s.rare.as_ref().and_then(|r| r.font_palette().map(|p| &**p)).unwrap_or("normal").to_string(),
         "hyphenate-limit-chars" => return hyphenate_chars_css(s.rare().hyphenate_limit_chars()),

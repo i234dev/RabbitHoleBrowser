@@ -385,6 +385,13 @@ discrete_props![
     "background-image", "background-clip", "background-origin", "cursor", "font-family", "text-decoration-line",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
     "transform-style",
+    // (rabbithole_style::props::keyword_props.)
+    "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
+    "buffered-rendering", "dominant-baseline", "field-sizing", "font-variant-emoji", "hanging-punctuation", "ime-mode",
+    "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
+    "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
+    "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
+    "view-transition-class", "view-transition-name",
 ];
 
 /// The properties a declaration of `name` animates.
@@ -416,6 +423,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "list-style" => &["list-style-type", "list-style-position"],
         "background" => &["background-image", "background-clip", "background-origin"],
         "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
+        "color-adjust" => &["print-color-adjust"],
         _ => &[],
     };
     let single = if discrete.is_empty() && out.len() == before { discrete_name(lower.as_str()) } else { None };
