@@ -4217,7 +4217,8 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::Indent(a, f), Val::Indent(b, g)) if f == g => add_lp(*a, *b).map(|l| Val::Indent(l, *f)).unwrap_or_else(|| v.clone()),
         (Val::T(a), Val::T(b)) => Val::T(a.iter().chain(b.iter()).cloned().collect()),
         (Val::C(_) | Val::Cw(_) | Val::Csum(_), Val::C(_) | Val::Cw(_) | Val::Csum(_)) => match (premultiplied(under), premultiplied(v)) {
-            (Some(a), Some(b)) => Val::Csum([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]),
+            // Channels add unclamped until the end; opacity cannot exceed 1.
+            (Some(a), Some(b)) => Val::Csum([a[0] + b[0], a[1] + b[1], a[2] + b[2], (a[3] + b[3]).min(1.0)]),
             _ => v.clone(),
         },
         (Val::Fl(a), Val::Fl(b)) => Val::Fl(a.iter().chain(b.iter()).cloned().collect()),
