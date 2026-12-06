@@ -2109,7 +2109,9 @@ impl<'a> Layouter<'a> {
                 let get = |a: &str| self.ctx.doc.attr(n, a).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
                 Some(get("width")? / get("height")?)
             };
-            css_ratio.or_else(attr_ratio)
+            // (A declared `aspect-ratio: auto` overrides the attributes.)
+            let declared_auto = style.aspect_ratio.is_none() && style.aspect_ratio_auto;
+            css_ratio.or_else(|| attr_ratio().filter(|_| !declared_auto))
         } else {
             ratio
         };

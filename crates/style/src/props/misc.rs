@@ -563,8 +563,10 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             // `auto || <ratio>`.
             let auto = comps.iter().any(|c| values::is_ident(c, "auto"));
             if auto && comps.len() == 1 {
+                // (Plain `auto` is remembered: it overrides the ratio the
+                // `width`/`height` attributes map to.)
                 style.aspect_ratio = None;
-                style.aspect_ratio_auto = false;
+                style.aspect_ratio_auto = true;
                 return true;
             }
             let nums: Vec<f32> = comps.iter().filter_map(|c| values::number(c)).collect();

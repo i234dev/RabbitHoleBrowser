@@ -145,6 +145,7 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
         "place-content" => Some(["align-content","justify-content"]),
         "place-self" => Some(["align-self","justify-self"]),
         "gap" => Some(["row-gap","column-gap"]),
+        "contain-intrinsic-size" => Some(["contain-intrinsic-width","contain-intrinsic-height"]),
         "position-try" => Some(["position-try-order","position-try-fallbacks"]),
         _ => None,
     }
@@ -315,6 +316,11 @@ fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
     if css_wide(value) { return Some([(align,value.into()),(justify,value.into())]); }
     let tokens = rabbithole_css::Tokenizer::tokenize(value);
     let parts = rabbithole_style::values::components(&tokens);
+    if name == "contain-intrinsic-size" {
+        let (width, rest) = intrinsic_size_value(&parts)?;
+        let height = match rest { [] => width.clone(), _ => match intrinsic_size_value(rest)? { (h, []) => h, _ => return None } };
+        return Some([(align,width),(justify,height)]);
+    }
     if name == "gap" {
         let row = gap_specified(parts.first()?)?;
         let column = match parts.as_slice() { [_] => row.clone(), [_, c] => gap_specified(c)?, _ => return None };
@@ -744,6 +750,33 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
+/// One `contain-intrinsic-*` value at the start of `parts`
+/// (`none | <length [0,∞]> | auto && [none | <length [0,∞]>]`) and the
+/// components after it.
+fn intrinsic_size_value<'a>(parts: &'a [&'a [Token]]) -> Option<(String, &'a [&'a [Token]])> {
+    let one = |c: &[Token]| -> Option<String> {
+        if let Some(k) = rabbithole_style::values::ident(c) {
+            return k.eq_ignore_ascii_case("none").then(|| "none".to_string());
+        }
+        match c {
+            [Token::Dimension(v, _)] if *v < 0.0 => None,
+            [Token::Percentage(_)] => None,
+            [Token::Number(v)] if *v != 0.0 => None,
+            [Token::Number(_)] => Some("0px".into()),
+            [Token::Dimension(..)] | [Token::Function(_), ..] => specified_value("width", c),
+            _ => None,
+        }
+    };
+    match parts {
+        [first, rest @ ..] if rabbithole_style::values::is_ident(first, "auto") => {
+            let (second, rest) = rest.split_first()?;
+            Some((format!("auto {}", one(second)?), rest))
+        }
+        [first, rest @ ..] => Some((one(first)?, rest)),
+        [] => None,
+    }
+}
+
 /// A `row-gap` / `column-gap` value: `normal` or a non-negative
 /// `<length-percentage>`.
 fn gap_specified(tokens: &[Token]) -> Option<String> {
@@ -756,6 +789,13 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)) { return Some(tokens_to_css(tokens)); }
+        }
+        return match intrinsic_size_value(&parts)? { (v, []) => Some(v), _ => None };
+    }
     if matches!(name, "row-gap" | "column-gap") && rabbithole_style::values::components(tokens).len() != 1 {
         return None;
     }

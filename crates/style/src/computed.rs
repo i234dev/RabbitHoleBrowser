@@ -2654,7 +2654,8 @@ pub struct ComputedStyle {
     pub object_view_box: Option<[Length; 4]>,
     pub aspect_ratio: Option<f32>,
     /// `aspect-ratio: auto <ratio>`: a replaced element's natural ratio
-    /// wins, and the ratio relates content boxes.
+    /// wins, and the ratio relates content boxes. Set without a ratio for
+    /// a declared `aspect-ratio: auto`.
     pub aspect_ratio_auto: bool,
     /// `image-rendering: pixelated | crisp-edges` (nearest-neighbour
     /// scaling). Inherited.
