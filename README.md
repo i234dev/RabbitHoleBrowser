@@ -94,12 +94,12 @@ scripts. Requests after the load event can finish in the background. It also
 improves custom-element lifecycle callbacks across documents and applies
 Trusted Types checks to changes in SVG script text.
 
-The full WPT testharness run of the 0.2.63 integration on 6 December passed
-2,049,437 of 2,167,236 subtests across 38,242 pages (2,045,510 of 2,165,864
-for 0.2.62 on 5 December). It also lists the pages that lost subtests and
-the network areas measured with wptserve. The 29 November snapshot
-`51dc6a1c` passed 17,066 of 19,627 CSS reftests.
-[WPT 0.2.63](docs/benchmarks/wpt-2026-12-06-v0.2.63.md) · [CSS reftests](docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md) · [WPT 0.2.62](docs/benchmarks/wpt-2026-12-05-v0.2.62.md)
+The full WPT testharness run of the 0.2.64 candidate on 6 December passed
+2,049,634 of 2,167,309 subtests across 38,242 pages (2,049,437 of 2,167,236
+for 0.2.63 earlier the same day). It also lists the pages that lost
+subtests and the network areas measured with wptserve. The 29 November
+snapshot `51dc6a1c` passed 17,066 of 19,627 CSS reftests.
+[WPT 0.2.64](docs/benchmarks/wpt-2026-12-06-v0.2.64.md) · [CSS reftests](docs/benchmarks/wpt-css-2026-11-29-v0.2.56.md) · [WPT 0.2.63](docs/benchmarks/wpt-2026-12-06-v0.2.63.md)
 
 The 29 November full Speedometer 3.1 run on the Dell measured `792259a7`
 at 1.00180× versus the earlier 0.2.56 candidate and 0.99689× versus
@@ -399,7 +399,7 @@ CSSOM, and bounded legacy frameset geometry. Directed visual checks passed
 | Suite | Result | Notes |
 |---|---|---|
 | **test262** (ECMAScript) | **99.99 %** (46,060 / 46,064 run) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT. The 1,200 eligible Intl cases passed. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
-| **WPT testharness** (web APIs) | **94.6 %** (2,049,437 / 2,167,236 subtests, 38,242 pages) | Full run on 2026-12-06, 0.2.63 integration `51647c4f`, WPT `831baf28`, profile ci, native browser manifest excluding wptserve variants; pages that lost subtests since 0.2.62 are listed. [Measurement](docs/benchmarks/wpt-2026-12-06-v0.2.63.md) |
+| **WPT testharness** (web APIs) | **94.6 %** (2,049,634 / 2,167,309 subtests, 38,242 pages) | Full run on 2026-12-06, 0.2.64 candidate `16687e91`, WPT `831baf28`, profile ci, native browser manifest excluding wptserve variants; pages that lost subtests since 0.2.63 are listed. [Measurement](docs/benchmarks/wpt-2026-12-06-v0.2.64.md) |
 | **WPT CSS reftests** (pixel comparison) | **87.0 %** (17,066 / 19,627) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, WPT `831baf28`, 8 workers with automatic mouse actions. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | **WebAssembly spec testsuite** | **100 %** (66,757 / 66,757) | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, corpus `92a3d806`, profile ci, `spec_full`. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | html5lib tree construction | 1,945 / 1,945 | 2026-11-30, 0.2.57 candidate `5ab2d9b4`, WPT `831baf28`, 1,939 parser cases and 6 with script execution. [Measurement](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |

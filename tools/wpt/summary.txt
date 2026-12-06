@@ -145,7 +145,7 @@ cpu-performance                                           1         0         1 
 credential-management                                    16        31       151   20.5%
 css/CSS2                                                 76      2534      2566   98.8%
 css/compositing                                          15       127       167   76.0%
-css/css-align                                           242      5311      5435   97.7%
+css/css-align                                           242      5379      5435   99.0%
 css/css-anchor-position                                 268     13062     13668   95.6%
 css/css-animations                                      129       835      1431   58.4%
 css/css-backgrounds                                     132      5638      6236   90.4%
@@ -153,7 +153,7 @@ css/css-borders                                          85      1148      1709 
 css/css-box                                              53       850       982   86.6%
 css/css-break                                            52       616       785   78.5%
 css/css-cascade                                         109       438       908   48.2%
-css/css-color                                            69     12701     12752   99.6%
+css/css-color                                            69     12709     12752   99.7%
 css/css-color-adjust                                     15       117       171   68.4%
 css/css-color-hdr                                         4        13       116   11.2%
 css/css-conditional                                     235      2259      3089   73.1%
@@ -201,7 +201,7 @@ css/css-scrollbars                                       25        36        83 
 css/css-shadow                                           91       264       377   70.0%
 css/css-shapes                                          147      7107      7527   94.4%
 css/css-size-adjust                                       5       203       215   94.4%
-css/css-sizing                                          257      5702      6403   89.1%
+css/css-sizing                                          257      5742      6403   89.7%
 css/css-syntax                                           44       231       433   53.3%
 css/css-tables                                          141       806       952   84.7%
 css/css-text                                            382      4718      5863   80.5%
@@ -224,7 +224,7 @@ css/filter-effects                                       35      2886      2990 
 css/geometry                                             31      1264      1575   80.3%
 css/mediaqueries                                         37      1105      1783   62.0%
 css/motion                                               46      4602      4959   92.8%
-css/selectors                                           302      5271      6076   86.8%
+css/selectors                                           302      5277      6076   86.8%
 custom-elements                                          47       967      1109   87.2%
 custom-elements/form-associated                          23        90       174   51.7%
 custom-elements/htmlconstructor                           2        20        20  100.0%
@@ -256,12 +256,12 @@ dom/observable                                           48       429       507 
 dom/ranges                                               69     44518     44720   99.5%
 dom/traversal                                            18      1608      1608  100.0%
 domparsing                                               96      3149      3731   84.4%
-domxpath                                                 35      1026      1084   94.6%
+domxpath                                                 35      1063      1121   94.8%
 dpub-aam/role                                             1         0        39    0.0%
 ecmascript                                                2        20        21   95.2%
 editing                                                   1       159       180   88.3%
 editing/edit-context                                     14         1        50    2.0%
-editing/other                                           529     16233     16731   97.0%
+editing/other                                           529     16237     16731   97.0%
 editing/plaintext-only                                   37      1659      1707   97.2%
 editing/run                                             120     96024     96745   99.3%
 editing/whitespaces                                      26      1550      1655   93.7%
@@ -352,17 +352,17 @@ html/document-isolation-policy                           59        13       288 
 html/dom                                                253     71711     72301   99.2%
 html/editing                                            246       561       862   65.1%
 html/infrastructure                                     123       732      1194   61.3%
-html/interaction                                        207       403       842   47.9%
+html/interaction                                        207       405       842   48.1%
 html/links                                                6         4         6   66.7%
 html/meta                                                 1         0         3    0.0%
 html/obsolete                                            15        50        55   90.9%
 html/rendering                                          158      9451     11290   83.7%
 html/scripting                                            3         4         4  100.0%
 html/select                                               1         5         5  100.0%
-html/semantics                                         2550     17617     21487   82.0%
+html/semantics                                         2550     17618     21487   82.0%
 html/syntax                                             403      8575      8797   97.5%
 html/the-xhtml-syntax                                    13     21366     25607   83.4%
-html/user-activation                                     23        31        53   58.5%
+html/user-activation                                     23        32        53   60.4%
 html/webappapis                                         358      2890      3564   81.1%
 https-upgrades/tentative                                  6         0         6    0.0%
 idle-detection                                           12         1        63    1.6%
@@ -544,7 +544,7 @@ selection/textcontrols                                    9        78        78 
 serial                                                    7        42       137   30.7%
 serial/getPorts                                           1         0         1    0.0%
 serial/requestPort                                        1         0         1    0.0%
-server-timing                                            10       155       239   64.9%
+server-timing                                            10       155       245   63.3%
 service-workers                                           2       327       330   99.1%
 service-workers/cache-storage                            28       263       313   84.0%
 service-workers/service-worker                          272       406      1707   23.8%
@@ -621,7 +621,7 @@ uievents/click                                            7         5         9 
 uievents/constructors                                     2        15        21   71.4%
 uievents/focusevents                                      1         2         2  100.0%
 uievents/interface                                        3         0         8    0.0%
-uievents/keyboard                                         6        13        16   81.2%
+uievents/keyboard                                         6        16        16  100.0%
 uievents/legacy                                           1         0         4    0.0%
 uievents/legacy-domevents-tests                           4         5         5  100.0%
 uievents/mouse                                           23        89       197   45.2%
@@ -629,7 +629,7 @@ uievents/order-of-events                                 16        14        17 
 uievents/textInput                                        7        16        24   66.7%
 upgrade-insecure-requests                                 1         0         8    0.0%
 upgrade-insecure-requests/gen                           193         0       974    0.0%
-url                                                      77     12067     12290   98.2%
+url                                                      77     12092     12320   98.1%
 urlpattern                                               16      1636      1636  100.0%
 user-timing                                              59       653       790   82.7%
 vibration                                                 4        22        26   84.6%
@@ -655,7 +655,7 @@ web-animations                                            1       155       218 
 web-animations/animation-model                           27      2447      2826   86.6%
 web-animations/animation-trigger                          3         0         3    0.0%
 web-animations/interfaces                                45       801       871   92.0%
-web-animations/responsive                                40        69        99   69.7%
+web-animations/responsive                                40        71        99   71.7%
 web-animations/timing-model                              28       374       401   93.3%
 web-based-payment-handler                                 9        28        52   53.8%
 web-bundle/subresource-loading                           29         1        30    3.3%
@@ -749,4 +749,4 @@ xhr                                                     410       987      2030 
 xhr/formdata                                             27       119       121   98.3%
 xml                                                       8        26        55   47.3%
 xml/xslt                                                  6         0       192    0.0%
-TOTAL                                                 38242   2049437   2167236   94.6%
+TOTAL                                                 38242   2049634   2167309   94.6%
