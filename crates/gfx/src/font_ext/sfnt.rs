@@ -92,6 +92,7 @@ pub(crate) fn metric_tables(data: &[u8]) -> Option<Vec<u8>> {
     let dir = table_directory(data, base)?;
     let mut tables = Vec::new();
     let mut total = 0usize;
+    let mut cmap = None;
     for tag in [b"head", b"hhea", b"maxp", b"hmtx", b"cmap", b"kern", b"GSUB", b"OS/2",
                 b"vhea", b"vmtx", b"name", b"fvar", b"avar", b"MVAR", b"HVAR", b"VVAR"] {
         if let Some(t) = find_table(&dir, tag) {
@@ -100,11 +101,46 @@ pub(crate) fn metric_tables(data: &[u8]) -> Option<Vec<u8>> {
             total = total.checked_add(size)?;
             if total > data.len() { return None; }
             if let Some(bytes) = data.get(start..start.checked_add(size)?) {
+                if tag == b"cmap" {
+                    cmap = unicode_cmap(bytes);
+                    if cmap.is_some() { continue; }
+                }
                 tables.push((*tag, bytes));
             }
         }
     }
+    if let Some(c) = cmap.as_deref() {
+        tables.push((*b"cmap", c));
+    }
     Some(build_sfnt(rd32(data, base)?, &tables))
+}
+
+/// A `cmap` whose non-Unicode encoding records (a Macintosh Roman table,
+/// say) point at its Unicode subtable instead, or `None` when nothing
+/// needs changing. The metrics parser merges every subtable in order, so a
+/// legacy one listed last would map U+00A0..U+00FF to Mac Roman glyphs
+/// (`·` drawn as `∑`).
+fn unicode_cmap(cmap: &[u8]) -> Option<Vec<u8>> {
+    let count = rd16(cmap, 2)? as usize;
+    let record = |i: usize| -> Option<(u16, u16, u32)> {
+        let at = 4 + i * 8;
+        Some((rd16(cmap, at)?, rd16(cmap, at + 2)?, rd32(cmap, at + 4)?))
+    };
+    let unicode = |platform: u16, encoding: u16| platform == 0 || (platform == 3 && matches!(encoding, 1 | 10));
+    // The fullest Unicode subtable: format 12 (beyond the BMP) first.
+    let best = (0..count).filter_map(record).filter(|r| unicode(r.0, r.1))
+        .max_by_key(|r| rd16(cmap, r.2 as usize).map_or(0, |format| if format == 12 { 2 } else { 1 }))?;
+    if (0..count).filter_map(record).all(|r| unicode(r.0, r.1)) {
+        return None;
+    }
+    let mut out = cmap.to_vec();
+    for i in 0..count {
+        let (platform, encoding, _) = record(i)?;
+        if !unicode(platform, encoding) {
+            out[4 + i * 8 + 4..4 + i * 8 + 8].copy_from_slice(&best.2.to_be_bytes());
+        }
+    }
+    Some(out)
 }
 
 /// Assemble tables into an SFNT file (directory sorted by tag, 4-byte
@@ -283,4 +319,29 @@ fn mac_roman(b: u8) -> char {
         '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô', '\u{f8ff}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚', '¸', '˝', '˛', 'ˇ',
     ];
     HI[(b - 0x80) as usize]
+}
+
+#[cfg(test)]
+mod cmap_tests {
+    /// A cmap with a Unicode format 4 subtable then a Mac Roman format 0
+    /// one: the legacy record is pointed at the Unicode subtable.
+    #[test]
+    fn legacy_cmap_records_point_at_the_unicode_subtable() {
+        let mut cmap = vec![0, 0, 0, 2];
+        cmap.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 20]); // Unicode BMP at 20
+        cmap.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 44]); // Mac Roman at 44
+        cmap.resize(20, 0);
+        cmap.extend_from_slice(&[0, 4, 0, 24]); // format 4 header (contents unused here)
+        cmap.resize(44, 0);
+        cmap.extend_from_slice(&[0, 0, 1, 6, 0, 0]); // format 0
+        cmap.resize(44 + 262, 0);
+        let fixed = super::unicode_cmap(&cmap).expect("rewritten");
+        assert_eq!(super::rd32(&fixed, 16), Some(20));
+        assert_eq!(super::rd32(&fixed, 8), Some(20));
+        // A Unicode-only cmap is left alone.
+        let mut unicode_only = cmap.clone();
+        unicode_only[12..14].copy_from_slice(&[0, 3]);
+        unicode_only[14..16].copy_from_slice(&[0, 1]);
+        assert!(super::unicode_cmap(&unicode_only).is_none());
+    }
 }
