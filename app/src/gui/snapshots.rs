@@ -105,6 +105,23 @@ fn populate(app: &mut App) {
 }
 
 #[test]
+fn mobile_layout_renders() {
+    let _guard = lock();
+    let mut app = headless_app("mobile");
+    populate(&mut app);
+    app.force_mobile = true;
+    app.paint(1200, 800);
+    save_png(&app.canvas, "chrome-mobile.png");
+    let c = app.chrome();
+    assert!(c.mobile && c.tab_bar().h == 0.0 && c.bottom_bar().h > 0.0);
+    app.open_tabs_menu();
+    assert!(app.menu.is_some());
+    app.open_main_menu();
+    app.paint(1200, 800);
+    save_png(&app.canvas, "chrome-mobile-menu.png");
+}
+
+#[test]
 fn chrome_light_and_dark() {
     let _guard = lock();
     let mut app = headless_app("chrome");

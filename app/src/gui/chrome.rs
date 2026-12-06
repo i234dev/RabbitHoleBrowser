@@ -155,11 +155,15 @@ pub enum ToolButton {
     Star,
     Downloads,
     Menu,
+    /// Tab switcher (mobile bottom bar only).
+    Tabs,
 }
 
 impl ToolButton {
     pub const LEFT: [ToolButton; 4] = [ToolButton::Back, ToolButton::Forward, ToolButton::Reload, ToolButton::Home];
-    pub const ALL: [ToolButton; 7] = [ToolButton::Back, ToolButton::Forward, ToolButton::Reload, ToolButton::Home, ToolButton::Star, ToolButton::Downloads, ToolButton::Menu];
+    pub const ALL: [ToolButton; 8] = [ToolButton::Back, ToolButton::Forward, ToolButton::Reload, ToolButton::Home, ToolButton::Star, ToolButton::Downloads, ToolButton::Menu, ToolButton::Tabs];
+    /// Bottom bar order on mobile.
+    pub const BOTTOM: [ToolButton; 6] = [ToolButton::Back, ToolButton::Forward, ToolButton::Home, ToolButton::Reload, ToolButton::Tabs, ToolButton::Menu];
 
     pub fn glyph(self, loading: bool, bookmarked: bool) -> &'static str {
         match self {
@@ -182,6 +186,7 @@ impl ToolButton {
             }
             ToolButton::Downloads => "↓",
             ToolButton::Menu => "≡",
+            ToolButton::Tabs => "▢",
         }
     }
 
@@ -194,6 +199,7 @@ impl ToolButton {
             ToolButton::Star => "Bookmark this page (Ctrl+D)",
             ToolButton::Downloads => "Downloads (Ctrl+J)",
             ToolButton::Menu => "Menu",
+            ToolButton::Tabs => "Tabs",
         }
     }
 }
@@ -211,6 +217,7 @@ pub enum Action {
     CloseTabsToRight(usize),
     ReloadTab(usize),
     CloseTabAt(usize),
+    SelectTab(usize),
     Back,
     Forward,
     Reload,
@@ -411,11 +418,16 @@ pub struct Chrome {
     pub prompt_open: bool,
     /// The cookie-dialog indicator is shown at the right of the URL field.
     pub consent_icon: bool,
+    /// Touch layout: URL bar on top, buttons in a bottom bar, no tab strip.
+    pub mobile: bool,
 }
+
+pub const MOBILE_TOP_H: f32 = 52.0;
+pub const MOBILE_BOTTOM_H: f32 = 52.0;
 
 impl Chrome {
     pub fn tab_bar(&self) -> Rect {
-        if self.fullscreen {
+        if self.fullscreen || self.mobile {
             return Rect::new(0.0, 0.0, self.width, 0.0);
         }
         Rect::new(0.0, 0.0, self.width, TAB_H * self.s)
@@ -425,11 +437,21 @@ impl Chrome {
         if self.fullscreen {
             return Rect::new(0.0, 0.0, self.width, 0.0);
         }
-        Rect::new(0.0, self.tab_bar().bottom(), self.width, TOOLBAR_H * self.s)
+        let h = if self.mobile { MOBILE_TOP_H } else { TOOLBAR_H };
+        Rect::new(0.0, self.tab_bar().bottom(), self.width, h * self.s)
+    }
+
+    /// Mobile bottom button bar (zero height elsewhere).
+    pub fn bottom_bar(&self) -> Rect {
+        if !self.mobile || self.fullscreen {
+            return Rect::new(0.0, self.height, self.width, 0.0);
+        }
+        let h = MOBILE_BOTTOM_H * self.s;
+        Rect::new(0.0, self.height - h, self.width, h)
     }
 
     pub fn bookmarks_bar(&self) -> Rect {
-        let h = if self.bookmarks_bar && !self.fullscreen { BOOKMARKS_H * self.s } else { 0.0 };
+        let h = if self.bookmarks_bar && !self.fullscreen && !self.mobile { BOOKMARKS_H * self.s } else { 0.0 };
         Rect::new(0.0, self.toolbar().bottom(), self.width, h)
     }
 
@@ -449,7 +471,7 @@ impl Chrome {
     }
 
     pub fn status_bar(&self) -> Rect {
-        if self.fullscreen {
+        if self.fullscreen || self.mobile {
             return Rect::new(0.0, self.height, self.width, 0.0);
         }
         Rect::new(0.0, self.height - STATUS_H * self.s, self.width, STATUS_H * self.s)
@@ -458,7 +480,7 @@ impl Chrome {
     /// The devtools pane (zero height when closed), above the status bar.
     pub fn devtools_pane(&self) -> Rect {
         let h = if self.devtools_open { (DEVTOOLS_H * self.s).min(self.height * 0.6) } else { 0.0 };
-        let bottom = self.status_bar().y;
+        let bottom = if self.mobile { self.bottom_bar().y } else { self.status_bar().y };
         Rect::new(0.0, bottom - h, self.width, h)
     }
 
@@ -525,6 +547,19 @@ impl Chrome {
 
     pub fn button_rect(&self, b: ToolButton) -> Rect {
         let s = self.s;
+        if self.mobile {
+            return match ToolButton::BOTTOM.iter().position(|x| *x == b) {
+                Some(i) => {
+                    let bar = self.bottom_bar();
+                    let w = bar.w / ToolButton::BOTTOM.len() as f32;
+                    Rect::new(bar.x + i as f32 * w, bar.y, w, bar.h)
+                }
+                None => Rect::new(0.0, 0.0, 0.0, 0.0),
+            };
+        }
+        if b == ToolButton::Tabs {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
         let t = self.toolbar();
         let y = t.y + (TOOLBAR_H - BUTTON) / 2.0 * s;
         let right = |i: f32| Rect::new(self.width - (BUTTON * (i + 1.0) + 8.0 + i * GAP) * s, y, BUTTON * s, BUTTON * s);
@@ -541,6 +576,11 @@ impl Chrome {
 
     pub fn url_field(&self) -> Rect {
         let s = self.s;
+        if self.mobile {
+            let t = self.toolbar();
+            let h = 40.0 * s;
+            return Rect::new(8.0 * s, t.y + (MOBILE_TOP_H * s - h) / 2.0, (self.width - 16.0 * s).max(60.0 * s), h);
+        }
         let x = self.button_rect(ToolButton::Home).right() + 12.0 * s;
         let right = self.button_rect(ToolButton::Star).x - 8.0 * s;
         let t = self.toolbar();
@@ -830,7 +870,40 @@ mod tests {
     use super::*;
 
     fn chrome() -> Chrome {
-        Chrome { s: 2.0, width: 1600.0, height: 1000.0, find_open: true, fullscreen: false, devtools_open: false, bookmarks_bar: false, prompt_open: false, consent_icon: false }
+        Chrome { s: 2.0, width: 1600.0, height: 1000.0, find_open: true, fullscreen: false, devtools_open: false, bookmarks_bar: false, prompt_open: false, consent_icon: false, mobile: false }
+    }
+
+    #[test]
+    fn mobile_geometry() {
+        let s = 2.625;
+        let c = Chrome { s, width: 1080.0, height: 2000.0, mobile: true, find_open: false, ..chrome() };
+        assert_eq!(c.tab_bar().h, 0.0);
+        assert_eq!(c.toolbar().y, 0.0);
+        assert_eq!(c.status_bar().h, 0.0);
+        let f = c.url_field();
+        assert!(f.y >= c.toolbar().y && f.bottom() <= c.toolbar().bottom() && f.w > 0.8 * c.width);
+        let bb = c.bottom_bar();
+        assert_eq!(bb.bottom(), c.height);
+        let mut rects = Vec::new();
+        for b in ToolButton::BOTTOM {
+            let r = c.button_rect(b);
+            assert!(r.x >= bb.x && r.right() <= bb.right() + 0.01 && r.y >= bb.y && r.bottom() <= bb.bottom() + 0.01);
+            assert!(r.w >= 48.0 * s - 0.01 && r.h >= 48.0 * s - 0.01, "{b:?} {r:?}");
+            rects.push(r);
+        }
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01);
+            }
+        }
+        assert_eq!(c.button_rect(ToolButton::Star).w, 0.0);
+        assert_eq!(c.button_rect(ToolButton::Downloads).w, 0.0);
+        let area = c.page_area();
+        assert!(area.y >= c.toolbar().bottom() && area.bottom() <= bb.y + 0.01);
+        let d = Chrome { devtools_open: true, ..c };
+        assert_eq!(d.devtools_pane().bottom(), bb.y);
+        // Desktop never shows Tabs.
+        assert_eq!(chrome().button_rect(ToolButton::Tabs).w, 0.0);
     }
 
     #[test]

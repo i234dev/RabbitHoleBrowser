@@ -203,6 +203,8 @@ pub struct App {
     pub(crate) context_menu: Option<Menu>,
     pub(crate) dropdown: Option<Menu>,
     pub(crate) hover_button: Option<ToolButton>,
+    /// Use the touch layout on any platform (tests).
+    pub(crate) force_mobile: bool,
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
@@ -320,6 +322,7 @@ impl App {
             context_menu: None,
             dropdown: None,
             hover_button: None,
+            force_mobile: false,
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
@@ -431,6 +434,7 @@ impl App {
             bookmarks_bar: self.settings.show_bookmarks_bar,
             prompt_open: self.save_prompt.is_some(),
             consent_icon: self.tabs.get(self.active).map(|t| t.consent.is_some()).unwrap_or(false),
+            mobile: cfg!(target_os = "android") || self.force_mobile,
         }
     }
 

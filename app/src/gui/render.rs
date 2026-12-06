@@ -135,7 +135,7 @@ impl App {
 
     fn draw_tab_bar(&mut self) {
         let chrome = self.chrome();
-        if chrome.fullscreen {
+        if chrome.fullscreen || chrome.tab_bar().h <= 0.0 {
             return;
         }
         let p = *pal();
@@ -231,6 +231,11 @@ impl App {
         let s = chrome.s;
         self.canvas.fill_rect(t, p.chrome_bg);
         self.canvas.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
+        if chrome.mobile {
+            let bb = chrome.bottom_bar();
+            self.canvas.fill_rect(bb, p.chrome_bg);
+            self.canvas.fill_rect(Rect::new(0.0, bb.y, bb.w, 1.0), p.separator);
+        }
         let (back, fwd, loading) = self.tab().map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading())).unwrap_or((false, false, false));
         let bookmarked = self.is_bookmarked();
         let fonts = self.engine.fonts.clone();
@@ -241,6 +246,20 @@ impl App {
                 _ => true,
             };
             let rect = chrome.button_rect(b);
+            if rect.w <= 0.0 || rect.h <= 0.0 {
+                continue;
+            }
+            if b == ToolButton::Tabs {
+                let side = 22.0 * s;
+                let sq = Rect::new(rect.x + (rect.w - side) / 2.0, rect.y + (rect.h - side) / 2.0, side, side);
+                if self.hover_button == Some(b) {
+                    self.canvas.fill_rounded_rect(rect, chrome::RADIUS * s, p.hover_bg);
+                }
+                self.canvas.stroke_rect(sq, [1.8 * s; 4], [p.text; 4], [0; 4], 4.0 * s);
+                let n = self.tabs.len().to_string();
+                draw_centered(&mut self.canvas, &fonts, self.ui_font, 12.0 * s, &n, sq, p.text);
+                continue;
+            }
             if b == ToolButton::Downloads {
                 if let Some(f) = self.downloads.overall_progress() {
                     if self.hover_button == Some(b) {
@@ -523,7 +542,7 @@ impl App {
 
     fn draw_status_bar(&mut self) {
         let chrome = self.chrome();
-        if chrome.fullscreen {
+        if chrome.fullscreen || chrome.status_bar().h <= 0.0 {
             return;
         }
         let p = *pal();

@@ -336,7 +336,7 @@ impl App {
         }
 
         // Toolbar.
-        if chrome.toolbar().contains(x, y) {
+        if chrome.toolbar().contains(x, y) || chrome.bottom_bar().contains(x, y) {
             if chrome.consent_icon && chrome.consent_icon_rect().contains(x, y) && button == MouseButton::Left {
                 self.blur_url_field();
                 self.new_tab(Some("about:autocookies"), false);
@@ -394,6 +394,7 @@ impl App {
                     self.navigate_tab(idx, "about:downloads", true);
                 }
                 Some(ToolButton::Menu) => self.open_main_menu(),
+                Some(ToolButton::Tabs) => self.open_tabs_menu(),
                 None => {}
             }
             return;
@@ -681,7 +682,7 @@ impl App {
         let chrome = self.chrome();
         let r = chrome.button_rect(ToolButton::Menu);
         let zoom = self.tab().map(|t| t.zoom).unwrap_or(1.0);
-        let items = vec![
+        let mut items = vec![
             MenuItem::new("New tab", Action::NewTab).key("Ctrl+T"),
             MenuItem::new("New window", Action::NewWindow).key("Ctrl+N"),
             MenuItem::new("New private window", Action::NewPrivateWindow).key("Ctrl+Shift+N"),
@@ -705,7 +706,38 @@ impl App {
             MenuItem::new("About RabbitHole", Action::About),
             MenuItem::new("Quit", Action::Quit).key("Ctrl+Q").sep(),
         ];
-        let m = self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.bottom() + 4.0 * chrome.s);
+        if chrome.mobile {
+            let label = if self.is_bookmarked() { "Remove bookmark" } else { "Bookmark this page" };
+            items.insert(5, MenuItem::new(label, Action::ToggleBookmark));
+        }
+        let m = if chrome.mobile {
+            let mut m = self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.y);
+            m.rect.y = (chrome.bottom_bar().y - m.rect.h).max(0.0);
+            m
+        } else {
+            self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.bottom() + 4.0 * chrome.s)
+        };
+        self.menu = Some(m);
+        self.request_redraw();
+    }
+
+    /// Mobile tab switcher: every tab, then New tab / Close tab.
+    pub(crate) fn open_tabs_menu(&mut self) {
+        let chrome = self.chrome();
+        let r = chrome.button_rect(ToolButton::Tabs);
+        let mut items: Vec<MenuItem> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let title: String = t.display_title().chars().take(40).collect();
+                MenuItem::new(&format!("{}{}", if i == self.active { "• " } else { "  " }, title), Action::SelectTab(i))
+            })
+            .collect();
+        items.push(MenuItem::new("New tab", Action::NewTab).sep());
+        items.push(MenuItem::new("Close tab", Action::CloseTabAt(self.active)));
+        let mut m = self.show_menu_at(items, r.x, r.y);
+        m.rect.y = (chrome.bottom_bar().y - m.rect.h).max(0.0);
         self.menu = Some(m);
         self.request_redraw();
     }
@@ -822,6 +854,11 @@ impl App {
             Action::NewWindow => self.open_window(None, false),
             Action::NewPrivateWindow => self.open_window(None, true),
             Action::CloseTabAt(i) => self.close_tab(i, event_loop),
+            Action::SelectTab(i) => {
+                if i < self.tabs.len() {
+                    self.activate_tab(i);
+                }
+            }
             Action::ReopenClosedTab => self.reopen_closed_tab(),
             Action::DuplicateTab => self.duplicate_tab(idx),
             Action::PinTab(i) => self.toggle_pin(i),
