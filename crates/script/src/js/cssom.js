@@ -976,7 +976,7 @@
       const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
       if (!rel.includes('stylesheet') || !el.getAttribute('href')) return null;
     }
-    if (!el.isConnected) return null;
+    if (!el.isConnected || N.sheetRefused(el)) return null;
     if (!isLink && el.hasAttribute('type')) {
       const t = el.getAttribute('type');
       if (t !== '' && t.toLowerCase() !== 'text/css') return null;

@@ -387,22 +387,35 @@ fn hash_of<T: std::hash::Hash + ?Sized>(v: &T) -> u64 {
 /// `<meta http-equiv>` policies among the children of `<head>`. Empty, after
 /// a header check and a walk of `<head>`'s children, for most pages.
 pub(crate) fn page_csp(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
+    page_csp_ordered(page).0
+}
+
+/// [`page_csp`], with the number of header policies (they come first) and
+/// the first `<meta>` element that delivered a policy: a `<meta>` policy
+/// only applies to the nodes the parser created after it.
+pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>, usize, Option<NodeId>) {
     use rabbithole_net::csp::parse_header;
     // An about:srcdoc document's 'self' is its creator's URL.
     let self_url = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
+    let header_len = out.len();
+    let mut first_meta = None;
     let doc = &page.doc;
     let head = doc.child_elements(Document::ROOT).next().and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
     if let Some(head) = head {
         for n in doc.child_elements(head) {
             if doc.is_element(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")) {
                 if let Some(content) = doc.attr(n, "content") {
+                    let before = out.len();
                     out.extend(parse_header(content, self_url, false));
+                    if out.len() > before && first_meta.is_none() {
+                        first_meta = Some(n);
+                    }
                 }
             }
         }
     }
-    out
+    (out, header_len, first_meta)
 }
 
 /// Original document resource and about base URL of a loaded srcdoc.
@@ -2186,7 +2199,7 @@ impl Engine {
     /// `style` attributes are checked against `style-src-attr`. Nothing
     /// happens for a page without policy or refusals.
     fn apply_load_time_style_policy(&self, page: &mut Page, mut refusals: Vec<StyleRefusal>) {
-        let csp = page_csp(page);
+        let (csp, header_len, first_meta) = page_csp_ordered(page);
         if !csp.is_empty() {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
@@ -2196,7 +2209,10 @@ impl Engine {
             for n in page.doc.descendants(Document::ROOT) {
                 let Some(value) = page.doc.element(n).and_then(|el| el.attr("style")) else { continue };
                 let hash = |alg: &str| rabbithole_script::digest_base64(alg, value.as_bytes());
-                let violations = rabbithole_net::csp::check_inline(&csp, "style-src-attr", None, &hash);
+                // (Attributes parsed before the policy's `<meta>`, such as
+                // the root element's, are not subject to it.)
+                let policies = if first_meta.is_some_and(|m| n < m) { &csp[..header_len] } else { &csp[..] };
+                let violations = rabbithole_net::csp::check_inline(policies, "style-src-attr", None, &hash);
                 if !violations.is_empty() {
                     found.push((n, violations.iter().any(|v| !v.report_only), value.to_string()));
                 }

@@ -2130,6 +2130,7 @@ impl Engine {
     /// is out of the page: the events are still queued then, and fired
     /// when the script returns. Later flushes do not look again.
     pub(crate) fn queue_link_events(&self, page: &mut Page) {
+        const REFUSED_STYLE: &str = "\u{0}refused";
         if !self.scripting {
             return;
         }
@@ -2155,6 +2156,15 @@ impl Engine {
                     continue;
                 }
                 found.push((n, key, sheet));
+            }
+        }
+        // A `<style>` element refused by Content Security Policy fires
+        // `error` once.
+        if !page.doc.blocked_sheets.is_empty() {
+            let refused: Vec<NodeId> = page.doc.blocked_sheets.iter().copied().filter(|&n| page.doc.is_element(n, "style") && page.script.link_loads.get(&n).is_none_or(|k| k != REFUSED_STYLE)).collect();
+            for n in refused {
+                page.script.link_loads.insert(n, REFUSED_STYLE.to_string());
+                page.script.link_events.push((n, "error"));
             }
         }
         if found.is_empty() {
