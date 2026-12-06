@@ -2002,18 +2002,26 @@ impl<'a> Layouter<'a> {
             0.0
         };
         let adj_h = |v: f32| (v - pb_v).max(0.0);
+        // `stretch`: the margin box fills the containing block (content
+        // size = space - margins - padding - borders, auto margins as 0).
+        let base_w = cbw.unwrap_or(0.0);
+        let stretch_w = |c: f32| (c - style.margin.left.resolve_or_zero(base_w) - style.margin.right.resolve_or_zero(base_w) - pb_h).max(0.0);
+        let pb_v_full = style.padding.top.resolve_or_zero(base_w) + style.padding.bottom.resolve_or_zero(base_w) + style.border_width.top + style.border_width.bottom;
+        let stretch_h = |c: f32| stretch_height(style, c, pb_v_full);
         // `width`/`height` attributes arrive as presentational hints in the
         // computed style; an explicit `auto` (e.g. `height: auto`) must
         // keep the ratio instead of falling back to the attribute.
         let sw = match style.width {
             Length::Px(v) => Some(adj_w(v)),
             Length::Percent(p) => cbw.map(|c| adj_w(c * p / 100.0)),
+            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cbw.map(stretch_w),
             l @ (Length::Calc(..) | Length::Math(_)) => cbw.map(|c| adj_w(l.resolve_or_zero(c))),
             Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => None,
         };
         let sh = match style.height {
             Length::Px(v) => Some(adj_h(v)),
             Length::Percent(p) => cb_h.map(|c| adj_h(c * p / 100.0)),
+            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cb_h.map(stretch_h),
             l @ (Length::Calc(..) | Length::Math(_)) => cb_h.map(|c| adj_h(l.resolve_or_zero(c))),
             Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => None,
         };
@@ -2045,8 +2053,11 @@ impl<'a> Layouter<'a> {
             (None, Some(h)) => (ratio.map(|r| h * r).unwrap_or(iw), h),
             // `aspect-ratio` without `auto` replaces the natural ratio: the
             // natural width stays and the height follows (CSS Sizing 4 §2).
+            // (With `box-sizing: border-box` the ratio relates border boxes.)
             (None, None) => match css_ratio.filter(|_| !style.aspect_ratio_auto) {
+                Some(r) if iw > 0.0 && style.box_sizing == BoxSizing::BorderBox => (iw, ((iw + pb_h) / r - pb_v).max(0.0)),
                 Some(r) if iw > 0.0 => (iw, iw / r),
+                Some(r) if ih > 0.0 && style.box_sizing == BoxSizing::BorderBox => (((ih + pb_v) * r - pb_h).max(0.0), ih),
                 Some(r) if ih > 0.0 => (ih * r, ih),
                 _ => (iw, ih),
             },
@@ -2062,6 +2073,7 @@ impl<'a> Layouter<'a> {
         if let Some(max) = if !width_limits { None } else { match style.max_width {
             Length::Px(v) => Some(adj_w(v)),
             Length::Percent(p) => cbw.map(|c| adj_w(c * p / 100.0)),
+            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cbw.map(stretch_w),
             l @ (Length::Calc(..) | Length::Math(_)) => cbw.map(|c| adj_w(l.resolve_or_zero(c))),
             Length::MinContent | Length::MaxContent | Length::FitContent => Some(content_w),
             Length::Auto => None,
@@ -2076,6 +2088,7 @@ impl<'a> Layouter<'a> {
         let min_w = if !width_limits { None } else { match style.min_width {
             Length::MinContent | Length::MaxContent | Length::FitContent => Some(content_w),
             Length::Px(v) => Some(adj_w(v)),
+            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cbw.map(stretch_w),
             l => l.resolve(cbw_v).filter(|_| cbw.is_some()).map(adj_w),
         } };
         if let Some(min) = min_w {
@@ -2086,7 +2099,8 @@ impl<'a> Layouter<'a> {
                 w = min;
             }
         }
-        if let Some(max_h) = style.max_height.resolve_definite(cb_h).map(adj_h) {
+        let max_h = if rabbithole_style::is_stretch(style.max_height) { cb_h.map(stretch_h) } else { style.max_height.resolve_definite(cb_h).map(adj_h) };
+        if let Some(max_h) = max_h {
             if h > max_h {
                 if h > 0.0 {
                     w *= max_h / h;
@@ -2452,6 +2466,12 @@ impl<'a> Layouter<'a> {
                     self.forced_content_height = Some((cb.h - t - bt - mt - mb - pb_v).max(0.0));
                 }
             }
+        } else if rabbithole_style::is_stretch(style.height) && c.kind != BoxKind::Image && anchored.is_none() {
+            // `height: stretch` fills the inset-modified containing block;
+            // with both insets auto it starts at the static position, with
+            // one set the other counts as zero (CSS Sizing 4 §3.1).
+            let start = t.unwrap_or(if btm.is_none() { (c.static_pos.1 - cb.y).max(0.0) } else { 0.0 });
+            self.forced_content_height = Some((cb.h - start - btm.unwrap_or(0.0) - mt - mb - pb_v).max(0.0));
         }
         let mut bfc = Bfc::new();
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
