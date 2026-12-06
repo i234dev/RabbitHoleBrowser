@@ -2286,3 +2286,19 @@ fn absolute_safe_end_overflow_aligns_to_the_start_edge() {
         assert_eq!(fx.find(&tree, "article")[0].rect.x, x, "{dir}");
     }
 }
+
+#[test]
+fn absolute_self_start_follows_the_boxs_own_writing_mode() {
+    let place = |container: &str, item: &str, value: &str| {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{position:relative;width:40px;height:40px;{container}}} article{{position:absolute;inset:0;width:20px;height:20px;{item};{value}}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        (r.x, r.y)
+    };
+    assert_eq!(place("writing-mode:vertical-lr", "writing-mode:vertical-rl", "align-self:self-start").0, 20.0);
+    assert_eq!(place("", "writing-mode:vertical-lr;direction:rtl", "justify-self:self-start").0, 0.0);
+    assert_eq!(place("", "writing-mode:vertical-lr;direction:rtl", "justify-self:self-end").0, 20.0);
+}

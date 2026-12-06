@@ -243,6 +243,8 @@ pub(crate) struct StaticRect {
     /// The parent's inline axis is horizontal (`justify-self` aligns
     /// horizontally).
     horizontal: bool,
+    /// The parent's writing mode (the alignment container's).
+    wm: rabbithole_style::WritingMode,
 }
 
 /// Where an explicitly aligned absolutely positioned box goes in its free
@@ -256,8 +258,9 @@ pub(crate) fn abs_align_fraction(align: ItemAlign, mods: rabbithole_style::Align
     Some(match (mods.pos, align) {
         (AlignPos::Left, _) => 0.0,
         (AlignPos::Right, _) => if inline { 1.0 } else { 0.0 },
-        (AlignPos::SelfStart, _) => start(inline && own_rtl),
-        (AlignPos::SelfEnd, _) => 1.0 - start(inline && own_rtl),
+        // (`own_rtl`: the box's own start side is the far one on this axis.)
+        (AlignPos::SelfStart, _) => start(own_rtl),
+        (AlignPos::SelfEnd, _) => 1.0 - start(own_rtl),
         (_, ItemAlign::FlexStart) => start(inline && rtl),
         (_, ItemAlign::FlexEnd) => 1.0 - start(inline && rtl),
         (_, ItemAlign::Center) => 0.5,
@@ -269,7 +272,25 @@ pub(crate) fn abs_align_fraction(align: ItemAlign, mods: rabbithole_style::Align
 
 /// [`abs_align_fraction`], with the first `baseline` aligning as start.
 fn abs_align_fraction_bl(align: ItemAlign, mods: rabbithole_style::AlignMods, rtl: bool, own_rtl: bool, inline: bool) -> Option<f32> {
-    abs_align_fraction(align, mods, rtl, own_rtl, inline).or((align == ItemAlign::Baseline).then_some(0.0))
+    abs_align_fraction(align, mods, rtl, own_rtl, inline).or((align == ItemAlign::Baseline).then_some(if inline && rtl { 1.0 } else { 0.0 }))
+}
+
+/// Whether a box's own start side on a physical axis is at the high end
+/// of the layout coordinate of its alignment container (for `self-start`
+/// / `self-end`). `axis_horizontal`: the physical axis aligned.
+fn self_start_is_far(cb_wm: rabbithole_style::WritingMode, item_wm: rabbithole_style::WritingMode, item_rtl: bool, axis_horizontal: bool) -> bool {
+    use rabbithole_style::WritingMode as W;
+    if axis_horizontal {
+        let start_right = match item_wm {
+            W::HorizontalTb => item_rtl,
+            W::VerticalLr | W::SidewaysLr => false,
+            W::VerticalRl => true,
+        };
+        let high_right = cb_wm != W::VerticalRl;
+        start_right == high_right
+    } else {
+        item_wm != W::HorizontalTb && item_rtl
+    }
 }
 
 /// The margin-box start of a box of margin-box size `outer` aligned with
@@ -2358,6 +2379,7 @@ impl<'a> Layouter<'a> {
                     rtl: b.style.direction == rabbithole_style::Direction::Rtl,
                     justify_items: (b.style.justify_items, rabbithole_style::AlignMods::of_item(b.style.justify_items, b.style.justify_items_flags)),
                     horizontal: b.style.writing_mode == rabbithole_style::WritingMode::HorizontalTb,
+                    wm: b.style.writing_mode,
                 });
                 self.layout_absolute(&mut b.children[i], area.unwrap_or(cb), static_right, static_rect);
                 found = true;
@@ -2399,6 +2421,7 @@ impl<'a> Layouter<'a> {
                 rtl: self.abs_cb_rtl,
                 justify_items: (ItemAlign::Normal, Default::default()),
                 horizontal: true,
+                wm: rabbithole_style::WritingMode::HorizontalTb,
             };
             (cb, Some(sr))
         } else {
@@ -2613,7 +2636,11 @@ impl<'a> Layouter<'a> {
             }
         }
         if let Some(sr) = static_rect {
-            let own_rtl = style.direction == rabbithole_style::Direction::Rtl;
+            // `self-start` / `self-end` follow the box's own writing mode.
+            let item_style = if c.wm_wrapper { c.children.first().map_or(&style, |r| &r.style) } else { &style };
+            let item_rtl = item_style.direction == rabbithole_style::Direction::Rtl;
+            let own_x = self_start_is_far(sr.wm, item_style.writing_mode, item_rtl, sr.wm == rabbithole_style::WritingMode::HorizontalTb);
+            let own_y = self_start_is_far(sr.wm, item_style.writing_mode, item_rtl, sr.wm != rabbithole_style::WritingMode::HorizontalTb);
             // `auto` uses the parent's `*-items` for the static position
             // only; it is `normal` in the inset-modified containing block.
             let (js_static, jm_static) = if style.justify_self == ItemAlign::Auto { sr.justify_items } else { (style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags)) };
@@ -2625,12 +2652,12 @@ impl<'a> Layouter<'a> {
             let outer_h = c.rect.h + mt + mb;
             match (l, r) {
                 (None, None) if sr.block_level => {
-                    if let Some(f) = abs_align_fraction(js_static, jm_static, sr.rtl, own_rtl, true) {
+                    if let Some(f) = abs_align_fraction(js_static, jm_static, sr.rtl, own_x, true) {
                         x = sr.x + (sr.w - outer_w) * f + ml;
                     }
                 }
                 (Some(l), Some(r)) if sized_w && !style.margin.left.is_auto() && !style.margin.right.is_auto() => {
-                    if let Some(f) = abs_align_fraction_bl(js, jm, sr.rtl, own_rtl, true) {
+                    if let Some(f) = abs_align_fraction_bl(js, jm, sr.rtl, own_x, true) {
                         let unsafe_ = style.justify_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE != 0;
                         x = overflow_aligned_start((cb.x + l, cb.w - l - r), (cb.x, cb.right()), outer_w, f, jm.safe, unsafe_, sr.rtl, self.abs_cb_scroll) + ml;
                     }
@@ -2640,12 +2667,12 @@ impl<'a> Layouter<'a> {
             match (t, btm) {
                 // A zero-height rectangle at the static position.
                 (None, None) if sr.block_level => {
-                    if let Some(f) = abs_align_fraction(al_static, am_static, false, false, false) {
+                    if let Some(f) = abs_align_fraction(al_static, am_static, false, own_y, false) {
                         y = c.static_pos.1 - outer_h * f + mt;
                     }
                 }
                 (Some(t), Some(bt)) if (sized_h || fit_h) && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
-                    if let Some(f) = abs_align_fraction_bl(al, am, false, false, false) {
+                    if let Some(f) = abs_align_fraction_bl(al, am, false, own_y, false) {
                         let unsafe_ = style.align_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE != 0;
                         y = overflow_aligned_start((cb.y + t, cb.h - t - bt), (cb.y, cb.bottom()), outer_h, f, am.safe, unsafe_, false, self.abs_cb_scroll) + mt;
                     }
