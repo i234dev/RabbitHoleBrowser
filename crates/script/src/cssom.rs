@@ -84,7 +84,14 @@ fn fmt_num(n: f32) -> String {
 }
 
 fn canonical_property_name(name: String) -> String {
-    if name == "-webkit-filter" { "filter".into() } else { name }
+    match name.as_str() {
+        "-webkit-filter" => "filter".into(),
+        // Legacy grid names of the gap properties.
+        "grid-gap" => "gap".into(),
+        "grid-row-gap" => "row-gap".into(),
+        "grid-column-gap" => "column-gap".into(),
+        _ => name,
+    }
 }
 
 /// `backgroundColor` → `background-color`; `cssFloat` → `float`;
@@ -137,6 +144,7 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
         "place-items" => Some(["align-items","justify-items"]),
         "place-content" => Some(["align-content","justify-content"]),
         "place-self" => Some(["align-self","justify-self"]),
+        "gap" => Some(["row-gap","column-gap"]),
         "position-try" => Some(["position-try-order","position-try-fallbacks"]),
         _ => None,
     }
@@ -307,6 +315,11 @@ fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
     if css_wide(value) { return Some([(align,value.into()),(justify,value.into())]); }
     let tokens = rabbithole_css::Tokenizer::tokenize(value);
     let parts = rabbithole_style::values::components(&tokens);
+    if name == "gap" {
+        let row = gap_specified(parts.first()?)?;
+        let column = match parts.as_slice() { [_] => row.clone(), [_, c] => gap_specified(c)?, _ => return None };
+        return Some([(align,row),(justify,column)]);
+    }
     if name == "position-try" {
         let (order,list) = rabbithole_style::props::anchor::TryOrder::shorthand(&parts)?;
         return Some([(align,order.css().into()), (justify,rabbithole_style::props::anchor::TryOption::list_css(&list,false))]);
@@ -731,7 +744,26 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
+/// A `row-gap` / `column-gap` value: `normal` or a non-negative
+/// `<length-percentage>`.
+fn gap_specified(tokens: &[Token]) -> Option<String> {
+    let parts = rabbithole_style::values::components(tokens);
+    let [c] = parts.as_slice() else { return None };
+    if let Some(k) = rabbithole_style::values::ident(c) {
+        return (k.eq_ignore_ascii_case("normal") || css_wide(&k)).then(|| k.to_ascii_lowercase());
+    }
+    specified_value("row-gap", c)
+}
+
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if matches!(name, "row-gap" | "column-gap") && rabbithole_style::values::components(tokens).len() != 1 {
+        return None;
+    }
+    if matches!(name, "row-gap" | "column-gap") {
+        if let [c] = rabbithole_style::values::components(tokens).as_slice() {
+            if rabbithole_style::values::ident(c).is_some_and(|k| !k.eq_ignore_ascii_case("normal") && !css_wide(&k)) { return None; }
+        }
+    }
     if gaps::handles(name) {
         return gaps::specified(name, tokens);
     }

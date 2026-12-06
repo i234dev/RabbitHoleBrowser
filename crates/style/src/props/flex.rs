@@ -221,7 +221,11 @@ fn gap_value(c: &[Token], ctx: &ApplyCtx) -> Option<Length> {
     if matches!(c, [Token::Dimension(v, _) | Token::Percentage(v) | Token::Number(v)] if *v < 0.0) {
         return None;
     }
-    super::len_no_auto(c, ctx)
+    // A calculation is clamped to the range instead.
+    super::len_no_auto(c, ctx).map(|l| match l {
+        Length::Px(v) if v < 0.0 => Length::ZERO,
+        l => l,
+    })
 }
 
 pub enum ReadingFlowValue {
@@ -409,7 +413,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             }
         }
         "gap" => {
-            let vals: Vec<(Length,bool)> = comps.iter().filter_map(|c| gap_value(c, ctx).map(|value| (value, values::is_ident(c,"normal")))).collect();
+            // Every component must be valid.
+            let vals: Vec<(Length,bool)> = comps.iter().map(|c| gap_value(c, ctx).map(|value| (value, values::is_ident(c,"normal")))).collect::<Option<_>>().unwrap_or_default();
             match vals.len() {
                 1 => {
                     style.row_gap = vals[0].0;
