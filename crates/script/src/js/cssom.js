@@ -1008,6 +1008,14 @@
     const C = g[name];
     if (C) Object.defineProperty(C.prototype, 'sheet', { get() { return sheetFor(this); }, configurable: true, enumerable: true });
   }
+  // HTMLStyleElement.disabled mirrors its style sheet's disabled flag.
+  if (g.HTMLStyleElement) {
+    Object.defineProperty(g.HTMLStyleElement.prototype, 'disabled', {
+      get() { const s = sheetFor(this); return s ? s.disabled : false; },
+      set(v) { const s = sheetFor(this); if (s) s.disabled = v; },
+      configurable: true, enumerable: true,
+    });
+  }
   // SVG <style> too.
   if (g.SVGElement) Object.defineProperty(g.SVGElement.prototype, 'sheet', { get() { return this.localName === 'style' ? sheetFor(this) : undefined; }, configurable: true });
 
