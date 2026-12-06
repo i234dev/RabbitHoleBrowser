@@ -43,6 +43,7 @@ mod input_value;
 mod canvas2d;
 mod webcrypto;
 pub use webcrypto::integrity_matches;
+pub use csp::digest_base64;
 mod webgl;
 mod natives;
 mod webanim;
@@ -55,6 +56,7 @@ mod shadow;
 mod templates;
 mod window;
 mod csp;
+mod reporting;
 mod windows;
 pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
 mod workers;
@@ -556,6 +558,8 @@ impl ScriptHost {
             render: Default::default(),
             webanim: Default::default(),
             factories: HashMap::default(),
+            report_buffer: Default::default(),
+            reporting_observed: false,
             blob_urls: HashMap::default(),
             sockets: Default::default(),
             media: Default::default(),
@@ -1401,6 +1405,18 @@ impl ScriptHost {
     pub fn csp_report_url(&mut self, env: &mut dyn HostEnv, effective: &str, node: NodeId, url: &Url) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| crate::csp::blocks(realm, effective, url, false, Some(n)))
+    }
+
+    /// Report the Content Security Policy violations of a stylesheet:
+    /// `<link>` element `node` for `url`, or inline content `source` (a
+    /// `<style>` element's text for `style-src-elem`, a `style` attribute
+    /// for `style-src-attr`); returns whether a policy blocks it.
+    pub fn csp_report_style(&mut self, env: &mut dyn HostEnv, node: NodeId, effective: &str, url: Option<&Url>, source: &str) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| match url {
+            Some(url) => crate::csp::blocks_style_link(realm, n, url),
+            None => crate::csp::blocks_inline_style(realm, n, effective, source),
+        })
     }
 
     /// The referrer policy of requests from this realm: a worker's own,

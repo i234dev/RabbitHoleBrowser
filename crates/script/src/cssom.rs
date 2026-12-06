@@ -1215,7 +1215,15 @@ pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value])
 }
 
 fn parse_style(n: NodeRef) -> DeclList {
-    parse_style_text(&get_attribute(n, "style").unwrap_or_default())
+    parse_style_text(&visible_style_attr(n).unwrap_or_default())
+}
+
+/// The `style` attribute as CSSOM sees it: absent when a CSP refused it.
+fn visible_style_attr(n: NodeRef) -> Option<String> {
+    if with_doc(n.doc, |doc| !doc.csp_blocked_style_attrs.is_empty() && doc.csp_blocked_style_attrs.contains(&n.node)) {
+        return None;
+    }
+    get_attribute(n, "style")
 }
 
 /// The declarations of a style attribute value.
@@ -1269,7 +1277,7 @@ fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
     let target = arg(args, 0);
     match key.as_str() {
         // The serialized declarations (not the attribute's source text).
-        "cssText" => return Ok(Value::str(&if get_attribute(n, "style").is_some() { parse_style(n).css_text() } else { String::new() })),
+        "cssText" => return Ok(Value::str(&if visible_style_attr(n).is_some() { parse_style(n).css_text() } else { String::new() })),
         "length" => return Ok(Value::Number(parse_style(n).items.len() as f64)),
         "parentRule" => return Ok(Value::Null),
         "setProperty" | "getPropertyValue" | "removeProperty" | "getPropertyPriority" | "item" | "toString" => {
@@ -1415,7 +1423,7 @@ fn style_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
 
 fn style_to_string(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "toString")?;
-    Ok(Value::str(&get_attribute(n, "style").unwrap_or_default()))
+    Ok(Value::str(&visible_style_attr(n).unwrap_or_default()))
 }
 
 /// The `element.style` proxy (cached on the wrapper).

@@ -380,6 +380,11 @@ pub struct Document {
     pub sheet_overrides: Tracked<HashMap<NodeId, (String, String)>>,
     /// Custom elements whose constructor ran (`:defined`).
     pub defined_custom: std::collections::HashSet<NodeId>,
+    /// Elements whose `style` attribute a CSP `style-src-attr` refused. Any
+    /// write to the attribute clears the flag; CSP-aware callers re-add it.
+    pub csp_blocked_style_attrs: std::collections::HashSet<NodeId>,
+    /// `<style>` / `<link>` elements whose sheet was refused (CSP or SRI).
+    pub blocked_sheets: std::collections::HashSet<NodeId>,
     custom_element_registries: HashMap<NodeId, CustomElementRegistry>,
     /// Built-in custom element names fixed at creation, independent of the
     /// mutable `is` content attribute.
@@ -576,6 +581,8 @@ impl Document {
             parsed_svg_script_text: HashMap::new(),
             pending_srcdoc: Default::default(),
             pending_iframe_src: Default::default(),
+            csp_blocked_style_attrs: Default::default(),
+            blocked_sheets: Default::default(),
             frame_owners: None,
             pending_details_toggles: Vec::new(),
             has_named_details: false,
@@ -1846,6 +1853,7 @@ impl Document {
         {
             self.pending_iframe_src.insert(id);
         }
+        if name == "style" && !self.csp_blocked_style_attrs.is_empty() { self.csp_blocked_style_attrs.remove(&id); }
         if name == "popovertarget" { self.explicit_popover_targets.remove(&id); }
         if name == "commandfor" { self.explicit_command_targets.remove(&id); }
         let old = match value {

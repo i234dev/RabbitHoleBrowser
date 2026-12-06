@@ -531,15 +531,20 @@ impl Engine {
                 page.sheet_signature = sig;
                 // Linked sheets not fetched yet load in the background and
                 // apply when they arrive (they do not block this restyle).
+                let csp = crate::page_csp(page);
+                // (The document URL's origin: unchanged by pushState.)
+                let origin = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
+                let mut refused = Vec::new();
                 if page.resources.background {
                     let mut deferred = Vec::new();
-                    page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, &mut deferred);
+                    page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, &mut deferred, Some(origin), &csp, &mut refused);
                     if !deferred.is_empty() {
                         self.start_css_loads(page, deferred);
                     }
                 } else {
-                    page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url);
+                    page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, Some(origin), &csp, &mut refused);
                 }
+                page.apply_style_refusals(refused);
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Only shadow-root sheets changed (components attached or
                 // adopted sheets): keep the engine, restyle those hosts.

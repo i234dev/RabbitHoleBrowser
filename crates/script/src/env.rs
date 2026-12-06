@@ -30,6 +30,8 @@ pub trait HostEnv {
     /// The document response's Content-Security-Policy header values
     /// (`true`: report-only).
     fn csp_headers(&self) -> Vec<(String, bool)> { Vec::new() }
+    /// The document response's `Reporting-Endpoints` (name, absolute URL).
+    fn reporting_endpoints(&self) -> Vec<(String, String)> { Vec::new() }
     /// The document can finish loading before its first script realm exists.
     fn document_is_complete(&self) -> bool { false }
     /// Parsing finished while a child still delays the load event.

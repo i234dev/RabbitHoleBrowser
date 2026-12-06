@@ -159,6 +159,13 @@ pub(crate) fn set_sheets_pending(realm: &mut Realm, _: Value, args: &[Value]) ->
 /// `setSheetText(styleOrLinkElement, cssText | null)`: the CSSOM of an
 /// element's sheet was modified (insertRule, ...): render `cssText` instead
 /// of the element's own source while that source is unchanged.
+/// Whether the `<style>` / `<link>` element's sheet was refused (Content
+/// Security Policy or Subresource Integrity): it then has no sheet.
+fn sheet_refused(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = target_node(realm, &arg(args, 0))?;
+    Ok(Value::Bool(with_doc(n.doc, |doc| !doc.blocked_sheets.is_empty() && doc.blocked_sheets.contains(&n.node))))
+}
+
 fn set_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let n = target_node(realm, &arg(args, 0))?;
     let text = arg(args, 1);
@@ -817,6 +824,7 @@ fn lazy_initializer(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
         "webaudio" => (include_str!("js/webaudio.js"), "rabbithole:webaudio.js"),
         "webrtc" => (include_str!("js/webrtc.js"), "rabbithole:webrtc.js"),
         "urlpattern" => (include_str!("js/urlpattern.js"), "rabbithole:urlpattern.js"),
+        "reporting" => (include_str!("js/reporting.js"), "rabbithole:reporting.js"),
         "websocketstream" => (include_str!("js/websocketstream.js"), "rabbithole:websocketstream.js"),
         "resourcetiming" => (include_str!("js/resource_timing.js"), "rabbithole:resource_timing.js"),
         "typedom" => (include_str!("js/typedom.js"), "rabbithole:typedom.js"),
@@ -911,6 +919,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "setFactory", 2, set_factory);
+    crate::reporting::install(realm, o);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
     realm.define_method(o, "cssomTryName", 1, crate::cssom::cssom_try_name);
     realm.define_method(o, "cssomPropertyRule", 2, crate::cssom::cssom_property_rule);
@@ -946,6 +955,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "domEpoch", 1, crate::cssom::dom_epoch_native);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
+    realm.define_method(o, "sheetRefused", 1, sheet_refused);
     realm.define_method(o, "fetchText", 1, fetch_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);

@@ -102,6 +102,12 @@ struct Caches {
     /// Stylesheet URLs whose fetch failed (network error or HTTP error
     /// status): their `<link>` elements get an `error` event.
     css_failed: HashSet<String>,
+    /// Stylesheet URLs of `<link>` elements with `integrity` metadata: their
+    /// raw body and CORS headers are kept in `css_integrity`.
+    css_want_integrity: HashSet<String>,
+    /// Raw body, `Access-Control-Allow-Origin` and
+    /// `Access-Control-Allow-Credentials` of the `css_want_integrity` sheets.
+    css_integrity: HashMap<String, (Arc<[u8]>, Option<String>, Option<String>)>,
     /// Image-request URLs that answered with a document (HTML / XML / text)
     /// instead of an image: an `<object>` showing one is a nested browsing
     /// context, not a failed load (no fallback content).
@@ -321,26 +327,95 @@ impl Loader {
     }
 }
 
+/// Subresource Integrity for a stylesheet response (SRI §3.3.5): metadata
+/// with a known hash needs a CORS-same-origin response (same origin, or
+/// `crossorigin` and an allowing `Access-Control-Allow-Origin`) whose body
+/// matches. `cors`: the response's ACAO and ACAC headers.
+#[doc(hidden)]
+pub fn sri_allows(metadata: &str, crossorigin: Option<&str>, url: &Url, origin: Option<&Url>, cors: Option<(Option<&str>, Option<&str>)>, body: &[u8]) -> bool {
+    let known = metadata.split_ascii_whitespace().any(|item| {
+        let alg = item.split('-').next().unwrap_or("");
+        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
+    });
+    if !known {
+        return true;
+    }
+    if let Some(origin) = origin {
+        let origin_str = origin.origin();
+        if url.scheme != "data" && url.origin() != origin_str {
+            let Some(mode) = crossorigin else { return false };
+            let credentials = mode.eq_ignore_ascii_case("use-credentials");
+            let (acao, acac) = cors.unwrap_or((None, None));
+            let allowed = match acao.map(str::trim) {
+                Some("*") => !credentials,
+                Some(o) => o == origin_str && (!credentials || acac.map(str::trim) == Some("true")),
+                None => false,
+            };
+            if !allowed {
+                return false;
+            }
+        }
+    }
+    rabbithole_script::integrity_matches(metadata, body)
+}
+
+/// A stylesheet element refused by Content Security Policy or Subresource
+/// Integrity (see `Loader::collect_stylesheets_with`).
+pub(crate) struct StyleRefusal {
+    pub node: NodeId,
+    /// The sheet is dropped (a report-only violation does not block).
+    pub blocked: bool,
+    /// A CSP violation (enforced or report-only) must be reported; false
+    /// for an integrity failure.
+    pub csp: bool,
+    /// The refused `<link>` request.
+    pub url: Option<Url>,
+    /// The `<style>` element's text.
+    pub source: String,
+    /// Identifies the refused content (URL or text) for de-duplication.
+    pub key: u64,
+}
+
+fn hash_of<T: std::hash::Hash + ?Sized>(v: &T) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
 /// The page's Content Security Policy list: its header policies and the
 /// `<meta http-equiv>` policies among the children of `<head>`. Empty, after
 /// a header check and a walk of `<head>`'s children, for most pages.
 pub(crate) fn page_csp(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
+    page_csp_ordered(page).0
+}
+
+/// [`page_csp`], with the number of header policies (they come first) and
+/// the first `<meta>` element that delivered a policy: a `<meta>` policy
+/// only applies to the nodes the parser created after it.
+pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>, usize, Option<NodeId>) {
     use rabbithole_net::csp::parse_header;
     // An about:srcdoc document's 'self' is its creator's URL.
     let self_url = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
+    let header_len = out.len();
+    let mut first_meta = None;
     let doc = &page.doc;
     let head = doc.child_elements(Document::ROOT).next().and_then(|html| doc.child_elements(html).find(|&c| doc.is_element(c, "head")));
     if let Some(head) = head {
         for n in doc.child_elements(head) {
             if doc.is_element(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")) {
                 if let Some(content) = doc.attr(n, "content") {
+                    let before = out.len();
                     out.extend(parse_header(content, self_url, false));
+                    if out.len() > before && first_meta.is_none() {
+                        first_meta = Some(n);
+                    }
                 }
             }
         }
     }
-    out
+    (out, header_len, first_meta)
 }
 
 /// Original document resource and about base URL of a loaded srcdoc.
@@ -370,6 +445,12 @@ pub struct LoadedPage {
     /// The response's `Content-Security-Policy` (false) and
     /// `Content-Security-Policy-Report-Only` (true) header values.
     pub csp_headers: Vec<(String, bool)>,
+    /// Stylesheet elements refused while loading (Subresource Integrity).
+    pub(crate) style_refusals: Vec<StyleRefusal>,
+    /// The response's `X-Frame-Options` header values joined with ", ".
+    pub x_frame_options: Option<String>,
+    /// The response's `Reporting-Endpoints` (name, absolute URL).
+    pub reporting_endpoints: Vec<(String, String)>,
 }
 
 const MAX_IMPORT_DEPTH: usize = 4;
@@ -545,6 +626,14 @@ impl Loader {
                 None
             }
         }).collect();
+        let xfo: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-frame-options")).map(|(_, v)| v.as_str()).collect();
+        if !xfo.is_empty() {
+            page.x_frame_options = Some(xfo.join(", "));
+        }
+        let endpoints: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("reporting-endpoints")).map(|(_, v)| v.as_str()).collect();
+        if !endpoints.is_empty() {
+            page.reporting_endpoints = rabbithole_net::reporting::parse_reporting_endpoints(&endpoints.join(", "), &page.url).into_iter().map(|(n, u)| (n, u.to_string())).collect();
+        }
         let essence = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !essence.is_empty() && (essence.starts_with("text/html") || essence.contains("xml")) {
             page.doc.content_type = essence;
@@ -616,7 +705,8 @@ impl Loader {
 
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t = std::time::Instant::now();
-        let sheets = self.collect_stylesheets(&doc, &base_url);
+        let mut style_refusals = Vec::new();
+        let sheets = self.collect_stylesheets(&doc, &base_url, None, &[], &mut style_refusals);
         if debug {
             eprintln!("[load] stylesheets {:?}", t.elapsed());
         }
@@ -707,31 +797,40 @@ impl Loader {
             viewport,
             referrer_policy: None,
             csp_headers: Vec::new(),
+            style_refusals,
+            x_frame_options: None,
+            reporting_endpoints: Vec::new(),
         }
     }
 
     // ------------------------------------------------------------ styles
 
-    pub(crate) fn collect_stylesheets(&self, doc: &Document, base: &Url) -> Vec<Stylesheet> {
-        self.collect_stylesheets_with(doc, base, None)
+    pub(crate) fn collect_stylesheets(&self, doc: &Document, base: &Url, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+        self.collect_stylesheets_with(doc, base, None, origin, csp, refused)
     }
 
     /// [`Loader::collect_stylesheets`] without waiting for the network:
     /// linked HTTP(S) sheets not fetched yet are left out and listed in
     /// `deferred` (to fetch in the background; see `resources`).
-    pub(crate) fn collect_stylesheets_deferred(&self, doc: &Document, base: &Url, deferred: &mut Vec<Url>) -> Vec<Stylesheet> {
-        self.collect_stylesheets_with(doc, base, Some(deferred))
+    pub(crate) fn collect_stylesheets_deferred(&self, doc: &Document, base: &Url, deferred: &mut Vec<Url>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+        self.collect_stylesheets_with(doc, base, Some(deferred), origin, csp, refused)
     }
 
-    fn collect_stylesheets_with(&self, doc: &Document, base: &Url, mut deferred: Option<&mut Vec<Url>>) -> Vec<Stylesheet> {
+    /// `origin`: the document's URL (default: the loader's initiator), for
+    /// the same-origin test of Subresource Integrity. With `csp`, `<style>`
+    /// and `<link>` elements it refuses are left out (links are not even
+    /// fetched) and listed in `refused`, as are sheets failing integrity.
+    fn collect_stylesheets_with(&self, doc: &Document, base: &Url, mut deferred: Option<&mut Vec<Url>>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
         #[derive(Clone, PartialEq, Eq, Hash)]
         enum Src {
             Inline(String, Option<String>),
             Link(Url, Option<String>),
         }
-        // (source, shadow root scope or None for the document)
-        let mut sources: Vec<(Src, Option<NodeId>)> = Vec::new();
-        let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>)>| {
+        // (source, shadow root scope or None for the document, element)
+        let mut sources: Vec<(Src, Option<NodeId>, Option<NodeId>)> = Vec::new();
+        // `<link>` elements with integrity metadata: (metadata, crossorigin).
+        let mut link_integrity: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
+        let scan = |root: NodeId, scope: Option<NodeId>, sources: &mut Vec<(Src, Option<NodeId>, Option<NodeId>)>, link_integrity: &mut HashMap<NodeId, (String, Option<String>)>| {
             for n in doc.descendants(root) {
                 let Some(el) = doc.element(n) else { continue };
                 // With scripting enabled `<noscript>` content is inert raw text
@@ -744,7 +843,7 @@ impl Loader {
                     // Sheet modified through the CSSOM (insertRule, ...).
                     if el.tag == "link" || *source == doc.text_content(n) {
                         let media = el.attr("media").map(|m| m.to_string());
-                        sources.push((Src::Inline(text.clone(), media), scope));
+                        sources.push((Src::Inline(text.clone(), media), scope, None));
                         continue;
                     }
                 }
@@ -754,7 +853,7 @@ impl Loader {
                     "style" if el.attr("type").is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css")) => {}
                     "style" => {
                         let media = el.attr("media").map(|m| m.to_string());
-                        sources.push((Src::Inline(doc.text_content(n), media), scope));
+                        sources.push((Src::Inline(doc.text_content(n), media), scope, Some(n)));
                     }
                     "link" => {
                         let rel = el.attr("rel").unwrap_or("").to_ascii_lowercase();
@@ -765,7 +864,10 @@ impl Loader {
                         let Some(href) = el.attr("href") else { continue };
                         let Some(url) = base.join(href) else { continue };
                         let media = el.attr("media").map(|m| m.to_string());
-                        sources.push((Src::Link(url, media), scope));
+                        if let Some(meta) = el.attr("integrity").filter(|m| !m.trim().is_empty()) {
+                            link_integrity.insert(n, (meta.to_string(), el.attr("crossorigin").map(str::to_string)));
+                        }
+                        sources.push((Src::Link(url, media), scope, Some(n)));
                     }
                     _ => {}
                 }
@@ -774,33 +876,66 @@ impl Loader {
             // come after its own sheets.
             if let Some(list) = doc.adopted_styles.get(&root) {
                 for text in list {
-                    sources.push((Src::Inline(text.clone(), None), scope));
+                    sources.push((Src::Inline(text.clone(), None), scope, None));
                 }
             }
         };
-        scan(Document::ROOT, None, &mut sources);
+        scan(Document::ROOT, None, &mut sources, &mut link_integrity);
         if let Some(list) = doc.adopted_styles.get(&Document::SCRIPT_FONT_FACES) {
             for text in list {
-                sources.push((Src::Inline(text.clone(), None), None));
+                sources.push((Src::Inline(text.clone(), None), None, None));
             }
         }
         // (Last: script registrations take precedence over `@property`.)
         if let Some(list) = doc.adopted_styles.get(&Document::SCRIPT_PROPERTIES) {
             for text in list {
-                sources.push((Src::Inline(text.clone(), None), None));
+                sources.push((Src::Inline(text.clone(), None), None, None));
             }
         }
         for root in doc.connected_shadow_roots() {
-            scan(root, Some(root), &mut sources);
+            scan(root, Some(root), &mut sources, &mut link_integrity);
+        }
+
+        // Content Security Policy (`style-src-elem`): refused elements are
+        // dropped before anything is fetched.
+        if !csp.is_empty() {
+            sources.retain(|(src, _, elem)| {
+                let Some(n) = *elem else { return true };
+                let nonce = doc.attr(n, "nonce");
+                let (violations, url, text) = match src {
+                    Src::Inline(text, _) => {
+                        let hash = |alg: &str| rabbithole_script::digest_base64(alg, text.as_bytes());
+                        (rabbithole_net::csp::check_inline(csp, "style-src-elem", nonce, &hash), None, text.clone())
+                    }
+                    Src::Link(url, _) => (rabbithole_net::csp::check_style_element(csp, url, nonce, false), Some(url.clone()), String::new()),
+                };
+                if violations.is_empty() {
+                    return true;
+                }
+                let blocked = violations.iter().any(|v| !v.report_only);
+                let key = match &url {
+                    Some(u) => hash_of(&u.to_string()),
+                    None => hash_of(&text),
+                };
+                refused.push(StyleRefusal { node: n, blocked, csp: true, url, source: text, key });
+                !blocked
+            });
         }
 
         let mut to_fetch: Vec<Url> = Vec::new();
         {
-            let caches = self.caches.lock().unwrap();
-            for (s, _) in &sources {
+            let mut caches = self.caches.lock().unwrap();
+            for (s, _, elem) in &sources {
                 if let Src::Link(u, _) = s {
                     let key = u.without_fragment().to_string();
-                    if !caches.css.contains_key(&key) && !to_fetch.iter().any(|x| x.without_fragment().to_string() == key) {
+                    // The raw body of a sheet with integrity metadata is
+                    // kept: one cached without it is fetched again.
+                    let mut missing = !caches.css.contains_key(&key);
+                    if !link_integrity.is_empty() && elem.is_some_and(|n| link_integrity.contains_key(&n)) {
+                        caches.css_want_integrity.insert(key.clone());
+                        missing |= !caches.css_integrity.contains_key(&key) && !caches.css_failed.contains(&key);
+                    }
+                    if missing && !to_fetch.iter().any(|x| x.without_fragment().to_string() == key) {
                         to_fetch.push(u.clone());
                     }
                 }
@@ -823,7 +958,8 @@ impl Loader {
         // Shadow trees of the same component share their sheets: parse each
         // (source) once and list every shadow root it is scoped to.
         let mut shadow_sheet_of: std::collections::HashMap<Src, usize> = std::collections::HashMap::new();
-        for (s, scope) in sources {
+        let sri_origin = origin.or(self.initiator.as_ref());
+        for (s, scope, elem) in sources {
             if let Some(root) = scope {
                 if let Some(&i) = shadow_sheet_of.get(&s) {
                     sheets[i].shadow_scopes.push(root);
@@ -841,7 +977,24 @@ impl Loader {
                     let key = url.without_fragment().to_string();
                     let caches = self.caches.lock().unwrap();
                     let ignored = doc.quirks_mode != rabbithole_dom::QuirksMode::Quirks && caches.css_wrong_type.contains(&key);
-                    let text = if ignored { None } else { caches.css.get(&key).cloned() };
+                    let mut text = if ignored { None } else { caches.css.get(&key).cloned() };
+                    // Subresource Integrity.
+                    if let (Some(t), Some((meta, crossorigin))) = (&text, elem.and_then(|n| link_integrity.get(&n))) {
+                        if !caches.css_failed.contains(&key) {
+                            let stored = caches.css_integrity.get(&key);
+                            let verdict = if stored.is_none() {
+                                None // being fetched again (see above)
+                            } else {
+                                Some(sri_allows(meta, crossorigin.as_deref(), url, sri_origin, stored.map(|(_, acao, acac)| (acao.as_deref(), acac.as_deref())), stored.map_or(t.as_bytes(), |(b, _, _)| &b[..])))
+                            };
+                            if verdict != Some(true) {
+                                if verdict == Some(false) {
+                                    refused.push(StyleRefusal { node: elem.unwrap(), blocked: true, csp: false, url: Some(url.clone()), source: String::new(), key: hash_of(&key) });
+                                }
+                                text = None;
+                            }
+                        }
+                    }
                     drop(caches);
                     text.map(|text| {
                         parsed_sheet_cached(&text, media.as_deref(), &format!("{}{url}", self.load_stylesheets as u8), || {
@@ -923,6 +1076,11 @@ impl Loader {
                         caches.css_wrong_type.insert(key.clone());
                     }
                     let text = rabbithole_net::decode_css(&resp.body, resp.charset.as_deref());
+                    if !caches.css_want_integrity.is_empty() && caches.css_want_integrity.contains(&key) {
+                        let acao = resp.header("access-control-allow-origin").map(str::to_string);
+                        let acac = resp.header("access-control-allow-credentials").map(str::to_string);
+                        caches.css_integrity.insert(key.clone(), (Arc::from(resp.body.as_slice()), acao, acac));
+                    }
                     caches.css_failed.remove(&key);
                     caches.css.insert(key, Arc::from(text));
                 }
@@ -1541,6 +1699,8 @@ pub struct Page {
     /// Content Security Policy header values of the document's response
     /// (`true`: report-only).
     pub csp_headers: Vec<(String, bool)>,
+    /// The response's `Reporting-Endpoints` (name, absolute URL).
+    pub reporting_endpoints: Vec<(String, String)>,
     /// Document-local web-font aliases/fallback over the Engine's shared store.
     pub fonts: Rc<FontContext>,
     pub url: Url,
@@ -1609,12 +1769,20 @@ pub struct Page {
     pub(crate) frame_scripts_disabled: bool,
     /// The hosting sandbox prevents sharing the creator's origin.
     pub(crate) frame_origin_sandboxed: bool,
+    /// Origins of this frame's ancestors, nearest first (`"null"` when
+    /// opaque); empty for a top-level page.
+    pub(crate) frame_ancestor_origins: Vec<String>,
     /// An owner in the frame chain has no rendered box.
     pub(crate) frame_hidden: bool,
     /// Documents of this page's `<iframe>` elements.
     pub frames: frames::Frames,
     /// Running CSS transitions and animations.
     pub anim: animations::AnimationState,
+    /// Stylesheet and style attribute CSP violations to report at their
+    /// elements: (element, effective directive, request URL, inline source).
+    pub(crate) csp_style_violations: Vec<(NodeId, &'static str, Option<Url>, String)>,
+    /// Refused stylesheet content already reported: (element, content key).
+    pub(crate) csp_style_reported: HashSet<(NodeId, u64)>,
 }
 
 impl Drop for Page {
@@ -1941,7 +2109,7 @@ impl Engine {
         }
     }
 
-    pub fn build_page_unscripted(&self, loaded: LoadedPage, viewport: Viewport) -> Page {
+    pub fn build_page_unscripted(&self, mut loaded: LoadedPage, viewport: Viewport) -> Page {
         self.visited.borrow_mut().insert(loaded.url.without_fragment().to_string());
         let fonts = Rc::new(self.fonts.document_scope());
         let mut registered = HashSet::new();
@@ -1963,9 +2131,11 @@ impl Engine {
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
         let frame = self.frame_context.borrow_mut().take();
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
+        let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let mut page = Page {
             referrer_policy,
             csp_headers: loaded.csp_headers,
+            reporting_endpoints: loaded.reporting_endpoints,
             fonts,
             url: loaded.url,
             base_url: loaded.base_url,
@@ -2005,10 +2175,13 @@ impl Engine {
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
             frame_origin: frame.and_then(|f| f.origin),
             frames: frames::Frames::default(),
             anim: animations::AnimationState::default(),
+            csp_style_violations: Vec::new(),
+            csp_style_reported: HashSet::new(),
         };
         for key in initial_web_fonts {
             page.incr.register_web_font(key);
@@ -2032,6 +2205,7 @@ impl Engine {
         }
         page.script.dialog_policy = self.dialog_policy.clone();
         page.sheet_signature = stylesheet_signature(&page.doc);
+        self.apply_load_time_style_policy(&mut page, style_refusals);
         if self.scripting && !page.frame_scripts_disabled {
             if let Some(script) = page.scripts.iter().find(|script| script.runs_during_parse()) {
                 page.frames.begin_parser_lazy_frames(&page.doc, script.node);
@@ -2039,6 +2213,44 @@ impl Engine {
         }
         self.restyle(&mut page);
         page
+    }
+
+    /// Content Security Policy and Subresource Integrity for the styles of a
+    /// page just built: sheets are collected again under the policy, and
+    /// `style` attributes are checked against `style-src-attr`. Nothing
+    /// happens for a page without policy or refusals.
+    fn apply_load_time_style_policy(&self, page: &mut Page, mut refusals: Vec<StyleRefusal>) {
+        let (csp, header_len, first_meta) = page_csp_ordered(page);
+        if !csp.is_empty() {
+            let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
+            refusals.clear();
+            page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, Some(&origin), &csp, &mut refusals);
+            page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
+            let mut found = Vec::new();
+            for n in page.doc.descendants(Document::ROOT) {
+                let Some(value) = page.doc.element(n).and_then(|el| el.attr("style")) else { continue };
+                let hash = |alg: &str| rabbithole_script::digest_base64(alg, value.as_bytes());
+                // (Attributes parsed before the policy's `<meta>`, such as
+                // the root element's, are not subject to it.)
+                let policies = if first_meta.is_some_and(|m| n < m) { &csp[..header_len] } else { &csp[..] };
+                let violations = rabbithole_net::csp::check_inline(policies, "style-src-attr", None, &hash);
+                if !violations.is_empty() {
+                    found.push((n, violations.iter().any(|v| !v.report_only), value.to_string()));
+                }
+            }
+            for (n, blocked, value) in found {
+                if blocked {
+                    page.doc.csp_blocked_style_attrs.insert(n);
+                }
+                page.csp_style_violations.push((n, "style-src-attr", None, value));
+            }
+        }
+        if !refusals.is_empty() {
+            page.apply_style_refusals(refusals);
+            if !page.doc.blocked_sheets.is_empty() {
+                self.queue_link_events(page);
+            }
+        }
     }
 
     /// Second half of [`Engine::build_page`]: run the page's scripts (load
@@ -2934,6 +3146,26 @@ pub(crate) fn in_noscript(doc: &rabbithole_dom::Document, mut n: NodeId) -> bool
         n = p;
     }
     false
+}
+
+impl Page {
+    /// Record the stylesheet elements refused by the last collection:
+    /// `doc.blocked_sheets` follows them, and each CSP violation not
+    /// reported before for the same element and content is queued.
+    pub(crate) fn apply_style_refusals(&mut self, refused: Vec<StyleRefusal>) {
+        if refused.is_empty() && self.doc.blocked_sheets.is_empty() {
+            return;
+        }
+        let blocked: HashSet<NodeId> = refused.iter().filter(|r| r.blocked).map(|r| r.node).collect();
+        if blocked != self.doc.blocked_sheets {
+            self.doc.blocked_sheets = blocked;
+        }
+        for r in refused {
+            if r.csp && self.csp_style_reported.insert((r.node, r.key)) {
+                self.csp_style_violations.push((r.node, "style-src-elem", r.url, r.source));
+            }
+        }
+    }
 }
 
 impl Page {

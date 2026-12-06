@@ -837,6 +837,7 @@ pub(crate) fn compute_element<'a>(
     };
     // Style attribute: beats every selector.
     let style_attr = match doc.attr(node, "style") {
+        Some(_) if !doc.csp_blocked_style_attrs.is_empty() && doc.csp_blocked_style_attrs.contains(&node) => decls.none(),
         Some(v) => decls.parse(v),
         None => decls.none(),
     };

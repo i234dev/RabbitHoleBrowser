@@ -297,7 +297,22 @@ pub(crate) fn set_attribute_value_native(realm: &mut Realm, _this: Value, args: 
         realm.to_rust_string(arg(args, 2))?
     };
     set_attribute(realm, n, &name, Some(&value));
+    csp_check_style_attr(realm, n, &name, &value);
     Ok(Value::Undefined)
+}
+
+/// After a script wrote attribute `name`: a `style` attribute the CSP
+/// `style-src-attr` refuses stays in the DOM but is not applied.
+pub(crate) fn csp_check_style_attr(realm: &mut Realm, n: NodeRef, name: &str, value: &str) {
+    if !name.eq_ignore_ascii_case("style") || !crate::csp::has_policies() {
+        return;
+    }
+    if !with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|el| matches!(el.ns, rabbithole_dom::Namespace::Html | rabbithole_dom::Namespace::Svg))) {
+        return;
+    }
+    if crate::csp::blocks_inline_style(realm, n, "style-src-attr", value) {
+        with_doc(n.doc, |doc| doc.csp_blocked_style_attrs.insert(n.node));
+    }
 }
 
 fn e_set_attribute(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -314,6 +329,7 @@ fn e_set_attribute(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
         realm.to_rust_string(arg(args, 1))?
     };
     set_attribute(realm, n, &name, Some(&value));
+    csp_check_style_attr(realm, n, &name, &value);
     Ok(Value::Undefined)
 }
 
@@ -353,6 +369,9 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     node::record_attribute(realm, n, &name, old);
     if n.doc == 0 {
         mark_dirty();
+    }
+    if ns.is_none() {
+        csp_check_style_attr(realm, n, &name, &value);
     }
     Ok(Value::Undefined)
 }
@@ -394,6 +413,7 @@ fn e_toggle_attribute(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     let want = force.unwrap_or(!has);
     if want && !has {
         set_attribute(realm, n, &name, Some(""));
+        csp_check_style_attr(realm, n, &name, "");
     } else if !want && has {
         set_attribute(realm, n, &name, None);
     }

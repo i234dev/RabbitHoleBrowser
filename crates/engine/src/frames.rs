@@ -1429,7 +1429,7 @@ impl Engine {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
         let hidden = page.frame_hidden || rect.is_none();
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, origin_sandboxed, hidden }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -1831,6 +1831,41 @@ impl Engine {
         }
     }
 
+    /// Report a `frame-ancestors` violation of the response at `url`, in the
+    /// background: to the `Reporting-Endpoints` endpoint a `report-to`
+    /// directive names (`application/reports+json`), else to the
+    /// `report-uri` endpoints of the policy (`application/csp-report`).
+    fn send_frame_ancestors_report(&self, url: &Url, violation: &rabbithole_net::csp::Violation, endpoints: &[String], group: Option<&str>, named: &[(String, String)]) {
+        let status = if url.is_http() { 200 } else { 0 };
+        let mut requests = Vec::new();
+        if let Some(group) = group {
+            let Some(target) = named.iter().find(|(name, _)| name == group).and_then(|(_, u)| Url::parse_absolute(u)) else { return };
+            let payload = rabbithole_net::reporting::csp_violation_report_json(violation, &url.to_string(), &url.to_string(), "", status, &self.loader.fetcher.user_agent);
+            let request = rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
+                .with_referer(url.clone())
+                .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+            requests.push(request);
+        } else {
+            let body = rabbithole_net::csp::csp_report_body(violation, &url.to_string(), &url.to_string(), "", status);
+            for endpoint in endpoints {
+                let Some(target) = url.join(endpoint).filter(|u| u.is_http()) else { continue };
+                requests.push(
+                    rabbithole_net::Request::post(target, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
+                        .with_referer(url.clone())
+                        .with_mode(rabbithole_net::RequestMode::NoCors, rabbithole_net::CredentialsMode::SameOrigin),
+                );
+            }
+        }
+        for mut request in requests {
+            request.redirect = rabbithole_net::RedirectMode::Error;
+            request.dest = rabbithole_net::Destination::Empty;
+            let fetcher = self.loader.fetcher.clone();
+            std::thread::spawn(move || {
+                let _ = fetcher.request(&request);
+            });
+        }
+    }
+
     /// A child document arrived: build it (running its scripts) and fire
     /// `load` on the iframe.
     fn install_frame(&self, page: &mut Page, i: usize, result: Result<Loaded, String>, client: Option<rabbithole_script::ServiceWorkerClient>, out: &mut ScriptOutcome) {
@@ -1853,6 +1888,20 @@ impl Engine {
         }
         let client = client.filter(|_| matches!(&result, Ok(Loaded::Page(_))));
         let loaded = match result {
+            Ok(Loaded::Page(p)) if p.url.is_http() && (!p.csp_headers.is_empty() || p.x_frame_options.is_some()) => {
+                let ancestors = ancestor_origins_of(page);
+                let (blocked, reports) = frame_response_blocked(&p.csp_headers, p.x_frame_options.as_deref(), &p.url, &ancestors);
+                for (violation, endpoints, group) in &reports {
+                    self.send_frame_ancestors_report(&p.url, violation, endpoints, group.as_deref(), &p.reporting_endpoints);
+                }
+                if blocked {
+                    // An empty document with an opaque origin: the parent
+                    // cannot reach it and none of the response's scripts run.
+                    self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp)
+                } else {
+                    p
+                }
+            }
             Ok(Loaded::Page(p)) => p,
             // Downloads and failures show an empty frame.
             _ => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
@@ -1862,7 +1911,7 @@ impl Engine {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
         let hidden = page.frame_hidden || page.frame_content_rect(node).is_none();
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, origin_sandboxed, hidden };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -2418,6 +2467,44 @@ pub(crate) struct FrameContext {
     pub scripts_disabled: bool,
     pub origin_sandboxed: bool,
     pub hidden: bool,
+    /// Ancestor origins, nearest first.
+    pub ancestor_origins: Vec<String>,
+}
+
+/// The origins of the ancestors of a frame hosted by `page`: its own
+/// (`"null"` when sandboxed) then its ancestors'.
+fn ancestor_origins_of(page: &Page) -> Vec<String> {
+    let own = if page.frame_origin_sandboxed { "null".to_string() } else { origin_of(page) };
+    let mut out = Vec::with_capacity(1 + page.frame_ancestor_origins.len());
+    out.push(own);
+    out.extend(page.frame_ancestor_origins.iter().cloned());
+    out
+}
+
+/// Whether a framed response must be refused: its `frame-ancestors`
+/// policies (header policies only) and `X-Frame-Options` against the
+/// ancestors. Returns the verdict and the violations to report.
+fn frame_response_blocked(csp_headers: &[(String, bool)], x_frame_options: Option<&str>, url: &Url, ancestors: &[String]) -> (bool, Vec<(rabbithole_net::csp::Violation, Vec<String>, Option<String>)>) {
+    use rabbithole_net::csp;
+    let policies: Vec<csp::Policy> = csp_headers.iter().flat_map(|(value, report_only)| csp::parse_header(value, url, *report_only)).collect();
+    let violations = csp::check_frame_ancestors(&policies, ancestors);
+    let mut blocked = violations.iter().any(|v| !v.report_only);
+    if !blocked && !policies.iter().any(|p| !p.report_only && p.directive("frame-ancestors").is_some()) {
+        if let Some(xfo) = x_frame_options {
+            blocked = csp::x_frame_options_blocks(xfo, &url.origin(), ancestors);
+        }
+    }
+    let reports = violations
+        .into_iter()
+        .map(|v| {
+            let policy = policies.iter().find(|p| p.serialized == v.original_policy && p.report_only == v.report_only);
+            let endpoints = policy.and_then(|p| p.directive("report-uri")).map(|e| e.to_vec()).unwrap_or_default();
+            // `report-to` (the Reporting API) replaces `report-uri`.
+            let group = policy.and_then(|p| p.directive("report-to")).map(|g| g.first().cloned().unwrap_or_default());
+            (v, endpoints, group)
+        })
+        .collect();
+    (blocked, reports)
 }
 
 fn frame_scripts_disabled(inherited: bool, doc: &Document, node: NodeId) -> bool {

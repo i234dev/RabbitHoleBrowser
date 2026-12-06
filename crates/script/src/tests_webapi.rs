@@ -5041,6 +5041,60 @@ fn csp_blocks_script_elements_and_fetches_with_violation_events() {
     assert_eq!(out, "'script-src-elem https://evil.test/x.js enforce true,connect-src https://example.test/same-origin-but-none enforce false,rejected true'");
 }
 
+/// A style attribute written by script under `style-src` is refused and
+/// reported (`style-src-attr`); CSSOM writes are not checked.
+#[test]
+fn csp_style_attribute_set_by_script_is_refused_and_reported() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"style-src 'none'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.violatedDirective, e.effectiveDirective, e.blockedURI].join(' ')));
+        const el = document.createElement('div');
+        document.body.appendChild(el);
+        el.setAttribute('style', 'color: red');
+        log.push(el.getAttribute('style'), el.style.length);
+        el.style.color = 'blue';
+        log.push(el.style.length, el.style.color);
+        window.result = log;
+    "#);
+    assert_eq!(out, "'style-src-attr style-src-attr inline,color: red,0,1,blue'");
+}
+
+/// CSP violations reach ReportingObservers as `csp-violation` reports; the
+/// interfaces exist without loading anything first.
+#[test]
+fn reporting_observers_receive_csp_violation_reports() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\"></head>";
+    let out = logs_of(html, r#"
+        console.log([typeof ReportingObserver, typeof Report, typeof ReportBody, typeof CSPViolationReportBody, 'Report' in self].join());
+        const fmt = (r) => [r.type, r.url, r.body.effectiveDirective, r.body.disposition, r.body.blockedURL, r.body.statusCode, r.body.lineNumber, r.body.sourceFile, r.body.originalPolicy].map(String).join(' ');
+        fetch('/one').catch(() => {});
+        const buffered = new ReportingObserver(function (reports) { console.log('buffered ' + reports.length + ' ' + (this === buffered) + ' ' + fmt(reports[0])); }, { buffered: true });
+        buffered.observe();
+        const live = new ReportingObserver(function (reports, observer) {
+          console.log('live ' + reports.length + ' ' + (observer === live) + ' ' + fmt(reports[0]) + ' ' + (Object.getPrototypeOf(reports[0]) === Object.prototype && Object.getPrototypeOf(reports[0].body) === Object.prototype) + ' ' + Object.keys(reports[0].body).join());
+          buffered.disconnect();
+          live.disconnect();
+          const t = new ReportingObserver(() => console.log('never'));
+          t.observe();
+          fetch('/three').catch(() => {
+            console.log('take ' + t.takeRecords().length);
+            console.log('again ' + t.takeRecords().length);
+            t.disconnect();
+            fetch('/four').catch(() => setTimeout(() => console.log('end'), 0));
+          });
+        }, { types: ['csp-violation'] });
+        live.observe();
+        setTimeout(() => { fetch('/two').catch(() => {}); }, 10);
+    "#);
+    let line = |path: &str| format!("csp-violation https://example.test/dir/page.html?q=1 connect-src enforce https://example.test/{path} 200 null null connect-src 'none'");
+    assert_eq!(out[0], "function,undefined,undefined,undefined,false");
+    assert_eq!(out[1], format!("buffered 1 true {}", line("one")));
+    assert_eq!(out[2], format!("buffered 1 true {}", line("two")));
+    assert_eq!(out[3], format!("live 1 true {} true blockedURL,columnNumber,disposition,documentURL,effectiveDirective,lineNumber,originalPolicy,referrer,sample,sourceFile,statusCode", line("two")));
+    assert_eq!(out[4..], ["take 1", "again 0", "end"]);
+}
+
 /// Inline scripts inserted by script follow script-src nonces and hashes.
 #[test]
 fn csp_inline_scripts_need_a_nonce_or_hash() {
