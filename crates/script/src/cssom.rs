@@ -1546,6 +1546,17 @@ fn length_css(l: &Length, base: f32) -> String {
     }
 }
 
+/// A length as computed (percentages stay percentages).
+fn computed_length_css(l: &Length) -> String {
+    match l {
+        Length::Percent(p) => format!("{}%", images::number(*p)),
+        Length::Calc(v, p) if *p == 0.0 => px(*v),
+        Length::Calc(v, p) if *v == 0.0 => format!("{}%", images::number(*p)),
+        Length::Calc(v, p) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        l => length_css(l, 0.0),
+    }
+}
+
 /// A computed `mask-border-*` longhand.
 fn mask_border_css(mb: rabbithole_style::MaskBorder, prop: &str) -> String {
     use rabbithole_style::{BorderImageRepeat, BorderImageWidth};
@@ -1846,7 +1857,13 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
             return Some(px(if margin { m[i] } else { p[i] }));
         }
     }
-    let r = if needs_box { with_env(|env| env.node_rect(n.node)).unwrap_or_default() } else { Default::default() };
+    let rect = if needs_box { with_env(|env| env.node_rect(n.node)) } else { None };
+    if needs_box && matches!(prop, "width" | "height") && rect.is_none() {
+        // No layout box: the resolved value is the computed value.
+        let l = if prop == "width" { &s.width } else { &s.height };
+        return Some(computed_length_css(l));
+    }
+    let r = rect.unwrap_or_default();
     let pct_padding = padding_lengths(&s).into_iter().any(pct);
     let cb = if needs_box && prop != "transform" && (!matches!(prop, "width" | "height" | "inline-size" | "block-size") || pct_padding) {
         containing_block(n, s.position, false)

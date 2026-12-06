@@ -151,3 +151,24 @@ fn text_nodes_keep_rendered_parent_geometry_without_reviving_hidden_elements() {
     assert_eq!(eval(&engine, &mut page, "document.getElementById('contents').style.display='none'; document.getElementById('contents').getClientRects().length"), "0");
     assert!(page.layout_rect_of(contents_text).is_none());
 }
+
+#[test]
+fn boxless_width_and_height_resolve_to_computed_values() {
+    let (engine, mut page) = load(r#"
+      <div style="display:none">
+        <div id=autoW style="width:auto;padding:20px"></div>
+        <div id=fixedW style="width:100px;padding:20px"></div>
+        <div id=pctW style="width:50%"></div>
+      </div>
+      <div style="display:contents;height:30px" id=contentsH></div>
+      <div id=visible style="width:100px;padding:20px"></div>
+    "#);
+    let get = |engine: &Engine, page: &mut Page, id: &str, prop: &str| {
+        eval(engine, page, &format!("getComputedStyle(document.getElementById('{id}')).{prop}"))
+    };
+    assert_eq!(get(&engine, &mut page, "autoW", "width"), "auto");
+    assert_eq!(get(&engine, &mut page, "fixedW", "width"), "100px");
+    assert_eq!(get(&engine, &mut page, "pctW", "width"), "50%");
+    assert_eq!(get(&engine, &mut page, "contentsH", "height"), "30px");
+    assert_eq!(get(&engine, &mut page, "visible", "width"), "100px");
+}
