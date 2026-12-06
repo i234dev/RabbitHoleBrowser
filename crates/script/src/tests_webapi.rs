@@ -5041,6 +5041,25 @@ fn csp_blocks_script_elements_and_fetches_with_violation_events() {
     assert_eq!(out, "'script-src-elem https://evil.test/x.js enforce true,connect-src https://example.test/same-origin-but-none enforce false,rejected true'");
 }
 
+/// A style attribute written by script under `style-src` is refused and
+/// reported (`style-src-attr`); CSSOM writes are not checked.
+#[test]
+fn csp_style_attribute_set_by_script_is_refused_and_reported() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"style-src 'none'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.violatedDirective, e.effectiveDirective, e.blockedURI].join(' ')));
+        const el = document.createElement('div');
+        document.body.appendChild(el);
+        el.setAttribute('style', 'color: red');
+        log.push(el.getAttribute('style'), el.style.length);
+        el.style.color = 'blue';
+        log.push(el.style.length, el.style.color);
+        window.result = log;
+    "#);
+    assert_eq!(out, "'style-src-attr style-src-attr inline,color: red,0,1,blue'");
+}
+
 /// Inline scripts inserted by script follow script-src nonces and hashes.
 #[test]
 fn csp_inline_scripts_need_a_nonce_or_hash() {

@@ -267,6 +267,7 @@ fn d_style_sheets(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let d = this_doc(realm, &this)?;
     let nodes: Vec<NodeRef> = with_doc(d, |doc| {
         doc.descendants(Document::ROOT)
+            .filter(|&n| doc.blocked_sheets.is_empty() || !doc.blocked_sheets.contains(&n))
             .filter(|&n| doc.is_element(n, "style") || (doc.is_element(n, "link") && doc.attr(n, "rel").map(|r| r.to_ascii_lowercase().contains("stylesheet")).unwrap_or(false)))
             .map(|n| NodeRef { doc: d, node: n })
             .collect()

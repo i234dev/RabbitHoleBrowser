@@ -2163,11 +2163,13 @@ impl Engine {
         let caches = self.loader.caches.lock().unwrap();
         for (n, key, sheet) in found {
             let ev = if sheet && self.loader.load_stylesheets {
-                if !caches.css.contains_key(&key) {
+                if !page.doc.blocked_sheets.is_empty() && page.doc.blocked_sheets.contains(&n) {
+                    // Refused by Content Security Policy or integrity.
+                    "error"
+                } else if !caches.css.contains_key(&key) {
                     // Not fetched (yet): the next flush that collects it fires.
                     continue;
-                }
-                if caches.css_failed.contains(&key) {
+                } else if caches.css_failed.contains(&key) {
                     "error"
                 } else {
                     "load"
@@ -2182,6 +2184,19 @@ impl Engine {
 
     /// Fire the queued `<link>` `load` / `error` events.
     fn fire_link_events(&self, page: &mut Page) -> ScriptOutcome {
+        // Content Security Policy violations of styles first: the report
+        // task was queued before the error.
+        if !page.csp_style_violations.is_empty() && page.script.host.is_some() {
+            for (n, effective, url, source) in std::mem::take(&mut page.csp_style_violations) {
+                let Some(mut host) = page.script.host.take() else { break };
+                {
+                    let mut env = EngineEnv { engine: self, page };
+                    host.csp_report_style(&mut env, n, effective, url.as_ref(), &source);
+                    host.run_jobs(&mut env);
+                }
+                page.script.host = Some(host);
+            }
+        }
         let events = std::mem::take(&mut page.script.link_events);
         let mut out = ScriptOutcome::default();
         for (n, ev) in events {
@@ -2533,7 +2548,7 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || self.script.scroll_event_pending || self.script.scrollend_event_pending
+        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.script.scrollend_event_pending
             || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
             due = Some(0.0);
         }

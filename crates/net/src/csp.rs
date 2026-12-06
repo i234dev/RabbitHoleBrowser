@@ -160,6 +160,23 @@ pub fn check_script_element(policies: &[Policy], url: &Url, nonce: Option<&str>,
     out
 }
 
+/// Check a `<link rel=stylesheet>` request (`style-src-elem`): a matching
+/// nonce allows it, otherwise the URL must match the source list.
+pub fn check_style_element(policies: &[Policy], url: &Url, nonce: Option<&str>, redirected: bool) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for p in policies {
+        let Some((name, list)) = fallback_list("style-src-elem").iter().find_map(|n| p.directive(n).map(|l| (*n, l))) else { continue };
+        if nonce.is_some_and(|n| !n.is_empty() && list.iter().any(|e| e.len() > 8 && e.to_ascii_lowercase().starts_with("'nonce-") && e.ends_with('\'') && &e[7..e.len() - 1] == n)) {
+            continue;
+        }
+        if matches_source_list(url, list, &p.self_url, redirected) {
+            continue;
+        }
+        out.push(Violation { effective_directive: "style-src-elem".to_string(), violated_directive: name.to_string(), original_policy: p.serialized.clone(), report_only: p.report_only });
+    }
+    out
+}
+
 /// Check inline content (a `<script>` or `<style>` element's text) for
 /// `effective` (`script-src-elem`, `style-src-elem`): allowed by a
 /// matching `'nonce-…'`, a matching hash source (`hash` returns the
@@ -170,7 +187,7 @@ pub fn check_inline(policies: &[Policy], effective: &str, nonce: Option<&str>, h
     let mut out = Vec::new();
     for p in policies {
         let Some((name, list)) = fallback_list(effective).iter().find_map(|n| p.directive(n).map(|l| (*n, l))) else { continue };
-        if inline_allowed(list, effective.starts_with("script"), nonce, hash) {
+        if inline_allowed(list, effective.starts_with("script"), effective.ends_with("-attr"), nonce, hash) {
             continue;
         }
         out.push(Violation { effective_directive: effective.to_string(), violated_directive: name.to_string(), original_policy: p.serialized.clone(), report_only: p.report_only });
@@ -178,10 +195,12 @@ pub fn check_inline(policies: &[Policy], effective: &str, nonce: Option<&str>, h
     out
 }
 
-fn inline_allowed(list: &[String], script: bool, nonce: Option<&str>, hash: &dyn Fn(&str) -> Option<String>) -> bool {
+fn inline_allowed(list: &[String], script: bool, attr: bool, nonce: Option<&str>, hash: &dyn Fn(&str) -> Option<String>) -> bool {
     let mut has_nonce_or_hash = false;
     let mut unsafe_inline = false;
     let mut strict_dynamic = false;
+    // Attribute hashes only match with 'unsafe-hashes'.
+    let hashes_match = !attr || list.iter().any(|e| e.eq_ignore_ascii_case("'unsafe-hashes'"));
     for expr in list {
         let lower = expr.to_ascii_lowercase();
         if lower == "'unsafe-inline'" {
@@ -190,7 +209,7 @@ fn inline_allowed(list: &[String], script: bool, nonce: Option<&str>, hash: &dyn
             strict_dynamic = true;
         } else if let Some(value) = expr.strip_suffix('\'').and_then(|e| e.get(7..).filter(|_| lower.starts_with("'nonce-"))) {
             has_nonce_or_hash = true;
-            if nonce.is_some_and(|n| !n.is_empty() && n == value) {
+            if !attr && nonce.is_some_and(|n| !n.is_empty() && n == value) {
                 return true;
             }
         } else if let Some((alg, value)) = expr.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')).and_then(|e| e.split_once('-')) {
@@ -199,7 +218,7 @@ fn inline_allowed(list: &[String], script: bool, nonce: Option<&str>, hash: &dyn
                 has_nonce_or_hash = true;
                 // base64url and base64 encodings are equivalent.
                 let value = value.replace('-', "+").replace('_', "/");
-                if hash(&alg).is_some_and(|actual| actual.trim_end_matches('=') == value.trim_end_matches('=')) {
+                if hashes_match && hash(&alg).is_some_and(|actual| actual.trim_end_matches('=') == value.trim_end_matches('=')) {
                     return true;
                 }
             }
@@ -398,5 +417,23 @@ mod tests {
         assert!(check_script_element(&p, &far, None, None, false, false).is_empty());
         let p = parse_header("script-src 'self'", &me, false);
         assert_eq!(check_script_element(&p, &far, Some("n"), None, false, false).len(), 1);
+        // Style attributes: nonces never apply, hashes need 'unsafe-hashes'.
+        let h = |alg: &str| (alg == "sha256").then(|| "AbC+/".to_string());
+        let p = parse_header("style-src 'unsafe-hashes' 'sha256-AbC-_'", &me, false);
+        assert!(check_inline(&p, "style-src-attr", None, &h).is_empty());
+        let p = parse_header("style-src 'sha256-AbC-_'", &me, false);
+        assert_eq!(check_inline(&p, "style-src-attr", None, &h).len(), 1);
+        assert!(check_inline(&p, "style-src-elem", None, &h).is_empty());
+        let p = parse_header("style-src 'nonce-q' 'unsafe-inline'", &me, false);
+        assert_eq!(check_inline(&p, "style-src-attr", Some("q"), &none).len(), 1);
+        assert!(check_inline(&p, "style-src-elem", Some("q"), &none).is_empty());
+        let p = parse_header("style-src 'unsafe-inline'", &me, false);
+        assert!(check_inline(&p, "style-src-attr", None, &none).is_empty());
+        // Stylesheet links.
+        let p = parse_header("style-src 'self' 'nonce-n'", &me, false);
+        assert!(check_style_element(&p, &far, Some("n"), false).is_empty());
+        assert_eq!(check_style_element(&p, &far, None, false).len(), 1);
+        assert!(check_style_element(&p, &u("http://example.test:8000/a.css"), None, false).is_empty());
+        assert_eq!(check_style_element(&p, &far, Some("n"), false)[..].len(), 0);
     }
 }

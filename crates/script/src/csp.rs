@@ -202,16 +202,7 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
         return false;
     }
     let nonce = crate::reflect::element_nonce(n);
-    let hash = |alg: &str| {
-        use ring::digest;
-        let alg = match alg {
-            "sha256" => &digest::SHA256,
-            "sha384" => &digest::SHA384,
-            "sha512" => &digest::SHA512,
-            _ => return None,
-        };
-        Some(rabbithole_net::transport::base64_encode(digest::digest(alg, source.as_bytes()).as_ref()))
-    };
+    let hash = |alg: &str| digest_base64(alg, source.as_bytes());
     // 'strict-dynamic' trusts scripts that trusted scripts insert, inline
     // ones included (WebAppSec CSP §8.2): such a policy allows a script
     // element that is not parser-inserted.
@@ -224,6 +215,52 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
         report_inline(realm, v, n);
+    }
+    blocked
+}
+
+/// The base64 digest of `bytes` for "sha256", "sha384" or "sha512".
+pub fn digest_base64(alg: &str, bytes: &[u8]) -> Option<String> {
+    use ring::digest;
+    let alg = match alg {
+        "sha256" => &digest::SHA256,
+        "sha384" => &digest::SHA384,
+        "sha512" => &digest::SHA512,
+        _ => return None,
+    };
+    Some(rabbithole_net::transport::base64_encode(digest::digest(alg, bytes).as_ref()))
+}
+
+/// Check inline style content for `effective` (`style-src-elem` for a
+/// `<style>` element's text, `style-src-attr` for a `style` attribute):
+/// reports violations at `n`; returns whether it must not apply.
+pub(crate) fn blocks_inline_style(realm: &mut Realm, n: NodeRef, effective: &str, source: &str) -> bool {
+    let policies = policies();
+    if policies.is_empty() {
+        return false;
+    }
+    let nonce = if effective == "style-src-elem" { crate::reflect::element_nonce(n) } else { None };
+    let hash = |alg: &str| digest_base64(alg, source.as_bytes());
+    let violations = csp::check_inline(&policies, effective, nonce.as_deref(), &hash);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report_inline(realm, v, n);
+    }
+    blocked
+}
+
+/// Check a `<link rel=stylesheet>` request for `url` (`style-src-elem`):
+/// reports violations at `n`; returns whether it must not be applied.
+pub(crate) fn blocks_style_link(realm: &mut Realm, n: NodeRef, url: &Url) -> bool {
+    let policies = policies();
+    if policies.is_empty() {
+        return false;
+    }
+    let nonce = crate::reflect::element_nonce(n);
+    let violations = csp::check_style_element(&policies, url, nonce.as_deref(), false);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report(realm, v, url, Some(n));
     }
     blocked
 }
