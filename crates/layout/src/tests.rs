@@ -2254,3 +2254,35 @@ fn align_content_on_blocks_counts_floats_and_overflow() {
         assert_eq!(fx.find(&tree, "p")[0].rect.y, y, "{value}");
     }
 }
+
+#[test]
+fn absolute_block_axis_alignment_is_fit_content_and_keeps_overflow_inside() {
+    for (top, bottom, content, y) in [(20, 10, 20, 45.0), (20, 10, 80, 15.0), (20, 10, 95, 5.0), (20, 10, 120, 0.0), (-20, -10, 120, -15.0)] {
+        let fx = Fixture::new(
+            "<section><article><p></p></article></section>",
+            &format!("body{{margin:0}} section{{position:relative;width:100px;height:100px}} article{{position:absolute;left:0;top:{top}px;bottom:{bottom}px;width:10px;align-self:center}} p{{margin:0;height:{content}px}}"),
+        );
+        let tree = fx.layout();
+        let a = fx.find(&tree, "article")[0];
+        assert_eq!((a.rect.y, a.rect.h), (y, content as f32), "{top} {bottom} {content}");
+    }
+    let fx = Fixture::new(
+        "<section><article><p></p></article></section>",
+        "body{margin:0} section{position:relative;width:40px;height:40px} article{position:absolute;inset:0;align-self:end} p{margin:0;height:20px}",
+    );
+    let tree = fx.layout();
+    let a = fx.find(&tree, "article")[0];
+    assert_eq!((a.rect.y, a.rect.h), (20.0, 20.0));
+}
+
+#[test]
+fn absolute_safe_end_overflow_aligns_to_the_start_edge() {
+    for (dir, x) in [("ltr", 10.0), ("rtl", 0.0)] {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{position:relative;width:40px;height:40px;direction:{dir}}} article{{position:absolute;left:5px;right:5px;top:0;width:30px;height:5px;margin:0 10px;justify-self:safe end}}"),
+        );
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "article")[0].rect.x, x, "{dir}");
+    }
+}

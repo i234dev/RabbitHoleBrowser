@@ -166,6 +166,10 @@ pub(crate) struct Layouter<'a> {
     /// The containing block of the absolutely positioned boxes being laid
     /// out is right-to-left (over-constrained insets resolve by it).
     abs_cb_rtl: bool,
+    /// The containing block of the absolutely positioned boxes being laid
+    /// out is a scroll container (its scrollable overflow extends past
+    /// its end edges).
+    abs_cb_scroll: bool,
     /// Line clamping of a block container in progress (`line-clamp`
     /// counts the lines of its block descendants in the same formatting
     /// context).
@@ -261,6 +265,40 @@ pub(crate) fn abs_align_fraction(align: ItemAlign, mods: rabbithole_style::Align
         (_, ItemAlign::Baseline) if mods.last => 1.0 - start(inline && rtl),
         _ => return None,
     })
+}
+
+/// [`abs_align_fraction`], with the first `baseline` aligning as start.
+fn abs_align_fraction_bl(align: ItemAlign, mods: rabbithole_style::AlignMods, rtl: bool, own_rtl: bool, inline: bool) -> Option<f32> {
+    abs_align_fraction(align, mods, rtl, own_rtl, inline).or((align == ItemAlign::Baseline).then_some(0.0))
+}
+
+/// The margin-box start of a box of margin-box size `outer` aligned with
+/// fraction `f` in the inset-modified containing block `imcb` (start,
+/// size), with overflow alignment (CSS Align §4.4): `unsafe` keeps the
+/// position; otherwise an overflowing box stays within the union of the
+/// containing block and the IMCB (`safe`: at its start edge). A scroll
+/// container's scrollable overflow extends that union past its end edge.
+#[allow(clippy::too_many_arguments)]
+fn overflow_aligned_start(imcb: (f32, f32), cb: (f32, f32), outer: f32, f: f32, safe: bool, unsafe_: bool, start_is_end: bool, scroll: bool) -> f32 {
+    let (start, size) = imcb;
+    let unsafe_pos = start + (size - outer) * f;
+    if unsafe_ || outer <= size {
+        return unsafe_pos;
+    }
+    let (mut rs, mut re) = (cb.0.min(start), cb.1.max(start + size));
+    if scroll {
+        if start_is_end {
+            rs = f32::NEG_INFINITY;
+        } else {
+            re = f32::INFINITY;
+        }
+    }
+    let at_start = if start_is_end { re - outer } else { rs };
+    if safe || outer > re - rs {
+        at_start
+    } else {
+        unsafe_pos.clamp(rs, (re - outer).max(rs))
+    }
 }
 
 /// A block formatting context root next to floats: its (x, y, content
@@ -465,6 +503,7 @@ impl<'a> Layouter<'a> {
             center_blocks: false,
             cb_rtl: false,
             abs_cb_rtl: false,
+            abs_cb_scroll: false,
             clamp: None,
             grid_work: Default::default(),
             grid_publication: Default::default(),
@@ -2198,9 +2237,11 @@ impl<'a> Layouter<'a> {
     pub(crate) fn layout_abs_descendants_of(&mut self, b: &mut LayoutBox, cb: Rect) {
         let saved = std::mem::replace(&mut self.fixed_cb, b.style.establishes_fixed_containing_block());
         let saved_rtl = std::mem::replace(&mut self.abs_cb_rtl, b.style.direction == rabbithole_style::Direction::Rtl);
+        let saved_scroll = std::mem::replace(&mut self.abs_cb_scroll, crate::flex::is_scroll_container(&b.style));
         self.layout_abs_descendants(b, cb);
         self.fixed_cb = saved;
         self.abs_cb_rtl = saved_rtl;
+        self.abs_cb_scroll = saved_scroll;
     }
 
     pub(crate) fn layout_abs_descendants(&mut self, b: &mut LayoutBox, cb: Rect) -> bool {
@@ -2343,7 +2384,9 @@ impl<'a> Layouter<'a> {
         // A top-layer box is positioned as a sibling of the document root.
         let top_layer = c.is_top_layer_root();
         let saved_rtl = self.abs_cb_rtl;
+        let saved_scroll = self.abs_cb_scroll;
         let (cb, static_rect) = if top_layer {
+            self.abs_cb_scroll = false;
             c.static_pos = (0.0, 0.0);
             c.static_align = None;
             self.abs_cb_rtl = self.ctx.doc.html_element().and_then(|n| self.ctx.styles.get(n))
@@ -2364,6 +2407,7 @@ impl<'a> Layouter<'a> {
         self.layout_absolute_in(c, cb, static_right && !top_layer, static_rect, fixed_cb && !top_layer);
         self.fixed_cb = fixed_cb;
         self.abs_cb_rtl = saved_rtl;
+        self.abs_cb_scroll = saved_scroll;
         if fixed_cb && !top_layer && c.style.position == Position::Fixed {
             // Positioned against a transformed ancestor, not the viewport.
             c.fixed = false;
@@ -2401,9 +2445,9 @@ impl<'a> Layouter<'a> {
             (Some(l), Some(r), true) if table || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // An auto width between two insets is fit-content when
             // `justify-self` aligns the box (CSS Align §6.1, Position §4).
-            (Some(l), Some(r), true) if static_rect.as_ref().is_some_and(|sr| sr.horizontal)
+            (Some(l), Some(r), true) if static_rect.is_some()
                 && !matches!(style.justify_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
-                && abs_align_fraction(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some()
+                && abs_align_fraction_bl(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some()
                 => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             (Some(l), Some(r), true) => (WidthMode::Fixed((cb.w - l - r - ml - mr - pb_h).max(0.0)), cb.w),
             _ => {
@@ -2467,6 +2511,15 @@ impl<'a> Layouter<'a> {
                 mode = WidthMode::Fixed(self.clamp_width(&style, width, cb.w, pb_h));
             }
         }
+        // A block-axis `align-self` that aligns the box makes an auto height
+        // between two insets fit-content (CSS Align §6.2).
+        let fit_h = static_rect.is_some()
+            && anchored.is_none()
+            && style.height.is_auto()
+            && !style.margin.top.is_auto()
+            && !style.margin.bottom.is_auto()
+            && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
+            && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
         let inner_cb = Cb {
             x: cb.x,
             width: avail,
@@ -2478,7 +2531,7 @@ impl<'a> Layouter<'a> {
             self.forced_content_height = Some(height);
         } else if let (Some(t), Some(bt), true) = (t, btm, style.height.is_auto()) {
             if c.kind != BoxKind::Image && ratio.is_none() {
-                if anchored.is_none() || style.align_self == ItemAlign::Stretch {
+                if (anchored.is_none() && !fit_h) || style.align_self == ItemAlign::Stretch {
                     self.forced_content_height = Some((cb.h - t - bt - mt - mb - pb_v).max(0.0));
                 }
             }
@@ -2577,15 +2630,9 @@ impl<'a> Layouter<'a> {
                     }
                 }
                 (Some(l), Some(r)) if sized_w && !style.margin.left.is_auto() && !style.margin.right.is_auto() => {
-                    if let Some(f) = abs_align_fraction(js, jm, sr.rtl, own_rtl, true) {
-                        let free = cb.w - l - r - outer_w;
-                        // Default overflow alignment: a box larger than the
-                        // inset-modified containing block starts at its
-                        // start edge unless `unsafe` is given (CSS Align §4.4).
-                        let f = if free < 0.0 && !jm.safe && style.justify_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE == 0 {
-                            if sr.rtl { 1.0 } else { 0.0 }
-                        } else { f };
-                        x = cb.x + l + free * f + ml;
+                    if let Some(f) = abs_align_fraction_bl(js, jm, sr.rtl, own_rtl, true) {
+                        let unsafe_ = style.justify_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE != 0;
+                        x = overflow_aligned_start((cb.x + l, cb.w - l - r), (cb.x, cb.right()), outer_w, f, jm.safe, unsafe_, sr.rtl, self.abs_cb_scroll) + ml;
                     }
                 }
                 _ => {}
@@ -2597,9 +2644,10 @@ impl<'a> Layouter<'a> {
                         y = c.static_pos.1 - outer_h * f + mt;
                     }
                 }
-                (Some(t), Some(bt)) if sized_h && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
-                    if let Some(f) = abs_align_fraction(al, am, false, false, false) {
-                        y = cb.y + t + (cb.h - t - bt - outer_h) * f + mt;
+                (Some(t), Some(bt)) if (sized_h || fit_h) && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
+                    if let Some(f) = abs_align_fraction_bl(al, am, false, false, false) {
+                        let unsafe_ = style.align_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE != 0;
+                        y = overflow_aligned_start((cb.y + t, cb.h - t - bt), (cb.y, cb.bottom()), outer_h, f, am.safe, unsafe_, false, self.abs_cb_scroll) + mt;
                     }
                 }
                 _ => {}
