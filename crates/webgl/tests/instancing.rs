@@ -206,3 +206,16 @@ fn combined_instancing_uses_fbo_once_preserves_default_and_restores_error_state(
     c.draw_arrays_instanced(TRIANGLES, 0, 3, 2).unwrap();
     assert_eq!(pixel(&c, 4), [255, 0, 0, 255]);
 }
+#[test]
+fn thousands_of_small_instances_draw_in_one_call() {
+    // One tiny triangle per pixel of a 64×64 grid, like a terminal's glyph cells.
+    let mut c = setup(64, 64);
+    attr(&mut c, 0, 2, &[0., 0., 0.0625, 0., 0., 0.0625], 0);
+    let offsets: Vec<f32> = (0..4096)
+        .flat_map(|i| [-1. + (i % 64) as f32 / 32., -1. + (i / 64) as f32 / 32.])
+        .collect();
+    attr(&mut c, 1, 2, &offsets, 1);
+    attr(&mut c, 2, 4, &[1., 0., 0., 1.], u32::MAX);
+    assert_eq!(c.draw_arrays_instanced(TRIANGLES, 0, 3, 4096), Ok(()));
+    assert!(c.framebuffer_rgba().chunks(4).all(|p| p == [255, 0, 0, 255]));
+}
