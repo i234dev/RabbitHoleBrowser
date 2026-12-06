@@ -2321,6 +2321,14 @@ impl Engine {
         self.frame_key_event_with_paste(page, key, code, pressed, m, None)
     }
 
+    /// Whether keyboard input goes into a child frame (the same routing
+    /// as [`Engine::frame_key_event_with_paste`]): the embedder must then
+    /// forward keys instead of using them for its own shortcuts.
+    pub fn keyboard_goes_to_frame(&self, page: &Page) -> bool {
+        let shared = self.frames.borrow().shared_focused_child(page.frame_id).is_some();
+        shared || self.active_focus_node(page).filter(|&node| page.doc.is_connected(node)).and_then(|node| Self::child_index(page, node)).is_some()
+    }
+
     pub fn frame_key_event_with_paste(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers, paste: Option<&str>) -> Option<ScriptOutcome> {
         let shared_owner = {
             let registry = self.frames.borrow();

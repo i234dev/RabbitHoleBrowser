@@ -437,6 +437,8 @@ impl Worker {
         let images_loading = page.images_in_flight() > 0;
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
         let (wheel_listeners, wheel_blocking) = self.engine.wheel_listeners(page);
+        // Focus inside a frame: keys belong to the page, not to UI scrolling.
+        let frame_focus = self.engine.keyboard_goes_to_frame(page);
         let key = (page.pointer.scroll_target, page.incr.generation());
         if self.inner_scroll_key != Some(key) {
             self.inner_scroll_key = Some(key);
@@ -446,7 +448,7 @@ impl Worker {
             self.send(FromContent::Console(lines));
         }
         let inner_scroll_target = self.inner_scroll_target;
-        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some(), has_selection: self.has_selection(), wheel_listeners, wheel_blocking, inner_scroll_target };
+        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, inner_scroll_target };
         if state != self.sent_state {
             self.sent_state = state;
             self.send(FromContent::State(state));
