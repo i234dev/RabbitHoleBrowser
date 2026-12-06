@@ -1189,6 +1189,18 @@ impl<'a> Layouter<'a> {
                 h = if border_box { (v - pb_v).max(0.0) } else { v.max(0.0) };
             }
         }
+        // Intrinsic keywords of min/max-height are the automatic height
+        // (CSS Sizing 3 §5.1).
+        let kw = |l: Length| matches!(l, Length::MinContent | Length::MaxContent | Length::FitContent);
+        if forced_h.is_none() && b.kind != BoxKind::Image && (kw(style.min_height) || kw(style.max_height)) {
+            let auto = float_extent.map_or(content_h, |fe| content_h.max(fe));
+            if kw(style.max_height) {
+                h = h.min(auto);
+            }
+            if kw(style.min_height) {
+                h = h.max(auto);
+            }
+        }
         h = self.clamp_height(&style, h, cb.height, pb_v);
         b.rect.h = h + pb_v;
         b.content_rect.h = h;
@@ -2039,7 +2051,11 @@ impl<'a> Layouter<'a> {
     /// [`Self::replaced_size`]; `width_limits: false` ignores min/max-width
     /// (a flex item's content size).
     pub(crate) fn replaced_size_with(&self, b: &LayoutBox, cbw: Option<f32>, cb_h: Option<f32>, pb_h: f32, width_limits: bool) -> (f32, f32) {
-        let style = &b.style;
+        self.replaced_size_styled(b, &b.style, cbw, cb_h, pb_h, width_limits)
+    }
+
+    /// [`Self::replaced_size_with`] with an explicit style.
+    fn replaced_size_styled(&self, b: &LayoutBox, style: &ComputedStyle, cbw: Option<f32>, cb_h: Option<f32>, pb_h: f32, width_limits: bool) -> (f32, f32) {
         // Natural size: the decoded image (in CSS px), else the `width` /
         // `height` attributes (which also give the aspect ratio before the
         // image arrives, so loading causes no layout shift).
@@ -2062,7 +2078,8 @@ impl<'a> Layouter<'a> {
         // couple the axes; height:40px must not stretch the label's width.
         // Frames have no natural aspect ratio (their default 300×150 size
         // is only a fallback size).
-        let frame = b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")));
+        // (A `<video>` without media has the same 300x150 fallback size.)
+        let frame = b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
         let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((b.attr_size.0.unwrap_or(0.0), b.attr_size.1.unwrap_or(0.0))) };
         let natural_ratio = if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
         let css_ratio = style.aspect_ratio.filter(|r| *r > 0.0 && r.is_finite());
@@ -2119,6 +2136,7 @@ impl<'a> Layouter<'a> {
             || b.image.as_ref().and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none())
                 && b.node.and_then(|n| self.ctx.doc.tag(n)).is_some_and(|t| matches!(t, "object" | "embed"))
             || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some());
+        let style_sw = sw;
         let sw = match (sw, sh) {
             (None, None) if fill_width => Some(cbw.map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
             _ => sw,
@@ -2145,58 +2163,98 @@ impl<'a> Layouter<'a> {
             (Some(h), Some(r)) => h * r,
             _ => iw,
         };
-        let h_auto = sh.is_none();
-        if let Some(max) = if !width_limits { None } else { match style.max_width {
+        let max_w = if !width_limits { None } else { match style.max_width {
             Length::Px(v) => Some(adj_w(v)),
             Length::Percent(p) => cbw.map(|c| adj_w(c * p / 100.0)),
             l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cbw.map(stretch_w),
             l @ (Length::Calc(..) | Length::Math(_)) => cbw.map(|c| adj_w(l.resolve_or_zero(c))),
             Length::MinContent | Length::MaxContent | Length::FitContent => Some(content_w),
             Length::Auto => None,
-        } } {
-            if w > max {
-                if w > 0.0 && (h_auto || sw.is_none()) {
-                    h *= max / w;
-                }
-                w = max;
-            }
-        }
+        } };
         let min_w = if !width_limits { None } else { match style.min_width {
             Length::MinContent | Length::MaxContent | Length::FitContent => Some(content_w),
             Length::Px(v) => Some(adj_w(v)),
             l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cbw.map(stretch_w),
             l => l.resolve(cbw_v).filter(|_| cbw.is_some()).map(adj_w),
         } };
-        if let Some(min) = min_w {
-            if w < min {
-                if w > 0.0 && (h_auto || sw.is_none()) {
-                    h *= min / w;
-                }
-                w = min;
+        // Intrinsic keywords of min/max-height: the automatic height
+        // (without height and height limits, CSS Sizing §5.1).
+        let intrinsic_kw = |l: Length| matches!(l, Length::MinContent | Length::MaxContent | Length::FitContent);
+        let auto_h = if intrinsic_kw(style.min_height) || intrinsic_kw(style.max_height) {
+            let mut st = style.clone();
+            st.height = Length::Auto;
+            st.min_height = Length::Auto;
+            st.max_height = Length::Auto;
+            Some(self.replaced_size_styled(b, &st, cbw, cb_h, pb_h, width_limits).1)
+        } else {
+            None
+        };
+        let max_h = match style.max_height {
+            l if intrinsic_kw(l) => auto_h,
+            l if rabbithole_style::is_stretch(l) => cb_h.map(stretch_h),
+            l => l.resolve_definite(cb_h).map(adj_h),
+        };
+        let min_h = match style.min_height {
+            l if intrinsic_kw(l) => auto_h,
+            l if rabbithole_style::is_stretch(l) => cb_h.map(stretch_h),
+            Length::Math(_) => None,
+            l => l.resolve_definite(cb_h).map(adj_h).filter(|m| *m > 0.0),
+        };
+        let clamp_w = |v: f32| min_w.map_or(max_w.map_or(v, |m| v.min(m)), |m| max_w.map_or(v, |x| v.min(x)).max(m));
+        let clamp_h = |v: f32| min_h.map_or(max_h.map_or(v, |m| v.min(m)), |m| max_h.map_or(v, |x| v.min(x)).max(m));
+        // (A width from the fill fallback is not an author-specified one.)
+        match (style_sw.or(sw.filter(|_| sh.is_some())), sh) {
+            (Some(_), Some(_)) => {
+                w = clamp_w(w);
+                h = clamp_h(h);
             }
-        }
-        let max_h = if rabbithole_style::is_stretch(style.max_height) { cb_h.map(stretch_h) } else { style.max_height.resolve_definite(cb_h).map(adj_h) };
-        if let Some(max_h) = max_h {
-            if h > max_h {
-                if h > 0.0 {
-                    w *= max_h / h;
-                }
-                h = max_h;
+            // One specified axis: clamped by its own limits, then the
+            // other follows the ratio and is clamped by its own.
+            (Some(_), None) => {
+                w = clamp_w(w);
+                h = clamp_h(ratio.map(|r| w / r).unwrap_or(ih));
             }
-        }
-        // A minimum height scales an automatic width with a natural ratio,
-        // within max-width.
-        let real_ratio = ratio.is_some() && b.image.as_ref().is_some_and(|i| !i.broken);
-        if let (Some(min_h), true) = (style.min_height.resolve_definite(cb_h).filter(|_| !matches!(style.min_height, Length::Math(_))).map(adj_h).filter(|m| *m > 0.0), real_ratio) {
-            if h < min_h {
-                if h > 0.0 && sw.is_none() {
-                    w *= min_h / h;
-                    let max_w = if width_limits { style.max_width.resolve_definite(cbw).map(adj_w) } else { None };
-                    if let Some(mw) = max_w {
-                        w = w.min(mw);
+            (None, Some(_)) => {
+                h = clamp_h(h);
+                w = clamp_w(ratio.map(|r| h * r).unwrap_or(iw));
+            }
+            (None, None) => {
+                // CSS 2.1 §10.4 (a size of 0 takes the other axis from the ratio).
+                if let Some(max) = max_w {
+                    if w > max {
+                        if w > 0.0 && ratio.is_some() {
+                            h *= max / w;
+                        }
+                        w = max;
                     }
                 }
-                h = min_h;
+                if let Some(min) = min_w {
+                    if w < min {
+                        if let Some(r) = ratio {
+                            h = if w > 0.0 { h * min / w } else { min / r };
+                        }
+                        w = min;
+                    }
+                }
+                if let Some(max) = max_h {
+                    if h > max {
+                        if h > 0.0 && ratio.is_some() {
+                            w *= max / h;
+                        }
+                        h = max;
+                    }
+                }
+                if let Some(min) = min_h {
+                    if h < min {
+                        if let Some(r) = ratio {
+                            w = if h > 0.0 { w * min / h } else { min * r };
+                            if let Some(mw) = max_w {
+                                w = w.min(mw);
+                            }
+                        }
+                        h = min;
+                    }
+                }
             }
         }
         // A CSS `aspect-ratio` of a border box (`box-sizing: border-box`,

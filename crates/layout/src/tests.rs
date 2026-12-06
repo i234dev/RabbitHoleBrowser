@@ -2302,3 +2302,52 @@ fn absolute_self_start_follows_the_boxs_own_writing_mode() {
     assert_eq!(place("", "writing-mode:vertical-lr;direction:rtl", "justify-self:self-start").0, 0.0);
     assert_eq!(place("", "writing-mode:vertical-lr;direction:rtl", "justify-self:self-end").0, 20.0);
 }
+
+#[test]
+fn replaced_min_and_max_keywords_use_the_automatic_size() {
+    // (canvas 100x100, border 3 + padding 2: border-box = content + 10)
+    for (css, expect) in [
+        ("width:0;min-width:50px;height:min-content", (50.0, 50.0)),
+        ("width:0;min-width:min-content;height:max-content", (100.0, 100.0)),
+        ("height:0;min-height:fit-content;min-width:150px", (150.0, 150.0)),
+        ("height:500px;max-height:min-content;max-width:150px", (100.0, 100.0)),
+        ("height:500px;max-width:50px", (50.0, 500.0)),
+    ] {
+        let fx = Fixture::new("<section><canvas width=100 height=100></canvas></section>", &format!("body{{margin:0}} section{{width:200px}} canvas{{display:block;border:3px solid;padding:2px;box-sizing:content-box;{css}}}"));
+        let tree = fx.layout();
+        let c = fx.find(&tree, "canvas")[0];
+        assert_eq!((c.content_rect.w, c.content_rect.h), expect, "{css}");
+    }
+}
+
+#[test]
+fn flex_item_min_height_keyword_is_the_content_height() {
+    for css in ["height:0;min-height:min-content", "height:500px;max-height:fit-content"] {
+        let fx = Fixture::new("<section><article><p></p></article></section>", &format!("body{{margin:0}} section{{display:flex;width:100px}} article{{border:3px solid;padding:2px;{css}}} p{{margin:0;height:20px}}"));
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "article")[0].rect.h, 30.0, "{css}");
+    }
+}
+
+#[test]
+fn flex_stretch_sizes_fill_the_margin_box() {
+    for (width, expect) in [(100, 90.0), (0, 10.0)] {
+        let fx = Fixture::new("<section><article></article></section>", &format!("body{{margin:0}} section{{display:flex;width:{width}px}} article{{margin:5px;border:3px solid;padding:2px;width:stretch;flex:none}}"));
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "article")[0].rect.w, expect, "{width}");
+    }
+    for prop in ["height:stretch", "min-height:stretch", "height:0;max-height:stretch;min-height:stretch"] {
+        let fx = Fixture::new("<section><article><p></p></article></section>", &format!("body{{margin:0}} section{{display:flex;width:100px;height:100px}} article{{margin:5px;border:3px solid;padding:2px;{prop}}} p{{margin:0;height:20px}}"));
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "article")[0].rect.h, 90.0, "{prop}");
+    }
+}
+
+#[test]
+fn video_fallback_size_has_no_aspect_ratio() {
+    for css in ["height:100px", "max-height:50px", "min-height:200px"] {
+        let fx = Fixture::new("<video></video>", &format!("body{{margin:0}} video{{display:block;{css}}}"));
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "video")[0].rect.w, 300.0, "{css}");
+    }
+}

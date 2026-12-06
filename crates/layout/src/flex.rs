@@ -761,7 +761,15 @@ impl<'a> Layouter<'a> {
             Axis::Row => (child_style.width, child_style.min_width, child_style.max_width, child_style.height),
             Axis::Column => (child_style.height, child_style.min_height, child_style.max_height, child_style.width),
         };
-        let specified = resolve_size(size_prop, avail_main, bb, pb_main);
+        // `stretch` in the main axis: the margin box fills the space.
+        let resolve_main = |l: Length| {
+            if rabbithole_style::is_stretch(l) {
+                avail_main.map(|a| (a - edges.margin_sum(axis) - pb_main).max(0.0))
+            } else {
+                resolve_size(l, avail_main, bb, pb_main)
+            }
+        };
+        let specified = resolve_main(size_prop);
 
         let (align, flags) = match child_style.align_self {
             ItemAlign::Auto => (container.align_items, container.align_items_flags),
@@ -839,7 +847,7 @@ impl<'a> Layouter<'a> {
         } else {
             child_style.flex_basis
         };
-        let basis = resolve_size(used_basis, avail_main, bb, pb_main);
+        let basis = resolve_main(used_basis);
         // Content size along the main axis (also the automatic minimum).
         let (mut content_min, mut content_max) = self.flex_content_sizes(b, idx, axis, cbw, cbh, stretched_cross, stretch_like);
         if let Some(t) = transferred {
@@ -859,7 +867,7 @@ impl<'a> Layouter<'a> {
             Length::FitContent => Some(avail_main.map(|a| content_max.min((a - pb_main - edges.margin_sum(axis)).max(0.0)).max(content_min)).unwrap_or(content_max)),
             _ => None,
         };
-        let max = resolve_size(max_prop, avail_main, bb, pb_main).or_else(|| keyword(max_prop)).unwrap_or(f32::INFINITY);
+        let max = resolve_main(max_prop).or_else(|| keyword(max_prop)).unwrap_or(f32::INFINITY);
         let base = match used_basis {
             // `calc-size()`: its expression of the basis' size.
             l if rabbithole_style::is_calc_size(l) => {
@@ -887,7 +895,7 @@ impl<'a> Layouter<'a> {
         }
         .max(0.0);
 
-        let min = match resolve_size(min_prop, avail_main, bb, pb_main) {
+        let min = match resolve_main(min_prop) {
             Some(m) => m,
             // Items of a legacy `-webkit-box` have no automatic minimum
             // size (Compat §5), except fieldsets (as in browsers).
