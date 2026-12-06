@@ -160,6 +160,8 @@ enum Prop {
     FontSizeAdjust,
     FontVariationSettings,
     RowGap,
+    ContainIntrinsicWidth,
+    ContainIntrinsicHeight,
     FlexBasis,
     BackgroundPosition,
     AccentColor,
@@ -560,6 +562,8 @@ const ALL: &[Prop] = &[
     Prop::FontSizeAdjust,
     Prop::FontVariationSettings,
     Prop::RowGap,
+    Prop::ContainIntrinsicWidth,
+    Prop::ContainIntrinsicHeight,
     Prop::FlexBasis,
     Prop::BackgroundPosition,
     Prop::AccentColor,
@@ -697,6 +701,8 @@ impl Prop {
             Prop::FontSizeAdjust => "font-size-adjust",
             Prop::FontVariationSettings => "font-variation-settings",
             Prop::RowGap => "row-gap",
+            Prop::ContainIntrinsicWidth => "contain-intrinsic-width",
+            Prop::ContainIntrinsicHeight => "contain-intrinsic-height",
             Prop::FlexBasis => "flex-basis",
             Prop::BackgroundPosition => "background-position",
             Prop::AccentColor => "accent-color",
@@ -772,6 +778,9 @@ impl Prop {
             "gap" | "grid-gap" => matches!(self, ColumnGap | RowGap),
             "grid-column-gap" => self == ColumnGap,
             "grid-row-gap" => self == RowGap,
+            "contain-intrinsic-size" => matches!(self, ContainIntrinsicWidth | ContainIntrinsicHeight),
+            "contain-intrinsic-inline-size" => self == ContainIntrinsicWidth,
+            "contain-intrinsic-block-size" => self == ContainIntrinsicHeight,
             "page-break-before" => self == BreakBefore,
             "page-break-after" => self == BreakAfter,
             "page-break-inside" => self == BreakInside,
@@ -825,6 +834,8 @@ enum Val {
     Areas(Vec<Vec<String>>),
     /// `fit-tolerance`: `normal` (None) or a length-percentage.
     Tolerance(Option<Length>),
+    /// `contain-intrinsic-width` / `-height`: a length or `none`, and `auto`.
+    Cis(Option<f32>, bool),
     Distribution(ContentDistribution, AlignFlags),
     ItemAlignment(ItemAlign, AlignFlags),
     F(f32),
@@ -1238,6 +1249,8 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FontSizeAdjust => Val::Adjust(s.font_size_adjust),
         FontVariationSettings => Val::Axes(axes_of(&s.font_variation_settings)),
         RowGap => Val::Tolerance((!s.row_gap_normal).then_some(s.row_gap)),
+        ContainIntrinsicWidth => Val::Cis(s.contain_intrinsic_width, s.contain_intrinsic_width_auto),
+        ContainIntrinsicHeight => Val::Cis(s.contain_intrinsic_height, s.contain_intrinsic_height_auto),
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
@@ -1359,6 +1372,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 other => other,
             };
         }
+        (ContainIntrinsicWidth, Val::Cis(l, auto)) => (s.contain_intrinsic_width, s.contain_intrinsic_width_auto) = (*l, *auto),
+        (ContainIntrinsicHeight, Val::Cis(l, auto)) => (s.contain_intrinsic_height, s.contain_intrinsic_height_auto) = (*l, *auto),
         (AccentColor, Val::OptColor(c)) => s.accent_color = *c,
         (CaretColor, Val::OptColor(c)) => {
             if c.is_some() || s.rare.is_some() {
@@ -2749,6 +2764,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         }
         (Val::Ray(x, bx), Val::Ray(y, by)) => lerp_ray(x, y, t).filter(|_| bx == by).map(|r| Val::Ray(r, *bx)).unwrap_or_else(discrete),
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(t).tracks(x, y).map(Val::Tracks).unwrap_or_else(discrete),
+        // Lengths with the same `auto` flag interpolate (never below 0).
+        (Val::Cis(Some(x), a), Val::Cis(Some(y), b)) if a == b => Val::Cis(Some(lerp(*x, *y, t).max(0.0)), *a),
         // Finite tolerances interpolate as non-negative lengths.
         (Val::Tolerance(Some(x)), Val::Tolerance(Some(y))) if !matches!(x, Length::Px(v) if v.is_infinite()) && !matches!(y, Length::Px(v) if v.is_infinite()) => {
             match lerp_lp(x, y, t) {
@@ -4104,6 +4121,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
             (Some(h), Some(v)) => Val::Radius((h, v)),
             _ => v.clone(),
         },
+        (Val::Cis(Some(a), f), Val::Cis(Some(b), g)) if f == g => Val::Cis(Some(a + b), *f),
         (Val::Tolerance(Some(a)), Val::Tolerance(Some(b))) => add_lp(*a, *b).map(|l| Val::Tolerance(Some(l))).unwrap_or_else(|| v.clone()),
         (Val::OptPx(Some(a)), Val::OptPx(Some(b))) => Val::OptPx(Some(a + b)),
         (Val::L(a), Val::L(b)) => add_lp(*a, *b).or_else(|| combine_calc_size(a, b, None)).map(Val::L).unwrap_or_else(|| v.clone()),
@@ -4277,6 +4295,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
             lerp_pair(&(*x,*y),&(*u,*v),0.5).is_some(),
         (Val::MotionRotation(a), Val::MotionRotation(b)) => a.follows_path == b.follows_path,
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(0.5).tracks(x, y).is_some(),
+        (Val::Cis(Some(_), a), Val::Cis(Some(_), b)) => a == b,
         (Val::Tolerance(Some(x)), Val::Tolerance(Some(y))) => lerp_lp(x, y, 0.5).is_some() && !matches!(x, Length::Px(v) if v.is_infinite()) && !matches!(y, Length::Px(v) if v.is_infinite()),
         (Val::L(x), Val::L(y)) => lerp_lp(x, y, 0.5).is_some(),
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
@@ -4377,6 +4396,18 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contain_intrinsic_size_interpolates_only_with_matching_auto() {
+        let v = interpolate(&Val::Cis(Some(50.0), false), &Val::Cis(Some(20.0), false), 0.3);
+        assert!(matches!(v, Val::Cis(Some(x), false) if (x - 41.0).abs() < 1e-4), "{v:?}");
+        let v = interpolate(&Val::Cis(Some(0.0), true), &Val::Cis(Some(10.0), true), 0.5);
+        assert!(matches!(v, Val::Cis(Some(x), true) if (x - 5.0).abs() < 1e-4), "{v:?}");
+        let v = interpolate(&Val::Cis(Some(5.0), false), &Val::Cis(Some(0.0), false), 2.0);
+        assert!(matches!(v, Val::Cis(Some(x), false) if x == 0.0), "{v:?}");
+        assert!(!interpolable(&Val::Cis(None, false), &Val::Cis(Some(20.0), false)));
+        assert!(!interpolable(&Val::Cis(Some(1.0), true), &Val::Cis(Some(2.0), false)));
+    }
 
     #[test]
     fn easing_curves() {

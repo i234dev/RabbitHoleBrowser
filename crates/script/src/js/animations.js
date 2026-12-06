@@ -219,7 +219,7 @@
     'font-width hanging-punctuation ime-mode initial-letter mask-position-x mask-position-y math-depth math-shift math-style path-length ' +
     'position-anchor position-try-fallbacks position-try-order position-visibility ruby-align ruby-position stroke-color text-autospace ' +
     'text-box text-box-edge text-box-trim text-decoration-skip text-group-align text-spacing-trim view-transition-class view-transition-name ' +
-    'white-space-collapse position-area position-try inset-area overlay content-visibility scroll-timeline view-timeline timeline-scope ' +
+    'white-space-collapse position-area position-try inset-area overlay content-visibility contain-intrinsic-size contain-intrinsic-width contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-block-size scroll-timeline view-timeline timeline-scope ' +
     'fit-tolerance flow-tolerance grid-lanes grid-lanes-direction grid-lanes-pack hyphenate-character text-wrap-style ' +
     'font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-synthesis-position'
   ).split(' '));

@@ -1564,3 +1564,16 @@ fn offset_path_ray() {
     assert!(one("offset-path: ray(closest-side)").motion().ray.is_none(), "an angle is required");
     assert!(one("offset-path: ray(0deg); offset-path: none").motion().ray.is_none());
 }
+
+#[test]
+fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
+    let s = one("contain-intrinsic-size: auto 10px");
+    assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(10.0), Some(10.0)));
+    assert!(s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
+    let s = one("contain-intrinsic-size: 5px auto none");
+    assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(5.0), None));
+    assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
+    let s = one("contain-intrinsic-block-size: auto 7px; contain-intrinsic-inline-size: 3px");
+    assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
+    assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
+}

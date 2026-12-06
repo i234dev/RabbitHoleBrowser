@@ -2602,6 +2602,9 @@ pub struct ComputedStyle {
     /// size a size-contained box is laid out as.
     pub contain_intrinsic_width: Option<f32>,
     pub contain_intrinsic_height: Option<f32>,
+    /// The `auto` keyword of `contain-intrinsic-width` / `-height`.
+    pub contain_intrinsic_width_auto: bool,
+    pub contain_intrinsic_height_auto: bool,
     /// `line_clamp` came from `-webkit-line-clamp` (applies only to
     /// `display: -webkit-box` with `-webkit-box-orient: vertical`).
     pub line_clamp_prefixed: bool,
@@ -2925,6 +2928,8 @@ impl ComputedStyle {
             container_names: None,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
+            contain_intrinsic_width_auto: false,
+            contain_intrinsic_height_auto: false,
             line_clamp_prefixed: false,
             line_clamp_auto: false,
             block_ellipsis: Some(default_block_ellipsis()),

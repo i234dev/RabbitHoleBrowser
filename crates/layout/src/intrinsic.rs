@@ -53,6 +53,21 @@ pub(crate) fn extras_px(style: &rabbithole_style::ComputedStyle) -> f32 {
 }
 
 impl<'a> Layouter<'a> {
+    /// `contain-intrinsic-width` (or `-height`) of `b` in its layout
+    /// space: the last remembered size when the axis has `auto`, the box
+    /// skips its contents and a size is recorded (CSS Sizing 4 §6.3), else
+    /// the specified length.
+    pub(crate) fn contain_intrinsic(&self, b: &LayoutBox, style: &rabbithole_style::ComputedStyle, width: bool) -> Option<f32> {
+        let (v, auto) = if width { (style.contain_intrinsic_width, style.contain_intrinsic_width_auto) } else { (style.contain_intrinsic_height, style.contain_intrinsic_height_auto) };
+        if !auto || !style.content_visibility_hidden || self.ctx.doc.remembered_sizes.is_empty() {
+            return v;
+        }
+        let Some(&(rw, rh)) = b.node.and_then(|n| self.ctx.doc.remembered_sizes.get(&n)) else { return v };
+        // (The map is physical; a transposed space has them swapped.)
+        let physical_width = width != style.layout_transposed;
+        (if physical_width { rw } else { rh }).or(v)
+    }
+
     /// [`Self::intrinsic`] of a box whose containing block has the content
     /// height `cb_h` (for percentage heights of replaced descendants).
     pub(crate) fn intrinsic_in(&mut self, b: &mut LayoutBox, cb_h: Option<f32>) -> (f32, f32) {
@@ -143,12 +158,13 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
-        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && !style.writing_mode.is_vertical()))
+        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && (!style.writing_mode.is_vertical() || style.layout_transposed)))
             && size_containment_applies(&style)
             && b.kind != BoxKind::Image
         {
-            let w = style.contain_intrinsic_width.unwrap_or(0.0);
-            if style.multicol && style.contain_intrinsic_width.is_none() {
+            let cis_w = self.contain_intrinsic(b, &style, true);
+            let w = cis_w.unwrap_or(0.0);
+            if style.multicol && cis_w.is_none() {
                 // Columns of nothing: their widths and gaps still count.
                 crate::multicol::intrinsic(&style, (0.0, 0.0))
             } else {

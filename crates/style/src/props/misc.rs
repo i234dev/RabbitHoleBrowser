@@ -281,18 +281,19 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-inline-size" | "contain-intrinsic-block-size" => {
             // [ auto? [ none | <length> ] ]{1,2}
-            let mut vals: Vec<Option<f32>> = Vec::new();
+            let mut vals: Vec<(Option<f32>, bool)> = Vec::new();
             let mut i = 0;
             while i < comps.len() {
-                if values::is_ident(comps[i], "auto") {
+                let auto = values::is_ident(comps[i], "auto");
+                if auto {
                     i += 1;
                 }
                 let Some(c) = comps.get(i) else { return true };
                 if values::is_ident(c, "none") {
-                    vals.push(None);
+                    vals.push((None, auto));
                 } else {
                     match super::px(c, ctx) {
-                        Some(v) if v >= 0.0 => vals.push(Some(v)),
+                        Some(v) if v >= 0.0 => vals.push((Some(v), auto)),
                         _ => return true,
                     }
                 }
@@ -300,15 +301,15 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
             match (name, vals.as_slice()) {
                 ("contain-intrinsic-size", [v]) => {
-                    style.contain_intrinsic_width = *v;
-                    style.contain_intrinsic_height = *v;
+                    (style.contain_intrinsic_width, style.contain_intrinsic_width_auto) = *v;
+                    (style.contain_intrinsic_height, style.contain_intrinsic_height_auto) = *v;
                 }
                 ("contain-intrinsic-size", [w, h]) => {
-                    style.contain_intrinsic_width = *w;
-                    style.contain_intrinsic_height = *h;
+                    (style.contain_intrinsic_width, style.contain_intrinsic_width_auto) = *w;
+                    (style.contain_intrinsic_height, style.contain_intrinsic_height_auto) = *h;
                 }
-                ("contain-intrinsic-width" | "contain-intrinsic-inline-size", [v]) => style.contain_intrinsic_width = *v,
-                ("contain-intrinsic-height" | "contain-intrinsic-block-size", [v]) => style.contain_intrinsic_height = *v,
+                ("contain-intrinsic-width" | "contain-intrinsic-inline-size", [v]) => (style.contain_intrinsic_width, style.contain_intrinsic_width_auto) = *v,
+                ("contain-intrinsic-height" | "contain-intrinsic-block-size", [v]) => (style.contain_intrinsic_height, style.contain_intrinsic_height_auto) = *v,
                 _ => {}
             }
         }

@@ -45,6 +45,10 @@ pub(crate) fn transposed_as(style: &ComputedStyle, mode: WritingMode) -> Compute
     s.inset = map(style.inset, m);
     s.width = style.height;
     s.height = style.width;
+    s.contain_intrinsic_width = style.contain_intrinsic_height;
+    s.contain_intrinsic_height = style.contain_intrinsic_width;
+    s.contain_intrinsic_width_auto = style.contain_intrinsic_height_auto;
+    s.contain_intrinsic_height_auto = style.contain_intrinsic_width_auto;
     s.min_width = style.min_height;
     s.min_height = style.min_width;
     s.max_width = style.max_height;

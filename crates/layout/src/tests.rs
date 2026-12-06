@@ -2351,3 +2351,63 @@ fn video_fallback_size_has_no_aspect_ratio() {
         assert_eq!(fx.find(&tree, "video")[0].rect.w, 300.0, "{css}");
     }
 }
+
+#[test]
+fn contain_intrinsic_size_sets_the_natural_size_of_replaced_boxes() {
+    for (css, expect) in [
+        ("contain:inline-size;contain-intrinsic-size:none none", (0.0, 150.0)),
+        ("contain:inline-size;contain-intrinsic-size:100px none", (100.0, 150.0)),
+        ("contain:inline-size;writing-mode:vertical-lr;contain-intrinsic-size:none 50px", (40.0, 50.0)),
+        ("contain:size", (0.0, 0.0)),
+        ("contain:size;contain-intrinsic-block-size:50px", (0.0, 50.0)),
+        ("contain:size;writing-mode:vertical-lr;contain-intrinsic-block-size:50px", (50.0, 0.0)),
+    ] {
+        let fx = Fixture::new("<canvas width=40></canvas>", &format!("body{{margin:0}} canvas{{display:block;{css}}}"));
+        let tree = fx.layout();
+        let c = fx.find(&tree, "canvas")[0];
+        assert_eq!((c.rect.w, c.rect.h), expect, "{css}");
+    }
+}
+
+#[test]
+fn inline_size_containment_in_vertical_writing_mode_keeps_the_block_size() {
+    for (cis, h) in [("none none", 0.0), ("none 50px", 50.0)] {
+        let fx = Fixture::new(
+            "<section><i></i></section>",
+            &format!("body{{margin:0}} section{{display:inline-block;contain:inline-size;writing-mode:vertical-lr;contain-intrinsic-size:{cis}}} i{{display:block;width:40px;height:20px}}"),
+        );
+        let tree = fx.layout();
+        let s = fx.find(&tree, "section")[0];
+        let r = tree.box_in_document(&fx.doc, s.node.unwrap()).unwrap().1;
+        assert_eq!((r.w, r.h), (40.0, h), "{cis}");
+    }
+}
+
+#[test]
+fn contained_canvas_keeps_its_attribute_ratio() {
+    let fx = Fixture::new("<canvas width=20 height=20></canvas>", "body{margin:0} canvas{display:block;contain:size;width:100px}");
+    let tree = fx.layout();
+    let c = fx.find(&tree, "canvas")[0];
+    assert_eq!((c.rect.w, c.rect.h), (100.0, 100.0));
+}
+
+#[test]
+fn remembered_size_replaces_contain_intrinsic_size_with_auto() {
+    // (Only a box that skips its contents uses its last remembered size.)
+    for (cis, skip, remembered, expect) in [
+        ("auto 10px auto 20px", true, true, (100.0, 50.0)),
+        ("10px 20px", true, true, (10.0, 20.0)),
+        ("auto 10px auto 20px", true, false, (10.0, 20.0)),
+        ("auto 10px auto 20px", false, true, (10.0, 20.0)),
+    ] {
+        let contain = if skip { "content-visibility:hidden" } else { "contain:size" };
+        let mut fx = Fixture::new("<section></section>", &format!("body{{margin:0}} section{{display:inline-block;{contain};contain-intrinsic-size:{cis}}}"));
+        if remembered {
+            let n = fx.doc.find_element("section").unwrap();
+            fx.doc.remembered_sizes.insert(n, (Some(100.0), Some(50.0)));
+        }
+        let tree = fx.layout();
+        let b = fx.find(&tree, "section")[0];
+        assert_eq!((b.rect.w, b.rect.h), expect, "{cis} {skip} {remembered}");
+    }
+}

@@ -45,6 +45,9 @@ pub trait HostEnv {
     fn retire_detached_frames(&mut self, _owner_frame: Option<u64>) {}
     /// Force restyle + layout now (before geometry queries).
     fn ensure_layout(&mut self);
+    /// Record the last remembered sizes of `contain-intrinsic-size: auto`
+    /// elements (at each rendering opportunity).
+    fn record_remembered_sizes(&mut self) {}
     /// Web fonts (or stylesheets) the embedder is still loading in the
     /// background (`document.fonts.ready` waits for them).
     fn font_loads_pending(&mut self) -> bool {

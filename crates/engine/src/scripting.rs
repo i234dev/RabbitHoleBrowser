@@ -580,6 +580,46 @@ impl HostEnv for EngineEnv<'_> {
         let fonts = self.page.fonts.clone();
         Some(self.page.selection_text(&fonts))
     }
+    fn record_remembered_sizes(&mut self) {
+        // Last remembered sizes (CSS Sizing 4 §6.3), at the rendering step.
+        if !self.page.styles.any_cis_auto && self.page.doc.remembered_sizes.is_empty() {
+            return;
+        }
+        self.ensure_layout();
+        let page = &mut *self.page;
+        let has_auto = |s: &rabbithole_style::ComputedStyle| s.contain_intrinsic_width_auto || s.contain_intrinsic_height_auto;
+        let mut map = std::mem::take(&mut page.doc.remembered_sizes);
+        let styles = &page.styles;
+        let doc = &page.doc;
+        let before = map.clone();
+        map.retain(|&n, _| doc.is_connected(n) && styles.get(n).is_some_and(|s| has_auto(s)));
+        for node in 0..styles.styles.len() {
+            let Some(style) = styles.styles[node].as_ref().filter(|s| has_auto(s)) else { continue };
+            if style.content_visibility_hidden {
+                continue;
+            }
+            let Some(b) = page.layout.box_of(doc, node) else { continue };
+            let (mut w, mut h) = (b.content_rect.w, b.content_rect.h);
+            if b.style.layout_transposed || page.layout.box_turned(doc, node) {
+                std::mem::swap(&mut w, &mut h);
+            }
+            // (The element's own style is physical.)
+            let (auto_w, auto_h) = (style.contain_intrinsic_width_auto, style.contain_intrinsic_height_auto);
+            let mut e = map.get(&node).copied().unwrap_or((None, None));
+            e.0 = if auto_w { Some(w) } else { None };
+            e.1 = if auto_h { Some(h) } else { None };
+            if e == (None, None) {
+                map.remove(&node);
+            } else {
+                map.insert(node, e);
+            }
+        }
+        let changed = map != before;
+        page.doc.remembered_sizes = map;
+        if changed {
+            page.script.dom_dirty = true;
+        }
+    }
     fn ensure_layout(&mut self) {
         if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
             self.page.script.dom_dirty = true;

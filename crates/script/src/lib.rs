@@ -922,6 +922,7 @@ impl ScriptHost {
     /// ran, so the frame shows what their callbacks change. Returns
     /// whether the hook ran.
     pub fn update_rendering(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
+        env.record_remembered_sizes();
         {
             let st = self.state.borrow();
             if !st.render.active || st.render.hook.is_none() {
@@ -1238,6 +1239,7 @@ impl ScriptHost {
             // Update the rendering: Resize / Intersection observers.
             let origin = state().borrow().time_origin;
             realm.begin_task();
+            env::with_env(|e| e.record_remembered_sizes());
             if natives::update_rendering(realm, now_ms - origin, false) {
                 ran = true;
                 realm.begin_task();

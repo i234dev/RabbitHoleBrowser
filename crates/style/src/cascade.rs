@@ -3264,9 +3264,17 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "contain-intrinsic-size" => {
             to.contain_intrinsic_width = from.contain_intrinsic_width;
             to.contain_intrinsic_height = from.contain_intrinsic_height;
+            to.contain_intrinsic_width_auto = from.contain_intrinsic_width_auto;
+            to.contain_intrinsic_height_auto = from.contain_intrinsic_height_auto;
         }
-        "contain-intrinsic-width" | "contain-intrinsic-inline-size" => to.contain_intrinsic_width = from.contain_intrinsic_width,
-        "contain-intrinsic-height" | "contain-intrinsic-block-size" => to.contain_intrinsic_height = from.contain_intrinsic_height,
+        "contain-intrinsic-width" | "contain-intrinsic-inline-size" => {
+            to.contain_intrinsic_width = from.contain_intrinsic_width;
+            to.contain_intrinsic_width_auto = from.contain_intrinsic_width_auto;
+        }
+        "contain-intrinsic-height" | "contain-intrinsic-block-size" => {
+            to.contain_intrinsic_height = from.contain_intrinsic_height;
+            to.contain_intrinsic_height_auto = from.contain_intrinsic_height_auto;
+        }
         "grid-lanes-direction" => to.grid_lanes_direction = from.grid_lanes_direction,
         "grid-lanes-pack" => to.grid_lanes_dense = from.grid_lanes_dense,
         "fit-tolerance" | "flow-tolerance" => to.fit_tolerance = from.fit_tolerance,
@@ -4298,6 +4306,8 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
         "min-inline-size" => return Some(format!("min-{}", size(true))),
         "max-inline-size" => return Some(format!("max-{}", size(true))),
         "min-block-size" => return Some(format!("min-{}", size(false))),
+        "contain-intrinsic-inline-size" => return Some(format!("contain-intrinsic-{}", size(true))),
+        "contain-intrinsic-block-size" => return Some(format!("contain-intrinsic-{}", size(false))),
         "max-block-size" => return Some(format!("max-{}", size(false))),
         _ => {}
     }

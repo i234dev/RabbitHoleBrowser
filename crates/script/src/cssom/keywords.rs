@@ -40,6 +40,23 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
     use rabbithole_style::{FlexWrap, ListStylePosition, Overscroll, TextOverflow, WritingMode};
     let overscroll = |o: Overscroll| kebab(o);
     Some(match prop {
+        "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-inline-size" | "contain-intrinsic-block-size" | "contain-intrinsic-size" => {
+            let width = (s.contain_intrinsic_width, s.contain_intrinsic_width_auto);
+            let height = (s.contain_intrinsic_height, s.contain_intrinsic_height_auto);
+            let one = |(v, auto): (Option<f32>, bool)| {
+                let value = v.map_or_else(|| "none".to_string(), super::px);
+                if auto { format!("auto {value}") } else { value }
+            };
+            let vertical = s.writing_mode.is_vertical();
+            match prop {
+                "contain-intrinsic-width" => one(width),
+                "contain-intrinsic-height" => one(height),
+                "contain-intrinsic-inline-size" => one(if vertical { height } else { width }),
+                "contain-intrinsic-block-size" => one(if vertical { width } else { height }),
+                _ if width == height => one(width),
+                _ => format!("{} {}", one(width), one(height)),
+            }
+        }
         "clear" => kebab(s.clear),
         "object-fit" => kebab(s.object_fit),
         "resize" => kebab(s.resize),

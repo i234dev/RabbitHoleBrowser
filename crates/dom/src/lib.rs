@@ -364,6 +364,9 @@ pub struct Document {
     pub shadow_roots: HashMap<NodeId, NodeId>,
     /// Shadow root → its host.
     pub shadow_hosts: HashMap<NodeId, NodeId>,
+    /// The last remembered content size (physical width, height) of
+    /// elements with `contain-intrinsic-size: auto` (CSS Sizing 4 §6.3).
+    pub remembered_sizes: HashMap<NodeId, (Option<f32>, Option<f32>)>,
     /// Active texts of constructed stylesheets adopted by the document (key
     /// `Document::ROOT`) or by a shadow root (`adoptedStyleSheets`). An empty
     /// entry tracks a shadow root with only disabled adopted sheets.
@@ -553,6 +556,7 @@ impl Document {
             log: MutationLog::default(),
             shadow_roots: HashMap::new(),
             shadow_hosts: HashMap::new(),
+            remembered_sizes: HashMap::new(),
             adopted_styles: Tracked::default(),
             css_font_faces: Vec::new(),
             sheet_overrides: Tracked::default(),

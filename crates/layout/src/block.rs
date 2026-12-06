@@ -1152,7 +1152,7 @@ impl<'a> Layouter<'a> {
             Some(e) if matches!(b.formatting, Formatting::Table) || b.kind == BoxKind::TableCell => e.max(content_h),
             Some(e) => e,
             // Size containment: laid out as if empty.
-            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline && crate::intrinsic::size_containment_applies(&style) => style.contain_intrinsic_height.unwrap_or(0.0),
+            None if (style.contain_size || style.container_size) && b.kind != BoxKind::Inline && crate::intrinsic::size_containment_applies(&style) => self.contain_intrinsic(b, &style, false).unwrap_or(0.0),
             None => content_h,
         };
         // The ratio-dependent automatic block size still has a content
@@ -1161,7 +1161,7 @@ impl<'a> Layouter<'a> {
             && style.aspect_ratio.is_some_and(|ratio| ratio > 0.0)
             && !matches!(style.overflow_y, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto)
         {
-            let minimum = if style.contain_size || style.container_size { style.contain_intrinsic_height.unwrap_or(0.0) } else { content_h };
+            let minimum = if style.contain_size || style.container_size { self.contain_intrinsic(b, &style, false).unwrap_or(0.0) } else { content_h };
             h = h.max(minimum);
         }
         if explicit_h.is_none() {
@@ -2072,19 +2072,47 @@ impl<'a> Layouter<'a> {
         } else {
             (0.0, 0.0)
         };
-        let (iw, ih) = natural.unwrap_or((b.attr_size.0.unwrap_or(fallback.0), b.attr_size.1.unwrap_or(fallback.1)));
+        let (mut iw, mut ih) = natural.unwrap_or((b.attr_size.0.unwrap_or(fallback.0), b.attr_size.1.unwrap_or(fallback.1)));
+        // Size containment (CSS Sizing 4 §6): the natural size of the
+        // contained axes is `contain-intrinsic-size` (0 for `none`), with
+        // no natural aspect ratio.
+        let contained = (style.contain_size || style.container_size || style.contain_inline_size || style.container_inline) && crate::intrinsic::size_containment_applies(style);
+        if contained {
+            let both = style.contain_size || style.container_size;
+            if both || !style.writing_mode.is_vertical() {
+                iw = self.contain_intrinsic(b, style, true).unwrap_or(0.0);
+            }
+            if both || style.writing_mode.is_vertical() {
+                ih = self.contain_intrinsic(b, style, false).unwrap_or(0.0);
+            }
+        }
         // The shape of an alternative label is not an image aspect ratio.
         // Only decoded dimensions, a pair of attributes or explicit CSS may
         // couple the axes; height:40px must not stretch the label's width.
         // Frames have no natural aspect ratio (their default 300×150 size
         // is only a fallback size).
         // (A `<video>` without media has the same 300x150 fallback size.)
-        let frame = b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
+        let frame = contained || b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
         let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((b.attr_size.0.unwrap_or(0.0), b.attr_size.1.unwrap_or(0.0))) };
         let natural_ratio = if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
         let css_ratio = style.aspect_ratio.filter(|r| *r > 0.0 && r.is_finite());
         // `auto <ratio>` prefers the natural ratio.
         let ratio = if style.aspect_ratio_auto { natural_ratio.or(css_ratio) } else { css_ratio.or(natural_ratio) };
+        // Containment removes the natural ratio; the `width`/`height`
+        // attributes' mapped `auto <ratio>` (and CSS ratio) remain.
+        let ratio = if contained {
+            let attr_ratio = || {
+                let n = b.node?;
+                if !matches!(self.ctx.doc.tag(n), Some("img" | "canvas" | "video")) {
+                    return None;
+                }
+                let get = |a: &str| self.ctx.doc.attr(n, a).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
+                Some(get("width")? / get("height")?)
+            };
+            css_ratio.or_else(attr_ratio)
+        } else {
+            ratio
+        };
         let adj_w = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb_h).max(0.0) } else { v };
         // `box-sizing: border-box` heights include the vertical padding and
         // borders too.
@@ -2132,10 +2160,10 @@ impl<'a> Layouter<'a> {
         // block like a nested document's viewport.
         // So does an SVG image with only a ratio (no natural width or
         // height): CSS 2.1 §10.3.2's suggested used width.
-        let fill_width = b.ratio_only
+        let fill_width = !contained && (b.ratio_only
             || b.image.as_ref().and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none())
                 && b.node.and_then(|n| self.ctx.doc.tag(n)).is_some_and(|t| matches!(t, "object" | "embed"))
-            || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some());
+            || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some()));
         let style_sw = sw;
         let sw = match (sw, sh) {
             (None, None) if fill_width => Some(cbw.map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
