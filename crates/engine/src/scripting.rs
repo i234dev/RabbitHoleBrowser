@@ -483,6 +483,7 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn referrer_policy(&self) -> rabbithole_net::ReferrerPolicy { self.page.referrer_policy }
     fn csp_headers(&self) -> Vec<(String, bool)> { self.page.csp_headers.clone() }
+    fn reporting_endpoints(&self) -> Vec<(String, String)> { self.page.reporting_endpoints.clone() }
     fn document_is_complete(&self) -> bool { self.page.script.load_complete }
     fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
     fn security_origin(&self) -> String { crate::frames::page_origin(self.page) }

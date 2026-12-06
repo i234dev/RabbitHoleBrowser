@@ -324,7 +324,39 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
             crate::host::report_error(realm, &e, "securitypolicyviolation");
         }
     }
-    send_reports(violation, &strip(&document_url), blocked_uri, sample);
+    let document_uri = strip(&document_url);
+    if !worker {
+        // The Reporting API: the report reaches this global's observers,
+        // and the endpoint a `report-to` directive names.
+        let status = if document_url.is_http() { 200 } else { 0 };
+        let body = rabbithole_net::reporting::csp_violation_body_json(violation, &document_uri, blocked_uri, sample, status);
+        crate::reporting::generate(realm, "csp-violation", &document_uri, &body);
+        if send_report_to(violation, &document_url, &document_uri, &body) {
+            return;
+        }
+    }
+    send_reports(violation, &document_uri, blocked_uri, sample);
+}
+
+/// Deliver a violation report to the `Reporting-Endpoints` endpoint named by
+/// the first token of the violated policy's `report-to` directive (a
+/// background `application/reports+json` POST, response ignored). Returns
+/// whether the policy has `report-to`, which replaces `report-uri`.
+fn send_report_to(violation: &Violation, document_url: &Url, document_uri: &str, body: &str) -> bool {
+    let Some(policy) = policies().into_iter().find(|p| p.serialized == violation.original_policy && p.report_only == violation.report_only) else { return false };
+    let Some(group) = policy.directive("report-to") else { return false };
+    let Some(group) = group.first() else { return true };
+    let Some((_, endpoint)) = with_env(|env| env.reporting_endpoints()).into_iter().find(|(name, _)| name == group) else { return true };
+    let Some(url) = Url::parse_absolute(&endpoint).filter(|u| u.is_http() || u.scheme == "https") else { return true };
+    let user_agent = with_env(|env| env.user_agent());
+    let payload = rabbithole_net::reporting::report_delivery_json("csp-violation", 0, document_uri, &user_agent, body);
+    let mut request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/reports+json".into(), data: payload.into_bytes() })
+        .with_referer(document_url.clone())
+        .with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin);
+    request.redirect = rabbithole_net::RedirectMode::Error;
+    request.dest = rabbithole_net::Destination::Empty;
+    let _ = with_env(|env| env.fetch_background(request));
+    true
 }
 
 /// Send a violation report to each `report-uri` endpoint of the violated

@@ -56,6 +56,7 @@ mod shadow;
 mod templates;
 mod window;
 mod csp;
+mod reporting;
 mod windows;
 pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
 mod workers;
@@ -557,6 +558,8 @@ impl ScriptHost {
             render: Default::default(),
             webanim: Default::default(),
             factories: HashMap::default(),
+            report_buffer: Default::default(),
+            reporting_observed: false,
             blob_urls: HashMap::default(),
             sockets: Default::default(),
             media: Default::default(),

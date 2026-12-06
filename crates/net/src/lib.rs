@@ -20,6 +20,7 @@ pub mod storage_io;
 pub mod client;
 pub mod cors;
 pub mod csp;
+pub mod reporting;
 pub mod mime;
 pub mod h1;
 pub mod h2;

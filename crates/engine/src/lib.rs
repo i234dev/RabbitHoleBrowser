@@ -449,6 +449,8 @@ pub struct LoadedPage {
     pub(crate) style_refusals: Vec<StyleRefusal>,
     /// The response's `X-Frame-Options` header values joined with ", ".
     pub x_frame_options: Option<String>,
+    /// The response's `Reporting-Endpoints` (name, absolute URL).
+    pub reporting_endpoints: Vec<(String, String)>,
 }
 
 const MAX_IMPORT_DEPTH: usize = 4;
@@ -628,6 +630,10 @@ impl Loader {
         if !xfo.is_empty() {
             page.x_frame_options = Some(xfo.join(", "));
         }
+        let endpoints: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("reporting-endpoints")).map(|(_, v)| v.as_str()).collect();
+        if !endpoints.is_empty() {
+            page.reporting_endpoints = rabbithole_net::reporting::parse_reporting_endpoints(&endpoints.join(", "), &page.url).into_iter().map(|(n, u)| (n, u.to_string())).collect();
+        }
         let essence = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !essence.is_empty() && (essence.starts_with("text/html") || essence.contains("xml")) {
             page.doc.content_type = essence;
@@ -793,6 +799,7 @@ impl Loader {
             csp_headers: Vec::new(),
             style_refusals,
             x_frame_options: None,
+            reporting_endpoints: Vec::new(),
         }
     }
 
@@ -1692,6 +1699,8 @@ pub struct Page {
     /// Content Security Policy header values of the document's response
     /// (`true`: report-only).
     pub csp_headers: Vec<(String, bool)>,
+    /// The response's `Reporting-Endpoints` (name, absolute URL).
+    pub reporting_endpoints: Vec<(String, String)>,
     /// Document-local web-font aliases/fallback over the Engine's shared store.
     pub fonts: Rc<FontContext>,
     pub url: Url,
@@ -2126,6 +2135,7 @@ impl Engine {
         let mut page = Page {
             referrer_policy,
             csp_headers: loaded.csp_headers,
+            reporting_endpoints: loaded.reporting_endpoints,
             fonts,
             url: loaded.url,
             base_url: loaded.base_url,

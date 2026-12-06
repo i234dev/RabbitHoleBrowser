@@ -226,6 +226,11 @@ pub struct HostState {
     pub webanim: crate::webanim::WebAnimState,
     /// JS factories used by natives (see `__rhNative.setFactory`).
     pub factories: HashMap<String, Value>,
+    /// Reporting API: JSON (`{type,url,body}`) of the last 100 reports
+    /// generated in this global, for `buffered` observers.
+    pub report_buffer: std::collections::VecDeque<String>,
+    /// A ReportingObserver is observing: new reports go to the JS module.
+    pub reporting_observed: bool,
     /// `URL.createObjectURL` store: blob URL → (bytes, MIME type).
     pub blob_urls: HashMap<String, (Vec<u8>, String)>,
     /// WebSocket / EventSource connections.

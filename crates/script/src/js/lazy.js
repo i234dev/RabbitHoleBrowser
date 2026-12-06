@@ -60,6 +60,7 @@
   }
   const hidden = (o, k, v) => defineProperty(o, k, { __proto__: null, value: v, writable: true, configurable: true });
   register('urlpattern', 'URLPattern');
+  register('reporting', 'ReportingObserver Report ReportBody CSPViolationReportBody');
   if (g.WebSocket) register('websocketstream', 'WebSocketStream WebSocketError');
   register('idb', 'IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBRecord indexedDB');
   register('webgl', 'WebGLObject WebGL2RenderingContext WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback WebGLRenderingContext WebGLShader WebGLProgram WebGLBuffer WebGLTexture WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent',
