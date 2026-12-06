@@ -777,11 +777,11 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                 _ => return true,
             };
         }
-        "text-rendering" | "font-stretch"
+        "font-stretch"
         | "font-optical-sizing" | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
-        | "ruby-align" | "text-spacing" | "hanging-punctuation" | "initial-letter"
+        | "text-spacing"
         | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color"
-        | "-webkit-tap-highlight-color" | "-webkit-touch-callout" | "text-decoration-skip" => {}
+        | "-webkit-tap-highlight-color" | "-webkit-touch-callout" => {}
         _ => return false,
     }
     let _ = (value, parent);

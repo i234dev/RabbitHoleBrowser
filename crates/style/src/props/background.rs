@@ -855,7 +855,7 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
             }
             return true;
         }
-        "mask-type" | "mask-box-image" | "mask-box-image-source" => return true,
+        "mask-box-image" | "mask-box-image-source" => return true,
         _ => return false,
     };
     const IGNORED: &[&str] = &["alpha", "luminance", "match-source", "add", "subtract", "intersect", "exclude", "source-over", "source-in", "source-out", "xor", "no-clip"];

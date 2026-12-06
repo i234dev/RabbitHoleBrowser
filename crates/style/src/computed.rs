@@ -1401,11 +1401,14 @@ pub struct RareMore {
     /// selection): `Some(None)` for the bare keyword, else its angle in
     /// degrees.
     pub font_oblique: Option<Option<f32>>,
+    /// Inherited keyword properties (see `props::keyword_props`): index
+    /// and computed value, for those not at their initial value.
+    pub keywords: Vec<(u8, std::rc::Rc<str>)>,
 }
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None }
+        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, keywords: Vec::new() }
     }
 }
 
@@ -1420,6 +1423,8 @@ pub struct RareOwn {
     pub scroll: Option<Box<ScrollEdges>>,
     /// `shape-image-threshold`, clamped to [0, 1].
     pub shape_image_threshold: f32,
+    /// Non-inherited keyword properties (see `props::keyword_props`).
+    pub keywords: Vec<(u8, std::rc::Rc<str>)>,
 }
 
 /// `auto` in [`RareProps::hyphenate_limit_chars`].

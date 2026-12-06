@@ -12,6 +12,7 @@ pub mod flex;
 pub mod gaps;
 pub mod grid;
 pub mod grid_css;
+pub mod keyword_props;
 pub mod misc;
 pub mod motion;
 pub mod multicol;
@@ -71,6 +72,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
 #[inline(never)]
 fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     gaps::apply(name, comps, style, ctx) || misc::apply_rare(name, comps, style, ctx) || effects::apply_corners(name, comps, style)
+        || keyword_props::apply(name, comps, style, &|c| px(c, ctx))
 }
 
 // ------------------------------------------------------------ shared helpers

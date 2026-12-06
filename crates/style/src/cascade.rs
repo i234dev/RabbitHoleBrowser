@@ -2913,7 +2913,7 @@ fn is_inherited(name: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn is_inherited_rare(name: &str) -> bool {
-    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines")
+    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines") || props::keyword_props::inherited(name)
 }
 
 /// Copy the field(s) named by `prop` from `from` into `to`.
@@ -3610,8 +3610,12 @@ fn copy_rare_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) 
             let edges = (edges != ScrollEdges::default()).then(|| Box::new(edges));
             to.rare_mut().set_own(|o| o.scroll = edges);
         }
-        // (Other CSS Gaps properties.)
-        p => { props::gaps::copy(p, from, to); }
+        // (Keyword properties, then other CSS Gaps properties.)
+        p => {
+            if !props::keyword_props::copy(p, from, to) {
+                props::gaps::copy(p, from, to);
+            }
+        }
     }
 }
 

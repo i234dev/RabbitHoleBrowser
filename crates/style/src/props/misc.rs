@@ -678,17 +678,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
             }
         }
-        "scroll-snap-type" | "scroll-snap-align" | "scrollbar-width"
-        | "scrollbar-color" | "scrollbar-gutter" | "column-gap-x"
-        | "image-orientation" | "print-color-adjust" | "-webkit-print-color-adjust" | "touch-action"
-        | "-ms-touch-action" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
-        | "view-transition-name"
-        | "anchor-name" | "position-anchor" | "field-sizing" | "forced-color-adjust" | "math-style"
+        "scrollbar-color" | "column-gap-x"
+        | "image-orientation" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
+        | "anchor-name" | "position-anchor" | "forced-color-adjust"
         | "-webkit-box-sizing" | "-moz-box-sizing" | "-webkit-user-drag" | "-webkit-user-modify" | "-webkit-locale"
         | "-webkit-margin-before" | "-webkit-margin-after" | "-webkit-margin-start" | "-webkit-margin-end"
         | "-webkit-padding-start" | "-webkit-padding-end" | "-webkit-border-image" | "border-image" | "border-image-source"
         | "border-image-slice" | "border-image-width" | "border-image-outset" | "border-image-repeat" | "cursor-x"
-        | "nav-index" | "ime-mode" | "behavior" | "filter-x" | "-ms-filter"
+        | "nav-index" | "behavior" | "filter-x" | "-ms-filter"
         | "-ms-interpolation-mode" | "-ms-overflow-style" | "-ms-high-contrast-adjust" | "-moz-force-broken-image-icon" => {}
         _ => return false,
     }

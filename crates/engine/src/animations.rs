@@ -357,7 +357,20 @@ fn lerp_svg(a: &SvgVal, b: &SvgVal, t: f32) -> Option<SvgVal> {
 
 /// Discretely animated properties without a dedicated [`Prop`]. They take
 /// part in transitions only with `transition-behavior: allow-discrete`.
-const DISCRETE: &[&str] = &[
+/// [`discrete_name`] looks a name up with one `match`.
+macro_rules! discrete_props {
+    ($($n:literal),* $(,)?) => {
+        const DISCRETE: &[&str] = &[$($n),*];
+        /// The [`DISCRETE`] entry equal to `name` (lowercase).
+        fn discrete_name(name: &str) -> Option<&'static str> {
+            match name {
+                $($n => Some($n),)*
+                _ => None,
+            }
+        }
+    };
+}
+discrete_props![
     "clear", "object-fit", "resize", "user-select", "flex-wrap", "list-style-position", "text-overflow",
     "word-break", "overflow-wrap", "text-decoration-style", "overscroll-behavior-x", "overscroll-behavior-y",
     "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
@@ -370,6 +383,17 @@ const DISCRETE: &[&str] = &[
     "text-underline-position", "text-emphasis-position", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
     "row-rule-visibility-items", "rule-overlap", "font-palette",
+    "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
+    "background-image", "background-clip", "background-origin", "cursor", "font-family", "text-decoration-line",
+    "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
+    "transform-style",
+    // (rabbithole_style::props::keyword_props.)
+    "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
+    "buffered-rendering", "dominant-baseline", "field-sizing", "font-variant-emoji", "hanging-punctuation", "ime-mode",
+    "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
+    "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
+    "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
+    "view-transition-class", "view-transition-name",
 ];
 
 /// The properties a declaration of `name` animates.
@@ -388,12 +412,28 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "overscroll-behavior" => &["overscroll-behavior-x", "overscroll-behavior-y"],
         "font-variant" => VARIANT,
         "font" => &["font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"],
-        other if out.len() == before => match DISCRETE.iter().find(|n| **n == other) {
-            Some(n) => std::slice::from_ref(n),
-            None => &[],
-        },
+        "flex-flow" => &["flex-direction", "flex-wrap"],
+        "text-decoration" => &["text-decoration-line", "text-decoration-style"],
+        "font-synthesis" => &["font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position"],
+        "border-style" | "border" => &["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
+        "border-top" => &["border-top-style"],
+        "border-right" => &["border-right-style"],
+        "border-bottom" => &["border-bottom-style"],
+        "border-left" => &["border-left-style"],
+        "outline" => &["outline-style"],
+        "position-try" => &["position-try-order", "position-try-fallbacks"],
+        "list-style" => &["list-style-type", "list-style-position"],
+        "background" => &["background-image", "background-clip", "background-origin"],
+        "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
+        "color-adjust" => &["print-color-adjust"],
         _ => &[],
     };
+    let single = if discrete.is_empty() && out.len() == before { discrete_name(lower.as_str()) } else { None };
+    if let Some(n) = single {
+        if !out.contains(&Prop::Discrete(n)) {
+            out.push(Prop::Discrete(n));
+        }
+    }
     for &n in discrete {
         if !out.contains(&Prop::Discrete(n)) {
             out.push(Prop::Discrete(n));
@@ -842,6 +882,10 @@ enum Val {
     C(Color),
     /// A color that is not a legacy sRGB color (CSS Color 4 §12.1).
     Cw(rabbithole_style::color_model::Abs),
+    /// The sum of composited sRGB colors, premultiplied (r, g, b in byte
+    /// units, alpha 0..1), not clamped yet: keyframes added to their
+    /// underlying value interpolate before clamping (CSS Color 4 §12.4).
+    Csum([f32; 4]),
     L(Length),
     /// `text-indent`: the length and its `each-line` / `hanging` flags
     /// (which only interpolate when equal).
@@ -1288,6 +1332,9 @@ fn border_side(p: Prop) -> usize {
 
 fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
     use Prop::*;
+    if let Val::Csum(c) = v {
+        return set(s, p, &Val::C(clamp_sum(*c)));
+    }
     match (p, v) {
         (AnchorName, Val::AnchorName(value)) => s.anchor_names.clone_from(value),
         (PositionAnchor, Val::PositionAnchor(value)) => s.position_anchor.clone_from(value),
@@ -2746,6 +2793,12 @@ fn lerp_widths(a: &[BorderImageWidth; 4], b: &[BorderImageWidth; 4], t: f32) -> 
 
 fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
     let discrete = || if t < 0.5 { a.clone() } else { b.clone() };
+    if matches!(a, Val::Csum(_)) || matches!(b, Val::Csum(_)) {
+        return match (premultiplied(a), premultiplied(b)) {
+            (Some(x), Some(y)) => Val::Csum([lerp(x[0], y[0], t), lerp(x[1], y[1], t), lerp(x[2], y[2], t), lerp(x[3], y[3], t)]),
+            _ => resolve_sum(discrete()),
+        };
+    }
     match (a, b) {
         (Val::GapW(_), Val::GapW(_) | Val::F(_)) | (Val::F(_), Val::GapW(_)) => match (gap_widths(a), gap_widths(b)) {
             (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| Some(snap_gap_width(lerp(*p, *q, t)))).map(Val::GapW).unwrap_or_else(discrete),
@@ -3142,6 +3195,8 @@ struct ScriptFrames {
     version: u64,
     /// Style the values were computed from (pointer identity).
     base: usize,
+    /// The parent's style they inherit from (pointer identity).
+    parent: usize,
     frames: Vec<ScriptKeyframe>,
 }
 
@@ -3590,6 +3645,7 @@ impl Engine {
         let Some(reg) = page.anim.script.clone() else { return };
         let reg = reg.borrow();
         let base_key = Rc::as_ptr(base) as usize;
+        let parent_key = page.doc.parent(node).and_then(|p| page.styles.get(p)).map_or(0, |s| Rc::as_ptr(s) as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
         let indexed: Vec<usize> = if page.anim.script_index_gen == reg.generation {
@@ -3602,14 +3658,18 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
-            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key);
+            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key);
             if !fresh {
                 let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, frames });
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
-            let effect_composite = Composite::parse(&e.composite).unwrap_or(Composite::Replace);
-            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style) {
+            // (`composite`, then ` accumulate` for an accumulating
+            // iteration composite.)
+            let (comp, iter_comp) = e.composite.split_once(' ').unwrap_or((e.composite.as_str(), ""));
+            let effect_composite = Composite::parse(comp).unwrap_or(Composite::Replace);
+            let iterations = if iter_comp == "accumulate" && e.iteration >= 1.0 { e.iteration.min(1e9) as u64 } else { 0 };
+            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style, iterations) {
                 if base.important.as_ref().is_some_and(|names| names.iter().any(|n| p.covered_by(n))) {
                     continue;
                 }
@@ -4087,6 +4147,35 @@ fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>)
 }
 
 /// `under` composited with `v` (`add`).
+/// A legacy sRGB color (or color sum) premultiplied: r, g, b in byte
+/// units and alpha 0..1.
+fn premultiplied(v: &Val) -> Option<[f32; 4]> {
+    match v {
+        Val::Csum(c) => Some(*c),
+        Val::C(c) => {
+            let a = f32::from(c.a) / 255.0;
+            Some([f32::from(c.r) * a, f32::from(c.g) * a, f32::from(c.b) * a, a])
+        }
+        Val::Cw(c) => premultiplied(&Val::C(c.to_gfx())),
+        _ => None,
+    }
+}
+
+/// A premultiplied color sum clamped back to a color.
+fn clamp_sum(c: [f32; 4]) -> Color {
+    let alpha = c[3].clamp(0.0, 1.0);
+    let ch = |x: f32| (if alpha > 0.0 { x / alpha } else { 0.0 }).round().clamp(0.0, 255.0) as u8;
+    Color { r: ch(c[0]), g: ch(c[1]), b: ch(c[2]), a: (alpha * 255.0).round() as u8 }
+}
+
+/// `v` with a color sum clamped to a color.
+fn resolve_sum(v: Val) -> Val {
+    match v {
+        Val::Csum(c) => Val::C(clamp_sum(c)),
+        v => v,
+    }
+}
+
 fn add_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
         // (Angles add when both follow the path or neither does.)
@@ -4099,7 +4188,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
             _ => v.clone(),
         },
         (Val::GapC(_), Val::GapC(_) | Val::C(_) | Val::Cw(_)) | (Val::C(_) | Val::Cw(_), Val::GapC(_)) => match (gap_color_list(under), gap_color_list(v)) {
-            (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| match add_values(&Val::C(*p), &Val::C(*q)) {
+            (Some(x), Some(y)) => combine_gap_lists(&x, &y, |p, q| match resolve_sum(add_values(&Val::C(*p), &Val::C(*q))) {
                 Val::C(c) => Some(c),
                 _ => None,
             }).map(Val::GapC).unwrap_or_else(|| v.clone()),
@@ -4127,12 +4216,10 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::L(a), Val::L(b)) => add_lp(*a, *b).or_else(|| combine_calc_size(a, b, None)).map(Val::L).unwrap_or_else(|| v.clone()),
         (Val::Indent(a, f), Val::Indent(b, g)) if f == g => add_lp(*a, *b).map(|l| Val::Indent(l, *f)).unwrap_or_else(|| v.clone()),
         (Val::T(a), Val::T(b)) => Val::T(a.iter().chain(b.iter()).cloned().collect()),
-        (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) => {
-            let gfx = |v: &Val| match v { Val::Cw(c) => c.to_gfx(), Val::C(c) => *c, _ => Color::TRANSPARENT };
-            let (a, b) = (gfx(under), gfx(v));
-            let ch = |p: u8, q: u8| (p as u16 + q as u16).min(255) as u8;
-            Val::C(Color { r: ch(a.r, b.r), g: ch(a.g, b.g), b: ch(a.b, b.b), a: ch(a.a, b.a) })
-        }
+        (Val::C(_) | Val::Cw(_) | Val::Csum(_), Val::C(_) | Val::Cw(_) | Val::Csum(_)) => match (premultiplied(under), premultiplied(v)) {
+            (Some(a), Some(b)) => Val::Csum([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]),
+            _ => v.clone(),
+        },
         (Val::Fl(a), Val::Fl(b)) => Val::Fl(a.iter().chain(b.iter()).cloned().collect()),
         (Val::Slice(a, f), Val::Slice(b, _)) => {
             let sum: Option<Vec<Length>> = a.iter().zip(b).map(|(a, b)| match (a, b) {
@@ -4144,7 +4231,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
         }
         (Val::Svg(SvgVal::Len(a)), Val::Svg(SvgVal::Len(b))) => add_lp(*a, *b).map(|l| Val::Svg(SvgVal::Len(l))).unwrap_or_else(|| v.clone()),
         (Val::Svg(SvgVal::Num(a)), Val::Svg(SvgVal::Num(b))) => Val::Svg(SvgVal::Num(a + b)),
-        (Val::Svg(SvgVal::Color(_)), Val::Svg(SvgVal::Color(_))) => match add_values(&match under { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }, &match v { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }) {
+        (Val::Svg(SvgVal::Color(_)), Val::Svg(SvgVal::Color(_))) => match resolve_sum(add_values(&match under { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) }, &match v { Val::Svg(SvgVal::Color(c)) => Val::C(*c), _ => Val::C(Color::TRANSPARENT) })) {
             Val::C(c) => Val::Svg(SvgVal::Color(c)),
             _ => v.clone(),
         },
@@ -4170,7 +4257,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
         (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
-        (Val::OptColor(Some(a)), Val::OptColor(Some(b))) => match add_values(&Val::C(*a), &Val::C(*b)) {
+        (Val::OptColor(Some(a)), Val::OptColor(Some(b))) => match resolve_sum(add_values(&Val::C(*a), &Val::C(*b))) {
             Val::C(c) => Val::OptColor(Some(c)),
             _ => v.clone(),
         },
@@ -4206,7 +4293,30 @@ fn ease_ext(e: &Easing, x: f32) -> f32 {
 
 /// Values of a script keyframe effect at (eased) iteration `progress`
 /// over the underlying style `under` (Web Animations §5.3).
-fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle) -> Vec<(Prop, Val)> {
+/// `v` accumulated `n` times onto itself (by doubling); `None` for `n = 0`.
+fn accumulate_times(v: &Val, mut n: u64) -> Option<Val> {
+    let mut out: Option<Val> = None;
+    let mut pow = v.clone();
+    while n > 0 {
+        if n & 1 == 1 {
+            out = Some(match out {
+                Some(o) => accumulate_values(&o, &pow),
+                None => pow.clone(),
+            });
+        }
+        n >>= 1;
+        if n > 0 {
+            pow = accumulate_values(&pow, &pow);
+        }
+    }
+    out
+}
+
+/// Values of a script keyframe effect at `progress`. `iterations` is the
+/// current iteration when the iteration composite is `accumulate` (else
+/// 0): the final keyframe's value accumulates that many times onto each
+/// keyframe value.
+fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle, iterations: u64) -> Vec<(Prop, Val)> {
     let p = progress as f32;
     let mut props: Vec<Prop> = Vec::new();
     for f in frames {
@@ -4222,8 +4332,22 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
         // Property-specific keyframes, composited with the underlying value;
         // neutral keyframes at 0 / 1 where missing.
         let mut ks: Vec<(f32, &Easing, Val)> = Vec::new();
+        // (The final keyframe's value, or the underlying value when no
+        // keyframe at offset 1 sets the property, times the iteration.)
+        let extra = if iterations > 0 {
+            let last = frames.iter().rev().find(|f| f.offset == 1.0 && f.values.iter().any(|(q, _)| *q == pr)).and_then(|f| f.values.iter().find(|(q, _)| *q == pr)).map(|(_, v)| v);
+            let last = match last { Some(v) => v.clone(), None => underlying.clone() };
+            accumulate_times(&last, iterations)
+        } else {
+            None
+        };
         for f in frames {
             let Some((_, v)) = f.values.iter().find(|(q, _)| *q == pr) else { continue };
+            let accumulated;
+            let v = match &extra {
+                Some(x) => { accumulated = accumulate_values(x, v); &accumulated }
+                None => v,
+            };
             let v = match f.composite.unwrap_or(composite) {
                 Composite::Replace => v.clone(),
                 Composite::Add => compose_values(pr, &underlying, v, false),
@@ -4272,7 +4396,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         // (`visibility` interpolates when one end is visible; `hidden` and
         // `collapse` are discrete.)
         (Val::V(x, _), Val::V(y, _)) => *x == rabbithole_style::Visibility::Visible || *y == rabbithole_style::Visibility::Visible,
-        (Val::F(_), Val::F(_)) | (Val::C(_) | Val::Cw(_), Val::C(_) | Val::Cw(_)) => true,
+        (Val::F(_), Val::F(_)) | (Val::C(_) | Val::Cw(_) | Val::Csum(_), Val::C(_) | Val::Cw(_) | Val::Csum(_)) => true,
         (Val::GapW(_), Val::GapW(_) | Val::F(_)) | (Val::F(_), Val::GapW(_)) => {
             matches!((gap_widths(a), gap_widths(b)), (Some(x), Some(y)) if combine_gap_lists(&x, &y, |p, _| Some(*p)).is_some())
         }
@@ -4581,7 +4705,7 @@ mod tests {
         let base = ComputedStyle::initial();
         let kf = |offset: f32, v: f32, easing: Easing, composite: Option<Composite>| ScriptKeyframe { offset, easing, composite, values: vec![(Prop::Opacity, Val::F(v))] };
         let frames = vec![kf(0.0, 0.0, Easing::Linear, None), kf(0.5, 1.0, Easing::Steps(1, false, 0), None), kf(1.0, 0.0, Easing::Linear, None)];
-        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base)[0].1.clone();
+        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base, 0)[0].1.clone();
         assert_eq!(at(0.25, Composite::Replace), Val::F(0.5));
         // steps(1) on the second interval holds its start value.
         assert_eq!(at(0.75, Composite::Replace), Val::F(1.0));
@@ -4592,6 +4716,6 @@ mod tests {
         assert_eq!(at(0.25, Composite::Add), Val::F(1.5));
         // A missing 0% keyframe takes the underlying value.
         let single = vec![kf(1.0, 0.0, Easing::Linear, None)];
-        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base)[0].1, Val::F(0.5));
+        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base, 0)[0].1, Val::F(0.5));
     }
 }
