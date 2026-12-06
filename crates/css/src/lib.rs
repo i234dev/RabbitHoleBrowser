@@ -312,8 +312,11 @@ impl MediaAlternative {
                 ("prefers-color-scheme", "light") => true,
                 ("prefers-color-scheme", "dark") => false,
                 ("prefers-reduced-motion", _) => true,
-                ("hover", "hover") => true,
-                ("pointer", "fine") => true,
+                // A touch screen on Android, a mouse elsewhere.
+                ("hover" | "any-hover", "hover") => !cfg!(target_os = "android"),
+                ("hover" | "any-hover", "none") => cfg!(target_os = "android"),
+                ("pointer" | "any-pointer", "fine") => !cfg!(target_os = "android"),
+                ("pointer" | "any-pointer", "coarse") => cfg!(target_os = "android"),
                 ("scripting", "enabled") => env.scripting,
                 ("scripting", "none") => !env.scripting,
                 ("scripting", "initial-only") => false,

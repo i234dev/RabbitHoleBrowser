@@ -89,7 +89,7 @@ fn navigator_identity_is_consistent() {
     let major = rabbithole_engine::net::CHROME_MAJOR.to_string();
     let ua = eval(&engine, &mut page, "navigator.userAgent");
     assert!(ua.contains(&format!("Chrome/{major}.")), "{ua}");
-    assert_eq!(eval(&engine, &mut page, "navigator.userAgentData.brands.map(b => b.brand + '/' + b.version).join()"), format!("Chromium/{major},Google Chrome/{major},Not_A Brand/99"));
+    assert_eq!(eval(&engine, &mut page, "navigator.userAgentData.brands.map(b => b.brand + '/' + b.version).join()"), format!("Chromium/{major},RabbitHole/{major},Not_A Brand/99"));
     assert_eq!(eval(&engine, &mut page, "navigator.userAgentData.mobile + ' ' + (navigator.userAgentData === navigator.userAgentData) + ' ' + typeof navigator.userAgentData.platform"), "false true string");
     assert_eq!(eval(&engine, &mut page, "Object.prototype.toString.call(navigator.userAgentData)"), "[object NavigatorUAData]");
     assert_eq!(eval(&engine, &mut page, "JSON.stringify(navigator.userAgentData).indexOf('brands') >= 0"), "true");

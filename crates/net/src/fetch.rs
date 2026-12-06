@@ -1395,9 +1395,9 @@ impl Fetcher {
         let mut h: Vec<(String, RequestHeaderValue)> = Vec::with_capacity(20);
         let mode = req.mode.map(|m| m.as_str()).unwrap_or(default_mode(req.dest));
         if self.header_profile == HeaderProfile::Browser {
-            let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"Google Chrome\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
+            let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"RabbitHole\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
             h.push(("sec-ch-ua".into(), brand.into()));
-            h.push(("sec-ch-ua-mobile".into(), "?0".into()));
+            h.push(("sec-ch-ua-mobile".into(), mobile_hint().into()));
             h.push(("sec-ch-ua-platform".into(), platform_name().into()));
         }
         if req.dest.is_navigation() {
@@ -2208,20 +2208,30 @@ pub fn is_tracker_host(host: &str) -> bool {
 /// Chrome major version we present as.
 pub const CHROME_MAJOR: u32 = 142;
 
-/// A Chrome User-Agent string for the current OS (what Chromium-based
-/// browsers such as Edge or Brave also send).
+/// RabbitHole's User-Agent: Chrome's for the current OS (the reduced form
+/// Chrome sends, with `Mobile` on Android) followed by a `RabbitHole/`
+/// token, as Chromium-based browsers such as Edge add their own.
 pub fn default_user_agent() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+    if cfg!(target_os = "android") {
+        concat!("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
+    } else if cfg!(target_os = "windows") {
+        concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
     } else if cfg!(target_os = "macos") {
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+        concat!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
     } else {
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+        concat!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
     }
 }
 
+/// `Sec-CH-UA-Mobile`.
+fn mobile_hint() -> &'static str {
+    if cfg!(target_os = "android") { "?1" } else { "?0" }
+}
+
 fn platform_name() -> &'static str {
-    if cfg!(target_os = "windows") {
+    if cfg!(target_os = "android") {
+        "\"Android\""
+    } else if cfg!(target_os = "windows") {
         "\"Windows\""
     } else if cfg!(target_os = "macos") {
         "\"macOS\""
@@ -2274,9 +2284,9 @@ fn fetch_site(initiator: Option<&Url>, url: &Url) -> &'static str {
 pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Option<&Url>, accept_language: &str) -> Vec<(String, String)> {
     let mut h: Vec<(String, String)> = Vec::with_capacity(12);
     let mut push = |k: &str, v: &str| h.push((k.to_string(), v.to_string()));
-    let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"Google Chrome\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
+    let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"RabbitHole\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
     push("sec-ch-ua", &brand);
-    push("sec-ch-ua-mobile", "?0");
+    push("sec-ch-ua-mobile", mobile_hint());
     push("sec-ch-ua-platform", platform_name());
     let accept = default_accept(dest);
     let mode = default_mode(dest);

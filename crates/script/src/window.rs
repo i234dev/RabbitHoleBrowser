@@ -560,7 +560,9 @@ fn chromium_major(ua: &str) -> Option<String> {
 }
 
 fn ua_platform() -> &'static str {
-    if cfg!(windows) {
+    if cfg!(target_os = "android") {
+        "Android"
+    } else if cfg!(windows) {
         "Windows"
     } else if cfg!(target_os = "macos") {
         "macOS"
@@ -574,7 +576,7 @@ fn ua_brands(realm: &mut Realm, major: &str, full: bool) -> Value {
     let v = if full { format!("{major}.0.0.0") } else { major.to_string() };
     let nb = if full { "99.0.0.0" } else { "99" };
     let mut list = Vec::new();
-    for (b, ver) in [("Chromium", v.as_str()), ("Google Chrome", v.as_str()), ("Not_A Brand", nb)] {
+    for (b, ver) in [("Chromium", v.as_str()), ("RabbitHole", v.as_str()), ("Not_A Brand", nb)] {
         let o = object_from(realm, vec![("brand", Value::str(b)), ("version", Value::str(ver))]);
         list.push(o);
     }
@@ -602,7 +604,7 @@ fn uad_brands(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 fn uad_mobile(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(false))
+    Ok(Value::Bool(cfg!(target_os = "android")))
 }
 
 fn uad_platform(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -612,7 +614,7 @@ fn uad_platform(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value
 fn uad_low_entropy(realm: &mut Realm) -> Vec<(&'static str, Value)> {
     let major = current_ua_major();
     let brands = ua_brands(realm, &major, false);
-    vec![("brands", brands), ("mobile", Value::Bool(false)), ("platform", Value::str(ua_platform()))]
+    vec![("brands", brands), ("mobile", Value::Bool(cfg!(target_os = "android"))), ("platform", Value::str(ua_platform()))]
 }
 
 fn uad_to_json(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -639,12 +641,12 @@ fn uad_high_entropy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             "architecture" => Value::str(if cfg!(target_arch = "aarch64") { "arm" } else { "x86" }),
             "bitness" => Value::str(if cfg!(target_pointer_width = "64") { "64" } else { "32" }),
             "model" => Value::str(""),
-            "platformVersion" => Value::str(if cfg!(windows) { "10.0.0" } else if cfg!(target_os = "macos") { "10.15.7" } else { "" }),
+            "platformVersion" => Value::str(if cfg!(target_os = "android") { "10.0.0" } else if cfg!(windows) { "10.0.0" } else if cfg!(target_os = "macos") { "10.15.7" } else { "" }),
             "uaFullVersion" => Value::str(&format!("{major}.0.0.0")),
             "fullVersionList" => ua_brands(realm, &major, true),
             "wow64" => Value::Bool(false),
             "formFactors" => {
-                let d = Value::str("Desktop");
+                let d = Value::str(if cfg!(target_os = "android") { "Mobile" } else { "Desktop" });
                 realm.new_array_value(vec![d])
             }
             _ => continue,
@@ -676,7 +678,7 @@ fn make_navigator(realm: &mut Realm) -> ObjectId {
     realm.define_accessor(o, "languages", Some(nav_languages), None, ACC);
     for (k, v) in [
         ("language", Value::str("en-US")),
-        ("platform", Value::str(if cfg!(windows) { "Win32" } else if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" })),
+        ("platform", Value::str(if cfg!(target_os = "android") { "Linux armv8l" } else if cfg!(windows) { "Win32" } else if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" })),
         ("appName", Value::str("Netscape")),
         ("appCodeName", Value::str("Mozilla")),
         ("product", Value::str("Gecko")),
@@ -685,7 +687,7 @@ fn make_navigator(realm: &mut Realm) -> ObjectId {
         ("onLine", Value::Bool(true)),
         ("cookieEnabled", Value::Bool(true)),
         ("hardwareConcurrency", Value::Number(4.0)),
-        ("maxTouchPoints", Value::Number(0.0)),
+        ("maxTouchPoints", Value::Number(if cfg!(target_os = "android") { 5.0 } else { 0.0 })),
         ("doNotTrack", Value::Null),
         ("pdfViewerEnabled", Value::Bool(false)),
         ("webdriver", Value::Bool(false)),
