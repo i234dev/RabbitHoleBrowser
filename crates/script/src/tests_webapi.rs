@@ -5066,13 +5066,13 @@ fn csp_style_attribute_set_by_script_is_refused_and_reported() {
 fn reporting_observers_receive_csp_violation_reports() {
     let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\"></head>";
     let out = logs_of(html, r#"
-        console.log([typeof ReportingObserver, typeof Report, typeof ReportBody, typeof CSPViolationReportBody].join());
+        console.log([typeof ReportingObserver, typeof Report, typeof ReportBody, typeof CSPViolationReportBody, 'Report' in self].join());
         const fmt = (r) => [r.type, r.url, r.body.effectiveDirective, r.body.disposition, r.body.blockedURL, r.body.statusCode, r.body.lineNumber, r.body.sourceFile, r.body.originalPolicy].map(String).join(' ');
         fetch('/one').catch(() => {});
         const buffered = new ReportingObserver(function (reports) { console.log('buffered ' + reports.length + ' ' + (this === buffered) + ' ' + fmt(reports[0])); }, { buffered: true });
         buffered.observe();
         const live = new ReportingObserver(function (reports, observer) {
-          console.log('live ' + reports.length + ' ' + (observer === live) + ' ' + fmt(reports[0]) + ' ' + (reports[0].body instanceof CSPViolationReportBody) + ' ' + JSON.stringify(reports[0].toJSON().body.disposition));
+          console.log('live ' + reports.length + ' ' + (observer === live) + ' ' + fmt(reports[0]) + ' ' + (Object.getPrototypeOf(reports[0]) === Object.prototype && Object.getPrototypeOf(reports[0].body) === Object.prototype) + ' ' + Object.keys(reports[0].body).join());
           buffered.disconnect();
           live.disconnect();
           const t = new ReportingObserver(() => console.log('never'));
@@ -5088,10 +5088,10 @@ fn reporting_observers_receive_csp_violation_reports() {
         setTimeout(() => { fetch('/two').catch(() => {}); }, 10);
     "#);
     let line = |path: &str| format!("csp-violation https://example.test/dir/page.html?q=1 connect-src enforce https://example.test/{path} 200 null null connect-src 'none'");
-    assert_eq!(out[0], "function,function,function,function");
+    assert_eq!(out[0], "function,undefined,undefined,undefined,false");
     assert_eq!(out[1], format!("buffered 1 true {}", line("one")));
     assert_eq!(out[2], format!("buffered 1 true {}", line("two")));
-    assert_eq!(out[3], format!("live 1 true {} true \"enforce\"", line("two")));
+    assert_eq!(out[3], format!("live 1 true {} true blockedURL,columnNumber,disposition,documentURL,effectiveDirective,lineNumber,originalPolicy,referrer,sample,sourceFile,statusCode", line("two")));
     assert_eq!(out[4..], ["take 1", "again 0", "end"]);
 }
 

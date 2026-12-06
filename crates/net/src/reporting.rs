@@ -108,13 +108,13 @@ pub fn parse_reporting_endpoints(value: &str, base: &Url) -> Vec<(String, Url)> 
 /// camelCase attribute names; unknown values are `null`).
 pub fn csp_violation_body_json(violation: &Violation, document_url: &str, blocked_url: &str, sample: &str, status: u16) -> String {
     format!(
-        "{{\"documentURL\":{},\"referrer\":\"\",\"blockedURL\":{},\"effectiveDirective\":{},\"originalPolicy\":{},\"sourceFile\":null,\"sample\":{},\"disposition\":{},\"statusCode\":{status},\"lineNumber\":null,\"columnNumber\":null}}",
-        json_string(document_url),
+        "{{\"blockedURL\":{},\"columnNumber\":null,\"disposition\":{},\"documentURL\":{},\"effectiveDirective\":{},\"lineNumber\":null,\"originalPolicy\":{},\"referrer\":\"\",\"sample\":{},\"sourceFile\":null,\"statusCode\":{status}}}",
         json_string(blocked_url),
+        json_string(if violation.report_only { "report" } else { "enforce" }),
+        json_string(document_url),
         json_string(&violation.effective_directive),
         json_string(&violation.original_policy),
         json_string(sample),
-        json_string(if violation.report_only { "report" } else { "enforce" }),
     )
 }
 
@@ -158,7 +158,7 @@ mod tests {
         let json = csp_violation_report_json(&v, "https://example.test/", "https://x.test/i.png", "", 200, "UA/1");
         assert_eq!(
             json,
-            "[{\"type\":\"csp-violation\",\"age\":0,\"url\":\"https://example.test/\",\"user_agent\":\"UA/1\",\"body\":{\"documentURL\":\"https://example.test/\",\"referrer\":\"\",\"blockedURL\":\"https://x.test/i.png\",\"effectiveDirective\":\"img-src\",\"originalPolicy\":\"img-src 'none'; report-to g\",\"sourceFile\":null,\"sample\":\"\",\"disposition\":\"enforce\",\"statusCode\":200,\"lineNumber\":null,\"columnNumber\":null}}]"
+            "[{\"type\":\"csp-violation\",\"age\":0,\"url\":\"https://example.test/\",\"user_agent\":\"UA/1\",\"body\":{\"blockedURL\":\"https://x.test/i.png\",\"columnNumber\":null,\"disposition\":\"enforce\",\"documentURL\":\"https://example.test/\",\"effectiveDirective\":\"img-src\",\"lineNumber\":null,\"originalPolicy\":\"img-src 'none'; report-to g\",\"referrer\":\"\",\"sample\":\"\",\"sourceFile\":null,\"statusCode\":200}}]"
         );
     }
 }

@@ -325,15 +325,13 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         }
     }
     let document_uri = strip(&document_url);
-    if !worker {
-        // The Reporting API: the report reaches this global's observers,
-        // and the endpoint a `report-to` directive names.
-        let status = if document_url.is_http() { 200 } else { 0 };
-        let body = rabbithole_net::reporting::csp_violation_body_json(violation, &document_uri, blocked_uri, sample, status);
-        crate::reporting::generate(realm, "csp-violation", &document_uri, &body);
-        if send_report_to(violation, &document_url, &document_uri, &body) {
-            return;
-        }
+    // The Reporting API: the report reaches this global's observers, and
+    // (from a window) the endpoint a `report-to` directive names.
+    let status = if document_url.is_http() { 200 } else { 0 };
+    let body = rabbithole_net::reporting::csp_violation_body_json(violation, &document_uri, blocked_uri, sample, status);
+    crate::reporting::generate(realm, "csp-violation", &document_uri, &body);
+    if !worker && send_report_to(violation, &document_url, &document_uri, &body) {
+        return;
     }
     send_reports(violation, &document_uri, blocked_uri, sample);
 }

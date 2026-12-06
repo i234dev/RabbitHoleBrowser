@@ -499,6 +499,8 @@ impl ScriptHost {
             }
         };
         let source = rabbithole_net::decode_text(&response.body, response.charset.as_deref());
+        // The worker's URL is its script's final URL (after redirects).
+        let url = if response.url.is_http() { response.url.clone() } else { url };
         // The worker's referrer policy: its response's, or its creator's
         // for local schemes.
         let referrer_policy = if matches!(url.scheme.as_str(), "data" | "blob") {
