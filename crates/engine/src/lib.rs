@@ -447,6 +447,8 @@ pub struct LoadedPage {
     pub csp_headers: Vec<(String, bool)>,
     /// Stylesheet elements refused while loading (Subresource Integrity).
     pub(crate) style_refusals: Vec<StyleRefusal>,
+    /// The response's `X-Frame-Options` header values joined with ", ".
+    pub x_frame_options: Option<String>,
 }
 
 const MAX_IMPORT_DEPTH: usize = 4;
@@ -622,6 +624,10 @@ impl Loader {
                 None
             }
         }).collect();
+        let xfo: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-frame-options")).map(|(_, v)| v.as_str()).collect();
+        if !xfo.is_empty() {
+            page.x_frame_options = Some(xfo.join(", "));
+        }
         let essence = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if !essence.is_empty() && (essence.starts_with("text/html") || essence.contains("xml")) {
             page.doc.content_type = essence;
@@ -786,6 +792,7 @@ impl Loader {
             referrer_policy: None,
             csp_headers: Vec::new(),
             style_refusals,
+            x_frame_options: None,
         }
     }
 
@@ -1753,6 +1760,9 @@ pub struct Page {
     pub(crate) frame_scripts_disabled: bool,
     /// The hosting sandbox prevents sharing the creator's origin.
     pub(crate) frame_origin_sandboxed: bool,
+    /// Origins of this frame's ancestors, nearest first (`"null"` when
+    /// opaque); empty for a top-level page.
+    pub(crate) frame_ancestor_origins: Vec<String>,
     /// An owner in the frame chain has no rendered box.
     pub(crate) frame_hidden: bool,
     /// Documents of this page's `<iframe>` elements.
@@ -2155,6 +2165,7 @@ impl Engine {
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
             frame_origin: frame.and_then(|f| f.origin),
             frames: frames::Frames::default(),

@@ -177,6 +177,102 @@ pub fn check_style_element(policies: &[Policy], url: &Url, nonce: Option<&str>, 
     out
 }
 
+/// Check a framed response against its `frame-ancestors` directives (CSP3
+/// §6.4.2): per policy that has the directive (no fallback), every ancestor
+/// origin (`"https://host:port"` or `"null"` for an opaque origin, nearest
+/// first) must match its source list, `'self'` being the response's origin.
+/// Paths never apply.
+pub fn check_frame_ancestors(policies: &[Policy], ancestors: &[String]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for p in policies {
+        let Some(list) = p.directive("frame-ancestors") else { continue };
+        let all = ancestors.iter().all(|a| Url::parse_absolute(a).filter(|_| a != "null").is_some_and(|u| matches_source_list(&u, list, &p.self_url, true)));
+        if !all {
+            out.push(Violation { effective_directive: "frame-ancestors".to_string(), violated_directive: "frame-ancestors".to_string(), original_policy: p.serialized.clone(), report_only: p.report_only });
+        }
+    }
+    out
+}
+
+/// `X-Frame-Options` check for a framed response (HTML "check a navigation
+/// response's adherence to X-Frame-Options"): `header_value` is all the
+/// header values joined with ", "; origins are serialized (`"null"` when
+/// opaque). Returns whether the navigation must be blocked.
+pub fn x_frame_options_blocks(header_value: &str, response_origin: &str, ancestor_origins: &[String]) -> bool {
+    // "Get, decode, and split": commas inside quoted strings do not split.
+    let mut items: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut chars = header_value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quote = !in_quote;
+                cur.push(c);
+            }
+            '\\' if in_quote => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ',' if !in_quote => items.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    items.push(cur);
+    let mut set: Vec<String> = Vec::new();
+    for item in items {
+        let v = item.trim_matches(|c| c == ' ' || c == '\t').to_ascii_lowercase();
+        if !set.contains(&v) {
+            set.push(v);
+        }
+    }
+    let has = |name: &str| set.iter().any(|v| v == name);
+    if set.len() > 1 {
+        return has("deny") || has("allowall") || has("sameorigin");
+    }
+    if has("deny") {
+        return true;
+    }
+    if has("sameorigin") {
+        return ancestor_origins.iter().any(|a| a != response_origin || a == "null");
+    }
+    false
+}
+
+/// The `application/csp-report` JSON body of a violation report (CSP3 §5.3,
+/// the deprecated format).
+pub fn csp_report_body(violation: &Violation, document_uri: &str, blocked_uri: &str, sample: &str, status: u16) -> String {
+    let field = |k: &str, v: &str| format!("\"{k}\":{}", json_string(v));
+    format!(
+        "{{\"csp-report\":{{{},{},{},{},{},{},{},\"status-code\":{status},\"line-number\":0,\"column-number\":0,{}}}}}",
+        field("document-uri", document_uri),
+        field("referrer", ""),
+        field("violated-directive", &violation.effective_directive),
+        field("effective-directive", &violation.effective_directive),
+        field("original-policy", &violation.original_policy),
+        field("disposition", if violation.report_only { "report" } else { "enforce" }),
+        field("blocked-uri", blocked_uri),
+        field("script-sample", sample),
+    )
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Check inline content (a `<script>` or `<style>` element's text) for
 /// `effective` (`script-src-elem`, `style-src-elem`): allowed by a
 /// matching `'nonce-…'`, a matching hash source (`hash` returns the
@@ -435,5 +531,30 @@ mod tests {
         assert_eq!(check_style_element(&p, &far, None, false).len(), 1);
         assert!(check_style_element(&p, &u("http://example.test:8000/a.css"), None, false).is_empty());
         assert_eq!(check_style_element(&p, &far, Some("n"), false)[..].len(), 0);
+        // frame-ancestors and X-Frame-Options.
+        let framed = u("https://app.test/frame");
+        let org = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let p = parse_header("frame-ancestors 'self' https://*.ok.test", &framed, false);
+        assert!(check_frame_ancestors(&p, &org(&["https://app.test", "https://a.ok.test"])).is_empty());
+        assert_eq!(check_frame_ancestors(&p, &org(&["https://app.test", "https://evil.test"])).len(), 1);
+        assert_eq!(check_frame_ancestors(&p, &org(&["http://app.test"])).len(), 1);
+        let p = parse_header("frame-ancestors 'none'", &framed, true);
+        let v = check_frame_ancestors(&p, &org(&["https://app.test"]));
+        assert!(v.len() == 1 && v[0].report_only && v[0].violated_directive == "frame-ancestors");
+        let p = parse_header("frame-ancestors *", &framed, false);
+        assert!(check_frame_ancestors(&p, &org(&["https://x.test"])).is_empty());
+        assert_eq!(check_frame_ancestors(&p, &org(&["null"])).len(), 1);
+        assert!(check_frame_ancestors(&parse_header("default-src 'none'", &framed, false), &org(&["https://x.test"])).is_empty());
+        let xfo = |h: &str, anc: &[&str]| x_frame_options_blocks(h, "https://app.test", &org(anc));
+        assert!(xfo("SAMEORIGIN, DENY", &[]) && xfo("SAMEORIGIN,INVALID", &[]));
+        assert!(!xfo("INVALID,INVALID2", &[]) && !xfo("\"DENY\"", &[]) && !xfo("\u{b}DENY", &[]));
+        assert!(xfo("  DENY ", &[]) && xfo("deny", &[]) && !xfo("", &[]) && !xfo("invalid", &[]));
+        assert!(xfo("deny,deny", &[]));
+        assert!(!xfo("sameorigin", &["https://app.test", "https://app.test"]));
+        assert!(xfo("sameorigin", &["https://app.test", "https://other.test"]));
+        assert!(xfo("sameorigin", &["null"]));
+        assert!(!xfo("\"a,b\"", &[]));
+        let body = csp_report_body(&check_frame_ancestors(&parse_header("frame-ancestors 'none'; report-uri /r", &framed, false), &org(&["https://x.test"]))[0], "https://app.test/frame", "https://app.test/frame", "", 200);
+        assert!(body.contains("\"effective-directive\":\"frame-ancestors\"") && body.contains("\"disposition\":\"enforce\""));
     }
 }

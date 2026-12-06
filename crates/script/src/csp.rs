@@ -336,18 +336,7 @@ fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sa
     let Some(endpoints) = policy.directive("report-uri").filter(|e| !e.is_empty()) else { return };
     let document_url = with_env(|env| env.document_url());
     let status = if document_url.is_http() { 200 } else { 0 };
-    let field = |k: &str, v: &str| format!("\"{k}\":{}", json_string(v));
-    let body = format!(
-        "{{\"csp-report\":{{{},{},{},{},{},{},{},\"status-code\":{status},\"line-number\":0,\"column-number\":0,{}}}}}",
-        field("document-uri", document_uri),
-        field("referrer", ""),
-        field("violated-directive", &violation.effective_directive),
-        field("effective-directive", &violation.effective_directive),
-        field("original-policy", &violation.original_policy),
-        field("disposition", if violation.report_only { "report" } else { "enforce" }),
-        field("blocked-uri", blocked_uri),
-        field("script-sample", sample),
-    );
+    let body = csp::csp_report_body(violation, document_uri, blocked_uri, sample, status);
     for endpoint in endpoints {
         let Some(url) = document_url.join(endpoint).filter(|u| u.is_http()) else { continue };
         let request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })
@@ -358,21 +347,6 @@ fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sa
         request.dest = rabbithole_net::Destination::Empty;
         let _ = with_env(|env| env.fetch_background(request));
     }
-}
-
-fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// The CSP list a worker started from `url` gets: its response's policies,
