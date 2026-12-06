@@ -2220,3 +2220,37 @@ fn group_clips_skip_escaping_positioned_descendants() {
     assert_eq!(px(10, 10), half, "one group: overlap composites once");
     assert_eq!(px(110, 10), 0xffffff, "outer clip still applies");
 }
+
+#[test]
+fn safe_justify_self_falls_back_to_start_when_overflowing() {
+    for (value, x) in [("safe end", 0.0), ("unsafe end", -10.0)] {
+        let fx = Fixture::new("<section><article></article></section>", &format!("body{{margin:0}} section{{width:40px}} article{{width:50px;height:5px;justify-self:{value}}}"));
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "article")[0].rect.x, x, "{value}");
+    }
+}
+
+#[test]
+fn justify_self_aligns_and_stretches_orthogonal_blocks() {
+    for (value, w, x) in [("center", 20.0, 10.0), ("stretch", 40.0, 0.0)] {
+        let fx = Fixture::new("<section><article><p></p></article></section>", &format!("body{{margin:0}} section{{width:40px}} article{{writing-mode:vertical-lr;justify-self:{value}}} p{{margin:0;width:20px;height:20px}}"));
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!((r.x, r.w), (x, w), "{value}");
+    }
+}
+
+#[test]
+fn align_content_on_blocks_counts_floats_and_overflow() {
+    let fx = Fixture::new(
+        "<section><aside></aside><p>x</p></section>",
+        "body{margin:0} section{height:50px;align-content:center} aside{float:right;width:5px;height:20px} p{margin:0;height:10px}",
+    );
+    let tree = fx.layout();
+    assert_eq!(fx.find(&tree, "p")[0].rect.y, 15.0);
+    for (value, y) in [("unsafe end", -20.0), ("end", 0.0)] {
+        let fx = Fixture::new("<section><p></p></section>", &format!("body{{margin:0}} section{{height:10px;align-content:{value}}} p{{margin:0;height:30px}}"));
+        let tree = fx.layout();
+        assert_eq!(fx.find(&tree, "p")[0].rect.y, y, "{value}");
+    }
+}

@@ -162,7 +162,7 @@ pub(crate) struct Layouter<'a> {
     center_blocks: bool,
     /// The containing block of the block children being laid out is
     /// right-to-left (over-constrained margins resolve by its direction).
-    cb_rtl: bool,
+    pub(crate) cb_rtl: bool,
     /// The containing block of the absolutely positioned boxes being laid
     /// out is right-to-left (over-constrained insets resolve by it).
     abs_cb_rtl: bool,
@@ -246,7 +246,7 @@ pub(crate) struct StaticRect {
 /// and `stretch`, which keep the CSS 2.1 placement. `rtl` is the
 /// direction of the alignment container, `own_rtl` the box's own (for
 /// `self-*`); `inline` says whether this is the inline axis.
-fn abs_align_fraction(align: ItemAlign, mods: rabbithole_style::AlignMods, rtl: bool, own_rtl: bool, inline: bool) -> Option<f32> {
+pub(crate) fn abs_align_fraction(align: ItemAlign, mods: rabbithole_style::AlignMods, rtl: bool, own_rtl: bool, inline: bool) -> Option<f32> {
     use rabbithole_style::AlignPos;
     let start = |reversed: bool| if reversed { 1.0 } else { 0.0 };
     Some(match (mods.pos, align) {
@@ -1136,8 +1136,12 @@ impl<'a> Layouter<'a> {
         // its content box, whatever its height (Material fields with
         // `height: 28px; padding: 13px 15px`, short boxes with a large
         // line-height, ...). Reused contents were centered already.
-        if !b.reused_layout && b.pseudo.is_none() && (h - content_h).abs() > 0.01 {
-            self.align_block_contents(b, &style, h, content_h);
+        if !b.reused_layout && b.pseudo.is_none() {
+            if style.align_content != rabbithole_style::ContentDistribution::Stretch {
+                self.align_block_contents(b, &style, h, float_extent.map_or(content_h, |fe| content_h.max(fe)));
+            } else if (h - content_h).abs() > 0.01 {
+                self.align_block_contents(b, &style, h, content_h);
+            }
         }
         if explicit_h.is_some() || (h - content_h).abs() > 0.01 {
             // A definite or clamped height separates the last child's
@@ -1223,16 +1227,25 @@ impl<'a> Layouter<'a> {
         };
         if center {
             crate::table::translate_contents(b, 0.0, (h - content_h) / 2.0);
-        } else if h > content_h && matches!(b.formatting, Formatting::Block | Formatting::Inline) && b.kind != BoxKind::TableCell {
+        } else if style.align_content != rabbithole_style::ContentDistribution::Stretch && matches!(b.formatting, Formatting::Block | Formatting::Inline) && b.kind != BoxKind::TableCell {
             // `align-content` on a block container (CSS Align §5.4):
-            // the contents as one alignment subject.
-            let shift = match style.align_content {
-                rabbithole_style::ContentDistribution::Center | rabbithole_style::ContentDistribution::SpaceAround | rabbithole_style::ContentDistribution::SpaceEvenly => (h - content_h) / 2.0,
-                rabbithole_style::ContentDistribution::FlexEnd => h - content_h,
-                _ => 0.0,
+            // the contents (floats included) as one alignment subject.
+            use rabbithole_style::{AlignFlags, ContentDistribution as CD};
+            let free = h - content_h;
+            let frac = if style.align_content_flags.has(AlignFlags::BASELINE) {
+                if style.align_content_flags.has(AlignFlags::LAST) { 1.0 } else { 0.0 }
+            } else {
+                match style.align_content {
+                    CD::Center | CD::SpaceAround | CD::SpaceEvenly => 0.5,
+                    CD::FlexEnd => 1.0,
+                    _ => 0.0,
+                }
             };
-            if shift > 0.0 {
+            let shift = if free < 0.0 && !style.align_content_flags.has(AlignFlags::UNSAFE) { 0.0 } else { free * frac };
+            if shift.abs() > 0.001 {
                 crate::table::translate_contents(b, 0.0, shift);
+                // A shifted layout is never reused.
+                b.layout_cache = None;
             }
         }
     }
@@ -1780,7 +1793,10 @@ impl<'a> Layouter<'a> {
                             // `justify-self` aligns a sized block in its
                             // containing block (CSS Align §6.1).
                             let own_rtl = style.direction == rabbithole_style::Direction::Rtl;
-                            match abs_align_fraction(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), self.cb_rtl, own_rtl, true) {
+                            let mods = rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags);
+                            // `safe`: an overflowing box aligns as `start`.
+                            let frac = if mods.safe && rem - l - r < 0.0 { Some(if self.cb_rtl { 1.0 } else { 0.0 }) } else { abs_align_fraction(style.justify_self, mods, self.cb_rtl, own_rtl, true) };
+                            match frac {
                                 Some(f) => {
                                     let left = l + (rem - l - r) * f;
                                     (w, left, rem - left)

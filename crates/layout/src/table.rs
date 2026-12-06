@@ -965,7 +965,7 @@ impl<'a> Layouter<'a> {
                 collapsed_rows[r] = true;
             }
         }
-        let baseline_aligned = |s: &ComputedStyle| !matches!(s.vertical_align, VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom);
+        let baseline_aligned = |s: &ComputedStyle| !matches!(cell_vertical_align(s), VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom);
         for (i, info) in g.cells.iter().enumerate() {
             if baseline_aligned(&cell_ref(b, info).style) {
                 row_base[info.row] = row_base[info.row].max(measured[i].baseline);
@@ -1112,7 +1112,7 @@ impl<'a> Layouter<'a> {
                 false
             };
             let slack = (total_h - measurement.occupied_height).max(0.0);
-            let shift = match cell.style.vertical_align {
+            let shift = match cell_vertical_align(&cell.style) {
                 VerticalAlign::Top => 0.0,
                 VerticalAlign::Middle => slack / 2.0,
                 VerticalAlign::Bottom => slack,
@@ -2029,5 +2029,23 @@ pub(crate) fn translate_contents(b: &mut LayoutBox, dx: f32, dy: f32) {
     let inside = b.style.establishes_fixed_containing_block();
     for c in &mut b.children {
         c.translate_with_parent(dx, dy, inside);
+    }
+}
+
+/// The vertical alignment of a table cell's content: a non-`normal`
+/// `align-content` replaces `vertical-align` (CSS Align §5.4).
+fn cell_vertical_align(s: &ComputedStyle) -> VerticalAlign {
+    use rabbithole_style::{AlignFlags, ContentDistribution as CD};
+    if s.align_content == CD::Stretch && (s.align_content_flags.has(AlignFlags::NORMAL) || !s.align_content_flags.has(AlignFlags::BASELINE)) {
+        return s.vertical_align;
+    }
+    if s.align_content_flags.has(AlignFlags::BASELINE) {
+        return if s.align_content_flags.has(AlignFlags::LAST) { VerticalAlign::Bottom } else { VerticalAlign::Baseline };
+    }
+    match s.align_content {
+        CD::FlexStart | CD::SpaceBetween => VerticalAlign::Top,
+        CD::Center | CD::SpaceAround | CD::SpaceEvenly => VerticalAlign::Middle,
+        CD::FlexEnd => VerticalAlign::Bottom,
+        _ => s.vertical_align,
     }
 }

@@ -19,7 +19,7 @@ use crate::block::{Cb, Layouter, Margins, WidthMode};
 use crate::float::Bfc;
 use crate::tree::{BoxKind, Flow, Formatting, InlineItem, LayoutBox, WmKind};
 use rabbithole_gfx::{Matrix, Rect};
-use rabbithole_style::{ComputedStyle, Display, Edges, Float, Length, Position, WritingMode};
+use rabbithole_style::{ComputedStyle, Display, Edges, Float, ItemAlign, Length, Position, WritingMode};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -546,8 +546,12 @@ impl<'a> Layouter<'a> {
             _ if cell_contents && cb.height.is_some() => WidthMode::Fill,
             _ => WidthMode::ShrinkToFit,
         };
+        // Normal block flow aligns the wrapper with `justify-self`.
+        let in_flow = !is_root && !cell_contents && matches!(mode, WidthMode::Fill);
         let forced_block = match mode {
             WidthMode::Fixed(wv) if !is_root => Some(wv),
+            // `justify-self: stretch` stretches an auto physical width.
+            WidthMode::Fill if in_flow && phys.justify_self == ItemAlign::Stretch && phys.width.is_auto() => Some((cbw - ml - mr).max(0.0)),
             _ => None,
         };
         let lcb = Cb { x: 0.0, width: avail, height: Some((cbw - ml - mr).max(0.0)) };
@@ -599,6 +603,18 @@ impl<'a> Layouter<'a> {
         // A combined-upright run wider than its 1em box is squeezed into it.
         let squeeze = if w.wm_tcy { tcy_squeeze(r) } else { None };
         let mut x = if is_root && rl { cb.x + cb.width - pw - mr } else { cb.x + ml };
+        if in_flow {
+            // `justify-self` (CSS Align §6.1) in the free space.
+            let free = cbw - ml - mr - pw;
+            let start = if self.cb_rtl { 1.0 } else { 0.0 };
+            let mods = rabbithole_style::AlignMods::of_item(phys.justify_self, phys.justify_self_flags);
+            let f = crate::block::abs_align_fraction(phys.justify_self, mods, self.cb_rtl, kind == WmKind::Cw, true);
+            let mut f = f.unwrap_or(start);
+            if mods.safe && free < 0.0 {
+                f = start;
+            }
+            x = cb.x + ml + free * f;
+        }
         // The horizontal contents of a cell in a vertical table: the cell's
         // `vertical-align` acts in their block axis, the physical vertical
         // one, which is the table space's inline axis.
