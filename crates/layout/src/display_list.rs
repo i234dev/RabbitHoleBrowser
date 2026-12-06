@@ -278,6 +278,10 @@ impl DisplayList {
                 // layers now. A fixed layer can keep a snapshot of them.
                 match layers.last_mut() {
                     Some(last) if fixed > 0 && matches!(open, Some(LayerKind::Fixed)) => last.0 = LayerKind::FixedBackdrop,
+                    // A sticky box keeps one too, moving with it.
+                    Some(last) if matches!(open, Some(LayerKind::Sticky(_))) => {
+                        if let Some(LayerKind::Sticky(n)) = open { last.0 = LayerKind::StickyBackdrop(n); }
+                    }
                     _ => return Err("unsupported-effect"),
                 }
             }
@@ -316,6 +320,9 @@ pub enum LayerKind {
     /// A page-scrolled `position: sticky` box (index into
     /// [`DisplayList::sticky`]).
     Sticky(usize),
+    /// A sticky box that filters or blends with what is below it: like
+    /// [`LayerKind::FixedBackdrop`], over a snapshot of the page below.
+    StickyBackdrop(usize),
 }
 
 /// See [`DisplayList::layer_plan`].

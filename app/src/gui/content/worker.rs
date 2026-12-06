@@ -1333,10 +1333,20 @@ impl Worker {
                     if !layer.is_empty() { layers.push(Arc::new(layer)); }
                     continue;
                 }
+                if let LayerKind::StickyBackdrop(n) = *kind {
+                    // Depends on the pixels below: painted every frame.
+                    let t = Instant::now();
+                    let below = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
+                    let motion = LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll };
+                    let layer = PageLayer::scrolling_backdrop(items, w, h, s, &page.fonts, origin, fixed_origin, motion, &below);
+                    debug_time("sticky backdrop layer", t);
+                    if !layer.is_empty() { layers.push(Arc::new(layer)); }
+                    continue;
+                }
                 let (motion, key) = match *kind {
                     LayerKind::Fixed | LayerKind::FixedBackdrop => (LayerMotion::Fixed, (w, self.view.height, s, fonts, (0.0, 0.0), (0.0, 0.0))),
                     LayerKind::Scroll => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
-                    LayerKind::Sticky(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
+                    LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
                 };
                 let reuse = self.layer_cache.iter().position(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items));
                 let layer = match reuse {
@@ -2363,6 +2373,20 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
     let area = Rect::new(0.0, 0.0, w as f32, height as f32);
     for layer in layers {
         layer.paint(&mut below, area, layer.position(area, at, at, scroll, s));
+    }
+    below
+}
+
+/// The page canvas with `layers` composited where they show at the
+/// frame's own scroll (canvas coordinates).
+fn canvas_below(cv: &Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32), layers: &[Arc<PageLayer>]) -> Canvas {
+    let mut below = Canvas::new(cv.width, cv.height);
+    below.data.copy_from_slice(&cv.data);
+    let area = Rect::new(0.0, 0.0, cv.width as f32, cv.height as f32);
+    let fixed_at = ((fixed_origin.0 * s).round(), (fixed_origin.1 * s).round());
+    for layer in layers {
+        let at = if layer.motion == LayerMotion::Fixed { fixed_at } else { layer.position(area, (0.0, 0.0), (0.0, 0.0), scroll, s) };
+        layer.paint(&mut below, area, at);
     }
     below
 }

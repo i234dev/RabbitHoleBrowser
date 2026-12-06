@@ -1517,6 +1517,15 @@ fn layer_plan_promotes_page_scrolled_sticky_boxes_only() {
 }
 
 #[test]
+fn layer_plan_promotes_a_sticky_box_with_a_backdrop_filter() {
+    use crate::LayerKind::StickyBackdrop;
+    let fx = Fixture::new("<header>Menu</header><main></main>",
+        "body{margin:0} header{position:sticky;top:0;height:40px;backdrop-filter:blur(8px);background:rgba(0,0,0,.5)} main{height:3000px}");
+    let plan = fx.display_list().layer_plan().unwrap();
+    assert_eq!(layer_kinds(&plan)[0], StickyBackdrop(0));
+}
+
+#[test]
 fn layer_plan_keeps_effects_that_read_the_page_in_one_canvas() {
     for css in ["#over{position:relative;z-index:2;height:40px;mix-blend-mode:multiply;background:blue}",
                 "#over{position:relative;z-index:2;height:40px;backdrop-filter:blur(4px)}"] {

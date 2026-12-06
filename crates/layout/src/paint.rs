@@ -437,18 +437,7 @@ impl PageLayer {
     /// pixels however the canvas origin and the scroll change.
     #[allow(clippy::too_many_arguments)]
     pub fn scrolling(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion) -> Self {
-        let shift = match motion {
-            LayerMotion::Sticky { patch, viewport, at } => {
-                let offset = |x: f32, y: f32| patch.offset(Rect::new(x, y, viewport.0, viewport.1));
-                let (d, right, left, down, up) = (offset(at.0, at.1), offset(at.0 + 1.0, at.1), offset(at.0 - 1.0, at.1), offset(at.0, at.1 + 1.0), offset(at.0, at.1 - 1.0));
-                let follows = |a: f32, b: f32| (a - b - 1.0).abs() < 1e-3;
-                let snap = |o: f32, t: f32| (o - t) * scale - ((o - t) * scale).round();
-                let x = if follows(right.0, d.0) || follows(d.0, left.0) { snap(origin.0, at.0) } else { 0.0 };
-                let y = if follows(down.1, d.1) || follows(d.1, up.1) { snap(origin.1, at.1) } else { 0.0 };
-                (x, y)
-            }
-            _ => (0.0, 0.0),
-        };
+        let shift = sticky_shift(motion, origin, scale);
         // Only raster the rows the run can paint, when they are known.
         let rows = crate::damage::run_bounds(items, origin).map(|b| {
             let y0 = ((b.y * scale + shift.1).floor() - 2.0).clamp(0.0, h as f32) as u32;
@@ -466,6 +455,49 @@ impl PageLayer {
             paint_items(items, canvas, fonts, origin.0, origin.1, view, fixed_origin);
             canvas.pop_transform();
         })
+    }
+
+    /// A page-scrolled sticky run that reads the pixels below it (see
+    /// [`PageLayer::fixed_backdrop`]), painted over `below`: the page
+    /// canvas at `origin` with the layers under the run. Where such an
+    /// effect draws, the layer is a snapshot that moves with the box until
+    /// the next repaint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scrolling_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion, below: &Canvas) -> Self {
+        let shift = sticky_shift(motion, origin, scale);
+        let full = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let regions: Vec<Rect> = match backdrop_regions(items) {
+            Some(regions) => regions.into_iter()
+                .map(|r| Rect::new((r.x - origin.0) * scale + shift.0, (r.y - origin.1) * scale + shift.1, r.w * scale, r.h * scale).intersect(&full))
+                .filter(|r| !r.is_empty()).collect(),
+            None => vec![crate::damage::run_bounds(items, origin)
+                .map(|b| Rect::new(0.0, b.y * scale + shift.1, w as f32, b.h * scale).intersect(&full))
+                .unwrap_or(full)],
+        };
+        let plain: Vec<DisplayItem> = items.iter()
+            .filter(|i| !matches!(i, DisplayItem::BackdropFilter { .. } | DisplayItem::LayerBlend(_) | DisplayItem::Blended { .. }))
+            .cloned().collect();
+        let layer = Self::scrolling(&plain, w, h, scale, fonts, origin, fixed_origin, motion);
+        let mut page = Canvas::new(w, h);
+        page.data.copy_from_slice(&below.data[..(w * h) as usize]);
+        page.push_transform([scale, 0.0, 0.0, scale, shift.0, shift.1]);
+        paint_items(items, &mut page, fonts, origin.0, origin.1, full, fixed_origin);
+        page.pop_transform();
+        let width = w as usize;
+        let mut pixels = vec![0u32; width * h as usize];
+        for (bounds, band) in &layer.bands {
+            let y0 = bounds.y as usize;
+            pixels[y0 * width..y0 * width + band.pixels.len()].copy_from_slice(&band.pixels);
+        }
+        for r in regions {
+            let (x0, x1) = (r.x.max(0.0).floor() as usize, (r.right().ceil() as usize).min(width));
+            for y in r.y.max(0.0).floor() as usize..(r.bottom().ceil() as usize).min(h as usize) {
+                for x in x0..x1 {
+                    pixels[y * width + x] = page.data[y * width + x] & 0xffffff | 0xff00_0000;
+                }
+            }
+        }
+        Self { bands: Self::bands(width, 0, &pixels), motion }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -497,6 +529,23 @@ impl PageLayer {
         for (bounds, band) in &self.bands {
             band.paint(dst, bounds.translate(at.0, at.1), area);
         }
+    }
+}
+
+/// Sub-pixel offset that keeps a stuck sticky box at its exact viewport
+/// position (see [`PageLayer::scrolling`]).
+fn sticky_shift(motion: LayerMotion, origin: (f32, f32), scale: f32) -> (f32, f32) {
+    match motion {
+        LayerMotion::Sticky { patch, viewport, at } => {
+            let offset = |x: f32, y: f32| patch.offset(Rect::new(x, y, viewport.0, viewport.1));
+            let (d, right, left, down, up) = (offset(at.0, at.1), offset(at.0 + 1.0, at.1), offset(at.0 - 1.0, at.1), offset(at.0, at.1 + 1.0), offset(at.0, at.1 - 1.0));
+            let follows = |a: f32, b: f32| (a - b - 1.0).abs() < 1e-3;
+            let snap = |o: f32, t: f32| (o - t) * scale - ((o - t) * scale).round();
+            let x = if follows(right.0, d.0) || follows(d.0, left.0) { snap(origin.0, at.0) } else { 0.0 };
+            let y = if follows(down.1, d.1) || follows(d.1, up.1) { snap(origin.1, at.1) } else { 0.0 };
+            (x, y)
+        }
+        _ => (0.0, 0.0),
     }
 }
 
