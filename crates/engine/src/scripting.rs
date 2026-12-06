@@ -2670,6 +2670,12 @@ pub fn mouse_init(x: f32, y: f32, button: u8, ctrl: bool, shift: bool, alt: bool
 }
 
 /// Build a keyboard event init.
+/// Whether an uncanceled `keydown` of `key` is followed by `keypress`
+/// (keys that produce a character, and Enter), as browsers do.
+pub fn key_fires_keypress(key: &str, ctrl: bool, meta: bool) -> bool {
+    !ctrl && !meta && (key.chars().count() == 1 || key == "Enter")
+}
+
 pub fn key_init(key: &str, code: &str, ctrl: bool, shift: bool, alt: bool, meta: bool, repeat: bool) -> EventInit {
     EventInit {
         bubbles: true,

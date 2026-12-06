@@ -2391,6 +2391,13 @@ fn key_into_page(engine: &Engine, page: &mut Page, key: &str, code: &str, presse
     let Some(target) = target else { return ScriptOutcome::default() };
     let init = crate::scripting::key_init(key, code, m.ctrl, m.shift, m.alt, m.meta, false);
     let mut out = engine.dispatch_event(page, target, if pressed { "keydown" } else { "keyup" }, init);
+    if pressed && !out.default_prevented && out.navigation.is_none() && crate::scripting::key_fires_keypress(key, m.ctrl, m.meta) {
+        let init = crate::scripting::key_init(key, code, m.ctrl, m.shift, m.alt, m.meta, false);
+        let press = engine.dispatch_event(page, target, "keypress", init);
+        // A canceled keypress suppresses the character's insertion.
+        out.default_prevented |= press.default_prevented;
+        out.merge(press);
+    }
     if let Some(summary) = engine.summary_key_default(page, key, pressed, out.default_prevented || out.navigation.is_some(), m) {
         out.merge(summary);
         return out;

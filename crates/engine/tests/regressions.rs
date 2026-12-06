@@ -2028,3 +2028,20 @@ fn editing_history_replays_the_latest_edit_across_focused_controls() {
         "true|A||a");
     assert_eq!(eval(&e, &mut page, "b.remove();document.queryCommandEnabled('redo')"), "false");
 }
+
+#[test]
+fn printable_keys_fire_keypress_after_an_uncanceled_keydown() {
+    // Terminal emulators take letters in keydown but Space in keypress.
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<textarea></textarea>");
+    eval(&e, &mut page, r#"
+        var t = document.querySelector('textarea'), sent = [];
+        t.focus();
+        t.addEventListener('keydown', ev => { if (ev.keyCode >= 48) { sent.push(ev.key); ev.preventDefault(); } });
+        t.addEventListener('keypress', ev => { sent.push('press:' + ev.charCode); ev.preventDefault(); });
+    "#);
+    for (key, code) in [("a", "KeyA"), (" ", "Space"), ("b", "KeyB"), ("Shift", "ShiftLeft")] {
+        e.key_input(&mut page, key, code, true, Modifiers::default());
+    }
+    assert_eq!(eval(&e, &mut page, "sent.join(',') + '|' + t.value"), "a,press:32,b|");
+}

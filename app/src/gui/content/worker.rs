@@ -11,7 +11,7 @@ use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayoutBox};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
-use rabbithole_engine::scripting::{input_event_init, input_init, key_init, plain_init};
+use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
 use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
 use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
@@ -2111,6 +2111,11 @@ impl Worker {
         let m = k.mods;
         let init = key_init(&k.key, &k.code, m.ctrl, m.shift, m.alt, m.meta, k.repeat);
         let (prevented, navigated) = self.dispatch_to(target, if k.pressed { "keydown" } else { "keyup" }, init);
+        if prevented || navigated || !k.pressed || !key_fires_keypress(&k.key, m.ctrl, m.meta) {
+            return prevented || navigated;
+        }
+        let init = key_init(&k.key, &k.code, m.ctrl, m.shift, m.alt, m.meta, k.repeat);
+        let (prevented, navigated) = self.dispatch_to(target, "keypress", init);
         prevented || navigated
     }
 
