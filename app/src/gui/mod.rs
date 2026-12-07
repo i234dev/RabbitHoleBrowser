@@ -12,6 +12,9 @@ pub mod bench;
 pub mod chrome;
 pub mod console;
 pub mod content;
+pub mod crash;
+#[cfg(target_os = "android")]
+pub mod crash_native;
 pub mod browsing_context;
 pub mod downloads;
 pub mod input;
@@ -249,6 +252,8 @@ pub struct App {
     /// Transient banners for script dialogs (`alert`, ...).
     pub(crate) toasts: Vec<(String, Instant)>,
     pub(crate) save_prompt: Option<SavePrompt>,
+    /// Unread crash reports exist: the "closed unexpectedly" bar is shown.
+    pub(crate) crash_banner: bool,
     pub(crate) scroll_anim: Option<ScrollAnim>,
     /// The session changed since it was last saved.
     pub(crate) session_dirty: bool,
@@ -358,6 +363,7 @@ impl App {
             panel: Panel::Console,
             toasts: Vec::new(),
             save_prompt: None,
+            crash_banner: crash::global_dir().is_some_and(|d| !d.unread().is_empty()),
             scroll_anim: None,
             session_dirty: false,
             session_saved: Instant::now(),
@@ -759,6 +765,8 @@ impl App {
             self.scroll_anim = None;
         }
         self.active = idx;
+        crash::event(format_args!("tab switch {idx}"));
+        self.note_tab_urls();
         self.tabs[idx].send(ToContent::SetActive(true));
         self.sync_view(idx);
         self.close_popups();
@@ -977,6 +985,7 @@ impl App {
             self.tabs[idx].send(ToContent::JavascriptUrl(url));
             return;
         }
+        crash::event(format_args!("nav start {url}"));
         let tab = &mut self.tabs[idx];
         tab.loading = Some(url.clone());
         tab.load_phase = None;
@@ -1028,6 +1037,7 @@ impl App {
             "downloads" => pages::downloads_page(&self.downloads.rows(), &self.download_dir().display().to_string(), self.settings.ask_download),
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
             "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private),
+            "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
             "version" | "about" => pages::version_page(self.engine.fonts.face_count(), &self.profile, self.cookies.lock().map(|j| j.len()).unwrap_or(0)),
             "blank" | "" => pages::blank_page(),
             other => pages::error_page(&format!("about:{other}"), "Unknown internal page."),
@@ -1061,6 +1071,10 @@ impl App {
                 let (verb, id) = path.split_once('/').map(|(v, i)| (v.to_string(), i.parse::<u64>().ok())).unwrap_or((path.clone(), None));
                 self.download_action(&verb, id);
                 self.show_about_page(idx, &about_page("downloads"), false);
+            }
+            "crash" => {
+                self.crash_action(&path, qv("name").as_deref());
+                self.show_about_page(idx, &about_page("crashes"), false);
             }
             "history" => {
                 let hp = self.profile.history_path();
@@ -1320,6 +1334,8 @@ impl App {
         }
         self.save_cookies();
         self.session_dirty = true;
+        crash::event(format_args!("nav commit tab={idx} {url_str}"));
+        self.note_tab_urls();
         if idx == self.active {
             if self.devtools_open && self.panel == Panel::Elements {
                 self.send_active(ToContent::InspectTree);
@@ -1421,6 +1437,13 @@ impl App {
             Some(s) => s.url.clone(),
             None => self.resolve_input(&self.url_field.text),
         };
+        // Typed test triggers (not reachable from links or scripts).
+        if self.suggestion_sel.is_none() {
+            if let Some(trigger) = crash::trigger_for(self.url_field.text.trim()) {
+                self.ui_focus = UiFocus::Page;
+                return self.run_crash_trigger(trigger);
+            }
+        }
         self.ui_focus = UiFocus::Page;
         self.close_popups();
         let idx = self.active;
@@ -1586,6 +1609,10 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 tab.load_phase = phase;
                 if phase.is_none() {
+                    crash::event(format_args!("nav finish tab={idx}"));
+                    #[cfg(target_os = "android")]
+                    crash_native::persist_events(true);
+                    let tab = &mut self.tabs[idx];
                     tab.loading = None;
                     tab.load_started = None;
                     if active {
@@ -1659,6 +1686,12 @@ impl App {
                 self.request_redraw();
             }
             FromContent::Navigate { request, push_history } => {
+                // Internal actions are for internal pages only: a web page
+                // linking to or scripting `rabbithole://` does nothing.
+                if request.url.scheme == "rabbithole" && !self.tabs[idx].current_url.as_ref().is_some_and(|u| u.scheme == "about") {
+                    self.set_status("Blocked an internal action from a web page".to_string());
+                    return;
+                }
                 if active && self.tabs[idx].state.editing {
                     self.ui_focus = UiFocus::Page;
                 }
@@ -1752,7 +1785,11 @@ impl App {
             FromContent::Download(_) => {}
             FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {}
             FromContent::Consent(ev) => self.on_consent(idx, ev),
-            FromContent::Crashed(reason) => self.restart_content(idx, &format!("Tab crashed: {reason}")),
+            FromContent::Crashed(reason) => {
+                crash::event(format_args!("tab crash tab={idx}: {reason}"));
+                crash::save_tab_crash(&reason);
+                self.restart_content(idx, &format!("Tab crashed: {reason}"))
+            }
         }
     }
 
@@ -1952,6 +1989,91 @@ impl App {
         Some((bar, wait, stop))
     }
 
+    // ------------------------------------------------------- crash capture
+
+    /// Keep the crash reporter's view of the open tabs and the active URL.
+    fn note_tab_urls(&self) {
+        let urls: Vec<String> = self.tabs.iter().map(|t| t.current_url.as_ref().map(|u| u.to_string()).unwrap_or_default()).collect();
+        crash::set_current_url(urls.get(self.active).map(String::as_str).unwrap_or(""));
+        crash::set_tab_urls(urls);
+    }
+
+    /// Saved reports for `about:crashes` (name, kind, text), newest first.
+    pub(crate) fn crash_reports(&self) -> Vec<(String, &'static str, String)> {
+        let Some(dir) = crash::global_dir() else { return Vec::new() };
+        dir.list().into_iter().filter_map(|f| dir.read(&f.name).map(|t| (f.name, f.kind, t))).collect()
+    }
+
+    /// `rabbithole://crash/...` (from `about:crashes` only).
+    fn crash_action(&mut self, verb: &str, name: Option<&str>) {
+        let dir = crash::global_dir();
+        let text = match verb {
+            "copy" => name.and_then(|n| dir.and_then(|d| d.read(n))),
+            "copy-session" => Some(crash::session_report(crash::VERSION, crash::revision(), crash::device())),
+            "delete-all" => {
+                if let Some(d) = dir {
+                    d.delete_all();
+                }
+                self.crash_banner = false;
+                None
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            let ok = self.clipboard_write(&text);
+            self.set_status(if ok { "Report copied" } else { "Clipboard unavailable" }.to_string());
+        }
+    }
+
+    /// Geometry of the "closed unexpectedly" bar: (bar, copy, dismiss).
+    pub(crate) fn crash_bar(&self) -> Option<(Rect, Rect, Rect)> {
+        if !self.crash_banner {
+            return None;
+        }
+        let area = self.chrome().page_area();
+        let s = self.ui_scale();
+        let h = 40.0 * s;
+        let bar = Rect::new(area.x, area.y, area.w, h);
+        let (bw, dw) = (110.0 * s, 84.0 * s);
+        let dismiss = Rect::new(bar.right() - dw - 10.0 * s, bar.y + 6.0 * s, dw, h - 12.0 * s);
+        let copy = Rect::new(dismiss.x - bw - 8.0 * s, dismiss.y, bw, dismiss.h);
+        Some((bar, copy, dismiss))
+    }
+
+    /// Copy the newest unread report to the clipboard and mark all read.
+    pub(crate) fn crash_copy_report(&mut self) {
+        if let Some(dir) = crash::global_dir() {
+            if let Some(text) = dir.unread().first().and_then(|f| dir.read(&f.name)) {
+                let ok = self.clipboard_write(&text);
+                self.set_status(if ok { "Report copied" } else { "Clipboard unavailable" }.to_string());
+            }
+        }
+        self.crash_dismiss();
+    }
+
+    pub(crate) fn crash_dismiss(&mut self) {
+        if let Some(dir) = crash::global_dir() {
+            dir.mark_all_read();
+        }
+        self.crash_banner = false;
+        self.request_redraw();
+    }
+
+    /// A typed `about:crashes?...` test trigger.
+    fn run_crash_trigger(&mut self, trigger: crash::Trigger) {
+        use crash::Trigger;
+        crash::event(format_args!("test trigger {trigger:?}"));
+        match trigger {
+            Trigger::Panic => panic!("deliberate UI thread panic (about:crashes?panic)"),
+            Trigger::Segv => {
+                // SAFETY: a deliberate invalid write.
+                unsafe { std::ptr::write_volatile(8 as *mut u32, 1) };
+            }
+            Trigger::Abort => std::process::abort(),
+            Trigger::TabPanic => self.send_active(ToContent::Crash),
+        }
+    }
+
     pub(crate) fn hang_wait(&mut self) {
         let idx = self.active;
         if let Some(tab) = self.tabs.get_mut(idx) {
@@ -2089,8 +2211,10 @@ impl App {
         }
         #[cfg(target_os = "android")]
         {
+            // The in-process copy serves paste; the system clipboard
+            // serves every other app.
             self.clipboard = Some(text.to_string());
-            true
+            android::app().is_some_and(|app| crash_native::clipboard_set(app, text))
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -2251,6 +2375,7 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        crash::event(format_args!("app resumed"));
         // Android destroys the native window whenever the app goes to the
         // background: a new surface is made for the same window.
         #[cfg(target_os = "android")]
@@ -2309,6 +2434,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// the surface and save state, since the process may be killed.
     #[cfg(target_os = "android")]
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        crash::event(format_args!("app suspended, surface lost"));
         self.surface = None;
         self.save_session();
         if !self.options.private {

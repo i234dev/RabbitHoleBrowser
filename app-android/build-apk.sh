@@ -16,6 +16,13 @@
 #   CARGO_PROFILE     cargo profile (default: release)
 #   CARGO             cargo command (default: cargo; may carry a wrapper
 #                     such as a lock, split on spaces)
+#   RABBITHOLE_GIT_REV  revision shown in crash reports (default: the
+#                     short HEAD hash when git can tell)
+#
+# The build keeps frame pointers (crash reports walk them) and symbols:
+# the library is stripped only inside the APK, and the unstripped copy is
+# written next to it as <apk name>-symbols.so for symbolizing report
+# offsets (llvm-symbolizer / addr2line).
 #
 # CC/AR/linker variables for the target are derived from the NDK unless
 # already set.
@@ -51,6 +58,19 @@ VERSION_CODE=$((MAJ * 1000000 + MIN * 1000 + PAT))
 OUT=${1:-"$ROOT/rabbithole-android-$VERSION.apk"}
 
 cd "$ROOT"
+if [ -z "${RABBITHOLE_GIT_REV:-}" ]; then
+    REV=$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || true)
+    [ -n "$REV" ] && export RABBITHOLE_GIT_REV=$REV
+fi
+# Frame pointers for the Android target only (append to what is set; a
+# plain RUSTFLAGS takes precedence over the per-target variable in cargo).
+if [ -n "${RUSTFLAGS:-}" ]; then
+    export RUSTFLAGS="$RUSTFLAGS -C force-frame-pointers=yes"
+else
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C force-frame-pointers=yes"
+fi
+PROFILE_ENV=$(echo "$PROFILE" | tr 'a-z-' 'A-Z_')
+export "CARGO_PROFILE_${PROFILE_ENV}_STRIP=false"
 ${CARGO:-cargo} build -p rabbithole-android --target $TARGET --profile "$PROFILE"
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 SO="$TARGET_DIR/$TARGET/$PROFILE/librabbithole.so"
@@ -66,6 +86,9 @@ trap 'rm -rf "$WORK"' EXIT
     "$WORK/res.zip"
 mkdir -p "$WORK/apk/lib/arm64-v8a"
 cp "$SO" "$WORK/apk/lib/arm64-v8a/librabbithole.so"
+SYMBOLS="${OUT%.apk}-symbols.so"
+cp "$SO" "$SYMBOLS"
+"$TC/llvm-strip" "$WORK/apk/lib/arm64-v8a/librabbithole.so"
 (cd "$WORK/apk" && zip -q -r "$WORK/base.apk" lib)
 # 16 KiB alignment for uncompressed shared libraries (Android 15+ devices).
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/base.apk" "$WORK/aligned.apk"
@@ -81,4 +104,5 @@ fi
 "$BUILD_TOOLS/apksigner" verify "$OUT"
 rm -f "$OUT.idsig"
 echo "APK: $OUT"
+echo "Symbols: $SYMBOLS"
 shasum -a 256 "$OUT" 2>/dev/null || sha256sum "$OUT"

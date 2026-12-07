@@ -79,6 +79,7 @@ impl App {
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }
         self.draw_hang_bar();
+        self.draw_crash_bar();
         self.draw_tab_bar();
         self.draw_toolbar();
         self.draw_bookmarks_bar();
@@ -110,6 +111,25 @@ impl App {
             self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
             self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
             draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if label == "Stop" { p.accent } else { p.text });
+        }
+    }
+
+    /// "RabbitHole closed unexpectedly" with Copy report / Dismiss buttons.
+    fn draw_crash_bar(&mut self) {
+        let Some((bar, copy, dismiss)) = self.crash_bar() else { return };
+        let p = pal();
+        let s = self.chrome().s;
+        let fonts = self.engine.fonts.clone();
+        let size = UI_FONT * s;
+        self.canvas.fill_rect(bar, p.notice_bg);
+        self.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        let baseline = baseline_in(&fonts, self.ui_font, size, bar);
+        let label = ellipsize(&fonts, self.ui_font, size, "RabbitHole closed unexpectedly", (copy.x - bar.x - 24.0 * s).max(10.0));
+        self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
+        for (r, label) in [(copy, "Copy report"), (dismiss, "Dismiss")] {
+            self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
+            self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
+            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if label == "Dismiss" { p.text } else { p.accent });
         }
     }
 

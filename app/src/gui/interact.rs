@@ -14,6 +14,7 @@ use winit::window::CursorIcon;
 
 use super::chrome::{field_shift, Action, FieldView, Menu, MenuItem, PageScrollbar, ToolButton};
 use super::content::{KeyInput, ToContent, ViewSize};
+use super::crash;
 use super::omnibox;
 use super::tabstrip::{self, TabDrag};
 use super::{App, MouseDown, Panel, UiFocus};
@@ -159,7 +160,8 @@ impl App {
         let over_button = ToolButton::ALL.into_iter().any(|b| chrome.button_rect(b).contains(x, y)) || (chrome.consent_icon && chrome.consent_icon_rect().contains(x, y));
         let (tab_rects, plus) = chrome.tab_rects(&self.pinned_flags());
         let over_tab = tab_rects.iter().any(|r| r.contains(x, y)) || plus.contains(x, y);
-        let over_hang_button = self.hang_bar().map(|(_, w, s)| w.contains(x, y) || s.contains(x, y)).unwrap_or(false);
+        let over_hang_button = self.hang_bar().map(|(_, w, s)| w.contains(x, y) || s.contains(x, y)).unwrap_or(false)
+            || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false);
         let over_bookmark = self.bookmark_at(x, y).is_some();
         let (pf, _, _) = chrome.prompt_controls();
         if chrome.url_text().contains(x, y) || (chrome.find_open && chrome.find_field().contains(x, y)) || (chrome.prompt_open && pf.contains(x, y)) {
@@ -229,7 +231,7 @@ impl App {
             redraw = true;
         }
         let popup_open = self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some();
-        let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false);
+        let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false) || self.crash_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false);
         match self.to_css(self.cursor) {
             Some(css) if !popup_open && !over_hang && self.page_hover_allowed() && self.scrollbar_drag.is_none() && !self.page_scrollbar().is_some_and(|bar| bar.track.contains(x, y)) => {
                 let mods = self.pointer_modifiers();
@@ -499,6 +501,20 @@ impl App {
             return;
         }
 
+        // "Closed unexpectedly" bar.
+        if let Some((bar, copy, dismiss)) = self.crash_bar() {
+            if bar.contains(x, y) {
+                if button == MouseButton::Left {
+                    if copy.contains(x, y) {
+                        self.crash_copy_report();
+                    } else if dismiss.contains(x, y) {
+                        self.crash_dismiss();
+                    }
+                }
+                return;
+            }
+        }
+
         // "Not responding" bar.
         if let Some((bar, wait, stop)) = self.hang_bar() {
             if bar.contains(x, y) {
@@ -641,6 +657,7 @@ impl App {
             let state = self.tab().map(|t| t.state).unwrap_or_default();
             let mods = self.pointer_modifiers();
             if over_container || state.wheel_blocking {
+                crash::event(format_args!("wheel to content {dx:.0},{dy:.0}"));
                 self.scroll_anim = None;
                 self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx, dy, mods, scrolled: false });
                 return;

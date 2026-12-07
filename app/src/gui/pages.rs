@@ -523,10 +523,36 @@ pub fn text_page(url: &str, text: &str) -> String {
     shell(&format!("Text of {url}"), &format!("<pre>{}</pre>", escape(text)))
 }
 
+/// `about:crashes`: saved crash reports (name, kind, text), newest first.
+/// The actions are `rabbithole://crash/...` links, handled by the UI only
+/// for internal pages.
+pub fn crashes_page(reports: &[(String, &'static str, String)], private: bool) -> String {
+    let mut body = String::from("<p class=\"muted\"><a class=\"toggle\" href=\"rabbithole://crash/copy-session\">Copy current session log</a>");
+    if !reports.is_empty() {
+        body.push_str("<a class=\"toggle\" href=\"rabbithole://crash/delete-all\">Delete all</a>");
+    }
+    body.push_str("</p>");
+    if reports.is_empty() {
+        let note = if private { "No crash reports (private window)." } else { "No crash reports." };
+        body.push_str(&format!("<div class=\"empty\" style=\"margin-top:16px\">{note}</div>"));
+        return shell("Crash reports", &body);
+    }
+    for (name, kind, text) in reports {
+        body.push_str(&format!(
+            "<h2>{} <span class=\"muted\">{}</span><span class=\"actions\"><a href=\"rabbithole://crash/copy?name={}\">Copy</a></span></h2><pre style=\"white-space:pre-wrap\">{}</pre>",
+            escape(name),
+            escape(kind),
+            escape(&percent_encode(name)),
+            escape(text)
+        ));
+    }
+    shell("Crash reports", &body)
+}
+
 /// `about:version`
 pub fn version_page(font_faces: usize, profile: &Profile, cookies: usize) -> String {
     let body = format!(
-        "<table><tr><td>RabbitHole</td><td>{}</td></tr><tr><td>Engine</td><td>rabbithole-engine {}</td></tr><tr><td>Platform</td><td>{} {}</td></tr><tr><td>Font faces</td><td>{}</td></tr><tr><td>Cookies</td><td>{}</td></tr><tr><td>Profile</td><td>{}</td></tr></table><p class=\"muted\">A web browser written from scratch: own HTML, CSS, layout, rasterizer and JavaScript engine.</p><h2>Internal pages</h2><ul><li><a href=\"about:settings\">about:settings</a></li><li><a href=\"about:history\">about:history</a></li><li><a href=\"about:bookmarks\">about:bookmarks</a></li><li><a href=\"about:downloads\">about:downloads</a></li><li><a href=\"about:home\">about:home</a></li></ul>",
+        "<table><tr><td>RabbitHole</td><td>{}</td></tr><tr><td>Engine</td><td>rabbithole-engine {}</td></tr><tr><td>Platform</td><td>{} {}</td></tr><tr><td>Font faces</td><td>{}</td></tr><tr><td>Cookies</td><td>{}</td></tr><tr><td>Profile</td><td>{}</td></tr></table><p class=\"muted\">A web browser written from scratch: own HTML, CSS, layout, rasterizer and JavaScript engine.</p><h2>Internal pages</h2><ul><li><a href=\"about:settings\">about:settings</a></li><li><a href=\"about:history\">about:history</a></li><li><a href=\"about:bookmarks\">about:bookmarks</a></li><li><a href=\"about:downloads\">about:downloads</a></li><li><a href=\"about:crashes\">about:crashes</a></li><li><a href=\"about:home\">about:home</a></li></ul>",
         env!("CARGO_PKG_VERSION"),
         rabbithole_engine::VERSION,
         std::env::consts::OS,
@@ -697,6 +723,16 @@ pub fn percent_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crashes_page_lists_reports_with_actions() {
+        let none = crashes_page(&[], false);
+        assert!(none.contains("No crash reports") && none.contains("rabbithole://crash/copy-session") && !none.contains("delete-all"));
+        let page = crashes_page(&[("crash-1796652189-native.txt".into(), "native", "kind: signal <b>".into())], false);
+        assert!(page.contains("rabbithole://crash/copy?name=crash-1796652189-native.txt"));
+        assert!(page.contains("kind: signal &lt;b&gt;") && page.contains("white-space:pre-wrap"));
+        assert!(page.contains("rabbithole://crash/delete-all"));
+    }
 
     #[test]
     fn pages_contain_links() {

@@ -37,7 +37,8 @@ static ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The text of the last panic (shown on the fallback screen).
+/// The text of the last panic (shown on the fallback screen); the panic
+/// hook itself lives in `gui/crash_native.rs`.
 static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// `android_main` runs on a thread android-activity spawns with the
@@ -65,8 +66,9 @@ fn android_main(app: AndroidApp) {
 
     let data = app.internal_data_path().unwrap_or_else(|| PathBuf::from("/data/local/tmp/rabbithole"));
     let crash_file = data.join("last-crash.txt");
-    install_panic_hook(crash_file.clone());
+    gui::crash_native::install(&data, &LAST_PANIC);
     setup_environment(&data);
+    gui::crash_native::startup_scan(&app);
 
     gui::android::set_app(app.clone());
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| gui::run(Vec::new(), gui::GuiOptions::default())));
@@ -77,6 +79,7 @@ fn android_main(app: AndroidApp) {
         }
         Ok(Err(e)) => format!("RabbitHole could not start:\n{e}"),
         Err(_) => {
+            gui::crash_native::promote_panic(&gui::crash_native::thread_label());
             let msg = LAST_PANIC.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "unknown panic".into());
             format!("RabbitHole crashed:\n{msg}")
         }
@@ -99,25 +102,4 @@ fn setup_environment(data: &std::path::Path) {
     std::env::set_var("HOME", data);
     std::env::set_var("TMPDIR", &tmp);
     log::info!("profile: {}", profile.display());
-}
-
-fn install_panic_hook(crash_file: PathBuf) {
-    std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
-        let payload = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(non-string panic)".into());
-        let location = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        let msg = format!("thread '{thread}' panicked at {location}:\n{payload}");
-        log::error!("{msg}");
-        let bt = std::backtrace::Backtrace::force_capture();
-        log::error!("{bt}");
-        if let Ok(mut g) = LAST_PANIC.lock() {
-            *g = Some(msg.clone());
-        }
-        let _ = std::fs::write(&crash_file, format!("{msg}\n\n{bt}"));
-    }));
 }

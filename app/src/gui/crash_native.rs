@@ -1,0 +1,615 @@
+//! Crash capture on Android (built only for `target_os = "android"`):
+//! the panic hook, the native signal handlers, Android's own process-exit
+//! records and the system clipboard. The platform-independent parts (ring
+//! buffer, report format, crash directory) are in `crash.rs`.
+//!
+//! The signal handler only uses async-signal-safe calls (`open`, `write`,
+//! `time`, `gettid`, `sigaction`, `tgkill`) and stack buffers; everything
+//! it prints was pre-formatted at install time or is read from statics.
+
+use std::ffi::{c_int, c_void, CStr};
+use std::mem::MaybeUninit;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use jni::objects::{JByteArray, JObject, JString};
+use jni::refs::Reference as _;
+use jni::sys::jobject;
+use jni::{jni_sig, jni_str, JValue, JavaVM};
+use winit::platform::android::activity::AndroidApp;
+
+use super::crash::{self, CrashDir, FixedBuf, Report, StaticBuf};
+
+const FATAL_SIGNALS: [c_int; 6] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT, libc::SIGTRAP];
+
+static DIR_PATH: StaticBuf<400> = StaticBuf::new();
+static DEVICE: StaticBuf<768> = StaticBuf::new();
+static LIB_BASE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACK_FD: AtomicI32 = AtomicI32::new(-1);
+static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+
+struct Prev(std::cell::UnsafeCell<[MaybeUninit<libc::sigaction>; 32]>);
+// SAFETY: written once at install time, read by the handler.
+unsafe impl Sync for Prev {}
+const ZERO_ACTION: MaybeUninit<libc::sigaction> = MaybeUninit::zeroed();
+static PREV: Prev = Prev(std::cell::UnsafeCell::new([ZERO_ACTION; 32]));
+
+// ------------------------------------------------------------ device info
+
+fn system_property(name: &CStr) -> String {
+    let mut buf = [0 as libc::c_char; 92];
+    // SAFETY: the buffer is PROP_VALUE_MAX (92) bytes.
+    let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
+    if n <= 0 {
+        return String::new();
+    }
+    // SAFETY: NUL-terminated by the call.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// `Android 14 (SDK 34), Maker Model, fingerprint ...`.
+pub fn device_info() -> String {
+    static INFO: OnceLock<String> = OnceLock::new();
+    INFO.get_or_init(|| {
+        format!(
+            "Android {} (SDK {}), {} {}, fingerprint {}",
+            system_property(c"ro.build.version.release"),
+            system_property(c"ro.build.version.sdk"),
+            system_property(c"ro.product.manufacturer"),
+            system_property(c"ro.product.model"),
+            system_property(c"ro.build.fingerprint")
+        )
+    })
+    .clone()
+}
+
+// ---------------------------------------------------------------- install
+
+/// Set up crash capture: directory, static strings, panic hook, signal
+/// stack and handlers. Call early in `android_main`.
+pub fn install(data_dir: &Path, last_panic: &'static Mutex<Option<String>>) {
+    let dir = data_dir.join("crashes");
+    crash::set_global_dir(dir.clone());
+    DIR_PATH.set(&dir.to_string_lossy());
+    let device = device_info();
+    DEVICE.set(&device);
+    crash::set_device(&device);
+    install_panic_hook(last_panic);
+    unsafe {
+        LIB_BASE.store(lib_base(), Ordering::Relaxed);
+        let path = format!("{}/native-fallback.txt\0", dir.display());
+        let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC, 0o600 as libc::c_uint);
+        FALLBACK_FD.store(fd, Ordering::Relaxed);
+        install_signal_stack();
+        for sig in FATAL_SIGNALS {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = handler as usize;
+            act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut act.sa_mask);
+            let old = (*PREV.0.get())[sig as usize].as_mut_ptr();
+            libc::sigaction(sig, &act, old);
+        }
+    }
+    log::info!("crash capture installed (dir {}, lib base {:#x})", dir.display(), LIB_BASE.load(Ordering::Relaxed));
+}
+
+unsafe fn lib_base() -> usize {
+    let mut info: libc::Dl_info = std::mem::zeroed();
+    if libc::dladdr(install as *const c_void, &mut info) != 0 {
+        info.dli_fbase as usize
+    } else {
+        0
+    }
+}
+
+/// The UI thread (android-activity's) has no signal stack: give it one.
+unsafe fn install_signal_stack() {
+    const SIZE: usize = 64 << 10;
+    let stack = Box::leak(vec![0u8; SIZE].into_boxed_slice());
+    let ss = libc::stack_t { ss_sp: stack.as_mut_ptr().cast(), ss_flags: 0, ss_size: SIZE };
+    libc::sigaltstack(&ss, std::ptr::null_mut());
+}
+
+// ----------------------------------------------------------- signal handler
+
+struct Out {
+    fd: c_int,
+    buf: FixedBuf<1024>,
+}
+
+impl Out {
+    fn flush(&mut self) {
+        let b = self.buf.as_bytes();
+        let mut off = 0;
+        while off < b.len() {
+            // SAFETY: plain write(2) of an initialised slice.
+            let n = unsafe { libc::write(self.fd, b[off..].as_ptr().cast(), b.len() - off) };
+            if n <= 0 {
+                break;
+            }
+            off += n as usize;
+        }
+        self.buf.clear();
+    }
+    fn room(&mut self, n: usize) {
+        if self.buf.len() + n > 1024 {
+            self.flush();
+        }
+    }
+    fn s(&mut self, t: &[u8]) {
+        self.room(t.len());
+        self.buf.push_bytes(t);
+    }
+    fn dec(&mut self, n: u64) {
+        self.room(20);
+        self.buf.push_dec(n);
+    }
+    fn hex(&mut self, n: u64) {
+        self.room(18);
+        self.buf.push_hex(n);
+    }
+    /// `0x... (lib+0x...)` for an address inside the library.
+    fn addr(&mut self, a: u64) {
+        self.hex(a);
+        let base = LIB_BASE.load(Ordering::Relaxed) as u64;
+        if base != 0 && a >= base && a - base < (1 << 28) {
+            self.s(b" (lib+");
+            self.hex(a - base);
+            self.s(b")");
+        }
+    }
+}
+
+unsafe extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut c_void) {
+    if !IN_HANDLER.swap(true, Ordering::SeqCst) {
+        write_native_report(sig, info, ctx);
+    }
+    chain(sig, info, ctx);
+}
+
+unsafe fn write_native_report(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut c_void) {
+    let now = libc::time(std::ptr::null_mut()) as u64;
+    let mut path = FixedBuf::<512>::new();
+    path.push_bytes(DIR_PATH.bytes());
+    path.push_bytes(b"/crash-");
+    path.push_dec(now);
+    path.push_bytes(b"-native.txt\0");
+    let mut fd = libc::open(path.as_bytes().as_ptr().cast(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC, 0o600 as libc::c_uint);
+    if fd < 0 {
+        fd = FALLBACK_FD.load(Ordering::Relaxed);
+    }
+    if fd < 0 {
+        return;
+    }
+    let mut o = Out { fd, buf: FixedBuf::new() };
+    o.s(b"RabbitHole crash report\nkind: signal\ntime: unix ");
+    o.dec(now);
+    o.s(b"\nsignal: ");
+    o.dec(sig as u64);
+    o.s(b" ");
+    o.s(crash::signal_name(sig).as_bytes());
+    if !info.is_null() {
+        let code = (*info).si_code;
+        o.s(b"\nsi_code: ");
+        if code < 0 {
+            o.s(b"-");
+        }
+        o.dec(code.unsigned_abs() as u64);
+        o.s(b"\nfault address: ");
+        o.hex((*info).si_addr() as usize as u64);
+    }
+    o.s(b"\nversion: ");
+    o.s(crash::VERSION.as_bytes());
+    o.s(b" (");
+    o.s(crash::revision().as_bytes());
+    o.s(b")\ndevice: ");
+    o.s(DEVICE.bytes());
+    o.s(b"\nthread id: ");
+    o.dec(libc::gettid() as u64);
+    o.s(b"\nlib base: ");
+    o.hex(LIB_BASE.load(Ordering::Relaxed) as u64);
+    o.s(b"\n");
+    let (pc, lr, sp, fp) = registers(ctx);
+    o.s(b"\n--- registers ---\npc ");
+    o.addr(pc);
+    o.s(b"\nlr ");
+    o.addr(lr);
+    o.s(b"\nsp ");
+    o.hex(sp);
+    o.s(b"\nfp ");
+    o.hex(fp);
+    o.s(b"\n\n--- frames ---\n");
+    let mut frames = [0usize; 48];
+    let n = crash::walk_frames(fp as usize, sp as usize, &mut frames);
+    for f in &frames[..n] {
+        o.s(b"pc ");
+        o.addr(*f as u64);
+        o.s(b"\n");
+    }
+    o.s(b"\n--- current url ---\n");
+    o.s(crash::current_url_buf().bytes());
+    o.s(b"\n\n--- events (oldest first) ---\n");
+    crash::ring().for_each_raw(|e| {
+        o.s(e);
+        o.s(b"\n");
+    });
+    o.flush();
+    if fd != FALLBACK_FD.load(Ordering::Relaxed) {
+        libc::close(fd);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn registers(ctx: *mut c_void) -> (u64, u64, u64, u64) {
+    if ctx.is_null() {
+        return (0, 0, 0, 0);
+    }
+    let uc = ctx as *const libc::ucontext_t;
+    let mc = &(*uc).uc_mcontext;
+    (mc.pc, mc.regs[30], mc.sp, mc.regs[29])
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+unsafe fn registers(_ctx: *mut c_void) -> (u64, u64, u64, u64) {
+    (0, 0, 0, 0)
+}
+
+/// Hand the signal to whoever was installed before us (debuggerd).
+unsafe fn chain(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut c_void) {
+    let idx = sig as usize;
+    if idx >= 32 {
+        return;
+    }
+    let prev = (*PREV.0.get())[idx].assume_init_ref();
+    libc::sigaction(sig, prev, std::ptr::null_mut());
+    let h = prev.sa_sigaction;
+    if h == libc::SIG_IGN {
+        return;
+    }
+    if h == libc::SIG_DFL {
+        let pid = libc::getpid();
+        let tid = libc::gettid();
+        libc::syscall(libc::SYS_tgkill, pid as libc::c_long, tid as libc::c_long, sig as libc::c_long);
+        return;
+    }
+    if prev.sa_flags & libc::SA_SIGINFO != 0 {
+        let f: unsafe extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) = std::mem::transmute(h);
+        f(sig, info, ctx);
+    } else {
+        let f: unsafe extern "C" fn(c_int) = std::mem::transmute(h);
+        f(sig);
+    }
+}
+
+// --------------------------------------------------------------- panic hook
+
+#[cfg(target_arch = "aarch64")]
+fn current_frame() -> (usize, usize) {
+    let (fp, sp): (usize, usize);
+    // SAFETY: reads two registers.
+    unsafe { std::arch::asm!("mov {}, x29", "mov {}, sp", out(reg) fp, out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    (fp, sp)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn current_frame() -> (usize, usize) {
+    (0, 0)
+}
+
+fn frame_lines(fp: usize, sp: usize) -> Vec<String> {
+    let mut frames = [0usize; 48];
+    // SAFETY: registers of this thread.
+    let n = unsafe { crash::walk_frames(fp, sp, &mut frames) };
+    let base = LIB_BASE.load(Ordering::Relaxed);
+    frames[..n]
+        .iter()
+        .map(|&pc| if base != 0 && pc >= base && pc - base < (1 << 28) { format!("pc {pc:#x} librabbithole.so+{:#x}", pc - base) } else { format!("pc {pc:#x}") })
+        .collect()
+}
+
+/// Thread name as used for the stored panic reports.
+pub fn thread_label() -> String {
+    std::thread::current().name().unwrap_or("unnamed").to_string()
+}
+
+/// Log a long text to logcat in chunks (logcat cuts ~4 KB per message).
+pub fn log_chunks(text: &str) {
+    let mut chunk = String::new();
+    for line in text.lines() {
+        if chunk.len() + line.len() + 1 > 3000 {
+            log::error!("{chunk}");
+            chunk.clear();
+        }
+        chunk.push_str(line);
+        chunk.push('\n');
+    }
+    if !chunk.is_empty() {
+        log::error!("{chunk}");
+    }
+}
+
+fn install_panic_hook(last_panic: &'static Mutex<Option<String>>) {
+    std::panic::set_hook(Box::new(move |info| {
+        let (fp, sp) = current_frame();
+        let thread = thread_label();
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(non-string panic)".into());
+        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
+        let msg = format!("thread '{thread}' panicked at {location}:\n{payload}");
+        if let Ok(mut g) = last_panic.lock() {
+            *g = Some(msg.clone());
+        }
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let frames = frame_lines(fp, sp);
+        let events = crash::ring().snapshot();
+        let urls = {
+            let mut u = crash::tab_urls();
+            if u.is_empty() {
+                u.push(crash::current_url_buf().to_string_lossy());
+            }
+            u
+        };
+        let report = crash::format_report(&Report {
+            kind: "panic",
+            unix_secs: crash::unix_now(),
+            version: crash::VERSION,
+            revision: crash::revision(),
+            device: &device_info(),
+            thread: &thread,
+            message: &payload,
+            location: &location,
+            backtrace: &backtrace,
+            frames: &frames,
+            memory: &crash::memory_line(),
+            urls: &urls,
+            events: &events,
+        });
+        log_chunks(&report);
+        crash::store_panic_report(&thread, &report);
+        if let Some(dir) = crash::global_dir() {
+            let _ = std::fs::write(dir.panic_last_path(), &report);
+        }
+    }));
+}
+
+/// The UI thread's panic was fatal: save its report as a crash.
+pub fn promote_panic(thread: &str) {
+    let Some(dir) = crash::global_dir() else { return };
+    let text = crash::panic_report_of(thread).unwrap_or_else(|| "RabbitHole crash report\nkind: panic\n(no stored report)\n".into());
+    dir.write_report(&format!("crash-{}-panic.txt", crash::utc_stamp(crash::unix_now())), &text, false);
+    let _ = std::fs::remove_file(dir.panic_last_path());
+}
+
+// ------------------------------------------------------ persisted events
+
+static LAST_PERSIST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+
+/// Write `events-last.txt` when new events exist and 3 s passed since the
+/// last write (or `force`). Cheap enough for the UI loop.
+pub fn persist_events(force: bool) {
+    let count = crash::ring().count();
+    let Ok(mut last) = LAST_PERSIST.try_lock() else { return };
+    let due = match *last {
+        Some((_, seen)) if seen == count => false,
+        Some((at, _)) => force || at.elapsed() >= Duration::from_secs(3),
+        None => true,
+    };
+    if !due {
+        return;
+    }
+    *last = Some((Instant::now(), count));
+    if let Some(dir) = crash::global_dir() {
+        let _ = std::fs::write(dir.events_path(), crash::format_state(&crash::memory_line()));
+    }
+}
+
+/// When `persist_events` next has something to do.
+pub fn persist_due() -> Option<Instant> {
+    let last = LAST_PERSIST.try_lock().ok()?;
+    match *last {
+        Some((at, seen)) if seen != crash::ring().count() => Some(at + Duration::from_secs(3)),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------ start-up scan
+
+/// On start: attach a panic that preceded a native crash to its report,
+/// then add Android's process-exit record of the previous run.
+pub fn startup_scan(app: &AndroidApp) {
+    let Some(dir) = crash::global_dir() else { return };
+    if let Some(name) = dir.attach_panic_to_native() {
+        log::info!("crash: attached the last panic to {name}");
+    }
+    if let Err(e) = exit_reasons(app, dir) {
+        log::warn!("crash: process exit records unavailable: {e}");
+    }
+}
+
+fn jstr(env: &jni::Env, obj: JObject) -> String {
+    if obj.is_null() {
+        return String::new();
+    }
+    match env.cast_local::<JString>(obj) {
+        Ok(s) => s.try_to_string(env).unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
+fn reason_name(reason: i32) -> &'static str {
+    match reason {
+        1 => "EXIT_SELF",
+        2 => "SIGNALED",
+        3 => "LOW_MEMORY",
+        4 => "CRASH",
+        5 => "CRASH_NATIVE",
+        6 => "ANR",
+        7 => "INITIALIZATION_FAILURE",
+        8 => "PERMISSION_CHANGE",
+        9 => "EXCESSIVE_RESOURCE_USAGE",
+        10 => "USER_REQUESTED",
+        11 => "USER_STOPPED",
+        12 => "DEPENDENCY_DIED",
+        13 => "OTHER",
+        14 => "FREEZER",
+        15 => "PACKAGE_STATE_CHANGE",
+        16 => "PACKAGE_UPDATED",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Reasons worth a report: SIGNALED, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR,
+/// INITIALIZATION_FAILURE, EXCESSIVE_RESOURCE_USAGE, DEPENDENCY_DIED, FREEZER.
+fn interesting(reason: i32) -> bool {
+    matches!(reason, 2 | 3 | 4 | 5 | 6 | 7 | 9 | 12 | 14)
+}
+
+fn exit_reasons(app: &AndroidApp, dir: &CrashDir) -> Result<(), String> {
+    if AndroidApp::sdk_version() < 30 {
+        return Ok(());
+    }
+    // SAFETY: the VM pointer comes from android-activity and lives for the process.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr() as jobject;
+    let seen_path = dir.path().join("exit-seen");
+    let seen: i64 = std::fs::read_to_string(&seen_path).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    let found = vm
+        .attach_current_thread(|env| -> Result<Option<(i64, String)>, jni::errors::Error> {
+            // SAFETY: a global reference owned by android-activity; JObject has no Drop.
+            let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+            let pkg = env.call_method(&activity, jni_str!("getPackageName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+            let name: JObject = env.new_string("activity")?.into();
+            let am = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::from(&name)])?.l()?;
+            let list = env
+                .call_method(&am, jni_str!("getHistoricalProcessExitReasons"), jni_sig!("(Ljava/lang/String;II)Ljava/util/List;"), &[JValue::from(&pkg), JValue::Int(0), JValue::Int(5)])?
+                .l()?;
+            let size = env.call_method(&list, jni_str!("size"), jni_sig!("()I"), &[])?.i()?;
+            if size <= 0 {
+                return Ok(None);
+            }
+            let item = env.call_method(&list, jni_str!("get"), jni_sig!("(I)Ljava/lang/Object;"), &[JValue::Int(0)])?.l()?;
+            let ts = env.call_method(&item, jni_str!("getTimestamp"), jni_sig!("()J"), &[])?.j()?;
+            if ts <= seen {
+                return Ok(None);
+            }
+            let reason = env.call_method(&item, jni_str!("getReason"), jni_sig!("()I"), &[])?.i()?;
+            if !interesting(reason) {
+                return Ok(Some((ts, String::new())));
+            }
+            let status = env.call_method(&item, jni_str!("getStatus"), jni_sig!("()I"), &[])?.i()?;
+            let importance = env.call_method(&item, jni_str!("getImportance"), jni_sig!("()I"), &[])?.i()?;
+            let pss = env.call_method(&item, jni_str!("getPss"), jni_sig!("()J"), &[])?.j()?;
+            let rss = env.call_method(&item, jni_str!("getRss"), jni_sig!("()J"), &[])?.j()?;
+            let desc = env.call_method(&item, jni_str!("getDescription"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+            let desc = jstr(env, desc);
+            let mut text = format!(
+                "RabbitHole crash report\nkind: exit\ntime: {}\nversion: {} ({})\ndevice: {}\nreason: {} ({reason})\nstatus: {status}\nimportance: {importance}\npss: {pss} kB\nrss: {rss} kB\ndescription: {desc}\n",
+                crash::utc_text((ts / 1000) as u64),
+                crash::VERSION,
+                crash::revision(),
+                device_info(),
+                reason_name(reason),
+            );
+            if reason == 6 {
+                text.push_str("\n--- ANR trace (first 64 KiB) ---\n");
+                text.push_str(&anr_trace(env, &item).unwrap_or_else(|e| format!("(unavailable: {e})")));
+            }
+            if let Ok(events) = std::fs::read_to_string(dir.events_path()) {
+                text.push_str("\n--- persisted events of the previous run ---\n");
+                text.push_str(&events);
+            }
+            Ok(Some((ts, text)))
+        })
+        .map_err(|e| e.to_string())?;
+    if let Some((ts, text)) = found {
+        let _ = std::fs::write(&seen_path, ts.to_string());
+        if !text.is_empty() {
+            if let Some(name) = dir.merge_exit((ts / 1000) as u64, &text) {
+                log::info!("crash: exit record saved in {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn anr_trace(env: &mut jni::Env, info: &JObject) -> Result<String, jni::errors::Error> {
+    let stream = env.call_method(info, jni_str!("getTraceInputStream"), jni_sig!("()Ljava/io/InputStream;"), &[])?.l()?;
+    if stream.is_null() {
+        return Ok("(no trace)".into());
+    }
+    let buf = JByteArray::new(env, 8192)?;
+    let mut out = Vec::new();
+    while out.len() < 64 << 10 {
+        let n = env.call_method(&stream, jni_str!("read"), jni_sig!("([B)I"), &[JValue::from(&buf)])?.i()?;
+        if n <= 0 {
+            break;
+        }
+        let all = env.convert_byte_array(&buf)?;
+        out.extend_from_slice(&all[..(n as usize).min(all.len())]);
+    }
+    let _ = env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[]);
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+// ----------------------------------------------------------------- clipboard
+
+/// Put `text` on the Android system clipboard (and read it back for the log).
+pub fn clipboard_set(app: &AndroidApp, text: &str) -> bool {
+    // SAFETY: as in `exit_reasons`.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr() as jobject;
+    let r = vm.attach_current_thread(|env| -> Result<i32, jni::errors::Error> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+        let name: JObject = env.new_string("clipboard")?.into();
+        let cm = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::from(&name)])?.l()?;
+        let label: JObject = env.new_string("RabbitHole")?.into();
+        let body: JObject = env.new_string(text)?.into();
+        let clip = env
+            .call_static_method(
+                jni_str!("android/content/ClipData"),
+                jni_str!("newPlainText"),
+                jni_sig!("(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"),
+                &[JValue::from(&label), JValue::from(&body)],
+            )?
+            .l()?;
+        env.call_method(&cm, jni_str!("setPrimaryClip"), jni_sig!("(Landroid/content/ClipData;)V"), &[JValue::from(&clip)])?;
+        let back = env.call_method(&cm, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
+        if back.is_null() {
+            return Ok(-1);
+        }
+        let item = env.call_method(&back, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?.l()?;
+        let cs = env.call_method(&item, jni_str!("getText"), jni_sig!("()Ljava/lang/CharSequence;"), &[])?.l()?;
+        if cs.is_null() {
+            return Ok(-1);
+        }
+        env.call_method(&cs, jni_str!("length"), jni_sig!("()I"), &[])?.i()
+    });
+    match r {
+        Ok(back) => {
+            log::info!("clipboard: set {} chars (read back {back})", text.chars().count());
+            true
+        }
+        Err(e) => {
+            log::warn!("clipboard: JNI failed: {e}");
+            false
+        }
+    }
+}
+
+// ----------------------------------------------------------- test triggers
+
+/// Crash on purpose (typed `about:crashes?segv` / `?abort`).
+pub fn trigger_native(segv: bool) -> ! {
+    crash::event(format_args!("test trigger: {}", if segv { "segv" } else { "abort" }));
+    if segv {
+        // SAFETY: deliberate invalid write.
+        unsafe { std::ptr::write_volatile(8 as *mut u32, 1) };
+    }
+    std::process::abort()
+}

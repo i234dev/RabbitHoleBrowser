@@ -15,6 +15,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::platform::android::activity::AndroidApp;
 
 use super::content::ToContent;
+use super::crash;
 use super::touch::{touch_route, TouchRoute};
 use super::{App, UiFocus};
 
@@ -144,6 +145,7 @@ impl App {
                 self.touch.samples.clear();
                 self.scroll_anim = None;
                 let on_page = self.to_css(pos).is_some();
+                crash::event(format_args!("touch down {:.0},{:.0} on_page={on_page}", pos.x, pos.y));
                 self.touch.finger = Some(Finger { id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, consumed: false });
                 self.cursor = pos;
                 self.handle_cursor_moved();
@@ -172,11 +174,13 @@ impl App {
             TouchPhase::Ended => {
                 let Some(f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
                 self.touch.finger = None;
+                crash::event(format_args!("touch up {:.0},{:.0} dragging={}", pos.x, pos.y, f.dragging));
                 if f.consumed {
                     self.clear_touch_hover();
                     return;
                 }
                 if f.dragging {
+                    crash::event(format_args!("drag end {:.0},{:.0} route={}", pos.x, pos.y, self.touch.route.name()));
                     self.clear_touch_hover();
                     if f.on_page {
                         let recent: Vec<_> = self.touch.samples.iter().filter(|s| now.duration_since(s.0) < Duration::from_millis(80)).copied().collect();
@@ -185,6 +189,7 @@ impl App {
                             let (sx, sy) = recent.iter().fold((0.0, 0.0), |a, s| (a.0 + s.1, a.1 + s.2));
                             let v = (sx / span, sy / span);
                             if v.0.hypot(v.1) > FLING_MIN * 4.0 {
+                                crash::event(format_args!("fling start v={:.0},{:.0} route={}", v.0, v.1, self.touch.route.name()));
                                 self.touch.fling = Some((v, now));
                                 self.touch.finger = None;
                                 self.cursor = f.start;
@@ -195,6 +200,7 @@ impl App {
                     return;
                 }
                 // A tap: a full left click where the finger went down.
+                crash::event(format_args!("tap {:.0},{:.0}", f.start.x, f.start.y));
                 self.touch.tapped = Some(now);
                 self.cursor = f.start;
                 self.touch.clicking = true;
@@ -227,6 +233,7 @@ impl App {
         self.touch.route = route;
         self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
         log::info!("touch drag route={} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
+        crash::event(format_args!("drag start route={} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name()));
     }
 
     /// Move the content under the finger by (dx, dy) physical px.
@@ -268,6 +275,7 @@ impl App {
     /// loop iteration.
     pub(crate) fn tick_touch(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        super::crash_native::persist_events(false);
         if let Some(((vx, vy), last)) = self.touch.fling {
             let dt = now.duration_since(last).as_secs_f32().min(0.05);
             if dt > 0.0 {
@@ -285,6 +293,7 @@ impl App {
             if !f.dragging && !f.consumed && now.duration_since(f.down_at) >= LONG_PRESS {
                 f.consumed = true;
                 self.touch.finger = Some(f);
+                crash::event(format_args!("long press {:.0},{:.0}", f.start.x, f.start.y));
                 self.cursor = f.start;
                 self.handle_cursor_moved();
                 self.handle_mouse_down(MouseButton::Right, event_loop);
@@ -321,12 +330,17 @@ impl App {
 
     /// When the loop must wake up for touch work.
     pub(crate) fn touch_wakeup(&self) -> Option<Instant> {
-        if self.touch.fling.is_some() {
+        let persist = super::crash_native::persist_due();
+        let touch = if self.touch.fling.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
         } else if let Some(f) = self.touch.finger.filter(|f| !f.dragging && !f.consumed) {
             Some(f.down_at + LONG_PRESS)
         } else {
             None
+        };
+        match (touch, persist) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 }

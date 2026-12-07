@@ -1,0 +1,989 @@
+//! Crash capture: the platform-independent half.
+//!
+//! * A global lock-free ring of the last UI events (touch, scroll route,
+//!   navigation, tab switches...) pre-formatted into fixed-size slots, and
+//!   the current URL in a static buffer. Both can be read from a signal
+//!   handler. Slots are claimed with an atomic counter and written without
+//!   a lock, so a reader racing a writer (or two writers lapping each
+//!   other) may see a torn entry; that is accepted for a diagnostic aid.
+//! * Report formatting, the crash directory (listing, rotation, read
+//!   markers, merging a panic or an exit record into a native report) and
+//!   the async-signal-safe text helpers used by the Android signal handler
+//!   (`crash_native`).
+//!
+//! Limits of the native side: frame-pointer walks need frames built with
+//! frame pointers (JIT-generated code may have none, and the walk stops at
+//! the first frame that fails its sanity checks); a stack overflow on a
+//! thread without a signal stack cannot run the handler; SIGKILL (the
+//! low-memory killer) cannot be caught, which is why the ring is also
+//! persisted periodically and Android's own exit records are read on the
+//! next start.
+
+use std::cell::UnsafeCell;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Slots in the event ring.
+pub const RING_SLOTS: usize = 64;
+/// Bytes per slot (longer entries are truncated).
+pub const SLOT_BYTES: usize = 120;
+/// Longest URL kept for the crash report.
+pub const URL_BYTES: usize = 512;
+/// Crash reports kept in the crash directory.
+pub const KEEP_REPORTS: usize = 5;
+
+// ------------------------------------------------------------ static buffer
+
+/// A byte buffer in a static: set from normal code, read from anywhere
+/// (including a signal handler). A reader racing a writer may see a mix.
+pub struct StaticBuf<const N: usize> {
+    len: AtomicUsize,
+    data: UnsafeCell<[u8; N]>,
+}
+
+// SAFETY: plain bytes; torn reads are accepted (see the module docs).
+unsafe impl<const N: usize> Sync for StaticBuf<N> {}
+
+impl<const N: usize> StaticBuf<N> {
+    pub const fn new() -> Self {
+        StaticBuf { len: AtomicUsize::new(0), data: UnsafeCell::new([0; N]) }
+    }
+
+    /// Replace the content (truncated to N bytes on a char boundary).
+    pub fn set(&self, text: &str) {
+        let n = floor_boundary(text, N);
+        self.len.store(0, Ordering::Release);
+        // SAFETY: at most N bytes are written inside the array.
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), self.data.get().cast::<u8>(), n) };
+        self.len.store(n, Ordering::Release);
+    }
+
+    /// The bytes, without allocation (valid UTF-8 unless torn).
+    pub fn bytes(&self) -> &[u8] {
+        let n = self.len.load(Ordering::Acquire).min(N);
+        // SAFETY: n <= N.
+        unsafe { std::slice::from_raw_parts(self.data.get().cast::<u8>(), n) }
+    }
+
+    pub fn to_string_lossy(&self) -> String {
+        String::from_utf8_lossy(self.bytes()).into_owned()
+    }
+}
+
+impl<const N: usize> Default for StaticBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Largest index <= `max` that is a char boundary of `s`.
+fn floor_boundary(s: &str, max: usize) -> usize {
+    if s.len() <= max {
+        return s.len();
+    }
+    let mut n = max;
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
+// ------------------------------------------------------------- stack writer
+
+/// A `fmt::Write` into a fixed array: no heap, truncates at a char boundary.
+pub struct FixedBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedBuf<N> {
+    pub const fn new() -> Self {
+        FixedBuf { buf: [0; N], len: 0 }
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(N - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+    /// Append an unsigned decimal (no formatting machinery, signal safe).
+    pub fn push_dec(&mut self, n: u64) {
+        let mut tmp = [0u8; 20];
+        let k = fmt_dec(&mut tmp, n);
+        self.push_bytes(&tmp[..k]);
+    }
+    /// Append `0x` and lowercase hex.
+    pub fn push_hex(&mut self, n: u64) {
+        let mut tmp = [0u8; 18];
+        let k = fmt_hex(&mut tmp, n);
+        self.push_bytes(&tmp[..k]);
+    }
+}
+
+impl<const N: usize> Default for FixedBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> fmt::Write for FixedBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let n = floor_boundary(s, N - self.len);
+        self.push_bytes(&s.as_bytes()[..n]);
+        Ok(())
+    }
+}
+
+/// Decimal digits of `n` into `out` (at least 20 bytes); returns the length.
+pub fn fmt_dec(out: &mut [u8], mut n: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let k = 20 - i;
+    out[..k].copy_from_slice(&tmp[i..]);
+    k
+}
+
+/// `0x` plus lowercase hex digits of `n` into `out` (at least 18 bytes).
+pub fn fmt_hex(out: &mut [u8], n: u64) -> usize {
+    out[0] = b'0';
+    out[1] = b'x';
+    let mut digits = 1;
+    while digits < 16 && (n >> (4 * digits)) != 0 {
+        digits += 1;
+    }
+    for i in 0..digits {
+        let d = ((n >> (4 * (digits - 1 - i))) & 0xf) as u8;
+        out[2 + i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+    }
+    2 + digits
+}
+
+/// Name of a fatal signal number.
+pub fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        11 => "SIGSEGV",
+        _ => "SIG?",
+    }
+}
+
+// ------------------------------------------------------------- frame walk
+
+/// Walk an AArch64-style frame-pointer chain starting at `fp`: each frame
+/// holds `[next fp, return address]`. A step must be 16-byte aligned,
+/// strictly above the previous frame and inside `[sp, sp + 8 MiB)`.
+/// Stores the return addresses in `out` and returns how many.
+///
+/// # Safety
+/// `fp` and `sp` must come from the current thread's registers (or a
+/// signal context for it); memory in the checked range is read.
+pub unsafe fn walk_frames(mut fp: usize, sp: usize, out: &mut [usize]) -> usize {
+    const SPAN: usize = 8 << 20;
+    let mut n = 0;
+    let mut prev = 0usize;
+    while n < out.len() {
+        if fp % 16 != 0 || fp < sp || fp.saturating_add(16) > sp.saturating_add(SPAN) || fp <= prev {
+            break;
+        }
+        let next = unsafe { *(fp as *const usize) };
+        let ret = unsafe { *((fp + 8) as *const usize) };
+        if ret == 0 {
+            break;
+        }
+        out[n] = ret;
+        n += 1;
+        prev = fp;
+        fp = next;
+    }
+    n
+}
+
+// -------------------------------------------------------------- event ring
+
+struct Slot {
+    seq: AtomicUsize,
+    len: AtomicUsize,
+    data: UnsafeCell<[u8; SLOT_BYTES]>,
+}
+
+impl Slot {
+    const EMPTY: Slot = Slot { seq: AtomicUsize::new(0), len: AtomicUsize::new(0), data: UnsafeCell::new([0; SLOT_BYTES]) };
+}
+
+/// The event ring (see the module docs for the tearing caveat).
+pub struct Ring {
+    next: AtomicUsize,
+    slots: [Slot; RING_SLOTS],
+}
+
+// SAFETY: slots are plain bytes guarded by atomics for ordering only.
+unsafe impl Sync for Ring {}
+
+impl Ring {
+    pub const fn new() -> Self {
+        Ring { next: AtomicUsize::new(0), slots: [Slot::EMPTY; RING_SLOTS] }
+    }
+
+    /// Record one entry prefixed with `+<ms>ms `.
+    pub fn push(&self, ms: u64, args: fmt::Arguments<'_>) {
+        let mut line = FixedBuf::<SLOT_BYTES>::new();
+        line.push_bytes(b"+");
+        line.push_dec(ms);
+        line.push_bytes(b"ms ");
+        let _ = line.write_fmt(args);
+        let idx = self.next.fetch_add(1, Ordering::AcqRel);
+        let slot = &self.slots[idx % RING_SLOTS];
+        slot.len.store(0, Ordering::Release);
+        // SAFETY: line.len() <= SLOT_BYTES.
+        unsafe { std::ptr::copy_nonoverlapping(line.as_bytes().as_ptr(), slot.data.get().cast::<u8>(), line.len()) };
+        slot.len.store(line.len(), Ordering::Release);
+        slot.seq.store(idx + 1, Ordering::Release);
+    }
+
+    /// Entries recorded so far (a changing value means new events).
+    pub fn count(&self) -> usize {
+        self.next.load(Ordering::Acquire)
+    }
+
+    /// Oldest-first raw entries, without allocation (signal safe).
+    pub fn for_each_raw(&self, mut f: impl FnMut(&[u8])) {
+        let end = self.next.load(Ordering::Acquire);
+        let start = end.saturating_sub(RING_SLOTS);
+        for idx in start..end {
+            let slot = &self.slots[idx % RING_SLOTS];
+            if slot.seq.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let n = slot.len.load(Ordering::Acquire).min(SLOT_BYTES);
+            // SAFETY: n <= SLOT_BYTES.
+            let bytes = unsafe { std::slice::from_raw_parts(slot.data.get().cast::<u8>(), n) };
+            f(bytes);
+        }
+    }
+
+    /// Oldest-first entries as text.
+    pub fn snapshot(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.for_each_raw(|b| out.push(String::from_utf8_lossy(b).into_owned()));
+        out
+    }
+}
+
+impl Default for Ring {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static RING: Ring = Ring::new();
+static CURRENT_URL: StaticBuf<URL_BYTES> = StaticBuf::new();
+static START: OnceLock<Instant> = OnceLock::new();
+static TAB_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The global ring (read by the signal handler).
+pub fn ring() -> &'static Ring {
+    &RING
+}
+
+/// The active tab's URL buffer (read by the signal handler).
+pub fn current_url_buf() -> &'static StaticBuf<URL_BYTES> {
+    &CURRENT_URL
+}
+
+/// Milliseconds since the first call (the event clock).
+pub fn uptime_ms() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Record a UI event: `crash::event(format_args!("tap {x},{y}"))`.
+pub fn event(args: fmt::Arguments<'_>) {
+    RING.push(uptime_ms(), args);
+}
+
+pub fn set_current_url(url: &str) {
+    CURRENT_URL.set(url);
+}
+
+/// The URLs of all open tabs, for the panic path.
+pub fn set_tab_urls(urls: Vec<String>) {
+    if let Ok(mut g) = TAB_URLS.lock() {
+        *g = urls;
+    }
+}
+
+/// The tab URLs if the lock is free (never blocks).
+pub fn tab_urls() -> Vec<String> {
+    TAB_URLS.try_lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+// --------------------------------------------------------- panic bookkeeping
+
+static PANICS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Remember the report of a panic on `thread` (the last few are kept):
+/// panics may be caught, so it is promoted to a crash file only when the
+/// panic turns out to be fatal.
+pub fn store_panic_report(thread: &str, report: &str) {
+    if let Ok(mut g) = PANICS.try_lock() {
+        g.retain(|(t, _)| t != thread);
+        g.push((thread.to_string(), report.to_string()));
+        if g.len() > 8 {
+            g.remove(0);
+        }
+    }
+}
+
+/// The most recent stored panic report of a thread whose name is not
+/// `except` (a tab crash arrives on the UI thread; its panic happened on
+/// the content thread).
+pub fn latest_panic_report_not_on(except: &str) -> Option<String> {
+    PANICS.lock().ok().and_then(|g| g.iter().rev().find(|(t, _)| t != except).map(|(_, r)| r.clone()))
+}
+
+/// The stored report of the named thread.
+pub fn panic_report_of(thread: &str) -> Option<String> {
+    PANICS.lock().ok().and_then(|g| g.iter().rev().find(|(t, _)| t == thread).map(|(_, r)| r.clone()))
+}
+
+// ----------------------------------------------------------------- time
+
+/// Unix seconds now.
+pub fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// (year, month, day, hour, minute, second) in UTC.
+pub fn civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    // Howard Hinnant's civil-from-days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as u64, m as u64, d as u64, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// `2026-12-07 14:03:09 UTC`.
+pub fn utc_text(secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil(secs);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
+}
+
+/// `20261207-140309` (file names).
+pub fn utc_stamp(secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil(secs);
+    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+// ------------------------------------------------------------------ report
+
+/// What a report says.
+#[derive(Default)]
+pub struct Report<'a> {
+    /// `panic`, `signal`, `exit`, `tab` or `session`.
+    pub kind: &'a str,
+    pub unix_secs: u64,
+    pub version: &'a str,
+    pub revision: &'a str,
+    pub device: &'a str,
+    pub thread: &'a str,
+    pub message: &'a str,
+    pub location: &'a str,
+    pub backtrace: &'a str,
+    /// Raw return addresses, already formatted (`pc 0x... lib+0x...`).
+    pub frames: &'a [String],
+    pub memory: &'a str,
+    pub urls: &'a [String],
+    pub events: &'a [String],
+}
+
+/// Format a report as text.
+pub fn format_report(r: &Report) -> String {
+    let mut s = String::new();
+    s.push_str("RabbitHole crash report\n");
+    let _ = writeln!(s, "kind: {}", r.kind);
+    let _ = writeln!(s, "time: {}", utc_text(r.unix_secs));
+    let _ = writeln!(s, "version: {} ({})", r.version, if r.revision.is_empty() { "unknown revision" } else { r.revision });
+    if !r.device.is_empty() {
+        let _ = writeln!(s, "device: {}", r.device.trim_end());
+    }
+    if !r.thread.is_empty() {
+        let _ = writeln!(s, "thread: {}", r.thread);
+    }
+    if !r.message.is_empty() {
+        let _ = writeln!(s, "message: {}", r.message);
+    }
+    if !r.location.is_empty() {
+        let _ = writeln!(s, "location: {}", r.location);
+    }
+    if !r.memory.is_empty() {
+        let _ = writeln!(s, "memory: {}", r.memory.trim());
+    }
+    if !r.backtrace.is_empty() {
+        let _ = writeln!(s, "\n--- backtrace ---\n{}", r.backtrace.trim_end());
+    }
+    if !r.frames.is_empty() {
+        s.push_str("\n--- frames ---\n");
+        for f in r.frames {
+            let _ = writeln!(s, "{f}");
+        }
+    }
+    s.push_str("\n--- tabs ---\n");
+    for u in r.urls {
+        let _ = writeln!(s, "{u}");
+    }
+    s.push_str("\n--- events (oldest first) ---\n");
+    for e in r.events {
+        let _ = writeln!(s, "{e}");
+    }
+    s
+}
+
+/// The text of the persisted event file: ring, current URL and memory.
+pub fn format_state(memory: &str) -> String {
+    let mut s = String::from("RabbitHole last known state\n");
+    let _ = writeln!(s, "time: {}", utc_text(unix_now()));
+    let _ = writeln!(s, "url: {}", CURRENT_URL.to_string_lossy());
+    if !memory.is_empty() {
+        let _ = writeln!(s, "memory: {}", memory.trim());
+    }
+    s.push_str("--- events (oldest first) ---\n");
+    for e in RING.snapshot() {
+        let _ = writeln!(s, "{e}");
+    }
+    s
+}
+
+/// `VmRSS` and `VmHWM` of this process as one line.
+pub fn memory_line() -> String {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else { return String::new() };
+    let pick = |key: &str| text.lines().find(|l| l.starts_with(key)).map(|l| l[key.len()..].trim().replace(char::is_whitespace, "")).unwrap_or_default();
+    let (rss, hwm) = (pick("VmRSS:"), pick("VmHWM:"));
+    if rss.is_empty() && hwm.is_empty() {
+        String::new()
+    } else {
+        format!("VmRSS {rss}, VmHWM {hwm}")
+    }
+}
+
+// --------------------------------------------------------- crash directory
+
+/// Is `name` one of our crash report file names? (Strict: it is used to
+/// pick files from the page-visible `rabbithole://crash/copy` action.)
+pub fn is_crash_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("crash-").and_then(|r| r.strip_suffix(".txt")) else { return false };
+    let digits = |s: &str, n: Option<usize>| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && n.map_or(true, |n| s.len() == n);
+    if let Some(secs) = rest.strip_suffix("-native") {
+        return digits(secs, None) && secs.len() <= 12;
+    }
+    let mut parts = rest.split('-');
+    let (Some(date), Some(time), Some(kind), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+    digits(date, Some(8)) && digits(time, Some(6)) && matches!(kind, "panic" | "tab" | "exit")
+}
+
+/// The kind encoded in a crash file name.
+pub fn name_kind(name: &str) -> &'static str {
+    let stem = name.strip_suffix(".txt").unwrap_or(name);
+    if stem.ends_with("-native") {
+        "native"
+    } else if stem.ends_with("-panic") {
+        "panic"
+    } else if stem.ends_with("-tab") {
+        "tab"
+    } else if stem.ends_with("-exit") {
+        "exit"
+    } else {
+        "?"
+    }
+}
+
+/// A saved report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashFile {
+    pub name: String,
+    pub kind: &'static str,
+    pub modified: SystemTime,
+    pub unread: bool,
+}
+
+/// The crash directory (`crashes/` in the app's private data).
+#[derive(Debug, Clone)]
+pub struct CrashDir {
+    dir: PathBuf,
+}
+
+const READ_LIST: &str = "read-list.txt";
+const PANIC_LAST: &str = "panic-last.txt";
+
+impl CrashDir {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let _ = std::fs::create_dir_all(&dir);
+        CrashDir { dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    fn read_names(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join(READ_LIST)).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// Reports, newest first.
+    pub fn list(&self) -> Vec<CrashFile> {
+        let read = self.read_names();
+        let mut out: Vec<CrashFile> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                if !is_crash_name(&name) {
+                    return None;
+                }
+                let modified = e.metadata().ok()?.modified().ok()?;
+                let unread = !read.contains(&name);
+                Some(CrashFile { kind: name_kind(&name), name, modified, unread })
+            })
+            .collect();
+        out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name)));
+        out
+    }
+
+    pub fn unread(&self) -> Vec<CrashFile> {
+        self.list().into_iter().filter(|f| f.unread).collect()
+    }
+
+    /// The text of a report (None for an invalid or missing name).
+    pub fn read(&self, name: &str) -> Option<String> {
+        if !is_crash_name(name) {
+            return None;
+        }
+        std::fs::read(self.dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    pub fn mark_read(&self, name: &str) {
+        if !is_crash_name(name) {
+            return;
+        }
+        let mut names = self.read_names();
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+            self.write_read_names(&names);
+        }
+    }
+
+    pub fn mark_all_read(&self) {
+        let mut names = self.read_names();
+        for f in self.list() {
+            if !names.contains(&f.name) {
+                names.push(f.name);
+            }
+        }
+        self.write_read_names(&names);
+    }
+
+    fn write_read_names(&self, names: &[String]) {
+        let _ = std::fs::write(self.dir.join(READ_LIST), names.join("\n"));
+    }
+
+    /// Save a report and drop the oldest beyond `KEEP_REPORTS`. A `read`
+    /// report is listed but raises no banner.
+    pub fn write_report(&self, name: &str, text: &str, read: bool) -> bool {
+        if !is_crash_name(name) || std::fs::write(self.dir.join(name), text).is_err() {
+            return false;
+        }
+        if read {
+            self.mark_read(name);
+        }
+        self.rotate(KEEP_REPORTS);
+        true
+    }
+
+    /// Append to an existing report (it becomes the newest again).
+    pub fn append(&self, name: &str, text: &str) -> bool {
+        use std::io::Write as _;
+        if !is_crash_name(name) {
+            return false;
+        }
+        std::fs::OpenOptions::new().append(true).open(self.dir.join(name)).and_then(|mut f| f.write_all(text.as_bytes())).is_ok()
+    }
+
+    /// Keep the `keep` newest reports.
+    pub fn rotate(&self, keep: usize) {
+        let all = self.list();
+        for old in all.iter().skip(keep) {
+            let _ = std::fs::remove_file(self.dir.join(&old.name));
+        }
+        let kept: Vec<String> = all.iter().take(keep).map(|f| f.name.clone()).collect();
+        let names: Vec<String> = self.read_names().into_iter().filter(|n| kept.contains(n)).collect();
+        self.write_read_names(&names);
+    }
+
+    pub fn delete_all(&self) {
+        for f in self.list() {
+            let _ = std::fs::remove_file(self.dir.join(&f.name));
+        }
+        let _ = std::fs::remove_file(self.dir.join(READ_LIST));
+        let _ = std::fs::remove_file(self.dir.join(PANIC_LAST));
+    }
+
+    /// Where the last panic's report is kept (overwritten by each panic).
+    pub fn panic_last_path(&self) -> PathBuf {
+        self.dir.join(PANIC_LAST)
+    }
+
+    /// Where the periodically persisted event file goes.
+    pub fn events_path(&self) -> PathBuf {
+        self.dir.join("events-last.txt")
+    }
+
+    /// A native report written right after a panic (the abort that follows
+    /// a panic in a no-unwind frame): append `panic-last.txt` to the
+    /// newest native report modified within 10 s after it. The panic file
+    /// is removed either way. Returns the report name.
+    pub fn attach_panic_to_native(&self) -> Option<String> {
+        let path = self.panic_last_path();
+        let panic_time = std::fs::metadata(&path).ok()?.modified().ok()?;
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        let target = self.list().into_iter().find(|f| f.kind == "native" && f.modified >= panic_time && f.modified.duration_since(panic_time).is_ok_and(|d| d <= Duration::from_secs(10)))?;
+        self.append(&target.name, &format!("\n--- panic before the signal ---\n{text}"));
+        Some(target.name)
+    }
+
+    /// Record an Android process-exit record: appended to a report of the
+    /// same session (modified within 30 s of `exit_secs`), else saved as
+    /// its own unread `exit` report. Returns the report name.
+    pub fn merge_exit(&self, exit_secs: u64, text: &str) -> Option<String> {
+        let at = UNIX_EPOCH + Duration::from_secs(exit_secs);
+        let near = |t: SystemTime| {
+            let d = match t.duration_since(at) {
+                Ok(d) => d,
+                Err(e) => e.duration(),
+            };
+            d <= Duration::from_secs(30)
+        };
+        if let Some(f) = self.list().into_iter().find(|f| f.kind != "exit" && f.kind != "tab" && near(f.modified)) {
+            self.append(&f.name, &format!("\n--- process exit record ---\n{text}"));
+            return Some(f.name);
+        }
+        let name = format!("crash-{}-exit.txt", utc_stamp(exit_secs));
+        self.write_report(&name, text, false).then_some(name)
+    }
+}
+
+static GLOBAL_DIR: OnceLock<CrashDir> = OnceLock::new();
+
+/// Set the crash directory of this process (Android start-up).
+pub fn set_global_dir(dir: impl Into<PathBuf>) {
+    let _ = GLOBAL_DIR.set(CrashDir::new(dir));
+}
+
+pub fn global_dir() -> Option<&'static CrashDir> {
+    GLOBAL_DIR.get()
+}
+
+/// The report of a fresh `session` snapshot (for non-crash problems).
+pub fn session_report(version: &str, revision: &str, device: &str) -> String {
+    let events = RING.snapshot();
+    let mut urls = tab_urls();
+    if urls.is_empty() {
+        urls.push(CURRENT_URL.to_string_lossy());
+    }
+    format_report(&Report { kind: "session", unix_secs: unix_now(), version, revision, device, memory: &memory_line(), urls: &urls, events: &events, ..Default::default() })
+}
+
+// ------------------------------------------------------------ build info
+
+/// The workspace version (from Cargo).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The git revision the build was made from (`RABBITHOLE_GIT_REV`), or "".
+pub fn revision() -> &'static str {
+    option_env!("RABBITHOLE_GIT_REV").unwrap_or("")
+}
+
+static DEVICE: OnceLock<String> = OnceLock::new();
+
+/// The device description (Android release, model...), set at start-up.
+pub fn set_device(text: &str) {
+    let _ = DEVICE.set(text.to_string());
+}
+
+pub fn device() -> &'static str {
+    DEVICE.get().map(String::as_str).unwrap_or("")
+}
+
+/// A tab's content thread panicked: keep its report (read, so no banner)
+/// where `about:crashes` lists it. A no-op without a crash directory.
+pub fn save_tab_crash(reason: &str) {
+    let Some(dir) = global_dir() else { return };
+    let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+    let text = latest_panic_report_not_on(&thread).unwrap_or_else(|| {
+        let events = RING.snapshot();
+        format_report(&Report { kind: "tab", unix_secs: unix_now(), version: VERSION, revision: revision(), device: device(), message: reason, urls: &tab_urls(), events: &events, ..Default::default() })
+    });
+    dir.write_report(&format!("crash-{}-tab.txt", utc_stamp(unix_now())), &text, true);
+}
+
+// ------------------------------------------------------- test triggers
+
+/// What a typed `about:crashes?...` address triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Panic,
+    Segv,
+    Abort,
+    TabPanic,
+}
+
+/// Recognise a test trigger typed in the address bar (exact text only).
+pub fn trigger_for(typed: &str) -> Option<Trigger> {
+    match typed {
+        "about:crashes?panic" => Some(Trigger::Panic),
+        "about:crashes?segv" => Some(Trigger::Segv),
+        "about:crashes?abort" => Some(Trigger::Abort),
+        "about:crashes?tabpanic" => Some(Trigger::TabPanic),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rh-crash-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn set_mtime(dir: &CrashDir, name: &str, secs: u64) {
+        let f = std::fs::File::options().write(true).open(dir.path().join(name)).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn ring_keeps_order_across_wraparound() {
+        let ring = Ring::new();
+        for i in 0..(RING_SLOTS + 10) {
+            ring.push(i as u64, format_args!("e{i}"));
+        }
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), RING_SLOTS);
+        assert_eq!(snap[0], "+10ms e10");
+        assert_eq!(snap[RING_SLOTS - 1], format!("+{}ms e{}", RING_SLOTS + 9, RING_SLOTS + 9));
+        assert_eq!(ring.count(), RING_SLOTS + 10);
+    }
+
+    #[test]
+    fn ring_truncates_long_entries_on_a_char_boundary() {
+        let ring = Ring::new();
+        ring.push(5, format_args!("{}", "é".repeat(200)));
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].len() <= SLOT_BYTES);
+        assert!(snap[0].starts_with("+5ms é"));
+        assert!(!snap[0].contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn fixed_buf_and_number_formatters() {
+        let mut b = FixedBuf::<64>::new();
+        b.push_bytes(b"a=");
+        b.push_dec(0);
+        b.push_bytes(b" b=");
+        b.push_dec(18446744073709551615);
+        b.push_bytes(b" c=");
+        b.push_hex(0);
+        b.push_bytes(b" d=");
+        b.push_hex(0xdeadbeef12);
+        assert_eq!(std::str::from_utf8(b.as_bytes()).unwrap(), "a=0 b=18446744073709551615 c=0x0 d=0xdeadbeef12");
+        let mut t = FixedBuf::<4>::new();
+        t.push_bytes(b"abcdef");
+        assert_eq!(t.as_bytes(), b"abcd");
+        let mut h = [0u8; 18];
+        let n = fmt_hex(&mut h, u64::MAX);
+        assert_eq!(&h[..n], b"0xffffffffffffffff");
+    }
+
+    #[test]
+    fn static_buf_truncates() {
+        let b = StaticBuf::<8>::new();
+        b.set("héllo wörld");
+        assert!(b.bytes().len() <= 8);
+        assert!(std::str::from_utf8(b.bytes()).is_ok());
+        b.set("ab");
+        assert_eq!(b.bytes(), b"ab");
+    }
+
+    #[test]
+    fn utc_formatting() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_stamp(1_796_652_189), "20261207-140309");
+        assert_eq!(utc_stamp(951_782_400), "20000229-000000");
+    }
+
+    #[test]
+    fn report_has_the_required_sections() {
+        let frames = vec!["pc 0x1234 librabbithole.so+0x34".to_string()];
+        let urls = vec!["https://example.test/".to_string()];
+        let events = vec!["+1ms tap 1,2".to_string()];
+        let text = format_report(&Report {
+            kind: "panic",
+            unix_secs: 0,
+            version: "1.2.3",
+            revision: "abcd1234",
+            device: "Android 14 (SDK 34), Maker Model",
+            thread: "main",
+            message: "boom",
+            location: "a.rs:1:2",
+            backtrace: "0: foo",
+            frames: &frames,
+            memory: "VmRSS 1kB, VmHWM 2kB",
+            urls: &urls,
+            events: &events,
+        });
+        for needle in ["RabbitHole crash report", "kind: panic", "1970-01-01", "version: 1.2.3 (abcd1234)", "device: Android 14", "thread: main", "message: boom", "location: a.rs:1:2", "--- backtrace ---", "--- frames ---", "pc 0x1234", "--- tabs ---", "https://example.test/", "--- events (oldest first) ---", "+1ms tap 1,2", "VmRSS"] {
+            assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn crash_names_are_validated_strictly() {
+        for ok in ["crash-20261207-140309-panic.txt", "crash-20261207-140309-tab.txt", "crash-20261207-140309-exit.txt", "crash-1796652189-native.txt"] {
+            assert!(is_crash_name(ok), "{ok}");
+        }
+        for bad in ["../x", "crash-1-native.txt/../../x", "crash-20261207-140309-panic.txt/", "crash-../x-native.txt", "events-last.txt", "crash-20261207-140309-bogus.txt", "crash-2026-1-panic.txt", "crash--native.txt", "a/crash-1796652189-native.txt", "crash-1796652189-native.txt.read", "crash-20261207-140309-panic.txt\n"] {
+            assert!(!is_crash_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rotation_keeps_the_five_newest_and_prunes_markers() {
+        let dir = CrashDir::new(temp("rotate"));
+        for i in 0..8u64 {
+            let name = format!("crash-{}-native.txt", 1_700_000_000 + i);
+            std::fs::write(dir.path().join(&name), format!("r{i}")).unwrap();
+            set_mtime(&dir, &name, 1_700_000_000 + i);
+        }
+        dir.mark_read("crash-1700000000-native.txt");
+        dir.rotate(KEEP_REPORTS);
+        let names: Vec<String> = dir.list().into_iter().map(|f| f.name).collect();
+        assert_eq!(names.len(), 5);
+        assert_eq!(names[0], "crash-1700000007-native.txt");
+        assert_eq!(names[4], "crash-1700000003-native.txt");
+        assert!(!std::fs::read_to_string(dir.path().join(READ_LIST)).unwrap().contains("1700000000"));
+    }
+
+    #[test]
+    fn unread_and_read_markers() {
+        let dir = CrashDir::new(temp("read"));
+        assert!(dir.write_report("crash-20261207-140309-panic.txt", "p", false));
+        assert!(dir.write_report("crash-20261207-140310-tab.txt", "t", true));
+        assert!(!dir.write_report("../evil.txt", "x", false));
+        let unread: Vec<String> = dir.unread().into_iter().map(|f| f.name).collect();
+        assert_eq!(unread, vec!["crash-20261207-140309-panic.txt"]);
+        assert_eq!(dir.list().len(), 2);
+        assert_eq!(dir.read("crash-20261207-140309-panic.txt").as_deref(), Some("p"));
+        assert_eq!(dir.read("../x"), None);
+        dir.mark_all_read();
+        assert!(dir.unread().is_empty());
+        dir.delete_all();
+        assert!(dir.list().is_empty());
+    }
+
+    #[test]
+    fn panic_before_a_signal_is_attached_to_the_native_report() {
+        let dir = CrashDir::new(temp("attach"));
+        std::fs::write(dir.panic_last_path(), "the panic").unwrap();
+        let pf = std::fs::File::options().write(true).open(dir.panic_last_path()).unwrap();
+        pf.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        std::fs::write(dir.path().join("crash-1700000003-native.txt"), "native").unwrap();
+        set_mtime(&dir, "crash-1700000003-native.txt", 1_700_000_003);
+        assert_eq!(dir.attach_panic_to_native().as_deref(), Some("crash-1700000003-native.txt"));
+        let text = dir.read("crash-1700000003-native.txt").unwrap();
+        assert!(text.starts_with("native") && text.contains("the panic"));
+        assert!(!dir.panic_last_path().exists());
+    }
+
+    #[test]
+    fn exit_records_merge_or_create() {
+        let dir = CrashDir::new(temp("exit"));
+        std::fs::write(dir.path().join("crash-1700000000-native.txt"), "native").unwrap();
+        set_mtime(&dir, "crash-1700000000-native.txt", 1_700_000_000);
+        assert_eq!(dir.merge_exit(1_700_000_010, "exit info").as_deref(), Some("crash-1700000000-native.txt"));
+        assert!(dir.read("crash-1700000000-native.txt").unwrap().contains("exit info"));
+        let created = dir.merge_exit(1_700_100_000, "later exit").unwrap();
+        assert!(created.ends_with("-exit.txt"));
+        assert_eq!(dir.unread().len(), 2);
+    }
+
+    #[test]
+    fn frame_walk_follows_a_valid_chain_and_stops_on_bad_links() {
+        #[repr(align(16))]
+        struct Stack([usize; 16]);
+        let mut st = Stack([0; 16]);
+        let base = st.0.as_ptr() as usize;
+        // frame at +0 -> frame at +32 -> frame at +64 -> end (fp 0)
+        st.0[0] = base + 32;
+        st.0[1] = 0x1111;
+        st.0[4] = base + 64;
+        st.0[5] = 0x2222;
+        st.0[8] = 0;
+        st.0[9] = 0x3333;
+        let mut out = [0usize; 8];
+        let n = unsafe { walk_frames(base, base, &mut out) };
+        assert_eq!(&out[..n], &[0x1111, 0x2222, 0x3333]);
+        // A link going backwards stops the walk.
+        st.0[4] = base;
+        let n = unsafe { walk_frames(base, base, &mut out) };
+        assert_eq!(n, 2);
+        // A misaligned start gives nothing.
+        assert_eq!(unsafe { walk_frames(base + 8, base, &mut out) }, 0);
+    }
+
+    #[test]
+    fn triggers_match_exact_text_only() {
+        assert_eq!(trigger_for("about:crashes?panic"), Some(Trigger::Panic));
+        assert_eq!(trigger_for("about:crashes?segv"), Some(Trigger::Segv));
+        assert_eq!(trigger_for("about:crashes?panic "), None);
+        assert_eq!(trigger_for("about:crashes"), None);
+        assert_eq!(signal_name(11), "SIGSEGV");
+    }
+}
