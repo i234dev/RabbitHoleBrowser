@@ -15,6 +15,14 @@ thread_local! {
     static SCRIPT_CODE: RefCell<(VecDeque<ScriptCacheEntry>, usize)> = RefCell::new((VecDeque::new(), 0));
 }
 
+/// Empty this thread's caches of compiled scripts and recycled property
+/// vectors (memory trim; they refill on use).
+pub fn trim_thread_caches() {
+    let cache = SCRIPT_CODE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    drop(cache);
+    crate::shape::clear_value_pool();
+}
+
 pub const SYM_ITERATOR: SymbolId = SymbolId(0);
 pub const SYM_ASYNC_ITERATOR: SymbolId = SymbolId(1);
 pub const SYM_HAS_INSTANCE: SymbolId = SymbolId(2);

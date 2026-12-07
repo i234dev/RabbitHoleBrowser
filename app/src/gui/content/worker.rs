@@ -554,9 +554,9 @@ impl Worker {
             ToContent::Settle => {
                 let freed = self.page.as_mut().map(|p| p.collect_garbage()).unwrap_or(0);
                 let t = Instant::now();
-                let chunks = rabbithole_js::alloc::reclaim();
+                let st = rabbithole_js::alloc::reclaim_stats();
                 crate::gui::memlog::purge();
-                crate::gui::memlog::log_line(&format!("settle tab={} freed_js_objects={freed} reclaimed_chunks={chunks} in {:?}", self.tab_id, t.elapsed()));
+                crate::gui::memlog::log_line(&format!("settle tab={} freed_js_objects={freed} reclaim={st:?} in {:?}", self.tab_id, t.elapsed()));
             }
             ToContent::MemReport(label) => self.mem_report(label),
             ToContent::Resize(view) => self.resize(view),
@@ -947,8 +947,9 @@ impl Worker {
         let freed_images = self.engine.loader.trim_image_cache(true);
         self.engine.loader.trim_caches(true);
         let freed_objects = self.page.as_mut().map(|p| p.collect_garbage()).unwrap_or(0);
-        let chunks = rabbithole_js::alloc::reclaim();
-        crate::gui::memlog::log_line(&format!("reclaimed_chunks={chunks}"));
+        rabbithole_js::trim_thread_caches();
+        let st = rabbithole_js::alloc::reclaim_stats();
+        crate::gui::memlog::log_line(&format!("trim reclaim={st:?}"));
         crate::gui::memlog::log_line(&format!("trim tab={} freed_images={} freed_js_objects={freed_objects}", self.tab_id, crate::gui::memlog::fmt_mb(freed_images)));
         crate::gui::memlog::purge();
         self.mem_report("after trim");
@@ -1005,7 +1006,8 @@ impl Worker {
         {
             self.engine.loader.trim_image_cache(false);
             self.engine.loader.trim_caches(false);
-            rabbithole_js::alloc::reclaim();
+            let st = rabbithole_js::alloc::reclaim_stats();
+            crate::gui::memlog::log_line(&format!("navigated reclaim={st:?}"));
         }
         if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
         self.dirty = true;

@@ -28,6 +28,12 @@ thread_local! {
     static VALUE_POOL: RefCell<Vec<Vec<Property>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drop the recycled property vectors of this thread (memory trim).
+pub(crate) fn clear_value_pool() {
+    let pool = VALUE_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    drop(pool);
+}
+
 /// An empty property vector, recycled when possible.
 #[inline]
 fn fresh_values() -> Vec<Property> {

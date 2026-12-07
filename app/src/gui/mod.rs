@@ -863,6 +863,7 @@ impl App {
             return;
         }
         crash::event(format_args!("discard active tab: {why}"));
+        memlog::log_line(&format!("discard active tab: {why}"));
         self.discard_tab(a);
         memlog::purge_later();
     }
@@ -988,6 +989,7 @@ impl App {
             return;
         }
         crash::event(format_args!("tab discarded {idx}"));
+        memlog::log_line(&format!("discard tab {idx} active={}", idx == self.active));
         tab.restore_scroll = Some(tab.scroll).filter(|s| *s != (0.0, 0.0));
         tab.content = None; // dropping the handle shuts the thread down
         tab.discarded = true;
