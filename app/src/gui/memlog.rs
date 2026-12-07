@@ -135,14 +135,16 @@ fn system_property(name: &str) -> String {
     buf[..n as usize].iter().map(|&c| c as u8 as char).collect()
 }
 
-/// Android: script threads use the system allocator (which returns freed
-/// memory to the OS) unless `debug.rabbithole.jspool` is 1, which turns the
-/// faster size-class allocator back on for comparison.
+/// Android: script threads use the size-class allocator unless
+/// `debug.rabbithole.jspool` is 0 (system allocator, for comparison).
 #[cfg(target_os = "android")]
 pub fn choose_allocator() {
-    let pool = system_property("debug.rabbithole.jspool") == "1";
-    if !pool {
+    // The size-class allocator is faster; trims give its free chunks back.
+    let system = system_property("debug.rabbithole.jspool") == "0";
+    if system {
         rabbithole_js::alloc::disable_size_classes();
     }
-    log_line(&format!("allocator: {}", if pool { "size classes (debug.rabbithole.jspool=1)" } else { "system" }));
+    // Collect script garbage sooner than on desktop.
+    rabbithole_js::realm::set_gc_growth_divisor(4);
+    log_line(&format!("allocator: {} gc_growth=1/4", if system { "system (debug.rabbithole.jspool=0)" } else { "size classes" }));
 }

@@ -140,6 +140,9 @@ pub enum ToContent {
     /// drop paint caches and unreferenced shared images, collect script
     /// garbage. The next paint rebuilds what was dropped.
     TrimMemory,
+    /// A load finished: collect script garbage, give free allocator chunks
+    /// back (Android).
+    Settle,
     /// Log what this tab holds (diagnostics, `rh-mem` lines).
     MemReport(&'static str),
     Resize(ViewSize),

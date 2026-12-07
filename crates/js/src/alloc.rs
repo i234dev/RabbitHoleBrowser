@@ -82,16 +82,53 @@ fn is_ours(p: *mut u8) -> bool {
     }
 }
 
-fn register(base: usize) {
+/// Marks a table slot whose chunk was returned to the system (probing
+/// continues past it; a new chunk may take the slot).
+const TOMB: usize = usize::MAX;
+
+/// Bytes carved from each chunk (by table slot), and scratch space for
+/// [`reclaim`] to count free bytes per chunk. Only touched under the pool
+/// lock, so the allocation paths are unchanged.
+static USED: [AtomicUsize; 1 << TABLE_BITS] = [const { AtomicUsize::new(0) }; 1 << TABLE_BITS];
+static FREE_SCRATCH: [AtomicUsize; 1 << TABLE_BITS] = [const { AtomicUsize::new(0) }; 1 << TABLE_BITS];
+/// Chunks given back to the system by [`reclaim`] so far.
+static RECLAIMED: AtomicUsize = AtomicUsize::new(0);
+
+/// Chunks [`reclaim`] has returned to the system.
+pub fn reclaimed_chunks() -> usize {
+    RECLAIMED.load(Ordering::Relaxed)
+}
+
+fn find_slot(base: usize) -> Option<usize> {
     let mut i = slot_of(base);
     loop {
-        match CHUNKS[i].compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                NCHUNKS.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Err(_) => i = (i + 1) & ((1 << TABLE_BITS) - 1),
+        let e = CHUNKS[i].load(Ordering::Acquire);
+        if e == base {
+            return Some(i);
         }
+        if e == 0 {
+            return None;
+        }
+        i = (i + 1) & ((1 << TABLE_BITS) - 1);
+    }
+}
+
+/// Enter a chunk in the table; returns its slot.
+fn register(base: usize) -> usize {
+    let mut i = slot_of(base);
+    loop {
+        let e = CHUNKS[i].load(Ordering::Acquire);
+        if e == 0 || e == TOMB {
+            if CHUNKS[i].compare_exchange(e, base, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if e == 0 {
+                    NCHUNKS.fetch_add(1, Ordering::Relaxed);
+                }
+                USED[i].store(0, Ordering::Relaxed);
+                return i;
+            }
+            continue;
+        }
+        i = (i + 1) & ((1 << TABLE_BITS) - 1);
     }
 }
 
@@ -101,6 +138,8 @@ struct Pool {
     lists: [usize; NCLASS],
     carve: usize,
     carve_end: usize,
+    /// Table slot of the chunk being carved.
+    carve_slot: usize,
     #[cfg(windows)]
     arena: Arena,
 }
@@ -172,7 +211,7 @@ impl PoolLock {
 static POOL: PoolLock = PoolLock {
     locked: std::sync::atomic::AtomicBool::new(false),
     pool: UnsafeCell::new(Pool {
-        lists: [0; NCLASS], carve: 0, carve_end: 0,
+        lists: [0; NCLASS], carve: 0, carve_end: 0, carve_slot: 0,
         #[cfg(windows)]
         arena: Arena { next: 0, end: 0 },
     }),
@@ -325,12 +364,13 @@ unsafe fn refill_locked(pool: &mut Pool, c: &mut Cache, k: usize, size: usize) -
             #[cfg(not(windows))]
             let chunk = System.alloc(Layout::from_size_align_unchecked(CHUNK, CHUNK));
             if chunk.is_null() { break; }
-            register(chunk as usize);
+            pool.carve_slot = register(chunk as usize);
             pool.carve = chunk as usize;
             pool.carve_end = chunk as usize + CHUNK;
         }
         let b = pool.carve as *mut u8;
         pool.carve += size;
+        USED[pool.carve_slot].fetch_add(size, Ordering::Relaxed);
         set_next(b, head);
         head = b;
         n += 1;
@@ -383,6 +423,113 @@ fn check_large(size: usize) {
     if t != 0 && size >= t {
         report_large(size);
     }
+}
+
+/// Give chunks that hold nothing but free blocks back to the system.
+///
+/// Looks at the calling thread's free lists and the shared pool (blocks
+/// other threads cache are invisible, so chunks they use stay). A chunk
+/// qualifies when the free blocks seen account for every byte ever carved
+/// from it. Returns the number of chunks released. Nothing is allocated
+/// while the pool is locked, and the allocation paths are untouched.
+pub fn reclaim() -> usize {
+    #[cfg(windows)]
+    return 0;
+    #[cfg(not(windows))]
+    reclaim_impl()
+}
+
+#[cfg(not(windows))]
+fn reclaim_impl() -> usize {
+    let mut released = 0;
+    let _ = CACHE.try_with(|c| unsafe {
+        // SAFETY: the cache is only touched by its own thread.
+        let c = &mut *c.get();
+        POOL.with(|pool| released = reclaim_locked(pool, c));
+    });
+    released
+}
+
+unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> usize {
+    let n = 1usize << TABLE_BITS;
+    // Pass 1: free bytes per chunk.
+    let mut count = |head: *mut u8, k: usize| {
+        let mut p = head;
+        while !p.is_null() {
+            if let Some(slot) = find_slot(p as usize & !(CHUNK - 1)) {
+                FREE_SCRATCH[slot].fetch_add(class_size(k), Ordering::Relaxed);
+            }
+            p = next_of(p);
+        }
+    };
+    for k in 0..NCLASS {
+        count(c.lists[k], k);
+        count(pool.lists[k] as *mut u8, k);
+    }
+    // Chunks that are entirely free (not the one being carved).
+    let current = if pool.carve_end != 0 { pool.carve_end - CHUNK } else { 0 };
+    let whole = |slot: usize| -> bool {
+        let base = CHUNKS[slot].load(Ordering::Relaxed);
+        base != 0 && base != TOMB && base != current && {
+            let used = USED[slot].load(Ordering::Relaxed);
+            used != 0 && FREE_SCRATCH[slot].load(Ordering::Relaxed) == used
+        }
+    };
+    let mut any = false;
+    for slot in 0..n {
+        if whole(slot) {
+            any = true;
+            break;
+        }
+    }
+    let mut released = 0;
+    if any {
+        // Pass 2: unlink the blocks of those chunks.
+        let mut filter = |head: *mut u8| -> *mut u8 {
+            let mut new_head: *mut u8 = null_mut();
+            let mut tail: *mut u8 = null_mut();
+            let mut p = head;
+            while !p.is_null() {
+                let next = next_of(p);
+                let keep = match find_slot(p as usize & !(CHUNK - 1)) {
+                    Some(slot) => !whole(slot),
+                    None => true,
+                };
+                if keep {
+                    if tail.is_null() {
+                        new_head = p;
+                    } else {
+                        set_next(tail, p);
+                    }
+                    tail = p;
+                }
+                p = next;
+            }
+            if !tail.is_null() {
+                set_next(tail, null_mut());
+            }
+            new_head
+        };
+        for k in 0..NCLASS {
+            c.lists[k] = filter(c.lists[k]);
+            pool.lists[k] = filter(pool.lists[k] as *mut u8) as usize;
+        }
+        for slot in 0..n {
+            if whole(slot) {
+                let base = CHUNKS[slot].load(Ordering::Relaxed);
+                CHUNKS[slot].store(TOMB, Ordering::Release);
+                USED[slot].store(0, Ordering::Relaxed);
+                #[cfg(not(windows))]
+                System.dealloc(base as *mut u8, Layout::from_size_align_unchecked(CHUNK, CHUNK));
+                released += 1;
+            }
+        }
+        RECLAIMED.fetch_add(released, Ordering::Relaxed);
+    }
+    for slot in 0..n {
+        FREE_SCRATCH[slot].store(0, Ordering::Relaxed);
+    }
+    released
 }
 
 /// The allocator (see the module docs).
@@ -485,6 +632,36 @@ unsafe impl GlobalAlloc for RhAlloc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn reclaim_returns_free_chunks() {
+        let before = reclaimed_chunks();
+        let released = std::thread::spawn(|| unsafe {
+            let a = RhAlloc;
+            enable_for_this_thread();
+            let layout = Layout::from_size_align(100, 8).unwrap();
+            let blocks: Vec<usize> = (0..40_000).map(|_| a.alloc(layout) as usize).collect();
+            for p in &blocks {
+                std::ptr::write_bytes(*p as *mut u8, 7, 100);
+            }
+            for p in blocks {
+                a.dealloc(p as *mut u8, layout);
+            }
+            let n = reclaim();
+            // The memory is usable again afterwards.
+            let p = a.alloc(layout);
+            assert!(!p.is_null());
+            std::ptr::write_bytes(p, 1, 100);
+            a.dealloc(p, layout);
+            n
+        })
+        .join()
+        .unwrap();
+        // 40 000 blocks of 112 bytes span about 17 chunks.
+        assert!(released >= 5, "released {released}");
+        assert!(reclaimed_chunks() - before >= released);
+    }
 
     #[test]
     fn classes_cover_sizes() {

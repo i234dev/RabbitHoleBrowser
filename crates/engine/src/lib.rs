@@ -219,7 +219,7 @@ impl Page {
     pub fn collect_garbage(&mut self) -> usize {
         let mut freed = 0;
         if let Some(host) = self.script.host.as_mut() {
-            freed += host.realm().gc();
+            freed += host.realm().gc_and_shrink();
         }
         for child in self.frames.children.iter_mut() {
             if let Some(p) = child.page.as_mut() {

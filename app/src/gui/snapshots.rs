@@ -369,7 +369,9 @@ fn session_restore_loads_only_the_active_tab() {
     assert_eq!(app.next_epoch, 3);
     assert!(app.tabs[0].content.is_none());
     // Discarding frees the thread and keeps the session entry.
+    app.tabs[1].scroll = (0.0, 300.0);
     app.discard_tab(1);
+    assert_eq!(app.tabs[1].restore_scroll, Some((0.0, 300.0)));
     assert!(app.tabs[1].discarded && app.tabs[1].content.is_none() && app.tabs[1].loading.is_none());
     assert_eq!(app.current_session().tabs.len(), 3);
     let _ = std::fs::remove_dir_all(&dir);

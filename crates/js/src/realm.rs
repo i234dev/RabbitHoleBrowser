@@ -156,6 +156,15 @@ pub type CompileStringsHook = fn(&mut Realm, &str, &str) -> crate::interop::JsRe
 /// Smallest growth of the thread's memory that triggers a collection (see
 /// [`Realm::maybe_gc`]).
 pub const GC_MIN_BYTES: isize = 4 << 20;
+
+/// The next collection starts after the thread's allocations grew by
+/// `in_use / GC_GROWTH_DIVISOR` (2 by default; small devices use a larger
+/// divisor to collect sooner).
+static GC_GROWTH_DIVISOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+
+pub fn set_gc_growth_divisor(divisor: usize) {
+    GC_GROWTH_DIVISOR.store(divisor.max(1), std::sync::atomic::Ordering::Relaxed);
+}
 /// Host memory of dropped frames that alone makes a collection due (at
 /// least; more when the heap's own budget is larger): a page closing a
 /// frame now and then collects on its usual schedule.
@@ -1122,6 +1131,13 @@ impl Realm {
         roots
     }
 
+    /// Collect, then shrink the object table (memory trim).
+    pub fn gc_and_shrink(&mut self) -> usize {
+        let freed = self.gc();
+        self.heap.shrink_slots();
+        freed
+    }
+
     /// (live objects, heap slots, bytes this thread has allocated and not freed).
     pub fn heap_report(&self) -> (usize, usize, isize) {
         (self.heap.live_count, self.heap.len(), crate::alloc::thread_bytes_in_use())
@@ -1186,7 +1202,7 @@ impl Realm {
         self.gc_bytes_base = in_use;
         self.gc_external_bytes = 0;
         self.gc_external_due = false;
-        self.gc_bytes_budget = (in_use / 2).max(GC_MIN_BYTES);
+        self.gc_bytes_budget = (in_use / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
     }
 
     /// Whether the heap grew enough since the last cycle for a new one

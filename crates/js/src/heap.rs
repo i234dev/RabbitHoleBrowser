@@ -1449,6 +1449,24 @@ impl Heap {
         self.objects.len()
     }
 
+    /// Drop the empty slots at the end of the object table and give the
+    /// spare capacity back (call between collections, from the host's
+    /// idle/trim path).
+    pub fn shrink_slots(&mut self) {
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+            return;
+        }
+        while matches!(self.objects.last(), Some(None)) {
+            self.objects.pop();
+        }
+        let n = self.objects.len();
+        self.free.retain(|&i| (i as usize) < n);
+        self.free.shrink_to_fit();
+        self.objects.shrink_to_fit();
+        self.marks.truncate(n);
+        self.marks.shrink_to_fit();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }

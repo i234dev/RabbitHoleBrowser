@@ -49,6 +49,8 @@ pub struct Tab {
     /// dropped to free memory): it starts and loads the current history
     /// entry when the tab is activated.
     pub discarded: bool,
+    /// Scroll position to restore once a discarded tab has reloaded.
+    pub restore_scroll: Option<(f32, f32)>,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -106,6 +108,7 @@ impl Tab {
             pinned: false,
             content: None,
             discarded: false,
+            restore_scroll: None,
             frame: None,
             title: String::from("New tab"),
             current_url: None,

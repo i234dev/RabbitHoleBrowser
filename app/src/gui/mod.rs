@@ -236,6 +236,8 @@ pub struct App {
     pub(crate) force_mobile: bool,
     /// A link the app was started with (opened after the session is restored).
     pub(crate) launch_url: Option<String>,
+    /// Android: when the app went to the background (see `check_background_memory`).
+    pub(crate) suspended_at: Option<Instant>,
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
@@ -358,6 +360,7 @@ impl App {
             hover_button: None,
             force_mobile: false,
             launch_url: None,
+            suspended_at: None,
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
@@ -852,6 +855,35 @@ impl App {
         memlog::purge_later();
     }
 
+    /// In the background the active tab is discarded as well (it reloads
+    /// and scrolls back when the app returns).
+    pub(crate) fn discard_active_in_background(&mut self, why: &str) {
+        let a = self.active;
+        if self.surface.is_some() || self.tabs.get(a).is_none_or(|t| t.discarded) {
+            return;
+        }
+        crash::event(format_args!("discard active tab: {why}"));
+        self.discard_tab(a);
+        memlog::purge_later();
+    }
+
+    /// 30 s after going to the background: discard the active tab when the
+    /// process still holds a lot (Android).
+    fn check_background_memory(&mut self) {
+        let Some(t) = self.suspended_at else { return };
+        if t.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        self.suspended_at = None;
+        let ram = memlog::total_ram_kb().unwrap_or(4 << 20) as usize * 1024;
+        let budget = (150usize << 20).max(ram / 24);
+        let (used, _) = memlog::heap_in_use();
+        memlog::log_line(&format!("background check heap_used={} budget={}", memlog::fmt_mb(used), memlog::fmt_mb(budget)));
+        if used > budget {
+            self.discard_active_in_background("heap over budget");
+        }
+    }
+
     pub(crate) fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
         if idx >= self.tabs.len() {
             return;
@@ -942,7 +974,9 @@ impl App {
         tab.send(ToContent::SetActive(idx == self.active));
         if load {
             let url = tab.history.get(tab.index).map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
+            let restore = tab.restore_scroll.take();
             self.navigate_tab(idx, &url, false);
+            self.tabs[idx].restore_scroll = restore;
         }
     }
 
@@ -954,6 +988,7 @@ impl App {
             return;
         }
         crash::event(format_args!("tab discarded {idx}"));
+        tab.restore_scroll = Some(tab.scroll).filter(|s| *s != (0.0, 0.0));
         tab.content = None; // dropping the handle shuts the thread down
         tab.discarded = true;
         tab.frame = None;
@@ -1127,6 +1162,7 @@ impl App {
         }
         crash::event(format_args!("nav start {url}"));
         let tab = &mut self.tabs[idx];
+        tab.restore_scroll = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
         tab.load_started = Some(Instant::now());
@@ -1617,6 +1653,25 @@ impl App {
         }
     }
 
+    /// A reloaded tab goes back to where it was: once the document is tall
+    /// enough, or when the load ends. Scrolling by hand first cancels it.
+    fn apply_restore_scroll(&mut self, idx: usize, last: bool) {
+        if idx != self.active {
+            return;
+        }
+        let vp = self.css_viewport();
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        let Some((x, y)) = tab.restore_scroll else { return };
+        if tab.scroll != (0.0, 0.0) {
+            tab.restore_scroll = None;
+            return;
+        }
+        if last || (y <= tab.max_scroll(vp.height) + 0.5 && x <= tab.max_scroll_x(vp.width) + 0.5) {
+            tab.restore_scroll = None;
+            self.set_scroll_now(x, y);
+        }
+    }
+
     /// Scroll by a delta right away (touchpads, drags).
     pub(crate) fn scroll_by(&mut self, dx: f32, dy: f32) {
         let (x, y) = self.scroll_target();
@@ -1742,6 +1797,7 @@ impl App {
                         tab.send(ToContent::Scroll { x: tab.scroll.0, y: tab.scroll.1 });
                     }
                     self.request_redraw();
+                    self.apply_restore_scroll(idx, false);
                 }
             }
             FromContent::Committed { url, title, push_history } => self.on_committed(idx, url, title, push_history),
@@ -1750,6 +1806,11 @@ impl App {
                 tab.load_phase = phase;
                 if phase.is_none() {
                     crash::event(format_args!("nav finish tab={idx}"));
+                    if active {
+                        self.apply_restore_scroll(idx, true);
+                    }
+                    #[cfg(target_os = "android")]
+                    self.tabs[idx].send(ToContent::Settle);
                     #[cfg(target_os = "android")]
                     self.tabs[idx].send(ToContent::MemReport("nav finish"));
                     #[cfg(target_os = "android")]
@@ -2513,6 +2574,9 @@ impl App {
 
     /// Wake-up deadline for animations, banners and hang detection.
     fn next_wakeup(&self) -> Option<Instant> {
+        if let Some(t) = self.suspended_at {
+            return Some(t + Duration::from_secs(30) + Duration::from_millis(50));
+        }
         let transient = self.status.as_ref().map(|(_, t)| t.elapsed() < Duration::from_secs(4)).unwrap_or(false) || !self.toasts.is_empty();
         // Watch a busy content thread so the "not responding" bar shows up.
         let busy = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).is_some();
@@ -2541,7 +2605,13 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(s) => self.surface = Some(s),
                 Err(e) => log_error(&format!("could not recreate the surface: {e}")),
             }
-            // The active tab repaints (its caches were dropped when the app went away).
+            self.suspended_at = None;
+            // A discarded active tab reloads; otherwise it repaints (its
+            // caches were dropped when the app went away).
+            let a = self.active;
+            if self.tabs.get(a).is_some_and(|t| t.discarded) {
+                self.wake_tab(a, true);
+            }
             self.send_active(ToContent::SetActive(true));
             self.request_redraw();
             return;
@@ -2602,6 +2672,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.log_memory("suspended");
         self.send_active(ToContent::SetActive(false));
         self.release_memory(true);
+        self.suspended_at = Some(Instant::now());
         self.save_session();
         if !self.options.private {
             self.history.flush(&self.profile.history_path());
@@ -2619,6 +2690,9 @@ impl ApplicationHandler<UserEvent> for App {
         self.log_memory("low memory");
         let no_surface = self.surface.is_none();
         self.release_memory(no_surface);
+        if no_surface {
+            self.discard_active_in_background("memory warning");
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -2643,6 +2717,10 @@ impl ApplicationHandler<UserEvent> for App {
                     if level >= 10 {
                         let no_surface = self.surface.is_none();
                         self.release_memory(no_surface);
+                        // TRIM_MEMORY_BACKGROUND (40) and up while hidden: drop the page too.
+                        if no_surface && level >= 40 {
+                            self.discard_active_in_background("trim level");
+                        }
                     }
                 }
             }
@@ -2664,6 +2742,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.stats.report();
+        self.check_background_memory();
         if self.session_dirty && self.session_saved.elapsed() >= SESSION_SAVE_EVERY {
             self.save_session();
         }
