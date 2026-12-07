@@ -146,6 +146,9 @@ pub enum ToContent {
     /// Pointer at viewport CSS coordinates (may be outside the page area
     /// during a drag, clamped by the UI).
     PointerMove { x: f32, y: f32, mods: Modifiers },
+    /// The pointer left the page (touch lifted or turned into a scroll):
+    /// clears the hover state.
+    PointerLeave { mods: Modifiers },
     PointerDown { x: f32, y: f32, button: u8, mods: Modifiers, click_count: u8 },
     /// `inside` = released over the page area.
     PointerUp { x: f32, y: f32, button: u8, mods: Modifiers, inside: bool },

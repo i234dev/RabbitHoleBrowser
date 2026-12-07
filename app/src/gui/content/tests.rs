@@ -199,6 +199,19 @@ fn frames_keep_arriving_while_a_slow_script_runs() {
 }
 
 #[test]
+fn pointer_leave_clears_the_hover_info() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<html><body style='margin:0'><a href='/next' style='display:block;height:50px'>next</a></body></html>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    let mods = rabbithole_engine::Modifiers::default();
+    h.send(ToContent::PointerMove { x: 10.0, y: 10.0, mods });
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Hover { link: Some(_), .. })).expect("hover");
+    h.send(ToContent::PointerLeave { mods });
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Hover { link: None, cursor: "default" })).expect("hover cleared");
+}
+
+#[test]
 fn clicking_a_link_asks_the_ui_to_navigate() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);

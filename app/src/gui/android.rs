@@ -71,6 +71,8 @@ struct Finger {
 #[derive(Debug, Default)]
 pub struct TouchState {
     finger: Option<Finger>,
+    /// The tap's click is being delivered (its hover is still wanted).
+    clicking: bool,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
     samples: Vec<(Instant, f32, f32)>,
     /// Active fling: velocity (physical px/s) and last tick.
@@ -110,6 +112,22 @@ impl App {
         (l as f64, t as f64)
     }
 
+    /// Page hover follows a finger that is down and not scrolling (and
+    /// the click of a tap); scrolling and flings never re-hover.
+    pub(crate) fn touch_hover_allowed(&self) -> bool {
+        self.touch.clicking || self.touch.finger.is_some_and(|f| !f.dragging)
+    }
+
+    /// Clear the page's `:hover` and link hint (the finger lifted or the
+    /// touch turned into a scroll).
+    fn clear_touch_hover(&mut self) {
+        let mods = self.pointer_modifiers();
+        self.send_active(ToContent::PointerLeave { mods });
+        if self.tab_mut().is_some_and(|tab| tab.hover_link.take().is_some()) {
+            self.request_redraw();
+        }
+    }
+
     pub(crate) fn handle_touch(&mut self, touch: Touch, event_loop: &ActiveEventLoop) {
         let (ox, oy) = self.inset_origin();
         let pos = PhysicalPosition::new(touch.location.x - ox, touch.location.y - oy);
@@ -133,6 +151,8 @@ impl App {
                 if !f.dragging && !f.consumed && ((pos.x - f.start.x).hypot(pos.y - f.start.y) > slop) {
                     f.dragging = true;
                     f.last = f.start;
+                    self.touch.finger = Some(f);
+                    self.clear_touch_hover();
                     self.touch.page_pos = self.page_drag_origin(f.start);
                 }
                 if f.dragging && f.on_page {
@@ -150,9 +170,11 @@ impl App {
                 let Some(f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
                 self.touch.finger = None;
                 if f.consumed {
+                    self.clear_touch_hover();
                     return;
                 }
                 if f.dragging {
+                    self.clear_touch_hover();
                     if f.on_page {
                         let recent: Vec<_> = self.touch.samples.iter().filter(|s| now.duration_since(s.0) < Duration::from_millis(80)).copied().collect();
                         if let (Some(first), true) = (recent.first(), recent.len() >= 2) {
@@ -172,14 +194,18 @@ impl App {
                 // A tap: a full left click where the finger went down.
                 self.touch.tapped = Some(now);
                 self.cursor = f.start;
+                self.touch.clicking = true;
                 self.handle_cursor_moved();
                 self.handle_mouse_down(MouseButton::Left, event_loop);
                 self.handle_mouse_up(MouseButton::Left, event_loop);
+                self.touch.clicking = false;
+                self.clear_touch_hover();
                 self.request_redraw();
             }
             TouchPhase::Cancelled => {
                 self.touch.finger = None;
                 self.touch.samples.clear();
+                self.clear_touch_hover();
             }
         }
     }

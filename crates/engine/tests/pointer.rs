@@ -542,6 +542,22 @@ fn hover_enter_leave_bubbling_rules() {
 }
 
 #[test]
+fn pointer_leave_clears_hover() {
+    let mut e = engine(true);
+    let mut page = load(
+        &mut e,
+        r#"<style>#a{display:block;height:30px;color:rgb(0,0,255)}#a:hover{color:rgb(255,0,0)}</style><a id="a" href="/x">a</a>"#,
+    );
+    let color = "getComputedStyle(document.getElementById('a')).color";
+    e.pointer_move(&mut page, 5.0, 10.0, Modifiers::default());
+    assert!(page.pointer.hover.is_some());
+    assert_eq!(eval(&e, &mut page, color), "rgb(255, 0, 0)");
+    e.pointer_leave(&mut page, Modifiers::default());
+    assert!(page.pointer.hover.is_none());
+    assert_eq!(eval(&e, &mut page, color), "rgb(0, 0, 255)");
+}
+
+#[test]
 fn onclick_attribute_and_prevent_default() {
     let mut e = engine(true);
     let mut page = load(

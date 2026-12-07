@@ -834,6 +834,14 @@ impl Engine {
         out
     }
 
+    /// The pointer left the page (a touch ended or turned into a scroll):
+    /// `pointerout`/`mouseout`/`leave` events and `:hover` cleared.
+    pub fn pointer_leave(&self, page: &mut Page, m: Modifiers) -> ScriptOutcome {
+        let mut out = ScriptOutcome::default();
+        self.update_pointer_hover(page, &mut out, None, -1.0, -1.0, m);
+        out
+    }
+
     fn update_pointer_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>, x: f32, y: f32, m: Modifiers) {
         let old = page.pointer.hover.filter(|&o| page.doc.is_connected(o));
         if old != target {

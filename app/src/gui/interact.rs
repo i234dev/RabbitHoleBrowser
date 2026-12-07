@@ -184,6 +184,19 @@ impl App {
         None
     }
 
+    /// Whether the page may be hovered now: always on desktop, only by a
+    /// finger that is down and not scrolling on Android.
+    fn page_hover_allowed(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.touch_hover_allowed()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            true
+        }
+    }
+
     /// Recompute hover state: toolbar buttons, tabs, bookmarks; the page
     /// hover is computed on the content thread (its answer sets the cursor).
     pub(crate) fn update_hover(&mut self) {
@@ -218,7 +231,7 @@ impl App {
         let popup_open = self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some();
         let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false);
         match self.to_css(self.cursor) {
-            Some(css) if !popup_open && !over_hang && self.scrollbar_drag.is_none() && !self.page_scrollbar().is_some_and(|bar| bar.track.contains(x, y)) => {
+            Some(css) if !popup_open && !over_hang && self.page_hover_allowed() && self.scrollbar_drag.is_none() && !self.page_scrollbar().is_some_and(|bar| bar.track.contains(x, y)) => {
                 let mods = self.pointer_modifiers();
                 self.send_active(ToContent::PointerMove { x: css.0, y: css.1, mods });
             }

@@ -535,6 +535,7 @@ impl Worker {
             }
             ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
             ToContent::PointerMove { x, y, mods } => self.pointer_move(x, y, mods),
+            ToContent::PointerLeave { mods } => self.pointer_leave(mods),
             ToContent::PointerDown { x, y, button, mods, click_count } => self.pointer_down(x, y, button, mods, click_count),
             ToContent::PointerUp { x, y, button, mods, inside } => self.pointer_up(x, y, button, mods, inside),
             ToContent::Wheel { x, y, dx, dy, mods, scrolled: ui_scrolled } => {
@@ -1613,6 +1614,15 @@ impl Worker {
         if (cursor, &link) != (self.sent_hover.0, &self.sent_hover.1) {
             self.sent_hover = (cursor, link.clone());
             self.send(FromContent::Hover { cursor, link });
+        }
+    }
+
+    /// The pointer left the page: clear `:hover` and the cursor/link info.
+    fn pointer_leave(&mut self, mods: Modifiers) {
+        self.page_op(|engine, page| ((), engine.pointer_leave(page, mods)));
+        if self.sent_hover != ("default", None) {
+            self.sent_hover = ("default", None);
+            self.send(FromContent::Hover { cursor: "default", link: None });
         }
     }
 
