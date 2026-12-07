@@ -72,7 +72,7 @@ pub(crate) struct HintFace {
     /// Parsed from `bytes` (declared first: dropped before them).
     face: ttf_parser::Face<'static>,
     /// Keeps the bytes `face` borrows alive and unmoved.
-    _bytes: std::rc::Rc<Vec<u8>>,
+    _bytes: std::sync::Arc<Vec<u8>>,
     pub upem: f32,
     pub zones: Vec<Zone>,
     /// Recently fitted outlines by (glyph, size×4, fitted): the subpixel
@@ -90,8 +90,8 @@ pub(crate) struct Fitted {
 const FITTED_CAP: usize = 256;
 
 impl HintFace {
-    pub(crate) fn new(bytes: std::rc::Rc<Vec<u8>>) -> Option<HintFace> {
-        // SAFETY: the slice lives in the `Rc<Vec<u8>>` heap buffer, which is
+    pub(crate) fn new(bytes: std::sync::Arc<Vec<u8>>) -> Option<HintFace> {
+        // SAFETY: the slice lives in the `Arc<Vec<u8>>` heap buffer, which is
         // never mutated and outlives `face` (stored next to it, dropped
         // after it); parsing per glyph would cost more than rasterizing.
         let data: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };

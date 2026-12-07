@@ -14,6 +14,11 @@ pub fn rss_kb() -> Option<u64> {
     proc_kb("/proc/self/status", "VmRSS:")
 }
 
+/// Threads in this process.
+pub fn threads() -> Option<u64> {
+    proc_kb("/proc/self/status", "Threads:")
+}
+
 /// Physical memory of the device, in kB.
 pub fn total_ram_kb() -> Option<u64> {
     proc_kb("/proc/meminfo", "MemTotal:")
@@ -89,7 +94,15 @@ fn mb(bytes: usize) -> String {
 /// Process-wide numbers.
 pub fn process_line(label: &str) -> String {
     let (used, free) = heap_in_use();
-    format!("{label} proc rss={} heap_used={} heap_free={}", mb(rss_kb().unwrap_or(0) as usize * 1024), mb(used), mb(free))
+    format!(
+        "{label} proc rss={} heap_used={} heap_free={} threads={} live_pages={} live_realms={}",
+        mb(rss_kb().unwrap_or(0) as usize * 1024),
+        mb(used),
+        mb(free),
+        threads().unwrap_or(0),
+        rabbithole_engine::LIVE_PAGES.load(std::sync::atomic::Ordering::Relaxed),
+        rabbithole_engine::LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 pub fn fmt_mb(bytes: usize) -> String {

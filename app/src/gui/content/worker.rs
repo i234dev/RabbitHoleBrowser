@@ -938,6 +938,7 @@ impl Worker {
         self.painted = None;
         self.dirty = true;
         let freed_images = self.engine.loader.trim_image_cache(true);
+        self.engine.loader.trim_caches(true);
         let freed_objects = self.page.as_mut().map(|p| p.collect_garbage()).unwrap_or(0);
         crate::gui::memlog::log_line(&format!("trim tab={} freed_images={} freed_js_objects={freed_objects}", self.tab_id, crate::gui::memlog::fmt_mb(freed_images)));
         crate::gui::memlog::purge();
@@ -952,9 +953,11 @@ impl Worker {
         let (ff, fb, gn, gb) = self.engine.fonts.memory_report();
         let paint = self.cache.as_ref().map(|c| c.canvas.data.len() * 4).unwrap_or(0);
         let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum();
+        crate::gui::memlog::log_line(&format!("{label} tab={} caches {}", self.tab_id, self.engine.loader.cache_report()));
         crate::gui::memlog::log_line(&format!(
-            "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} thread_net={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
+            "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} live_pages={} live_realms={} thread_net={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
             self.tab_id, m.images, fmt_mb(m.image_bytes), fmt_mb(m.anim_bytes), fmt_mb(cb), fmt_mb(cub), m.js_live_objects, m.js_slots,
+            rabbithole_engine::LIVE_PAGES.load(Ordering::Relaxed), rabbithole_engine::LIVE_REALMS.load(Ordering::Relaxed),
             fmt_mb(m.thread_bytes.max(0) as usize), fmt_mb(fb), fmt_mb(gb), fmt_mb(paint), fmt_mb(layers), m.display_items
         ));
     }
@@ -990,7 +993,10 @@ impl Worker {
         // The previous page's images are no longer held: let the shared
         // cache's budget evict them.
         #[cfg(target_os = "android")]
-        self.engine.loader.trim_image_cache(false);
+        {
+            self.engine.loader.trim_image_cache(false);
+            self.engine.loader.trim_caches(false);
+        }
         if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
         self.dirty = true;
         if let Some(f) = fragment {

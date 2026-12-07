@@ -10,6 +10,7 @@ pub mod woff2;
 use crate::font::{FaceInfo, FaceSlot, FaceSource, Family, FontContext, FontId, BUNDLED_COUNT};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Well-known system families to try for a character's script before
 /// scanning everything.
@@ -211,7 +212,7 @@ impl FontContext {
         if self.web_bindings.get() >= self.limits.max_web_bindings || retained_bytes > self.limits.max_sfnt_bytes {
             return None;
         }
-        let (bytes, parsed) = existing_data.unwrap_or_else(|| (Rc::new(sfnt.into_owned()), None));
+        let (bytes, parsed) = existing_data.unwrap_or_else(|| (Arc::new(sfnt.into_owned()), None));
         let font = match parsed {
             Some(font) => font,
             None => crate::font::ParsedFace::new(bytes.clone())?,

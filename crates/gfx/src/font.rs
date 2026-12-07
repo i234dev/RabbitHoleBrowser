@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Family {
@@ -94,7 +95,7 @@ const FALLBACK_ORDER: [usize; 7] = [SANS, SERIF, MONO, SANS_BOLD, SANS_ITALIC, S
 /// Where a face's bytes come from.
 pub(crate) enum FaceSource {
     /// In-memory SFNT data (bundled or web font, already decoded).
-    Bytes(Rc<Vec<u8>>),
+    Bytes(Arc<Vec<u8>>),
     /// A system font file (parsed on first use); `index` selects a face in
     /// a collection.
     Path(PathBuf, u32),
@@ -107,11 +108,11 @@ pub(crate) struct ParsedFace {
     metrics: fontdue::Font,
     // Only populated if the outline painter cannot handle a glyph.
     raster: std::cell::OnceCell<Option<fontdue::Font>>,
-    source: Rc<Vec<u8>>,
+    source: Arc<Vec<u8>>,
 }
 
 impl ParsedFace {
-    pub(crate) fn new(source: Rc<Vec<u8>>) -> Option<Rc<Self>> {
+    pub(crate) fn new(source: Arc<Vec<u8>>) -> Option<Rc<Self>> {
         let tables = crate::font_ext::sfnt::metric_tables(&source);
         let metrics = fontdue::Font::from_bytes(tables.as_deref().unwrap_or(source.as_slice()), fontdue_settings()).ok()?;
         Some(Rc::new(Self { metrics, raster: Default::default(), source }))
@@ -364,7 +365,7 @@ impl FontContext {
                 generic: Some(generic),
                 unicode_range: None,
                 metric_overrides: Default::default(),
-                source: FaceSource::Bytes(Rc::new(bytes.to_vec())),
+                source: FaceSource::Bytes(Arc::new(bytes.to_vec())),
                 font: RefCell::new(None),
                 failed: Cell::new(false),
             });
@@ -1099,7 +1100,7 @@ impl FontContext {
         let bytes = {
             let faces = self.faces.borrow();
             match faces.get(face_idx).map(|s| &s.source) {
-                Some(FaceSource::Bytes(b)) => Some(Rc::clone(b)),
+                Some(FaceSource::Bytes(b)) => Some(Arc::clone(b)),
                 Some(FaceSource::Path(..)) => None,
                 None => None,
             }

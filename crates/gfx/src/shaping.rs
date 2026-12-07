@@ -10,6 +10,7 @@ use crate::font::{FontContext, FontId};
 use std::cell::RefCell;
 use crate::fxhash::FxHashMap as HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// A font's decoration line metrics in px: (position upwards from the
 /// baseline, thickness).
@@ -41,11 +42,11 @@ pub(crate) struct UnitRun {
 pub(crate) struct ShaperFace {
     // Declared first: dropped before the bytes it borrows.
     face: rustybuzz::Face<'static>,
-    _data: Rc<Vec<u8>>,
+    _data: Arc<Vec<u8>>,
 }
 
 impl ShaperFace {
-    fn new(data: Rc<Vec<u8>>) -> Option<ShaperFace> {
+    fn new(data: Arc<Vec<u8>>) -> Option<ShaperFace> {
         // SAFETY: the face borrows the heap buffer of `data`, which is
         // never mutated, does not move when the `Rc` moves, and lives as
         // long as this struct (the face field is dropped first).
@@ -64,7 +65,7 @@ impl ShapingState {
         let mut seen: std::collections::HashSet<*const Vec<u8>> = std::collections::HashSet::new();
         let (mut n, mut bytes) = (0, 0);
         for (b, _, _) in data.values().flatten() {
-            if seen.insert(Rc::as_ptr(b)) {
+            if seen.insert(Arc::as_ptr(b)) {
                 n += 1;
                 bytes += b.len();
             }
@@ -73,12 +74,37 @@ impl ShapingState {
     }
 }
 
+/// SFNT bytes of a system font face, shared by every thread of the process
+/// (each tab's content thread has its own font context; reading the files
+/// once per thread multiplied big CJK / emoji faces). Entries are weak: the
+/// memory goes when the last user drops it.
+fn shared_face_bytes(path: &std::path::Path, index: u32) -> Option<Arc<Vec<u8>>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, Weak};
+    static CACHE: OnceLock<Mutex<HashMap<(std::path::PathBuf, u32), Weak<Vec<u8>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (path.to_path_buf(), index);
+    if let Some(b) = cache.lock().ok().and_then(|c| c.get(&key).and_then(Weak::upgrade)) {
+        return Some(b);
+    }
+    // Read outside the lock; a racing thread may read it too, the later
+    // insert simply replaces the entry.
+    let data = std::fs::read(path).ok()?;
+    let bytes = Arc::new(crate::font_ext::sfnt::extract_face(&data, index)?);
+    drop(data);
+    if let Ok(mut c) = cache.lock() {
+        c.retain(|_, w| w.strong_count() > 0);
+        c.insert(key, Arc::downgrade(&bytes));
+    }
+    Some(bytes)
+}
+
 /// Per-face data needed by the shaper.
 #[derive(Default)]
 pub(crate) struct ShapingState {
     /// Face index → SFNT bytes (None: unavailable) and whether the face
     /// has layout tables worth shaping with (GSUB / GPOS / kern).
-    data: RefCell<HashMap<usize, Option<(Rc<Vec<u8>>, bool, bool)>>>,
+    data: RefCell<HashMap<usize, Option<(Arc<Vec<u8>>, bool, bool)>>>,
     /// Shaped runs by (face, features and direction key), then text.
     cache: RefCell<HashMap<(usize, u8), HashMap<Box<str>, Rc<UnitRun>>>>,
     /// Runs in `cache`.
@@ -247,7 +273,7 @@ impl FontContext {
                 unicode_range: slot.unicode_range.clone(),
                 metric_overrides: slot.metric_overrides,
                 source: match &slot.source {
-                    crate::font::FaceSource::Bytes(b) => crate::font::FaceSource::Bytes(Rc::clone(b)),
+                    crate::font::FaceSource::Bytes(b) => crate::font::FaceSource::Bytes(Arc::clone(b)),
                     crate::font::FaceSource::Path(p, i) => crate::font::FaceSource::Path(p.clone(), *i),
                 },
                 font: RefCell::new(slot.font.borrow().clone()),
@@ -265,7 +291,7 @@ impl FontContext {
     }
 
     /// SFNT bytes of a face and whether it has OpenType layout tables.
-    fn shaping_data(&self, idx: usize) -> Option<(Rc<Vec<u8>>, bool, bool)> {
+    fn shaping_data(&self, idx: usize) -> Option<(Arc<Vec<u8>>, bool, bool)> {
         let idx = self.variant_base(idx);
         if let Some(d) = self.shaping.data.borrow().get(&idx) {
             return d.clone();
@@ -273,9 +299,9 @@ impl FontContext {
         let bytes = {
             let faces = self.faces.borrow();
             faces.get(idx).and_then(|slot| match &slot.source {
-                crate::font::FaceSource::Bytes(b) => Some(Rc::clone(b)),
+                crate::font::FaceSource::Bytes(b) => Some(Arc::clone(b)),
                 crate::font::FaceSource::Path(p, index) => {
-                    std::fs::read(p).ok().and_then(|data| crate::font_ext::sfnt::extract_face(&data, *index)).map(Rc::new)
+                    shared_face_bytes(p, *index)
                 }
             })
         };
@@ -284,7 +310,7 @@ impl FontContext {
             let t = face.tables();
             let layout = t.gsub.is_some() || t.gpos.is_some() || t.kern.is_some();
             let color = t.colr.is_some() || t.cbdt.is_some() || t.sbix.is_some();
-            Some((Rc::clone(&b), layout, color))
+            Some((Arc::clone(&b), layout, color))
         });
         self.shaping.data.borrow_mut().insert(idx, entry.clone());
         entry
@@ -392,7 +418,7 @@ impl FontContext {
     }
 
     /// The face's SFNT bytes.
-    pub(crate) fn face_bytes(&self, idx: usize) -> Option<Rc<Vec<u8>>> {
+    pub(crate) fn face_bytes(&self, idx: usize) -> Option<Arc<Vec<u8>>> {
         self.shaping_data(idx).map(|(b, _, _)| b)
     }
 

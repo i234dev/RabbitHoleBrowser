@@ -698,6 +698,19 @@ impl HttpCache {
         }
     }
 
+    /// (entries, body bytes) held in memory.
+    pub fn mem_stats(&self) -> (usize, usize) {
+        let mem = self.mem.lock().unwrap();
+        (mem.map.values().map(Vec::len).sum(), mem.bytes)
+    }
+
+    /// Drop the in-memory entries only (the disk cache keeps them).
+    pub fn clear_memory(&self) {
+        let mut mem = self.mem.lock().unwrap();
+        mem.map.clear();
+        mem.bytes = 0;
+    }
+
     /// Drop everything (memory and disk).
     pub fn clear(&self) {
         let mut mem = self.mem.lock().unwrap();

@@ -236,7 +236,26 @@ impl GcPacing {
 /// See [`Realm::foreign_native`].
 pub type ForeignNativeHook = fn(&mut Realm, &mut dyn FnMut(&mut Realm) -> crate::interop::JsResult<Value>) -> crate::interop::JsResult<Value>;
 
+/// Realms alive in the process (diagnostics: leaked documents show up here).
+pub static LIVE_REALMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct LiveRealm;
+
+impl LiveRealm {
+    fn new() -> LiveRealm {
+        LIVE_REALMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LiveRealm
+    }
+}
+
+impl Drop for LiveRealm {
+    fn drop(&mut self) {
+        LIVE_REALMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct Realm {
+    live: LiveRealm,
     pub heap: Heap,
     pub intrinsics: Intrinsics,
     pub symbols: Vec<SymbolInfo>,
@@ -577,6 +596,7 @@ impl Realm {
             closure_shapes: None,
             new_target_stack: Vec::new(),
             gc_threshold: 200_000,
+            live: LiveRealm::new(),
             gc_bytes_base: 0,
             gc_external_bytes: 0,
             gc_external_due: false,

@@ -2467,7 +2467,12 @@ impl App {
             // Only the active tab loads; the others wait to be shown.
             if !self.tabs.is_empty() {
                 let a = session.active.min(self.tabs.len() - 1);
-                self.activate_tab(a);
+                if self.launch_url.is_some() {
+                    // A link opens on top: every restored tab stays discarded.
+                    self.active = a;
+                } else {
+                    self.activate_tab(a);
+                }
             }
         }
         if self.tabs.is_empty() && self.launch_url.is_none() {

@@ -54,6 +54,7 @@ pub use rabbithole_net as net;
 pub use rabbithole_style as style;
 pub use rabbithole_svg as svg;
 pub use rabbithole_script as script;
+pub use rabbithole_script::js::realm::LIVE_REALMS;
 pub use images::{choose_candidate, eval_sizes, media_matches, parse_srcset, select_image, ImageChoice, ImageInfo, SrcCandidate};
 pub use scripting::{Dialog, DialogPolicy, LocalStorage, PendingNavigation, ScriptOutcome, ScriptState};
 
@@ -1795,7 +1796,39 @@ impl Loader {
 
     /// Drop cached images, stylesheets and fonts.
     pub fn clear_caches(&self) {
-        *self.caches.lock().unwrap() = Caches::default();
+        let mut caches = self.caches.lock().unwrap();
+        let budget = caches.image_budget;
+        *caches = Caches::default();
+        caches.image_budget = budget;
+    }
+
+    /// One diagnostics line of what the shared caches hold.
+    pub fn cache_report(&self) -> String {
+        let c = self.caches.lock().unwrap();
+        let css: usize = c.css.values().map(|s| s.len()).sum();
+        let fonts: usize = c.fonts.values().flatten().map(|f| f.len()).sum();
+        let integrity: usize = c.css_integrity.values().map(|(b, _, _)| b.len()).sum();
+        let (hn, hb) = self.fetcher.net.cache.as_ref().map(|h| h.mem_stats()).unwrap_or((0, 0));
+        format!(
+            "css={}/{}KB fonts={}/{}KB css_integrity={}/{}KB documents={} http_mem={hn}/{}KB",
+            c.css.len(), css / 1024, c.fonts.len(), fonts / 1024, c.css_integrity.len(), integrity / 1024, c.documents.len(), hb / 1024
+        )
+    }
+
+    /// Drop shared text and font caches nothing uses (all with `force`,
+    /// including the HTTP cache's memory; the disk cache stays).
+    pub fn trim_caches(&self, force: bool) {
+        let mut c = self.caches.lock().unwrap();
+        c.css.retain(|_, v| Arc::strong_count(v) > 1);
+        c.fonts.retain(|_, v| v.as_ref().is_some_and(|f| Arc::strong_count(f) > 1));
+        c.css_integrity.clear();
+        c.documents.clear();
+        drop(c);
+        if force {
+            if let Some(h) = self.fetcher.net.cache.as_ref() {
+                h.clear_memory();
+            }
+        }
     }
 }
 
@@ -1844,7 +1877,26 @@ pub struct Link {
 }
 
 /// A loaded, styled and laid out document.
+/// Pages (documents and frames) alive in the process.
+pub static LIVE_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct LivePage;
+
+impl LivePage {
+    fn new() -> LivePage {
+        LIVE_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LivePage
+    }
+}
+
+impl Drop for LivePage {
+    fn drop(&mut self) {
+        LIVE_PAGES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct Page {
+    live: LivePage,
     /// The document's referrer policy (`Referrer-Policy` header, then
     /// `<meta name=referrer>`), for the navigations it starts.
     pub referrer_policy: rabbithole_net::ReferrerPolicy,
@@ -2285,6 +2337,7 @@ impl Engine {
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let mut page = Page {
+            live: LivePage::new(),
             referrer_policy,
             csp_headers: loaded.csp_headers,
             reporting_endpoints: loaded.reporting_endpoints,
