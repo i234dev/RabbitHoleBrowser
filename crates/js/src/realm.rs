@@ -1102,6 +1102,11 @@ impl Realm {
         roots
     }
 
+    /// (live objects, heap slots, bytes this thread has allocated and not freed).
+    pub fn heap_report(&self) -> (usize, usize, isize) {
+        (self.heap.live_count, self.heap.len(), crate::alloc::thread_bytes_in_use())
+    }
+
     /// Run a full garbage collection now (finishing an incremental cycle
     /// in progress first); returns the objects freed.
     pub fn gc(&mut self) -> usize {

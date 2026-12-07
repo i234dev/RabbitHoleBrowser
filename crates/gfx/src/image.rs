@@ -120,9 +120,22 @@ pub struct DecodeOptions {
     pub color_manage: bool,
 }
 
+/// Process-wide default limits (see [`set_default_decode_limits`]).
+static DEFAULT_MAX_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(4096 * 4096);
+static DEFAULT_MAX_ANIMATION_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(96 * 1024 * 1024);
+
+/// Change the limits [`DecodeOptions::default`] hands out (small devices
+/// lower them at startup; the built-in values stay the defaults).
+pub fn set_default_decode_limits(max_pixels: u64, max_animation_bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DEFAULT_MAX_PIXELS.store(max_pixels, Relaxed);
+    DEFAULT_MAX_ANIMATION_BYTES.store(max_animation_bytes, Relaxed);
+}
+
 impl Default for DecodeOptions {
     fn default() -> Self {
-        DecodeOptions { max_pixels: 4096 * 4096, max_animation_bytes: 96 * 1024 * 1024, color_manage: true }
+        use std::sync::atomic::Ordering::Relaxed;
+        DecodeOptions { max_pixels: DEFAULT_MAX_PIXELS.load(Relaxed), max_animation_bytes: DEFAULT_MAX_ANIMATION_BYTES.load(Relaxed), color_manage: true }
     }
 }
 
@@ -190,6 +203,16 @@ pub fn supports_mime(mime: &str) -> bool {
 }
 
 impl Image {
+    /// Approximate heap bytes held by this image: (pixels, animation frames).
+    pub fn heap_bytes(&self) -> (usize, usize) {
+        let mut px = self.rgba.len();
+        if let Some(u) = &self.unoriented {
+            px += u.rgba.len();
+        }
+        let anim = self.anim.as_ref().map(|a| a.frames.iter().map(|f| f.rgba.len()).sum()).unwrap_or(0);
+        (px, anim)
+    }
+
     /// Decode PNG/APNG/JPEG/GIF/WebP/BMP/ICO/AVIF with default limits.
     /// Returns None on failure or for unsupported formats (e.g. SVG).
     pub fn decode(bytes: &[u8]) -> Option<Image> {

@@ -331,6 +331,11 @@ impl std::fmt::Debug for PageLayer {
 }
 
 impl PageLayer {
+    /// Rough pixel bytes of the layer's bands (device px × 4), for diagnostics.
+    pub fn approx_bytes(&self) -> usize {
+        self.bands.iter().map(|(r, _)| (r.w.max(0.0) * r.h.max(0.0)) as usize * 4).sum()
+    }
+
     /// Only the occupied rows of what `paint` draws on a `w`×`h` canvas
     /// need to cross to the UI.
     pub fn from_paint(w: u32, h: u32, motion: LayerMotion, paint: impl Fn(&mut Canvas)) -> Self {

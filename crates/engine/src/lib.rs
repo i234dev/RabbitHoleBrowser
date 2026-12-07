@@ -94,6 +94,11 @@ pub struct Viewport {
 #[derive(Default)]
 struct Caches {
     images: HashMap<String, Option<Arc<Image>>>,
+    /// Insertion order of `images` entries (oldest evicted first).
+    image_age: HashMap<String, (u64, std::time::Instant)>,
+    image_seq: u64,
+    /// Byte budget of the decoded-image cache (None: unlimited).
+    image_budget: Option<usize>,
     css: HashMap<String, Arc<str>>,
     /// Stylesheet URLs served over HTTP with a Content-Type other than
     /// `text/css`: ignored outside quirks mode (HTML §4.2.4 "link type
@@ -113,6 +118,115 @@ struct Caches {
     /// context, not a failed load (no fallback content).
     documents: HashSet<String>,
     fonts: HashMap<String, Option<Arc<Vec<u8>>>>,
+}
+
+/// Images fetched this recently are not evicted (callers are about to use them).
+const IMAGE_EVICT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Caches {
+    fn image_bytes(&self) -> usize {
+        self.images.values().flatten().map(|i| { let (a, b) = i.heap_bytes(); a + b }).sum()
+    }
+
+    fn enforce_image_budget(&mut self) {
+        if let Some(budget) = self.image_budget {
+            self.evict_unreferenced_images(budget, IMAGE_EVICT_GRACE);
+        }
+    }
+
+    /// Evict unreferenced images, oldest first, until the cache is at most
+    /// `target` bytes (0: all of them). Returns the bytes freed.
+    fn evict_unreferenced_images(&mut self, target: usize, grace: std::time::Duration) -> usize {
+        let mut total = self.image_bytes();
+        if total <= target && target > 0 {
+            return 0;
+        }
+        let now = std::time::Instant::now();
+        let mut order: Vec<(u64, String)> = self
+            .images
+            .iter()
+            .filter(|(_, v)| v.as_ref().is_none_or(|i| Arc::strong_count(i) == 1))
+            .filter(|(k, _)| self.image_age.get(*k).is_none_or(|(_, t)| now.duration_since(*t) >= grace))
+            .map(|(k, _)| (self.image_age.get(k).map(|a| a.0).unwrap_or(0), k.clone()))
+            .collect();
+        order.sort();
+        let mut freed = 0;
+        for (_, k) in order {
+            if total <= target && target > 0 {
+                break;
+            }
+            // Failed decodes (None) are tiny; keep them so they are not retried.
+            let Some(Some(img)) = self.images.get(&k) else { continue };
+            let (a, b) = img.heap_bytes();
+            self.images.remove(&k);
+            self.image_age.remove(&k);
+            total = total.saturating_sub(a + b);
+            freed += a + b;
+        }
+        freed
+    }
+}
+
+/// Rough memory held by a page (and its frames), for diagnostics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PageMemory {
+    pub images: usize,
+    pub image_bytes: usize,
+    pub anim_bytes: usize,
+    pub display_items: usize,
+    pub js_live_objects: usize,
+    pub js_slots: usize,
+    /// Net bytes the page's thread has allocated (all of the thread's
+    /// allocations, the page's script heap included).
+    pub thread_bytes: isize,
+}
+
+impl Page {
+    /// Count what the page holds (images shared by several nodes once).
+    pub fn memory_report(&mut self) -> PageMemory {
+        let mut m = PageMemory::default();
+        let mut seen: HashSet<*const Image> = HashSet::new();
+        self.add_memory(&mut m, &mut seen);
+        m
+    }
+
+    fn add_memory(&mut self, m: &mut PageMemory, seen: &mut HashSet<*const Image>) {
+        for img in self.images.values() {
+            if seen.insert(Arc::as_ptr(img)) {
+                let (a, b) = img.heap_bytes();
+                m.images += 1;
+                m.image_bytes += a;
+                m.anim_bytes += b;
+            }
+        }
+        m.display_items += self.display_list.items.len();
+        if let Some(host) = self.script.host.as_mut() {
+            let (live, slots, bytes) = host.realm().heap_report();
+            m.js_live_objects += live;
+            m.js_slots += slots;
+            m.thread_bytes = m.thread_bytes.max(bytes);
+        }
+        for child in self.frames.children.iter_mut() {
+            if let Some(p) = child.page.as_mut() {
+                p.add_memory(m, seen);
+            }
+        }
+    }
+
+    /// Run a full garbage collection in the page's script heap (and its
+    /// frames'). Returns the objects freed.
+    pub fn collect_garbage(&mut self) -> usize {
+        let mut freed = 0;
+        if let Some(host) = self.script.host.as_mut() {
+            freed += host.realm().gc();
+        }
+        for child in self.frames.children.iter_mut() {
+            if let Some(p) = child.page.as_mut() {
+                freed += p.collect_garbage();
+            }
+        }
+        freed
+    }
 }
 
 /// Resource loader: fetches a document and everything it references.
@@ -1255,7 +1369,10 @@ impl Loader {
     pub(crate) fn fetch_images_into_cache(&self, urls: &[Url]) {
         let mut to_fetch: Vec<Url> = Vec::new();
         {
-            let caches = self.caches.lock().unwrap();
+            let mut caches = self.caches.lock().unwrap();
+            // Make room first: the images this call adds must stay until
+            // its callers have picked them up.
+            caches.enforce_image_budget();
             for u in urls {
                 let key = u.to_string();
                 if !caches.images.contains_key(&key) && !to_fetch.iter().any(|x| x.to_string() == key) {
@@ -1311,8 +1428,43 @@ impl Loader {
                     caches.documents.insert(k.clone());
                 }
             }
+            caches.image_seq += 1;
+            let seq = caches.image_seq;
+            caches.image_age.insert(k.clone(), (seq, std::time::Instant::now()));
             caches.images.insert(k, img);
         }
+    }
+
+    /// Limit the decoded-image cache to `bytes` (entries no page holds
+    /// are evicted, oldest first). None: unlimited.
+    pub fn set_image_cache_budget(&self, bytes: Option<usize>) {
+        let mut caches = self.caches.lock().unwrap();
+        caches.image_budget = bytes;
+        caches.enforce_image_budget();
+    }
+
+    /// (entries, bytes, entries only the cache holds, bytes of those).
+    pub fn image_cache_stats(&self) -> (usize, usize, usize, usize) {
+        let caches = self.caches.lock().unwrap();
+        let (mut n, mut bytes, mut un, mut unb) = (0, 0, 0, 0);
+        for img in caches.images.values().flatten() {
+            let (a, b) = img.heap_bytes();
+            n += 1;
+            bytes += a + b;
+            if Arc::strong_count(img) == 1 {
+                un += 1;
+                unb += a + b;
+            }
+        }
+        (n, bytes, un, unb)
+    }
+
+    /// Drop every cached image no live page holds (all of them with
+    /// `force`; otherwise not those fetched moments ago, which a loading
+    /// page is about to pick up). Returns bytes freed.
+    pub fn trim_image_cache(&self, force: bool) -> usize {
+        let mut caches = self.caches.lock().unwrap();
+        caches.evict_unreferenced_images(0, if force { std::time::Duration::ZERO } else { IMAGE_EVICT_GRACE })
     }
 
     // ------------------------------------------------------------- fonts

@@ -57,6 +57,22 @@ impl ShaperFace {
 
 type PlanKey = (usize, rustybuzz::Direction, Option<rustybuzz::Script>, Option<rustybuzz::Language>, Vec<(u32, u32)>);
 
+impl ShapingState {
+    /// (faces with loaded SFNT data, distinct bytes of that data).
+    pub(crate) fn data_report(&self) -> (usize, usize) {
+        let data = self.data.borrow();
+        let mut seen: std::collections::HashSet<*const Vec<u8>> = std::collections::HashSet::new();
+        let (mut n, mut bytes) = (0, 0);
+        for (b, _, _) in data.values().flatten() {
+            if seen.insert(Rc::as_ptr(b)) {
+                n += 1;
+                bytes += b.len();
+            }
+        }
+        (n, bytes)
+    }
+}
+
 /// Per-face data needed by the shaper.
 #[derive(Default)]
 pub(crate) struct ShapingState {

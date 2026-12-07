@@ -299,6 +299,15 @@ pub(crate) fn fontdue_settings() -> fontdue::FontSettings {
 }
 
 impl FontContext {
+    /// Memory held for text: (faces with SFNT data loaded, bytes of that
+    /// data, cached glyph bitmaps, bytes of those).
+    pub fn memory_report(&self) -> (usize, usize, usize, usize) {
+        let (faces, data) = self.shaping.data_report();
+        let cache = self.cache.borrow();
+        let glyph_bytes = cache.values().map(|g| g.coverage.len()).sum();
+        (faces, data, cache.len(), glyph_bytes)
+    }
+
     /// Load the bundled fonts (no system font scan; see
     /// [`FontContext::load_system_fonts`] / [`FontContext::with_system_fonts`]).
     pub fn new() -> FontContext {
