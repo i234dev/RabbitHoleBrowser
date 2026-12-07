@@ -550,6 +550,8 @@ impl Worker {
                     self.send(FromContent::Status("Stopped".into()));
                 }
             }
+            ToContent::TrimMemory => self.trim_memory(),
+            ToContent::MemReport(label) => self.mem_report(label),
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
                 self.active = active;
@@ -928,6 +930,35 @@ impl Worker {
         ScriptOutcome { navigation, new_windows, dialogs, scroll_to, ..Default::default() }
     }
 
+    /// Free what can be rebuilt: paint caches, shared images no page holds,
+    /// script garbage, and the allocator's free lists.
+    fn trim_memory(&mut self) {
+        self.cache = None;
+        self.layer_cache.clear();
+        self.painted = None;
+        self.dirty = true;
+        let freed_images = self.engine.loader.trim_image_cache(true);
+        let freed_objects = self.page.as_mut().map(|p| p.collect_garbage()).unwrap_or(0);
+        crate::gui::memlog::log_line(&format!("trim tab={} freed_images={} freed_js_objects={freed_objects}", self.tab_id, crate::gui::memlog::fmt_mb(freed_images)));
+        crate::gui::memlog::purge();
+        self.mem_report("after trim");
+    }
+
+    /// One `rh-mem` line for this tab.
+    fn mem_report(&mut self, label: &str) {
+        use crate::gui::memlog::fmt_mb;
+        let m = self.page.as_mut().map(|p| p.memory_report()).unwrap_or_default();
+        let (cn, cb, cun, cub) = self.engine.loader.image_cache_stats();
+        let (ff, fb, gn, gb) = self.engine.fonts.memory_report();
+        let paint = self.cache.as_ref().map(|c| c.canvas.data.len() * 4).unwrap_or(0);
+        let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum();
+        crate::gui::memlog::log_line(&format!(
+            "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} thread_net={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
+            self.tab_id, m.images, fmt_mb(m.image_bytes), fmt_mb(m.anim_bytes), fmt_mb(cb), fmt_mb(cub), m.js_live_objects, m.js_slots,
+            fmt_mb(m.thread_bytes.max(0) as usize), fmt_mb(fb), fmt_mb(gb), fmt_mb(paint), fmt_mb(layers), m.display_items
+        ));
+    }
+
     /// A new document replaces the old one.
     fn install(&mut self, page: Page, push_history: bool) {
         self.running_scripts = None;
@@ -956,6 +987,10 @@ impl Worker {
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));
         self.page = Some(page);
+        // The previous page's images are no longer held: let the shared
+        // cache's budget evict them.
+        #[cfg(target_os = "android")]
+        self.engine.loader.trim_image_cache(false);
         if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
         self.dirty = true;
         if let Some(f) = fragment {

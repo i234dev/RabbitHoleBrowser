@@ -347,3 +347,126 @@ impl App {
         }
     }
 }
+
+// ------------------------------------------------- activity callbacks (Java)
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::jobject;
+use jni::{jni_sig, jni_str, EnvUnowned, JValue, JavaVM, NativeMethod};
+use winit::event_loop::EventLoopProxy;
+
+use super::UserEvent;
+
+/// Wakes the winit loop when the Java activity reports something.
+static PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
+/// URLs other apps asked us to open, and trim levels, waiting for the UI thread.
+static PENDING_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PENDING_TRIM: Mutex<Option<i32>> = Mutex::new(None);
+
+pub fn set_proxy(proxy: EventLoopProxy<UserEvent>) {
+    let _ = PROXY.set(Mutex::new(proxy));
+}
+
+fn wake(event: UserEvent) {
+    if let Some(p) = PROXY.get() {
+        if let Ok(p) = p.lock() {
+            let _ = p.send_event(event);
+        }
+    }
+}
+
+pub fn take_pending_urls() -> Vec<String> {
+    PENDING_URLS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+}
+
+pub fn take_pending_trim() -> Option<i32> {
+    PENDING_TRIM.lock().ok().and_then(|mut t| t.take())
+}
+
+/// `MainActivity.nativeIntent(String)`: onNewIntent with a VIEW link.
+extern "system" fn native_intent<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, data: JString<'l>) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let url = super::crash_native::jstr(env, JObject::from(data));
+        if !url.is_empty() {
+            if let Ok(mut v) = PENDING_URLS.lock() {
+                v.push(url);
+            }
+            wake(UserEvent::Intent);
+        }
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `MainActivity.nativeTrim(int)`: onTrimMemory.
+extern "system" fn native_trim<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, level: i32) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        if let Ok(mut t) = PENDING_TRIM.lock() {
+            *t = Some(t.map_or(level, |old| old.max(level)));
+        }
+        wake(UserEvent::Trim);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Register the two natives on the activity's class (the Java class is
+/// `dev.i234.rabbithole.MainActivity`).
+pub fn register_natives(app: &AndroidApp) {
+    // SAFETY: the VM pointer comes from android-activity and lives for the process.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr() as jobject;
+    let r = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+        let class = env.get_object_class(&activity)?;
+        let methods = unsafe {
+            [
+                NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)V"), native_trim as *mut c_void),
+            ]
+        };
+        unsafe { env.register_native_methods(&class, &methods) }
+    });
+    if let Err(e) = r {
+        log::warn!("activity natives not registered: {e}");
+    }
+}
+
+/// The link the activity was started with (a VIEW intent), once: the
+/// intent is cleared so a recreated activity does not open it again.
+/// Not for restarts from the recents list.
+pub fn take_launch_url(app: &AndroidApp) -> Option<String> {
+    const FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY: i32 = 0x0010_0000;
+    // SAFETY: as in `register_natives`.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr() as jobject;
+    let r = vm.attach_current_thread(|env| -> Result<Option<String>, jni::errors::Error> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+        let intent = env.call_method(&activity, jni_str!("getIntent"), jni_sig!("()Landroid/content/Intent;"), &[])?.l()?;
+        if intent.is_null() {
+            return Ok(None);
+        }
+        let flags = env.call_method(&intent, jni_str!("getFlags"), jni_sig!("()I"), &[])?.i()?;
+        let action = env.call_method(&intent, jni_str!("getAction"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        let action = super::crash_native::jstr(env, action);
+        let data = env.call_method(&intent, jni_str!("getDataString"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        let data = super::crash_native::jstr(env, data);
+        let blank = env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
+        env.call_method(&activity, jni_str!("setIntent"), jni_sig!("(Landroid/content/Intent;)V"), &[JValue::from(&blank)])?;
+        if action != "android.intent.action.VIEW" || data.is_empty() || flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 {
+            return Ok(None);
+        }
+        Ok(Some(data))
+    });
+    match r {
+        Ok(url) => url,
+        Err(e) => {
+            log::warn!("launch intent: JNI failed: {e}");
+            None
+        }
+    }
+}

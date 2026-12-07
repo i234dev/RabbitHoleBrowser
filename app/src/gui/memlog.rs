@@ -1,0 +1,107 @@
+//! Memory diagnostics and trimming helpers (used on Android: the system
+//! kills background processes that hold a lot of memory).
+#![allow(dead_code)]
+
+/// A `kB` value of `/proc/<what>` (Linux and Android).
+fn proc_kb(file: &str, key: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let line = text.lines().find(|l| l.starts_with(key))?;
+    line[key.len()..].trim().trim_end_matches("kB").trim().parse().ok()
+}
+
+/// Resident set size of this process, in kB.
+pub fn rss_kb() -> Option<u64> {
+    proc_kb("/proc/self/status", "VmRSS:")
+}
+
+/// Physical memory of the device, in kB.
+pub fn total_ram_kb() -> Option<u64> {
+    proc_kb("/proc/meminfo", "MemTotal:")
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct MallInfo {
+    arena: usize,
+    ordblks: usize,
+    smblks: usize,
+    hblks: usize,
+    hblkhd: usize,
+    usmblks: usize,
+    fsmblks: usize,
+    uordblks: usize,
+    fordblks: usize,
+    keepcost: usize,
+}
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn mallinfo() -> MallInfo;
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+/// (bytes allocated by the program, bytes the allocator holds free).
+#[cfg(target_os = "android")]
+pub fn heap_in_use() -> (usize, usize) {
+    // SAFETY: plain libc query.
+    let m = unsafe { mallinfo() };
+    (m.uordblks, m.fordblks)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn heap_in_use() -> (usize, usize) {
+    (0, 0)
+}
+
+/// Hand freed allocator memory back to the OS (bionic `M_PURGE`).
+pub fn purge() {
+    #[cfg(target_os = "android")]
+    {
+        const M_PURGE: i32 = -101;
+        // SAFETY: plain libc call.
+        unsafe { mallopt(M_PURGE, 0) };
+    }
+}
+
+/// Purge a moment from now, once threads that were told to free their
+/// memory have done so.
+pub fn purge_later() {
+    let _ = std::thread::Builder::new().name("purge".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        purge();
+    });
+}
+
+/// One diagnostics line: logcat on Android (tag RabbitHole), stderr elsewhere.
+pub fn log_line(line: &str) {
+    #[cfg(target_os = "android")]
+    log::info!("rh-mem {line}");
+    #[cfg(not(target_os = "android"))]
+    if std::env::var_os("RH_MEM_LOG").is_some() {
+        eprintln!("rh-mem {line}");
+    }
+}
+
+fn mb(bytes: usize) -> String {
+    format!("{:.1}MB", bytes as f64 / 1048576.0)
+}
+
+/// Process-wide numbers.
+pub fn process_line(label: &str) -> String {
+    let (used, free) = heap_in_use();
+    format!("{label} proc rss={} heap_used={} heap_free={}", mb(rss_kb().unwrap_or(0) as usize * 1024), mb(used), mb(free))
+}
+
+pub fn fmt_mb(bytes: usize) -> String {
+    mb(bytes)
+}
+
+/// Android: size the decoded-image budget and the decode limits from the
+/// device's RAM (desktop keeps the engine defaults).
+pub fn apply_device_limits(loader: &rabbithole_engine::Loader) {
+    let ram = total_ram_kb().unwrap_or(4 * 1024 * 1024) as usize * 1024;
+    let budget = (ram / 16).max(48 << 20);
+    loader.set_image_cache_budget(Some(budget));
+    rabbithole_gfx::image::set_default_decode_limits(2048 * 2048, 20 << 20);
+    log_line(&format!("limits ram={} image_cache_budget={} max_pixels=2048x2048 max_animation=20.0MB", fmt_mb(ram), fmt_mb(budget)));
+}

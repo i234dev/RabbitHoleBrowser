@@ -27,6 +27,7 @@ pub mod pages;
 pub mod pdf;
 mod render;
 pub mod smooth;
+pub mod memlog;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
@@ -118,6 +119,10 @@ pub struct SavePrompt {
 pub enum UserEvent {
     /// A message from a tab's content thread.
     Content { tab_id: u64, epoch: u64, msg: FromContent },
+    /// Android: another app sent a link to open (see `android::take_pending_urls`).
+    Intent,
+    /// Android: `onTrimMemory` (see `android::take_pending_trim`).
+    Trim,
 }
 
 /// How this window was started.
@@ -149,6 +154,15 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         .map_err(|e| format!("could not create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "android")]
+    let launch_url = match android::app() {
+        Some(a) => {
+            android::set_proxy(proxy.clone());
+            android::register_natives(a);
+            android::take_launch_url(a)
+        }
+        None => None,
+    };
     let profile = if options.private {
         // A throwaway profile that starts with the user's settings and
         // bookmarks (changes made in the private window are not kept).
@@ -162,6 +176,11 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         Profile::locate()
     };
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy));
+    #[cfg(target_os = "android")]
+    {
+        memlog::apply_device_limits(&app.engine.loader);
+        app.launch_url = launch_url;
+    }
     let result = event_loop.run_app(&mut app).map_err(|e| format!("event loop error: {e}"));
     app.cleanup_private_profile();
     result
@@ -214,6 +233,8 @@ pub struct App {
     pub(crate) hover_button: Option<ToolButton>,
     /// Use the touch layout on any platform (tests).
     pub(crate) force_mobile: bool,
+    /// A link the app was started with (opened after the session is restored).
+    pub(crate) launch_url: Option<String>,
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
@@ -335,6 +356,7 @@ impl App {
             dropdown: None,
             hover_button: None,
             force_mobile: false,
+            launch_url: None,
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
@@ -768,6 +790,7 @@ impl App {
         }
         self.active = idx;
         crash::event(format_args!("tab switch {idx}"));
+        self.wake_tab(idx, true);
         self.note_tab_urls();
         self.tabs[idx].send(ToContent::SetActive(true));
         self.sync_view(idx);
@@ -782,6 +805,50 @@ impl App {
         }
         self.session_dirty = true;
         self.request_redraw();
+    }
+
+    /// Memory held by the UI thread for painted frames and its own canvas.
+    fn ui_buffer_bytes(&self) -> (usize, usize) {
+        let frames = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.canvas.data.len() * 4 + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
+        (self.canvas.data.capacity() * 4, frames)
+    }
+
+    /// One `rh-mem` line per tab plus the process (diagnostics).
+    pub(crate) fn log_memory(&self, label: &'static str) {
+        let (canvas, frames) = self.ui_buffer_bytes();
+        let discarded = self.tabs.iter().filter(|t| t.discarded).count();
+        memlog::log_line(&format!("{} tabs={} discarded={discarded} ui_canvas={} ui_frames={}", memlog::process_line(label), self.tabs.len(), memlog::fmt_mb(canvas), memlog::fmt_mb(frames)));
+        for t in &self.tabs {
+            t.send(ToContent::MemReport(label));
+        }
+    }
+
+    /// Give memory back: background tabs are discarded (they reload when
+    /// shown), the active tab drops its caches, and the allocator returns
+    /// what it freed. With `no_surface` (app in the background) the UI's
+    /// own large buffers go too; they are rebuilt on the next redraw.
+    pub(crate) fn release_memory(&mut self, no_surface: bool) {
+        for i in 0..self.tabs.len() {
+            if i != self.active {
+                self.discard_tab(i);
+            }
+        }
+        if let Some(t) = self.tabs.get(self.active) {
+            t.send(ToContent::TrimMemory);
+        }
+        if no_surface {
+            self.canvas.resize(0, 0);
+            self.canvas.data.shrink_to_fit();
+            for tab in &mut self.tabs {
+                if let Some(f) = &mut tab.frame {
+                    // The content thread repaints when the tab is shown again.
+                    f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new() });
+                    f.layers.clear();
+                    f.video = None;
+                }
+            }
+        }
+        memlog::purge_later();
     }
 
     pub(crate) fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
@@ -817,6 +884,12 @@ impl App {
 
     /// Give a fresh tab a saved back/forward list and load its entry.
     fn restore_tab_state(&mut self, idx: usize, st: &SessionTab) {
+        self.restore_tab_state_opt(idx, st, true);
+    }
+
+    /// `load` false: keep the tab discarded (no content thread, nothing
+    /// loads) until it is activated.
+    fn restore_tab_state_opt(&mut self, idx: usize, st: &SessionTab, load: bool) {
         let history: Vec<Url> = st.history.iter().filter_map(|u| Url::parse(u)).collect();
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.pinned = st.pinned;
@@ -827,7 +900,70 @@ impl App {
         let url = history.get(index).map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
         tab.history = history;
         tab.index = index;
+        if !load {
+            tab.discarded = true;
+            tab.current_url = tab.history.get(index).cloned();
+            self.session_dirty = true;
+            return;
+        }
         self.navigate_tab(idx, &url, false);
+    }
+
+    /// A discarded tab for restoring a session: no content thread.
+    fn insert_discarded_tab(&mut self, insert_at: usize) -> usize {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = Tab::new(id);
+        tab.discarded = true;
+        let insert_at = insert_at.min(self.tabs.len());
+        self.tabs.insert(insert_at, tab);
+        if insert_at <= self.active && self.tabs.len() > 1 {
+            self.active += 1;
+        }
+        self.session_dirty = true;
+        insert_at
+    }
+
+    /// Give a discarded tab its content thread back. With `load`, it also
+    /// loads its current history entry.
+    pub(crate) fn wake_tab(&mut self, idx: usize, load: bool) {
+        let Some(tab) = self.tabs.get(idx) else { return };
+        if !tab.discarded {
+            return;
+        }
+        let id = tab.id;
+        let view = self.view_for(idx);
+        let Some(handle) = self.spawn_context_content(id, view, None) else { return };
+        let tab = &mut self.tabs[idx];
+        tab.discarded = false;
+        tab.content = Some(handle);
+        tab.view = Some(view);
+        tab.send(ToContent::SetActive(idx == self.active));
+        if load {
+            let url = tab.history.get(tab.index).map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
+            self.navigate_tab(idx, &url, false);
+        }
+    }
+
+    /// Free a tab's page, script heap and frame; it reloads its current
+    /// history entry when it is shown again.
+    pub(crate) fn discard_tab(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if tab.discarded || tab.history.is_empty() {
+            return;
+        }
+        crash::event(format_args!("tab discarded {idx}"));
+        tab.content = None; // dropping the handle shuts the thread down
+        tab.discarded = true;
+        tab.frame = None;
+        tab.loading = None;
+        tab.load_phase = None;
+        tab.view = None;
+        tab.hang_dismissed = None;
+        tab.hover_link = None;
+        if tab.current_url.is_none() {
+            tab.current_url = tab.history.get(tab.index).cloned();
+        }
     }
 
     /// Pin or unpin a tab (pinned tabs move to the front group).
@@ -967,6 +1103,7 @@ impl App {
             return;
         }
         if idx == self.active { self.scrollbar_drag = None; }
+        self.wake_tab(idx, false);
         let url = req.url.clone();
         if url.scheme == "rabbithole" {
             self.handle_internal_action(idx, &url);
@@ -1612,6 +1749,8 @@ impl App {
                 tab.load_phase = phase;
                 if phase.is_none() {
                     crash::event(format_args!("nav finish tab={idx}"));
+                    #[cfg(target_os = "android")]
+                    self.tabs[idx].send(ToContent::MemReport("nav finish"));
                     #[cfg(target_os = "android")]
                     crash_native::persist_events(true);
                     let tab = &mut self.tabs[idx];
@@ -2322,22 +2461,32 @@ impl App {
             let session = Session::load(&self.profile.session_path());
             for st in &session.tabs {
                 let at = self.tabs.len();
-                let idx = self.insert_tab(at);
-                self.restore_tab_state(idx, st);
+                let idx = self.insert_discarded_tab(at);
+                self.restore_tab_state_opt(idx, st, false);
             }
+            // Only the active tab loads; the others wait to be shown.
             if !self.tabs.is_empty() {
-                self.activate_tab(session.active.min(self.tabs.len() - 1));
+                let a = session.active.min(self.tabs.len() - 1);
+                self.activate_tab(a);
             }
         }
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() && self.launch_url.is_none() {
             let home = self.settings.homepage.clone();
             self.new_tab(Some(&home), false);
+        }
+        // A link from another app opens as a new active tab, after the
+        // restored ones.
+        if let Some(url) = self.launch_url.take() {
+            let target = self.resolve_input(&url);
+            let at = self.tabs.len();
+            let idx = self.insert_tab(at);
+            self.activate_tab(idx);
+            self.navigate_tab(idx, &target, true);
         }
         if self.active >= self.tabs.len() {
             self.active = 0;
         }
         let a = self.active;
-        self.activate_tab(a);
         if self.tabs[a].display_url() == "about:home" {
             self.focus_url_field();
         } else {
@@ -2386,6 +2535,8 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(s) => self.surface = Some(s),
                 Err(e) => log_error(&format!("could not recreate the surface: {e}")),
             }
+            // The active tab repaints (its caches were dropped when the app went away).
+            self.send_active(ToContent::SetActive(true));
             self.request_redraw();
             return;
         }
@@ -2442,6 +2593,9 @@ impl ApplicationHandler<UserEvent> for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         crash::event(format_args!("app suspended, surface lost"));
         self.surface = None;
+        self.log_memory("suspended");
+        self.send_active(ToContent::SetActive(false));
+        self.release_memory(true);
         self.save_session();
         if !self.options.private {
             self.history.flush(&self.profile.history_path());
@@ -2453,10 +2607,39 @@ impl ApplicationHandler<UserEvent> for App {
         self.save_cookies();
     }
 
+    /// Android `onLowMemory`: free what can be rebuilt.
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        crash::event(format_args!("memory warning"));
+        self.log_memory("low memory");
+        let no_surface = self.surface.is_none();
+        self.release_memory(no_surface);
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let t = Instant::now();
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(event_loop, tab_id, epoch, msg),
+            UserEvent::Intent => {
+                #[cfg(target_os = "android")]
+                for url in android::take_pending_urls() {
+                    crash::event(format_args!("intent view"));
+                    let target = self.resolve_input(&url);
+                    self.new_tab(Some(&target), false);
+                }
+            }
+            UserEvent::Trim => {
+                #[cfg(target_os = "android")]
+                if let Some(level) = android::take_pending_trim() {
+                    crash::event(format_args!("trim memory level={level}"));
+                    self.log_memory("trim");
+                    // TRIM_MEMORY_UI_HIDDEN (20) and up: the app is not visible.
+                    // RUNNING_LOW (10) and up: the system is short of memory.
+                    if level >= 10 {
+                        let no_surface = self.surface.is_none();
+                        self.release_memory(no_surface);
+                    }
+                }
+            }
         }
         self.stats.record("content message", t.elapsed());
     }

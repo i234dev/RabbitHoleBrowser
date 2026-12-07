@@ -432,7 +432,7 @@ pub fn startup_scan(app: &AndroidApp) {
     }
 }
 
-fn jstr(env: &jni::Env, obj: JObject) -> String {
+pub(crate) fn jstr(env: &jni::Env, obj: JObject) -> String {
     if obj.is_null() {
         return String::new();
     }

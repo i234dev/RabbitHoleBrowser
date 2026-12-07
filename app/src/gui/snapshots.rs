@@ -334,3 +334,43 @@ fn about_pages_render() {
     let bg = Color::from_u32(c.data[c.width as usize * 700 + 5]);
     assert!(bg.r < 0x40, "dark background: {bg:?}");
 }
+
+#[test]
+fn session_restore_loads_only_the_active_tab() {
+    let _guard = lock();
+    let dir = std::env::temp_dir().join(format!("rh-snap-lazy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let profile = Profile::at(&dir);
+    let tabs: Vec<crate::profile::SessionTab> = ["a", "b", "c"]
+        .iter()
+        .map(|n| crate::profile::SessionTab { history: vec![format!("https://{n}.example.test/")], index: 0, pinned: false, title: format!("Tab {n}") })
+        .collect();
+    crate::profile::Session { tabs, active: 1 }.save(&profile.session_path());
+    let sink: super::content::Sink = Arc::new(|_, _, _| {});
+    let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: false }, profile, sink);
+    app.settings.restore_session = true;
+    app.open_initial_tabs();
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, 1);
+    // One content thread, one load.
+    assert_eq!(app.next_epoch, 2);
+    assert_eq!(app.tabs.iter().filter(|t| t.content.is_some()).count(), 1);
+    assert_eq!(app.tabs.iter().filter(|t| t.loading.is_some()).count(), 1);
+    assert!(app.tabs[1].loading.is_some());
+    assert!(app.tabs[0].discarded && app.tabs[2].discarded);
+    // Discarded tabs keep their title and URL for the strip and the session.
+    assert_eq!(app.tabs[2].title, "Tab c");
+    assert_eq!(app.tabs[2].display_url(), "https://c.example.test/");
+    assert_eq!(app.current_session().tabs.len(), 3);
+    // Activating one loads it.
+    app.activate_tab(2);
+    assert!(!app.tabs[2].discarded && app.tabs[2].content.is_some());
+    assert!(app.tabs[2].loading.as_ref().is_some_and(|u| u.to_string() == "https://c.example.test/"));
+    assert_eq!(app.next_epoch, 3);
+    assert!(app.tabs[0].content.is_none());
+    // Discarding frees the thread and keeps the session entry.
+    app.discard_tab(1);
+    assert!(app.tabs[1].discarded && app.tabs[1].content.is_none() && app.tabs[1].loading.is_none());
+    assert_eq!(app.current_session().tabs.len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

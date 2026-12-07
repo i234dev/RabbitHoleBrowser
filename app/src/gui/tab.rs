@@ -45,6 +45,10 @@ pub struct Tab {
     pub pinned: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
+    /// No content thread on purpose (restored in the background or
+    /// dropped to free memory): it starts and loads the current history
+    /// entry when the tab is activated.
+    pub discarded: bool,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -101,6 +105,7 @@ impl Tab {
             id,
             pinned: false,
             content: None,
+            discarded: false,
             frame: None,
             title: String::from("New tab"),
             current_url: None,

@@ -19,9 +19,7 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub use frame::Frame;
-#[cfg(test)]
-pub use frame::Pixels;
+pub use frame::{Frame, Pixels};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,6 +136,12 @@ pub enum ToContent {
     TraverseSameDocument(Url),
     /// Cancel the load in progress.
     Stop,
+    /// The system is short of memory (or the app went to the background):
+    /// drop paint caches and unreferenced shared images, collect script
+    /// garbage. The next paint rebuilds what was dropped.
+    TrimMemory,
+    /// Log what this tab holds (diagnostics, `rh-mem` lines).
+    MemReport(&'static str),
     Resize(ViewSize),
     /// The tab became visible (frames are only painted while active).
     SetActive(bool),
