@@ -85,7 +85,7 @@ pub fn install(data_dir: &Path, last_panic: &'static Mutex<Option<String>>) {
         install_signal_stack();
         for sig in FATAL_SIGNALS {
             let mut act: libc::sigaction = std::mem::zeroed();
-            act.sa_sigaction = handler as usize;
+            act.sa_sigaction = handler as *const () as usize;
             act.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&mut act.sa_mask);
             let old = (*PREV.0.get())[sig as usize].as_mut_ptr();
