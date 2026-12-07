@@ -21,6 +21,7 @@
         android:usesCleartextTraffic="true"
         android:allowNativeHeapPointerTagging="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <profileable android:shell="true" />
         <activity
             android:name=".MainActivity"
             android:label="RabbitHole"

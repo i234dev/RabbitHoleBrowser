@@ -179,6 +179,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
         memlog::apply_device_limits(&app.engine.loader);
+        memlog::choose_allocator();
         app.launch_url = launch_url;
     }
     let result = event_loop.run_app(&mut app).map_err(|e| format!("event loop error: {e}"));

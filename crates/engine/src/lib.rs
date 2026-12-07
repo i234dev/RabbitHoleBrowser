@@ -1828,6 +1828,7 @@ impl Loader {
             if let Some(h) = self.fetcher.net.cache.as_ref() {
                 h.clear_memory();
             }
+            self.fetcher.close_connections();
         }
     }
 }

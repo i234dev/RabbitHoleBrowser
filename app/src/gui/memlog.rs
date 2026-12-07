@@ -118,3 +118,31 @@ pub fn apply_device_limits(loader: &rabbithole_engine::Loader) {
     rabbithole_gfx::image::set_default_decode_limits(2048 * 2048, 20 << 20);
     log_line(&format!("limits ram={} image_cache_budget={} max_pixels=2048x2048 max_animation=20.0MB", fmt_mb(ram), fmt_mb(budget)));
 }
+
+/// Android system property (empty when unset).
+#[cfg(target_os = "android")]
+fn system_property(name: &str) -> String {
+    extern "C" {
+        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+    }
+    let Ok(cname) = std::ffi::CString::new(name) else { return String::new() };
+    let mut buf = [0 as std::ffi::c_char; 92];
+    // SAFETY: `buf` is PROP_VALUE_MAX bytes and the call NUL-terminates it.
+    let n = unsafe { __system_property_get(cname.as_ptr(), buf.as_mut_ptr()) };
+    if n <= 0 {
+        return String::new();
+    }
+    buf[..n as usize].iter().map(|&c| c as u8 as char).collect()
+}
+
+/// Android: script threads use the system allocator (which returns freed
+/// memory to the OS) unless `debug.rabbithole.jspool` is 1, which turns the
+/// faster size-class allocator back on for comparison.
+#[cfg(target_os = "android")]
+pub fn choose_allocator() {
+    let pool = system_property("debug.rabbithole.jspool") == "1";
+    if !pool {
+        rabbithole_js::alloc::disable_size_classes();
+    }
+    log_line(&format!("allocator: {}", if pool { "size classes (debug.rabbithole.jspool=1)" } else { "system" }));
+}

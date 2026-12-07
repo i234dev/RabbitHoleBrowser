@@ -216,8 +216,61 @@ fn account(delta: isize) {
 /// (when it is the global allocator). Meant for long-lived threads that
 /// allocate heavily (script and layout threads).
 pub fn enable_for_this_thread() {
+    if DISABLED.load(Ordering::Relaxed) {
+        return;
+    }
     // SAFETY: the cache is only touched by its own thread.
     CACHE.with(|c| unsafe { (*c.get()).enabled = true });
+    // Hand the thread's free blocks back to the shared pool when it ends.
+    EXIT_GUARD.with(|_| ());
+}
+
+/// Serve no thread from the size-class allocator (call before threads
+/// enable it): small blocks then come from the system allocator, which
+/// can return memory to the OS. The size-class chunks never go back, so
+/// a page that allocated millions of small objects keeps that memory for
+/// the life of the process.
+pub fn disable_size_classes() {
+    DISABLED.store(true, Ordering::Relaxed);
+}
+
+static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns a finished thread's cached free blocks to the shared pool (they
+/// were lost with the thread, along with their chunks' memory).
+struct ExitGuard;
+
+thread_local! {
+    static EXIT_GUARD: ExitGuard = const { ExitGuard };
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let _ = CACHE.try_with(|c| unsafe {
+            // SAFETY: the cache is only touched by its own thread.
+            let c = &mut *c.get();
+            c.enabled = false;
+            for k in 0..NCLASS {
+                let head = c.lists[k];
+                if head.is_null() {
+                    continue;
+                }
+                c.lists[k] = null_mut();
+                let mut tail = head;
+                loop {
+                    let n = next_of(tail);
+                    if n.is_null() {
+                        break;
+                    }
+                    tail = n;
+                }
+                POOL.with(|pool| {
+                    set_next(tail, pool.lists[k] as *mut u8);
+                    pool.lists[k] = head as usize;
+                });
+            }
+        });
+    }
 }
 
 /// Ask the CPU to start loading the cache line at `p` (a hint: never
