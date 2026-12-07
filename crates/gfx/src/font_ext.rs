@@ -51,6 +51,22 @@ pub fn script_fallback_families(ch: char) -> &'static [&'static str] {
 
 /// Platform default candidates for the generic families.
 fn generic_candidates(name: &str) -> Option<&'static [&'static str]> {
+    generic_candidates_for(name, cfg!(target_os = "android"))
+}
+
+/// [`generic_candidates`] for Android (`android`, the Chrome-on-Android
+/// mapping of the stock fonts) or for the desktop platforms.
+fn generic_candidates_for(name: &str, android: bool) -> Option<&'static [&'static str]> {
+    if android {
+        match name {
+            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" | "fantasy" => return Some(&["Roboto", "Noto Sans", "Droid Sans", "DejaVu Sans"]),
+            "cursive" => return Some(&["Dancing Script", "Roboto", "DejaVu Sans"]),
+            "serif" | "ui-serif" => return Some(&["Noto Serif", "Droid Serif", "DejaVu Serif"]),
+            "monospace" | "ui-monospace" => return Some(&["Droid Sans Mono", "Cutive Mono", "Noto Sans Mono", "DejaVu Sans Mono"]),
+            "emoji" => return Some(&["Noto Color Emoji", "Samsung Color Emoji", "Noto Emoji"]),
+            _ => {}
+        }
+    }
     Some(match name {
         "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" | "cursive" | "fantasy" => {
             &["Segoe UI", "Helvetica Neue", "Helvetica", "Arial", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Cantarell", "Ubuntu", "Roboto"]
@@ -282,13 +298,30 @@ impl FontContext {
             // to the later families of the list.
             if self.has_range_limits(id) {
                 let mut chain: Vec<usize> = families[i + 1..].iter().filter_map(|f| self.select_one_family(f, generic, weight, italic, stretch)).map(|f| f.0).collect();
-                let last = self.select(generic, weight, italic).0;
+                let last = self.select_default(generic, weight, italic, stretch).0;
                 if !chain.contains(&last) {
                     chain.push(last);
                 }
                 return self.with_chain(id, chain);
             }
             return id;
+        }
+        self.select_default(generic, weight, italic, stretch)
+    }
+
+    /// The face used when no family of a list matches: the bundled face of
+    /// `generic`, except on Android where the system's generic family
+    /// (Roboto, Noto Serif, Droid Sans Mono) comes first.
+    fn select_default(&self, generic: Family, weight: u16, italic: bool, stretch: u16) -> FontId {
+        if cfg!(target_os = "android") {
+            let keyword = match generic {
+                Family::Sans => "sans-serif",
+                Family::Serif => "serif",
+                Family::Mono => "monospace",
+            };
+            if let Some(id) = self.select_one_family(keyword, generic, weight, italic, stretch) {
+                return id;
+            }
         }
         self.select(generic, weight, italic)
     }
@@ -409,5 +442,35 @@ pub fn decode_font_container(data: &[u8]) -> Option<Vec<u8>> {
         b"ttcf" => sfnt::extract_face(data, 0),
         [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" => Some(data.to_vec()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod generic_candidate_tests {
+    use super::generic_candidates_for;
+
+    #[test]
+    fn android_generics_use_the_stock_fonts() {
+        for n in ["sans-serif", "system-ui", "ui-sans-serif", "-apple-system"] {
+            assert_eq!(generic_candidates_for(n, true).unwrap()[0], "Roboto", "{n}");
+        }
+        assert_eq!(generic_candidates_for("serif", true).unwrap()[0], "Noto Serif");
+        let mono = generic_candidates_for("monospace", true).unwrap();
+        assert_eq!(mono[0], "Droid Sans Mono");
+        assert!(mono.contains(&"Cutive Mono"));
+        assert_eq!(generic_candidates_for("emoji", true).unwrap()[0], "Noto Color Emoji");
+        assert_eq!(generic_candidates_for("math", true), generic_candidates_for("math", false));
+        assert!(generic_candidates_for("bogus", true).is_none());
+    }
+
+    #[test]
+    fn desktop_generics_are_unchanged() {
+        let sans: &[&str] = &["Segoe UI", "Helvetica Neue", "Helvetica", "Arial", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Cantarell", "Ubuntu", "Roboto"];
+        for n in ["sans-serif", "system-ui", "ui-sans-serif", "-apple-system", "cursive", "fantasy"] {
+            assert_eq!(generic_candidates_for(n, false), Some(sans), "{n}");
+        }
+        assert_eq!(generic_candidates_for("serif", false), Some(&["Times New Roman", "Georgia", "Times", "Noto Serif", "Liberation Serif", "DejaVu Serif"][..]));
+        assert_eq!(generic_candidates_for("monospace", false), Some(&["Consolas", "Menlo", "Cascadia Mono", "SF Mono", "Courier New", "Noto Sans Mono", "Liberation Mono", "DejaVu Sans Mono"][..]));
+        assert_eq!(generic_candidates_for("emoji", false), Some(&["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Noto Emoji"][..]));
     }
 }

@@ -35,6 +35,9 @@ pub fn font_directories() -> Vec<PathBuf> {
         if let Some(h) = &home {
             dirs.push(h.join("Library").join("Fonts"));
         }
+    } else if cfg!(target_os = "android") {
+        dirs.push(PathBuf::from("/system/fonts"));
+        dirs.push(PathBuf::from("/product/fonts"));
     } else {
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
