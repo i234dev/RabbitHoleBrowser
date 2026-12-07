@@ -124,7 +124,11 @@ impl App {
         self.canvas.fill_rect(bar, p.notice_bg);
         self.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
         let baseline = baseline_in(&fonts, self.ui_font, size, bar);
-        let label = ellipsize(&fonts, self.ui_font, size, "RabbitHole closed unexpectedly", (copy.x - bar.x - 24.0 * s).max(10.0));
+        let room = (copy.x - bar.x - 24.0 * s).max(10.0);
+        // The short text on narrow (phone) bars.
+        let full = "RabbitHole closed unexpectedly";
+        let text = if fonts.measure(self.ui_font, size, full) <= room { full } else { "RabbitHole crashed" };
+        let label = ellipsize(&fonts, self.ui_font, size, text, room);
         self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
         for (r, label) in [(copy, "Copy report"), (dismiss, "Dismiss")] {
             self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
