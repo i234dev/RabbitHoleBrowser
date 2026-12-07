@@ -295,6 +295,55 @@ fn drags_report_moves_and_wheels_reach_the_page() {
     assert_eq!(r.trim(), "'5:120'");
 }
 
+const CANCELLING_WHEEL: &str = "<html><body style='margin:0'><div id=b style='width:300px;height:100px;overflow:auto'><div style='height:1000px'>inner</div></div><div style='height:3000px'>tall</div><script>\
+     var wheels = 0; document.addEventListener('wheel', function (e) { wheels++; e.preventDefault(); }, { passive: false });\
+     </script></body></html>";
+
+fn eval_number(h: &ContentHandle, rx: &Received, src: &str) -> f32 {
+    h.send(ToContent::Eval(src.into()));
+    let (_, r) = wait_for(rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::EvalResult(_))).expect("eval");
+    let FromContent::EvalResult(r) = r else { unreachable!() };
+    r.trim().trim_matches('\'').parse().unwrap_or_else(|_| panic!("not a number: {r:?}"))
+}
+
+/// A touch scroll over an inner container never reaches a script's
+/// `wheel` listener (even one that cancels), scrolls the container, and
+/// hands the step back to the page once the container is at its end.
+#[test]
+fn touch_scroll_skips_wheel_events_and_chains_to_the_page() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, CANCELLING_WHEEL);
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 50.0 });
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('b').scrollTop"), 50.0);
+    h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 5000.0 });
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('b').scrollTop"), 900.0);
+    while rx.try_recv().is_ok() {}
+    h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 40.0 });
+    let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("chained to the page");
+    match m {
+        FromContent::ScrollBy { dx, dy } => assert_eq!((dx, dy), (0.0, 40.0)),
+        _ => unreachable!(),
+    }
+    assert_eq!(eval_number(&h, &rx, "wheels"), 0.0);
+}
+
+/// The UI forgets the page state when a document commits; the worker must
+/// send the new document's state again even if it equals the old one's.
+#[test]
+fn page_state_is_resent_for_each_new_document() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    for round in 0..2 {
+        load(&h, CANCELLING_WHEEL);
+        wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).unwrap_or_else(|| panic!("commit {round}"));
+        let (_, st) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::State(s) if s.wheel_blocking)).unwrap_or_else(|| panic!("state after commit {round}"));
+        let FromContent::State(st) = st else { unreachable!() };
+        assert!(st.wheel_listeners && st.wheel_blocking);
+    }
+}
+
 #[test]
 fn page_scrolls_are_reported_to_the_ui() {
     let (sink, rx) = sink();

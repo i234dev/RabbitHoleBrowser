@@ -157,6 +157,11 @@ pub enum ToContent {
     /// scrolls (or the page: `ScrollBy` back to the UI). `scrolled`: the UI
     /// already scrolled the page (only passive listeners: just notify).
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers, scrolled: bool },
+    /// A touch drag or fling step over an inner scroll container (touch
+    /// scrolling never dispatches `wheel` events): the container under
+    /// (x, y) scrolls by (dx, dy) CSS px, or `ScrollBy` goes back to the
+    /// UI when it cannot move.
+    TouchScroll { x: f32, y: f32, dx: f32, dy: f32 },
     Key(KeyInput),
     /// Text typed through the IME.
     Text(String),

@@ -1,7 +1,8 @@
 //! Android glue for the GUI (built only for `target_os = "android"`):
 //! the `AndroidApp` handle, the content rectangle (status bar and soft
 //! keyboard insets), touch gestures mapped onto the desktop input paths
-//! (tap → click, drag → pixel wheel, fling → decaying wheel, long press
+//! (tap → click, drag and fling → UI-side page scrolling or
+//! `TouchScroll` over inner containers, never `wheel` events, long press
 //! → context menu) and the soft keyboard.
 
 use std::sync::OnceLock;
@@ -14,6 +15,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::platform::android::activity::AndroidApp;
 
 use super::content::ToContent;
+use super::touch::{touch_route, TouchRoute};
 use super::{App, UiFocus};
 
 static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
@@ -78,11 +80,12 @@ pub struct TouchState {
     /// Active fling: velocity (physical px/s) and last tick.
     fling: Option<((f32, f32), Instant)>,
     /// The page scroll position the current drag or fling drives (CSS
-    /// px), or None when it goes through the wheel path (inner scroll
-    /// containers, pages that may cancel wheel events). Kept here rather
-    /// than derived from the tab: the content thread echoes positions
-    /// that lag behind a fast finger.
+    /// px), or None when `route` is not the page. Kept here rather than
+    /// derived from the tab: the content thread echoes positions that lag
+    /// behind a fast finger.
     page_pos: Option<(f32, f32)>,
+    /// Where the current drag or fling scrolls.
+    route: TouchRoute,
     /// The soft keyboard is shown.
     keyboard: bool,
     /// A tap happened since the last tick (the keyboard only opens in
@@ -153,7 +156,7 @@ impl App {
                     f.last = f.start;
                     self.touch.finger = Some(f);
                     self.clear_touch_hover();
-                    self.touch.page_pos = self.page_drag_origin(f.start);
+                    self.start_drag_route(f.start, f.on_page);
                 }
                 if f.dragging && f.on_page {
                     let (dx, dy) = ((pos.x - f.last.x) as f32, (pos.y - f.last.y) as f32);
@@ -210,38 +213,47 @@ impl App {
         }
     }
 
-    /// Where a drag starting at `at` scrolls the page itself from, or
-    /// None when it must go through the wheel path.
-    fn page_drag_origin(&self, at: PhysicalPosition<f64>) -> Option<(f32, f32)> {
-        let css = self.to_css(at)?;
-        let tab = self.tab()?;
-        let over_container = tab.frame.as_ref().map(|f| f.scroll_container_at(css, tab.scroll)).unwrap_or(false);
-        if over_container || tab.state.wheel_blocking {
-            return None;
-        }
-        Some(tab.scroll)
+    /// Decide where a drag that starts at `at` scrolls (see
+    /// `touch::touch_route`) and record it for diagnostics.
+    fn start_drag_route(&mut self, at: PhysicalPosition<f64>, on_page: bool) {
+        let css = self.to_css(at);
+        let (over_container, wheel_blocking, scroll) = match (css, self.tab()) {
+            (Some(css), Some(tab)) => (tab.frame.as_ref().map(|f| f.scroll_container_at(css, tab.scroll)).unwrap_or(false), tab.state.wheel_blocking, tab.scroll),
+            (_, tab) => (false, tab.map(|t| t.state.wheel_blocking).unwrap_or(false), (0.0, 0.0)),
+        };
+        let (x, y) = (at.x as f32, at.y as f32);
+        let over_popup = [&self.dropdown, &self.menu, &self.context_menu].iter().any(|m| m.as_ref().is_some_and(|m| m.contains(x, y)));
+        let route = touch_route(over_popup, over_container);
+        self.touch.route = route;
+        self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
+        log::info!("touch drag route={} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
     }
 
     /// Move the content under the finger by (dx, dy) physical px.
     fn drag_by(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
         let Some((x, y)) = self.touch.page_pos else {
-            return self.wheel_at(at, dx, dy);
+            return match self.touch.route {
+                TouchRoute::Popup => self.wheel_at(at, dx, dy),
+                _ => self.touch_scroll_at(at, dx, dy),
+            };
         };
         let s = self.page_scale();
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return };
         let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
         let next = ((x - dx / s).clamp(0.0, mx.max(0.0)), (y - dy / s).clamp(0.0, my.max(0.0)));
-        let listeners = tab.state.wheel_listeners;
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
-        if listeners {
-            // Passive wheel listeners are told, as for a desktop wheel.
-            if let Some(css) = self.to_css(at) {
-                let mods = self.pointer_modifiers();
-                self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx: -dx / s, dy: -dy / s, mods, scrolled: true });
-            }
-        }
+    }
+
+    /// A drag or fling step over an inner scroll container: scrolled on
+    /// the content thread without a `wheel` event; at the container's end
+    /// the content thread hands the step back to scroll the page.
+    fn touch_scroll_at(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
+        let Some(css) = self.to_css(at) else { return };
+        let s = self.page_scale();
+        self.scroll_anim = None;
+        self.send_active(ToContent::TouchScroll { x: css.0, y: css.1, dx: -dx / s, dy: -dy / s });
     }
 
     /// A pixel wheel step at `at` (the desktop path: inner scrollers,

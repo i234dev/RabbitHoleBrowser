@@ -25,6 +25,7 @@ pub mod smooth;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
+pub mod touch;
 
 #[cfg(test)]
 mod snapshots;

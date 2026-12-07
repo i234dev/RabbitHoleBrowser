@@ -428,6 +428,30 @@ impl Worker {
         self.apply_outcome(out);
     }
 
+    /// Scroll the container under viewport point (x, y) by (dx, dy); when
+    /// it cannot move, the UI scrolls the page instead (`ScrollBy`).
+    fn scroll_under(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        let doc = (x + self.scroll.0, y + self.scroll.1);
+        let (scrolled, container) = match self.page.as_mut() {
+            Some(page) => {
+                let container = page.layout.scroll_container_at(doc.0, doc.1).map(|i| i.node);
+                (self.engine.scroll_at(page, doc.0, doc.1, dx, dy), container)
+            }
+            None => (false, None),
+        };
+        if scrolled {
+            self.dirty = true;
+            // The container fires `scroll` (not bubbling); its
+            // IntersectionObservers re-check.
+            if let Some(node) = container {
+                self.dispatch_to(node, "scroll", EventInit::simple(false, false));
+                self.after_script_activity();
+            }
+        } else {
+            self.send(FromContent::ScrollBy { dx, dy });
+        }
+    }
+
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
@@ -545,26 +569,9 @@ impl Worker {
                 if prevented || ui_scrolled {
                     return;
                 }
-                let doc = (x + self.scroll.0, y + self.scroll.1);
-                let (scrolled, container) = match self.page.as_mut() {
-                    Some(page) => {
-                        let container = page.layout.scroll_container_at(doc.0, doc.1).map(|i| i.node);
-                        (self.engine.scroll_at(page, doc.0, doc.1, dx, dy), container)
-                    }
-                    None => (false, None),
-                };
-                if scrolled {
-                    self.dirty = true;
-                    // The container fires `scroll` (not bubbling); its
-                    // IntersectionObservers re-check.
-                    if let Some(node) = container {
-                        self.dispatch_to(node, "scroll", EventInit::simple(false, false));
-                        self.after_script_activity();
-                    }
-                } else {
-                    self.send(FromContent::ScrollBy { dx, dy });
-                }
+                self.scroll_under(x, y, dx, dy);
             }
+            ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy),
             ToContent::Key(k) => self.key(&k),
             ToContent::Text(text) => {
                 // This message carries committed text, not IME preedit.
@@ -940,6 +947,11 @@ impl Worker {
         let title = if page.title.trim().is_empty() { page.url.to_string() } else { page.title.trim().to_string() };
         self.sent_title = title.clone();
         self.load_phase = if self.awaiting_scripts { Some("Loading scripts") } else { None };
+        // The UI resets its copy of the page state when it sees `Committed`:
+        // forget what was sent so the new document's state is sent again
+        // even when it equals the old one's.
+        self.sent_state = PageState::default();
+        self.inner_scroll_key = None;
         self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
