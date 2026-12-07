@@ -37,9 +37,9 @@ pub fn with_icon(attrs: WindowAttributes) -> WindowAttributes {
 #[cfg(target_os = "macos")]
 pub fn set_dock_icon() {
     use objc2::rc::Retained;
-    use objc2::MainThreadMarker;
+    use objc2::ClassType;
     use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
+    use objc2_foundation::{MainThreadMarker, NSData};
     let Some(mtm) = MainThreadMarker::new() else { return };
     let data = NSData::with_bytes(DOCK_ICON_PNG);
     let image: Option<Retained<NSImage>> = NSImage::initWithData(NSImage::alloc(), &data);
