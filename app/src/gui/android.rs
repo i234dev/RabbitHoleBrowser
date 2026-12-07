@@ -158,7 +158,8 @@ impl App {
                     f.last = f.start;
                     self.touch.finger = Some(f);
                     self.clear_touch_hover();
-                    self.start_drag_route(f.start, f.on_page);
+                    let vertical = (pos.y - f.start.y).abs() >= (pos.x - f.start.x).abs();
+                    self.start_drag_route(f.start, f.on_page, vertical);
                 }
                 if f.dragging && f.on_page {
                     let (dx, dy) = ((pos.x - f.last.x) as f32, (pos.y - f.last.y) as f32);
@@ -220,11 +221,13 @@ impl App {
     }
 
     /// Decide where a drag that starts at `at` scrolls (see
-    /// `touch::touch_route`) and record it for diagnostics.
-    fn start_drag_route(&mut self, at: PhysicalPosition<f64>, on_page: bool) {
+    /// `touch::touch_route`) and record it for diagnostics. `vertical`: the
+    /// dominant axis of the initial movement; a container that cannot
+    /// scroll along it does not take the drag.
+    fn start_drag_route(&mut self, at: PhysicalPosition<f64>, on_page: bool, vertical: bool) {
         let css = self.to_css(at);
         let (over_container, wheel_blocking, scroll) = match (css, self.tab()) {
-            (Some(css), Some(tab)) => (tab.frame.as_ref().map(|f| f.scroll_container_at(css, tab.scroll)).unwrap_or(false), tab.state.wheel_blocking, tab.scroll),
+            (Some(css), Some(tab)) => (tab.frame.as_ref().map(|f| f.scroll_container_at_axis(css, tab.scroll, vertical)).unwrap_or(false), tab.state.wheel_blocking, tab.scroll),
             (_, tab) => (false, tab.map(|t| t.state.wheel_blocking).unwrap_or(false), (0.0, 0.0)),
         };
         let (x, y) = (at.x as f32, at.y as f32);
@@ -232,8 +235,8 @@ impl App {
         let route = touch_route(over_popup, over_container);
         self.touch.route = route;
         self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
-        log::info!("touch drag route={} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
-        crash::event(format_args!("drag start route={} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name()));
+        log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
+        crash::event(format_args!("drag start route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name()));
     }
 
     /// Move the content under the finger by (dx, dy) physical px.

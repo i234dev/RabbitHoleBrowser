@@ -79,9 +79,11 @@ pub struct Frame {
     pub content: (f32, f32),
     /// Page background (fills what the frame does not cover).
     pub background: Color,
-    /// Scroll containers (document rect, `position: fixed`): wheel events
-    /// over them go to the page instead of scrolling it on the UI side.
-    pub scroll_containers: Arc<Vec<(Rect, bool)>>,
+    /// Scroll containers (document rect, `position: fixed`, can scroll
+    /// horizontally, can scroll vertically): wheel events over them go to
+    /// the page instead of scrolling it on the UI side, and so do touch
+    /// drags along an axis they can scroll.
+    pub scroll_containers: Arc<Vec<ScrollContainer>>,
 }
 
 impl std::fmt::Debug for Frame {
@@ -133,8 +135,28 @@ impl Frame {
 
     /// Is a wheel at viewport point `css` (CSS px) over a scroll container?
     pub fn scroll_container_at(&self, css: (f32, f32), scroll: (f32, f32)) -> bool {
-        self.scroll_containers.iter().any(|(r, fixed)| if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) })
+        container_at(&self.scroll_containers, css, scroll, None)
     }
+
+    /// Is there a scroll container at `css` that can scroll along the
+    /// vertical (or horizontal) axis?
+    pub fn scroll_container_at_axis(&self, css: (f32, f32), scroll: (f32, f32), vertical: bool) -> bool {
+        container_at(&self.scroll_containers, css, scroll, Some(vertical))
+    }
+}
+
+/// (document rect, fixed, can scroll x, can scroll y).
+pub type ScrollContainer = (Rect, bool, bool, bool);
+
+fn container_at(list: &[ScrollContainer], css: (f32, f32), scroll: (f32, f32), axis: Option<bool>) -> bool {
+    list.iter().any(|(r, fixed, can_x, can_y)| {
+        let inside = if *fixed { r.contains(css.0, css.1) } else { r.contains(css.0 + scroll.0, css.1 + scroll.1) };
+        inside && match axis {
+            None => true,
+            Some(true) => *can_y,
+            Some(false) => *can_x,
+        }
+    })
 }
 
 /// Copy `src` to `dst` at (x, y), only inside `clip` (device px).
@@ -157,6 +179,24 @@ pub fn blit_clipped(dst: &mut Canvas, src: &Pixels, x: i32, y: i32, clip: Rect) 
         let srow = (py - y) as usize * sw + (x0 - x) as usize;
         let drow = py as usize * dw + x0 as usize;
         dst.data[drow..drow + n].copy_from_slice(&src.data[srow..srow + n]);
+    }
+}
+
+#[cfg(test)]
+mod container_tests {
+    use super::*;
+
+    #[test]
+    fn containers_match_by_axis() {
+        // A wide strip that only scrolls horizontally, and a tall box.
+        let list = vec![(Rect::new(0.0, 100.0, 300.0, 50.0), false, true, false), (Rect::new(0.0, 300.0, 100.0, 100.0), true, false, true)];
+        assert!(container_at(&list, (10.0, 20.0), (0.0, 100.0), None));
+        assert!(container_at(&list, (10.0, 20.0), (0.0, 100.0), Some(false)));
+        assert!(!container_at(&list, (10.0, 20.0), (0.0, 100.0), Some(true)));
+        // The fixed one ignores the page scroll.
+        assert!(container_at(&list, (10.0, 310.0), (0.0, 999.0), Some(true)));
+        assert!(!container_at(&list, (10.0, 310.0), (0.0, 999.0), Some(false)));
+        assert!(!container_at(&list, (200.0, 20.0), (0.0, 0.0), None));
     }
 }
 

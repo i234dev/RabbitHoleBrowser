@@ -2452,15 +2452,16 @@ pub(super) fn coalesce_for_tests(batch: Vec<Inbox>) -> Vec<Inbox> {
 }
 
 /// Scroll containers that can scroll (for the UI's wheel routing).
-fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<(Rect, bool)>) {
+fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::frame::ScrollContainer>) {
     if out.len() >= 256 {
         return;
     }
     let fixed = fixed || b.fixed;
     if b.scroll_container {
         let pr = b.padding_rect();
-        if b.scroll_height > pr.h + 0.5 || b.scroll_width > pr.w + 0.5 {
-            out.push((pr, fixed));
+        let (can_x, can_y) = (b.scroll_width > pr.w + 0.5, b.scroll_height > pr.h + 0.5);
+        if can_x || can_y {
+            out.push((pr, fixed, can_x, can_y));
         }
     }
     for c in &b.children {

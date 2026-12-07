@@ -30,8 +30,10 @@ impl TouchRoute {
     }
 }
 
-/// Route of a drag that starts over the page. A page-wide `wheel`
-/// listener plays no part in it.
+/// Route of a drag that starts over the page. `over_container`: a scroll
+/// container under the finger can scroll along the drag's dominant axis
+/// (one that only overflows the other way does not count). A page-wide
+/// `wheel` listener plays no part in it.
 pub fn touch_route(over_popup: bool, over_container: bool) -> TouchRoute {
     if over_popup {
         TouchRoute::Popup
