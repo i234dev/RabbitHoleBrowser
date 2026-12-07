@@ -555,6 +555,10 @@ runtime). The headless subcommands and the MCP server do not need a display.
 Machines without a system C toolchain (no `gcc`/`cc`) can build with Zig as
 the linker: see `scripts/dev-env.sh`.
 
+The application icons (window, Windows executable, macOS, Android launcher)
+are generated from `assets/icon/rabbithole.png` with
+`python3 scripts/make-icons.py`.
+
 ## Usage
 
 ### Desktop browser

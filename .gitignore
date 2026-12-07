@@ -3,6 +3,7 @@
 *.png
 !assets/**/*.png
 !docs/**/*.png
+!app-android/android/res/**/*.png
 .DS_Store
 __pycache__/
 *.pyc

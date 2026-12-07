@@ -8,6 +8,8 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(not(target_os = "android"))]
+mod appicon;
 pub mod bench;
 pub mod chrome;
 pub mod console;
@@ -2395,6 +2397,8 @@ impl ApplicationHandler<UserEvent> for App {
             .with_title(title)
             .with_inner_size(LogicalSize::new(1200.0, 800.0))
             .with_min_inner_size(LogicalSize::new(400.0, 300.0));
+        #[cfg(not(target_os = "android"))]
+        let attrs = appicon::with_icon(attrs);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -2403,6 +2407,8 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
+        #[cfg(not(target_os = "android"))]
+        appicon::set_dock_icon();
         let context = match softbuffer::Context::new(window.clone()) {
             Ok(c) => c,
             Err(e) => {
