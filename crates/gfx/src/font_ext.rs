@@ -309,21 +309,37 @@ impl FontContext {
         self.select_default(generic, weight, italic, stretch)
     }
 
-    /// The face used when no family of a list matches: the bundled face of
-    /// `generic`, except on Android where the system's generic family
-    /// (Roboto, Noto Serif, Droid Sans Mono) comes first.
-    fn select_default(&self, generic: Family, weight: u16, italic: bool, stretch: u16) -> FontId {
-        if cfg!(target_os = "android") {
-            let keyword = match generic {
-                Family::Sans => "sans-serif",
-                Family::Serif => "serif",
-                Family::Mono => "monospace",
-            };
-            if let Some(id) = self.select_one_family(keyword, generic, weight, italic, stretch) {
-                return id;
+    /// The face used when no family of a list matches (see
+    /// [`FontContext::select`]).
+    fn select_default(&self, generic: Family, weight: u16, italic: bool, _stretch: u16) -> FontId {
+        self.select(generic, weight, italic)
+    }
+
+    /// Android: the host's face for the generic keyword of `generic`
+    /// (page `@font-face` rules never take over a generic), cached per
+    /// host font generation; the bundled face when no system font matches.
+    pub(crate) fn select_host_generic(&self, generic: Family, weight: u16, italic: bool) -> FontId {
+        let generation = self.base_generation.get();
+        {
+            let mut c = self.host_generic.borrow_mut();
+            if c.0 != generation {
+                *c = (generation, std::collections::HashMap::new());
+            }
+            if let Some(id) = c.1.get(&(generic, weight, italic)) {
+                return *id;
             }
         }
-        self.select(generic, weight, italic)
+        let keyword = match generic {
+            Family::Sans => "sans-serif",
+            Family::Serif => "serif",
+            Family::Mono => "monospace",
+        };
+        let host = self.host_scope();
+        let id = generic_candidates(keyword)
+            .and_then(|cands| cands.iter().find_map(|c| host.select_exact_family(c, weight, italic)))
+            .unwrap_or_else(|| self.select_bundled(generic, weight, italic));
+        self.host_generic.borrow_mut().1.insert((generic, weight, italic), id);
+        id
     }
 
     /// The face one entry of a `font-family` list selects, if any.
@@ -348,7 +364,7 @@ impl FontContext {
                 "monospace" | "ui-monospace" => Family::Mono,
                 _ => generic,
             };
-            return Some(self.select(g, weight, italic));
+            return Some(self.select_bundled(g, weight, italic));
         }
         self.select_exact_family_stretch(&name, weight, italic, stretch)
     }
@@ -370,7 +386,7 @@ impl FontContext {
         let family = family.to_ascii_lowercase();
         let family = if family == "ui-rounded" { "sans-serif".to_string() } else { family };
         if generic_candidates(&family).is_none() {
-            return self.select(Family::Sans, weight, italic);
+            return self.select_bundled(Family::Sans, weight, italic);
         }
         self.host_scope().select_family(&[family], Family::Sans, weight, italic)
     }

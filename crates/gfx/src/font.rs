@@ -165,7 +165,7 @@ pub struct FontContext {
     /// Lower-cased family name → face indices.
     pub(crate) by_family: Rc<RefCell<HashMap<String, Vec<usize>>>>,
     base_families: Rc<RefCell<HashMap<String, Vec<usize>>>>,
-    base_generation: Rc<Cell<u64>>,
+    pub(crate) base_generation: Rc<Cell<u64>>,
     pub(crate) byte_faces: Rc<RefCell<HashMap<u64, Vec<usize>>>>,
     pub(crate) limits: FontLimits,
     pub(crate) web_bindings: Rc<Cell<usize>>,
@@ -177,6 +177,10 @@ pub struct FontContext {
     cache: Rc<RefCell<HashMap<(usize, u16, u32, u8), Rc<GlyphBitmap>>>>,
     /// (primary face, char) → face that has the char (None = nowhere)
     fallback_cache: RefCell<HashMap<(usize, char), Option<usize>>>,
+    /// Android: (base generation, (generic, weight, italic) → the host's
+    /// face for the generic keyword).
+    #[allow(clippy::type_complexity)]
+    pub(crate) host_generic: RefCell<(u64, HashMap<(Family, u16, bool), FontId>)>,
     /// Font → (font selection generation, its first available face, that
     /// face's vertical metrics at 1px), for line layout.
     line_cache: RefCell<crate::fxhash::FxHashMap<usize, ((u64, u64), usize, LineMetrics)>>,
@@ -327,6 +331,7 @@ impl FontContext {
             local_generation: Cell::new(0),
             cache: Rc::new(RefCell::new(HashMap::new())),
             fallback_cache: RefCell::new(HashMap::new()),
+            host_generic: RefCell::new((0, HashMap::new())),
             line_cache: RefCell::new(Default::default()),
             line_last: Cell::new(None),
             cover_last: Cell::new(None),
@@ -382,6 +387,7 @@ impl FontContext {
             local_generation: Cell::new(0),
             cache: self.cache.clone(),
             fallback_cache: RefCell::new(HashMap::new()),
+            host_generic: RefCell::new((0, HashMap::new())),
             line_cache: RefCell::new(Default::default()),
             line_last: Cell::new(None),
             cover_last: Cell::new(None),
@@ -486,7 +492,18 @@ impl FontContext {
 
     /// Choose a bundled face for a generic family, CSS weight (100-900)
     /// and style.
+    ///
+    /// On Android the system's generic family (Roboto, Noto Serif, Droid
+    /// Sans Mono) comes first; elsewhere this is [`FontContext::select_bundled`].
     pub fn select(&self, family: Family, weight: u16, italic: bool) -> FontId {
+        if cfg!(target_os = "android") {
+            return self.select_host_generic(family, weight, italic);
+        }
+        self.select_bundled(family, weight, italic)
+    }
+
+    /// The bundled face for a generic family, CSS weight and style.
+    pub fn select_bundled(&self, family: Family, weight: u16, italic: bool) -> FontId {
         let bold = weight >= 600;
         let idx = match family {
             Family::Sans => match (bold, italic) {
