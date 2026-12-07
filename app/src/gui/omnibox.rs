@@ -181,6 +181,11 @@ pub fn inline_completion(typed: &str, candidates: &[Suggestion]) -> Option<Strin
     if typed.is_empty() || typed.contains(char::is_whitespace) {
         return None;
     }
+    // A complete host or URL needs no completion (it would turn
+    // `example.com/page2` into an older `example.com/page2-old/`).
+    if looks_like_url(strip_url(typed)) {
+        return None;
+    }
     let tl = typed.to_lowercase();
     for c in candidates.iter().filter(|c| matches!(c.kind, SuggestionKind::Bookmark | SuggestionKind::History)) {
         let full = c.url.as_str();
@@ -200,6 +205,15 @@ pub fn inline_completion(typed: &str, candidates: &[Suggestion]) -> Option<Strin
         }
     }
     None
+}
+
+/// The text Enter submits: the typed prefix unless the inline completion
+/// (`inline_start` = length of the typed prefix) is still selected exactly.
+pub fn enter_text(text: &str, selection: Option<(usize, usize)>, inline_start: Option<usize>) -> String {
+    match inline_start {
+        Some(start) if selection != Some((start, text.len())) && text.is_char_boundary(start.min(text.len())) => text[..start.min(text.len())].to_string(),
+        _ => text.to_string(),
+    }
 }
 
 /// Connection security shown at the left of the address bar.
@@ -291,12 +305,31 @@ mod tests {
         let s = suggest("gith", &h, &b, SearchEngine::DuckDuckGo, 6);
         assert_eq!(inline_completion("gith", &s).as_deref(), Some("ub.com/"));
         let s = suggest("github.com/r", &h, &b, SearchEngine::DuckDuckGo, 6);
-        assert_eq!(inline_completion("github.com/r", &s).as_deref(), Some("ust-lang/"));
+        assert_eq!(inline_completion("github.com/r", &s), None);
+        let s = suggest("www.gith", &h, &b, SearchEngine::DuckDuckGo, 6);
+        assert_eq!(inline_completion("www.gith", &s).as_deref(), Some("ub.com/"));
+        // A fully typed host or URL is not extended with a longer entry.
+        let s = vec![Suggestion { kind: SuggestionKind::History, title: String::new(), url: "https://example.com/page2-old/".into() }];
+        assert_eq!(inline_completion("example.com/page2", &s), None);
+        assert_eq!(inline_completion("example.com", &s), None);
+        assert_eq!(inline_completion("example.co", &s), None);
         let s = suggest("https://gith", &h, &b, SearchEngine::DuckDuckGo, 6);
         assert_eq!(inline_completion("https://gith", &s).as_deref(), Some("ub.com/"));
         let s = suggest("gitl", &h, &b, SearchEngine::DuckDuckGo, 6);
         assert_eq!(inline_completion("gitl", &s).as_deref(), Some("ab.com/"));
         assert_eq!(inline_completion("git hub", &s), None);
+    }
+
+    #[test]
+    fn enter_decision() {
+        // Completion shown and still selected: accepted.
+        assert_eq!(enter_text("gith", None, None), "gith");
+        assert_eq!(enter_text("github.com/", Some((4, 11)), Some(4)), "github.com/");
+        // Selection moved or collapsed: only the typed prefix.
+        assert_eq!(enter_text("github.com/", None, Some(4)), "gith");
+        assert_eq!(enter_text("github.com/", Some((5, 11)), Some(4)), "gith");
+        // Plain select-all without a completion keeps everything.
+        assert_eq!(enter_text("https://a.com/x", Some((0, 15)), None), "https://a.com/x");
     }
 
     #[test]

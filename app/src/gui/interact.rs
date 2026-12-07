@@ -1071,6 +1071,7 @@ impl App {
                         // Focus the address bar for a search.
                         self.focus_url_field();
                         self.url_field.set_text("? ");
+                        self.url_inline = None;
                         self.url_edited = true;
                         return;
                     }
@@ -1226,12 +1227,14 @@ impl App {
         let q = self.url_field.text.clone();
         self.suggestions = omnibox::suggest(&q, &self.history, &self.bookmarks, self.settings.search_engine, 8);
         self.suggestion_sel = None;
+        self.url_inline = None;
         if typed && self.url_field.caret == self.url_field.text.len() && self.url_field.selection().is_none() {
             if let Some(rest) = omnibox::inline_completion(&q, &self.suggestions) {
                 let start = self.url_field.text.len();
                 self.url_field.text.push_str(&rest);
                 self.url_field.anchor = Some(start);
                 self.url_field.caret = self.url_field.text.len();
+                self.url_inline = Some(start);
                 // Enter goes where the completed text points.
                 if let Some(first) = self.suggestions.first_mut() {
                     if first.kind != omnibox::SuggestionKind::Bookmark && first.kind != omnibox::SuggestionKind::History {
@@ -1252,10 +1255,18 @@ impl App {
                 if ctrl && !self.url_field.text.contains(['.', ':', '/', ' ']) && !self.url_field.text.is_empty() {
                     let t = format!("www.{}.com", self.url_field.text.trim());
                     self.url_field.set_text(&t);
+                    self.url_inline = None;
                     self.suggestion_sel = None;
-                } else if self.suggestion_sel.is_none() && self.url_field.selection().is_some() && self.url_field.selection().map(|(_, e)| e) == Some(self.url_field.text.len()) {
-                    // Accept the inline completion.
-                    self.url_field.clear_selection();
+                } else if self.suggestion_sel.is_none() {
+                    // Accept the inline completion only while it is still
+                    // selected exactly; otherwise submit what was typed.
+                    let t = omnibox::enter_text(&self.url_field.text, self.url_field.selection(), self.url_inline);
+                    if t.len() != self.url_field.text.len() {
+                        self.url_field.set_text(&t);
+                    } else if self.url_inline.is_some() {
+                        self.url_field.clear_selection();
+                    }
+                    self.url_inline = None;
                 }
                 return self.submit_url_field();
             }

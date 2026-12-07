@@ -22,6 +22,17 @@ impl TextBuffer {
         self.anchor = None;
     }
 
+    /// Replace the text of a focused, select-all field: an identical text
+    /// leaves the buffer (and its selection) untouched, a different one is
+    /// set and selected entirely.
+    pub fn replace_keep_select_all(&mut self, text: &str) {
+        if self.text == text {
+            return;
+        }
+        self.set_text(text);
+        self.select_all();
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = if self.text.is_empty() { None } else { Some(0) };
         self.caret = self.text.len();
@@ -225,6 +236,19 @@ pub fn index_for_x(text: &str, x: f32, measure: impl Fn(&str) -> f32) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replace_keeps_select_all() {
+        let mut b = TextBuffer::new("example.com");
+        b.select_all();
+        b.replace_keep_select_all("example.com");
+        assert_eq!(b.selection(), Some((0, 11)));
+        b.replace_keep_select_all("other.org");
+        assert_eq!(b.text, "other.org");
+        assert_eq!(b.selection(), Some((0, 9)));
+        b.replace_keep_select_all("");
+        assert_eq!(b.selection(), None);
+    }
+
     use super::*;
 
     #[test]

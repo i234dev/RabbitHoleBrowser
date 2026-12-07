@@ -197,6 +197,9 @@ pub struct App {
     pub(crate) url_field: TextBuffer,
     /// The URL field shows user-typed text (not the page URL).
     pub(crate) url_edited: bool,
+    /// Byte length of the typed prefix while an inline completion is
+    /// appended (and selected) after it.
+    pub(crate) url_inline: Option<usize>,
     pub(crate) suggestions: Vec<Suggestion>,
     pub(crate) suggestion_sel: Option<usize>,
     pub(crate) menu: Option<Menu>,
@@ -316,6 +319,7 @@ impl App {
             ui_focus: UiFocus::Page,
             url_field: TextBuffer::default(),
             url_edited: false,
+            url_inline: None,
             suggestions: Vec::new(),
             suggestion_sel: None,
             menu: None,
@@ -894,7 +898,13 @@ impl App {
         }
         let text = self.tab().map(|t| t.display_url()).unwrap_or_default();
         let text = if text == "about:home" { String::new() } else { text };
-        self.url_field.set_text(&text);
+        self.url_inline = None;
+        if self.ui_focus == UiFocus::Url {
+            // Keep the select-all of a just-focused bar across load events.
+            self.url_field.replace_keep_select_all(&text);
+        } else {
+            self.url_field.set_text(&text);
+        }
         self.url_edited = false;
     }
 
@@ -902,6 +912,7 @@ impl App {
         self.ui_focus = UiFocus::Url;
         self.url_field.select_all();
         self.url_edited = false;
+        self.url_inline = None;
         self.suggestions.clear();
         self.suggestion_sel = None;
         self.request_redraw();
