@@ -659,7 +659,6 @@ impl Worker {
                 loader::spawn_download(self.engine.loader.clone(), req, self.download_prefs(), move |d| sink(tab_id, epoch, FromContent::Download(d)));
             }
             ToContent::Shutdown => self.quit = true,
-            #[cfg(test)]
             ToContent::Crash => panic!("deliberate content thread crash"),
         }
     }

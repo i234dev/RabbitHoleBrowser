@@ -189,8 +189,8 @@ pub enum ToContent {
     /// Save the URL to disk (save link / image as).
     SaveUrl(Url),
     Shutdown,
-    /// Panic on the content thread (tests of the crash recovery).
-    #[cfg(test)]
+    /// Panic on the content thread (tests of the crash recovery, and the
+    /// typed `about:crashes?tabpanic` trigger).
     Crash,
 }
 
