@@ -361,7 +361,7 @@ unsafe fn refill_locked(pool: &mut Pool, c: &mut Cache, k: usize, size: usize) -
             if let Some((slot, start)) = take_decommitted(pool) {
                 pool.carve_slot = slot;
                 pool.carve = start;
-                pool.carve_end = start + PAGE;
+                pool.carve_end = start + page_size();
             } else {
             // Registration is insert-only, serialized here by the pool lock.
             // Check capacity before committing memory that cannot be released.
@@ -433,14 +433,39 @@ fn check_large(size: usize) {
     }
 }
 
-/// Decommit granularity: a multiple of every page size we run on.
-const PAGE: usize = 16 * 1024;
-const PAGES_PER_CHUNK: usize = CHUNK / PAGE;
+/// Decommit granularity: the kernel's page size (at least 4 KiB, so at
+/// most 64 pages per chunk).
+fn page_size() -> usize {
+    static CACHED: AtomicUsize = AtomicUsize::new(0);
+    let c = CACHED.load(Ordering::Relaxed);
+    if c != 0 {
+        return c;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let size = {
+        extern "C" {
+            fn sysconf(name: i32) -> isize;
+        }
+        #[cfg(target_os = "android")]
+        const SC_PAGESIZE: i32 = 39;
+        #[cfg(not(target_os = "android"))]
+        const SC_PAGESIZE: i32 = 30;
+        // SAFETY: plain libc query.
+        unsafe { sysconf(SC_PAGESIZE) }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let size = 16384isize;
+    let size = if size >= 4096 && (size as usize).is_power_of_two() && size as usize <= CHUNK / 4 { size as usize } else { 16384 };
+    CACHED.store(size, Ordering::Relaxed);
+    size
+}
+
+const MAX_PAGES: usize = CHUNK / 4096;
 
 /// Per chunk slot: bit `i` set when page `i` was decommitted (its memory
 /// returned to the OS, its blocks removed from the free lists) and waits to
 /// be carved again. Only touched under the pool lock.
-static DECOMMITTED: [std::sync::atomic::AtomicU32; 1 << TABLE_BITS] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << TABLE_BITS];
+static DECOMMITTED: [std::sync::atomic::AtomicU64; 1 << TABLE_BITS] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 << TABLE_BITS];
 /// Scratch for [`reclaim`]: candidate number + 1 per chunk slot.
 static CAND: [AtomicUsize; 1 << TABLE_BITS] = [const { AtomicUsize::new(0) }; 1 << TABLE_BITS];
 /// Some page may be decommitted (a search can end the wait).
@@ -470,9 +495,9 @@ fn take_decommitted(pool: &mut Pool) -> Option<(usize, usize)> {
             continue;
         }
         let bit = mask.trailing_zeros() as usize;
-        DECOMMITTED[slot].store(mask & !(1 << bit), Ordering::Relaxed);
+        DECOMMITTED[slot].store(mask & !(1u64 << bit), Ordering::Relaxed);
         pool.dec_cursor = slot;
-        return Some((slot, base + bit * PAGE));
+        return Some((slot, base + bit * page_size()));
     }
     DEC_PENDING.store(false, Ordering::Relaxed);
     None
@@ -494,12 +519,12 @@ pub struct ReclaimStats {
     /// Carved bytes that are neither in those lists nor released: blocks in
     /// use, or free blocks cached by other threads.
     pub unseen: usize,
-    /// Pages (16 KiB) returned to the OS by this call.
+    /// Pages returned to the OS by this call.
     pub decommitted_pages: usize,
 }
 
 /// Give memory the allocator holds back to the system: whole chunks that
-/// hold nothing but free blocks, and 16 KiB pages inside other chunks that
+/// hold nothing but free blocks, and pages inside other chunks that
 /// are covered by free blocks only.
 ///
 /// Looks at the calling thread's free lists and the shared pool (blocks
@@ -574,7 +599,7 @@ unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
         }
         if whole(slot) {
             any_whole = true;
-        } else if Some(slot) != current && free >= PAGE {
+        } else if Some(slot) != current && free >= page_size() {
             ncand += 1;
             CAND[slot].store(ncand, Ordering::Relaxed);
         }
@@ -650,12 +675,14 @@ unsafe fn decommit_pages(
         fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
     }
     const MADV_DONTNEED: i32 = 4;
+    let page = page_size();
+    let npages = CHUNK / page;
     let n = 1usize << TABLE_BITS;
     // Coverage bytes per candidate page, from the system allocator.
-    let cover_layout = Layout::from_size_align_unchecked(ncand * PAGES_PER_CHUNK * 4, 8);
+    let cover_layout = Layout::from_size_align_unchecked(ncand * MAX_PAGES * 4, 8);
     let cover = System.alloc_zeroed(cover_layout) as *mut u32;
-    let masks_layout = Layout::from_size_align_unchecked(ncand * 4, 8);
-    let masks = System.alloc_zeroed(masks_layout) as *mut u32;
+    let masks_layout = Layout::from_size_align_unchecked(ncand * 8, 8);
+    let masks = System.alloc_zeroed(masks_layout) as *mut u64;
     if cover.is_null() || masks.is_null() {
         if !cover.is_null() { System.dealloc(cover as *mut u8, cover_layout); }
         if !masks.is_null() { System.dealloc(masks as *mut u8, masks_layout); }
@@ -670,10 +697,10 @@ unsafe fn decommit_pages(
                 let cand = CAND[slot].load(Ordering::Relaxed);
                 if cand != 0 {
                     let (off, end) = (p as usize - base, p as usize - base + size);
-                    let mut pi = off / PAGE;
-                    while pi * PAGE < end && pi < PAGES_PER_CHUNK {
-                        let ov = end.min((pi + 1) * PAGE) - off.max(pi * PAGE);
-                        *cover.add((cand - 1) * PAGES_PER_CHUNK + pi) += ov as u32;
+                    let mut pi = off / page;
+                    while pi * page < end && pi < npages {
+                        let ov = end.min((pi + 1) * page) - off.max(pi * page);
+                        *cover.add((cand - 1) * MAX_PAGES + pi) += ov as u32;
                         pi += 1;
                     }
                 }
@@ -691,9 +718,9 @@ unsafe fn decommit_pages(
         if cand == 0 {
             continue;
         }
-        for pi in 0..PAGES_PER_CHUNK {
-            if *cover.add((cand - 1) * PAGES_PER_CHUNK + pi) as usize == PAGE {
-                *masks.add(cand - 1) |= 1 << pi;
+        for pi in 0..npages {
+            if *cover.add((cand - 1) * MAX_PAGES + pi) as usize == page {
+                *masks.add(cand - 1) |= 1u64 << pi;
                 any = true;
             }
         }
@@ -709,7 +736,7 @@ unsafe fn decommit_pages(
             }
             let m = *masks.add(cand - 1);
             let (off, end) = (p - base, p - base + size);
-            (off / PAGE..=((end - 1) / PAGE).min(PAGES_PER_CHUNK - 1)).any(|pi| m & (1 << pi) != 0)
+            (off / page..=((end - 1) / page).min(npages - 1)).any(|pi| m & (1u64 << pi) != 0)
         };
         let mut removed = |p: usize, size: usize| {
             if let Some(slot) = find_slot(p & !(CHUNK - 1)) {
@@ -727,15 +754,15 @@ unsafe fn decommit_pages(
             }
             let m = *masks.add(cand - 1);
             let base = CHUNKS[slot].load(Ordering::Relaxed);
-            for pi in 0..PAGES_PER_CHUNK {
-                if m & (1 << pi) == 0 {
+            for pi in 0..npages {
+                if m & (1u64 << pi) == 0 {
                     continue;
                 }
-                if madvise((base + pi * PAGE) as *mut std::ffi::c_void, PAGE, MADV_DONTNEED) == 0 {
-                    DECOMMITTED[slot].fetch_or(1 << pi, Ordering::Relaxed);
+                if madvise((base + pi * page) as *mut std::ffi::c_void, page, MADV_DONTNEED) == 0 {
+                    DECOMMITTED[slot].fetch_or(1u64 << pi, Ordering::Relaxed);
                     DEC_PENDING.store(true, Ordering::Relaxed);
                     st.decommitted_pages += 1;
-                    DECOMMITTED_BYTES.fetch_add(PAGE, Ordering::Relaxed);
+                    DECOMMITTED_BYTES.fetch_add(page, Ordering::Relaxed);
                 }
             }
         }
@@ -921,7 +948,7 @@ mod tests {
         assert!(kept_ok);
         // The 60 000 blocks span about 6.7 MB; most pages hold no survivor.
         assert!(pages >= 100, "decommitted {pages} pages");
-        assert!(decommitted_bytes() - before >= pages * PAGE);
+        assert!(decommitted_bytes() - before >= pages * page_size());
     }
 
     #[test]
