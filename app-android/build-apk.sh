@@ -5,7 +5,9 @@
 #
 # Needs: the aarch64-linux-android Rust target, an Android NDK (r27+),
 # Android build-tools (aapt2, zipalign, apksigner), a platform android.jar
-# and a Java runtime for apksigner. Configure with:
+# and a Java runtime for apksigner. The activity class
+# (app-android/java) is compiled with javac and dexed with d8, so
+# JAVA_HOME must be a full JDK (javac), not just a JRE. Configure with:
 #
 #   ANDROID_NDK_HOME  NDK root
 #   ANDROID_JAR       platforms/android-NN/android.jar
@@ -39,6 +41,9 @@ PROFILE=${CARGO_PROFILE:-release}
 : "${BUILD_TOOLS:?set BUILD_TOOLS}"
 : "${KEYSTORE:?set KEYSTORE (outside the repository)}"
 KS_PASS=${KS_PASS:-android}
+JAVAC=javac
+[ -n "${JAVA_HOME:-}" ] && JAVAC="$JAVA_HOME/bin/javac"
+command -v "$JAVAC" >/dev/null || { echo "javac not found: set JAVA_HOME to a JDK" >&2; exit 1; }
 
 case "$(uname -s)" in
     Darwin) HOST=darwin-x86_64 ;;
@@ -84,12 +89,20 @@ trap 'rm -rf "$WORK"' EXIT
     --min-sdk-version $API --target-sdk-version $TARGET_SDK \
     --version-code $VERSION_CODE --version-name "$VERSION" \
     "$WORK/res.zip"
+# The activity class: javac, then d8 into classes.dex.
+mkdir -p "$WORK/classes" "$WORK/dex"
+"$JAVAC" --release 8 -Xlint:-options -classpath "$ANDROID_JAR" -d "$WORK/classes" \
+    $(find "$HERE/java" -name '*.java')
+"$BUILD_TOOLS/d8" --min-api $API --lib "$ANDROID_JAR" --output "$WORK/dex" \
+    $(find "$WORK/classes" -name '*.class')
+cp "$WORK/dex/classes.dex" "$WORK/apk-classes.dex"
 mkdir -p "$WORK/apk/lib/arm64-v8a"
 cp "$SO" "$WORK/apk/lib/arm64-v8a/librabbithole.so"
 SYMBOLS="${OUT%.apk}-symbols.so"
 cp "$SO" "$SYMBOLS"
 "$TC/llvm-strip" "$WORK/apk/lib/arm64-v8a/librabbithole.so"
-(cd "$WORK/apk" && zip -q -r "$WORK/base.apk" lib)
+cp "$WORK/apk-classes.dex" "$WORK/apk/classes.dex"
+(cd "$WORK/apk" && zip -q -r "$WORK/base.apk" lib classes.dex)
 # 16 KiB alignment for uncompressed shared libraries (Android 15+ devices).
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/base.apk" "$WORK/aligned.apk"
 

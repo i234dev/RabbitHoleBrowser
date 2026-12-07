@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- RabbitHole for Android: a NativeActivity with no Java code; the
-     browser is librabbithole.so (app-android). versionCode and
+<!-- RabbitHole for Android: a NativeActivity subclass (MainActivity, a
+     few lines of Java that forward VIEW links and trim-memory callbacks);
+     the browser is librabbithole.so (app-android). versionCode and
      versionName are set by build-apk.sh from the Cargo version.
      allowNativeHeapPointerTagging="false": the JavaScript engine boxes
      heap pointers in 48 bits, and Android 11+ tags the top byte of heap
@@ -14,14 +15,14 @@
     <application
         android:label="RabbitHole"
         android:icon="@drawable/ic_launcher"
-        android:hasCode="false"
+        android:hasCode="true"
         android:extractNativeLibs="true"
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:allowNativeHeapPointerTagging="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".MainActivity"
             android:label="RabbitHole"
             android:exported="true"
             android:launchMode="singleTask"
@@ -31,6 +32,13 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
             </intent-filter>
         </activity>
     </application>
