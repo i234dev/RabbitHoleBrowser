@@ -306,8 +306,8 @@ mod tests {
         assert_eq!(inline_completion("gith", &s).as_deref(), Some("ub.com/"));
         let s = suggest("github.com/r", &h, &b, SearchEngine::DuckDuckGo, 6);
         assert_eq!(inline_completion("github.com/r", &s), None);
-        let s = suggest("www.gith", &h, &b, SearchEngine::DuckDuckGo, 6);
-        assert_eq!(inline_completion("www.gith", &s).as_deref(), Some("ub.com/"));
+        let s = suggest("www.gitl", &h, &b, SearchEngine::DuckDuckGo, 6);
+        assert_eq!(inline_completion("www.gitl", &s).as_deref(), Some("ab.com/"));
         // A fully typed host or URL is not extended with a longer entry.
         let s = vec![Suggestion { kind: SuggestionKind::History, title: String::new(), url: "https://example.com/page2-old/".into() }];
         assert_eq!(inline_completion("example.com/page2", &s), None);
