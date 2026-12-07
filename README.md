@@ -469,8 +469,9 @@ reports agent-task results supplied by the project owner for v0.1.15 on
   triangle rasterizer, vertex/index buffers, uniforms, depth testing, RGB/alpha
   blending, nearest/bilinear RGBA8 2D textures, canvas presentation and `readPixels`.
   WebGL2 adds a bounded GLSL ES 3.00 subset, vertex array objects and checked
-  32-bit indices with fixed primitive restart. Shader math includes 32 typed
-  float/vector built-ins; general shader control flow remains unfinished. See
+  32-bit indices with fixed primitive restart. Shader math includes typed
+  float/vector/matrix built-ins; GLSL loops, `switch`, `discard`, arrays, integers and
+  screen-space derivatives are supported. See
   [supported operations and limits](docs/webgl.md); these are rendering subsets,
   not full WebGL conformance.
 - Service Worker lifecycle: classic scripts run in an isolated worker realm,
@@ -506,12 +507,9 @@ reports agent-task results supplied by the project owner for v0.1.15 on
 
 - WebGL1/WebGL2 remain experimental. RGBA8 render-to-texture, WebGL2
   divisor-based instancing and single-sample RGBA8 and D16 blits work. MRT,
-  stencil, multisampling, mipmaps, and general shader control flow remain
-  unsupported. Typed float/vector user
-  helpers support input parameters, locals and a final return within bounded
-  nonrecursive call graphs.
-  Texture minification/magnification filters must both be `NEAREST` or both
-  `LINEAR`; mixed filters are unsupported. WebGPU is unavailable. Full WebGL2
+  stencil, mipmaps and cube maps are implemented; multisampled rendering and
+  compressed textures remain unsupported.
+  Mixed texture minification/magnification filters are supported. WebGPU is unavailable. Full WebGL2
   conformance and Three.js compatibility have not been established.
 - Service Worker navigation covers initially controlled top-level GET HTTP(S)
   loads in the same Engine, alongside controlled documents' `window.fetch()`.

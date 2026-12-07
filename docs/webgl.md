@@ -8,7 +8,12 @@ present through canvas and support `readPixels`. No GPU driver, external
 shader compiler or embedded browser engine is involved.
 
 This is an initial rendering subset, not a conformant WebGL implementation.
-Extensions are unavailable and Three.js compatibility has not been established.
+`getExtension` exposes `WEBGL_debug_renderer_info`, `EXT_texture_filter_anisotropic`
+and `OES_texture_float_linear` in both versions, `EXT_color_buffer_float` in
+WebGL2, and in WebGL1 `OES_standard_derivatives`, `EXT_shader_texture_lod`,
+`EXT_frag_depth`, `OES_element_index_uint`, `OES_vertex_array_object`,
+`ANGLE_instanced_arrays`, `EXT_blend_minmax`, `OES_texture_float` and
+`OES_texture_half_float(_linear)`. Three.js compatibility has not been established.
 Canvas 2D, WebGL1 and WebGL2 contexts remain mutually exclusive on a canvas.
 WebGL2 has a distinct JavaScript interface and context state; selecting a shader
 language version alone does not turn a WebGL1 context into WebGL2.
@@ -35,10 +40,9 @@ language version alone does not turn a WebGL1 context into WebGL2.
 
 ## Shader language subset
 
-WebGL1 accepts a GLSL ES 1.00 subset: whole-variable assignments,
-local declarations and typed compound assignments, float/vector/matrix expressions, scalar bool
-expressions, bounded `if`/`else` with lexical blocks, early returns and fragment
-`texture2D`. Fragment shaders need an explicit float precision declaration.
+WebGL1 accepts GLSL ES 1.00 and WebGL2 also GLSL ES 3.00: declarations and
+compound assignments, float/vector/matrix expressions, `if`/`else`, loops,
+lexical blocks, early returns and fragment `texture2D`. Fragment shaders need an explicit float precision declaration.
 Unsupported constructs fail compilation with a diagnostic. Unsupported API
 operations report errors rather than pretend to render.
 
@@ -52,28 +56,21 @@ overloads, with checked argument counts, types and expression budgets:
   `clamp`, `mix`, `step`, `smoothstep`.
 - Geometry: `length`, `distance`, `dot`, `normalize`, `cross`.
 
-User helpers support scalar `bool`, `float`, `vec2/3/4` and `bvec2/3/4` results and up to eight named
-parameters of those types, copied by value with ordinary, `in` or read-only
-`const in` syntax. Helpers
-may execute local declarations and typed compound assignments, local/parameter assignments, blocks,
-selection and typed early returns. Every helper path must return; every main
-exit path must write its stage output. Definitions precede callers and `main`; nested calls to earlier
-helpers work in both language versions. Uniforms, attributes and fragment inputs
-are read from the global environment even when a caller shadows their names.
-Helpers cannot write globals or read mutable outputs.
-
-The evaluator shares helper bodies and charges every call site, argument and
-transitive body against its expression budget. There are at most 16 helpers and
-16 nested calls. Recursion, forward calls, prototypes, overloading, `out`/`inout` parameters and
-statements after an unconditional return are rejected. `const in` parameters
-are read-only; local `const` declarations require constant-expression initializers. See [the backend limits](../crates/webgl/README.md#glsl-subset).
+User functions may take and return any supported type, including arrays and
+structures, with `in`, `out` and `inout` parameters, prototypes and overloading.
+Every function path must return and every main exit path must write its stage
+output. Recursion is rejected (GLSL forbids it). Uniforms, attributes and
+fragment inputs are read from the global environment even when a caller shadows
+their names. Local `const` declarations require constant-expression
+initializers. See [the backend limits](../crates/webgl/README.md#glsl-subset).
 Scalar bool operations include `!`, short-circuiting `&&`/`||`, `^^`, scalar float
 comparisons and equality/inequality on matching bool, float, vector or matrix
 types. Both sides and all branches are checked and reflected at compile time.
-Boolean interfaces other than scalar uniforms, loops, switch,
-arrays, integer arithmetic, unsupported built-in overloads
-and derivatives fail compilation. The subset allows 16 nested statement levels
-and 128 statements per body; skipped branches still add to the compile budget.
+Boolean interfaces other than scalar uniforms and unsupported built-in
+overloads fail compilation. The GLSL front end also accepts `for`, `while` and
+`do` loops, `switch` (GLSL ES 3.00), `discard`, arrays, structures, integer and
+unsigned types, and `dFdx`, `dFdy` and `fwidth` (GLSL ES 3.00, or
+`OES_standard_derivatives` in WebGL1) in fragment shaders.
 
 Scalar `uniform bool` works in vertex and fragment shaders and starts false after
 linking. `uniform1i`/`uniform1iv` and `uniform1f`/`uniform1fv` set false for zero
@@ -98,10 +95,10 @@ reject transposition and preserve uniforms after errors. Reflection reports
 validation after WebIDL argument conversion. See
 [WebGL uniforms](https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.10).
 Matrix operations consume the existing expression and draw-work budgets.
-Matrix helper parameters/results, matrix interfaces other than uniforms,
-matrix-to-scalar/vector constructors, indexing, matrix built-ins, nonsquare
-matrices and GLSL 3.00 `matNxN` aliases,
-arrays and WebGL2 offset overloads remain unsupported and report errors.
+WebGL2 additionally has nonsquare `matNxM` types and `uniformMatrix2x3fv` and
+related setters, and the matrix built-ins `matrixCompMult`, `outerProduct`,
+`transpose`, `determinant` and `inverse`. WebGL2 offset overloads remain
+unsupported and report errors.
 
 ## WebGL2 context milestone
 
@@ -119,8 +116,10 @@ fixed primitive restart applies to byte, short and uint indices in WebGL2 and
 does not change WebGL1 index semantics. Non-power-of-two textures can repeat in
 WebGL2 within the supported filtering subset.
 
-Integer attributes and general integer uniforms, 3D textures, UBOs, queries,
-sampler objects, synchronization and transform feedback remain unsupported. Extra offset upload/readback
+Integer attributes (`vertexAttribIPointer`), integer and unsigned uniforms and
+3D/array textures are implemented, and the interface also exposes uniform buffer
+bindings, queries, sampler objects, sync objects and transform feedback. Compressed
+textures remain unsupported. Extra offset upload/readback
 overloads are also unsupported. Exposed unsupported operations report errors.
 
 ## Instancing through attributes
@@ -137,8 +136,7 @@ All instance ranges, total work and prepared geometry budgets are validated
 before any framebuffer pixel or depth changes. Current limits are 1024 instances,
 262,144 evaluated vertex references, 32 Mi weighted work units and 64 MiB of
 prepared triangle data per draw. WebGL1 does not expose instancing or its
-extension. `gl_InstanceID` still fails shader compilation: integer shader types
-have not been implemented, and the ID is not simulated as a float.
+extension. `gl_InstanceID` is an integer built-in available in GLSL ES 3.00 vertex shaders.
 
 ## Framebuffers and render-to-texture
 
@@ -172,26 +170,24 @@ matching 16-bit depth attachments. Read and draw buffer selections and scissor
 limit the copies. Validation precedes pixel writes, including copies that
 request both color and depth.
 
-This subset requires one color texture attachment and optional matching depth.
-Depth-only FBOs, color renderbuffers, stencil, multiple color attachments/MRT,
-and multisampling remain unsupported. Unsupported commands report errors;
+Framebuffers have up to four color attachment points (textures at any level,
+cube face or layer, or renderbuffers) and depth, stencil and depth-stencil
+attachments; `drawBuffers` writes each fragment output to its draw buffer.
+Multisampled renderbuffers are accepted with up to four samples. Unsupported commands report errors;
 this milestone does not establish complete WebGL2 conformance.
 
 ## Texture filtering
 
-Set both `MIN_FILTER` and `MAG_FILTER` to `NEAREST`, or both to `LINEAR`.
-`LINEAR` interpolates four texels using texel-center coordinates and the selected
-wrap mode. Texture-coordinate derivatives and LOD selection are unfinished;
-mixed minification/magnification filters and mipmaps are unsupported and fail
-before drawing. Defaults retain the standard mipmapped/linear state, so a new
-defined texture needs supported filters explicitly. In WebGL1, non-power-of-two
+`NEAREST` and `LINEAR` filtering are supported. `LINEAR` interpolates four texels using texel-center coordinates and the selected
+wrap mode. Implicit LOD selection uses screen-space derivatives of the texture
+coordinate. Mipmaps, mixed minification/magnification filters, cube maps and
+3D/array textures are sampled. A texture with a mipmapped minification filter but
+incomplete levels is incomplete and samples black. In WebGL1, non-power-of-two
 textures also need clamp-to-edge wrapping for completeness.
 
 ## Current limits
 
-Stencil, culling, points/lines, multiple color attachments/MRT,
-multisampling, cube maps, mipmaps and compressed textures remain unsupported. GLSL loops,
-switch, arrays, integer variables, derivatives and discard are unavailable. Context creation does not imply that arbitrary
+Multisampled rendering and compressed textures remain unsupported. Context creation does not imply that arbitrary
 WebGL applications can run.
 
 Drawing-buffer dimensions are at most 4096 per axis and 4,194,304 pixels in
@@ -236,7 +232,7 @@ Core ESSL precision declarations accept the valid sampler names for their source
 version even when that sampler target cannot be used by this backend. Interface
 precision is fixed at declaration and shared uniforms must match across stages.
 `gl_FrontFacing` reads the projected winding before rasterizer normalization;
-`frontFace(CW/CCW)` and its state query are implemented. Culling remains deferred.
+`frontFace(CW/CCW)` and its state query are implemented, and `cullFace` culls by facing.
 `validateProgram` and `VALIDATE_STATUS` retain a real per-program validation
 result, initially false, and an information log; they do not unconditionally
 accept a shader or bind a program. See the [bounded backend contract](../crates/webgl/README.md#program-validation-status).
