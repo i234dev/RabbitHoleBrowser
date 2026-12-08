@@ -298,6 +298,8 @@ pub struct Menu {
     pub hover: Option<usize>,
     pub item_h: f32,
     pub sep_h: f32,
+    /// Space above the first row.
+    pad_top: f32,
     /// Scroll offset in items (long select lists).
     pub first_visible: usize,
     pub max_visible: usize,
@@ -306,13 +308,20 @@ pub struct Menu {
 impl Menu {
     /// Lay out a menu anchored at (x, y) in physical px, kept inside the window.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(x: f32, y: f32, items: Vec<MenuItem>, s: f32, fonts: &FontContext, font: FontId, win_w: f32, win_h: f32) -> Menu {
-        let item_h = 28.0 * s;
+    pub fn new(x: f32, y: f32, items: Vec<MenuItem>, s: f32, fonts: &FontContext, font: FontId, win_w: f32, win_h: f32, mobile: bool) -> Menu {
+        // Touch targets on phones: 48 dp rows, and no keyboard shortcuts.
+        let item_h = if mobile { 48.0 * s } else { 28.0 * s };
         let sep_h = 9.0 * s;
         let pad = 16.0 * s;
         let mut w = 140.0 * s;
+        let mut items = items;
+        if mobile {
+            for it in &mut items {
+                it.shortcut.clear();
+            }
+        }
         for it in &items {
-            let sc = if it.shortcut.is_empty() { 0.0 } else { fonts.measure(font, UI_FONT * s, &it.shortcut) + 28.0 * s };
+            let sc = if mobile || it.shortcut.is_empty() { 0.0 } else { fonts.measure(font, UI_FONT * s, &it.shortcut) + 28.0 * s };
             w = w.max(fonts.measure(font, UI_FONT * s, &it.label) + sc + pad * 2.0);
         }
         w = w.min(win_w - 8.0 * s).max(40.0 * s);
@@ -322,12 +331,12 @@ impl Menu {
         let h = visible as f32 * item_h + seps * sep_h + 8.0 * s;
         let x = x.min(win_w - w - 4.0 * s).max(0.0);
         let y = if y + h > win_h { (y - h).max(0.0) } else { y };
-        Menu { rect: Rect::new(x, y, w, h), items, hover: None, item_h, sep_h, first_visible: 0, max_visible }
+        Menu { rect: Rect::new(x, y, w, h), items, hover: None, item_h, sep_h, pad_top: 4.0 * s, first_visible: 0, max_visible }
     }
 
     fn rows(&self) -> Vec<(usize, Rect)> {
         let mut out = Vec::new();
-        let mut y = self.rect.y + 4.0 * (self.item_h / 28.0);
+        let mut y = self.rect.y + self.pad_top;
         for (i, it) in self.items.iter().enumerate().skip(self.first_visible).take(self.max_visible) {
             if it.separator_before && i != self.first_visible {
                 y += self.sep_h;
@@ -949,12 +958,33 @@ mod tests {
         let fonts = FontContext::new();
         let font = fonts.select(rabbithole_engine::gfx::Family::Sans, 400, false);
         let items = vec![MenuItem::new("a", Action::Back), MenuItem::new("b", Action::Forward).disabled(true), MenuItem::new("c", Action::Reload)];
-        let mut m = Menu::new(0.0, 0.0, items, 1.0, &fonts, font, 800.0, 600.0);
+        let mut m = Menu::new(0.0, 0.0, items, 1.0, &fonts, font, 800.0, 600.0, false);
         m.step(true);
         assert_eq!(m.hover, Some(0));
         m.step(true);
         assert_eq!(m.hover, Some(2));
         m.step(false);
         assert_eq!(m.hover, Some(0));
+    }
+
+    #[test]
+    fn mobile_menu_rows_are_touch_sized_and_hit_test_matches() {
+        let fonts = FontContext::new();
+        let font = fonts.select(rabbithole_engine::gfx::Family::Sans, 400, false);
+        let mk = || vec![MenuItem::new("a", Action::Back).key("Ctrl+A"), MenuItem::new("b", Action::Forward), MenuItem::new("c", Action::Reload)];
+        let d = Menu::new(10.0, 10.0, mk(), 2.0, &fonts, font, 800.0, 600.0, false);
+        assert_eq!(d.item_h, 56.0);
+        assert!(d.items[0].shortcut == "Ctrl+A");
+        let m = Menu::new(10.0, 10.0, mk(), 2.0, &fonts, font, 800.0, 1200.0, true);
+        assert!(m.item_h >= 96.0);
+        assert!(m.items.iter().all(|i| i.shortcut.is_empty()));
+        let rows = m.rows();
+        assert_eq!(rows.len(), 3);
+        for (i, r) in &rows {
+            assert!(r.h >= 96.0);
+            assert_eq!(m.item_at(r.x + 1.0, r.y + 1.0), Some(*i));
+            assert_eq!(m.item_at(r.x + r.w / 2.0, r.bottom() - 1.0), Some(*i));
+        }
+        assert!(m.rows()[0].1.y >= m.rect.y + 8.0);
     }
 }

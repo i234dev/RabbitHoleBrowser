@@ -687,7 +687,7 @@ impl App {
     pub(crate) fn suggestion_rects(&self) -> Vec<Rect> {
         let chrome = self.chrome();
         let field = chrome.url_field();
-        let h = 30.0 * chrome.s;
+        let h = (if chrome.mobile { 48.0 } else { 30.0 }) * chrome.s;
         (0..self.suggestions.len()).map(|i| Rect::new(field.x, field.bottom() + 8.0 * chrome.s + i as f32 * h, field.w, h)).collect()
     }
 
@@ -698,7 +698,7 @@ impl App {
     fn show_menu_at(&mut self, items: Vec<MenuItem>, x: f32, y: f32) -> Menu {
         let chrome = self.chrome();
         let win = self.window_size();
-        Menu::new(x, y, items, chrome.s, &self.engine.fonts, self.ui_font, win.width as f32, win.height as f32)
+        Menu::new(x, y, items, chrome.s, &self.engine.fonts, self.ui_font, win.width as f32, win.height as f32, chrome.mobile)
     }
 
     pub(crate) fn show_context_menu(&mut self, items: Vec<MenuItem>, x: f32, y: f32) {
@@ -861,7 +861,7 @@ impl App {
             return;
         }
         let win = self.window_size();
-        let mut menu = Menu::new(rect.x, rect.bottom(), items, chrome.s, &self.engine.fonts, self.ui_font, win.width as f32, win.height as f32);
+        let mut menu = Menu::new(rect.x, rect.bottom(), items, chrome.s, &self.engine.fonts, self.ui_font, win.width as f32, win.height as f32, chrome.mobile);
         menu.rect.w = menu.rect.w.max(rect.w);
         menu.hover = selected;
         if let Some(sel) = selected {
