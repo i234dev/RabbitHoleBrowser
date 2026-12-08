@@ -34,6 +34,36 @@ const IDLE_GC_STEP: Duration = Duration::from_millis(4);
 /// The deferred post-load memory reclaim waits for this long without user
 /// input (it cannot be interrupted once started).
 const SETTLE_QUIET: Duration = Duration::from_millis(500);
+/// After this long the settle stops waiting for the idle collection and for
+/// the page to stop running scripts (busy pages would starve it): it runs
+/// at the first input-quiet turn, collecting synchronously if needed.
+const SETTLE_MAX: Duration = Duration::from_secs(5);
+
+/// What the deferred settle should do now.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum SettleStep {
+    Wait,
+    /// Run the reclaim; `forced`: the idle collection did not finish, so
+    /// collect synchronously first.
+    Run { forced: bool },
+}
+
+/// Decide the settle step from the time since the load ended, the time
+/// since the last user input, whether idle collector work (may be stale
+/// when the loop had no idle time) remains, and whether scripts or a
+/// deferred tick are running.
+fn settle_step(since: Duration, quiet: Duration, gc_more: bool, busy: bool) -> SettleStep {
+    if quiet < SETTLE_QUIET {
+        return SettleStep::Wait;
+    }
+    if since >= SETTLE_MAX {
+        return SettleStep::Run { forced: gc_more };
+    }
+    if gc_more || busy {
+        return SettleStep::Wait;
+    }
+    SettleStep::Run { forced: false }
+}
 
 /// A post-load memory settle waiting for its idle collection to finish and
 /// for the user to stop interacting.
@@ -326,17 +356,19 @@ impl Worker {
             self.busy.store(0, Ordering::Relaxed);
             let wake = self.next_wakeup();
             // Idle: garbage collector work in short steps, messages first.
-            let first = if self.idle_gc(wake) {
+            // A settle past its deadline runs before further idle collection.
+            let overdue = matches!(self.settle_step(), SettleStep::Run { forced: true });
+            let first = if !overdue && self.idle_gc(wake) {
                 match rx.try_recv() {
                     Ok(m) => Some(m),
                     Err(TryRecvError::Empty) => continue,
                     Err(TryRecvError::Disconnected) => return,
                 }
-            } else if self.settle_due() {
+            } else if let SettleStep::Run { forced } = self.settle_step() {
                 match rx.try_recv() {
                     Ok(m) => Some(m),
                     Err(TryRecvError::Empty) => {
-                        self.finish_settle();
+                        self.finish_settle(forced);
                         continue;
                     }
                     Err(TryRecvError::Disconnected) => return,
@@ -430,6 +462,8 @@ impl Worker {
     /// more remains (the loop then checks for messages and comes back).
     fn idle_gc(&mut self, wake: Option<Duration>) -> bool {
         let step = match wake {
+            // No idle time: `gc_more` keeps its last value (possibly stale);
+            // the settle's deadline covers that.
             Some(d) if d < Duration::from_millis(1) => return false,
             Some(d) => d.min(IDLE_GC_STEP),
             None => IDLE_GC_STEP,
@@ -439,23 +473,33 @@ impl Worker {
         self.gc_more
     }
 
-    /// Whether the deferred post-load reclaim can run now: idle collection
-    /// finished, nothing running, and no user input for [`SETTLE_QUIET`].
-    fn settle_due(&self) -> bool {
-        self.settle_pending.is_some() && !self.gc_more && self.running_scripts.is_none() && !self.tick_deferred && self.last_input.elapsed() >= SETTLE_QUIET
+    fn settle_step(&self) -> SettleStep {
+        match &self.settle_pending {
+            None => SettleStep::Wait,
+            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.running_scripts.is_some() || self.tick_deferred),
+        }
     }
 
-    /// The deferred half of `Settle`: give the allocator's free memory back.
-    /// The reclaim must run on this thread (it uses the thread's allocator
-    /// cache); the purge is process-wide and runs on a short-lived thread.
-    fn finish_settle(&mut self) {
+    /// The deferred half of `Settle`: give the allocator's free memory back
+    /// (after a synchronous collection when `forced`). The reclaim must run
+    /// on this thread (it uses the thread's allocator cache); the purge is
+    /// process-wide and runs on a short-lived thread.
+    fn finish_settle(&mut self, forced: bool) {
         let Some(p) = self.settle_pending.take() else { return };
+        let tg = Instant::now();
+        if forced {
+            if let Some(page) = self.page.as_mut() {
+                page.collect_garbage();
+            }
+            self.gc_more = false;
+        }
+        let gc = tg.elapsed();
         let t = Instant::now();
         let st = rabbithole_js::alloc::reclaim_stats();
         let reclaim = t.elapsed();
         let _ = std::thread::Builder::new().name("purge".into()).spawn(crate::gui::memlog::purge);
         crate::gui::memlog::log_line(&format!(
-            "settle tab={} gc_request={:?} reclaim={st:?} in {reclaim:?} since_load_end={:?}",
+            "settle tab={} gc_request={:?} reclaim={st:?} in {reclaim:?} since_load_end={:?} forced={forced} gc={gc:?}",
             self.tab_id,
             p.request,
             p.since.elapsed()
@@ -481,9 +525,13 @@ impl Worker {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
         }
-        if self.settle_pending.is_some() && !self.gc_more {
-            // Come back when the quiet period ends.
-            let left = SETTLE_QUIET.saturating_sub(self.last_input.elapsed());
+        if let Some(p) = &self.settle_pending {
+            // Come back when the quiet period ends, and at the deadline
+            // (even while collector work remains).
+            let mut left = SETTLE_QUIET.saturating_sub(self.last_input.elapsed());
+            if left.is_zero() {
+                left = SETTLE_MAX.saturating_sub(p.since.elapsed());
+            }
             if !left.is_zero() {
                 let ms = left.as_secs_f64() * 1000.0;
                 wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
@@ -2640,4 +2688,26 @@ fn image_of(page: &Page, node: NodeId) -> Option<Url> {
         return None;
     }
     page.resolve(src)
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn settle_waits_for_quiet_idle_and_idle_gc() {
+        assert_eq!(settle_step(MS(100), MS(10), false, false), SettleStep::Wait, "input recent");
+        assert_eq!(settle_step(MS(100), MS(600), true, false), SettleStep::Wait, "collection running");
+        assert_eq!(settle_step(MS(100), MS(600), false, true), SettleStep::Wait, "scripts running");
+        assert_eq!(settle_step(MS(100), MS(600), false, false), SettleStep::Run { forced: false });
+    }
+
+    #[test]
+    fn settle_deadline_forces_even_when_busy() {
+        assert_eq!(settle_step(MS(5000), MS(600), true, true), SettleStep::Run { forced: true });
+        assert_eq!(settle_step(MS(5000), MS(600), false, true), SettleStep::Run { forced: false });
+        assert_eq!(settle_step(MS(9000), MS(100), true, true), SettleStep::Wait, "still waits for input to stop");
+        assert_eq!(settle_step(MS(4999), MS(600), true, false), SettleStep::Wait);
+    }
 }
