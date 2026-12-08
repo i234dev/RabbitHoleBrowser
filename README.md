@@ -469,7 +469,7 @@ reports agent-task results supplied by the project owner for v0.1.15 on
   interpreter, clipping and rasterizer for points, lines and triangles, vertex
   and index buffers, uniforms (including uniform buffers), depth, stencil and
   blending, 2D, cube, 3D and array textures with mipmaps, framebuffers with up
-  to four color attachments, instancing, transform feedback, canvas
+  to four color attachments (WebGL1 through `WEBGL_draw_buffers`), instancing, transform feedback, canvas
   presentation and `readPixels`. Shaders may use loops, `switch`, `discard`,
   arrays, structs, integers and screen-space derivatives. See
   [supported operations, limits and the evidence for each](docs/webgl.md); these

@@ -1,5 +1,8 @@
 use rabbithole_webgl::{gl::*, Context, Error};
 
+const COLOR_ATTACHMENT1: u32 = COLOR_ATTACHMENT0 + 1;
+const COLOR_ATTACHMENT2: u32 = COLOR_ATTACHMENT0 + 2;
+const COLOR_ATTACHMENT3: u32 = COLOR_ATTACHMENT0 + 3;
 const VS: &str = "attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}";
 
 fn compile(c: &mut Context, kind: u32, source: &str) -> Result<u32, String> {

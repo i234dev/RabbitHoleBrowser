@@ -23,15 +23,23 @@ return, from `crates/script/src/js/webgl.js:257`:
   `OES_texture_float_linear`;
 - WebGL2 also `EXT_color_buffer_float`;
 - WebGL1 also `OES_standard_derivatives`, `EXT_shader_texture_lod`,
-  `EXT_frag_depth`, `OES_element_index_uint`, `OES_vertex_array_object`,
+  `EXT_frag_depth`, `WEBGL_draw_buffers`, `OES_element_index_uint`, `OES_vertex_array_object`,
   `ANGLE_instanced_arrays`, `EXT_blend_minmax`, `OES_texture_float`,
   `OES_texture_half_float` and `OES_texture_half_float_linear`.
 
-`WEBGL_draw_buffers`, compressed-texture and `WEBGL_lose_context` extensions are
-not exposed. The test `webgl_clear_context_lock_and_aliases` checks that a WebGL1
-context lists 13 extensions, that an unknown name returns null and that
-`WEBGL_debug_renderer_info` is case-insensitive; the other extensions have no
-test of their own.
+Compressed-texture and `WEBGL_lose_context` extensions are not exposed. The test
+`webgl_clear_context_lock_and_aliases` checks that a WebGL1 context lists 14
+extensions, that an unknown name returns null and that
+`WEBGL_debug_renderer_info` is case-insensitive.
+
+`WEBGL_draw_buffers` (WebGL1 only) provides `drawBuffersWEBGL`, the
+`COLOR_ATTACHMENTi_WEBGL` and `DRAW_BUFFERi_WEBGL` constants (i = 0 to 15),
+`MAX_COLOR_ATTACHMENTS_WEBGL` and `MAX_DRAW_BUFFERS_WEBGL` (both 4), and the
+shader directive `#extension GL_EXT_draw_buffers`. `gl_FragData[i]` reaches
+attachment i and `gl_FragColor` goes to every selected buffer. Tests:
+`webgl_draw_buffers_extension_exposes_constants_parameters_and_multiple_render_targets`
+(script) and `crates/webgl/tests/draw_buffers_ext.rs` (backend). The other
+extensions have no test of their own.
 
 ## Evidence convention
 
@@ -96,11 +104,13 @@ derivatives and the texture functions. Integer bit-counting built-ins
 (`bitCount`, `findLSB` and similar) are not provided. This document gives no
 count of built-ins.
 
-Shaders see these limits (`src/glsl/mod.rs:44`): 16 vertex attributes, 256 vertex
+Shaders see these limits (`src/glsl/mod.rs:46`): 16 vertex attributes, 256 vertex
 and 224 fragment uniform vectors, 8 varying vectors in WebGL1 and 15 in WebGL2,
-16 texture units, and 1 draw buffer in WebGL1 or 4 in WebGL2. One invocation may
+16 vertex, fragment and combined texture units (the same as `getParameter`),
+and 1 draw buffer in WebGL1 (4 with `GL_EXT_draw_buffers`) or 4 in WebGL2. One invocation may
 run at most 5,000,000 interpreter steps, shader source is limited to 4 MiB and
 identifiers to 256 characters (WebGL1) or 1024 (WebGL2). Tests:
+`tests/glsl_limits.rs` (every `gl_Max*` built-in against its `getParameter` value),
 `tests/shader_budgets.rs` (a fragment shader above 64 KiB compiles; a twelve-light
 material renders), `tests/glsl300.rs`. See [the backend record](../crates/webgl/README.md#glsl).
 
@@ -215,7 +225,7 @@ script tests.
   and `SAMPLE_BUFFERS` return 0 (`src/framebuffer.rs:801`, `webgl.js:623`, `1119`).
   The call has no test.
 - Compressed textures (above) and `COMPRESSED_TEXTURE_FORMATS` is empty.
-- `WEBGL_draw_buffers` and other extensions not listed above, `TIME_ELAPSED`
+- Extensions not listed above, `TIME_ELAPSED`
   queries, integer bit-manipulation built-ins, WebGPU.
 - Full WebGL1/WebGL2 conformance and Three.js compatibility.
 

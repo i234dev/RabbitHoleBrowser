@@ -91,11 +91,34 @@ interpreter steps (`src/glsl/mod.rs:115`). Source text is limited to 4 MiB
 `tests/shader_budgets.rs` compiles a fragment shader above 64 KiB and renders
 a twelve-light material.
 
-Limits visible to shaders (`src/glsl/mod.rs:44`): 16 vertex attributes, 256
+Limits visible to shaders (`src/glsl/mod.rs:46`): 16 vertex attributes, 256
 vertex and 224 fragment uniform vectors with column packing, 8 varying vectors
-in WebGL1 and 15 in WebGL2, 16 texture units, 1 draw buffer in WebGL1 and 4 in
-WebGL2. The GLSL constant `gl_MaxCombinedTextureImageUnits` is 32, while
-`getParameter(MAX_COMBINED_TEXTURE_IMAGE_UNITS)` returns 16.
+in WebGL1 and 15 in WebGL2, 16 vertex, fragment and combined texture units
+(all taken from `MAX_TEXTURE_UNITS`, so `gl_MaxCombinedTextureImageUnits` and
+`getParameter(MAX_COMBINED_TEXTURE_IMAGE_UNITS)` agree), and 1 draw buffer in
+WebGL1 or 4 in WebGL2. WebGL2 also gives `gl_MaxVertexOutputVectors` 16,
+`gl_MaxFragmentInputVectors` 15 and a texel offset range of -8 to 7, matching
+`MAX_VERTEX_OUTPUT_COMPONENTS` (64), `MAX_FRAGMENT_INPUT_COMPONENTS` (60) and
+`MIN`/`MAX_PROGRAM_TEXEL_OFFSET`. `tests/glsl_limits.rs` renders shaders that
+compare every built-in with these values in both context versions, and the
+script test `webgl_shader_limits_match_get_parameter` compares them with
+`getParameter`.
+
+### WEBGL_draw_buffers (WebGL1)
+
+After `enable_extension("WEBGL_draw_buffers")` a WebGL1 context accepts
+`draw_buffers` and `COLOR_ATTACHMENT1`–`3` (`src/framebuffer.rs`), and
+fragment shaders may use `#extension GL_EXT_draw_buffers : require|enable`
+(`src/glsl/mod.rs`). The directive makes `gl_MaxDrawBuffers` and the size of
+`gl_FragData` 4; without it both stay 1, and `require` fails to compile. The
+macro `GL_EXT_draw_buffers` (like the other supported shader extension names)
+is defined only for contexts that enabled the extension. `gl_FragData[i]` is
+written to draw buffer i, and `gl_FragColor` is broadcast to every draw buffer
+(`src/program.rs`). Default framebuffer selections other than `BACK` or `NONE`,
+and entries other than `COLOR_ATTACHMENTi` or `NONE` for an object, are
+`INVALID_OPERATION`. Tests: `tests/draw_buffers_ext.rs` (four render targets
+read back with distinct colors, `NONE` entries left untouched, broadcast,
+selection errors, compile failures without the extension).
 
 ## Uniforms
 
