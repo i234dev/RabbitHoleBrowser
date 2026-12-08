@@ -289,7 +289,7 @@ impl<'a> Front<'a> {
             ];
             if self.version >= 300 {
                 v.push(("gl_MaxVertexOutputVectors", l.varying_vectors as i32 + 1));
-                v.push(("gl_MaxFragmentInputVectors", l.varying_vectors as i32 + 1));
+                v.push(("gl_MaxFragmentInputVectors", l.varying_vectors as i32));
                 v.push(("gl_MinProgramTexelOffset", -8));
                 v.push(("gl_MaxProgramTexelOffset", 7));
             } else {

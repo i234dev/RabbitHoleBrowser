@@ -54,6 +54,7 @@ struct Conditional {
 struct Processor {
     version: u32,
     token_limit: usize,
+    extensions: Vec<String>,
     macros: BTreeMap<String, Macro>,
     names: BTreeMap<String, usize>,
     work: usize,
@@ -173,13 +174,18 @@ fn tokenize(source: &Mapped, token_limit: usize) -> Result<Vec<Vec<Token>>, Stri
 }
 
 pub(crate) fn preprocess(source: &str, token_limit: usize) -> Result<String, String> {
+    preprocess_with(source, token_limit, &[])
+}
+
+/// `extensions` are the GLSL extension names the context supports; each is predefined as 1 in ES 1.00 shaders.
+pub(crate) fn preprocess_with(source: &str, token_limit: usize, extensions: &[String]) -> Result<String, String> {
     if source.len() > MAX_SOURCE_BYTES { return Err("shader source exceeds 4 MiB".into()); }
     let normalized = normalize(source);
     let first_line = normalized.text.split('\n').next().unwrap_or("");
     let strict_300 = header_300(first_line) && normalized.text.contains('\n');
     let version = if strict_300 { 300 } else { 100 };
     let lines = tokenize(&comments(splice(normalized), version)?, token_limit)?;
-    let mut processor = Processor { version, token_limit, macros: BTreeMap::new(), names: BTreeMap::new(), work: 0, created_bytes: 0, braces: 0 };
+    let mut processor = Processor { version, token_limit, extensions: extensions.to_vec(), macros: BTreeMap::new(), names: BTreeMap::new(), work: 0, created_bytes: 0, braces: 0 };
     let (mut output, mut pending, mut stack, mut seen_any, mut version_seen) = (String::new(), Vec::new(), Vec::<Conditional>::new(), false, false);
     for line in lines {
         if line.is_empty() { continue; }
@@ -284,6 +290,7 @@ impl Processor {
     fn builtin(&self, name: &str, line: usize) -> Option<usize> {
         match name {
             "GL_ES" | "GL_FRAGMENT_PRECISION_HIGH" => Some(1),
+            n if self.version < 300 && self.extensions.iter().any(|e| e == n) => Some(1),
             "__VERSION__" => Some(self.version as usize), "__LINE__" => Some(line), "__FILE__" => Some(0), _ => None,
         }
     }

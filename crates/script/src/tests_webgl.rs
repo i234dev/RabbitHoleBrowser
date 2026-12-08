@@ -206,7 +206,7 @@ fn webgl_clear_context_lock_and_aliases() {
             "true true true true",
             "true",
             "64,128,191,255 0 8 8",
-            "false 13 true",
+            "false 14 true",
             "null true",
             "true [object WebGLDebugRendererInfo] 37445 RabbitHole string 0"
         ]
@@ -1261,5 +1261,96 @@ gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER,null);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSI
 gl.pixelStorei(gl.UNPACK_ROW_LENGTH,1);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,2,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(8));console.log(gl.getError()===gl.INVALID_OPERATION);
 "#);
     assert_eq!(out, ["0", "0,0,0,0,255,0,0,255", "0,0,0,0,255,0,0,255 0", "true", "0", "true", "0,0,255,255", "true"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn webgl_draw_buffers_extension_exposes_constants_parameters_and_multiple_render_targets() {
+    let (mut env, mut host) = setup("<canvas id=a width=2 height=2></canvas><canvas id=b width=2 height=2></canvas>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+      const gl = document.getElementById('a').getContext('webgl', {preserveDrawingBuffer:true});
+      const compile = (kind, src) => { const s = gl.createShader(kind); gl.shaderSource(s, src); gl.compileShader(s); return gl.getShaderParameter(s, gl.COMPILE_STATUS); };
+      const mrt = '#extension GL_EXT_draw_buffers : require\nprecision mediump float;void main(){gl_FragData[0]=vec4(1.0,0.0,0.0,1.0);gl_FragData[1]=vec4(0.0,1.0,0.0,1.0);}';
+      console.log(gl.getSupportedExtensions().includes('WEBGL_draw_buffers'), gl.getParameter(0x8824), gl.getError() === gl.INVALID_ENUM, compile(gl.FRAGMENT_SHADER, mrt));
+      const ext = gl.getExtension('WEBGL_draw_buffers');
+      console.log(ext === gl.getExtension('webgl_draw_buffers'), ext.COLOR_ATTACHMENT0_WEBGL, ext.COLOR_ATTACHMENT15_WEBGL, ext.DRAW_BUFFER0_WEBGL, ext.DRAW_BUFFER15_WEBGL, ext.MAX_COLOR_ATTACHMENTS_WEBGL, ext.MAX_DRAW_BUFFERS_WEBGL);
+      console.log(gl.getParameter(ext.MAX_DRAW_BUFFERS_WEBGL), gl.getParameter(ext.MAX_COLOR_ATTACHMENTS_WEBGL), gl.getParameter(ext.DRAW_BUFFER0_WEBGL), gl.getParameter(ext.DRAW_BUFFER1_WEBGL), gl.getError());
+      console.log(compile(gl.FRAGMENT_SHADER, mrt), compile(gl.FRAGMENT_SHADER, 'precision mediump float;void main(){gl_FragData[1]=vec4(1.0);}'));
+      const vs = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(vs, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}'); gl.compileShader(vs);
+      const fs = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(fs, mrt); gl.compileShader(fs);
+      const prog = gl.createProgram(); gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog); gl.useProgram(prog);
+      const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, 'p'); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(loc);
+      const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      const tex = [0, 1].map((i) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.framebufferTexture2D(gl.FRAMEBUFFER, ext.COLOR_ATTACHMENT0_WEBGL + i, gl.TEXTURE_2D, t, 0); return t; });
+      console.log(gl.getError());
+      ext.drawBuffersWEBGL([ext.COLOR_ATTACHMENT1_WEBGL]); console.log(gl.getError() === gl.INVALID_OPERATION);
+      ext.drawBuffersWEBGL([ext.COLOR_ATTACHMENT0_WEBGL, ext.COLOR_ATTACHMENT1_WEBGL]);
+      console.log(gl.getError(), gl.getParameter(ext.DRAW_BUFFER0_WEBGL) === ext.COLOR_ATTACHMENT0_WEBGL, gl.getParameter(ext.DRAW_BUFFER1_WEBGL) === ext.COLOR_ATTACHMENT1_WEBGL, gl.getParameter(ext.DRAW_BUFFER2_WEBGL), gl.getError() === 0 || gl.getError());
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const read = (t) => { const r = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, r); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); const b = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b); return Array.from(b).join(','); };
+      console.log(read(tex[0]), read(tex[1]));
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); ext.drawBuffersWEBGL([ext.COLOR_ATTACHMENT0_WEBGL]); console.log(gl.getError() === gl.INVALID_OPERATION); ext.drawBuffersWEBGL([gl.BACK]); console.log(gl.getError());
+      const gl2 = document.getElementById('b').getContext('webgl2');
+      console.log(gl2.getSupportedExtensions().includes('WEBGL_draw_buffers'), gl2.getExtension('WEBGL_draw_buffers'));
+    "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "true null true false",
+            "true 36064 36079 34853 34868 36063 34852",
+            "4 4 1029 0 0",
+            "true false",
+            "0",
+            "true",
+            "0 true true 0 true",
+            "255,0,0,255 0,255,0,255",
+            "true",
+            "0",
+            "false null",
+        ]
+    );
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn webgl_shader_limits_match_get_parameter() {
+    let (mut env, mut host) = setup("<canvas id=a width=1 height=1></canvas><canvas id=b width=1 height=1></canvas>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+      for (const [id, version] of [['a', 1], ['b', 2]]) {
+        const gl = document.getElementById(id).getContext(version === 2 ? 'webgl2' : 'webgl', {preserveDrawingBuffer:true});
+        const pairs = [['gl_MaxVertexAttribs', gl.MAX_VERTEX_ATTRIBS], ['gl_MaxVertexUniformVectors', gl.MAX_VERTEX_UNIFORM_VECTORS], ['gl_MaxFragmentUniformVectors', gl.MAX_FRAGMENT_UNIFORM_VECTORS],
+          ['gl_MaxTextureImageUnits', gl.MAX_TEXTURE_IMAGE_UNITS], ['gl_MaxVertexTextureImageUnits', gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS], ['gl_MaxCombinedTextureImageUnits', gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS]];
+        if (version === 2) pairs.push(['gl_MaxDrawBuffers', gl.MAX_DRAW_BUFFERS], ['gl_MaxVaryingVectors', gl.MAX_VARYING_VECTORS], ['gl_MaxFragmentInputVectors', gl.MAX_VARYING_VECTORS], ['gl_MaxVertexOutputVectors', gl.MAX_VERTEX_OUTPUT_COMPONENTS / 4], ['gl_MinProgramTexelOffset', gl.MIN_PROGRAM_TEXEL_OFFSET], ['gl_MaxProgramTexelOffset', gl.MAX_PROGRAM_TEXEL_OFFSET]);
+        else pairs.push(['gl_MaxVaryingVectors', gl.MAX_VARYING_VECTORS]);
+        const prefix = version === 2 ? '#version 300 es\n' : '';
+        const results = pairs.map(([name, value]) => {
+          const cond = name + '==' + value;
+          const fs = prefix + 'precision mediump float;' + (version === 2 ? 'out vec4 o;' : '') + 'void main(){' + (version === 2 ? 'o' : 'gl_FragColor') + '=(' + cond + ')?vec4(0.0,1.0,0.0,1.0):vec4(1.0,0.0,0.0,1.0);}';
+          const vs = prefix + (version === 2 ? 'in' : 'attribute') + ' vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}';
+          const p = gl.createProgram();
+          for (const [kind, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) { const s = gl.createShader(kind); gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(p, s); }
+          gl.linkProgram(p); gl.useProgram(p);
+          const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+          const l = gl.getAttribLocation(p, 'p'); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(l);
+          gl.drawArrays(gl.TRIANGLES, 0, 3); const px = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+          return name + '=' + value + ':' + (px[1] === 255 && px[0] === 0);
+        });
+        console.log(version, results.join(' '));
+      }
+    "#,
+    );
+    assert_eq!(out.len(), 2);
+    for line in &out {
+        assert!(!line.contains(":false"), "{line}");
+    }
+    assert!(out[0].contains("gl_MaxCombinedTextureImageUnits=16:true") && out[1].contains("gl_MaxFragmentInputVectors=15:true"), "{out:?}");
     assert!(env.errors().is_empty(), "{:?}", env.errors());
 }
