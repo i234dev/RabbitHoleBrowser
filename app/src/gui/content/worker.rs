@@ -42,9 +42,6 @@ struct SettlePending {
     since: Instant,
     /// How long requesting the idle collection took.
     request: Duration,
-    /// Whether an idle collection was requested (false: reclaim only, left
-    /// by a page replacement).
-    gc_requested: bool,
 }
 
 /// Messages that mean the user is interacting.
@@ -458,8 +455,7 @@ impl Worker {
         let reclaim = t.elapsed();
         let _ = std::thread::Builder::new().name("purge".into()).spawn(crate::gui::memlog::purge);
         crate::gui::memlog::log_line(&format!(
-            "{} tab={} gc_request={:?} reclaim={st:?} in {reclaim:?} since_load_end={:?}",
-            if p.gc_requested { "settle" } else { "navigated-settle" },
+            "settle tab={} gc_request={:?} reclaim={st:?} in {reclaim:?} since_load_end={:?}",
             self.tab_id,
             p.request,
             p.since.elapsed()
@@ -645,7 +641,7 @@ impl Worker {
                     self.engine.request_idle_gc(page);
                 }
                 self.gc_more = true;
-                self.settle_pending = Some(SettlePending { since: t, request: t.elapsed(), gc_requested: true });
+                self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
             }
             ToContent::MemReport(label) => self.mem_report(label),
             ToContent::Resize(view) => self.resize(view),
@@ -1097,10 +1093,9 @@ impl Worker {
         {
             self.engine.loader.trim_image_cache(false);
             self.engine.loader.trim_caches(false);
-            // Give the old page's memory back in the first idle, input-quiet
-            // gap instead of inside the commit (it took hundreds of ms).
-            // The load-end `Settle` replaces this with the collecting one.
-            self.settle_pending = Some(SettlePending { since: Instant::now(), request: Duration::ZERO, gc_requested: false });
+            let t = Instant::now();
+            let st = rabbithole_js::alloc::reclaim_stats();
+            crate::gui::memlog::log_line(&format!("navigated reclaim={st:?} in {:?}", t.elapsed()));
         }
         if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
         self.dirty = true;
