@@ -502,6 +502,22 @@ impl HttpCache {
         c
     }
 
+    /// Like `with_disk`, but the on-disk entries belong to `identity` (the
+    /// User-Agent family, say): a missing or different `<dir>/identity`
+    /// marker means the entries were fetched as another client and may hold
+    /// content that varies on it without `Vary`, so they are dropped.
+    pub fn with_disk_identity(mem_max: usize, dir: &Path, disk_max: u64, identity: &str) -> HttpCache {
+        let c = HttpCache::with_disk(mem_max, dir, disk_max);
+        if let Some(d) = &c.disk {
+            let marker = d.dir.join("identity");
+            if std::fs::read_to_string(&marker).ok().as_deref() != Some(identity) {
+                remove_entry_dirs(&d.dir);
+                let _ = std::fs::write(&marker, identity);
+            }
+        }
+        c
+    }
+
     pub fn disk_dir(&self) -> Option<&Path> {
         self.disk.as_ref().map(|d| d.dir.as_path())
     }
@@ -718,10 +734,18 @@ impl HttpCache {
         mem.bytes = 0;
         drop(mem);
         if let Some(d) = &self.disk {
-            if let Ok(dirs) = std::fs::read_dir(&d.dir) {
-                for e in dirs.flatten() {
-                    let _ = std::fs::remove_dir_all(e.path());
-                }
+            remove_entry_dirs(&d.dir);
+        }
+    }
+}
+
+/// Remove the entry subdirectories of a disk cache, keeping plain files
+/// such as the `identity` marker.
+fn remove_entry_dirs(dir: &Path) {
+    if let Ok(dirs) = std::fs::read_dir(dir) {
+        for e in dirs.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let _ = std::fs::remove_dir_all(e.path());
             }
         }
     }
@@ -892,6 +916,35 @@ mod tests {
         c.store("http://127.0.0.1:8080/x", "GET", 200, &[], &hv(&[("cache-control", "max-age=1000")]), b"x".to_vec(), now, now);
         let c2 = HttpCache::with_disk(1 << 20, &dir, 1 << 20);
         assert!(c2.get("http://127.0.0.1:8080/x", &[]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_identity_clears_other_clients_entries() {
+        let dir = std::env::temp_dir().join(format!("rh-cache-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = now_secs();
+        let k = "https://example.org/menu.js";
+        let hdr = hv(&[("cache-control", "max-age=1000")]);
+        // A cache written before markers existed.
+        {
+            let c = HttpCache::with_disk(1 << 20, &dir, 1 << 20);
+            assert!(c.store(k, "GET", 200, &[], &hdr, b"old".to_vec(), now, now));
+        }
+        let c = HttpCache::with_disk_identity(1 << 20, &dir, 1 << 20, "desktop");
+        assert!(c.get(k, &[]).is_none(), "unmarked cache cleared once");
+        assert!(c.store(k, "GET", 200, &[], &hdr, b"new".to_vec(), now, now));
+        drop(c);
+        let c = HttpCache::with_disk_identity(1 << 20, &dir, 1 << 20, "desktop");
+        assert_eq!(*c.get(k, &[]).expect("same identity keeps entries").body, b"new");
+        drop(c);
+        let c = HttpCache::with_disk_identity(1 << 20, &dir, 1 << 20, "mobile");
+        assert!(c.get(k, &[]).is_none(), "other identity clears");
+        assert_eq!(std::fs::read_to_string(dir.join("identity")).unwrap(), "mobile");
+        // The marker survives clear() and an eviction sweep.
+        c.store(k, "GET", 200, &[], &hdr, b"x".to_vec(), now, now);
+        c.clear();
+        assert!(dir.join("identity").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

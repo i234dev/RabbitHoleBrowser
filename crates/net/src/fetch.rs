@@ -707,7 +707,14 @@ impl NetContext {
                 Some(Arc::new(HttpCache::memory(64 << 20)))
             } else {
                 match platform_cache_dir() {
-                    Some(dir) => Some(Arc::new(HttpCache::with_disk(64 << 20, &dir, 256 << 20))),
+                    Some(dir) => {
+                        // Cached responses may vary on the User-Agent without
+                        // saying so: key the disk cache to its family (the
+                        // version token is dropped so releases keep it).
+                        let ua = default_user_agent();
+                        let identity = ua.rsplit_once(" RabbitHole/").map_or(ua, |(base, _)| base);
+                        Some(Arc::new(HttpCache::with_disk_identity(64 << 20, &dir, 256 << 20, identity)))
+                    }
                     None => Some(Arc::new(HttpCache::memory(64 << 20))),
                 }
             };
