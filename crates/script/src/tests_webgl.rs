@@ -1326,10 +1326,10 @@ fn webgl_shader_limits_match_get_parameter() {
         r#"
       for (const [id, version] of [['a', 1], ['b', 2]]) {
         const gl = document.getElementById(id).getContext(version === 2 ? 'webgl2' : 'webgl', {preserveDrawingBuffer:true});
-        const pairs = [['gl_MaxVertexAttribs', gl.MAX_VERTEX_ATTRIBS], ['gl_MaxVertexUniformVectors', gl.MAX_VERTEX_UNIFORM_VECTORS], ['gl_MaxFragmentUniformVectors', gl.MAX_FRAGMENT_UNIFORM_VECTORS],
-          ['gl_MaxTextureImageUnits', gl.MAX_TEXTURE_IMAGE_UNITS], ['gl_MaxVertexTextureImageUnits', gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS], ['gl_MaxCombinedTextureImageUnits', gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS]];
-        if (version === 2) pairs.push(['gl_MaxDrawBuffers', gl.MAX_DRAW_BUFFERS], ['gl_MaxVaryingVectors', gl.MAX_VARYING_VECTORS], ['gl_MaxFragmentInputVectors', gl.MAX_VARYING_VECTORS], ['gl_MaxVertexOutputVectors', gl.MAX_VERTEX_OUTPUT_COMPONENTS / 4], ['gl_MinProgramTexelOffset', gl.MIN_PROGRAM_TEXEL_OFFSET], ['gl_MaxProgramTexelOffset', gl.MAX_PROGRAM_TEXEL_OFFSET]);
-        else pairs.push(['gl_MaxVaryingVectors', gl.MAX_VARYING_VECTORS]);
+        const pairs = [['gl_MaxVertexAttribs', gl.getParameter(gl.MAX_VERTEX_ATTRIBS)], ['gl_MaxVertexUniformVectors', gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS)], ['gl_MaxFragmentUniformVectors', gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS)],
+          ['gl_MaxTextureImageUnits', gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS)], ['gl_MaxVertexTextureImageUnits', gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS)], ['gl_MaxCombinedTextureImageUnits', gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS)]];
+        if (version === 2) pairs.push(['gl_MaxDrawBuffers', gl.getParameter(gl.MAX_DRAW_BUFFERS)], ['gl_MaxVaryingVectors', gl.getParameter(gl.MAX_VARYING_VECTORS)], ['gl_MaxFragmentInputVectors', gl.getParameter(gl.MAX_VARYING_VECTORS)], ['gl_MaxVertexOutputVectors', gl.getParameter(gl.MAX_VERTEX_OUTPUT_COMPONENTS) / 4], ['gl_MinProgramTexelOffset', gl.getParameter(gl.MIN_PROGRAM_TEXEL_OFFSET)], ['gl_MaxProgramTexelOffset', gl.getParameter(gl.MAX_PROGRAM_TEXEL_OFFSET)]);
+        else pairs.push(['gl_MaxVaryingVectors', gl.getParameter(gl.MAX_VARYING_VECTORS)]);
         const prefix = version === 2 ? '#version 300 es\n' : '';
         const results = pairs.map(([name, value]) => {
           const cond = name + '==' + value;
