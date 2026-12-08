@@ -313,6 +313,9 @@ pub struct Realm {
     gc_external_bytes: isize,
     /// [`Realm::gc_external_bytes`] alone exceed the budget.
     pub(crate) gc_external_due: bool,
+    /// An idle-time cycle was requested ([`Realm::request_idle_gc`]); read
+    /// only by `gc_idle`.
+    gc_idle_requested: bool,
     pub gc_bytes_budget: isize,
     /// Incremental collector pacing (see [`Realm::maybe_gc`]).
     pub(crate) gcx: GcPacing,
@@ -617,6 +620,7 @@ impl Realm {
             gc_bytes_base: 0,
             gc_external_bytes: 0,
             gc_external_due: false,
+            gc_idle_requested: false,
             gc_bytes_budget: GC_MIN_BYTES,
             gcx: GcPacing::from_env(),
             deadline: None,
@@ -1367,13 +1371,30 @@ impl Realm {
             if deadline <= now + GC_IDLE_MIN {
                 return self.heap.phase() != crate::heap::GcPhase::Idle;
             }
-            if self.heap.phase() == crate::heap::GcPhase::Idle && !self.gc_due(1, 2) {
+            if self.heap.phase() == crate::heap::GcPhase::Idle && !self.gc_idle_requested && !self.gc_due(1, 2) {
                 return false;
             }
             if self.gc_slice(crate::heap::GcBudget::until(deadline), true) {
+                if self.gc_idle_requested {
+                    self.gc_idle_requested = false;
+                    self.heap.shrink_slots();
+                }
                 return false;
             }
         }
+    }
+
+    /// Ask for one full collection in idle time even if the heap is not
+    /// past its trigger: the next `gc_idle` calls run a cycle and then
+    /// shrink the object table (what `gc_and_shrink` does, without the
+    /// pause). The request is dropped when that cycle finishes.
+    pub fn request_idle_gc(&mut self) {
+        self.gc_idle_requested = true;
+    }
+
+    /// Whether a requested idle cycle has not finished yet.
+    pub fn idle_gc_requested(&self) -> bool {
+        self.gc_idle_requested
     }
 
     /// Whether a collection cycle is in progress.

@@ -1489,6 +1489,12 @@ impl ScriptHost {
         self.agent.realm_mut().gc_idle(deadline)
     }
 
+    /// Request one full collection in idle time (see
+    /// `Realm::request_idle_gc`).
+    pub fn request_idle_gc(&mut self) {
+        self.agent.realm_mut().request_idle_gc();
+    }
+
     /// Direct access to the realm (advanced embedders).
     pub fn realm(&mut self) -> &mut Realm {
         self.own_realm()

@@ -2166,6 +2166,19 @@ impl Engine {
         more
     }
 
+    /// Ask for one full idle-time collection in the page's realm and its
+    /// frames' (carried out by later `idle_gc` calls).
+    pub fn request_idle_gc(&self, page: &mut Page) {
+        if let Some(h) = page.script.host.as_mut() {
+            h.request_idle_gc();
+        }
+        for c in page.frames.children.iter_mut() {
+            if let Some(child) = c.page.as_mut() {
+                self.request_idle_gc(child);
+            }
+        }
+    }
+
     fn tick_scripts(&self, page: &mut Page) -> ScriptOutcome {
         let Some(mut host) = page.script.host.take() else {
             return ScriptOutcome::default();

@@ -31,6 +31,34 @@ const SCRIPT_SLICE: Duration = Duration::from_millis(50);
 /// Longest garbage collector step taken from idle time: input waits at
 /// most this long.
 const IDLE_GC_STEP: Duration = Duration::from_millis(4);
+/// The deferred post-load memory reclaim waits for this long without user
+/// input (it cannot be interrupted once started).
+const SETTLE_QUIET: Duration = Duration::from_millis(500);
+
+/// A post-load memory settle waiting for its idle collection to finish and
+/// for the user to stop interacting.
+struct SettlePending {
+    /// When the UI asked (the load ended).
+    since: Instant,
+    /// How long requesting the idle collection took.
+    request: Duration,
+}
+
+/// Messages that mean the user is interacting.
+fn is_user_input(m: &ToContent) -> bool {
+    matches!(
+        m,
+        ToContent::Scroll { .. }
+            | ToContent::PointerMove { .. }
+            | ToContent::PointerLeave { .. }
+            | ToContent::PointerDown { .. }
+            | ToContent::PointerUp { .. }
+            | ToContent::Wheel { .. }
+            | ToContent::TouchScroll { .. }
+            | ToContent::Key(_)
+            | ToContent::Text(_)
+    )
+}
 /// Pointer travel (device px) that turns a press into a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
 /// Minimum interval between `scroll` events (one per frame).
@@ -180,6 +208,10 @@ struct Worker {
     press: Option<Press>,
     find: Find,
     last_scroll_dispatch: Instant,
+    settle_pending: Option<SettlePending>,
+    last_input: Instant,
+    /// The last idle collector step left work.
+    gc_more: bool,
     /// A `scroll` event was throttled: fire it once the interval passes
     /// (the last position of a gesture must reach scroll listeners and
     /// IntersectionObservers).
@@ -250,6 +282,9 @@ impl Worker {
             press: None,
             find: Find::default(),
             last_scroll_dispatch: Instant::now(),
+            settle_pending: None,
+            last_input: Instant::now(),
+            gc_more: false,
             scroll_event_pending: false,
             dirty: false,
             frame_seq: 0,
@@ -297,6 +332,15 @@ impl Worker {
                     Err(TryRecvError::Empty) => continue,
                     Err(TryRecvError::Disconnected) => return,
                 }
+            } else if self.settle_due() {
+                match rx.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(TryRecvError::Empty) => {
+                        self.finish_settle();
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => return,
+                }
             } else {
                 match wake {
                 Some(d) => match rx.recv_timeout(d) {
@@ -330,7 +374,12 @@ impl Worker {
             }
             for m in coalesce(batch) {
                 match m {
-                    Inbox::Ui(msg) => self.handle(msg),
+                    Inbox::Ui(msg) => {
+                        if is_user_input(&msg) {
+                            self.last_input = Instant::now();
+                        }
+                        self.handle(msg)
+                    }
                     Inbox::Load { generation, result } => self.on_load(generation, result),
                 }
                 if self.quit {
@@ -386,7 +435,31 @@ impl Worker {
             None => IDLE_GC_STEP,
         };
         let Some(page) = self.page.as_mut() else { return false };
-        self.engine.idle_gc(page, Instant::now() + step)
+        self.gc_more = self.engine.idle_gc(page, Instant::now() + step);
+        self.gc_more
+    }
+
+    /// Whether the deferred post-load reclaim can run now: idle collection
+    /// finished, nothing running, and no user input for [`SETTLE_QUIET`].
+    fn settle_due(&self) -> bool {
+        self.settle_pending.is_some() && !self.gc_more && self.running_scripts.is_none() && !self.tick_deferred && self.last_input.elapsed() >= SETTLE_QUIET
+    }
+
+    /// The deferred half of `Settle`: give the allocator's free memory back.
+    /// The reclaim must run on this thread (it uses the thread's allocator
+    /// cache); the purge is process-wide and runs on a short-lived thread.
+    fn finish_settle(&mut self) {
+        let Some(p) = self.settle_pending.take() else { return };
+        let t = Instant::now();
+        let st = rabbithole_js::alloc::reclaim_stats();
+        let reclaim = t.elapsed();
+        let _ = std::thread::Builder::new().name("purge".into()).spawn(crate::gui::memlog::purge);
+        crate::gui::memlog::log_line(&format!(
+            "settle tab={} gc_request={:?} reclaim={st:?} in {reclaim:?} since_load_end={:?}",
+            self.tab_id,
+            p.request,
+            p.since.elapsed()
+        ));
     }
 
     /// How long to wait for messages before running timers.
@@ -407,6 +480,14 @@ impl Worker {
         if let Some(next) = self.consent.as_ref().and_then(|d| d.next).filter(|_| !self.awaiting_scripts && self.running_scripts.is_none()) {
             let left = next.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
+        }
+        if self.settle_pending.is_some() && !self.gc_more {
+            // Come back when the quiet period ends.
+            let left = SETTLE_QUIET.saturating_sub(self.last_input.elapsed());
+            if !left.is_zero() {
+                let ms = left.as_secs_f64() * 1000.0;
+                wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+            }
         }
         if self.scroll_event_pending {
             let left = SCROLL_EVENT_INTERVAL.saturating_sub(self.last_scroll_dispatch.elapsed()).as_secs_f64() * 1000.0;
@@ -552,11 +633,15 @@ impl Worker {
             }
             ToContent::TrimMemory => self.trim_memory(),
             ToContent::Settle => {
-                let freed = self.page.as_mut().map(|p| p.collect_garbage()).unwrap_or(0);
+                // The collection runs in idle steps of the main loop and the
+                // allocator reclaim follows once it is done and the user has
+                // been quiet (see `finish_settle`).
                 let t = Instant::now();
-                let st = rabbithole_js::alloc::reclaim_stats();
-                crate::gui::memlog::purge();
-                crate::gui::memlog::log_line(&format!("settle tab={} freed_js_objects={freed} reclaim={st:?} in {:?}", self.tab_id, t.elapsed()));
+                if let Some(page) = self.page.as_mut() {
+                    self.engine.request_idle_gc(page);
+                }
+                self.gc_more = true;
+                self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
             }
             ToContent::MemReport(label) => self.mem_report(label),
             ToContent::Resize(view) => self.resize(view),
@@ -975,6 +1060,8 @@ impl Worker {
     /// A new document replaces the old one.
     fn install(&mut self, page: Page, push_history: bool) {
         self.running_scripts = None;
+        // The old page's settle is moot; the new load asks again.
+        self.settle_pending = None;
         self.edit = None;
         self.focus = None;
         self.press = None;
@@ -1006,8 +1093,9 @@ impl Worker {
         {
             self.engine.loader.trim_image_cache(false);
             self.engine.loader.trim_caches(false);
+            let t = Instant::now();
             let st = rabbithole_js::alloc::reclaim_stats();
-            crate::gui::memlog::log_line(&format!("navigated reclaim={st:?}"));
+            crate::gui::memlog::log_line(&format!("navigated reclaim={st:?} in {:?}", t.elapsed()));
         }
         if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
         self.dirty = true;
