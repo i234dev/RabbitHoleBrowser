@@ -48,6 +48,10 @@ impl Profile {
     pub fn zoom_path(&self) -> PathBuf {
         self.dir.join("zoom.txt")
     }
+    /// Sites where ads and trackers are allowed (one registrable site per line).
+    pub fn adblock_sites_path(&self) -> PathBuf {
+        self.dir.join("adblock_sites.txt")
+    }
     pub fn settings_path(&self) -> PathBuf {
         self.dir.join("settings.txt")
     }
@@ -283,6 +287,48 @@ impl ZoomLevels {
     }
 }
 
+// ------------------------------------------------------ ad blocking per site
+
+/// Sites (registrable domains, see `rabbithole_net::site_of`) where the
+/// ad and tracker blocker is switched off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdblockSites {
+    pub sites: std::collections::BTreeSet<String>,
+}
+
+impl AdblockSites {
+    pub fn parse(text: &str) -> AdblockSites {
+        let sites = text.lines().map(|l| l.trim().to_ascii_lowercase()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        AdblockSites { sites }
+    }
+
+    pub fn serialize(&self) -> String {
+        self.sites.iter().map(|s| format!("{s}\n")).collect()
+    }
+
+    pub fn load(path: &Path) -> AdblockSites {
+        std::fs::read_to_string(path).map(|t| AdblockSites::parse(&t)).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        let _ = std::fs::write(path, self.serialize());
+    }
+
+    pub fn contains_host(&self, host: &str) -> bool {
+        !self.sites.is_empty() && self.sites.contains(&rabbithole_net::site_of(host))
+    }
+}
+
+/// Should the fetcher block ads and trackers for a top-level page at `url`?
+/// Off globally means off everywhere; otherwise only web pages of an
+/// allowed site are exempt (internal pages never reach the blocker anyway).
+pub fn blocking_for(global: bool, allowed: &std::collections::BTreeSet<String>, url: &rabbithole_net::Url) -> bool {
+    if !global {
+        return false;
+    }
+    !(url.is_http() && !allowed.is_empty() && allowed.contains(&rabbithole_net::site_of(&url.host)))
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -329,6 +375,34 @@ mod tests {
         s.save(&p.session_path());
         assert_eq!(Session::load(&p.session_path()).tabs.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adblock_sites_persist() {
+        let dir = std::env::temp_dir().join(format!("rh-adblock-sites-{}", std::process::id()));
+        let p = Profile::at(&dir);
+        let mut a = AdblockSites::default();
+        a.sites.insert("example.com".into());
+        a.sites.insert("bbc.co.uk".into());
+        a.save(&p.adblock_sites_path());
+        let back = AdblockSites::load(&p.adblock_sites_path());
+        assert_eq!(back, a);
+        assert!(back.contains_host("www.bbc.co.uk"));
+        assert!(back.contains_host("EXAMPLE.com"));
+        assert!(!back.contains_host("example.org"));
+        assert_eq!(AdblockSites::parse("# c\n\n A.com \n").sites.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocking_decision() {
+        let allowed = AdblockSites::parse("example.com\n").sites;
+        let u = |s: &str| rabbithole_net::Url::parse(s).unwrap();
+        assert!(!blocking_for(true, &allowed, &u("https://news.example.com/a")));
+        assert!(blocking_for(true, &allowed, &u("https://example.org/")));
+        assert!(!blocking_for(false, &allowed, &u("https://example.org/")));
+        assert!(blocking_for(true, &Default::default(), &u("https://example.com/")));
+        assert!(blocking_for(true, &allowed, &u("about:home")));
     }
 
     #[test]

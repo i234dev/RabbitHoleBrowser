@@ -21,6 +21,8 @@ pub mod browsing_context;
 pub mod downloads;
 pub mod input;
 mod interact;
+mod adblock_ui;
+pub mod shortcut;
 pub mod loader;
 pub mod omnibox;
 pub mod pages;
@@ -56,7 +58,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
-use crate::profile::{clamp_zoom, Profile, Session, SessionTab, ZoomLevels};
+use crate::profile::{clamp_zoom, AdblockSites, Profile, Session, SessionTab, ZoomLevels};
 use crate::settings::{Settings, ThemeChoice};
 use chrome::{Menu, ToolButton};
 use crate::autocookies::{AutoCookies, ConsentEvent, ConsentPolicy, SiteRule};
@@ -124,6 +126,8 @@ pub enum UserEvent {
     Intent,
     /// Android: `onTrimMemory` (see `android::take_pending_trim`).
     Trim,
+    /// A background job finished; the closure runs on the UI thread.
+    Task(Box<dyn FnOnce(&mut App) + Send>),
 }
 
 /// How this window was started.
@@ -172,11 +176,19 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         let _ = std::fs::copy(real.settings_path(), p.settings_path());
         let _ = std::fs::copy(real.bookmarks_path(), p.bookmarks_path());
         let _ = std::fs::copy(real.autocookies_sites_path(), p.autocookies_sites_path());
+        let _ = std::fs::copy(real.adblock_sites_path(), p.adblock_sites_path());
         p
     } else {
         Profile::locate()
     };
-    let mut app = App::new(start_urls, options, profile, proxy_sink(proxy));
+    // Filter lists: newer downloaded copies are preferred; built on a
+    // background thread so the first navigation never waits. A private
+    // window reads the real profile's lists but never writes them.
+    let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
+    rabbithole_engine::net::blocker::init(&lists_dir);
+    let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
+    app.lists_dir = lists_dir;
+    app.proxy = Some(proxy);
     #[cfg(target_os = "android")]
     {
         memlog::apply_device_limits(&app.engine.loader);
@@ -207,6 +219,14 @@ pub struct App {
     pub(crate) history: History,
     pub(crate) bookmarks: Bookmarks,
     pub(crate) zoom_levels: ZoomLevels,
+    /// Sites where the ad and tracker blocker is off.
+    pub(crate) adblock_sites: AdblockSites,
+    /// Profile directory holding the downloaded filter lists.
+    pub(crate) lists_dir: PathBuf,
+    /// Wakes the event loop from worker threads.
+    pub(crate) proxy: Option<EventLoopProxy<UserEvent>>,
+    /// A filter-list update is running.
+    pub(crate) adblock_updating: bool,
     pub(crate) downloads: Downloads,
     pub(crate) next_download_id: Arc<AtomicU64>,
     pub(crate) tabs: Vec<Tab>,
@@ -319,6 +339,8 @@ impl App {
         let downloads = if options.private { Downloads::default() } else { Downloads::load(&profile.downloads_path()) };
         let next_download_id = downloads.next_id();
         let zoom_levels = if options.private { ZoomLevels::default() } else { ZoomLevels::load(&profile.zoom_path()) };
+        let adblock_sites = AdblockSites::load(&profile.adblock_sites_path());
+        let profile_dir_copy = profile.dir.clone();
         let mut autocookies = AutoCookies::load(&profile.autocookies_path(), &profile.autocookies_sites_path());
         if options.private {
             // The log is not kept for private windows (rules apply).
@@ -339,6 +361,10 @@ impl App {
             history,
             bookmarks,
             zoom_levels,
+            adblock_sites,
+            lists_dir: profile_dir_copy,
+            proxy: None,
+            adblock_updating: false,
             downloads,
             next_download_id: Arc::new(AtomicU64::new(next_download_id)),
             tabs: Vec::new(),
@@ -603,6 +629,7 @@ impl App {
             javascript: self.settings.javascript,
             images: self.settings.images,
             block_trackers: self.settings.block_trackers,
+            adblock_allowed: self.adblock_sites.sites.clone(),
             accept_language: self.settings.accept_language.clone(),
             download_dir: self.download_dir(),
             ask_download: self.settings.ask_download,
@@ -1227,7 +1254,7 @@ impl App {
             "bookmarks" => pages::bookmarks_page(&self.bookmarks, pages::query_value(q, "edit").as_deref(), self.settings.show_bookmarks_bar, notice),
             "downloads" => pages::downloads_page(&self.downloads.rows(), &(if cfg!(target_os = "android") { "the public Downloads folder".to_string() } else { self.download_dir().display().to_string() }), self.settings.ask_download),
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
-            "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private),
+            "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private, &self.adblock_section()),
             "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
             "version" | "about" => pages::version_page(self.engine.fonts.face_count(), &self.profile, self.cookies.lock().map(|j| j.len()).unwrap_or(0)),
             "blank" | "" => pages::blank_page(),
@@ -1335,6 +1362,10 @@ impl App {
                 }
                 self.bookmarks.save(&bp);
                 self.show_about_page_with(idx, &about_page("bookmarks"), false, notice.as_deref());
+            }
+            "adblock" => {
+                let notice = self.adblock_action(&path, raw_q.as_deref());
+                self.show_about_page_with(idx, &about_page("settings"), false, notice.as_deref());
             }
             "settings" => {
                 let key = qv("key").unwrap_or_default();
@@ -1933,6 +1964,7 @@ impl App {
                 }
             }
             FromContent::State(s) => self.tabs[idx].state = s,
+            FromContent::ShortcutLinks(links) => self.pin_shortcut(links),
             FromContent::Console(lines) => {
                 self.tabs[idx].console.extend(lines);
                 if self.devtools_open && active {
@@ -2807,6 +2839,7 @@ impl ApplicationHandler<UserEvent> for App {
         let t = Instant::now();
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(event_loop, tab_id, epoch, msg),
+            UserEvent::Task(f) => f(self),
             UserEvent::Intent => {
                 #[cfg(target_os = "android")]
                 for url in android::take_pending_urls() {

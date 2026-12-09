@@ -129,9 +129,112 @@ pub fn download_lists(
         .collect()
 }
 
+/// Start-up wiring: on a background thread, prefer newer downloaded lists
+/// from `<profile_dir>/filters/` and build the engine, so the first
+/// navigation never waits for it (requests meanwhile use the fallback list).
+pub fn init(profile_dir: &Path) {
+    let dir = profile_dir.to_path_buf();
+    let _ = std::thread::Builder::new().name("adblock-startup".into()).spawn(move || {
+        rabbithole_adblock::load_user_lists(&dir);
+        preload();
+    });
+}
+
+/// One filter list as shown in the settings page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListInfo {
+    pub name: &'static str,
+    /// `! Version:` of the copy in use.
+    pub version: String,
+    /// `"bundled"` or `"downloaded YYYY-MM-DD"`.
+    pub source: String,
+    /// Network and cosmetic rules the engine applies (None while the engine
+    /// is still being built).
+    pub rules: Option<usize>,
+    /// Lines the engine skipped as unsupported.
+    pub unsupported: Option<usize>,
+}
+
+/// `YYYY-MM-DD` of a Unix time (UTC).
+pub fn civil_date(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}", y + (m <= 2) as i64, m, d)
+}
+
+/// Which copy of each list is in use (a newer valid downloaded copy in
+/// `<profile_dir>/filters/` wins over the bundled one, as in the engine's
+/// own selection) and what the engine made of it. Reads and decompresses
+/// the lists: call it when the settings page is built, not per frame.
+pub fn list_status(profile_dir: &Path) -> Vec<ListInfo> {
+    let engine = rabbithole_adblock::engine();
+    let dir = rabbithole_adblock::filters_dir(profile_dir);
+    rabbithole_adblock::LISTS
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let bundled = rabbithole_adblock::bundled_list(name).unwrap_or_default();
+            let bundled_v = rabbithole_adblock::list_version(&bundled).unwrap_or("").to_string();
+            let path = dir.join(format!("{name}.txt"));
+            let user = std::fs::read_to_string(&path).ok().and_then(|t| {
+                rabbithole_adblock::validate_list(&t).ok()
+            });
+            let (version, source) = match user {
+                Some(uv) if is_newer(&uv, &bundled_v) => {
+                    let when = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| civil_date(d.as_secs()))
+                        .unwrap_or_default();
+                    (uv, format!("downloaded {when}").trim().to_string())
+                }
+                _ => (bundled_v, "bundled".to_string()),
+            };
+            let stats = engine.as_ref().and_then(|e| e.stats().lists.get(i).cloned());
+            ListInfo {
+                name,
+                version,
+                source,
+                rules: stats.as_ref().map(|s| s.supported()),
+                unsupported: stats.as_ref().map(|s| s.unsupported_total()),
+            }
+        })
+        .collect()
+}
+
+fn is_newer(candidate: &str, than: &str) -> bool {
+    match (candidate.parse::<u64>(), than.parse::<u64>()) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => candidate > than,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_date_known_days() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(1_765_238_400), "2025-12-09");
+        assert_eq!(civil_date(951_782_400), "2000-02-29");
+    }
+
+    #[test]
+    fn list_status_reports_bundled_without_profile_copies() {
+        let dir = std::env::temp_dir().join(format!("rh-blocker-status-{}", std::process::id()));
+        let info = list_status(&dir);
+        assert_eq!(info.len(), rabbithole_adblock::LISTS.len());
+        assert!(info.iter().all(|l| l.source == "bundled" && !l.version.is_empty()));
+    }
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()

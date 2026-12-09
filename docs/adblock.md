@@ -115,8 +115,42 @@ selector can apply to the host. It is skipped for non-http(s) pages and when blo
   both lists from easylist.to with the given fetcher (blocking: call it on a
   worker thread), validates them (`[Adblock` header, `! Version:`, at least
   1000 lines), saves them atomically under `<profile_dir>/filters/` and
-  rebuilds the engine. The GUI menu entry and a call to `load_user_lists` at
-  startup are left to the app.
+  rebuilds the engine.
+* `rabbithole_net::blocker::init(profile_dir)` is what the app calls at
+  start-up: on a background thread it runs `load_user_lists` and then
+  `preload`, so the first navigation is never blocked on the parse.
+* `rabbithole_net::blocker::list_status(profile_dir)` returns, per list, the
+  version in use, its source (`bundled` or `downloaded YYYY-MM-DD`, the date
+  being the downloaded file's modification time) and the rule counts from
+  `Engine::stats()`.
+
+## User interface
+
+* **Per-site switch.** On web pages the main menu has one entry, "Ads &
+  trackers: blocked on this site (N)" or "Ads & trackers: allowed on this
+  site". N is the number of requests this tab has blocked since its last
+  top-level navigation (each tab's fetcher has a counter of its own; the
+  content thread reports the delta with the page state). Choosing the entry
+  adds or removes the page's registrable site (`rabbithole_net::site_of`,
+  e.g. `news.example.co.uk` -> `example.co.uk`) in the allowlist and reloads
+  the tab. On `about:` and other internal pages the entry is the global
+  switch ("Allow ads & trackers" / "Block ads & trackers"), which is also in
+  `about:settings`.
+* **Allowlist.** `<profile>/adblock_sites.txt`, one site per line. A private
+  window reads it (a copy in its throw-away profile) but never writes it;
+  changes made there last until the window closes.
+* **How it applies.** At each top-level navigation the content thread sets
+  `fetcher.block_trackers = global && !allowed(site of the URL)` before the
+  document is requested, so the subresources, iframes (which use the same
+  loader) and cosmetic filtering of that document follow the top-level
+  site's choice. A navigation that redirects to another site keeps the
+  decision made for the requested URL until the next navigation; the global
+  setting off always wins.
+* **`about:settings`, "Filter lists".** One line per list (name, version,
+  source, rule count), an "Update lists now" link (`rabbithole://adblock/update`:
+  `download_lists` on a worker thread, then a notice with each list's new
+  version or the reason it failed; not available in private windows) and the
+  allowlisted sites, each with a "remove" link.
 
 ## Development: DNS override
 

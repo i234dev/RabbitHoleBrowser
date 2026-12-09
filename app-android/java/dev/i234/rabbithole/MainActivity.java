@@ -343,4 +343,43 @@ public class MainActivity extends NativeActivity {
             }
         });
     }
+
+    /**
+     * Ask the launcher to pin a shortcut that opens {@code url} in this app
+     * (API 26+). The icon is given as ARGB pixels. Returns false when the
+     * launcher cannot pin shortcuts.
+     */
+    public boolean pinShortcut(String id, String label, String url, int[] argbPixels, int w, int h) {
+        runOnUiThread(() -> {
+            try {
+                android.content.pm.ShortcutManager sm = getSystemService(android.content.pm.ShortcutManager.class);
+                if (sm == null || !sm.isRequestPinShortcutSupported()) {
+                    return;
+                }
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(argbPixels, w, h, android.graphics.Bitmap.Config.ARGB_8888);
+                Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                open.setClass(this, MainActivity.class);
+                android.content.pm.ShortcutInfo info = new android.content.pm.ShortcutInfo.Builder(this, id)
+                    .setShortLabel(label)
+                    .setLongLabel(label)
+                    .setIcon(android.graphics.drawable.Icon.createWithBitmap(bmp))
+                    .setIntent(open)
+                    .build();
+                sm.requestPinShortcut(info, null);
+            } catch (RuntimeException e) {
+                // The launcher refused; nothing to show.
+            }
+        });
+        return true;
+    }
+
+    /** Whether the launcher can pin shortcuts (API 26+). */
+    public boolean canPinShortcut() {
+        try {
+            android.content.pm.ShortcutManager sm = getSystemService(android.content.pm.ShortcutManager.class);
+            return sm != null && sm.isRequestPinShortcutSupported();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
 }

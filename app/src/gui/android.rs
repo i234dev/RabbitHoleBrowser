@@ -575,3 +575,29 @@ pub fn open_with(url: &str) {
         env.call_method(a, jni_str!("openWith"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::from(&u)]).map(|_| ())
     });
 }
+
+/// Whether the launcher can pin shortcuts.
+pub fn can_pin_shortcut() -> bool {
+    with_activity(|env, a| env.call_method(a, jni_str!("canPinShortcut"), jni_sig!("()Z"), &[])?.z()).unwrap_or(false)
+}
+
+/// Ask the launcher to pin a shortcut opening `url` in RabbitHole.
+/// `argb` holds `w * h` packed ARGB pixels.
+pub fn pin_shortcut(id: &str, label: &str, url: &str, argb: &[i32], w: i32, h: i32) -> bool {
+    with_activity(|env, a| {
+        let id: JObject = env.new_string(id)?.into();
+        let label: JObject = env.new_string(label)?.into();
+        let url: JObject = env.new_string(url)?.into();
+        let arr = env.new_int_array(argb.len())?;
+        arr.set_region(env, 0, argb)?;
+        let arr: JObject = arr.into();
+        env.call_method(
+            a,
+            jni_str!("pinShortcut"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[III)Z"),
+            &[JValue::from(&id), JValue::from(&label), JValue::from(&url), JValue::from(&arr), JValue::Int(w), JValue::Int(h)],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
