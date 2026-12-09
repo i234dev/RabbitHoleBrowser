@@ -2096,9 +2096,17 @@ pub struct TeardownStats {
     pub max_slice: std::time::Duration,
 }
 
+/// Other passive memory of a replaced page (its document, styles, layout)
+/// that the embedder's code frees in pieces: see [`park_passive`].
+pub trait Passive {
+    /// Free some of it until `deadline`; returns whether some is left.
+    fn step(&mut self, deadline: std::time::Instant) -> bool;
+}
+
 #[derive(Default)]
 struct Graveyard {
     heaps: Vec<Heap>,
+    passive: Vec<Box<dyn Passive>>,
     stats: TeardownStats,
     finished: Option<TeardownStats>,
 }
@@ -2134,9 +2142,26 @@ pub(crate) fn park(heap: &mut Heap) {
     });
 }
 
-/// Is some heap waiting to be freed?
+/// Is deferral on for this thread (see [`defer_teardown`])?
+pub fn teardown_deferred() -> bool {
+    DEFER_TEARDOWN.try_with(|d| d.get()).unwrap_or(false)
+}
+
+/// Hand `p` to the graveyard to be freed in slices by [`teardown_step`]
+/// (dropped at once when deferral is off or the graveyard is in use).
+pub fn park_passive(p: Box<dyn Passive>) {
+    if !teardown_deferred() {
+        return;
+    }
+    let _ = GRAVEYARD.try_with(|g| match g.try_borrow_mut() {
+        Ok(mut g) => g.passive.push(p),
+        Err(_) => drop(p),
+    });
+}
+
+/// Is something waiting to be freed?
 pub fn teardown_pending() -> bool {
-    GRAVEYARD.try_with(|g| g.try_borrow().map_or(true, |g| !g.heaps.is_empty())).unwrap_or(false)
+    GRAVEYARD.try_with(|g| g.try_borrow().map_or(true, |g| !g.heaps.is_empty() || !g.passive.is_empty())).unwrap_or(false)
 }
 
 /// Free parked heaps until `deadline`; returns whether some work is left.
@@ -2153,6 +2178,13 @@ pub fn teardown_step(deadline: std::time::Instant) -> bool {
             let _ = GRAVEYARD.try_with(|g| g.borrow_mut().heaps.push(std::mem::replace(&mut heap, Heap::new())));
         }
         drop(heap);
+    } else if std::time::Instant::now() < deadline {
+        let passive = GRAVEYARD.try_with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.passive.pop())).ok().flatten();
+        if let Some(mut p) = passive {
+            if p.step(deadline) {
+                let _ = GRAVEYARD.try_with(|g| g.borrow_mut().passive.push(p));
+            }
+        }
     }
     #[cfg(feature = "jit")]
     let mut left = crate::jit::release_deferred_code(Some(deadline));
@@ -2164,7 +2196,7 @@ pub fn teardown_step(deadline: std::time::Instant) -> bool {
         g.stats.slices += 1;
         g.stats.total += d;
         g.stats.max_slice = g.stats.max_slice.max(d);
-        left |= !g.heaps.is_empty();
+        left |= !g.heaps.is_empty() || !g.passive.is_empty();
         if !left {
             g.finished = Some(std::mem::take(&mut g.stats));
         }
