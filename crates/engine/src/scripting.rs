@@ -1595,7 +1595,7 @@ pub fn fill_random(buf: &mut [u8]) {
             }
         }
     }
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static STATE: std::cell::Cell<u64> = std::cell::Cell::new({
             use std::hash::{BuildHasher, Hasher};
             let mut h = std::collections::hash_map::RandomState::new().build_hasher();

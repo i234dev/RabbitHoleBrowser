@@ -7,7 +7,7 @@ use crate::types::ValType;
 use std::rc::Rc;
 
 #[cfg(feature = "opcount")]
-thread_local! {
+rabbithole_tls::thread_local! {
     static OPCOUNT: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(vec![0; 512]);
 }
 

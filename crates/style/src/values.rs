@@ -28,7 +28,7 @@ pub struct LengthContext {
     pub lh: f32,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static UNIT_FONTS: std::cell::RefCell<Option<std::rc::Rc<rabbithole_gfx::FontContext>>> = const { std::cell::RefCell::new(None) };
     static UNIT_CACHE: std::cell::RefCell<std::collections::HashMap<(String, u8, u16, bool, (u64, u64)), (f32, f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
     /// The last few `font_units` results (consecutive elements mostly share
@@ -41,7 +41,7 @@ thread_local! {
     static LINE_RECENT: std::cell::RefCell<Vec<(Vec<String>, u8, u16, bool, (u64, u64), rabbithole_gfx::LineMetrics)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The units of the element being styled, for math functions
     /// evaluated while parsing (`sign(1em - 10px)`).
     static CALC_CONTEXT: std::cell::Cell<LengthContext> = const { std::cell::Cell::new(LengthContext {
@@ -160,7 +160,7 @@ pub fn clear_unit_cache() {
     clear_recent_units();
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Web font families whose `unicode-range` excludes the space: they
     /// cannot be the first available font.
     static UNIT_SKIP: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1070,7 +1070,7 @@ fn strip_function(c: &[Token]) -> &[Token] {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Width and height `cq*` units of the element being styled resolve
     /// against (its query containers, else the viewport).
     static CONTAINER_UNITS: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
@@ -1386,7 +1386,7 @@ pub fn parse_color(toks: &[Token]) -> Option<ColorValue> {
     parse_color_component(comps[0])
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The value of `currentcolor` while a cascade applies declarations
     /// (for `color-mix()` and relative colors, which need it at once).
     static CURRENT_COLOR: std::cell::Cell<Option<Color>> = const { std::cell::Cell::new(None) };
@@ -1401,7 +1401,7 @@ pub fn current_color() -> Option<Color> {
     CURRENT_COLOR.with(|v| v.get())
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The used color scheme of the element whose declarations are being
     /// applied is dark (for system colors and `light-dark()`).
     static SCHEME_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

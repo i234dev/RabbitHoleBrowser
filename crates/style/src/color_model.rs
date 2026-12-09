@@ -680,7 +680,7 @@ impl Comp {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Font size (px) for `em` in color math, while styling an element.
     static FONT_SIZE: std::cell::Cell<f64> = const { std::cell::Cell::new(16.0) };
 }
@@ -1529,7 +1529,7 @@ pub fn alpha_specified(c: &[Token]) -> Option<String> {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The full-precision current color, when it is not an 8-bit color.
     static CURRENT: std::cell::Cell<Option<Abs>> = const { std::cell::Cell::new(None) };
 }

@@ -24,7 +24,7 @@ pub struct ExecMem {
 }
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     // Lifecycle accounting also covers unwinding from the patch callback.
     static LIVE_MAPPED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -297,7 +297,7 @@ mod sys {
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
     #[cfg(test)]
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static FAIL_NEXT_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     fn query(addr: usize) -> Option<MemoryBasicInformation> {

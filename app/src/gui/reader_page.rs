@@ -16,7 +16,7 @@ use rabbithole_engine::Page;
 
 use super::pages::{escape, is_dark, percent_encode};
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Last extraction on this content thread: original URL and the result
     /// (`None`: the page is not an article).
     static CACHE: RefCell<Option<(String, Option<Article>)>> = const { RefCell::new(None) };

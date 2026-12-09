@@ -15,6 +15,7 @@ jit = ["dep:rabbithole-jit"]
 experimental-private-extensibility = []
 
 [dependencies]
+rabbithole-tls.workspace = true
 rabbithole-jit = { path = "../jit", optional = true }
 rabbithole-unicode.workspace = true
 

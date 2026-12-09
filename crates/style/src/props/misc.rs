@@ -179,7 +179,7 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static CONTAINERS_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

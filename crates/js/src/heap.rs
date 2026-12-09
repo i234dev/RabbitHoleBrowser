@@ -1153,7 +1153,7 @@ impl Object {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Debug aid (RH_DEBUG_GC): what each freed slot held.
     static FREED_INFO: std::cell::RefCell<std::collections::HashMap<u32, String>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }

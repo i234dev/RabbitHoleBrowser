@@ -24,7 +24,7 @@ impl Default for Features {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static FEATURES: Cell<Features> = Cell::new(Features::default());
 }
 

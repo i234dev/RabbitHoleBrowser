@@ -942,7 +942,7 @@ fn parse_alternates(comps: &[&[Token]]) -> Option<(Vec<rabbithole_gfx::FontFeatu
     Some((fixed, named))
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The document's `@font-feature-values`: lower-cased family →
     /// (block kind, value name, numbers).
     static FEATURE_VALUES: std::cell::RefCell<Rc<std::collections::HashMap<String, Vec<(String, String, Vec<u32>)>>>> = std::cell::RefCell::new(Rc::new(std::collections::HashMap::new()));

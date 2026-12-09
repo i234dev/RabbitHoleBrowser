@@ -20,13 +20,13 @@ pub struct GcStats {
     pub idle_us: u64,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static STATS: RefCell<GcStats> = RefCell::new(GcStats::default());
 }
 
 /// Whether statistics are wanted (checked once per thread).
 pub fn enabled() -> bool {
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static ON: bool = std::env::var_os("RH_GC_STATS").is_some() || std::env::var_os("RH_GC_TRACE").is_some();
     }
     ON.with(|o| *o)

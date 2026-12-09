@@ -293,7 +293,7 @@ impl JsStr {
     }
     /// One-code-unit string (Latin-1 range cached).
     pub fn from_unit(u: u16) -> JsStr {
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static UNITS: Vec<JsStr> = (0..256u16).map(|u| JsStr::from_units(vec![u])).collect();
         }
         if u < 256 {
@@ -311,7 +311,7 @@ impl JsStr {
         /// memory (a cache of every index below 65536 held ~5 MB of
         /// strings forever once a script had converted them all).
         const LARGE_SLOTS: usize = 4096;
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static SMALL: Vec<JsStr> = (0..1024u32).map(|i| JsStr::new(&i.to_string())).collect();
             static LARGE: std::cell::RefCell<Vec<(u32, Option<JsStr>)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -348,7 +348,7 @@ impl JsStr {
         buf[10 - n..].to_vec()
     }
     pub fn empty() -> JsStr {
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static EMPTY: JsStr = JsStr::from_inner(StrInner::from_slice(&[]));
         }
         EMPTY.with(|e| e.clone())
@@ -609,7 +609,7 @@ pub mod names {
         ($f:ident, $s:expr) => {
             #[inline]
             pub fn $f() -> PropertyKey {
-                thread_local!(static S: JsStr = JsStr::intern($s));
+                rabbithole_tls::thread_local!(static S: JsStr = JsStr::intern($s));
                 PropertyKey::String(S.with(|s| s.clone()))
             }
         };
@@ -718,7 +718,7 @@ impl Hasher for FxHasher {
 
 pub type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static INTERNED: std::cell::RefCell<std::collections::HashMap<Box<str>, JsStr, FxBuild>> = std::cell::RefCell::new(std::collections::HashMap::default());
 }
 
@@ -734,7 +734,7 @@ struct InternEntry {
     s: Option<JsStr>,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Direct-mapped cache in front of [`INTERNED`]: the interner's table is
     /// large (every identifier compiled), so a lookup there usually misses
     /// the CPU caches, while the names native code asks for again and

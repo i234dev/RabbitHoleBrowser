@@ -2133,7 +2133,7 @@ impl FocusDocument {
 /// the surrounding transition retains control of the selected frame.
 struct WindowFocusPhase(u64);
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static WINDOW_FOCUS_PHASES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 

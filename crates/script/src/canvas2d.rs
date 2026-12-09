@@ -158,7 +158,7 @@ pub struct CanvasStore {
     next: u32,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static FALLBACK_FONTS: RefCell<Option<Rc<FontContext>>> = const { RefCell::new(None) };
 }
 

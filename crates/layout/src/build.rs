@@ -1667,7 +1667,7 @@ fn parse_dimension_attr(v: &str) -> Option<f32> {
 }
 
 /// Marker text for a list item: bullet or counter (with trailing ". ").
-thread_local! {
+rabbithole_tls::thread_local! {
     /// (document, epoch) and the item numbers of the lists seen in it.
     static LIST_NUMBERS: std::cell::RefCell<(usize, u64, HashMap<NodeId, Rc<HashMap<NodeId, i64>>>)> = std::cell::RefCell::new((0, 0, HashMap::new()));
 }

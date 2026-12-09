@@ -273,7 +273,7 @@ impl FontFamily {
         // (Family lists are matched once per font context state: charts
         // repeat the same few on every label.)
         type Key = (usize, (u64, u64), std::sync::Arc<[String]>, u8, u16, bool);
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static CACHE: std::cell::RefCell<std::collections::HashMap<Key, rabbithole_gfx::FontId>> = std::cell::RefCell::new(std::collections::HashMap::new());
         }
         let generic = match self.generic {

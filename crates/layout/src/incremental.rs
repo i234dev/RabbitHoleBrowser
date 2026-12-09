@@ -37,7 +37,7 @@ pub fn take_cache_stats() -> (usize, usize, usize) {
     })
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     pub(crate) static BUILD_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STATS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }

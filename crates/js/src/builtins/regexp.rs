@@ -217,7 +217,7 @@ fn species(_realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> 
 /// literal inside a function compiles once, not on every evaluation.
 fn compiled(pattern: &[u16], flags: &str) -> Result<Rc<Regex>, crate::regex::RegexError> {
     type Cache = std::collections::HashMap<(Box<[u16]>, Box<str>), Rc<Regex>, crate::value::FxBuild>;
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache::default());
     }
     let key: (Box<[u16]>, Box<str>) = (pattern.into(), flags.into());

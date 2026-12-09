@@ -26,7 +26,7 @@ pub enum Hint {
 }
 
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Some realm of this thread has an [[IsHTMLDDA]] object.
     static HTMLDDA_EXISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

@@ -82,7 +82,7 @@ impl CookieContext {
 }
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Test hook: wall-clock skew in microseconds (simulates the clock
     /// stepping back, as NTP or a VM time sync can do).
     static CLOCK_SKEW_US: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };

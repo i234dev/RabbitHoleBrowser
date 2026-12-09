@@ -22,6 +22,7 @@ default = ["jit"]
 jit = ["rabbithole-js/jit", "rabbithole-engine/jit", "rabbithole-agent/jit"]
 
 [dependencies]
+rabbithole-tls.workspace = true
 rabbithole-engine.workspace = true
 rabbithole-gfx.workspace = true
 rabbithole-net.workspace = true

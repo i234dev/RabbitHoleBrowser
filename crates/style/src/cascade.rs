@@ -2087,7 +2087,7 @@ fn parse_unicode_range(text: &str) -> Option<(u32, u32)> {
 
 // ------------------------------------------------------------ custom props
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Attributes of the element being styled while some matched
     /// declaration uses `attr()`.
     static ELEMENT_ATTRS: std::cell::RefCell<Option<Vec<(String, String)>>> = const { std::cell::RefCell::new(None) };
@@ -5140,7 +5140,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Set when `apply_property` meets a property name no handler knows
     /// (read by the `@supports` validator).
     static UNKNOWN_PROPERTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -5188,7 +5188,7 @@ fn probe_apply(base: &ComputedStyle, name: &str, value: &[Token]) -> ComputedSty
 pub fn recognizes_property(name: &str) -> bool {
     if name.starts_with("--") || !rabbithole_css::supports::property_enabled(name) { return false; }
     if name == "all" { return true; }
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static KNOWN: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
     }
     KNOWN.with(|known| {
@@ -5340,7 +5340,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if a != initial {
         return Some(true);
     }
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static PROBE: ComputedStyle = {
             let decls: Vec<Declaration> = SUPPORTS_PROBE
                 .iter()

@@ -3489,7 +3489,7 @@ fn glyph_ink(fonts: &rabbithole_gfx::FontContext, font: rabbithole_gfx::FontId, 
     // a hash of the run without allocating.
     type Key = (usize, u32, u32, u32, bool, u64);
     type Ink = std::rc::Rc<Vec<(f32, f32, f32, f32)>>;
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static INK: std::cell::RefCell<std::collections::HashMap<Key, (Box<str>, Ink)>> = Default::default();
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;

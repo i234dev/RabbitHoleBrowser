@@ -35,19 +35,19 @@ const LAZY_FRAME_MARGIN: f32 = 1250.0;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Cross-frame messages or navigations are queued on this thread's
     /// engines (pages report a timer due now so they get delivered).
     static MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Frames whose realm a parent's script called into since the parent's
     /// last microtask checkpoint (see [`Engine::frame_microtasks`]).
     static TOUCHED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Pages whose child frame is running scripts right now, outermost
     /// first. The running child is detached from its owner (see
     /// [`Engine::with_child`]), so the owner can be reached here without
@@ -55,7 +55,7 @@ thread_local! {
     static ANCESTORS: std::cell::RefCell<Vec<*mut Page>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Child pages detached from their owner while they run (see
     /// [`Engine::with_child`]), innermost last: a realm sharing the agent
     /// of such a page reaches its document here.

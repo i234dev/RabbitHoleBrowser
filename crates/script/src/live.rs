@@ -46,7 +46,7 @@ struct PointLocation {
 
 type PointsBySlot = HashMap<usize, Weak<RefCell<PointOwner>>>;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     // Document identities are arena identities, independent of which realm's
     // local number was used to address a document from a same-origin frame.
     static POINT_OWNERS: RefCell<HashMap<DocumentWeak, PointsBySlot>> = RefCell::new(HashMap::new());

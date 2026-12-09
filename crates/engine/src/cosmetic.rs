@@ -72,7 +72,7 @@ impl Loader {
 /// One selector the CSS parser accepts on its own (a single invalid
 /// selector would otherwise drop the whole selector list).
 fn selector_is_valid(sel: &str) -> bool {
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static CACHE: std::cell::RefCell<HashMap<String, bool>> = std::cell::RefCell::new(HashMap::new());
     }
     if let Some(v) = CACHE.with(|c| c.borrow().get(sel).copied()) {

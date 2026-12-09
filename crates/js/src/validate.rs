@@ -242,7 +242,7 @@ fn run(batch: &Arc<Batch>, jobs: Vec<BodyJob>) {
 }
 
 fn run_one(batch: &Arc<Batch>, job: BodyJob) {
-    thread_local! {
+    rabbithole_tls::thread_local! {
         /// The source of the batch this thread last worked on, shared by
         /// the bodies it parses.
         static SOURCE: std::cell::RefCell<Option<(u64, std::rc::Rc<str>)>> = const { std::cell::RefCell::new(None) };

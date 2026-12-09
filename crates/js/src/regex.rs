@@ -34,7 +34,7 @@ use std::sync::OnceLock;
 #[path = "regex_unicode.rs"]
 mod tables;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Watchdog deadline shared with the VM (see `Realm::set_deadline`):
     /// a runaway match (catastrophic backtracking) gives up once it passes.
     static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };

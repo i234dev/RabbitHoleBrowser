@@ -218,7 +218,7 @@ pub(crate) mod js {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static PATH: Option<String> = std::env::var("RH_JSPROF").ok();
         static TABLE: RefCell<(u64, HashMap<String, (u64, u64)>)> = RefCell::new((0, HashMap::new()));
     }

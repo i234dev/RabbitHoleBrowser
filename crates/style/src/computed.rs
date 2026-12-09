@@ -1154,7 +1154,7 @@ impl FontFeatureProps {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static DEFAULT_BLOCK_ELLIPSIS: std::rc::Rc<str> = std::rc::Rc::from("\u{2026}");
 }
 

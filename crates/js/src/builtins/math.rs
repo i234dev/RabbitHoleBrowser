@@ -4,7 +4,7 @@ use super::*;
 use crate::realm::SYM_TO_STRING_TAG;
 use std::cell::Cell;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static RNG: Cell<u64> = Cell::new(0);
 }
 

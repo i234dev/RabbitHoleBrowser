@@ -155,7 +155,7 @@ impl ConstructionRegistry {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static SCOPED_REGISTRIES: RefCell<HashMap<u64, Weak<Registry>>> = RefCell::default();
 }
 

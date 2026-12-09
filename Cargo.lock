@@ -2171,6 +2171,7 @@ dependencies = [
  "rabbithole-gfx",
  "rabbithole-js",
  "rabbithole-net",
+ "rabbithole-tls",
  "serde",
  "serde_json",
  "softbuffer",
@@ -2221,6 +2222,7 @@ version = "0.2.64"
 dependencies = [
  "rabbithole-dom",
  "rabbithole-html",
+ "rabbithole-tls",
 ]
 
 [[package]]
@@ -2242,6 +2244,7 @@ dependencies = [
  "rabbithole-script",
  "rabbithole-style",
  "rabbithole-svg",
+ "rabbithole-tls",
 ]
 
 [[package]]
@@ -2254,6 +2257,7 @@ dependencies = [
  "image",
  "miniz_oxide 0.8.9",
  "moxcms",
+ "rabbithole-tls",
  "rav1d",
  "rustybuzz",
 ]
@@ -2268,12 +2272,16 @@ dependencies = [
 [[package]]
 name = "rabbithole-jit"
 version = "0.2.64"
+dependencies = [
+ "rabbithole-tls",
+]
 
 [[package]]
 name = "rabbithole-js"
 version = "0.2.64"
 dependencies = [
  "rabbithole-jit",
+ "rabbithole-tls",
  "rabbithole-unicode",
  "windows-sys 0.61.2",
 ]
@@ -2289,6 +2297,7 @@ dependencies = [
  "rabbithole-html",
  "rabbithole-style",
  "rabbithole-svg",
+ "rabbithole-tls",
  "unicode-properties",
 ]
 
@@ -2311,6 +2320,7 @@ dependencies = [
  "brotli-decompressor",
  "flate2",
  "rabbithole-adblock",
+ "rabbithole-tls",
  "rabbithole-unicode",
  "rustls",
  "ruzstd",
@@ -2349,6 +2359,7 @@ dependencies = [
  "rabbithole-net",
  "rabbithole-rtc",
  "rabbithole-style",
+ "rabbithole-tls",
  "rabbithole-wasm-js",
  "rabbithole-webgl",
  "ring",
@@ -2364,6 +2375,7 @@ dependencies = [
  "rabbithole-dom",
  "rabbithole-gfx",
  "rabbithole-html",
+ "rabbithole-tls",
 ]
 
 [[package]]
@@ -2375,6 +2387,14 @@ dependencies = [
  "rabbithole-gfx",
  "rabbithole-html",
  "rabbithole-style",
+ "rabbithole-tls",
+]
+
+[[package]]
+name = "rabbithole-tls"
+version = "0.2.64"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2386,6 +2406,7 @@ name = "rabbithole-wasm"
 version = "0.2.64"
 dependencies = [
  "rabbithole-jit",
+ "rabbithole-tls",
 ]
 
 [[package]]
@@ -2393,6 +2414,7 @@ name = "rabbithole-wasm-js"
 version = "0.2.64"
 dependencies = [
  "rabbithole-js",
+ "rabbithole-tls",
  "rabbithole-wasm",
 ]
 

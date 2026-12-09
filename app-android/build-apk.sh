@@ -80,6 +80,13 @@ ${CARGO:-cargo} build -p rabbithole-android --target $TARGET --profile "$PROFILE
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 SO="$TARGET_DIR/$TARGET/$PROFILE/librabbithole.so"
 [ -f "$SO" ] || { echo "missing $SO" >&2; exit 1; }
+# Each std::thread_local! takes one of the process's 128 pthread keys on
+# Android (shared with the system libraries); running out aborts. The
+# engine's variables share one key (rabbithole-tls); what remains is std
+# and dependencies.
+TLS_KEYS=$("$TC/llvm-nm" "$SO" | grep -c '__RUST_STD_INTERNAL_VAL' || true)
+echo "std thread_local! keys: $TLS_KEYS"
+[ "$TLS_KEYS" -le 40 ] || { echo "too many std thread_local! variables ($TLS_KEYS > 40): use rabbithole_tls::thread_local!" >&2; exit 1; }
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

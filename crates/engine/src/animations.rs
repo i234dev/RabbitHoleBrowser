@@ -1739,7 +1739,7 @@ fn keyword_size(keywords: bool, l: Length, max: bool) -> Length {
     };
     const HARD: [&str; 5] = ["auto", "min-content", "max-content", "fit-content", "stretch"];
     const SOFT: [&str; 5] = ["~auto", "~min-content", "~max-content", "~fit-content", "~stretch"];
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static CACHE: std::cell::RefCell<[Option<Length>; 10]> = const { std::cell::RefCell::new([None; 10]) };
     }
     let slot = keyword + if keywords { 0 } else { 5 };
@@ -3258,7 +3258,7 @@ fn transition_for(style: &ComputedStyle, i: usize) -> Option<&rabbithole_style::
     style.transitions.iter().rev().find(|t| covered_props(&t.property)[i])
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Which properties of [`ALL`] each `transition-property` name covers.
     static COVERED: std::cell::RefCell<HashMap<String, Rc<[bool]>>> = std::cell::RefCell::new(HashMap::new());
 }

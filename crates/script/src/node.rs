@@ -995,7 +995,7 @@ pub(crate) fn run_script_element_sync(realm: &mut Realm, n: NodeRef) {
     run_script_element_with(realm, n, true)
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The script being prepared by its children changed steps.
     static CHILDREN_PREPARED: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
 }

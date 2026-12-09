@@ -27,6 +27,7 @@ rabbithole-wasm-js = { path = "crates/wasm-js" }
 rabbithole-media = { path = "crates/media" }
 rabbithole-unicode = { path = "crates/unicode" }
 rabbithole-adblock = { path = "crates/adblock" }
+rabbithole-tls = { path = "crates/tls" }
 
 [profile.release]
 opt-level = 3
