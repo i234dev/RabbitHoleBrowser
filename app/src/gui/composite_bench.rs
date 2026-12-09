@@ -245,7 +245,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             cpu.push(thread_cpu_ms() - cpu0);
             presented += 1;
             if let (Some(c), Some(n)) = (compositor.as_mut(), opt.check_every) {
-                if presented % n == 0 {
+                // `Frame::present` ignores layer properties: only compare identity frames.
+                let identity = f.layer_props.iter().all(|p| p.is_identity());
+                if presented % n == 0 && identity {
                     let px = c.backend.read_pixels(area_i);
                     reference.clear(CHROME);
                     f.present(&mut reference, area, (0.0, scroll), 1.0);
