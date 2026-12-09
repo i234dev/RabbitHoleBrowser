@@ -541,7 +541,9 @@ impl Coefficients {
     fn row_420(self, y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8]) {
         #[cfg(target_arch = "x86_64")]
         let first = self.row_420_sse2(y, u, v, dst);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        let first = self.row_neon(y, Chroma::Planar(u, v), dst);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let first = 0;
         for x in first..y.len() {
             let pixel = self.pixel(y[x].into(), i32::from(u[x / 2]) - 128, i32::from(v[x / 2]) - 128);
@@ -592,6 +594,87 @@ impl Coefficients {
             count
         }
     }
+}
+
+impl Coefficients {
+    /// One row of semi-planar 4:2:0 (`uv` holds interleaved chroma pairs,
+    /// U first unless `swap`), without a separate de-interleave pass.
+    fn row_semi_planar(self, y: &[u8], uv: &[u8], swap: bool, dst: &mut [u8]) {
+        #[cfg(target_arch = "aarch64")]
+        let first = self.row_neon(y, Chroma::Interleaved(uv, swap), dst);
+        #[cfg(not(target_arch = "aarch64"))]
+        let first = 0;
+        for x in first..y.len() {
+            let (a, b) = (uv[2 * (x / 2)], uv[2 * (x / 2) + 1]);
+            let (u, v) = if swap { (b, a) } else { (a, b) };
+            let pixel = self.pixel(y[x].into(), i32::from(u) - 128, i32::from(v) - 128);
+            dst[4 * x..4 * x + 4].copy_from_slice(&pixel);
+        }
+    }
+
+    /// NEON conversion of 16 pixels per step with the same fixed-point
+    /// arithmetic as `pixel`; returns how many pixels were written.
+    #[cfg(target_arch = "aarch64")]
+    fn row_neon(self, y: &[u8], chroma: Chroma, dst: &mut [u8]) -> usize {
+        use std::arch::aarch64::*;
+        let (yk, crr, cbb, cgr, cgb) = (self.yk as i16, self.crr as i16, self.cbb as i16, self.cgr as i16, self.cgb as i16);
+        // Eight pixels: luma minus offset, chroma already centred and widened.
+        // SAFETY: NEON is part of the aarch64 baseline; the callers below
+        // only pass vectors read from in-bounds slices.
+        unsafe {
+            let convert = |y: int16x8_t, u: int16x8_t, v: int16x8_t| -> uint8x8x4_t {
+                let channel = |lo: int32x4_t, hi: int32x4_t| {
+                    let f = |a: int32x4_t| vqmovun_s32(vshrq_n_s32::<10>(a));
+                    vqmovn_u16(vcombine_u16(f(lo), f(hi)))
+                };
+                let (yl, yh) = (vmull_n_s16(vget_low_s16(y), yk), vmull_n_s16(vget_high_s16(y), yk));
+                let r = channel(vmlal_n_s16(yl, vget_low_s16(v), crr), vmlal_n_s16(yh, vget_high_s16(v), crr));
+                let b = channel(vmlal_n_s16(yl, vget_low_s16(u), cbb), vmlal_n_s16(yh, vget_high_s16(u), cbb));
+                let gl = vmlsl_n_s16(vmlsl_n_s16(yl, vget_low_s16(v), cgr), vget_low_s16(u), cgb);
+                let gh = vmlsl_n_s16(vmlsl_n_s16(yh, vget_high_s16(v), cgr), vget_high_s16(u), cgb);
+                let g = channel(gl, gh);
+                uint8x8x4_t(r, g, b, vdup_n_u8(255))
+            };
+            let yo = vdupq_n_s16(self.yo as i16);
+            let centre = vdupq_n_s16(128);
+            let mut x = 0;
+            while x + 16 <= y.len() && dst.len() >= 4 * (x + 16) {
+                let (cu, cv) = match chroma {
+                    Chroma::Planar(u, v) => {
+                        if u.len() < x / 2 + 8 || v.len() < x / 2 + 8 {
+                            break;
+                        }
+                        (vld1_u8(u.as_ptr().add(x / 2)), vld1_u8(v.as_ptr().add(x / 2)))
+                    }
+                    Chroma::Interleaved(uv, swap) => {
+                        if uv.len() < 2 * (x / 2 + 8) {
+                            break;
+                        }
+                        let p = vld2_u8(uv.as_ptr().add(x));
+                        if swap { (p.1, p.0) } else { (p.0, p.1) }
+                    }
+                };
+                let cu = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cu)), centre);
+                let cv = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(cv)), centre);
+                let (u2, v2) = (vzipq_s16(cu, cu), vzipq_s16(cv, cv));
+                let luma = vld1q_u8(y.as_ptr().add(x));
+                let y_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(luma))), yo);
+                let y_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(luma))), yo);
+                vst4_u8(dst.as_mut_ptr().add(4 * x), convert(y_lo, u2.0, v2.0));
+                vst4_u8(dst.as_mut_ptr().add(4 * x + 32), convert(y_hi, u2.1, v2.1));
+                x += 16;
+            }
+            x
+        }
+    }
+}
+
+/// Chroma source of a row for the NEON converter.
+#[cfg(target_arch = "aarch64")]
+enum Chroma<'a> {
+    Planar(&'a [u8], &'a [u8]),
+    /// Interleaved pairs; true when V comes first.
+    Interleaved(&'a [u8], bool),
 }
 
 /// Planar YUV → RGBA (integer arithmetic).
@@ -652,6 +735,22 @@ pub(crate) fn nv12_to_rgba(data: &[u8], stride: usize, w: usize, h: usize, uv_of
         }
     }
     yuv_to_rgba(&Planes { y: data, u: &u, v: &v, strides: [stride, cw, cw], hbd: false, shift: 0 }, w, h, 1, 1, m, false)
+}
+
+/// Semi-planar 4:2:0 (NV12, or NV21 with `swap_uv`) → RGBA, reading the
+/// interleaved chroma rows directly. `y` and `uv` start at the top-left
+/// visible sample of their planes; strides are in bytes.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn semi_planar_to_rgba_rows(y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize, w: usize, h: usize, m: Matrix, full: bool, swap_uv: bool) -> Option<Vec<u8>> {
+    let coeff = Coefficients::new(m, full);
+    let cw2 = w.div_ceil(2) * 2;
+    let mut rgba = vec![255u8; w * h * 4];
+    for row in 0..h {
+        let ys = y.get(row * y_stride..row * y_stride + w)?;
+        let cs = uv.get((row / 2) * uv_stride..(row / 2) * uv_stride + cw2)?;
+        coeff.row_semi_planar(ys, cs, swap_uv, &mut rgba[row * w * 4..(row + 1) * w * 4]);
+    }
+    Some(rgba)
 }
 
 /// A streaming AV1 decoder.
@@ -857,4 +956,38 @@ fn length_prefixed_samples_with_start_code_like_lengths_are_not_annexb() {
     // Real Annex B still splits on start codes.
     let annexb = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88];
     assert_eq!(h264_nals(&annexb).collect::<Vec<_>>(), vec![&[0x67, 0x42][..], &[0x65, 0x88][..]]);
+}
+
+#[cfg(test)]
+#[test]
+fn semi_planar_rows_match_the_scalar_pixel_path() {
+    // Odd and even widths, odd height, padded strides, NV12 and NV21, with
+    // pseudo-random samples covering the clamped extremes.
+    let mut seed = 0x1234_5678u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    };
+    for (w, h) in [(37usize, 5usize), (64, 4), (1, 1), (50, 3), (33, 2)] {
+        let (ys, uvs) = (w + 7, w.div_ceil(2) * 2 + 6);
+        let y: Vec<u8> = (0..ys * h).map(|_| next()).collect();
+        let uv: Vec<u8> = (0..uvs * h.div_ceil(2)).map(|_| next()).collect();
+        for m in [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020] {
+            for full in [false, true] {
+                for swap in [false, true] {
+                    let out = semi_planar_to_rgba_rows(&y, ys, &uv, uvs, w, h, m, full, swap).unwrap();
+                    let coeff = Coefficients::new(m, full);
+                    for row in 0..h {
+                        for x in 0..w {
+                            let (a, b) = (uv[(row / 2) * uvs + 2 * (x / 2)], uv[(row / 2) * uvs + 2 * (x / 2) + 1]);
+                            let (u, v) = if swap { (b, a) } else { (a, b) };
+                            let want = coeff.pixel(y[row * ys + x].into(), i32::from(u) - 128, i32::from(v) - 128);
+                            assert_eq!(out[(row * w + x) * 4..(row * w + x) * 4 + 4], want, "{w}x{h} {row},{x} swap {swap} full {full}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(semi_planar_to_rgba_rows(&[0; 4], 2, &[0; 2], 2, 2, 4, Matrix::Bt601, false, false).is_none());
 }

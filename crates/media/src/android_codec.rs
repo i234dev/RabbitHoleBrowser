@@ -4,9 +4,11 @@
 //! unsupported and the player shows the poster. Output is read from
 //! `ByteBuffer`s (no surface) and converted to RGBA on the CPU.
 
-use crate::video::{avcc_parameter_sets, h264_sps_dimensions, h264_to_annexb, yuv_to_rgba, Matrix, Planes, VideoDecoder, VideoFrame};
+use crate::video::{avcc_parameter_sets, h264_sps_dimensions, h264_to_annexb, semi_planar_to_rgba_rows, yuv_to_rgba, Matrix, Planes, VideoDecoder, VideoFrame};
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_long, c_void, CStr};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 mod aac;
 pub use aac::AndroidAacDecoder;
@@ -29,6 +31,21 @@ const COLOR_FORMAT_I420_PACKED: i32 = 20;
 /// `OMX_TI_COLOR_FormatYUV420PackedSemiPlanar`, reported by some devices
 /// for NV12.
 const COLOR_FORMAT_TI_NV12: i32 = 0x7F00_0100;
+/// `QOMX_COLOR_FormatYUV420PackedSemiPlanar32m` (Qualcomm): linear NV12 with
+/// 32-aligned rows; stride and slice height come from the output format.
+/// The tiled Qualcomm (`0x7FA30C03`), MediaTek (`0x7F000789`) and Samsung
+/// tiled (`0x7FC00002`) formats are not converted: the decoder is reopened
+/// asking for the next colour format in `COLOR_REQUESTS` instead.
+const COLOR_FORMAT_QCOM_NV12_32M: i32 = 0x7FA3_0C04;
+/// Colour formats asked for at configure time, in order. Devices that hand
+/// back a vendor layout we cannot read for one request are reopened with the
+/// next. NV12 first: it is the one every hardware decoder implements and the
+/// one with a linear layout.
+const COLOR_REQUESTS: [i32; 3] = [COLOR_FORMAT_NV12, COLOR_FORMAT_FLEXIBLE, COLOR_FORMAT_I420];
+/// Access units kept while no picture has come out, to replay after a reopen.
+const REPLAY_LIMIT: usize = 64;
+/// Interval of the periodic timing line in logcat.
+const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -62,6 +79,10 @@ struct Api {
     output_buffer: unsafe extern "C" fn(*mut Codec, usize, *mut usize) -> *mut u8,
     release_output: unsafe extern "C" fn(*mut Codec, usize, bool) -> i32,
     output_format: unsafe extern "C" fn(*mut Codec) -> *mut Format,
+    /// API 28+: `AMediaCodec_getName` / `AMediaCodec_releaseName`.
+    get_name: Option<unsafe extern "C" fn(*mut Codec, *mut *mut c_char) -> i32>,
+    release_name: Option<unsafe extern "C" fn(*mut c_char)>,
+    create_by_name: Option<unsafe extern "C" fn(*const c_char) -> *mut Codec>,
 }
 
 fn api() -> Option<&'static Api> {
@@ -96,6 +117,9 @@ fn api() -> Option<&'static Api> {
                 output_buffer: sym!("AMediaCodec_getOutputBuffer"),
                 release_output: sym!("AMediaCodec_releaseOutputBuffer"),
                 output_format: sym!("AMediaCodec_getOutputFormat"),
+                get_name: lib.get(b"AMediaCodec_getName\0").ok().map(|s| *s),
+                release_name: lib.get(b"AMediaCodec_releaseName\0").ok().map(|s| *s),
+                create_by_name: lib.get(b"AMediaCodec_createCodecByName\0").ok().map(|s| *s),
             };
             std::mem::forget(lib);
             Some(api)
@@ -144,6 +168,104 @@ fn logcat(msg: &str) {
     }
 }
 
+/// Name of the component behind `codec` (API 28+), for logs.
+fn codec_name(api: &Api, codec: *mut Codec) -> Option<String> {
+    let (get, release) = (api.get_name?, api.release_name?);
+    let mut name: *mut c_char = std::ptr::null_mut();
+    // SAFETY: live codec; the returned string is NUL-terminated and released below.
+    unsafe {
+        if get(codec, &mut name) != 0 || name.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(name).to_string_lossy().into_owned();
+        release(name);
+        Some(s)
+    }
+}
+
+fn is_software(name: &str) -> bool {
+    name.starts_with("OMX.google.") || name.starts_with("c2.android.")
+}
+
+/// Hardware H.264 decoder names of the common SoC families, tried when the
+/// default decoder for the type is a software one. The NDK has no codec list
+/// below API 29, so these are guesses that simply fail when absent.
+const HARDWARE_NAMES: [&CStr; 5] = [c"c2.qti.avc.decoder", c"c2.mtk.avc.decoder", c"c2.exynos.h264.decoder", c"OMX.qcom.video.decoder.avc", c"OMX.Exynos.avc.dec"];
+
+/// Create, configure and start an H.264 decoder asking for `color_format`.
+fn create_codec(api: &Api, width: usize, height: usize, param_sets: &[Vec<u8>], color_format: i32) -> Option<*mut Codec> {
+    // SAFETY: the default decoder for the type; deleted on every failure path
+    // inside `configure_codec`.
+    let default = unsafe { (api.create_decoder)(c"video/avc".as_ptr()) };
+    if default.is_null() {
+        return None;
+    }
+    let name = codec_name(api, default);
+    if name.as_deref().is_some_and(is_software) {
+        logcat(&format!("default h264 decoder {} is software; looking for a hardware one", name.as_deref().unwrap_or("?")));
+        if let Some(by_name) = api.create_by_name {
+            for hw in HARDWARE_NAMES {
+                // SAFETY: valid C string.
+                let c = unsafe { by_name(hw.as_ptr()) };
+                if c.is_null() {
+                    continue;
+                }
+                if configure_codec(api, c, width, height, param_sets, color_format) {
+                    logcat(&format!("h264 decoder {} (hardware), color-format request {color_format:#x}", hw.to_string_lossy()));
+                    // SAFETY: the unused default decoder is deleted once.
+                    unsafe { (api.delete)(default) };
+                    return Some(c);
+                }
+            }
+        }
+    }
+    if configure_codec(api, default, width, height, param_sets, color_format) {
+        logcat(&format!("h264 decoder {}, color-format request {color_format:#x}", name.as_deref().unwrap_or("(name unavailable below API 28)")));
+        Some(default)
+    } else {
+        None
+    }
+}
+
+/// Configure and start `codec`; deletes it on failure.
+fn configure_codec(api: &Api, codec: *mut Codec, width: usize, height: usize, param_sets: &[Vec<u8>], color_format: i32) -> bool {
+    // SAFETY: NDK calls with valid C strings and live handles; the format is
+    // deleted and the codec deleted on each failure path.
+    unsafe {
+        let format = (api.format_new)();
+        if format.is_null() {
+            (api.delete)(codec);
+            return false;
+        }
+        (api.format_set_string)(format, c"mime".as_ptr(), c"video/avc".as_ptr());
+        (api.format_set_i32)(format, c"width".as_ptr(), width as i32);
+        (api.format_set_i32)(format, c"height".as_ptr(), height as i32);
+        (api.format_set_i32)(format, c"color-format".as_ptr(), color_format);
+        let mut csd = [Vec::new(), Vec::new()];
+        for ps in param_sets {
+            let slot = match ps.first().map(|b| b & 0x1f) {
+                Some(7) if csd[0].is_empty() => 0,
+                Some(8) if csd[1].is_empty() => 1,
+                _ => continue,
+            };
+            csd[slot].extend_from_slice(&[0, 0, 0, 1]);
+            csd[slot].extend_from_slice(ps);
+        }
+        for (key, data) in [(c"csd-0", &csd[0]), (c"csd-1", &csd[1])] {
+            if !data.is_empty() {
+                (api.format_set_buffer)(format, key.as_ptr(), data.as_ptr().cast(), data.len());
+            }
+        }
+        let status = (api.configure)(codec, format, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        (api.format_delete)(format);
+        if status != 0 || (api.start)(codec) != 0 {
+            (api.delete)(codec);
+            return false;
+        }
+        true
+    }
+}
+
 /// How the decoder lays out its output picture.
 #[derive(Clone, Copy)]
 struct OutputLayout {
@@ -167,6 +289,72 @@ pub struct AndroidH264Decoder {
     /// No picture has come out since the start or the last flush: wait a
     /// little for the first one.
     awaiting_first: bool,
+    /// Index into `COLOR_REQUESTS` of the colour format the codec was opened with.
+    request: usize,
+    /// Access units not yet handed to the codec (no free input buffer), in order.
+    pending: VecDeque<Unit>,
+    /// Access units queued since the open or flush while no picture has been
+    /// converted yet, so a reopen can replay them.
+    history: Vec<Unit>,
+    got_picture: bool,
+    /// The codec produced a layout we cannot convert.
+    unsupported: bool,
+    stats: Stats,
+}
+
+/// One access unit (or the end-of-stream marker) on its way to the codec.
+#[derive(Clone)]
+struct Unit {
+    data: Vec<u8>,
+    pts_us: u64,
+    flags: u32,
+}
+
+/// Per-decoder counters, logged to logcat every `STATS_INTERVAL`.
+struct Stats {
+    since: Instant,
+    calls: u32,
+    queued: u32,
+    /// Units that could not be queued because the buffer was too small.
+    dropped: u32,
+    /// Times no input buffer was free.
+    input_stalls: u32,
+    max_pending: usize,
+    outputs: u32,
+    drain_ms: f64,
+    drain_max_ms: f64,
+    convert_ms: f64,
+    convert_max_ms: f64,
+}
+
+impl Stats {
+    fn new() -> Stats {
+        Stats { since: Instant::now(), calls: 0, queued: 0, dropped: 0, input_stalls: 0, max_pending: 0, outputs: 0, drain_ms: 0.0, drain_max_ms: 0.0, convert_ms: 0.0, convert_max_ms: 0.0 }
+    }
+
+    fn report(&mut self, tag: usize) {
+        let secs = self.since.elapsed();
+        if secs < STATS_INTERVAL {
+            return;
+        }
+        let n = self.outputs.max(1) as f64;
+        logcat(&format!(
+            "h264 #{tag:x} {:.0}s: decode calls {} queued {} dropped {} input stalls {} max pending {} outputs {} ({:.1}/s) drain avg {:.2} max {:.2} ms convert avg {:.2} max {:.2} ms",
+            secs.as_secs_f64(),
+            self.calls,
+            self.queued,
+            self.dropped,
+            self.input_stalls,
+            self.max_pending,
+            self.outputs,
+            self.outputs as f64 / secs.as_secs_f64(),
+            (self.drain_ms - self.convert_ms) / n,
+            self.drain_max_ms,
+            self.convert_ms / n,
+            self.convert_max_ms,
+        ));
+        *self = Stats::new();
+    }
 }
 
 // SAFETY: the codec is only used from the thread that owns the decoder
@@ -174,7 +362,7 @@ pub struct AndroidH264Decoder {
 unsafe impl Send for AndroidH264Decoder {}
 
 static UNSUPPORTED_FORMAT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static FORMAT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERSIZE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl AndroidH264Decoder {
     /// A decoder for the stream described by the container's avcC record.
@@ -186,45 +374,48 @@ impl AndroidH264Decoder {
 
     fn open(width: usize, height: usize, param_sets: &[Vec<u8>]) -> Option<AndroidH264Decoder> {
         let api = api()?;
-        // SAFETY: NDK calls with valid C strings and live handles; every
-        // handle created here is deleted on each failure path.
-        unsafe {
-            let codec = (api.create_decoder)(c"video/avc".as_ptr());
-            if codec.is_null() {
-                return None;
-            }
-            let format = (api.format_new)();
-            if format.is_null() {
-                (api.delete)(codec);
-                return None;
-            }
-            (api.format_set_string)(format, c"mime".as_ptr(), c"video/avc".as_ptr());
-            (api.format_set_i32)(format, c"width".as_ptr(), width as i32);
-            (api.format_set_i32)(format, c"height".as_ptr(), height as i32);
-            (api.format_set_i32)(format, c"color-format".as_ptr(), COLOR_FORMAT_FLEXIBLE);
-            let mut csd = [Vec::new(), Vec::new()];
-            for ps in param_sets {
-                let slot = match ps.first().map(|b| b & 0x1f) {
-                    Some(7) if csd[0].is_empty() => 0,
-                    Some(8) if csd[1].is_empty() => 1,
-                    _ => continue,
-                };
-                csd[slot].extend_from_slice(&[0, 0, 0, 1]);
-                csd[slot].extend_from_slice(ps);
-            }
-            for (key, data) in [(c"csd-0", &csd[0]), (c"csd-1", &csd[1])] {
-                if !data.is_empty() {
-                    (api.format_set_buffer)(format, key.as_ptr(), data.as_ptr().cast(), data.len());
+        // Fall through the colour requests until one configures and starts.
+        let (request, codec) = (0..COLOR_REQUESTS.len()).find_map(|i| create_codec(api, width, height, param_sets, COLOR_REQUESTS[i]).map(|c| (i, c)))?;
+        Some(AndroidH264Decoder {
+            api,
+            codec,
+            param_sets: param_sets.to_vec(),
+            layout: None,
+            width,
+            height,
+            awaiting_first: true,
+            request,
+            pending: VecDeque::new(),
+            history: Vec::new(),
+            got_picture: false,
+            unsupported: false,
+            stats: Stats::new(),
+        })
+    }
+
+    /// The codec handed back a layout we cannot read: reopen it asking for the
+    /// next colour format and replay what was queued so far.
+    fn reopen_next(&mut self) -> bool {
+        self.unsupported = false;
+        let mut replay: VecDeque<Unit> = std::mem::take(&mut self.history).into();
+        replay.extend(self.pending.drain(..));
+        for next in self.request + 1..COLOR_REQUESTS.len() {
+            if let Some(codec) = create_codec(self.api, self.width, self.height, &self.param_sets, COLOR_REQUESTS[next]) {
+                // SAFETY: the old codec is stopped and deleted exactly once.
+                unsafe {
+                    (self.api.stop)(self.codec);
+                    (self.api.delete)(self.codec);
                 }
+                self.codec = codec;
+                self.request = next;
+                self.layout = None;
+                self.awaiting_first = true;
+                self.pending = replay;
+                logcat(&format!("reopened the decoder asking for colour format {:#x}", COLOR_REQUESTS[next]));
+                return true;
             }
-            let status = (api.configure)(codec, format, std::ptr::null_mut(), std::ptr::null_mut(), 0);
-            (api.format_delete)(format);
-            if status != 0 || (api.start)(codec) != 0 {
-                (api.delete)(codec);
-                return None;
-            }
-            Some(AndroidH264Decoder { api, codec, param_sets: param_sets.to_vec(), layout: None, width, height, awaiting_first: true })
         }
+        false
     }
 
     /// Read the picture layout from the codec's current output format.
@@ -267,22 +458,23 @@ impl AndroidH264Decoder {
             let full_range = get(c"color-range") == Some(1);
             (api.format_delete)(f);
             let layout = OutputLayout { color_format, stride, slice_height, crop, matrix, full_range };
-            log_once(&FORMAT_LOGGED, &format!("output color-format {:#x} stride {} slice-height {} crop {:?} full-range {}", layout.color_format, layout.stride, layout.slice_height, layout.crop, layout.full_range));
+            logcat(&format!("output color-format {:#x} stride {} slice-height {} crop {:?} full-range {}", layout.color_format, layout.stride, layout.slice_height, layout.crop, layout.full_range));
             self.layout = Some(layout);
         }
     }
 
     /// Convert one output buffer to RGBA.
-    fn convert(&self, data: &[u8], pts_us: i64) -> Option<VideoFrame> {
+    fn convert(&mut self, data: &[u8], pts_us: i64) -> Option<VideoFrame> {
         let l = self.layout?;
         let (cl, ct, w, h) = l.crop;
         let conversion = crate::video_stats::clock();
         let (stride, sh) = (l.stride, l.slice_height);
         let rgba = match l.color_format {
-            COLOR_FORMAT_NV12 | COLOR_FORMAT_NV12_PACKED | COLOR_FORMAT_TI_NV12 | COLOR_FORMAT_FLEXIBLE => semi_planar_to_rgba(data, stride, sh, (cl, ct, w, h), l.matrix, l.full_range, false),
+            COLOR_FORMAT_NV12 | COLOR_FORMAT_NV12_PACKED | COLOR_FORMAT_TI_NV12 | COLOR_FORMAT_QCOM_NV12_32M | COLOR_FORMAT_FLEXIBLE => semi_planar_to_rgba(data, stride, sh, (cl, ct, w, h), l.matrix, l.full_range, false),
             COLOR_FORMAT_I420 | COLOR_FORMAT_I420_PACKED => planar_to_rgba(data, stride, sh, (cl, ct, w, h), l.matrix, l.full_range),
             other => {
-                log_once(&UNSUPPORTED_FORMAT_LOGGED, &format!("unsupported output color format {other:#x}; frames skipped"));
+                log_once(&UNSUPPORTED_FORMAT_LOGGED, &format!("unsupported output color format {other:#x}; trying the next requested format"));
+                self.unsupported = true;
                 return None;
             }
         }?;
@@ -294,19 +486,22 @@ impl AndroidH264Decoder {
     fn drain(&mut self, out: &mut Vec<VideoFrame>, first_wait_us: i64) -> bool {
         let api = self.api;
         let mut wait = first_wait_us;
+        let started = Instant::now();
+        let before = self.stats.convert_ms;
+        let mut eos = false;
         for _ in 0..64 {
             let mut info = AMediaCodecBufferInfo::default();
             // SAFETY: live codec; `info` is a valid out pointer.
             let idx = unsafe { (api.dequeue_output)(self.codec, &mut info, wait) };
             wait = 0;
             match idx {
-                INFO_TRY_AGAIN_LATER => return false,
+                INFO_TRY_AGAIN_LATER => break,
                 INFO_OUTPUT_FORMAT_CHANGED => {
                     self.read_output_format();
                     continue;
                 }
                 INFO_OUTPUT_BUFFERS_CHANGED => continue,
-                i if i < 0 => return false,
+                i if i < 0 => break,
                 i => {
                     let i = i as usize;
                     if self.layout.is_none() {
@@ -323,8 +518,16 @@ impl AndroidH264Decoder {
                             let end = (off + size).min(cap);
                             if off < end {
                                 let data = std::slice::from_raw_parts(p.add(off), end - off);
-                                if let Some(f) = self.convert(data, info.presentation_time_us) {
+                                let t = Instant::now();
+                                let frame = self.convert(data, info.presentation_time_us);
+                                let ms = t.elapsed().as_secs_f64() * 1e3;
+                                if let Some(f) = frame {
+                                    self.stats.convert_ms += ms;
+                                    self.stats.convert_max_ms = self.stats.convert_max_ms.max(ms);
+                                    self.stats.outputs += 1;
                                     self.awaiting_first = false;
+                                    self.got_picture = true;
+                                    self.history.clear();
                                     out.push(f);
                                 }
                             }
@@ -332,38 +535,78 @@ impl AndroidH264Decoder {
                         (api.release_output)(self.codec, i, false);
                     }
                     if info.flags & BUFFER_FLAG_END_OF_STREAM != 0 {
-                        return true;
+                        eos = true;
+                        break;
                     }
                 }
             }
+            if self.unsupported {
+                break;
+            }
         }
-        false
+        let total = started.elapsed().as_secs_f64() * 1e3;
+        let own = total - (self.stats.convert_ms - before);
+        self.stats.drain_ms += total;
+        self.stats.drain_max_ms = self.stats.drain_max_ms.max(own);
+        eos
     }
 
-    /// Queue one input buffer; false if none became available.
-    fn queue(&mut self, data: &[u8], pts_us: u64, flags: u32, out: &mut Vec<VideoFrame>) -> bool {
+    /// Hand pending units to the codec, in order, for at most `budget`. A unit
+    /// that finds no free input buffer stays pending and is retried on the
+    /// next call; units are never dropped for lack of a buffer (a missing
+    /// reference breaks every following picture up to the next key frame).
+    fn pump(&mut self, out: &mut Vec<VideoFrame>, budget: Duration) {
         let api = self.api;
-        for _ in 0..5 {
-            // SAFETY: live codec; the input buffer is valid until queued and
-            // the copy is bounded by its capacity.
-            unsafe {
-                let idx = (api.dequeue_input)(self.codec, 10_000);
-                if idx >= 0 {
-                    let mut cap = 0usize;
-                    let p = (api.input_buffer)(self.codec, idx as usize, &mut cap);
-                    if p.is_null() || cap < data.len() {
-                        // Cannot hold the access unit: hand the buffer back empty.
-                        (api.queue_input)(self.codec, idx as usize, 0, 0, pts_us, 0);
-                        return false;
-                    }
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
-                    return (api.queue_input)(self.codec, idx as usize, 0, data.len(), pts_us, flags) == 0;
+        let started = Instant::now();
+        while !self.pending.is_empty() {
+            // SAFETY: live codec.
+            let mut idx = unsafe { (api.dequeue_input)(self.codec, 0) };
+            if idx < 0 {
+                self.stats.input_stalls += 1;
+                // The codec may be waiting for us to take pictures.
+                self.drain(out, 0);
+                if self.unsupported {
+                    return;
+                }
+                // SAFETY: live codec.
+                idx = unsafe { (api.dequeue_input)(self.codec, 5_000) };
+            }
+            if idx < 0 {
+                if started.elapsed() >= budget {
+                    return;
+                }
+                continue;
+            }
+            self.queue_at(idx as usize);
+        }
+    }
+
+    /// Copy the front pending unit into input buffer `idx` and queue it.
+    fn queue_at(&mut self, idx: usize) -> bool {
+        let api = self.api;
+        let Some(unit) = self.pending.pop_front() else { return false };
+        // SAFETY: `idx` was just dequeued from the live codec; the copy is
+        // bounded by the buffer's capacity.
+        unsafe {
+            let mut cap = 0usize;
+            let p = (api.input_buffer)(self.codec, idx, &mut cap);
+            if p.is_null() || cap < unit.data.len() {
+                // Cannot hold the access unit: hand the buffer back empty.
+                (api.queue_input)(self.codec, idx, 0, 0, unit.pts_us, 0);
+                self.stats.dropped += 1;
+                log_once(&OVERSIZE_LOGGED, &format!("access unit of {} bytes does not fit the {} byte input buffer; dropped", unit.data.len(), cap));
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(unit.data.as_ptr(), p, unit.data.len());
+            let ok = (api.queue_input)(self.codec, idx, 0, unit.data.len(), unit.pts_us, unit.flags) == 0;
+            if ok {
+                self.stats.queued += 1;
+                if !self.got_picture && unit.flags == 0 && self.history.len() < REPLAY_LIMIT {
+                    self.history.push(unit);
                 }
             }
-            // No free input buffer: the codec is waiting for us to take pictures.
-            self.drain(out, 0);
+            ok
         }
-        false
     }
 }
 
@@ -384,39 +627,60 @@ impl VideoDecoder for AndroidH264Decoder {
         if annexb.is_empty() {
             return out;
         }
+        self.stats.calls += 1;
         let pts_us = (pts * 1e6).round() as i64 as u64;
-        self.queue(&annexb, pts_us, 0, &mut out);
+        self.pending.push_back(Unit { data: annexb, pts_us, flags: 0 });
+        self.stats.max_pending = self.stats.max_pending.max(self.pending.len());
+        // A long backlog means the codec is behind: wait for it instead of
+        // letting the backlog grow without bound.
+        let budget = if self.pending.len() > 8 { Duration::from_millis(250) } else { Duration::from_millis(20) };
+        self.pump(&mut out, budget);
         let wait = if self.awaiting_first { 5_000 } else { 0 };
         self.drain(&mut out, wait);
+        if self.unsupported && !self.reopen_next() {
+            // Nothing else to ask for: keep skipping frames quietly.
+            self.unsupported = false;
+        }
+        self.stats.report(self as *const Self as usize);
         out
     }
 
     fn end_of_stream(&mut self) -> Vec<VideoFrame> {
         let mut frames = Vec::new();
-        if self.queue(&[], 0, BUFFER_FLAG_END_OF_STREAM, &mut frames) {
-            let start = std::time::Instant::now();
-            while start.elapsed() < std::time::Duration::from_secs(1) {
+        self.pending.push_back(Unit { data: Vec::new(), pts_us: 0, flags: BUFFER_FLAG_END_OF_STREAM });
+        self.pump(&mut frames, Duration::from_secs(1));
+        if self.pending.is_empty() {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
                 if self.drain(&mut frames, 20_000) {
                     break;
                 }
             }
         }
-        // MSE may append again after endOfStream: back to the flushed state.
-        // SAFETY: live codec.
-        unsafe { (self.api.flush)(self.codec) };
-        self.awaiting_first = true;
+        self.reset();
         frames
     }
 
     fn flush(&mut self) {
+        self.reset();
+    }
+}
+
+impl AndroidH264Decoder {
+    /// MSE may append again after end of stream and seeks restart decoding:
+    /// back to the flushed state.
+    fn reset(&mut self) {
         // SAFETY: live codec.
         unsafe { (self.api.flush)(self.codec) };
+        self.pending.clear();
+        self.history.clear();
+        self.got_picture = false;
         self.awaiting_first = true;
     }
 }
 
-/// Planes of a `w`x`h` picture cropped at (`cl`, `ct`) out of an NV12 /
-/// NV21 buffer with the given stride and slice height, as RGBA.
+/// A `w`x`h` picture cropped at (`cl`, `ct`) out of an NV12 / NV21 buffer
+/// with the given stride and slice height, as RGBA. Chroma is read in place.
 fn semi_planar_to_rgba(data: &[u8], stride: usize, slice_height: usize, crop: (usize, usize, usize, usize), m: Matrix, full: bool, swap_uv: bool) -> Option<Vec<u8>> {
     let (cl, ct, w, h) = crop;
     let uv_base = stride * slice_height;
@@ -424,21 +688,9 @@ fn semi_planar_to_rgba(data: &[u8], stride: usize, slice_height: usize, crop: (u
     if w == 0 || h == 0 || stride < cl + w || data.len() < uv_base + stride * (ct / 2 + ch).saturating_sub(1) + (cl & !1) + cw * 2 {
         return None;
     }
-    let mut u = vec![128u8; cw * ch];
-    let mut v = vec![128u8; cw * ch];
-    for y in 0..ch {
-        let row = uv_base + (ct / 2 + y) * stride + (cl & !1);
-        let src = data.get(row..row + cw * 2)?;
-        for x in 0..cw {
-            let (a, b) = (src[2 * x], src[2 * x + 1]);
-            let (a, b) = if swap_uv { (b, a) } else { (a, b) };
-            u[y * cw + x] = a;
-            v[y * cw + x] = b;
-        }
-    }
-    let y_off = ct * stride + cl;
-    let y = data.get(y_off..)?;
-    Some(yuv_to_rgba(&Planes { y, u: &u, v: &v, strides: [stride, cw, cw], hbd: false, shift: 0 }, w, h, 1, 1, m, full))
+    let y = data.get(ct * stride + cl..)?;
+    let uv = data.get(uv_base + (ct / 2) * stride + (cl & !1)..)?;
+    semi_planar_to_rgba_rows(y, stride, uv, stride, w, h, m, full, swap_uv)
 }
 
 /// As `semi_planar_to_rgba` for a planar I420 buffer.
