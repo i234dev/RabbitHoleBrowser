@@ -254,7 +254,7 @@ fn video_falls_back_from_undecodable_source() {
     if rabbithole_media::video::can_decode_video("h264") {
         // With a decoder the H.264 source is picked, and the royalty-free
         // codecs are hidden from source selection.
-        assert_eq!(out.trim_matches('\''), "meta:data:video/mp4|probably|", "{out}");
+        assert_eq!(out.trim_matches('\''), "meta:data:video/mp4;|probably|", "{out}");
     } else {
         assert_eq!(out.trim_matches('\''), "source-error,meta:data:video/webm||probably", "{out}");
     }

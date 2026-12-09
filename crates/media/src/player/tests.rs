@@ -71,7 +71,7 @@ fn unsupported_bytes_report_error() {
 
 /// A video-only file whose codec this build cannot decode is unsupported
 /// (as in browsers without that codec), not a silent picture-less play.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn undecodable_video_only_file_is_unsupported() {
     null_env();

@@ -34,8 +34,8 @@ impl std::fmt::Debug for VideoFrame {
 
 /// Can this build decode the picture of `codec` ("av1", "vp9", "h264")?
 /// AV1 (rav1d) and VP9 (rusty_vp9) everywhere; H.264 through the
-/// operating system's decoder (Media Foundation on Windows, the NDK
-/// `AMediaCodec` on Android).
+/// operating system's decoder (Media Foundation on Windows, VideoToolbox
+/// on macOS, the NDK `AMediaCodec` on Android).
 pub fn can_decode_video(codec: &str) -> bool {
     match codec {
         "av1" | "vp9" => true,
@@ -55,7 +55,12 @@ fn h264_available() -> bool {
     crate::android_codec::h264_available()
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(target_os = "macos")]
+fn h264_available() -> bool {
+    crate::vt::h264_available()
+}
+
+#[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
 fn h264_available() -> bool {
     false
 }
@@ -125,6 +130,8 @@ pub fn new_decoder(codec: &str, config: &[u8]) -> Option<Box<dyn VideoDecoder>> 
         "vp9" => Some(Box::new(Vp9Decoder { dec: rusty_vp9::Vp9Decoder::new() })),
         #[cfg(windows)]
         "h264" => crate::mf::MfH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
+        #[cfg(target_os = "macos")]
+        "h264" => crate::vt::VtH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(target_os = "android")]
         "h264" => crate::android_codec::AndroidH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         _ => {
