@@ -191,4 +191,31 @@ contexts, `compositor.rs`, `overlay.rs`), window integration in
 
 ## Status
 
-Not measured yet.
+Presenter, harness and tests are implemented; nothing is enabled by default.
+
+Measurements (`composite-bench`, offscreen GL, 3 runs of 15 s each, Apple
+M5, macOS OpenGL 4.1 over Metal, `ci` profile build, 1200x800 window, page
+area 1200x680, 2026-12-09; raw output in the worker's `w1-bench.txt`). The
+content thread of this commit does not yet use `Compositor(true)`
+(no scroll-independent canvas, no `LayerProps`), so these numbers are the
+presenter alone with today's frames:
+
+| page | mode | UI frame median / p95 | UI-thread CPU median | process CPU in 15 s |
+|---|---|---|---|---|
+| scroll-fixed (fixed + sticky) | software | 1.9 / 2.1 ms | 1.9 ms | 5.4 s |
+| scroll-fixed | GPU | 9.5 / 10.7 ms | 8.2 ms | 10.7-11.9 s |
+| scroll-plain | software | 1.1 / 1.2 ms | 1.1 ms | 0.92-0.94 s |
+| scroll-plain | GPU | 1.6 / 7.9 ms | 0.74 ms | 1.24-1.28 s |
+| anim-transform (no scroll) | software | 1.1 / 1.3 ms | 1.1 ms | 6.1-6.2 s |
+| anim-transform | GPU | 6.0 / 6.9 ms | 4.9 ms | 8.3-8.4 s |
+
+Reading: while the content thread sends a new frame at every UI frame
+(fixed/sticky pages, animations), the GPU path uploads a whole new canvas
+each time and is slower than the software copy. It only pays off on frames
+that are reused (scroll-plain: lower UI-thread CPU, wall time includes
+`glFinish`). The gain is expected from the content-thread work (scroll
+independent canvas, layer props). Pixel comparison with `Frame::present`
+on the GPU runs (every 30 frames): maximum channel difference 0, 0.0000%
+of pixels differing by more than 2. `composite-bench --selftest` (fixed,
+sticky and scrolling layers, layer props, overlay alpha) passes on the same
+machine. A window was not tried over ssh.
