@@ -1580,6 +1580,7 @@ impl Worker {
         let page = self.page.as_mut().expect("page");
         let mut containers = Vec::new();
         collect_scroll_containers(&page.layout.root, false, &mut containers);
+        collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
         let covered = Rect::new(origin.0, origin.1, w as f32 / s, h as f32 / s);
         self.frame_seq += 1;
         let viewport = Rect::new(sx, sy, vp.width, vp.height);
@@ -2656,6 +2657,55 @@ fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::fr
     for c in &b.children {
         collect_scroll_containers(c, fixed, out);
     }
+}
+
+/// Scrollable regions inside child frames, in the top document's
+/// coordinates: the child document itself when it overflows its iframe and
+/// its inner scroll containers, each clipped to the iframe's content box.
+/// `origin` maps the page's document coordinates to the top document's;
+/// `clip` is the visible region of the page in those coordinates.
+fn collect_frame_containers(page: &Page, origin: (f32, f32), clip: Option<Rect>, out: &mut Vec<super::frame::ScrollContainer>) {
+    for (r, child) in page.frame_pages() {
+        if out.len() >= 256 {
+            return;
+        }
+        let area = Rect::new(r.x + origin.0, r.y + origin.1, r.w, r.h);
+        let area = match clip {
+            Some(c) => match intersect(area, c) {
+                Some(a) => a,
+                None => continue,
+            },
+            None => area,
+        };
+        let (can_x, can_y) = frame_can_scroll((child.content_width(), child.content_height()), (child.viewport.width, child.viewport.height));
+        if can_x || can_y {
+            out.push((area, false, can_x, can_y));
+        }
+        // The child's document coordinates map into the top document by
+        // the iframe's box, less the child's own scroll.
+        let to_top = (r.x + origin.0 - child.page_scroll.0, r.y + origin.1 - child.page_scroll.1);
+        let mut inner = Vec::new();
+        collect_scroll_containers(&child.layout.root, false, &mut inner);
+        for (cr, _, cx, cy) in inner {
+            let moved = Rect::new(cr.x + to_top.0, cr.y + to_top.1, cr.w, cr.h);
+            if let Some(a) = intersect(moved, area) {
+                out.push((a, false, cx, cy));
+            }
+        }
+        collect_frame_containers(child, to_top, Some(area), out);
+    }
+}
+
+/// Can a document of `content` size scroll in a viewport of `viewport`
+/// size along x / y.
+fn frame_can_scroll(content: (f32, f32), viewport: (f32, f32)) -> (bool, bool) {
+    (content.0 > viewport.0 + 0.5, content.1 > viewport.1 + 0.5)
+}
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let (r, bt) = (a.right().min(b.right()), a.bottom().min(b.bottom()));
+    (r > x && bt > y).then(|| Rect::new(x, y, r - x, bt - y))
 }
 
 /// Move the rows of a canvas up by `dy` device rows (down when negative):

@@ -979,6 +979,12 @@ impl Page {
         (child.pointer.tracks_capture(&child.doc) || child.captured_pointer_frame().is_some()).then_some(node)
     }
 
+    /// The loaded child documents with their iframe content boxes
+    /// (document coordinates), for the embedder's touch routing.
+    pub fn frame_pages(&self) -> Vec<(Rect, &Page)> {
+        self.frames.children.iter().filter(|c| !c.script_only).filter_map(|c| Some((self.frame_content_rect(c.node)?, c.page.as_deref()?))).collect()
+    }
+
     /// Content box (document coordinates) of the iframe hosting `frame`.
     pub fn frame_content_rect(&self, node: NodeId) -> Option<Rect> {
         find_box(&self.layout.root, node).map(|b| b.content_rect)
