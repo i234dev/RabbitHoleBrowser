@@ -1613,9 +1613,51 @@ pub fn site_of(host: &str) -> String {
     labels[n - take.min(n)..].join(".")
 }
 
+/// The key a document is assigned to for site isolation: `scheme://site`
+/// for http(s) (port ignored; schemeful, so http and https differ), `file://`
+/// for every local file, and `opaque:` for everything without a usable origin
+/// (`about:`, `data:`, `javascript:`, `blob:`, unknown schemes, hostless
+/// URLs). The caller decides what `opaque:` means: `about:blank` popups stay
+/// with their opener, other opaque documents get a process of their own.
+/// The site part is [`site_of`], an approximation of eTLD+1 without the
+/// public suffix list, so unusual suffixes may merge or split sites.
+pub fn site_key(url: &Url) -> String {
+    match url.scheme.as_str() {
+        "http" | "https" if url.has_host && !url.host.trim_end_matches('.').is_empty() => format!("{}://{}", url.scheme, site_of(&url.host)),
+        "file" => "file://".to_string(),
+        _ => "opaque:".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_keys() {
+        let k = |u: &str| site_key(&Url::parse_absolute(u).unwrap());
+        assert_eq!(k("https://example.test/a"), "https://example.test");
+        assert_eq!(k("https://www.example.test/"), k("https://a.b.example.test/x?y#z"));
+        assert_ne!(k("http://example.test/"), k("https://example.test/"));
+        assert_eq!(k("https://example.test:8443/"), k("https://example.test/"));
+        assert_eq!(k("http://example.test:8080/"), "http://example.test");
+        assert_eq!(k("https://www.example.co.uk/"), "https://example.co.uk");
+        assert_ne!(k("https://a.co.uk/"), k("https://b.co.uk/"));
+        assert_eq!(k("http://127.0.0.1:3000/"), "http://127.0.0.1");
+        assert_ne!(k("http://127.0.0.1/"), k("http://127.0.0.2/"));
+        assert_eq!(k("http://[::1]:80/"), "http://[::1]");
+        assert_eq!(k("http://localhost:8000/"), "http://localhost");
+        assert_eq!(k("file:///tmp/a.html"), "file://");
+        assert_eq!(k("file:///etc/b.html"), "file://");
+        assert_eq!(k("data:text/html,hi"), "opaque:");
+        assert_eq!(k("about:blank"), "opaque:");
+        assert_eq!(k("javascript:void(0)"), "opaque:");
+        assert_eq!(k("blob:https://example.test/uuid"), "opaque:");
+        assert_eq!(k("foo:bar"), "opaque:");
+        assert_eq!(k("HTTPS://WWW.EXAMPLE.TEST/"), "https://example.test");
+        assert_eq!(k("https://www.example.test./"), "https://example.test");
+        assert_eq!(site_key(&Url::default()), "opaque:");
+    }
 
     #[test]
     fn parse_absolute_basics() {

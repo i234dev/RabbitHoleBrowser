@@ -938,15 +938,10 @@ impl HostEnv for EngineEnv<'_> {
         self.navigate_form_request(form, submitter, request);
     }
     fn cookies(&mut self) -> String {
-        match &self.engine.loader.fetcher.cookies {
-            Some(jar) => jar.lock().unwrap().script_cookies(&self.page.url),
-            None => String::new(),
-        }
+        self.engine.loader.fetcher.script_cookies(&self.page.url)
     }
     fn set_cookie(&mut self, value: &str) {
-        if let Some(jar) = &self.engine.loader.fetcher.cookies {
-            jar.lock().unwrap().store_from_script(&self.page.url, value);
-        }
+        self.engine.loader.fetcher.store_script_cookie(&self.page.url, value);
     }
     fn storage_get(&mut self, local: bool, key: &str) -> Option<String> {
         if local {

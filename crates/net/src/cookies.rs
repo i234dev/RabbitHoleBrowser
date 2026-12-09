@@ -81,6 +81,46 @@ impl CookieContext {
     }
 }
 
+/// The cookie store as seen by a request pipeline or a document: every
+/// method takes and returns plain data (URLs, strings, a [`CookieContext`]),
+/// so an implementation can live in another process and be reached over IPC.
+/// [`LocalCookieBroker`] is the in-process one, over a [`CookieJar`].
+pub trait CookieBroker: Send + Sync {
+    /// The `Cookie` request header for a request to `url` made in `ctx`.
+    fn request_header(&self, url: &Url, ctx: &CookieContext) -> Option<String>;
+    /// Apply the `Set-Cookie` values of a response from `url` received in `ctx`.
+    fn store_response_cookies(&self, url: &Url, ctx: &CookieContext, set_cookie_values: &[String]);
+    /// `document.cookie` (getter) for a document at `url`: no HttpOnly cookies.
+    fn script_cookies(&self, url: &Url) -> String;
+    /// `document.cookie = value` (setter) for a document at `url`.
+    fn store_script_cookie(&self, url: &Url, value: &str);
+}
+
+impl std::fmt::Debug for dyn CookieBroker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("dyn CookieBroker")
+    }
+}
+
+/// A [`CookieBroker`] that answers from a jar in this process.
+#[derive(Debug, Clone)]
+pub struct LocalCookieBroker(pub std::sync::Arc<std::sync::Mutex<CookieJar>>);
+
+impl CookieBroker for LocalCookieBroker {
+    fn request_header(&self, url: &Url, ctx: &CookieContext) -> Option<String> {
+        self.0.lock().unwrap().header_for_context(url, ctx)
+    }
+    fn store_response_cookies(&self, url: &Url, ctx: &CookieContext, set_cookie_values: &[String]) {
+        self.0.lock().unwrap().store_from_response(url, set_cookie_values, ctx);
+    }
+    fn script_cookies(&self, url: &Url) -> String {
+        self.0.lock().unwrap().script_cookies(url)
+    }
+    fn store_script_cookie(&self, url: &Url, value: &str) {
+        self.0.lock().unwrap().store_from_script(url, value);
+    }
+}
+
 #[cfg(test)]
 rabbithole_tls::thread_local! {
     /// Test hook: wall-clock skew in microseconds (simulates the clock

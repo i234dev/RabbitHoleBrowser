@@ -4,7 +4,7 @@
 
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
-use crate::cookies::{CookieContext, CookieJar};
+use crate::cookies::{CookieBroker, CookieContext, CookieJar};
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 use crate::RequestHeaderValue;
 use crate::h1::Framing;
@@ -733,6 +733,9 @@ pub struct Fetcher {
     pub headers: Vec<(String, String)>,
     /// Shared cookie jar (None = cookies disabled).
     pub cookies: Option<Arc<Mutex<CookieJar>>>,
+    /// Cookie store reached through a broker (another process). When set it
+    /// is used instead of `cookies`.
+    pub cookie_broker: Option<Arc<dyn CookieBroker>>,
     /// `Accept-Language` value.
     pub accept_language: String,
     /// Block requests to known ad/tracker domains (subresources only).
@@ -836,6 +839,45 @@ pub fn bot_user_agent() -> String {
     format!("Mozilla/5.0 (compatible; RabbitHoleBot/{v}; +https://github.com/i234dev/RabbitHoleBrowser) RabbitHole/{v}")
 }
 
+impl Fetcher {
+    /// The `Cookie` header for a request, from the broker if set, else the jar.
+    pub fn cookie_header(&self, url: &Url, ctx: &CookieContext) -> Option<String> {
+        if let Some(b) = &self.cookie_broker {
+            return b.request_header(url, ctx);
+        }
+        self.cookies.as_ref().and_then(|jar| jar.lock().unwrap().header_for_context(url, ctx))
+    }
+
+    /// Store the `Set-Cookie` values of a response, in the broker if set, else the jar.
+    pub fn store_cookies(&self, url: &Url, ctx: &CookieContext, set_cookie_values: &[String]) {
+        if let Some(b) = &self.cookie_broker {
+            b.store_response_cookies(url, ctx, set_cookie_values);
+        } else if let Some(jar) = &self.cookies {
+            jar.lock().unwrap().store_from_response(url, set_cookie_values, ctx);
+        }
+    }
+
+    /// `document.cookie` getter (broker first, then the jar; empty without either).
+    pub fn script_cookies(&self, url: &Url) -> String {
+        if let Some(b) = &self.cookie_broker {
+            return b.script_cookies(url);
+        }
+        match &self.cookies {
+            Some(jar) => jar.lock().unwrap().script_cookies(url),
+            None => String::new(),
+        }
+    }
+
+    /// `document.cookie = value` setter (broker first, then the jar).
+    pub fn store_script_cookie(&self, url: &Url, value: &str) {
+        if let Some(b) = &self.cookie_broker {
+            b.store_script_cookie(url, value);
+        } else if let Some(jar) = &self.cookies {
+            jar.lock().unwrap().store_from_script(url, value);
+        }
+    }
+}
+
 impl Default for Fetcher {
     fn default() -> Self {
         Fetcher {
@@ -844,6 +886,7 @@ impl Default for Fetcher {
             max_body: 32 * 1024 * 1024,
             headers: Vec::new(),
             cookies: None,
+            cookie_broker: None,
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             block_trackers: true,
             blocked_requests: Arc::new(AtomicU64::new(0)),
@@ -1734,7 +1777,7 @@ impl Fetcher {
                 None
             };
             let cookie = if include_creds {
-                self.cookies.as_ref().and_then(|jar| jar.lock().unwrap().header_for_context(&url, &cookie_ctx))
+                self.cookie_header(&url, &cookie_ctx)
             } else {
                 None
             };
@@ -1742,10 +1785,10 @@ impl Fetcher {
             let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie);
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
             if include_creds {
-                if let Some(jar) = &self.cookies {
+                if self.cookie_broker.is_some() || self.cookies.is_some() {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();
                     if !set.is_empty() {
-                        jar.lock().unwrap().store_from_response(&url, &set, &cookie_ctx);
+                        self.store_cookies(&url, &cookie_ctx, &set);
                     }
                 }
             }

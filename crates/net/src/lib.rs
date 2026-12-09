@@ -32,8 +32,8 @@ pub mod netlog;
 pub mod robots;
 pub mod blocker;
 
-pub use url::{percent_decode, percent_encode_component, site_of, Url};
-pub use cookies::{Cookie, CookieContext, CookieJar};
+pub use url::{percent_decode, percent_encode_component, site_of, site_key, Url};
+pub use cookies::{Cookie, CookieBroker, CookieContext, CookieJar, LocalCookieBroker};
 pub use fetch::{
     base64_decode, bot_user_agent, browser_headers, decode_content, default_user_agent, CHROME_MAJOR, fetch, fetch_many, form_encode, mime_for_extension, parse_content_type, sanitize_filename, ApiResponse, Body, Destination,
     FetchError, Fetcher, HeaderProfile, NetContext, NetEvent, NetObserver, TimingEvent, TimingObserver, NavigationRedirectContext, RedirectCheck, Request, Response, StreamedResponse,

@@ -461,10 +461,8 @@ fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], in
     headers.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
     headers.push(("Accept-Language".into(), fetcher.accept_language.clone()));
     let ctx = CookieContext::new(initiator, http_url, false, "GET");
-    if let Some(jar) = &fetcher.cookies {
-        if let Some(c) = jar.lock().unwrap().header_for_context(http_url, &ctx) {
-            headers.push(("Cookie".into(), c));
-        }
+    if let Some(c) = fetcher.cookie_header(http_url, &ctx) {
+        headers.push(("Cookie".into(), c));
     }
     headers.push(("Sec-WebSocket-Extensions".into(), "permessage-deflate".into()));
     if !protocols.is_empty() {
@@ -477,10 +475,10 @@ fn handshake_headers(fetcher: &Fetcher, http_url: &Url, protocols: &[String], in
 /// extensions.
 fn handshake_response(fetcher: &Fetcher, http_url: &Url, ctx: &CookieContext, protocols: &[String], headers: &[(String, String)]) -> Result<(String, String, Option<Deflate>), String> {
     let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
-    if let Some(jar) = &fetcher.cookies {
+    if fetcher.cookie_broker.is_some() || fetcher.cookies.is_some() {
         let set: Vec<String> = headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| v.clone()).collect();
         if !set.is_empty() {
-            jar.lock().unwrap().store_from_response(http_url, &set, ctx);
+            fetcher.store_cookies(http_url, ctx, &set);
         }
     }
     let protocol = get("sec-websocket-protocol").unwrap_or("").to_string();
