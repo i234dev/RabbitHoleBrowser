@@ -23,7 +23,7 @@ pub struct Registration {
 
 pub type Registry = Rc<HashMap<String, Registration>>;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static ACTIVE: std::cell::RefCell<Registry> = std::cell::RefCell::new(Rc::new(HashMap::new()));
 }
 

@@ -183,7 +183,7 @@ impl Active {
     const NONE: Active = Active { serial: 0, frame: 0, agent: std::ptr::null() };
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static ACTIVE: Cell<Active> = const { Cell::new(Active::NONE) };
 }
 

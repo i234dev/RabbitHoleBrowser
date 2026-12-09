@@ -475,7 +475,7 @@ fn nav_vendor(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
 
 /// Bytes of beacons still in flight, against the keepalive quota.
 const BEACON_QUOTA: usize = 64 * 1024;
-thread_local! {
+rabbithole_tls::thread_local! {
     static BEACONS: std::cell::RefCell<Vec<(std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 

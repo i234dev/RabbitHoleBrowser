@@ -199,7 +199,7 @@ pub fn zeroed_vec(n: usize) -> Option<Vec<u8>> {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static DETACH_HOOK: Cell<Option<fn(&MemBuf) -> Vec<u8>>> = const { Cell::new(None) };
 }
 

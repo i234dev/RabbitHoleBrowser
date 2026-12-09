@@ -98,7 +98,7 @@ fn set_trap(ctx: &mut JitCtx, t: Trap) -> u32 {
 
 /// Is the compiler enabled (x86-64, `RH_WASM_JIT` not `0`)?
 pub fn enabled() -> bool {
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static ON: bool = cfg!(target_arch = "x86_64") && std::env::var("RH_WASM_JIT").map(|v| v != "0").unwrap_or(true);
     }
     ON.with(|o| *o)
@@ -307,7 +307,7 @@ unsafe fn do_call(ctx: &mut JitCtx, code: &Code, pc: u32, regs: *mut u64) -> Res
 
 /// The shared entry trampoline: `(ctx, frame, entry) -> status`.
 fn trampoline() -> *const u8 {
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static T: Option<ExecMem> = build_trampoline();
     }
     T.with(|t| t.as_ref().map(|m| m.ptr()).unwrap_or(std::ptr::null()))

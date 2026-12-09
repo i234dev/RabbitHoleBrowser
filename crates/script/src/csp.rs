@@ -413,7 +413,7 @@ struct RealmNonces {
     latest: Option<String>,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static NONCES: std::cell::RefCell<std::collections::HashMap<(usize, u16), RealmNonces>> = Default::default();
 }
 

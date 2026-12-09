@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 const ACC: u8 = CONFIGURABLE | ENUMERABLE;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// DOM "legacy-output-did-listeners-throw flag" of the last dispatches
     /// (read and reset by `__rhNative.listenersThrew()`; used by IndexedDB).
     static LISTENER_THREW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2256,7 +2256,7 @@ struct PreActivation {
     group_checked: Vec<NodeRef>,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Elements whose `click()` is running ("click in progress flag").
     static CLICK_IN_PROGRESS: std::cell::RefCell<Vec<NodeRef>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -2512,7 +2512,7 @@ fn dispatch_composed(realm: &mut Realm, key: TargetKey, ty: &str, init: EventIni
     dispatch_object(realm, key, eid, None);
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Forms firing submission events (`invalid`, `submit`): a submission
     /// started from their handlers does nothing (HTML "firing submission
     /// events" flag).

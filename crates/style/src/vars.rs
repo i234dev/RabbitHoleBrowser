@@ -26,7 +26,7 @@ impl Vars {
     /// The shared empty map (the root's inherited custom properties): a
     /// stable address lets per-element memos hit across restyles.
     pub(crate) fn empty() -> Rc<Vars> {
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static EMPTY: Rc<Vars> = Rc::new(Vars::default());
         }
         EMPTY.with(|e| e.clone())

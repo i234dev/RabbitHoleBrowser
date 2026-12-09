@@ -824,7 +824,7 @@ pub(crate) unsafe fn h_loose_eq(ctx: *mut Ctx, a: u64, b: u64) -> u32 {
 }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// `typeof` results, shared (no allocation per `typeof`).
     static TYPEOF: [Value; 8] = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"].map(|s| Value::String(crate::value::JsStr::intern(s)));
 }

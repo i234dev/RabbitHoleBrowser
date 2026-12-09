@@ -171,7 +171,7 @@ pub fn register(url: &str, data: Option<&[u8]>) -> bool {
     ok
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The document's `@color-profile` names (`--name`) and their URLs,
     /// while its cascade runs.
     static NAMES: std::cell::RefCell<Rc<HashMap<String, String>>> = std::cell::RefCell::new(Rc::new(HashMap::new()));

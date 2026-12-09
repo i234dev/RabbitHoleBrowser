@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 type ScriptCacheEntry = (Rc<str>, bool, Rc<str>, Rc<FunctionCode>);
-thread_local! {
+rabbithole_tls::thread_local! {
     static SCRIPT_CODE: RefCell<(VecDeque<ScriptCacheEntry>, usize)> = RefCell::new((VecDeque::new(), 0));
 }
 
@@ -438,7 +438,7 @@ pub struct WatchdogState {
     wall: Option<std::time::Instant>,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Time spent in host work that must not count against the running
     /// task's watchdog budget (see [`exclude_from_watchdog`]).
     static WATCHDOG_CREDIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
@@ -453,7 +453,7 @@ pub fn exclude_from_watchdog(spent: std::time::Duration) {
     crate::regex::shift_deadline(spent);
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     // A bounded host operation spans tasks and child realms on this thread.
     // Task restarts and excluded host-work credits cannot extend this cap.
     static WALL_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
@@ -492,7 +492,7 @@ pub(crate) fn wall_deadline() -> Option<std::time::Instant> {
     WALL_DEADLINE.with(|deadline| deadline.get())
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static POST_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -557,7 +557,7 @@ pub fn thread_cpu_time() -> Option<std::time::Duration> {
 /// `RH_DEBUG_TASKS=<ms>`: report tasks that ran longer than that (the
 /// time between one task start and the next, including host work).
 fn task_debug(prev_deadline: Option<std::time::Instant>, budget: std::time::Duration) {
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static LIMIT: Option<u64> = std::env::var("RH_DEBUG_TASKS").ok().and_then(|v| v.parse().ok());
         static PREV: std::cell::Cell<Option<(std::time::Instant, std::time::Duration, Option<std::time::Duration>)>> = const { std::cell::Cell::new(None) };
     }
@@ -1564,7 +1564,7 @@ impl Realm {
     /// [`FunctionCode::fresh_copy`]), which also share the functions it
     /// compiled lazily.
     pub fn eval_builtin(&mut self, source: &'static str, filename: &str) -> Result<Value, Value> {
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static BUILTIN_CODE: std::cell::RefCell<HashMap<(usize, usize), Rc<FunctionCode>>> = Default::default();
         }
         let key = (source.as_ptr() as usize, source.len());

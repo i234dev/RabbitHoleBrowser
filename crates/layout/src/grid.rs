@@ -138,7 +138,7 @@ struct Placement {
     col_lines: i32,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static LAST_PLACEMENT: std::cell::Cell<Placement> = const { std::cell::Cell::new(Placement { row_off: 0, col_off: 0, row_lines: 1, col_lines: 1 }) };
 }
 

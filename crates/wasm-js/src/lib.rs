@@ -628,7 +628,7 @@ fn buffer_source(realm: &mut Realm, v: &Value) -> JsResult<Vec<u8>> {
 mod stats {
     use std::cell::Cell;
     use std::time::Duration;
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static ON: bool = std::env::var_os("RH_WASM_STATS").is_some();
         static CALLS: Cell<(u64, Duration, Duration)> = const { Cell::new((0, Duration::ZERO, Duration::ZERO)) };
     }

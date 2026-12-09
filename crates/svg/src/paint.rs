@@ -7,7 +7,7 @@ use rabbithole_gfx::{Canvas, Color, ColorStop, FillRule, FontContext, Paint, Pat
 
 const MAX_USE_DEPTH: usize = 16;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Nesting of filtered painting (feImage can reach filtered content).
     static FILTER_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }

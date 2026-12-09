@@ -510,7 +510,7 @@ fn id_value(id: Option<u64>) -> Value {
     Value::Number(id.map(|i| i as f64).unwrap_or(-1.0))
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Some realm called into a same-origin frame's realm since the last
     /// microtask checkpoint (see [`checkpoint`]).
     static FOREIGN_CALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

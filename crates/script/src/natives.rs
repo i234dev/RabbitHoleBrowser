@@ -92,7 +92,7 @@ fn string_list(realm: &mut Realm, v: &Value) -> JsResult<Vec<String>> {
 /// Strings at least this long go through [`cached_text`].
 const CACHED_TEXT_MIN: usize = 1024;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Recently converted large strings (stylesheet texts handed over by
     /// `adoptedStyleSheets` again and again), most recent last.
     static TEXT_CACHE: std::cell::RefCell<Vec<(rabbithole_js::JsStr, std::rc::Rc<str>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -416,7 +416,7 @@ fn install_handlers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     };
     let names = string_list(realm, &arg(args, 1))?;
     // Names are interned: every realm installs the same ones.
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static HANDLER_NAMES: std::cell::RefCell<std::collections::HashSet<&'static str>> = Default::default();
     }
     let interned: Vec<&'static str> = HANDLER_NAMES.with(|set| {

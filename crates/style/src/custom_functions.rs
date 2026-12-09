@@ -672,7 +672,7 @@ fn boolean(tokens: &[Token], leaf: &dyn Fn(&[Token]) -> Option<bool>, bare: bool
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Set when a style query's value cannot be substituted.
     static INVALID_QUERY: Cell<bool> = const { Cell::new(false) };
 }

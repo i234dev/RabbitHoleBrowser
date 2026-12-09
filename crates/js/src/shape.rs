@@ -22,7 +22,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Property vectors of collected objects, reused by new objects (saves
     /// an allocation per object for short-lived ones).
     static VALUE_POOL: RefCell<Vec<Vec<Property>>> = const { RefCell::new(Vec::new()) };
@@ -52,7 +52,7 @@ const FIRST_FRESH_ID: u32 = 3;
 /// Shapes up to this size are searched linearly (larger ones use an index).
 const LINEAR_LOOKUP: usize = 8;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static NEXT_ID: Cell<u32> = const { Cell::new(FIRST_FRESH_ID) };
     static ROOT: Rc<Shape> = Rc::new(Shape {
         id: ROOT_SHAPE_ID,
@@ -152,7 +152,7 @@ fn key_eq(a: &PropertyKey, b: &PropertyKey) -> bool {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static LAZY_FN: OnceCell<Rc<Shape>> = const { OnceCell::new() };
 }
 

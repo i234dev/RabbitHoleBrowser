@@ -2809,7 +2809,7 @@ fn decode_image(bytes: &[u8], content_type: &str, path: &str, fragment: Option<&
         let (w, h) = tree.resolve_size(None, None);
         let scale = if w.max(h) < 512.0 { 2.0 } else { 1.0 };
         let (pw, ph) = ((w * scale).round().clamp(1.0, 2048.0) as u32, (h * scale).round().clamp(1.0, 2048.0) as u32);
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static SVG_FONTS: FontContext = FontContext::new();
         }
         let mut img = SVG_FONTS.with(|fonts| tree.rasterize(fonts, pw, ph)).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
@@ -2841,7 +2841,7 @@ struct SvgImageRender {
 
 impl rabbithole_gfx::image::VectorRender for SvgImageRender {
     fn render(&self, w: f32, h: f32, scale: f32) -> Option<Image> {
-        thread_local! {
+        rabbithole_tls::thread_local! {
             static SVG_FONTS: FontContext = FontContext::new();
         }
         let tree = rabbithole_svg::SvgTree::parse_view(&self.text, Some((w, h)), self.fragment.as_deref())?;
@@ -3066,7 +3066,7 @@ fn resolve_url(base: &str, raw: &str) -> Option<String> {
     }
     // Every `url()` of a cascade resolves against the same few bases:
     // keep the last one parsed.
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static LAST_BASE: std::cell::RefCell<Option<(String, Option<Url>)>> = const { std::cell::RefCell::new(None) };
     }
     LAST_BASE.with(|last| {
@@ -3991,7 +3991,7 @@ impl Page {
 /// only the new ones.
 fn parsed_sheet_cached(text: &str, media: Option<&str>, base: &str, parse: impl FnOnce() -> Stylesheet) -> Stylesheet {
     type Key = (Box<str>, Option<Box<str>>, Box<str>);
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static CACHE: std::cell::RefCell<(usize, HashMap<Key, Stylesheet>)> = std::cell::RefCell::new((0, HashMap::new()));
     }
     let key: Key = (text.into(), media.map(Into::into), base.into());

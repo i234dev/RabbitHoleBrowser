@@ -503,7 +503,7 @@ impl Stylesheet {
 
 // ---------------------------------------------------------------- parser
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static ANON_LAYERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

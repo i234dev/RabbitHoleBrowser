@@ -11,7 +11,7 @@
 
 use std::cell::Cell;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Lowest stack address JS may use on this thread (0 = not computed).
     static LIMIT: Cell<usize> = const { Cell::new(0) };
 }

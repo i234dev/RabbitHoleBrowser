@@ -979,7 +979,7 @@ fn decode_data_url(href: &str) -> Option<Image> {
     Image::decode(&bytes)
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Nesting of SVG images decoded inside SVG images.
     static SVG_IMAGE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }

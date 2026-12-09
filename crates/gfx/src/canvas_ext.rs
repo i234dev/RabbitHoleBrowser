@@ -26,7 +26,7 @@ struct ShadowMasks {
 /// Masks kept per thread before the cache is emptied.
 const SHADOW_CACHE_BYTES: usize = 32 << 20;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static SHADOW_MASKS: std::cell::RefCell<ShadowMasks> = std::cell::RefCell::new(ShadowMasks { map: Default::default(), bytes: 0 });
 }
 

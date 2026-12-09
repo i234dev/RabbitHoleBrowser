@@ -124,7 +124,7 @@ fn parse_program_unchecked_with(source: &str, is_module: bool, ctx: &crate::earl
 
 /// Lazy parsing of function bodies (on unless `RH_EAGER_PARSE` is set).
 fn lazy_parse_enabled() -> bool {
-    thread_local!(static LAZY: bool = std::env::var_os("RH_EAGER_PARSE").is_none());
+    rabbithole_tls::thread_local!(static LAZY: bool = std::env::var_os("RH_EAGER_PARSE").is_none());
     LAZY.with(|l| *l)
 }
 

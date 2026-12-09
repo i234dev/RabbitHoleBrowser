@@ -8,6 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+rabbithole-tls.workspace = true
 rabbithole-dom.workspace = true
 rabbithole-css.workspace = true
 rabbithole-style.workspace = true

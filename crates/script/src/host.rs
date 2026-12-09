@@ -281,7 +281,7 @@ pub(crate) struct CustomElementConstruction {
     consumed: bool,
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static STATE: RefCell<Vec<Rc<RefCell<HostState>>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -344,7 +344,7 @@ pub(crate) const FRAME_DOC: u32 = 0x8000_0000;
 const FRAME_ARENA: u32 = 0x4000_0000;
 const BRIDGED_DOC: u32 = FRAME_DOC | FRAME_ARENA;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static FRAME_ARENAS: RefCell<HashMap<u32, std::rc::Weak<FrameDocumentData>>> = RefCell::new(HashMap::default());
     static FRAME_RETIREMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1704,7 +1704,7 @@ pub(crate) fn log(level: &str, msg: &str) {
 pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
     // "Report the exception": an ErrorEvent at the global (which logs it
     // unless canceled). Exceptions while reporting are only logged.
-    thread_local! {
+    rabbithole_tls::thread_local! {
         static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     if !REPORTING.with(|r| r.get()) {

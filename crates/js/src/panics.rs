@@ -14,7 +14,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::sync::Once;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// (message, "file:line:column") of this thread's last panic.
     static LAST: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }

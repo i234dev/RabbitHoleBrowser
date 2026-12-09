@@ -589,7 +589,7 @@ fn translate_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Val
 
 // ------------------------------------------------------------- nonces
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// [[CryptographicNonce]] slots of elements whose nonce was set since
     /// parsing (absent: the parsed nonce attribute's value).
     static NONCES: std::cell::RefCell<std::collections::HashMap<NodeRef, String>> = Default::default();

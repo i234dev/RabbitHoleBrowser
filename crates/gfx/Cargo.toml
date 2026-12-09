@@ -8,6 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+rabbithole-tls.workspace = true
 fontdue = "0.9"
 # OpenType shaping (GSUB ligatures, GPOS kerning and marks, complex scripts).
 rustybuzz = "0.20"

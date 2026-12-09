@@ -263,7 +263,7 @@ fn rel_arg(realm: &mut Realm, v: Value, len: usize, default: usize) -> JsResult<
 
 // ------------------------------------------------------- buffer storage
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Storage detached by a host through [`detach_buffer`].
     static DETACHED: RefCell<Vec<std::rc::Weak<RefCell<Vec<u8>>>>> = const { RefCell::new(Vec::new()) };
 }
@@ -2752,7 +2752,7 @@ struct Waiter {
 static WAITERS: std::sync::Mutex<Vec<Waiter>> = std::sync::Mutex::new(Vec::new());
 static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static MAILBOX: std::sync::Arc<AtomicsMailbox> = std::sync::Arc::new(AtomicsMailbox::default());
 }
 

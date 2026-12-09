@@ -482,7 +482,7 @@ pub trait HostEnv {
 
 type EnvPtr = *mut (dyn HostEnv + 'static);
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Stack of active environments (re-entrant entry points push/pop),
     /// each with the serial of the realm whose document it serves.
     static ENV: RefCell<Vec<(EnvPtr, u64)>> = const { RefCell::new(Vec::new()) };

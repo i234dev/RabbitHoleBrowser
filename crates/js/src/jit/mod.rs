@@ -250,7 +250,7 @@ impl Drop for Stats {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Native code bytes of this thread (realms are per thread).
     static CODE_BYTES: Cell<usize> = const { Cell::new(0) };
     /// Time spent mapping and protecting native code (part of compile time).
@@ -286,7 +286,7 @@ pub fn code_bytes() -> usize {
     CODE_BYTES.with(|c| c.get())
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Native code of functions that died, not unmapped yet (see
     /// [`release_deferred_code`]).
     static DEFERRED: std::cell::RefCell<Vec<CodeMem>> = const { std::cell::RefCell::new(Vec::new()) };

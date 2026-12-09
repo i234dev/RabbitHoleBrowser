@@ -403,7 +403,7 @@ enum Resolved {
 
 /// Lazy compilation of nested functions (on unless `RH_EAGER_COMPILE` is set).
 fn lazy_enabled() -> bool {
-    thread_local!(static LAZY: bool = std::env::var_os("RH_EAGER_COMPILE").is_none());
+    rabbithole_tls::thread_local!(static LAZY: bool = std::env::var_os("RH_EAGER_COMPILE").is_none());
     LAZY.with(|l| *l)
 }
 
