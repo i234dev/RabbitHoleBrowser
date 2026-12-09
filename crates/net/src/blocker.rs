@@ -117,6 +117,10 @@ pub fn download_lists(
     fetcher: &Fetcher,
     profile_dir: &Path,
 ) -> Vec<(&'static str, Result<String, String>)> {
+    if fetcher.network_broker.is_some() {
+        // List updates write the profile directory: browser process only.
+        return rabbithole_adblock::LISTS.iter().map(|(name, _)| (*name, Err("filter lists are updated by the browser process".to_string()))).collect();
+    }
     rabbithole_adblock::LISTS
         .iter()
         .map(|(name, url)| {

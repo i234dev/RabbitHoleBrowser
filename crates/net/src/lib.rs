@@ -25,6 +25,7 @@ pub mod mime;
 pub mod h1;
 pub mod h2;
 pub mod transport;
+pub mod broker;
 pub mod websocket;
 pub mod eventsource;
 mod headers;
@@ -33,6 +34,7 @@ pub mod robots;
 pub mod blocker;
 
 pub use url::{percent_decode, percent_encode_component, site_of, site_key, Url};
+pub use broker::{AbortHandle, BrokeredResponse, BrokeredSocket, LocalNetworkBroker, NetworkBroker, SocketWriter};
 pub use cookies::{Cookie, CookieBroker, CookieContext, CookieJar, LocalCookieBroker};
 pub use fetch::{
     base64_decode, bot_user_agent, browser_headers, decode_content, default_user_agent, CHROME_MAJOR, fetch, fetch_many, form_encode, mime_for_extension, parse_content_type, sanitize_filename, ApiResponse, Body, Destination,

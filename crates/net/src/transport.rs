@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -117,8 +118,55 @@ fn host_resolver_rule(host: &str) -> Option<std::net::IpAddr> {
     rules.iter().find(|(pat, _)| pat == "*" || pat == host || pat.strip_prefix("*.").is_some_and(|suffix| host.len() > suffix.len() && host.ends_with(suffix) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')).map(|(_, ip)| *ip)
 }
 
+static FORBID_DIRECT: AtomicBool = AtomicBool::new(false);
+
+rabbithole_tls::thread_local! {
+    static BROWSER_SIDE: std::cell::Cell<u32> = std::cell::Cell::new(0);
+}
+
+/// Refuse every direct network access from now on, process-wide: DNS
+/// resolution, `connect` and WebRTC UDP binding return an error. A
+/// sandboxed renderer calls it before entering the OS sandbox, so a code
+/// path that bypasses the network broker fails loudly instead of reaching
+/// the network. Threads inside a [`browser_side`] scope are exempt (the
+/// in-process `LocalNetworkBroker`, for tests); the real browser process
+/// never calls this function, so it is unaffected. There is no way back.
+pub fn forbid_direct_network() {
+    FORBID_DIRECT.store(true, Ordering::SeqCst);
+}
+
+/// Whether direct network access is currently refused on this thread.
+pub fn direct_network_forbidden() -> bool {
+    FORBID_DIRECT.load(Ordering::SeqCst) && BROWSER_SIDE.with(|c| c.get()) == 0
+}
+
+/// `Err` when [`forbid_direct_network`] applies to this thread.
+pub fn check_direct_network() -> io::Result<()> {
+    if direct_network_forbidden() {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "direct network access is forbidden in this process (use the network broker)"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Marks the current thread as browser side until dropped (nesting is fine).
+/// Only the thread itself is exempt: threads it spawns are not.
+pub struct BrowserSideGuard(());
+
+pub fn browser_side() -> BrowserSideGuard {
+    BROWSER_SIDE.with(|c| c.set(c.get() + 1));
+    BrowserSideGuard(())
+}
+
+impl Drop for BrowserSideGuard {
+    fn drop(&mut self) {
+        BROWSER_SIDE.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 /// Resolve `host:port` (cached for a minute).
 pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    check_direct_network()?;
     let host_clean = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
@@ -157,6 +205,7 @@ fn forget_dns(host: &str, port: u16) {
 /// Open a TCP connection, trying each address in turn (IPv4 and IPv6
 /// interleaved, so a broken family does not cost the whole timeout).
 pub fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    check_direct_network()?;
     let addrs = resolve(host, port)?;
     let (v6, v4): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.iter().partition(|a| a.is_ipv6());
     let mut ordered = Vec::with_capacity(addrs.len());
@@ -373,6 +422,7 @@ pub struct Connected {
 /// Connect to `scheme://host:port`: TCP (possibly via a proxy), then TLS
 /// for https/wss with the given ALPN offer.
 pub fn connect(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duration) -> io::Result<Connected> {
+    check_direct_network()?;
     let secure = scheme == "https" || scheme == "wss";
     let proxy = proxy_for(scheme, host);
     let (tcp, via_proxy) = match (&proxy, secure) {

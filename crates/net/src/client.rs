@@ -67,7 +67,7 @@ type AbortRead = Box<dyn FnOnce() + Send>;
 pub(crate) struct BodyAbort(Arc<Mutex<Option<AbortRead>>>);
 
 impl BodyAbort {
-    fn new(abort: impl FnOnce() + Send + 'static) -> Self {
+    pub(crate) fn new(abort: impl FnOnce() + Send + 'static) -> Self {
         Self(Arc::new(Mutex::new(Some(Box::new(abort)))))
     }
 

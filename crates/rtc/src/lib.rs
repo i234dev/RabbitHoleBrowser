@@ -104,6 +104,7 @@ impl Peer {
     }
 
     pub fn bind_with_certificate(addresses: &[IpAddr], cert: Option<&Certificate>) -> io::Result<Self> {
+        rabbithole_net::transport::check_direct_network()?;
         let mut config = str0m::RtcConfig::new();
         if let Some(cert) = cert {
             if cert.expired() { return Err(io::Error::other("The DTLS certificate has expired")); }

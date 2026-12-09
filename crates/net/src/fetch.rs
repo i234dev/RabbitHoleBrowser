@@ -4,6 +4,7 @@
 
 use crate::cache::{self, platform_cache_dir, CacheEntry, CacheMode, HttpCache, Lookup};
 use crate::client::{BodyAbort, Client, ClientError, Priority, WireRequest};
+use crate::broker::{BrokeredResponse, NetworkBroker};
 use crate::cookies::{CookieBroker, CookieContext, CookieJar};
 use crate::cors::{self, CredentialsMode, PreflightCache, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 use crate::RequestHeaderValue;
@@ -758,6 +759,11 @@ pub struct Fetcher {
     /// Cookie store reached through a broker (another process). When set it
     /// is used instead of `cookies`.
     pub cookie_broker: Option<Arc<dyn CookieBroker>>,
+    /// Network and `file:` access performed by another process (a sandboxed
+    /// renderer). When set, `run`, `file:` reads and WebSocket connections
+    /// go through it and this fetcher never uses its own cookies, cache,
+    /// connection pool, blocker or files. See [`crate::broker`].
+    pub network_broker: Option<Arc<dyn NetworkBroker>>,
     /// `Accept-Language` value.
     pub accept_language: String,
     /// Block requests to known ad/tracker domains (subresources only).
@@ -909,6 +915,7 @@ impl Default for Fetcher {
             headers: Vec::new(),
             cookies: None,
             cookie_broker: None,
+            network_broker: None,
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             block_trackers: true,
             blocked_requests: Arc::new(AtomicU64::new(0)),
@@ -1292,7 +1299,10 @@ impl Fetcher {
     pub fn fetch(&self, url: &Url) -> Result<Response, FetchError> {
         match url.scheme.as_str() {
             "http" | "https" => self.request(&Request::get(url.clone())),
-            "file" => self.fetch_file(url),
+            "file" => match &self.network_broker {
+                Some(broker) => broker.read_file(url),
+                None => self.fetch_file(url),
+            },
             "data" => fetch_data(url),
             "about" => {
                 if url.path == "blank" || url.path.is_empty() {
@@ -1438,6 +1448,9 @@ impl Fetcher {
     /// if known). Returns the final response metadata (headers, no body).
     /// Returns Err(FetchError::Other("cancelled")) when `progress` returns false.
     pub fn download(&self, req: &Request, dest: &std::path::Path, mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<Response, FetchError> {
+        if self.network_broker.is_some() {
+            return Err(FetchError::Other("downloads are performed by the browser process".into()));
+        }
         if !req.url.is_http() {
             let resp = self.fetch(&req.url)?;
             std::fs::write(dest, &resp.body).map_err(|e| FetchError::Io(e.to_string()))?;
@@ -1705,6 +1718,21 @@ impl Fetcher {
     /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
     /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        if let Some(broker) = &self.network_broker {
+            let r = broker.run(req, cancellable, req.redirect_check.as_ref())?;
+            return Ok(Outcome {
+                url: r.url,
+                status: r.status,
+                reason: r.reason,
+                headers: r.headers,
+                body: r.body,
+                content_length: r.content_length,
+                h1_framing: None,
+                kind: r.kind,
+                url_list: r.url_list,
+                body_abort: if cancellable { r.abort.map(BodyAbort::new) } else { None },
+            });
+        }
         if self.block_trackers && crate::blocker::should_block(req) {
             self.blocked_requests.fetch_add(1, Ordering::Relaxed);
             return Err(FetchError::Blocked(req.url.host.clone()));
@@ -2201,6 +2229,28 @@ fn dest_name(dest: Destination) -> &'static str {
 
 
 impl Fetcher {
+    /// The browser side of [`NetworkBroker::run`]: the real redirect loop,
+    /// with the outcome as plain data.
+    pub(crate) fn run_for_broker(&self, req: &Request, cancellable: bool) -> Result<BrokeredResponse, FetchError> {
+        let o = self.run(req, cancellable)?;
+        Ok(BrokeredResponse {
+            url: o.url,
+            status: o.status,
+            reason: o.reason,
+            headers: o.headers,
+            content_length: o.content_length,
+            kind: o.kind,
+            url_list: o.url_list,
+            body: o.body,
+            abort: o.body_abort.map(|a| Box::new(move || a.cancel()) as crate::broker::AbortHandle),
+        })
+    }
+
+    /// The browser side of [`NetworkBroker::read_file`].
+    pub(crate) fn read_file_local(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch_file(url)
+    }
+
     fn fetch_file(&self, url: &Url) -> Result<Response, FetchError> {
         let path = url.file_path().ok_or_else(|| FetchError::Other("invalid file URL".into()))?;
         let meta = std::fs::metadata(&path).map_err(|e| FetchError::Io(format!("{}: {e}", path.display())))?;
