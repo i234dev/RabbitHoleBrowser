@@ -8,13 +8,13 @@
   main { padding: 24px 16px 300px; max-width: 900px; margin: 0 auto; }
   h2 { margin: 24px 0 4px; }
   .strip { height: 36px; background: linear-gradient(90deg, #3498db, #9b59b6); border-radius: 4px; }
-  #slider { position: absolute; top: 80px; left: 40px; width: 120px; height: 60px; background: #e74c3c; color: #fff;
+  #slider { position: absolute; top: 80px; left: 8px; width: 100px; height: 60px; background: #e74c3c; color: #fff;
     display: flex; align-items: center; justify-content: center; border-radius: 6px; animation: slide 3s ease-in-out infinite alternate; }
-  #spinner { position: absolute; top: 80px; left: 520px; width: 80px; height: 80px; background: #16a085; color: #fff;
+  #spinner { position: absolute; top: 80px; left: 230px; width: 60px; height: 60px; background: #16a085; color: #fff;
     display: flex; align-items: center; justify-content: center; animation: spin 4s linear infinite; }
-  #pulse { position: absolute; top: 200px; left: 300px; width: 160px; height: 60px; background: #f1c40f; display: flex; align-items: center;
+  #pulse { position: absolute; top: 200px; left: 100px; width: 160px; height: 60px; background: #f1c40f; display: flex; align-items: center;
     justify-content: center; animation: pulse 2s ease-in-out infinite alternate; }
-  @keyframes slide { from { transform: translateX(0); } to { transform: translateX(320px); } }
+  @keyframes slide { from { transform: translateX(0); } to { transform: translateX(180px); } }
   @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   @keyframes pulse { from { opacity: 1; } to { opacity: 0.15; } }
 </style>
