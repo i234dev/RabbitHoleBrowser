@@ -21,6 +21,7 @@ pub mod browsing_context;
 pub mod downloads;
 pub mod external;
 pub mod input;
+pub mod ipc;
 mod interact;
 mod adblock_ui;
 pub mod shortcut;

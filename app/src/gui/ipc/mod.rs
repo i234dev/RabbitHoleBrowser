@@ -1,0 +1,12 @@
+//! Out-of-process renderers (`RH_MULTIPROCESS=1`, off by default): the
+//! content-thread protocol (`ToContent` / `FromContent`) carried between the
+//! browser process and renderer processes. See docs/multiprocess.md.
+//!
+//! - [`wire`]: the binary codec contract (`Encode` / `Decode`) and primitives.
+//! - [`codec`]: `Encode` / `Decode` for the message types.
+//!
+//! Everything decoded here may come from a compromised renderer: decoding
+//! checks every length and never panics on bad input.
+
+pub mod wire;
+pub mod codec;

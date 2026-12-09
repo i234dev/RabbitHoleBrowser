@@ -2162,6 +2162,7 @@ dependencies = [
  "arboard",
  "dirs",
  "image",
+ "libc",
  "miniz_oxide 0.8.9",
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",

@@ -37,6 +37,9 @@ arboard = { version = "3", default-features = false }
 dirs = "6"
 miniz_oxide = "0.8"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
 objc2-foundation = { version = "0.2", default-features = false, features = ["NSData"] }
