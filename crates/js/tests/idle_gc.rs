@@ -5,6 +5,14 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn requested_idle_gc_runs_one_full_cycle() {
+    // Idle-time collection is off by design when the collector is stressed
+    // or disabled from the environment (the stress modes run their own
+    // slices at safepoints and must stay deterministic), so the behaviour
+    // checked here does not exist in those runs.
+    if ["RH_GC_STRESS", "RH_NO_GC"].iter().any(|k| std::env::var_os(k).is_some()) || std::env::var("RH_GC_INCREMENTAL").is_ok_and(|v| v == "0") {
+        eprintln!("skipped: idle collection is disabled by RH_GC_STRESS / RH_NO_GC / RH_GC_INCREMENTAL=0");
+        return;
+    }
     let mut realm = rabbithole_js::Realm::new();
     realm.eval("var keep = []; for (var i = 0; i < 3000; i++) { keep.push({ a: [i, i + 1] }); } keep.length = 10; 0", "t").unwrap();
     let (live_before, _, _) = realm.heap_report();
