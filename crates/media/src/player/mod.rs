@@ -807,6 +807,13 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
                 st.video_height = t.height;
             }
             let pos = if st.seeking { cursor } else { now };
+            // A small gap before the first buffered range (a B-frame
+            // composition offset of a frame or two) does not stall playback:
+            // the position counts as being at the range start.
+            let pos = match buffered.first() {
+                Some(f) if pos < f.0 && f.0 - pos <= 0.2 => f.0,
+                _ => pos,
+            };
             let in_range = |a: f64, b: f64| buffered.iter().any(|r| r.0 <= a + 1e-3 && r.1 >= b - 1e-3);
             let end_ok = |x: f64| ended && duration.is_finite() && x >= duration;
             let ready = if !all_init {
@@ -1034,7 +1041,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                         }
                     };
                     tb.frames.get(idx).map(|f| {
-                        let new_cfg = (f.config != cur_config).then(|| (tb.info.codec.clone(), tb.info.codec_private.clone()));
+                        let new_cfg = (f.config != cur_config).then(|| tb.config_of(f.config));
                         VideoInput::Packet(VPacket { pts: f.pts, dts: f.dts, key: f.key, data: f.data.clone(), gen, config: f.config, new_cfg })
                     })
                         .or_else(|| (m.ended && !drained).then_some(VideoInput::End(gen)))

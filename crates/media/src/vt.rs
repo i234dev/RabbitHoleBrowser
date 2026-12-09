@@ -686,6 +686,32 @@ impl VtH264Decoder {
     }
 }
 
+/// Does `data` parse exactly as length-prefixed NAL units: lengths chain to
+/// the end of the buffer, no NAL is empty, forbidden_zero_bit is clear?
+fn is_length_prefixed(data: &[u8], nal_len: usize) -> bool {
+    let mut p = 0;
+    while p < data.len() {
+        if p + nal_len > data.len() {
+            return false;
+        }
+        let n = data[p..p + nal_len].iter().fold(0usize, |a, &b| (a << 8) | b as usize);
+        p += nal_len;
+        if n == 0 || p + n > data.len() || data[p] & 0x80 != 0 {
+            return false;
+        }
+        p += n;
+    }
+    !data.is_empty()
+}
+
+/// Is `data` an Annex B access unit? A start code alone is not proof: a
+/// length-prefixed sample whose first NAL is 256..=511 bytes long (or one
+/// byte, with 4-byte lengths) also begins with `00 00 01` / `00 00 00 01`,
+/// so a sample that parses as length-prefixed is taken as such.
+fn is_annexb(data: &[u8], nal_len: usize) -> bool {
+    (data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])) && !is_length_prefixed(data, nal_len)
+}
+
 /// NV12 with separate Y and interleaved-UV planes (each with its own
 /// stride) → RGBA, through the shared planar converter.
 #[allow(clippy::too_many_arguments)]
@@ -708,7 +734,7 @@ impl VideoDecoder for VtH264Decoder {
     fn decode(&mut self, data: &[u8], pts: f64) -> Vec<VideoFrame> {
         let mut out = Vec::new();
         let converted;
-        let data = if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
+        let data = if is_annexb(data, self.nal_len) {
             converted = Self::annexb_to_avcc(data);
             self.nal_len = 4;
             &converted[..]
@@ -815,6 +841,28 @@ mod tests {
         let i = parse_sps(&blue).unwrap();
         assert_eq!(i.profile_idc, 100);
         assert_eq!(i.crop, (0, 0, 66, 42));
+    }
+
+    #[test]
+    fn length_prefixed_samples_are_not_annexb() {
+        // One 300-byte NAL: the length field is 00 00 01 2c.
+        let mut long = 300u32.to_be_bytes().to_vec();
+        long.push(0x65);
+        long.extend(std::iter::repeat(0x11).take(299));
+        assert_eq!(&long[..4], &[0, 0, 1, 0x2c]);
+        assert!(is_length_prefixed(&long, 4));
+        assert!(!is_annexb(&long, 4));
+        // A one-byte NAL: the length field is 00 00 00 01.
+        let one = [0, 0, 0, 1, 0x09];
+        assert!(is_length_prefixed(&one, 4));
+        assert!(!is_annexb(&one, 4));
+        // Genuine Annex B stays Annex B.
+        let annexb = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0, 0, 1, 0x41, 0x9a];
+        assert!(!is_length_prefixed(&annexb, 4));
+        assert!(is_annexb(&annexb, 4));
+        assert!(is_annexb(&[0, 0, 1, 0x65, 0x88], 4));
+        // The rewrite of a one-byte-NAL sample keeps it a single NAL.
+        assert_eq!(VtH264Decoder::annexb_to_avcc(&[0, 0, 0, 1, 0x65, 0x88]), vec![0, 0, 0, 2, 0x65, 0x88]);
     }
 
     #[test]

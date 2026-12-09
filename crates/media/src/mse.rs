@@ -27,11 +27,21 @@ pub struct TrackBuffer {
     need_key: bool,
     /// Bumped when a later init segment changes codec or codec configuration.
     config: u32,
+    /// Codec and configuration of every generation, indexed by `config`
+    /// (frames of an earlier generation are decoded with their own).
+    configs: Vec<(String, Vec<u8>)>,
 }
 
 impl TrackBuffer {
     fn new(info: TrackInfo) -> TrackBuffer {
-        TrackBuffer { info, frames: Vec::new(), bytes: 0, max_dur: 0.0, last_dts: None, highest_end: None, need_key: true, config: 0 }
+        let configs = vec![(info.codec.clone(), info.codec_private.clone())];
+        TrackBuffer { info, frames: Vec::new(), bytes: 0, max_dur: 0.0, last_dts: None, highest_end: None, need_key: true, config: 0, configs }
+    }
+
+    /// Codec and configuration that generation `gen` was appended under
+    /// (the current ones for an unknown generation).
+    pub fn config_of(&self, gen: u32) -> (String, Vec<u8>) {
+        self.configs.get(gen as usize).cloned().unwrap_or_else(|| (self.info.codec.clone(), self.info.codec_private.clone()))
     }
 
     fn tolerance(&self) -> f64 {
@@ -230,6 +240,8 @@ impl SourceBufferState {
                             if let Some(tb) = self.tracks.iter_mut().find(|b| b.info.id == t.id || b.info.kind == t.kind) {
                                 if tb.info.codec != t.codec || tb.info.codec_private != t.codec_private {
                                     tb.config = tb.config.wrapping_add(1);
+                                    tb.configs.resize(tb.config as usize, (String::new(), Vec::new()));
+                                    tb.configs.push((t.codec.clone(), t.codec_private.clone()));
                                 }
                                 tb.info = t.clone();
                                 tb.need_key = true;

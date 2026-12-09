@@ -214,10 +214,26 @@ pub fn h264_is_key(data: &[u8]) -> bool {
     h264_nals(data).any(|n| n.first().is_some_and(|h| h & 0x1f == 5))
 }
 
+/// Does `data` split exactly into non-empty 4-byte length-prefixed NAL
+/// units? (A sample whose first NAL is 256..=511 bytes long starts with
+/// `00 00 01`, so a start-code prefix alone does not mean Annex B.)
+fn chains_as_length_prefixed(data: &[u8]) -> bool {
+    let mut p = 0;
+    while p + 4 <= data.len() {
+        let n = u32::from_be_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+        p += 4;
+        if n == 0 || n > data.len() - p || data[p] & 0x80 != 0 {
+            return false;
+        }
+        p += n;
+    }
+    p == data.len() && !data.is_empty()
+}
+
 /// NAL units of an access unit: Annex B (start codes) or 4-byte
 /// length-prefixed (MP4 / Matroska).
 pub fn h264_nals(data: &[u8]) -> Box<dyn Iterator<Item = &[u8]> + '_> {
-    let annexb = data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]);
+    let annexb = (data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])) && !chains_as_length_prefixed(data);
     if annexb {
         let mut starts = Vec::new();
         let mut i = 0;
@@ -825,4 +841,20 @@ fn block_conversion_matches_scalar_for_every_tail_length() {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn length_prefixed_samples_with_start_code_like_lengths_are_not_annexb() {
+    // A 300-byte slice NAL: length field 00 00 01 2c.
+    let mut avcc = vec![0, 0, 1, 0x2c, 0x41];
+    avcc.resize(4 + 300, 0x9a);
+    assert_eq!(h264_nals(&avcc).map(<[u8]>::len).collect::<Vec<_>>(), vec![300]);
+    // A 1-byte access unit delimiter followed by an IDR slice.
+    let avcc = [0, 0, 0, 1, 0x09, 0, 0, 0, 2, 0x65, 0x88];
+    assert_eq!(h264_nals(&avcc).collect::<Vec<_>>(), vec![&[0x09][..], &[0x65, 0x88][..]]);
+    assert!(h264_is_key(&avcc));
+    // Real Annex B still splits on start codes.
+    let annexb = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88];
+    assert_eq!(h264_nals(&annexb).collect::<Vec<_>>(), vec![&[0x67, 0x42][..], &[0x65, 0x88][..]]);
 }
