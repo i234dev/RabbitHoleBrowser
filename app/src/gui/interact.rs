@@ -726,6 +726,7 @@ impl App {
             MenuItem::new("Reset zoom", Action::ZoomReset).key("Ctrl+0"),
             MenuItem::new("Find in page", Action::Find).key("Ctrl+F").sep(),
             MenuItem::new("Save page as PDF…", Action::PrintPdf).key("Ctrl+P"),
+            MenuItem::new("Reader view", Action::ReaderView).key("F9").disabled(!self.reader_available()),
             MenuItem::new("Page text", Action::ViewText),
             MenuItem::new("Developer tools", Action::ToggleDevtools).key("F12"),
             MenuItem::new(if self.settings.javascript { "Disable JavaScript" } else { "Enable JavaScript" }, Action::ToggleJavaScript).sep(),
@@ -836,6 +837,7 @@ impl App {
         items.push(MenuItem::new("Bookmark this page", Action::ToggleBookmark).key("Ctrl+D").sep());
         items.push(MenuItem::new("Save page as PDF…", Action::PrintPdf).key("Ctrl+P"));
         items.push(MenuItem::new("Copy page address", Action::CopyPageUrl));
+        items.push(MenuItem::new("Reader view", Action::ReaderView).key("F9").disabled(!self.reader_available()));
         items.push(MenuItem::new("View page text", Action::ViewText));
         items.push(MenuItem::new("Inspect", Action::Inspect(x, y)).key("Ctrl+Shift+C").sep());
         self.show_context_menu(items, x, y);
@@ -920,6 +922,7 @@ impl App {
                 self.send_active(ToContent::CopySelection);
             }
             Action::ViewText => self.navigate_tab(idx, "about:text", true),
+            Action::ReaderView => self.open_reader(idx),
             Action::CopyPageUrl => {
                 if let Some(u) = self.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()) {
                     self.clipboard_set(&u);
@@ -1168,6 +1171,7 @@ impl App {
         match &event.logical_key {
             Key::Named(NamedKey::F5) => return self.reload(ctrl || shift),
             Key::Named(NamedKey::F6) => return self.focus_url_field(),
+            Key::Named(NamedKey::F9) => return self.open_reader(self.active),
             Key::Named(NamedKey::F11) => return self.toggle_fullscreen(),
             Key::Named(NamedKey::F12) => return self.toggle_devtools(),
             Key::Named(NamedKey::F3) => {
