@@ -10,3 +10,12 @@
 
 pub mod wire;
 pub mod codec;
+
+// Low-level primitives for out-of-process renderers (Unix with socketpairs and
+// descriptor passing). Not wired into the browser yet.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod transport;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod shm;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod child;
