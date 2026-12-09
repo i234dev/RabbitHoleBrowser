@@ -2342,6 +2342,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rabbithole-sandbox"
+version = "0.2.64"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rabbithole-script"
 version = "0.2.64"
 dependencies = [

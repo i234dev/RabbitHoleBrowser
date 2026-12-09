@@ -28,6 +28,7 @@ rabbithole-media = { path = "crates/media" }
 rabbithole-unicode = { path = "crates/unicode" }
 rabbithole-adblock = { path = "crates/adblock" }
 rabbithole-tls = { path = "crates/tls" }
+rabbithole-sandbox = { path = "crates/sandbox" }
 
 [profile.release]
 opt-level = 3
