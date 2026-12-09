@@ -25,11 +25,23 @@ pub struct TrackBuffer {
     /// group (overlap removal skips them).
     highest_end: Option<f64>,
     need_key: bool,
+    /// Bumped when a later init segment changes codec or codec configuration.
+    config: u32,
+    /// Codec and configuration of every generation, indexed by `config`
+    /// (frames of an earlier generation are decoded with their own).
+    configs: Vec<(String, Vec<u8>)>,
 }
 
 impl TrackBuffer {
     fn new(info: TrackInfo) -> TrackBuffer {
-        TrackBuffer { info, frames: Vec::new(), bytes: 0, max_dur: 0.0, last_dts: None, highest_end: None, need_key: true }
+        let configs = vec![(info.codec.clone(), info.codec_private.clone())];
+        TrackBuffer { info, frames: Vec::new(), bytes: 0, max_dur: 0.0, last_dts: None, highest_end: None, need_key: true, config: 0, configs }
+    }
+
+    /// Codec and configuration that generation `gen` was appended under
+    /// (the current ones for an unknown generation).
+    pub fn config_of(&self, gen: u32) -> (String, Vec<u8>) {
+        self.configs.get(gen as usize).cloned().unwrap_or_else(|| (self.info.codec.clone(), self.info.codec_private.clone()))
     }
 
     fn tolerance(&self) -> f64 {
@@ -226,6 +238,11 @@ impl SourceBufferState {
                         // (codec configuration may change).
                         for t in &tracks {
                             if let Some(tb) = self.tracks.iter_mut().find(|b| b.info.id == t.id || b.info.kind == t.kind) {
+                                if tb.info.codec != t.codec || tb.info.codec_private != t.codec_private {
+                                    tb.config = tb.config.wrapping_add(1);
+                                    tb.configs.resize(tb.config as usize, (String::new(), Vec::new()));
+                                    tb.configs.push((t.codec.clone(), t.codec_private.clone()));
+                                }
                                 tb.info = t.clone();
                                 tb.need_key = true;
                                 tb.last_dts = None;
@@ -294,6 +311,7 @@ impl SourceBufferState {
         if tb.last_dts.is_none() {
             tb.highest_end = None;
         }
+        f.config = tb.config;
         tb.insert(f);
         if end > self.group_end {
             self.group_end = end;
@@ -492,8 +510,10 @@ impl MseInner {
 }
 
 /// Is this MIME type (with codecs) supported by `MediaSource.isTypeSupported`?
-/// Video codecs are demuxed (their frames buffered) even when we cannot
-/// decode the picture yet: the audio plays and the video shows the poster.
+/// Video codecs are accepted only when `video::mse_advertises_codec` allows them:
+/// H.264 needs a platform decoder (otherwise it is refused, and sites fall
+/// back to another codec). A track already selected without a decoder is
+/// still demuxed: the audio plays and the video shows the poster.
 pub fn is_type_supported(mime: &str) -> bool {
     let (base, codecs) = split_mime(mime);
     let audio_codecs: &[&str] = match base.as_str() {
@@ -505,7 +525,7 @@ pub fn is_type_supported(mime: &str) -> bool {
     let video_codecs: &[&str] = if base.ends_with("webm") { &["vp9", "vp8", "av1"] } else { &["h264", "av1", "vp9"] };
     for c in &codecs {
         let name = demux::codec_from_rfc6381(c);
-        let ok = audio_codecs.contains(&name) || (video_ok && video_codecs.contains(&name) && crate::video::advertise_codec(name));
+        let ok = audio_codecs.contains(&name) || (video_ok && video_codecs.contains(&name) && crate::video::mse_advertises_codec(name));
         if !ok {
             return false;
         }
@@ -604,8 +624,8 @@ mod tests {
     fn type_support() {
         assert!(is_type_supported("audio/webm; codecs=\"opus\""));
         assert!(is_type_supported("audio/mp4; codecs=\"mp4a.40.2\""));
-        assert_eq!(is_type_supported("video/webm; codecs=\"vp9\""), crate::video::advertise_codec("vp9"));
-        assert_eq!(is_type_supported("video/mp4; codecs=\"avc1.4d401f, mp4a.40.2\""), crate::video::advertise_codec("h264"));
+        assert_eq!(is_type_supported("video/webm; codecs=\"vp9\""), crate::video::mse_advertises_codec("vp9"));
+        assert_eq!(is_type_supported("video/mp4; codecs=\"avc1.4d401f, mp4a.40.2\""), crate::video::mse_advertises_codec("h264"));
         assert!(!is_type_supported("audio/webm; codecs=\"aac\""));
         assert!(!is_type_supported("video/x-flv"));
         assert!(!is_type_supported("audio/mp4; codecs=\"ec-3\""));

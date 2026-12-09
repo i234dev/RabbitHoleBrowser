@@ -71,8 +71,9 @@ under [known limitations](../README.md#known-limitations).
 - Audio output on Windows (WASAPI), Linux (PulseAudio/PipeWire/ALSA loaded at
   run time) and macOS (CoreAudio); MP3, AAC, FLAC, Vorbis, Opus, WAV.
 - `<audio>`/`<video>` and Media Source Extensions (YouTube plays), AV1 and VP9
-  video in pure Rust, H.264 and HE-AAC through Windows Media Foundation, Web
-  Audio basics.
+  video in pure Rust, H.264 through the system decoder (Media Foundation on
+  Windows, VideoToolbox on macOS, `AMediaCodec` on Android; see
+  [media codec support](media.md)), Web Audio basics.
 
 **Networking & the browser**
 

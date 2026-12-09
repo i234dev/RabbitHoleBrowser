@@ -478,7 +478,7 @@ impl Mp4Parser {
                 let data: std::sync::Arc<[u8]> = self.buf[a..a + s.size as usize].to_vec().into();
                 let dts = (s.dts - st.edit_offset) as f64 / ts;
                 let pts = (s.dts + s.cto - st.edit_offset) as f64 / ts;
-                out.push(ParseEvent::Frame(CodedFrame { track: s.track as u64, pts, dts, dur: s.dur as f64 / ts, key: s.key, data }));
+                out.push(ParseEvent::Frame(CodedFrame { track: s.track as u64, pts, dts, dur: s.dur as f64 / ts, key: s.key, data, config: 0 }));
             } else if end > upto {
                 keep.push(s);
             }

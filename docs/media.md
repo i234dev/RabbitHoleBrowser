@@ -1,0 +1,67 @@
+# Media codec support
+
+RabbitHole decodes the royalty-free codecs itself and uses the operating
+system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
+(branch `media-065`).
+
+## Video
+
+| Codec | Windows | macOS | Android | Linux |
+|-------|---------|-------|---------|-------|
+| AV1 | rav1d (software) | rav1d | rav1d | rav1d |
+| VP9 | rusty_vp9 (software) | rusty_vp9 | rusty_vp9 | rusty_vp9 |
+| VP8 | no | no | no | no |
+| H.264 | Media Foundation decoder MFT (hardware where the driver offers it) | VideoToolbox | NDK `AMediaCodec` (hardware decoder of the device) | no |
+
+- H.264 is reported by `canPlayType` and `MediaSource.isTypeSupported` only
+  when the platform decoder could be created at run time (a probe runs once
+  per process). Without it, `avc1` is answered as unsupported.
+- `canPlayType` and `<source>` selection are honest: VP8, VP9 and AV1 are
+  reported as playable on every platform, since they are decoded in software.
+  Among several typed `<source>` children, a VP8/VP9/AV1 (or codec-less WebM)
+  candidate is skipped only when a later sibling is a playable H.264 source,
+  so the hardware-decoded stream is preferred; with no such sibling it is
+  used. Sources without a `type` stay in document order.
+- `MediaSource.isTypeSupported` hides VP8, VP9 and AV1 where H.264 decodes
+  natively, so adaptive players choose the hardware stream. An already
+  selected VP9 or AV1 track still decodes. The `RH_VIDEO_CODECS=all`
+  environment variable (desktop only) keeps them advertised to MSE.
+- Decoded pictures are converted to RGBA on the CPU (NV12 / I420 input) and
+  cropped to the visible size given by the SPS.
+- Media Source Extensions: a later initialization segment that changes the
+  codec configuration (for example an adaptive resolution switch) drains the
+  decoder and builds a new one.
+- Android: the decoder output is read from byte buffers. NV12 and I420
+  layouts are converted. Frames in other vendor-specific layouts are skipped
+  and logged once to logcat (tag `RabbitHoleMedia`). The tested devices (two
+  Exynos phones, Android 9 and 11) report NV12.
+- Linux: no H.264 decoder. A run-time binding to a system libavcodec was
+  considered and not implemented.
+
+## Audio
+
+| Codec | All platforms |
+|-------|---------------|
+| MP3, FLAC, Vorbis, ALAC, PCM, ADPCM | Symphonia |
+| AAC-LC | Symphonia |
+| HE-AAC (v1/v2) | Symphonia decodes the AAC-LC core only (no SBR/PS: half the sample rate and bandwidth) |
+| Opus | libopus |
+
+- Windows and Android have a platform AAC fallback (Media Foundation,
+  `AMediaCodec`). It is used only for AAC streams Symphonia refuses. HE-AAC
+  streams are accepted by Symphonia, so in practice they play as the AAC-LC
+  core on every platform.
+
+## Validation (0.2.65 development, 2026-12-09)
+
+- Unit and fixture tests in `crates/media` (`green-h264-frag.mp4` 64x48
+  baseline, `blue-h264-bframes-frag.mp4` 66x42 High profile with B-frames)
+  run against the real decoder on hosts that have one. They passed in CI on
+  Windows (Media Foundation) and on an M5 Mac (VideoToolbox). On Linux they
+  are skipped.
+- macOS, M5, release build: 2.12 ms per frame for decode plus RGBA conversion
+  of a 1280x720 Main profile clip (180 frames).
+- Android: local test pages (generated 640x360 High and 1280x720 Main
+  clips, progressive MP4 and MSE fragmented MP4) played with moving pictures
+  and no dropped frames on a Galaxy A50 (Android 11) and a Galaxy S8
+  (Android 9). The APK grew by about 20 KiB.

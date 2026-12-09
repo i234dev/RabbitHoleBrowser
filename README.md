@@ -127,7 +127,9 @@ their own threads.
   optimizing tier follows the security work, because every new tier is also new
   attack surface.
 - **System decoders for some video.** AV1 and VP9 are decoded in Rust; H.264
-  and HE-AAC use Windows Media Foundation, so they are Windows-only for now.
+  uses the system decoder (Media Foundation on Windows, VideoToolbox on macOS,
+  `AMediaCodec` on Android), so Linux has no H.264 for now. See
+  [media codec support](docs/media.md).
 
 ## Status (v0.2.64)
 
@@ -174,7 +176,8 @@ committed records.
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See
   [docs/webgl.md](docs/webgl.md).
-- H.264 and HE-AAC work only on Windows (Media Foundation).
+- No H.264 decoding on Linux. HE-AAC plays as its AAC-LC core (no SBR/PS)
+  on every platform.
 - Memory use on heavy pages is high; reducing it is part of the current phase,
   especially on Android.
 - Complex sign-in flows (for example Google Account) have layout and

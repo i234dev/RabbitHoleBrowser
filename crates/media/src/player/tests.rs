@@ -71,7 +71,7 @@ fn unsupported_bytes_report_error() {
 
 /// A video-only file whose codec this build cannot decode is unsupported
 /// (as in browsers without that codec), not a silent picture-less play.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn undecodable_video_only_file_is_unsupported() {
     null_env();
@@ -139,4 +139,48 @@ fn av1_decoder_opens() {
     // Garbage in: no pictures, no crash.
     assert!(d.decode(&[0x12, 0x00, 0xff, 0xff], 0.0).is_empty());
     d.flush();
+}
+
+#[test]
+fn mse_h264_configuration_change_rebuilds_the_decoder() {
+    null_env();
+    let read = |n: &str| std::fs::read(format!("{}/tests/fixtures/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let h = MseHandle::new();
+    let mut sb = SourceBufferState::new("video/mp4; codecs=\"avc1.42c00a\"").unwrap();
+    sb.append(&read("green-h264-frag.mp4")).unwrap();
+    let end = sb.buffered().last().unwrap().1;
+    sb.set_timestamp_offset(end);
+    sb.append(&read("blue-h264-bframes-frag.mp4")).unwrap();
+    // The second init segment changed the configuration: its frames carry a new generation.
+    let cfgs: Vec<u32> = sb.tracks[0].frames.iter().map(|f| f.config).collect();
+    assert_eq!(cfgs.first(), Some(&0), "{cfgs:?}");
+    assert_eq!(cfgs.last(), Some(&1), "{cfgs:?}");
+    {
+        let mut m = h.lock();
+        m.duration = sb.buffered().last().unwrap().1;
+        m.ended = true;
+        m.buffers.push(sb);
+    }
+    let p = Player::new(PlayerSource::Mse(h.clone()));
+    if !crate::video::can_decode_video("h264") {
+        // No decoder on this host: nothing to rebuild, nothing may panic.
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = p.status();
+        return;
+    }
+    p.play();
+    let (mut serial, mut sizes) = (0, Vec::new());
+    let t0 = Instant::now();
+    while !sizes.contains(&(66, 42)) {
+        assert!(t0.elapsed() < Duration::from_secs(30), "sizes {sizes:?} {:?}", p.status());
+        if let Some((s, f)) = p.video_frame(serial) {
+            serial = s;
+            if !sizes.contains(&(f.width, f.height)) {
+                sizes.push((f.width, f.height));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // (The first configuration's 64x48 frames may be presented too briefly
+    // to sample; the 66x42 High-profile frames prove the rebuild.)
 }

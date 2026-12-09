@@ -107,8 +107,8 @@ fn autoplay_policy_seek_and_errors() {
     assert!(out.contains("rejected:NotAllowedError"), "{out}");
     assert!(out.contains("error:4:3"), "{out}");
     // H.264 plays where a decoder is available and advertised (Media
-    // Foundation on Windows).
-    let avc = if rabbithole_media::video::can_decode_video("h264") && rabbithole_media::video::advertise_codec("h264") { "probably" } else { "" };
+    // Foundation on Windows, AMediaCodec on Android).
+    let avc = if rabbithole_media::video::can_decode_video("h264") { "probably" } else { "" };
     assert!(out.ends_with(&format!("|probably,probably,{avc},probably,,true,true,false'")), "{out}");
     run(&mut env, &mut host, "a.currentTime = 1.5; log.push('set:' + a.seeking + ':' + a.readyState);");
     let out = pump(&mut env, &mut host, 30.0, "log.some(e => e.startsWith('seeked'))", "log.join(',') + '|' + a.currentTime.toFixed(1) + '|' + a.seeking + ':' + a.readyState");
@@ -251,5 +251,58 @@ fn video_falls_back_from_undecodable_source() {
         "#
     ));
     let out = pump(&mut env, &mut host, 30.0, "log.some(e => e.startsWith('meta') || e === 'error')", "log.join(',') + '|' + v.canPlayType('video/mp4; codecs=\"avc1.42E01E\"') + '|' + v.canPlayType('video/webm; codecs=\"vp9\"')");
-    assert_eq!(out.trim_matches('\''), "source-error,meta:data:video/webm||probably", "{out}");
+    if rabbithole_media::video::can_decode_video("h264") {
+        // With a decoder the first (H.264) source plays; VP9 is still
+        // reported as playable.
+        assert_eq!(out.trim_matches('\''), "meta:data:video/mp4;|probably|probably", "{out}");
+    } else {
+        assert_eq!(out.trim_matches('\''), "source-error,meta:data:video/webm||probably", "{out}");
+    }
+}
+
+/// Runs a `<video>` over typed data: sources `(fixture bytes, mime, type)`;
+/// returns the log and the final `currentSrc` prefix.
+fn video_with_sources(sources: &[(&[u8], &str, &str)], extra: &str) -> String {
+    null_audio();
+    let bytes = |b: &[u8]| b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    let mut js = String::from(
+        "const url = (a, type) => 'data:' + type + ';base64,' + btoa(String.fromCharCode(...a));\nwindow.log = [];\nconst v = document.createElement('video');\nv.muted = true;\n",
+    );
+    for (i, (data, mime, ty)) in sources.iter().enumerate() {
+        js += &format!("const s{i} = document.createElement('source'); s{i}.src = url([{}], '{mime}'); s{i}.type = '{ty}'; v.append(s{i});\n", bytes(data));
+    }
+    js += "v.addEventListener('loadedmetadata', () => log.push('meta:' + v.currentSrc.slice(0, 15)));\nv.addEventListener('error', () => log.push('error'));\ndocument.body.append(v);\nwindow.v = v;\n";
+    run(&mut env, &mut host, &js);
+    pump(&mut env, &mut host, 30.0, "log.some(e => e.startsWith('meta') || e === 'error')", &format!("log.join(',') + '|' + {extra}"))
+}
+
+/// A page whose only source is a typed VP9 WebM plays on every platform.
+#[test]
+fn video_plays_vp9_only_source() {
+    let vp9 = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
+    let out = video_with_sources(&[(vp9, "video/webm", "video/webm; codecs=\"vp9\"")], "v.canPlayType('video/webm; codecs=\"vp9\"')");
+    assert_eq!(out.trim_matches('\''), "meta:data:video/webm|probably", "{out}");
+}
+
+/// VP9 first, H.264 second: the H.264 source is preferred where it decodes,
+/// otherwise the VP9 one plays (and the H.264 one is never tried).
+#[test]
+fn video_prefers_later_h264_source_over_vp9() {
+    let vp9 = include_bytes!("../../media/tests/fixtures/blue-vp9.webm");
+    let h264 = include_bytes!("../../media/tests/fixtures/green-h264-frag.mp4");
+    let out = video_with_sources(&[(vp9, "video/webm", "video/webm; codecs=\"vp9\""), (h264, "video/mp4", "video/mp4; codecs=\"avc1.42E01E\"")], "v.currentSrc.slice(0, 15)");
+    let expected = if rabbithole_media::video::can_decode_video("h264") { "meta:data:video/mp4;|data:video/mp4;" } else { "meta:data:video/webm|data:video/webm" };
+    assert_eq!(out.trim_matches('\''), expected, "{out}");
+}
+
+/// The MSE preference (hide VP9 where H.264 decodes) does not leak into
+/// `canPlayType`.
+#[test]
+fn can_play_type_is_not_filtered_by_mse_preference() {
+    null_audio();
+    let (mut env, mut host) = setup("<html><body><video id=v></video></body></html>");
+    let out = pump(&mut env, &mut host, 1.0, "true", "[document.getElementById('v').canPlayType('video/webm; codecs=\"vp9\"'), MediaSource.isTypeSupported('video/webm; codecs=\"vp9\"')].join('|')");
+    let mse = if std::env::var("RH_VIDEO_CODECS").as_deref() == Ok("all") || !rabbithole_media::video::can_decode_video("h264") { "true" } else { "false" };
+    assert_eq!(out.trim_matches('\''), format!("probably|{mse}"), "{out}");
 }

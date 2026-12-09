@@ -158,6 +158,10 @@ struct VPacket {
     key: bool,
     data: Arc<[u8]>,
     gen: u64,
+    /// MSE: configuration generation, and the track's current codec and
+    /// configuration when it is not the one the decoder was built with.
+    config: u32,
+    new_cfg: Option<(String, Vec<u8>)>,
 }
 
 enum VideoInput {
@@ -515,6 +519,10 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
     let mut trim_from = 0.0f64;
     let mut pushed_since_seek = false;
     let mut failures = 0;
+    // The reader hit the end or was interrupted: it needs rebuilding before a seek.
+    let mut dirty = false;
+    // End of the last audio packet read.
+    let mut last_pos = 0.0f64;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -523,6 +531,11 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
         let seek = shared.ctl().seek.take();
         if let Some(t) = seek {
             src.clear_interrupt();
+            if dirty {
+                dirty = false;
+                let Some(f) = reopen(shared, format, &hint) else { return };
+                format = f;
+            }
             let to = Time::try_from_secs_f64(t).unwrap_or(Time::ZERO);
             match format.seek(SeekMode::Accurate, SeekTo::Time { time: to, track_id: audio_id }) {
                 Ok(_) => {}
@@ -578,7 +591,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
                     if let Some(tx) = &vtx {
                         let pts = video_tb.and_then(|tb| tb.calc_time(p.pts)).map(secs).unwrap_or(0.0);
                         let key = crate::video::is_key(&vcodec, &p.data);
-                        send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts: pts, key, data: p.data.to_vec().into(), gen: shared.seek_gen.load(Ordering::SeqCst) }));
+                        send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts: pts, key, data: p.data.to_vec().into(), gen: shared.seek_gen.load(Ordering::SeqCst), config: 0, new_cfg: None }));
                     }
                     continue;
                 }
@@ -587,6 +600,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
                 }
                 let pts = time_base.and_then(|tb| tb.calc_time(p.pts)).map(secs).unwrap_or(0.0);
                 let dur = time_base.and_then(|tb| tb.calc_duration(p.dur)).map(secs).unwrap_or(0.0);
+                last_pos = pts + dur;
                 if pts + dur < trim_from - 0.5 {
                     continue;
                 }
@@ -611,6 +625,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
             }
             Ok(None) => {
                 eof = true;
+                dirty = true;
                 shared.sink.set_eos(true);
                 if duration.is_nan() && decoder.is_some() {
                     // Learnt at the end of the stream.
@@ -632,10 +647,21 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
                 }
                 if e.to_string() == "interrupted" {
                     src.clear_interrupt();
+                    dirty = true;
+                    if shared.ctl().seek.is_none() {
+                        // A stale interrupt, not a seek: the MP4 reader lost its
+                        // place, so start a new one and return to where we were.
+                        dirty = false;
+                        let Some(f) = reopen(shared, format, &hint) else { return };
+                        format = f;
+                        let to = Time::try_from_secs_f64(last_pos).unwrap_or(Time::ZERO);
+                        let _ = format.seek(SeekMode::Accurate, SeekTo::Time { time: to, track_id: audio_id });
+                    }
                     continue;
                 }
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     eof = true;
+                    dirty = true;
                     shared.sink.set_eos(true);
                     if shared.status().seeking {
                         finish_seek(shared);
@@ -656,6 +682,21 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// A new format reader over the same source, from the start: Symphonia's MP4
+/// reader loses its place in `mdat` once the track ran out or a read was
+/// interrupted, and fails the next read with "no atom pending read".
+fn reopen(shared: &Shared, format: Box<dyn FormatReader>, hint: &Hint) -> Option<Box<dyn FormatReader>> {
+    let mut mss = format.into_inner();
+    let _ = std::io::Seek::seek(&mut mss, std::io::SeekFrom::Start(0));
+    match symphonia::default::get_probe().probe(hint, mss, FormatOptions::default(), MetadataOptions::default()) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            shared.fail(ERR_SRC_NOT_SUPPORTED, format!("unsupported media: {e}"));
+            None
         }
     }
 }
@@ -766,6 +807,13 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
                 st.video_height = t.height;
             }
             let pos = if st.seeking { cursor } else { now };
+            // A small gap before the first buffered range (a B-frame
+            // composition offset of a frame or two) does not stall playback:
+            // the position counts as being at the range start.
+            let pos = match buffered.first() {
+                Some(f) if pos < f.0 && f.0 - pos <= 0.2 => f.0,
+                _ => pos,
+            };
             let in_range = |a: f64, b: f64| buffered.iter().any(|r| r.0 <= a + 1e-3 && r.1 >= b - 1e-3);
             let end_ok = |x: f64| ended && duration.is_finite() && x >= duration;
             let ready = if !all_init {
@@ -926,6 +974,9 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
     let mut queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut gen = u64::MAX;
     let mut need_key = true;
+    // The decoder's configuration, and the MSE generation it is known to match.
+    let mut built = (codec.to_string(), config.to_vec());
+    let mut cur_config = u32::MAX;
     let mut skip_before = 0.0f64;
     // MSE: decode-order position in the track buffer.
     let mut next_dts: Option<f64> = None;
@@ -989,7 +1040,10 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                             (0..upto).rev().find(|&k| tb.frames[k].key).unwrap_or(upto)
                         }
                     };
-                    tb.frames.get(idx).map(|f| VideoInput::Packet(VPacket { pts: f.pts, dts: f.dts, key: f.key, data: f.data.clone(), gen }))
+                    tb.frames.get(idx).map(|f| {
+                        let new_cfg = (f.config != cur_config).then(|| tb.config_of(f.config));
+                        VideoInput::Packet(VPacket { pts: f.pts, dts: f.dts, key: f.key, data: f.data.clone(), gen, config: f.config, new_cfg })
+                    })
                         .or_else(|| (m.ended && !drained).then_some(VideoInput::End(gen)))
                 })
             }
@@ -1007,6 +1061,23 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         let mut frames = match input {
             VideoInput::Packet(pkt) => {
                 if mse.is_some() { next_dts = Some(pkt.dts); }
+                if let Some(cfg) = pkt.new_cfg {
+                    cur_config = pkt.config;
+                    if cfg != built {
+                        // A later init segment changed the configuration: drain
+                        // the old decoder, build a new one, wait for a key frame.
+                        for f in dec.end_of_stream() {
+                            if f.pts >= skip_before {
+                                let at = queue.partition_point(|q| q.pts <= f.pts);
+                                queue.insert(at, f);
+                            }
+                        }
+                        let Some(d) = crate::video::new_decoder(&cfg.0, &cfg.1) else { return };
+                        dec = d;
+                        built = cfg;
+                        need_key = true;
+                    }
+                }
                 if need_key && !pkt.key { continue; }
                 need_key = false;
                 drained = false;

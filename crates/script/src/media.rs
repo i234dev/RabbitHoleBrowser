@@ -355,12 +355,33 @@ pub(crate) fn can_play_type(t: &str) -> &'static str {
     for c in &codecs {
         let name = codec_from_rfc6381(c);
         let name = if name.is_empty() && c == "1" { "pcm" } else { name };
-        let playable_video = video_ok && rabbithole_media::video::can_decode_video(name) && rabbithole_media::video::advertise_codec(name);
+        let playable_video = video_ok && rabbithole_media::video::can_decode_video(name);
         if !(audio.contains(&name) || playable_video) {
             return "";
         }
     }
     "probably"
+}
+
+/// `mediaSourceFamily(type)` → "h264", "free" (VP8 / VP9 / AV1, or a WebM
+/// type without codecs) or "". Lets `<source>` selection prefer a playable
+/// H.264 sibling over a royalty-free codec when H.264 decodes natively.
+fn media_source_family(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let t = arg_str(realm, args, 0)?;
+    Ok(Value::str(source_family(&t)))
+}
+
+pub(crate) fn source_family(t: &str) -> &'static str {
+    use rabbithole_media::demux::codec_from_rfc6381;
+    let (base, codecs) = rabbithole_media::mse::split_mime(t);
+    let names: Vec<&str> = codecs.iter().map(|c| codec_from_rfc6381(c)).collect();
+    if names.contains(&"h264") {
+        "h264"
+    } else if names.iter().any(|n| matches!(*n, "vp8" | "vp9" | "av1")) || (names.is_empty() && matches!(base.as_str(), "video/webm" | "video/x-matroska")) {
+        "free"
+    } else {
+        ""
+    }
 }
 
 /// `msIsTypeSupported(type)`.
@@ -688,6 +709,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaVolume", 3, media_volume);
     realm.define_method(o, "mediaRate", 2, media_rate);
     realm.define_method(o, "mediaCanPlayType", 1, media_can_play_type);
+    realm.define_method(o, "mediaSourceFamily", 1, media_source_family);
     realm.define_method(o, "mediaAutoplayEnv", 0, media_autoplay_env);
     realm.define_method(o, "mediaDebug", 1, media_debug);
     realm.define_method(o, "audioStats", 0, audio_stats);
