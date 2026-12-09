@@ -223,9 +223,38 @@ pub struct LocalStorage {
     data: HashMap<String, HashMap<String, String>>,
     path: Option<std::path::PathBuf>,
     dirty: bool,
+    /// Brokered mode: the browser process owns the data. Origins are loaded
+    /// on first access and every change is written through.
+    broker: Option<std::sync::Arc<dyn rabbithole_script::StorageBroker>>,
+    loaded: std::collections::HashSet<String>,
 }
 
 impl LocalStorage {
+    /// Storage with no file access: data comes from and goes to `broker`,
+    /// per origin. [`LocalStorage::save`] does nothing in this mode.
+    pub fn with_broker(broker: std::sync::Arc<dyn rabbithole_script::StorageBroker>) -> LocalStorage {
+        LocalStorage { broker: Some(broker), ..Default::default() }
+    }
+
+    /// Load `origin` from the broker the first time it is used.
+    fn ensure(&mut self, origin: &str) {
+        let Some(broker) = &self.broker else { return };
+        if self.loaded.contains(origin) {
+            return;
+        }
+        let area: HashMap<String, String> = broker.local_load(origin).into_iter().collect();
+        self.loaded.insert(origin.to_string());
+        if !area.is_empty() {
+            self.data.insert(origin.to_string(), area);
+        }
+    }
+
+    /// Every key and value of `origin`'s area.
+    pub fn entries(&mut self, origin: &str) -> Vec<(String, String)> {
+        self.ensure(origin);
+        self.data.get(origin).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+    }
+
     pub fn load(path: std::path::PathBuf) -> LocalStorage {
         let mut ls = LocalStorage { path: Some(path.clone()), ..Default::default() };
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -279,6 +308,10 @@ impl LocalStorage {
 
     /// Restore a saved session while retaining this storage area's persistence.
     pub fn restore_snapshot(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.broker.is_some() {
+            // A brokered renderer has no file access; the browser restores its own data.
+            return Ok(());
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -291,11 +324,16 @@ impl LocalStorage {
         Ok(())
     }
 
-    pub fn get(&self, origin: &str, key: &str) -> Option<String> {
+    pub fn get(&mut self, origin: &str, key: &str) -> Option<String> {
+        self.ensure(origin);
         self.data.get(origin)?.get(key).cloned()
     }
 
     pub fn set(&mut self, origin: &str, key: &str, value: Option<&str>) {
+        self.ensure(origin);
+        if let Some(broker) = &self.broker {
+            broker.local_set(origin, key, value);
+        }
         let m = self.data.entry(origin.to_string()).or_default();
         match value {
             Some(v) => {
@@ -308,11 +346,13 @@ impl LocalStorage {
         self.dirty = true;
     }
 
-    pub fn keys(&self, origin: &str) -> Vec<String> {
+    pub fn keys(&mut self, origin: &str) -> Vec<String> {
+        self.ensure(origin);
         self.data.get(origin).map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }
 
-    fn usage_bytes(&self, origin: &str) -> usize {
+    fn usage_bytes(&mut self, origin: &str) -> usize {
+        self.ensure(origin);
         self.data.get(origin).map_or(0, |area| {
             area.iter().map(|(key, value)| (storage_units(key) + storage_units(value)) * 2).sum()
         })
@@ -320,22 +360,34 @@ impl LocalStorage {
 
     /// Whether setting `key` to `value` would take the origin's area past
     /// [`STORAGE_QUOTA`].
-    pub fn exceeds_quota(&self, origin: &str, key: &str, value: &str) -> bool {
+    pub fn exceeds_quota(&mut self, origin: &str, key: &str, value: &str) -> bool {
+        self.ensure(origin);
         storage_exceeds(self.data.get(origin), key, value)
     }
 
     pub fn clear_origin(&mut self, origin: &str) {
+        if let Some(broker) = &self.broker {
+            broker.local_clear(origin);
+            self.loaded.insert(origin.to_string());
+        }
         self.data.remove(origin);
         self.dirty = true;
     }
 
-    /// Origins with stored data.
+    /// Origins with stored data (brokered mode: only origins loaded so far).
     pub fn origins(&self) -> Vec<String> {
         self.data.iter().filter(|(_, m)| !m.is_empty()).map(|(o, _)| o.clone()).collect()
     }
 
     /// Forget everything (clear browsing data).
     pub fn clear_all(&mut self) {
+        if let Some(broker) = &self.broker {
+            // The renderer cannot enumerate the browser's origins; it clears
+            // the ones it has seen.
+            for origin in self.loaded.iter() {
+                broker.local_clear(origin);
+            }
+        }
         self.data.clear();
         self.dirty = true;
     }

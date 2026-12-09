@@ -27,6 +27,8 @@ mod frames;
 mod host;
 mod indexed_db;
 pub use indexed_db::IndexedDbRegistry;
+mod storage_broker;
+pub use storage_broker::StorageBroker;
 mod misc;
 mod modules;
 mod live;

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rabbithole_js::{JsResult, Realm, Value, V};
@@ -25,7 +25,9 @@ struct Registry {
     next: Ticket,
     databases: BTreeMap<(String, String), Database>,
     notices: BTreeMap<Ticket, Vec<Notice>>,
-    disk: Option<Disk>,
+    backend: Option<Backend>,
+    /// Brokered mode: origins whose databases were already fetched.
+    loaded: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +47,38 @@ impl Committed {
         self.stores.iter().fold(header, |bytes, (name, data)| {
             bytes.saturating_add(16).saturating_add(name.len()).saturating_add(data.len())
         })
+    }
+}
+
+/// Where committed snapshots go: files this process owns, or a broker.
+#[derive(Debug)]
+enum Backend {
+    Disk(Disk),
+    Broker(BrokerHandle),
+}
+
+struct BrokerHandle(Arc<dyn crate::StorageBroker>);
+
+impl std::fmt::Debug for BrokerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StorageBroker")
+    }
+}
+
+impl Backend {
+    fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
+        match self {
+            Backend::Disk(disk) => disk.save(key, data),
+            Backend::Broker(broker) => broker.0.idb_save(&key.0, &key.1, encode_snapshot(key, data)),
+        }
+    }
+
+    /// A durable tombstone for a deleted database.
+    fn erase(&self, key: &(String, String)) -> io::Result<()> {
+        match self {
+            Backend::Disk(disk) => disk.save(key, &Committed::default()),
+            Backend::Broker(broker) => broker.0.idb_delete(&key.0, &key.1),
+        }
     }
 }
 
@@ -95,24 +129,29 @@ impl Disk {
     }
 
     fn save(&self, key: &(String, String), data: &Committed) -> io::Result<()> {
-        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| {
-            file.write_all(STORAGE_HEADER)?;
-            write_string(file, &key.0)?;
-            write_string(file, &key.1)?;
-            file.write_all(&data.version.to_le_bytes())?;
-            file.write_all(&(data.stores.len() as u64).to_le_bytes())?;
-            for (name, value) in &data.stores {
-                write_string(file, name)?;
-                write_string(file, value)?;
-            }
-            Ok(())
-        })
+        let bytes = encode_snapshot(key, data);
+        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| file.write_all(&bytes))
     }
 }
 
-fn write_string(writer: &mut File, value: &str) -> io::Result<()> {
-    writer.write_all(&(value.len() as u64).to_le_bytes())?;
-    writer.write_all(value.as_bytes())
+/// The `.idb` bytes of one database, shared by the file and broker paths.
+fn encode_snapshot(key: &(String, String), data: &Committed) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(STORAGE_HEADER);
+    write_string(&mut out, &key.0);
+    write_string(&mut out, &key.1);
+    out.extend_from_slice(&data.version.to_le_bytes());
+    out.extend_from_slice(&(data.stores.len() as u64).to_le_bytes());
+    for (name, value) in &data.stores {
+        write_string(&mut out, name);
+        write_string(&mut out, value);
+    }
+    out
+}
+
+fn write_string(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
 }
 
 fn invalid_snapshot() -> io::Error {
@@ -197,6 +236,17 @@ impl Registry {
         self.next
     }
 
+    /// Brokered mode: fetch the committed databases of `origin` once.
+    fn ensure_origin(&mut self, origin: &str) {
+        let Some(Backend::Broker(broker)) = &self.backend else { return };
+        if !self.loaded.insert(origin.to_string()) { return; }
+        for (name, bytes) in broker.0.idb_load(origin) {
+            let Ok((key, committed)) = read_snapshot(&bytes) else { continue };
+            if key.0 != origin || key.1 != name || committed.version == 0 { continue; }
+            self.databases.entry(key).or_insert_with(|| Database { committed, ..Database::default() });
+        }
+    }
+
     fn usage(&self, origin: &str) -> usize {
         self.databases.iter().filter(|((key, _), _)| key == origin)
             .map(|((_, name), db)| db.committed.bytes(origin, name))
@@ -210,16 +260,77 @@ impl IndexedDbRegistry {
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         let disk = Disk::open(dir)?;
         let databases = disk.load()?;
-        let registry = Registry { disk: Some(disk), databases, ..Registry::default() };
+        let registry = Registry { backend: Some(Backend::Disk(disk)), databases, ..Registry::default() };
         Ok(Self(Arc::new(Mutex::new(registry))))
     }
 
+    /// A registry with no file access: the databases of an origin are fetched
+    /// from `broker` on first use and every commit is sent back to it.
+    pub fn with_broker(broker: Arc<dyn crate::StorageBroker>) -> Self {
+        let registry = Registry { backend: Some(Backend::Broker(BrokerHandle(broker))), ..Registry::default() };
+        Self(Arc::new(Mutex::new(registry)))
+    }
+
     pub fn usage(&self, origin: &str) -> usize {
-        self.0.lock().unwrap().usage(origin)
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        registry.usage(origin)
     }
 
     pub fn quota(&self) -> usize { MAX_ORIGIN_BYTES }
 
+    /// Committed databases of `origin` as `(name, snapshot bytes)` in the
+    /// on-disk `.idb` format, from the in-memory state (which is what a
+    /// non-brokered tab sees). For serving a sandboxed renderer.
+    pub fn snapshots(&self, origin: &str) -> Vec<(String, Vec<u8>)> {
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        registry.databases.iter()
+            .filter(|((o, _), db)| o == origin && db.committed.version != 0)
+            .map(|(key, db)| (key.1.clone(), encode_snapshot(key, &db.committed)))
+            .collect()
+    }
+
+    /// Commit a snapshot received from a renderer. The bytes must parse, name
+    /// exactly `(origin, name)`, have a non-zero version (use
+    /// [`IndexedDbRegistry::remove_snapshot`] to delete) and fit the origin
+    /// quota. The disk file and the in-memory state are updated together,
+    /// so non-brokered tabs of this registry see the change immediately.
+    /// Cross-process version-change coordination is not done here.
+    pub fn store_snapshot(&self, origin: &str, name: &str, snapshot: &[u8]) -> io::Result<()> {
+        if snapshot.len() > MAX_ORIGIN_BYTES { return Err(invalid_snapshot()); }
+        let (key, committed) = read_snapshot(snapshot)?;
+        if key.0 != origin || key.1 != name || committed.version == 0 { return Err(invalid_snapshot()); }
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        let existing = registry.databases.get(&key).map_or(0, |db| db.committed.bytes(origin, name));
+        let usage = registry.usage(origin);
+        let proposed = usage.saturating_sub(existing).saturating_add(committed.bytes(origin, name));
+        if proposed > MAX_ORIGIN_BYTES && proposed > usage {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "IndexedDB origin storage limit exceeded"));
+        }
+        if let Some(backend) = &registry.backend {
+            backend.save(&key, &committed)?;
+        }
+        registry.databases.entry(key).or_default().committed = committed;
+        Ok(())
+    }
+
+    /// Delete one database received from a renderer (durable tombstone on disk).
+    pub fn remove_snapshot(&self, origin: &str, name: &str) -> io::Result<()> {
+        let key = (origin.to_string(), name.to_string());
+        let mut registry = self.0.lock().unwrap();
+        registry.ensure_origin(origin);
+        if let Some(backend) = &registry.backend {
+            backend.erase(&key)?;
+        }
+        if let Some(db) = registry.databases.get_mut(&key) {
+            db.committed = Committed::default();
+        }
+        Ok(())
+    }
+
+    /// Origins with data (brokered mode: only origins used so far).
     pub fn origins(&self) -> Vec<String> {
         let registry = self.0.lock().unwrap();
         registry.databases.iter().filter(|(_, db)| {
@@ -232,10 +343,13 @@ impl IndexedDbRegistry {
     pub fn clear_origins(&self, origins: &[String]) -> io::Result<()> {
         let origins: BTreeSet<_> = origins.iter().map(String::as_str).collect();
         let mut registry = self.0.lock().unwrap();
+        for origin in &origins {
+            registry.ensure_origin(origin);
+        }
         let keys: Vec<_> = registry.databases.keys().filter(|(origin, _)| origins.contains(origin.as_str())).cloned().collect();
         for key in keys {
-            if let Some(disk) = &registry.disk {
-                disk.save(&key, &Committed::default())?;
+            if let Some(backend) = &registry.backend {
+                backend.erase(&key)?;
             }
             let db = registry.databases.remove(&key).expect("selected database");
             for (connection, owner) in db.connections {
@@ -442,8 +556,8 @@ fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticke
     }
     if op.deleting {
         let empty = Committed::default();
-        if let Some(disk) = &registry.disk {
-            if let Err(error) = disk.save(key, &empty) {
+        if let Some(backend) = &registry.backend {
+            if let Err(error) = backend.erase(key) {
                 db.opens.pop_front();
                 return ConnectionState::StorageError(error);
             }
@@ -502,6 +616,7 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
         (binding.registry.clone(), (binding.origin.clone(), name), binding.owner)
     };
     let mut state = registry.0.lock().unwrap();
+    state.ensure_origin(&key.0);
     let ticket = match arg(args, 2).v() { V::Number(number) => number as Ticket, _ => 0 };
     match op.as_str() {
         "catalog" => {
@@ -602,8 +717,8 @@ fn persist(realm: &mut Realm, registry: &mut Registry, key: &(String, String), d
     if proposed > MAX_ORIGIN_BYTES && proposed > usage {
         return Err(crate::misc::dom_exception(realm, "QuotaExceededError", "IndexedDB origin storage limit exceeded"));
     }
-    if let Some(disk) = &registry.disk {
-        disk.save(key, &data).map_err(|error| crate::misc::dom_exception(realm, "UnknownError", &error.to_string()))?;
+    if let Some(backend) = &registry.backend {
+        backend.save(key, &data).map_err(|error| crate::misc::dom_exception(realm, "UnknownError", &error.to_string()))?;
     }
     registry.databases.get_mut(key).expect("validated database ticket").committed = data;
     Ok(())
