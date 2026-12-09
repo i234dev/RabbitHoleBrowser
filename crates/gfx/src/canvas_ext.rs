@@ -926,6 +926,18 @@ impl Canvas {
         if b.is_empty() { return false; }
         let (sx, sy) = (src.w / dest.w, src.h / dest.h);
         if !pixelated && (sx > 4.0 || sy > 4.0) { return false; }
+        if [dest.x, dest.y, dest.w, dest.h].iter().any(|v| v.fract() != 0.0) && !pixelated {
+            // Fast path: fill the nearest whole-pixel rectangle (at most half a
+            // pixel off per edge) with the separable scaler instead of
+            // sampling every pixel with fractional edge coverage.
+            let (x0, y0, x1, y1) = (dest.x.round(), dest.y.round(), dest.right().round(), dest.bottom().round());
+            let snapped = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            let b = self.bounds(&snapped.intersect(&clip));
+            if crate::video_fast() && !snapped.is_empty() && !b.is_empty() && (src.w / snapped.w <= 4.0) && (src.h / snapped.h <= 4.0) {
+                crate::video_scale::paint(self, pixels, w, h, src, snapped, b);
+                return true;
+            }
+        }
         if [dest.x, dest.y, dest.w, dest.h].iter().any(|v| v.fract() != 0.0) {
             restore(self);
             self.draw_sampled_image(crate::canvas::Samples { width: size.0, height: size.1, pixels },

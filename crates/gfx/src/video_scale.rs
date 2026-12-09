@@ -47,29 +47,32 @@ pub(super) fn paint(canvas: &mut Canvas, pixels: &[u8], width: usize, height: us
     let left = columns[0].first;
     let last = columns.last().unwrap();
     let right = last.first + last.count;
-    let mut row = vec![[0u32; 3]; right - left];
+    // Four lanes (the alpha lane is ignored) so the loops map onto vector registers.
+    let mut row = vec![[0u32; 4]; right - left];
     for y in clip.y0..clip.y1 {
         let vertical = Filter::new(y, dest.y, height, src.y, src.bottom(), sy, area);
-        row.fill([0; 3]);
+        row.fill([0; 4]);
         for (i, &weight) in vertical.weights[..vertical.count].iter().enumerate() {
             let base = ((vertical.first + i) * width + left) * 4;
             let scan = &pixels[base..base + row.len() * 4];
             for (out, p) in row.iter_mut().zip(scan.chunks_exact(4)) {
-                for c in 0..3 {
-                    out[c] += u32::from(p[c]) * u32::from(weight);
+                let weight = u32::from(weight);
+                for c in 0..4 {
+                    out[c] += u32::from(p[c]) * weight;
                 }
             }
         }
         let base = y as usize * canvas.width as usize + clip.x0 as usize;
         for (dst, f) in canvas.data[base..base + columns.len()].iter_mut().zip(&columns) {
             let start = f.first - left;
-            let mut rgb = [0u32; 3];
+            let mut acc = [0u32; 4];
             for (&weight, pixel) in f.weights[..f.count].iter().zip(&row[start..]) {
-                for c in 0..3 {
-                    rgb[c] += pixel[c] * u32::from(weight);
+                let weight = u32::from(weight);
+                for c in 0..4 {
+                    acc[c] += pixel[c] * weight;
                 }
             }
-            let [r, g, b] = rgb.map(|v| (v + UNIT * UNIT / 2) / (UNIT * UNIT));
+            let [r, g, b, _] = acc.map(|v| (v + UNIT * UNIT / 2) >> 16);
             *dst = r << 16 | g << 8 | b;
         }
     }

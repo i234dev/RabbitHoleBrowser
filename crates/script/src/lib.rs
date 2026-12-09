@@ -36,6 +36,7 @@ pub use frames::FrameProxyDocument;
 mod media;
 pub use rabbithole_media::video_stats::FrameTiming;
 pub use rabbithole_media::player::VideoReader;
+pub use rabbithole_media::perf;
 mod node;
 mod reflect;
 mod inner_text;

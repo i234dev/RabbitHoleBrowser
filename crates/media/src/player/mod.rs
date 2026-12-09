@@ -1003,6 +1003,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         while queue.front().is_some_and(|f| f.pts <= t + 0.005) {
             if due.is_some() {
                 shared.video.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+                crate::perf::add(crate::perf::Counter::LateDrops, 1);
             }
             due = queue.pop_front();
         }
@@ -1011,6 +1012,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             v.frame = Some(f);
             v.serial += 1;
             v.shown += 1;
+            crate::perf::add(crate::perf::Counter::Shown, 1);
             v.generation = gen;
             let wake = v.wake.as_ref().and_then(Weak::upgrade);
             drop(v);

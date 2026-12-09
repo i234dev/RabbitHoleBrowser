@@ -300,6 +300,8 @@ pub struct AndroidH264Decoder {
     /// The codec produced a layout we cannot convert.
     unsupported: bool,
     stats: Stats,
+    /// Decoder name and output layout, for `about:media`.
+    note: String,
 }
 
 /// One access unit (or the end-of-stream marker) on its way to the codec.
@@ -332,13 +334,13 @@ impl Stats {
         Stats { since: Instant::now(), calls: 0, queued: 0, dropped: 0, input_stalls: 0, max_pending: 0, outputs: 0, drain_ms: 0.0, drain_max_ms: 0.0, convert_ms: 0.0, convert_max_ms: 0.0 }
     }
 
-    fn report(&mut self, tag: usize) {
+    fn report(&mut self, tag: usize) -> Option<String> {
         let secs = self.since.elapsed();
         if secs < STATS_INTERVAL {
-            return;
+            return None;
         }
         let n = self.outputs.max(1) as f64;
-        logcat(&format!(
+        let line = format!(
             "h264 #{tag:x} {:.0}s: decode calls {} queued {} dropped {} input stalls {} max pending {} outputs {} ({:.1}/s) drain avg {:.2} max {:.2} ms convert avg {:.2} max {:.2} ms",
             secs.as_secs_f64(),
             self.calls,
@@ -352,8 +354,10 @@ impl Stats {
             self.drain_max_ms,
             self.convert_ms / n,
             self.convert_max_ms,
-        ));
+        );
+        logcat(&line);
         *self = Stats::new();
+        Some(line)
     }
 }
 
@@ -390,6 +394,7 @@ impl AndroidH264Decoder {
             got_picture: false,
             unsupported: false,
             stats: Stats::new(),
+            note: String::new(),
         })
     }
 
@@ -460,6 +465,11 @@ impl AndroidH264Decoder {
             let layout = OutputLayout { color_format, stride, slice_height, crop, matrix, full_range };
             logcat(&format!("output color-format {:#x} stride {} slice-height {} crop {:?} full-range {}", layout.color_format, layout.stride, layout.slice_height, layout.crop, layout.full_range));
             self.layout = Some(layout);
+            self.note = format!(
+                "h264 {} output color-format {:#x} stride {} slice-height {} {}x{}",
+                codec_name(api, self.codec).unwrap_or_else(|| "?".into()), layout.color_format, layout.stride, layout.slice_height, layout.crop.2, layout.crop.3
+            );
+            crate::perf::set_decoder_note(self as *const Self as usize, self.note.clone());
         }
     }
 
@@ -617,6 +627,7 @@ impl Drop for AndroidH264Decoder {
             (self.api.stop)(self.codec);
             (self.api.delete)(self.codec);
         }
+        crate::perf::clear_decoder_note(self as *const Self as usize);
     }
 }
 
@@ -641,7 +652,10 @@ impl VideoDecoder for AndroidH264Decoder {
             // Nothing else to ask for: keep skipping frames quietly.
             self.unsupported = false;
         }
-        self.stats.report(self as *const Self as usize);
+        let id = self as *const Self as usize;
+        if let Some(line) = self.stats.report(id) {
+            crate::perf::set_decoder_note(id, format!("{}; last 10 s: {line}", self.note));
+        }
         out
     }
 

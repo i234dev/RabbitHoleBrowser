@@ -9,6 +9,7 @@ pub mod decode;
 pub mod demux;
 pub mod mse;
 pub mod oneshot;
+pub mod perf;
 pub mod player;
 pub mod source;
 pub mod video;

@@ -32,9 +32,30 @@ impl App {
         if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
             return;
         }
+        use rabbithole_engine::script::perf::{self, Counter};
+        perf::add(Counter::Redraws, 1);
+        rabbithole_engine::gfx::set_video_fast(perf::fast_path());
+        let compose = perf::timer(Counter::ComposeNs);
         let picture = self.paint(w, h);
+        drop(compose);
+        // Android: one pass from the canvas into the window buffer.
+        #[cfg(target_os = "android")]
+        if perf::fast_path() {
+            if let Some(window) = self.window.clone() {
+                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                let t = perf::timer(Counter::PresentNs);
+                let posted = super::android_present::present(&window, &self.canvas.data, w as usize, h as usize, (full.width as usize, full.height as usize), origin, bg);
+                drop(t);
+                if posted {
+                    if let Some((timing, path)) = picture { timing.composited(path); }
+                    self.log_video_summary();
+                    return;
+                }
+            }
+        }
         let Some(surface) = self.surface.as_mut() else { return };
         if let Ok(mut buffer) = surface.buffer_mut() {
+            let copy = perf::timer(Counter::CopyNs);
             #[cfg(target_os = "android")]
             {
                 let bg = self.canvas.data.first().copied().unwrap_or(0);
@@ -53,9 +74,21 @@ impl App {
                 let n = buffer.len().min(self.canvas.data.len());
                 buffer[..n].copy_from_slice(&self.canvas.data[..n]);
             }
-            if buffer.present().is_ok() {
+            drop(copy);
+            let present = perf::timer(Counter::PresentNs);
+            let presented = buffer.present().is_ok();
+            drop(present);
+            if presented {
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
+        }
+        self.log_video_summary();
+    }
+
+    /// The ten-second video pipeline line (logcat tag RabbitHole).
+    fn log_video_summary(&self) {
+        if let Some(line) = rabbithole_engine::script::perf::summary(std::time::Duration::from_secs(10)) {
+            super::memlog::log_line(&format!("video {line}"));
         }
     }
 
