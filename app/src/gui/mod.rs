@@ -8,6 +8,8 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(target_os = "android")]
+mod android_present;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
@@ -702,7 +704,7 @@ impl App {
         let active = idx == self.active;
         let tab = &mut self.tabs[idx];
         tab.content = Some(handle);
-        if let Some(frame) = &mut tab.frame { frame.video = None; }
+        if let Some(frame) = &mut tab.frame { frame.video.clear(); }
         tab.view = Some(view);
         tab.loading = None;
         tab.load_phase = None;
@@ -848,7 +850,7 @@ impl App {
                     // The content thread repaints when the tab is shown again.
                     f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new() });
                     f.layers.clear();
-                    f.video = None;
+                    f.video.clear();
                 }
             }
         }
@@ -1216,6 +1218,7 @@ impl App {
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
             "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private),
             "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
+            "media" => pages::media_page(&rabbithole_engine::script::perf::about_text()),
             "version" | "about" => pages::version_page(self.engine.fonts.face_count(), &self.profile, self.cookies.lock().map(|j| j.len()).unwrap_or(0)),
             "blank" | "" => pages::blank_page(),
             other => pages::error_page(&format!("about:{other}"), "Unknown internal page."),
@@ -1484,7 +1487,7 @@ impl App {
         {
             let tab = &mut self.tabs[idx];
             tab.reset_page_state();
-            if let Some(frame) = &mut tab.frame { frame.video = None; }
+            if let Some(frame) = &mut tab.frame { frame.video.clear(); }
             // A consent click that navigated (consent pages) keeps its
             // indicator on the page it led to.
             if tab.consent.as_ref().map(|(_, t)| t.elapsed() > Duration::from_secs(4)).unwrap_or(false) {

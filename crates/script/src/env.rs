@@ -194,6 +194,11 @@ pub trait HostEnv {
         self.set_canvas_image(node, width, height, Some(rgba));
     }
     fn trace_video_frame(&mut self, _node: NodeId, _timing: crate::FrameTiming) {}
+    /// The embedder composites pictures of this size for the video `node`
+    /// itself: the page needs no copy of them.
+    fn video_layered(&mut self, _node: NodeId, _width: u32, _height: u32) -> bool {
+        false
+    }
     /// Render 2D surface `surface` (`width`×`height`) for `node`; the
     /// embedder takes its pixels when it shows them
     /// ([`ScriptHost::canvas_pixels`]). False: not supported (the caller

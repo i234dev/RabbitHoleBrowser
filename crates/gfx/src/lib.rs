@@ -35,3 +35,15 @@ pub use font::{FaceInfo, Family, FontContext, FontId, FontLimits, GlyphBitmap, L
 pub use image::Image;
 
 mod video_scale;
+
+static VIDEO_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether fractional video destinations use the whole-pixel separable scaler
+/// (the embedder sets it; off compares against the per-pixel sampler).
+pub fn video_fast() -> bool {
+    VIDEO_FAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_video_fast(on: bool) {
+    VIDEO_FAST.store(on, std::sync::atomic::Ordering::Relaxed);
+}

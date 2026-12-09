@@ -1394,6 +1394,10 @@ impl Worker {
         self.adopt_anchor_scroll();
         let Some(page) = self.page.as_mut() else { return };
         let video_paint = page.video_paint_start();
+        let _perf = page.incr.video_frame_pending.then(|| {
+            rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::Paints, 1);
+            rabbithole_engine::script::perf::timer(rabbithole_engine::script::perf::Counter::PaintNs)
+        });
         self.dirty = false;
         // Child frames are rasterized now, when a frame is shown.
         self.engine.present(page);
@@ -1583,13 +1587,16 @@ impl Worker {
         let covered = Rect::new(origin.0, origin.1, w as f32 / s, h as f32 / s);
         self.frame_seq += 1;
         let viewport = Rect::new(sx, sy, vp.width, vp.height);
-        let video = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() && self.focus.is_none() {
-            page.video_plane_in_raster(viewport, s, origin.1).map(|(plane, reader, size)| {
+        let video: Vec<VideoLayer> = if self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty() && self.focus.is_none() {
+            page.video_planes_in_raster(viewport, s, origin.1).into_iter().map(|(plane, reader, size)| {
                 let sink = self.sink.clone();
                 let (tab, epoch) = (self.tab_id, self.epoch);
                 VideoLayer::new(plane, reader, size, move || sink(tab, epoch, FromContent::VideoReady))
-            })
-        } else { None };
+            }).collect()
+        } else {
+            page.clear_video_layers();
+            Vec::new()
+        };
         let frame = Frame {
             layers,
             raster_timing: page.raster_video_timing(viewport),

@@ -580,7 +580,9 @@
     acc(V, 'videoHeight', function () { const s = st(this); return s.readyState >= HAVE_METADATA ? s.height : 0; });
     method(V, 'getVideoPlaybackQuality', function () {
       const s = st(this);
-      if (s.id && s.status && s.status.videoCodec === 'av1') {
+      // Pictures the player put on screen and skipped as late (not an estimate
+      // from the clock: it follows what the decoder and renderer really did).
+      if (s.id && s.status && s.status.hasVideo) {
         const [shown, dropped] = N.mediaVideoStats(s.id);
         return { creationTime: performance.now(), droppedVideoFrames: dropped, totalVideoFrames: shown + dropped, corruptedVideoFrames: 0 };
       }
