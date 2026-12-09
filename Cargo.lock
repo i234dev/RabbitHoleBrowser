@@ -2210,6 +2210,7 @@ dependencies = [
  "rabbithole-gfx",
  "rabbithole-js",
  "rabbithole-net",
+ "serde_json",
  "softbuffer",
  "winit",
 ]

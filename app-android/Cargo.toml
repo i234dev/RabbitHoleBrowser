@@ -36,3 +36,4 @@ android_logger = { version = "0.15", default-features = false }
 ndk = { version = "0.9", default-features = false }
 jni = "0.22"
 libc = "0.2"
+serde_json = "1"
