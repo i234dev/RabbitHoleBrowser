@@ -16,10 +16,16 @@ system's decoder for H.264. It bundles no H.264 decoder. Status as of 0.2.65
 - H.264 is reported by `canPlayType` and `MediaSource.isTypeSupported` only
   when the platform decoder could be created at run time (a probe runs once
   per process). Without it, `avc1` is answered as unsupported.
-- Where H.264 is available, VP8, VP9 and AV1 are not offered during source
-  selection, so sites pick the hardware-decoded H.264 stream. An already
+- `canPlayType` and `<source>` selection are honest: VP8, VP9 and AV1 are
+  reported as playable on every platform, since they are decoded in software.
+  Among several typed `<source>` children, a VP8/VP9/AV1 (or codec-less WebM)
+  candidate is skipped only when a later sibling is a playable H.264 source,
+  so the hardware-decoded stream is preferred; with no such sibling it is
+  used. Sources without a `type` stay in document order.
+- `MediaSource.isTypeSupported` hides VP8, VP9 and AV1 where H.264 decodes
+  natively, so adaptive players choose the hardware stream. An already
   selected VP9 or AV1 track still decodes. The `RH_VIDEO_CODECS=all`
-  environment variable keeps them advertised (desktop only).
+  environment variable (desktop only) keeps them advertised to MSE.
 - Decoded pictures are converted to RGBA on the CPU (NV12 / I420 input) and
   cropped to the visible size given by the SPS.
 - Media Source Extensions: a later initialization segment that changes the

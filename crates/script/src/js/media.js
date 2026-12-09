@@ -330,6 +330,25 @@
     });
   }
 
+  // The one codec preference in <source> selection: a VP8 / VP9 / AV1 (or
+  // codec-less WebM) candidate is skipped when a later sibling is a typed,
+  // playable H.264 source, so the natively decoded stream is chosen. Never
+  // skips when no such later source exists. Sources without a type keep
+  // document order.
+  function preferLaterH264(s, type) {
+    if (N.mediaSourceFamily(type) !== 'free') return false;
+    for (let i = s.srcIdx; i < s.sources.length; i++) {
+      const o = s.sources[i];
+      const t = o.getAttribute('type');
+      const m = o.getAttribute('media');
+      const raw = o.getAttribute('src');
+      if (!t || !raw || N.mediaSourceFamily(t) !== 'h264' || N.mediaCanPlayType(t) === '') continue;
+      if (m && g.matchMedia && !g.matchMedia(m).matches) continue;
+      return true;
+    }
+    return false;
+  }
+
   function tryNextSource(el, s) {
     while (s.sources && s.srcIdx < s.sources.length) {
       const src = s.sources[s.srcIdx++];
@@ -339,6 +358,7 @@
       if (raw === null || raw === '') { queue(el, () => fire(src, 'error')); continue; }
       if (type && N.mediaCanPlayType(type) === '') { queue(el, () => fire(src, 'error')); continue; }
       if (media && g.matchMedia && !g.matchMedia(media).matches) continue;
+      if (type && preferLaterH264(s, type)) continue;
       const url = resolveURL(raw);
       if (!url) { queue(el, () => fire(src, 'error')); continue; }
       s.currentSource = src;

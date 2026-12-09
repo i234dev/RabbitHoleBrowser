@@ -65,10 +65,12 @@ fn h264_available() -> bool {
     false
 }
 
-/// Filter codec advertisements during source selection. This leaves actual
-/// decoder availability intact for a file or track already selected.
-/// `RH_VIDEO_CODECS=all` keeps VP8 / VP9 / AV1 advertised next to H.264.
-pub fn advertise_codec(codec: &str) -> bool {
+/// `MediaSource.isTypeSupported` only: hides VP8 / VP9 / AV1 where H.264
+/// decodes natively, so adaptive players pick the hardware stream.
+/// `canPlayType` and `<source>` selection do not use this; they answer by
+/// real decodability (`can_decode_video`). A track already selected keeps
+/// its decoder. `RH_VIDEO_CODECS=all` keeps VP8 / VP9 / AV1 advertised.
+pub fn mse_advertises_codec(codec: &str) -> bool {
     if matches!(codec, "h264" | "vp8" | "vp9" | "av1") {
         use std::sync::OnceLock;
         static ALL: OnceLock<bool> = OnceLock::new();
@@ -79,7 +81,7 @@ pub fn advertise_codec(codec: &str) -> bool {
 }
 
 /// H.264 is advertised only where a decoder exists; the royalty-free
-/// codecs are hidden for source selection when H.264 is available, so
+/// codecs are hidden from MSE when H.264 is available, so
 /// sites pick the hardware-decoded stream.
 fn advertises(codec: &str, h264_available: bool, allow_all: bool) -> bool {
     match codec {
