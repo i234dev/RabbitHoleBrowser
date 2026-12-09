@@ -1462,6 +1462,15 @@ impl Loader {
         (n, bytes, un, unb)
     }
 
+    /// Forget every cached image and failed fetch (pages keep the ones
+    /// they hold). Used when the blocking rules change, so a request
+    /// blocked earlier is made again, and a cached one is blocked.
+    pub fn clear_image_cache(&self) {
+        let mut caches = self.caches.lock().unwrap();
+        caches.images.clear();
+        caches.image_age.clear();
+    }
+
     /// Drop every cached image no live page holds (all of them with
     /// `force`; otherwise not those fetched moments ago, which a loading
     /// page is about to pick up). Returns bytes freed.

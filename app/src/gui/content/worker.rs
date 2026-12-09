@@ -264,6 +264,8 @@ struct Worker {
     sent_title: String,
     /// Value of the loader's blocked-request counter at the last navigation.
     blocked_base: u64,
+    /// Was the full filter engine ready at the last top-level navigation?
+    blocker_ready: bool,
     sent_favicon: usize,
     /// Handles the cookie-consent dialog of the current page.
     consent: Option<ConsentDriver>,
@@ -334,6 +336,7 @@ impl Worker {
             inner_scroll_key: None,
             sent_title: String::new(),
             blocked_base: 0,
+            blocker_ready: false,
             sent_favicon: 0,
             consent: None,
             consent_recent: Vec::new(),
@@ -941,7 +944,15 @@ impl Worker {
     /// before the document request. Called for each top-level navigation.
     fn set_blocking_for(&mut self, url: &Url) {
         let s = &self.config.settings;
-        self.engine.loader.fetcher.block_trackers = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, url);
+        let blocking = crate::profile::blocking_for(s.block_trackers, &s.adblock_allowed, url);
+        // Images fetched under other rules (the other blocking state, or the
+        // start-up fallback list) must not be reused by this page.
+        let ready = rabbithole_engine::net::blocker::engine_ready();
+        if self.engine.loader.fetcher.block_trackers != blocking || self.blocker_ready != ready {
+            self.engine.loader.clear_image_cache();
+        }
+        self.blocker_ready = ready;
+        self.engine.loader.fetcher.block_trackers = blocking;
         self.blocked_base = self.engine.loader.fetcher.blocked_requests.load(Ordering::Relaxed);
     }
 

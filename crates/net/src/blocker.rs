@@ -17,6 +17,11 @@ pub fn preload() {
     rabbithole_adblock::start_background_load();
 }
 
+/// Is the full filter engine built (not just the fallback list)?
+pub fn engine_ready() -> bool {
+    rabbithole_adblock::engine().is_some()
+}
+
 /// Build the filter engine now and wait for it (command-line tools and
 /// measurements that must not run with the fallback list).
 pub fn wait_until_ready() {
