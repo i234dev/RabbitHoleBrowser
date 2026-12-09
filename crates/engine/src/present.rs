@@ -235,8 +235,11 @@ impl Page {
                 Some(g) if g.generation == generation && g.viewport == viewport && g.canvas_y == canvas_y && g.scale == scale && g.size == size => g.plane.clone(),
                 _ => {
                     let plane = if allow {
-                        rabbithole_layout::paint::video_plane_in_raster(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y)
-                    } else { None };
+                        match rabbithole_layout::paint::video_plane_checked(&self.display_list, image, viewport, scale, &self.fonts, self.background, canvas_y) {
+                            Ok(plane) => Some(plane),
+                            Err(reason) => { rabbithole_script::perf::note_layer_reject(reason); None }
+                        }
+                    } else { rabbithole_script::perf::note_layer_reject("several-videos-no-fast-path"); None };
                     source.geometry = Some(VideoGeometry { generation, viewport, canvas_y, scale, size, plane: plane.clone() });
                     plane
                 }
