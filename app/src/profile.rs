@@ -6,6 +6,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// How the previous run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviousRun {
+    /// No marker: closed cleanly.
+    Clean,
+    /// Android: the app went to the background and may have been killed
+    /// there (not a crash while in use).
+    Background,
+    /// The marker still holds a pid: it died while in use.
+    Unclean,
+}
+
 /// Locations of the profile files.
 #[derive(Debug, Clone)]
 pub struct Profile {
@@ -92,6 +104,15 @@ impl Profile {
     /// the last run crashed.
     pub fn running_marker(&self) -> PathBuf {
         self.dir.join("running.lock")
+    }
+
+    /// How the previous run ended, from the text of `running.lock`.
+    pub fn previous_run(marker_text: Option<&str>) -> PreviousRun {
+        match marker_text.map(str::trim) {
+            None => PreviousRun::Clean,
+            Some("background") => PreviousRun::Background,
+            Some(_) => PreviousRun::Unclean,
+        }
     }
 
     /// A throwaway profile for a private window (deleted on exit).
@@ -290,6 +311,15 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_run_from_marker_text() {
+        assert_eq!(Profile::previous_run(None), PreviousRun::Clean);
+        assert_eq!(Profile::previous_run(Some("background")), PreviousRun::Background);
+        assert_eq!(Profile::previous_run(Some("background\n")), PreviousRun::Background);
+        assert_eq!(Profile::previous_run(Some("1234")), PreviousRun::Unclean);
+        assert_eq!(Profile::previous_run(Some("")), PreviousRun::Unclean);
+    }
 
     #[test]
     fn profile_paths() {

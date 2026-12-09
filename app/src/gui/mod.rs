@@ -286,6 +286,9 @@ pub struct App {
     pub(crate) session_saved: Instant,
     /// The previous run did not exit cleanly.
     pub(crate) recovered_crash: bool,
+    /// Android: the previous run was last seen in the background; tabs are
+    /// restored silently.
+    pub(crate) restore_after_background: bool,
     /// The next selection text from the page starts a search.
     pub(crate) pending_search: bool,
     /// Cookie dialogs handled automatically and per-site rules.
@@ -321,7 +324,10 @@ impl App {
             autocookies.log.clear();
         }
         let main_window = !options.private && !options.new_window;
-        let recovered_crash = main_window && profile.running_marker().exists();
+        let previous = if main_window { profile.running_marker().exists().then(|| std::fs::read_to_string(profile.running_marker()).unwrap_or_default()) } else { None };
+        let previous = crate::profile::Profile::previous_run(previous.as_deref());
+        let recovered_crash = previous == crate::profile::PreviousRun::Unclean;
+        let restore_after_background = previous == crate::profile::PreviousRun::Background;
         if main_window {
             let _ = std::fs::write(profile.running_marker(), std::process::id().to_string());
         }
@@ -396,6 +402,7 @@ impl App {
             session_dirty: false,
             session_saved: Instant::now(),
             recovered_crash,
+            restore_after_background,
             pending_search: false,
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
@@ -2531,7 +2538,7 @@ impl App {
             for (i, u) in explicit.iter().enumerate() {
                 self.new_tab(Some(u), i > 0);
             }
-        } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash) {
+        } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash || self.restore_after_background) {
             let session = Session::load(&self.profile.session_path());
             for st in &session.tabs {
                 let at = self.tabs.len();
@@ -2626,6 +2633,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             self.send_active(ToContent::SetActive(true));
             crash::mark_running(true);
+            if self.is_main_window() && !self.options.private {
+                let _ = std::fs::write(self.profile.running_marker(), std::process::id().to_string());
+            }
             self.request_redraw();
             return;
         }
@@ -2699,6 +2709,9 @@ impl ApplicationHandler<UserEvent> for App {
         // counts as in use (a later kill is a background kill).
         crash_native::persist_events(true);
         crash::mark_running(false);
+        if self.is_main_window() && !self.options.private {
+            let _ = std::fs::write(self.profile.running_marker(), "background");
+        }
     }
 
     /// Android `onLowMemory`: free what can be rebuilt.
