@@ -49,11 +49,14 @@ pub struct Stats {
     pub layer_uploads: u64,
     pub chrome_rows: u64,
     pub soft_frames: u64,
+    /// Tiles of a new canvas identical to the previous one (not re-uploaded).
+    pub tiles_skipped: u64,
     pub bytes: u64,
 }
 
 struct TileSet {
-    canvas: Weak<Pixels>,
+    /// Kept (not weak) to compare the next canvas against it tile by tile.
+    canvas: Arc<Pixels>,
     size: (u32, u32),
     tiles: Vec<(TileSpec, TextureId)>,
 }
@@ -88,6 +91,15 @@ pub struct Compositor<B: Backend> {
     chrome: Option<ChromeTex>,
     soft: Option<SoftTex>,
     soft_canvas: Canvas,
+}
+
+/// Do two canvases of the same size hold the same pixels in `spec`?
+fn tile_equal(a: &Pixels, b: &Pixels, spec: &TileSpec) -> bool {
+    let w = a.width as usize;
+    (spec.y..spec.y + spec.h).all(|y| {
+        let from = y as usize * w + spec.x as usize;
+        a.data[from..from + spec.w as usize] == b.data[from..from + spec.w as usize]
+    })
 }
 
 fn rgba(c: Color) -> [f32; 4] {
@@ -253,7 +265,7 @@ impl<B: Backend> Compositor<B> {
 
     /// Upload the canvas tiles unless this canvas is the one already there.
     fn update_tiles(&mut self, canvas: &Arc<Pixels>) -> Result<(), String> {
-        if self.tileset.as_ref().is_some_and(|t| t.canvas.upgrade().is_some_and(|c| Arc::ptr_eq(&c, canvas))) {
+        if self.tileset.as_ref().is_some_and(|t| Arc::ptr_eq(&t.canvas, canvas)) {
             return Ok(());
         }
         let size = (canvas.width, canvas.height);
@@ -267,6 +279,13 @@ impl<B: Backend> Compositor<B> {
                 Some(o) => o.tiles[i].1,
                 None => self.backend.create_texture(spec.w, spec.h)?,
             };
+            if let Some(o) = old.as_ref().filter(|_| reuse) {
+                if tile_equal(&o.canvas, canvas, &spec) {
+                    self.stats.tiles_skipped += 1;
+                    tiles.push((spec, tex));
+                    continue;
+                }
+            }
             let from = spec.y as usize * size.0 as usize + spec.x as usize;
             self.backend.upload(tex, 0, 0, spec.w, spec.h, &canvas.data[from..], size.0 as usize);
             self.stats.tile_uploads += 1;
@@ -280,7 +299,7 @@ impl<B: Backend> Compositor<B> {
                 }
             }
         }
-        self.tileset = Some(TileSet { canvas: Arc::downgrade(canvas), size, tiles });
+        self.tileset = Some(TileSet { canvas: canvas.clone(), size, tiles });
         Ok(())
     }
 

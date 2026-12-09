@@ -74,15 +74,18 @@ struct Options {
     seconds: u64,
     check_every: Option<u32>,
     anim: bool,
+    /// Wait for the GPU after each frame (honest wall time); `--no-finish` measures submission only.
+    finish: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
-    let (mut url, mut gpu, mut seconds, mut check_every, mut anim) = (None, false, 15u64, None, false);
+    let (mut url, mut gpu, mut seconds, mut check_every, mut anim, mut finish) = (None, false, 15u64, None, false, true);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--gpu" => gpu = true,
             "--anim" => anim = true,
+            "--no-finish" => finish = false,
             "--seconds" => seconds = it.next().and_then(|s| s.parse().ok()).ok_or("--seconds needs a number")?,
             "--check-every" => check_every = Some(it.next().and_then(|s| s.parse().ok()).filter(|n| *n > 0).ok_or("--check-every needs a positive number")?),
             s if !s.starts_with('-') => url = Some(s.to_string()),
@@ -90,7 +93,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
     let url = url.ok_or("usage: rabbithole composite-bench <URL> [--gpu] [--seconds N] [--check-every N] [--anim]")?;
-    Ok(Options { url, gpu, seconds, check_every, anim })
+    Ok(Options { url, gpu, seconds, check_every, anim, finish })
 }
 
 #[derive(Default)]
@@ -233,7 +236,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         clear: CHROME,
                     };
                     c.render(&scene)?;
-                    c.backend.finish();
+                    if opt.finish {
+                        c.backend.finish();
+                    }
                 }
             }
             wall.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -263,13 +268,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "null".into()
     };
     let gpu_stats = match stats {
-        Some(s) => format!("{{\"tile_uploads\":{},\"layer_uploads\":{},\"chrome_rows\":{},\"soft_frames\":{},\"uploaded_mb\":{:.1}}}", s.tile_uploads, s.layer_uploads, s.chrome_rows, s.soft_frames, s.bytes as f64 / 1e6),
+        Some(s) => format!("{{\"tile_uploads\":{},\"layer_uploads\":{},\"chrome_rows\":{},\"soft_frames\":{},\"tiles_skipped\":{},\"uploaded_mb\":{:.1}}}", s.tile_uploads, s.layer_uploads, s.chrome_rows, s.soft_frames, s.tiles_skipped, s.bytes as f64 / 1e6),
         None => "null".into(),
     };
     let json = format!(
-        "{{\"url\":\"{}\",\"mode\":\"{}\",\"anim\":{},\"window\":[{W},{H}],\"seconds\":{},\"frames\":{presented},\"ui_frame_ms\":{{\"median\":{:.3},\"p95\":{:.3},\"max\":{:.3}}},\"ui_cpu_ms_median\":{:.3},\"process_cpu_ms\":{total_cpu:.1},\"wall_s\":{total_wall:.2},\"process_cpu_ms_after_first_frame\":{},\"wall_s_after_first_frame\":{},\"content_frames\":{frames_in},\"layer_props_messages\":{props_in},\"check\":{check},\"gpu_stats\":{gpu_stats}}}",
+        "{{\"url\":\"{}\",\"mode\":\"{}\",\"finish\":{},\"anim\":{},\"window\":[{W},{H}],\"seconds\":{},\"frames\":{presented},\"ui_frame_ms\":{{\"median\":{:.3},\"p95\":{:.3},\"max\":{:.3}}},\"ui_cpu_ms_median\":{:.3},\"process_cpu_ms\":{total_cpu:.1},\"wall_s\":{total_wall:.2},\"process_cpu_ms_after_first_frame\":{},\"wall_s_after_first_frame\":{},\"content_frames\":{frames_in},\"layer_props_messages\":{props_in},\"check\":{check},\"gpu_stats\":{gpu_stats}}}",
         url.to_string().replace('\\', "\\\\").replace('"', "\\\""),
         if opt.gpu { "gpu" } else { "software" },
+        opt.finish,
         opt.anim,
         opt.seconds,
         percentile(&wall, 0.5),

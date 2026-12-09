@@ -135,10 +135,18 @@ fn canvas_and_layers_are_uploaded_once_per_identity() {
     assert_eq!(c.stats.layer_uploads, first.layer_uploads + 1);
     assert_eq!(c.cached_layers(), 1);
     assert_eq!(c.backend.live.len(), live, "the old layer's texture was deleted");
-    // A new canvas is uploaded again (textures reused: same size).
-    let h2 = frame(canvas(400, 600), vec![layer2], Vec::new());
+    // A new canvas with the same pixels uploads nothing (tiles compared)...
+    let h2 = frame(canvas(400, 600), vec![layer2.clone()], Vec::new());
     c.render(&scene(&chrome, Some(&h2), 0.0)).unwrap();
-    assert_eq!(c.stats.tile_uploads, first.tile_uploads + 2);
+    assert_eq!(c.stats.tile_uploads, first.tile_uploads);
+    assert_eq!(c.stats.tiles_skipped, 2);
+    // ...and only the tile that changed is uploaded (textures reused).
+    let mut changed = (*canvas(400, 600)).clone();
+    changed.data[520 * 400 + 5] ^= 0xff;
+    let h3 = frame(Arc::new(changed), vec![layer2], Vec::new());
+    c.render(&scene(&chrome, Some(&h3), 0.0)).unwrap();
+    assert_eq!(c.stats.tile_uploads, first.tile_uploads + 1);
+    assert_eq!(c.stats.tiles_skipped, 3);
     assert_eq!(c.backend.live.len(), live);
     // No frame: no layers kept... (the page background only).
     c.render(&scene(&chrome, None, 0.0)).unwrap();
