@@ -64,6 +64,7 @@ use crate::profile::{clamp_zoom, AdblockSites, Profile, Session, SessionTab, Zoo
 use crate::settings::{Settings, ThemeChoice};
 use chrome::{Menu, ToolButton};
 use crate::autocookies::{AutoCookies, ConsentEvent, ConsentPolicy, SiteRule};
+use ipc::sites;
 use content::{ContentConfig, ContentHandle, ContentSettings, FromContent, Sink, ToContent, ViewSize};
 use downloads::{DownloadItem, DownloadState, Downloads};
 use input::TextBuffer;
@@ -719,10 +720,27 @@ impl App {
 
     /// Start a content thread for a tab.
     fn spawn_content(&mut self, tab_id: u64, view: ViewSize) -> ContentHandle {
-        self.spawn_context_content(tab_id, view, None).expect("normal context reservation")
+        let site = self.site_for_new_tab(None, None);
+        self.spawn_context_content(tab_id, view, None, site).expect("normal context reservation")
     }
 
-    fn spawn_context_content(&mut self, tab_id: u64, view: ViewSize, reserved: Option<u64>) -> Option<ContentHandle> {
+    /// The site key a new tab's renderer is started for (site process model;
+    /// None otherwise). `hint`: the page the tab is about to show, none means
+    /// a page of the browser's own. A popup (`reserved`) starts in its
+    /// opener's process.
+    fn site_for_new_tab(&self, reserved: Option<u64>, hint: Option<&Url>) -> Option<String> {
+        if !sites::active() {
+            return None;
+        }
+        if let Some(id) = reserved {
+            let opener = self.browsing_contexts.creator_tab(id).and_then(|tab| self.tab_index(tab));
+            return opener.and_then(|i| self.tabs[i].content.as_ref()).and_then(|c| c.site()).map(str::to_string);
+        }
+        Some(hint.map(sites::key_for_url).unwrap_or_else(|| sites::INTERNAL.to_string()))
+    }
+
+    /// `site`: the process key (`site_for_new_tab`, or the one a swap needs).
+    fn spawn_context_content(&mut self, tab_id: u64, view: ViewSize, reserved: Option<u64>, site: Option<String>) -> Option<ContentHandle> {
         let epoch = self.next_epoch;
         self.next_epoch += 1;
         let binding = match reserved {
@@ -741,6 +759,7 @@ impl App {
             system_fonts: true,
             console_to_stderr: self.engine.console_to_stderr,
             download: None,
+            site,
         };
         Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
     }
@@ -763,8 +782,38 @@ impl App {
         tab.send(ToContent::SetActive(active));
         let url = url.unwrap_or_else(about_url);
         let html = pages::error_page(&url.to_string(), reason);
+        tab.generated_docs = 1;
+        tab.redirect_swapped = false;
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         self.set_status(reason.to_string());
+    }
+
+    /// Site process model: make sure the tab's renderer is the one for `key`
+    /// before a document of that key is sent to it. A tab that already is in
+    /// a process hosting the key (a process shared because of the limit)
+    /// stays. Otherwise the content is replaced the way `restart_content`
+    /// does it (new epoch, the old handle dropped, active state re-sent),
+    /// without an error page; the caller then sends the document.
+    pub(crate) fn ensure_process(&mut self, idx: usize, key: Option<String>) {
+        let Some(key) = key else { return };
+        let Some(tab) = self.tabs.get(idx) else { return };
+        let Some(content) = tab.content.as_ref() else { return };
+        if content.process_hosts(&key) {
+            return;
+        }
+        crash::event(format_args!("process swap tab={idx} {} -> {key}", content.site().unwrap_or("-")));
+        let (tab_id, view) = (tab.id, self.view_for(idx));
+        let Some(handle) = self.spawn_context_content(tab_id, view, None, Some(key)) else { return };
+        let active = idx == self.active;
+        let tab = &mut self.tabs[idx];
+        // The old handle is dropped here, after the new one exists.
+        tab.content = Some(handle);
+        if let Some(frame) = &mut tab.frame { frame.video = None; }
+        tab.view = Some(view);
+        tab.load_phase = None;
+        tab.hang_dismissed = None;
+        tab.generated_docs = 0;
+        tab.send(ToContent::SetActive(active));
     }
 
     // ---------------------------------------------------------------- tabs
@@ -773,19 +822,21 @@ impl App {
         self.tabs.iter().take_while(|t| t.pinned).count()
     }
 
-    /// Create a tab at `insert_at` with a content thread (not navigated).
-    fn insert_tab(&mut self, insert_at: usize) -> usize {
-        self.insert_context_tab(insert_at, None).expect("normal tab reservation")
+    /// Create a tab at `insert_at` with a content thread (not navigated), for a tab about to show `hint`: with site processes its
+    /// renderer starts for that page's site, so loading it needs no swap.
+    fn insert_tab_for(&mut self, insert_at: usize, hint: Option<&Url>) -> usize {
+        self.insert_context_tab(insert_at, None, hint).expect("normal tab reservation")
     }
 
-    fn insert_context_tab(&mut self, insert_at: usize, context: Option<u64>) -> Option<usize> {
+    fn insert_context_tab(&mut self, insert_at: usize, context: Option<u64>, hint: Option<&Url>) -> Option<usize> {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id);
         let insert_at = insert_at.min(self.tabs.len());
         // Background tabs load for the active tab's view size.
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
-        tab.content = Some(self.spawn_context_content(id, view, context)?);
+        let site = self.site_for_new_tab(context, hint);
+        tab.content = Some(self.spawn_context_content(id, view, context, site)?);
         tab.view = Some(view);
         self.tabs.insert(insert_at, tab);
         if insert_at <= self.active && self.tabs.len() > 1 {
@@ -799,7 +850,7 @@ impl App {
         self.browsing_contexts.creation_consumed(context);
         if self.browsing_contexts.info(context).is_none_or(|info| info.closed) { return; }
         let at = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id)).map(|index| index + 1).unwrap_or(self.active + 1).max(self.first_unpinned());
-        if let Some(index) = self.insert_context_tab(at, Some(context)) {
+        if let Some(index) = self.insert_context_tab(at, Some(context), None) {
             self.activate_tab(index);
             self.ui_focus = UiFocus::Page;
             if let Some(window) = &self.window { window.focus_window(); }
@@ -818,11 +869,11 @@ impl App {
     pub(crate) fn new_tab(&mut self, url: Option<&str>, background: bool) -> usize {
         let after_active = if self.tabs.is_empty() { 0 } else { self.active + 1 };
         let at = if url.is_none() { self.tabs.len() } else { after_active.max(self.first_unpinned()) };
-        let insert_at = self.insert_tab(at);
+        let target = url.unwrap_or("about:home").to_string();
+        let insert_at = self.insert_tab_for(at, Url::parse(&target).as_ref());
         if !background || self.tabs.len() == 1 {
             self.activate_tab(insert_at);
         }
-        let target = url.unwrap_or("about:home").to_string();
         self.navigate_tab(insert_at, &target, true);
         if !background {
             self.focus_url_field();
@@ -964,7 +1015,8 @@ impl App {
             return;
         };
         let pos = if c.pinned { c.position.min(self.first_unpinned()) } else { c.position.max(self.first_unpinned()) };
-        let idx = self.insert_tab(pos);
+        let hint = c.history.get(c.index.min(c.history.len().saturating_sub(1))).and_then(|u| Url::parse(u));
+        let idx = self.insert_tab_for(pos, hint.as_ref());
         self.restore_tab_state(idx, &SessionTab { history: c.history, index: c.index, pinned: c.pinned, title: c.title });
         self.activate_tab(idx);
     }
@@ -1020,7 +1072,9 @@ impl App {
         }
         let id = tab.id;
         let view = self.view_for(idx);
-        let Some(handle) = self.spawn_context_content(id, view, None) else { return };
+        let hint = self.tabs[idx].history.get(self.tabs[idx].index).cloned();
+        let site = self.site_for_new_tab(None, hint.as_ref());
+        let Some(handle) = self.spawn_context_content(id, view, None, site) else { return };
         let tab = &mut self.tabs[idx];
         tab.discarded = false;
         tab.content = Some(handle);
@@ -1075,7 +1129,8 @@ impl App {
         let Some(t) = self.tabs.get(idx) else { return };
         let st = SessionTab { history: t.history_strings(), index: t.index, pinned: false, title: t.title.clone() };
         let at = (idx + 1).max(self.first_unpinned());
-        let new = self.insert_tab(at);
+        let hint = t.history.get(t.index).cloned();
+        let new = self.insert_tab_for(at, hint.as_ref());
         self.restore_tab_state(new, &st);
         self.activate_tab(new);
     }
@@ -1216,7 +1271,16 @@ impl App {
             return;
         }
         crash::event(format_args!("nav start {url}"));
+        // Site processes: a document of another site goes to the renderer of
+        // that site (the request, body included, is sent after the swap).
+        if sites::active() {
+            let tab = &self.tabs[idx];
+            let swap = tab.content.as_ref().and_then(|c| sites::navigation_swap(c.site(), &url, tab.current_url.is_some()));
+            self.ensure_process(idx, swap);
+        }
         let tab = &mut self.tabs[idx];
+        tab.generated_docs = 0;
+        tab.redirect_swapped = false;
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
@@ -1242,7 +1306,11 @@ impl App {
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let parsed = Url::parse(url).unwrap_or_else(about_url);
         tab.loading = None;
-        tab.send(ToContent::LoadHtml { html: html.to_string(), url: parsed, push_history });
+        tab.generated_docs = tab.generated_docs.saturating_add(1);
+        if sites::active() {
+            self.ensure_process(idx, Some(sites::INTERNAL.to_string()));
+        }
+        self.tabs[idx].send(ToContent::LoadHtml { html: html.to_string(), url: parsed, push_history });
     }
 
     fn site_data(&self) -> Vec<pages::SiteData> {
@@ -1282,8 +1350,12 @@ impl App {
     fn show_about_page_with(&mut self, idx: usize, url: &Url, push_history: bool, notice: Option<&str>) {
         if url.path == "reader" {
             // Extracted from the page on its content thread.
-            if let (Some(t), Some(source)) = (self.tabs.get(idx), reader_page::source_of(url)) {
-                t.send(ToContent::ShowReader { source, push_history });
+            if let (true, Some(source)) = (idx < self.tabs.len(), reader_page::source_of(url)) {
+                // The reader fetches the source: in the source site's renderer.
+                if sites::active() {
+                    self.ensure_process(idx, Some(sites::key_for_url(&source)));
+                }
+                self.tabs[idx].send(ToContent::ShowReader { source, push_history });
             }
             return;
         }
@@ -1572,6 +1644,35 @@ impl App {
         let (path, control) = (d.path.clone(), d.control.clone());
         let sink = self.sink.clone();
         loader::spawn_resume(self.engine.loader.clone(), url, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
+    }
+
+    /// Site processes: a document committed on a site other than the
+    /// renderer's (a redirect, a navigation the UI did not route). The
+    /// document is dropped with the renderer, and the committed URL is loaded
+    /// again with a GET in the right one, once per navigation. This costs a
+    /// second request until the network is brokered (docs/multiprocess.md).
+    /// True when the commit was swallowed.
+    fn commit_needs_swap(&mut self, idx: usize, url: &Url, push_history: bool) -> bool {
+        if !sites::active() {
+            return false;
+        }
+        let tab = &mut self.tabs[idx];
+        let generated = tab.generated_docs > 0;
+        tab.generated_docs = tab.generated_docs.saturating_sub(1);
+        let Some(content) = tab.content.as_ref() else { return false };
+        let key = sites::commit_swap(content.site(), content.process_shared(), url, generated, tab.redirect_swapped);
+        let Some(key) = key.filter(|k| !content.process_hosts(k)) else {
+            tab.redirect_swapped = false;
+            return false;
+        };
+        tab.redirect_swapped = true;
+        crash::event(format_args!("commit on another site tab={idx} {url} -> {key}"));
+        eprintln!("rabbithole: {url} committed outside its site's renderer: moving to {key}");
+        self.ensure_process(idx, Some(key));
+        let tab = &mut self.tabs[idx];
+        tab.loading = Some(url.clone());
+        tab.send(ToContent::Navigate { request: Request::get(url.clone()), push_history });
+        true
     }
 
     /// A new document was committed on a tab's content thread.
@@ -1901,7 +2002,12 @@ impl App {
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history } => self.on_committed(idx, url, title, push_history),
+            FromContent::Committed { url, title, push_history } => {
+                if self.commit_needs_swap(idx, &url, push_history) {
+                    return;
+                }
+                self.on_committed(idx, url, title, push_history)
+            }
             FromContent::Loading(phase) => {
                 let tab = &mut self.tabs[idx];
                 tab.load_phase = phase;
@@ -2709,7 +2815,7 @@ impl App {
         if let Some(url) = self.launch_url.take() {
             let target = self.resolve_input(&url);
             let at = self.tabs.len();
-            let idx = self.insert_tab(at);
+            let idx = self.insert_tab_for(at, Url::parse(&target).as_ref());
             self.activate_tab(idx);
             self.navigate_tab(idx, &target, true);
         }

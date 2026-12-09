@@ -268,7 +268,6 @@ struct Base {
 }
 
 struct Proc {
-    channel: Arc<Channel>,
     out: Out,
     rpc: Arc<Rpc>,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabCtx>>>,
@@ -323,6 +322,7 @@ impl Proc {
             system_fonts: config.system_fonts,
             console_to_stderr: config.console_to_stderr,
             download: Some(hook),
+            site: None,
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
@@ -351,39 +351,20 @@ impl Proc {
         })
     }
 
+    /// A tab's thread ended. The process does not exit with its last tab: the
+    /// browser may start another tab in it at any moment, and closes the
+    /// channel itself when no tab is left (EOF ends `run`).
     fn tab_ended(&self, tab: u64, epoch: u64) {
-        let empty = {
-            let mut tabs = lock(&self.tabs);
-            tabs.remove(&(tab, epoch));
-            tabs.is_empty()
-        };
-        if empty && SAW_SHUTDOWN.load(Ordering::SeqCst) {
-            // The last tab is gone: ask the main thread to exit.
-            self.channel.shutdown();
-        }
+        lock(&self.tabs).remove(&(tab, epoch));
     }
 
     fn to_tab(&self, tab: u64, epoch: u64, msg: ToContent) {
-        let shutdown = matches!(msg, ToContent::Shutdown);
-        if shutdown {
-            SAW_SHUTDOWN.store(true, Ordering::SeqCst);
-        }
         let ctx = lock(&self.tabs).get(&(tab, epoch)).cloned();
-        match ctx {
-            Some(ctx) => {
-                let _ = ctx.inbox.send(Inbox::Ui(msg));
-            }
-            None if shutdown => {
-                if lock(&self.tabs).is_empty() {
-                    self.channel.shutdown();
-                }
-            }
-            None => {}
+        if let Some(ctx) = ctx {
+            let _ = ctx.inbox.send(Inbox::Ui(msg));
         }
     }
 }
-
-static SAW_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 /// `StartTab` without the identifiers.
 struct ContentConfigParts {
@@ -463,7 +444,6 @@ pub fn run() -> i32 {
     let (tx, rx) = queue();
     let out = Out(tx);
     let proc = Arc::new(Proc {
-        channel: channel.clone(),
         out: out.clone(),
         rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }),
         tabs: Mutex::new(HashMap::new()),

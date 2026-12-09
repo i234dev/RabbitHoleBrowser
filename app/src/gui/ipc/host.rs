@@ -3,6 +3,14 @@
 //! messages to the tab's sink, answers its calls and turns its death into a
 //! crash report. See docs/multiprocess.md.
 //!
+//! Process model (`RH_PROCESS_MODEL`): `site` (the default) puts the tabs of
+//! one site key (`ContentConfig::site`, see `sites`) in one renderer process,
+//! up to `RH_RENDERER_LIMIT` processes; `per-tab` starts one process per tab.
+//! A process stays while any of its tabs lives. Closing one tab of a process
+//! that hosts others only ends that tab: the renderer keeps running, and a hung
+//! tab is abandoned (its thread runs on until the process ends), like thread
+//! mode abandons a hung content thread.
+//!
 //! Per process: a writer thread (an mpsc queue into the channel), a reader
 //! thread (decodes everything the renderer sends, which is hostile input:
 //! unknown tags, bad sizes and unknown (tab, epoch) pairs are dropped), and
@@ -25,6 +33,7 @@ use rabbithole_engine::Loader;
 
 use super::child::{describe_exit, renderer_command, spawn_with_channel};
 use super::codec::decode_frame_with;
+use super::sites;
 use super::protocol::{RpcCall, RpcReply, ToBrowser, ToRenderer, KIND_TO_BROWSER, KIND_TO_RENDERER};
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
@@ -89,6 +98,46 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("RH_MULTIPROCESS").is_ok_and(|v| v == "1"))
 }
 
+/// How tabs map to renderer processes (`RH_PROCESS_MODEL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessModel {
+    /// Tabs of one site key share a process (the default).
+    Site,
+    /// One process per tab.
+    PerTab,
+}
+
+/// `per-tab` selects one process per tab; anything else, or unset, is `site`.
+fn parse_model(value: Option<&str>) -> ProcessModel {
+    match value.map(str::trim) {
+        Some("per-tab") => ProcessModel::PerTab,
+        _ => ProcessModel::Site,
+    }
+}
+
+/// Renderer processes at most (`RH_RENDERER_LIMIT`, at least 1).
+fn parse_limit(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 1).unwrap_or(DEFAULT_LIMIT)
+}
+
+/// 4 on Android, which has no renderer processes yet; the value is for when it does.
+const DEFAULT_LIMIT: usize = if cfg!(target_os = "android") { 4 } else { 12 };
+
+/// The process model, read once from `RH_PROCESS_MODEL`.
+pub fn process_model() -> ProcessModel {
+    static MODEL: OnceLock<ProcessModel> = OnceLock::new();
+    *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
+}
+
+/// Renderer processes with the site model: `RH_MULTIPROCESS=1` and not `per-tab`.
+pub fn site_mode() -> bool {
+    #[cfg(test)]
+    if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
+        return enabled() && host.model == ProcessModel::Site;
+    }
+    enabled() && process_model() == ProcessModel::Site
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -139,9 +188,34 @@ struct Process {
     exited: AtomicBool,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabEntry>>>,
     cookies: Option<LocalCookieBroker>,
+    pid: u32,
+    /// The site key the process was started for (None: it takes no other tab).
+    key: Option<String>,
+    /// Every key hosted here: `key`, and the ones that joined because of the
+    /// process limit.
+    keys: Mutex<Vec<String>>,
+    /// Holds several sites on purpose (the process limit): redirects do not move tabs.
+    shared: AtomicBool,
+    /// No tab may join: the last tab left, or the renderer died. Set under
+    /// the `tabs` lock.
+    closing: AtomicBool,
 }
 
 impl Process {
+    /// Add a tab unless the process is closing.
+    fn add_tab(&self, tab: u64, epoch: u64, entry: Arc<TabEntry>) -> bool {
+        let mut tabs = lock(&self.tabs);
+        if self.closing.load(Ordering::SeqCst) {
+            return false;
+        }
+        tabs.insert((tab, epoch), entry);
+        true
+    }
+
+    fn slot(&self) -> Slot {
+        Slot { primary: self.key.clone(), keys: lock(&self.keys).clone(), tabs: lock(&self.tabs).len() }
+    }
+
     fn send(&self, msg: &ToRenderer) {
         let _ = self.out.send(Some(to_bytes(msg)));
     }
@@ -151,34 +225,203 @@ impl Process {
     }
 }
 
-/// Start a renderer process for a tab and the threads that serve it. `rx` is
-/// the tab's inbox, the registry's route to it. Returns the renderer's pid.
+/// What the choice of a process looks at.
+pub(crate) struct Slot {
+    pub primary: Option<String>,
+    pub keys: Vec<String>,
+    pub tabs: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Choice {
+    /// The process at this index already hosts the key.
+    Reuse(usize),
+    /// The limit is reached: join this process (the web one with fewest tabs).
+    Fallback(usize),
+    New,
+}
+
+/// Which process takes a tab for `key`. Per-tab mode and keys that are None or
+/// opaque never share; with the site model a new process beyond `limit`
+/// processes becomes a fallback into the live web process with the fewest tabs.
+pub(crate) fn choose(slots: &[Slot], key: Option<&str>, model: ProcessModel, limit: usize) -> Choice {
+    if model == ProcessModel::PerTab {
+        return Choice::New;
+    }
+    if let Some(key) = key.filter(|k| !sites::is_opaque(k)) {
+        if let Some(i) = slots.iter().position(|s| s.keys.iter().any(|k| k == key)) {
+            return Choice::Reuse(i);
+        }
+    }
+    if slots.len() < limit {
+        return Choice::New;
+    }
+    let web = slots.iter().enumerate().filter(|(_, s)| s.primary.as_deref().is_some_and(sites::is_web));
+    match web.min_by_key(|(_, s)| s.tabs) {
+        Some((i, _)) => Choice::Fallback(i),
+        None => Choice::New,
+    }
+}
+
+/// The renderer processes of this browser.
+pub(crate) struct Host {
+    model: ProcessModel,
+    limit: usize,
+    procs: Mutex<Vec<Arc<Process>>>,
+}
+
+static HOST: OnceLock<Arc<Host>> = OnceLock::new();
+static LIMIT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static HOST_FOR_TESTS: std::cell::RefCell<Option<Arc<Host>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn host() -> Arc<Host> {
+    #[cfg(test)]
+    if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
+        return host;
+    }
+    HOST.get_or_init(|| Arc::new(Host::new(process_model(), parse_limit(std::env::var("RH_RENDERER_LIMIT").ok().as_deref())))).clone()
+}
+
+/// Does the renderer process `pid` hold several sites on purpose?
+pub fn process_shared(pid: u32) -> bool {
+    lock(&host().procs).iter().any(|p| p.pid == pid && p.shared.load(Ordering::SeqCst))
+}
+
+/// Does the renderer process `pid` host `key` (a shared process that took it)?
+pub fn process_hosts(pid: u32, key: &str) -> bool {
+    !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| p.pid == pid && lock(&p.keys).iter().any(|k| k == key))
+}
+
+/// Start a tab in a renderer process: an existing one that hosts its site key
+/// (site model), or a new one. `rx` is the tab's inbox, the registry's route
+/// to it. Returns the renderer's pid.
 pub fn start_tab(tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
+    host().start(tab, epoch, config, sink, rx, busy)
+}
+
+impl Host {
+    fn new(model: ProcessModel, limit: usize) -> Host {
+        Host { model, limit, procs: Mutex::new(Vec::new()) }
+    }
+
+    fn start(self: &Arc<Self>, tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
+        let key = config.site.clone();
+        let binding = config.window_context.clone();
+        let entry = Arc::new(TabEntry {
+            sink,
+            host: binding.as_ref().map(|b| b.context().host),
+            binding,
+            loader: Mutex::new(config.loader.clone()),
+            next_download_id: config.next_download_id.clone(),
+            settings: Mutex::new(config.settings.clone()),
+            busy,
+            buffers: Mutex::new(Vec::new()),
+            crashed: AtomicBool::new(false),
+        });
+        let start_msg = ToRenderer::StartTab {
+            tab,
+            epoch,
+            settings: config.settings.clone(),
+            view: config.view,
+            system_fonts: config.system_fonts,
+            console_to_stderr: config.console_to_stderr,
+            window: config.window_context.as_ref().map(|b| (b.id, b.initial_blank)),
+        };
+        let process = {
+            let mut procs = lock(&self.procs);
+            procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+            let joined = loop {
+                let slots: Vec<Slot> = procs.iter().map(|p| p.slot()).collect();
+                let (i, fallback) = match choose(&slots, key.as_deref(), self.model, self.limit) {
+                    Choice::New => break None,
+                    Choice::Reuse(i) => (i, false),
+                    Choice::Fallback(i) => (i, true),
+                };
+                let p = procs[i].clone();
+                if !p.add_tab(tab, epoch, entry.clone()) {
+                    procs.remove(i);
+                    continue;
+                }
+                if fallback {
+                    if !LIMIT_LOGGED.swap(true, Ordering::Relaxed) {
+                        eprintln!("rabbithole: renderer process limit ({}) reached: sites now share processes", self.limit);
+                    }
+                    p.shared.store(true, Ordering::SeqCst);
+                    if let Some(key) = key.as_ref().filter(|k| !sites::is_opaque(k)) {
+                        lock(&p.keys).push(key.clone());
+                    }
+                }
+                break Some(p);
+            };
+            let process = match joined {
+                Some(p) => p,
+                None => {
+                    let p = spawn_process(&config, key.clone(), tab, epoch, entry.clone())?;
+                    procs.push(p.clone());
+                    p
+                }
+            };
+            // Queued under the lock: a tab that leaves right now cannot end
+            // the process between the choice and this message.
+            process.send(&start_msg);
+            process
+        };
+        let pid = process.pid;
+        let host = self.clone();
+        let forwarder = process.clone();
+        let started = std::thread::Builder::new().name(format!("rabbithole-ipc-fwd-{tab}")).spawn(move || forward_loop(host, forwarder, entry, tab, epoch, rx));
+        if let Err(e) = started {
+            // Do not leave a renderer nobody serves.
+            let last = self.finish_tab(&process, tab, epoch);
+            process.send(&ToRenderer::ToTab { tab, epoch, msg: ToContent::Shutdown });
+            if last {
+                close_now(&process);
+            }
+            return Err(e);
+        }
+        Ok(pid)
+    }
+
+    /// A tab left `process`. True when it was the last one: the process is
+    /// closing and no tab can join it any more.
+    fn finish_tab(&self, process: &Arc<Process>, tab: u64, epoch: u64) -> bool {
+        let mut procs = lock(&self.procs);
+        let mut tabs = lock(&process.tabs);
+        tabs.remove(&(tab, epoch));
+        let last = tabs.is_empty();
+        if last {
+            process.closing.store(true, Ordering::SeqCst);
+            procs.retain(|p| !Arc::ptr_eq(p, process));
+        }
+        last
+    }
+}
+
+/// Start the renderer process of a new key with its reader and writer threads
+/// and send it `Hello`.
+fn spawn_process(config: &ContentConfig, key: Option<String>, tab: u64, epoch: u64, entry: Arc<TabEntry>) -> io::Result<Arc<Process>> {
     let (channel, child_end) = Channel::pair_for_child()?;
     let channel = Arc::new(channel);
     let child = spawn_with_channel(renderer_command()?, child_end)?;
     let pid = child.id();
     let (out, out_rx) = channel_of();
-    let binding = config.window_context.clone();
-    let entry = Arc::new(TabEntry {
-        sink,
-        host: binding.as_ref().map(|b| b.context().host),
-        binding,
-        loader: Mutex::new(config.loader.clone()),
-        next_download_id: config.next_download_id.clone(),
-        settings: Mutex::new(config.settings.clone()),
-        busy,
-        buffers: Mutex::new(Vec::new()),
-        crashed: AtomicBool::new(false),
-    });
     let process = Arc::new(Process {
         channel: channel.clone(),
         out,
         child: Mutex::new(Some(child)),
         shutting_down: AtomicBool::new(false),
         exited: AtomicBool::new(false),
-        tabs: Mutex::new(HashMap::from([((tab, epoch), entry.clone())])),
+        tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
         cookies: config.loader.fetcher.cookies.clone().map(LocalCookieBroker),
+        pid,
+        keys: Mutex::new(key.iter().filter(|k| !sites::is_opaque(k)).cloned().collect()),
+        key,
+        shared: AtomicBool::new(false),
+        closing: AtomicBool::new(false),
     });
     let host = CONFIG.get();
     process.send(&ToRenderer::Hello {
@@ -186,34 +429,27 @@ pub fn start_tab(tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Re
         lists_dir: host.and_then(|h| h.lists_dir.clone()),
         private: host.is_some_and(|h| h.private),
     });
-    process.send(&ToRenderer::StartTab {
-        tab,
-        epoch,
-        settings: config.settings,
-        view: config.view,
-        system_fonts: config.system_fonts,
-        console_to_stderr: config.console_to_stderr,
-        window: config.window_context.as_ref().map(|b| (b.id, b.initial_blank)),
-    });
     let spawn = |name: String, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name).spawn(f).map(|_| ());
     let started = (|| {
         spawn(format!("rabbithole-ipc-write-{pid}"), Box::new(move || writer_loop(channel, out_rx)))?;
         let reader = process.clone();
-        spawn(format!("rabbithole-ipc-read-{pid}"), Box::new(move || reader_loop(reader)))?;
-        let forwarder = process.clone();
-        spawn(format!("rabbithole-ipc-fwd-{tab}"), Box::new(move || forward_loop(forwarder, entry, tab, epoch, rx)))
+        spawn(format!("rabbithole-ipc-read-{pid}"), Box::new(move || reader_loop(reader)))
     })();
     if let Err(e) = started {
-        // Do not leave a renderer nobody serves.
-        process.shutting_down.store(true, Ordering::SeqCst);
-        process.channel.shutdown();
-        if let Some(mut child) = lock(&process.child).take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        close_now(&process);
         return Err(e);
     }
-    Ok(pid)
+    Ok(process)
+}
+
+/// Kill a renderer without ceremony.
+fn close_now(process: &Process) {
+    process.shutting_down.store(true, Ordering::SeqCst);
+    process.channel.shutdown();
+    if let Some(mut child) = lock(&process.child).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 fn channel_of() -> (Sender<Option<Vec<u8>>>, Receiver<Option<Vec<u8>>>) {
@@ -235,8 +471,11 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
 }
 
 /// Drains the tab's inbox into the channel; on `Shutdown` (the handle was
-/// dropped) closes the renderer, killing it if it does not exit.
-fn forward_loop(process: Arc<Process>, entry: Arc<TabEntry>, tab: u64, epoch: u64, rx: Receiver<Inbox>) {
+/// dropped) closes the tab. When it was the last tab of the process, closes
+/// the renderer, killing it if it does not exit; otherwise the process stays
+/// for the others (a hung tab is abandoned in it).
+fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, tab: u64, epoch: u64, rx: Receiver<Inbox>) {
+    let mut shut = false;
     while let Ok(inbox) = rx.recv() {
         let Inbox::Ui(msg) = inbox else { continue };
         let shutdown = matches!(msg, ToContent::Shutdown);
@@ -245,8 +484,15 @@ fn forward_loop(process: Arc<Process>, entry: Arc<TabEntry>, tab: u64, epoch: u6
         }
         process.send(&ToRenderer::ToTab { tab, epoch, msg });
         if shutdown {
+            shut = true;
             break;
         }
+    }
+    if !shut {
+        process.send(&ToRenderer::ToTab { tab, epoch, msg: ToContent::Shutdown });
+    }
+    if !host.finish_tab(&process, tab, epoch) {
+        return;
     }
     process.shutting_down.store(true, Ordering::SeqCst);
     let _ = process.out.send(None);
@@ -276,6 +522,11 @@ fn reader_loop(process: Arc<Process>) {
             }
             Ok(None) | Err(_) => break,
         }
+    }
+    // No tab joins a dead process (the tabs it has now get the crash below).
+    {
+        let _tabs = lock(&process.tabs);
+        process.closing.store(true, Ordering::SeqCst);
     }
     let _ = process.out.send(None);
     process.channel.shutdown();
@@ -545,6 +796,7 @@ pub(crate) mod tests {
             system_fonts: false,
             console_to_stderr: false,
             download: None,
+            site: None,
         }
     }
 
@@ -606,6 +858,320 @@ pub(crate) mod tests {
             Some(FromContent::EvalResult(text)) => text,
             _ => panic!("no result for {source}"),
         }
+    }
+
+    /// A private set of renderer processes for a test, installed for this
+    /// thread: tests run in parallel and must not share the global one.
+    struct TestHost {
+        host: Arc<Host>,
+        _on: Multiprocess,
+    }
+
+    impl TestHost {
+        fn new(model: ProcessModel, limit: usize) -> TestHost {
+            use_test_renderer();
+            let host = Arc::new(Host::new(model, limit));
+            HOST_FOR_TESTS.with(|h| *h.borrow_mut() = Some(host.clone()));
+            TestHost { host, _on: Multiprocess::on() }
+        }
+
+        /// Live processes (not closing).
+        fn count(&self) -> usize {
+            lock(&self.host.procs).iter().filter(|p| !p.closing.load(Ordering::SeqCst)).count()
+        }
+
+        fn spawn(&self, tab: u64, epoch: u64, site: Option<&str>) -> (ContentHandle, Received) {
+            let mut cfg = config(view());
+            cfg.site = site.map(str::to_string);
+            let (sink, rx) = sink();
+            let handle = ContentHandle::spawn(tab, epoch, cfg, sink);
+            assert!(handle.renderer_pid().is_some(), "a renderer process was started");
+            handle.send(ToContent::SetActive(true));
+            (handle, rx)
+        }
+    }
+
+    impl Drop for TestHost {
+        fn drop(&mut self) {
+            HOST_FOR_TESTS.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    const A: &str = "https://a.test";
+    const B: &str = "https://b.test";
+    const C: &str = "https://c.test";
+
+    fn pid_of(handle: &ContentHandle) -> u32 {
+        handle.renderer_pid().unwrap()
+    }
+
+    fn has_frame(rx: &Received) -> bool {
+        until(rx, 30, |m| matches!(m, FromContent::Frame(_))).is_some()
+    }
+
+    /// Serve every connection with `respond(request line)` (a full HTTP response).
+    fn serve(respond: impl Fn(&str) -> String + Send + 'static) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = request.lines().next().unwrap_or("").to_string();
+                let _ = stream.write_all(respond(&line).as_bytes());
+            }
+        });
+        port
+    }
+
+    fn html_response(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    fn slot(primary: Option<&str>, keys: &[&str], tabs: usize) -> Slot {
+        Slot { primary: primary.map(str::to_string), keys: keys.iter().map(|k| k.to_string()).collect(), tabs }
+    }
+
+    #[test]
+    fn model_and_limit_settings() {
+        assert_eq!(parse_model(None), ProcessModel::Site);
+        assert_eq!(parse_model(Some("site")), ProcessModel::Site);
+        assert_eq!(parse_model(Some("per-tab")), ProcessModel::PerTab);
+        assert_eq!(parse_model(Some(" per-tab ")), ProcessModel::PerTab);
+        assert_eq!(parse_model(Some("nonsense")), ProcessModel::Site);
+        assert_eq!(parse_limit(None), DEFAULT_LIMIT);
+        assert_eq!(parse_limit(Some("5")), 5);
+        assert_eq!(parse_limit(Some("0")), DEFAULT_LIMIT);
+        assert_eq!(parse_limit(Some("many")), DEFAULT_LIMIT);
+    }
+
+    #[test]
+    fn choosing_a_process() {
+        let one = vec![slot(Some(A), &[A], 1), slot(Some(B), &[B], 3)];
+        assert_eq!(choose(&one, Some(A), ProcessModel::Site, 12), Choice::Reuse(0));
+        assert_eq!(choose(&one, Some(B), ProcessModel::Site, 12), Choice::Reuse(1));
+        assert_eq!(choose(&one, Some(C), ProcessModel::Site, 12), Choice::New);
+        // Per-tab: always new, no limit.
+        assert_eq!(choose(&one, Some(A), ProcessModel::PerTab, 1), Choice::New);
+        // No key and opaque keys never share.
+        assert_eq!(choose(&one, None, ProcessModel::Site, 12), Choice::New);
+        assert_eq!(choose(&one, Some("opaque:"), ProcessModel::Site, 12), Choice::New);
+        let opaque = vec![slot(Some("opaque:"), &[], 1)];
+        assert_eq!(choose(&opaque, Some("opaque:"), ProcessModel::Site, 12), Choice::New);
+        // At the limit: the web process with the fewest tabs, never an internal or opaque one.
+        assert_eq!(choose(&one, Some(C), ProcessModel::Site, 2), Choice::Fallback(0));
+        assert_eq!(choose(&one, Some(A), ProcessModel::Site, 2), Choice::Reuse(0), "a hosted key still reuses");
+        let mixed = vec![slot(Some(sites::INTERNAL), &[sites::INTERNAL], 0), slot(Some("opaque:"), &[], 0), slot(Some(B), &[B], 5), slot(None, &[], 0)];
+        assert_eq!(choose(&mixed, Some(C), ProcessModel::Site, 4), Choice::Fallback(2));
+        let none_web = vec![slot(Some(sites::INTERNAL), &[sites::INTERNAL], 1)];
+        assert_eq!(choose(&none_web, Some(C), ProcessModel::Site, 1), Choice::New, "nothing to fall back to");
+        // Internal pages share the internal process.
+        assert_eq!(choose(&none_web, Some(sites::INTERNAL), ProcessModel::Site, 1), Choice::Reuse(0));
+        // A process that took a key because of the limit hosts it afterwards.
+        let shared = vec![slot(Some(A), &[A, C], 2)];
+        assert_eq!(choose(&shared, Some(C), ProcessModel::Site, 1), Choice::Reuse(0));
+    }
+
+    #[test]
+    fn tabs_of_one_site_share_a_process_and_other_sites_do_not() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h1, rx1) = t.spawn(1, 1, Some(A));
+        let (h2, rx2) = t.spawn(2, 1, Some(A));
+        let (h3, rx3) = t.spawn(3, 1, Some(B));
+        assert_eq!(pid_of(&h1), pid_of(&h2));
+        assert_ne!(pid_of(&h1), pid_of(&h3));
+        assert_eq!(t.count(), 2);
+        assert!(!process_shared(pid_of(&h1)));
+        assert!(process_hosts(pid_of(&h1), A) && !process_hosts(pid_of(&h1), B));
+        for (h, rx) in [(&h1, &rx1), (&h2, &rx2), (&h3, &rx3)] {
+            load(h, "<!doctype html><body>page</body>");
+            assert!(has_frame(rx), "every tab renders");
+        }
+        // Internal pages share one process; opaque documents and keyless tabs never do.
+        let (i1, _r) = t.spawn(4, 1, Some(sites::INTERNAL));
+        let (i2, _r2) = t.spawn(5, 1, Some(sites::INTERNAL));
+        let (o1, _r3) = t.spawn(6, 1, Some(sites::OPAQUE));
+        let (o2, _r4) = t.spawn(7, 1, Some(sites::OPAQUE));
+        let (n1, _r5) = t.spawn(8, 1, None);
+        assert_eq!(pid_of(&i1), pid_of(&i2));
+        let others = [pid_of(&o1), pid_of(&o2), pid_of(&n1), pid_of(&i1), pid_of(&h1), pid_of(&h3)];
+        let mut sorted = others.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), others.len(), "opaque and keyless tabs get processes of their own");
+    }
+
+    #[test]
+    fn per_tab_model_gives_each_tab_its_own_process() {
+        let t = TestHost::new(ProcessModel::PerTab, 12);
+        let (h1, _r1) = t.spawn(1, 1, Some(A));
+        let (h2, _r2) = t.spawn(2, 1, Some(A));
+        assert_ne!(pid_of(&h1), pid_of(&h2));
+        assert_eq!(t.count(), 2);
+    }
+
+    #[test]
+    fn the_limit_makes_a_new_site_share_the_emptiest_web_process() {
+        let t = TestHost::new(ProcessModel::Site, 2);
+        let (a1, _ra1) = t.spawn(1, 1, Some(A));
+        let (_a2, _ra2) = t.spawn(2, 1, Some(A));
+        let (b1, _rb1) = t.spawn(3, 1, Some(B));
+        assert_eq!(t.count(), 2);
+        let (c1, rc1) = t.spawn(4, 1, Some(C));
+        assert_eq!(t.count(), 2, "no third process");
+        assert_eq!(pid_of(&c1), pid_of(&b1), "B has the fewest tabs");
+        assert_ne!(pid_of(&c1), pid_of(&a1));
+        assert!(process_shared(pid_of(&c1)));
+        assert!(process_hosts(pid_of(&c1), C) && process_hosts(pid_of(&c1), B));
+        assert!(!process_shared(pid_of(&a1)));
+        load(&c1, "<!doctype html><body>shared</body>");
+        assert!(has_frame(&rc1));
+        // The key stays with the process it joined.
+        let (c2, _rc2) = t.spawn(5, 1, Some(C));
+        assert_eq!(pid_of(&c2), pid_of(&c1));
+        assert_eq!(t.count(), 2);
+    }
+
+    #[test]
+    fn a_crash_of_a_shared_process_reaches_every_tab_in_it() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h1, rx1) = t.spawn(1, 1, Some(A));
+        let (h2, rx2) = t.spawn(2, 1, Some(A));
+        let (h3, rx3) = t.spawn(3, 1, Some(B));
+        let pid = pid_of(&h1);
+        assert_eq!(pid, pid_of(&h2));
+        for (h, rx) in [(&h1, &rx1), (&h2, &rx2), (&h3, &rx3)] {
+            load(h, "<!doctype html><title>t</title>");
+            assert!(until(rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        }
+        // SAFETY: signalling the renderer child this test started.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        for rx in [&rx1, &rx2] {
+            let Some(FromContent::Crashed(text)) = until(rx, 20, |m| matches!(m, FromContent::Crashed(_))) else { panic!("no Crashed") };
+            assert!(text.contains("signal 9"), "{text}");
+        }
+        // The other process is unaffected, and the dead one takes no new tab.
+        handle_alive(&h3, &rx3);
+        let (h4, _rx4) = t.spawn(4, 1, Some(A));
+        assert_ne!(pid_of(&h4), pid);
+        assert_eq!(t.count(), 2);
+    }
+
+    fn handle_alive(handle: &ContentHandle, rx: &Received) {
+        assert!(eval(handle, rx, "1 + 1").contains('2'));
+    }
+
+    #[test]
+    fn closing_one_tab_of_a_shared_process_keeps_the_others() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h1, rx1) = t.spawn(1, 1, Some(A));
+        let (h2, rx2) = t.spawn(2, 1, Some(A));
+        let pid = pid_of(&h1);
+        assert_eq!(pid, pid_of(&h2));
+        for (h, rx) in [(&h1, &rx1), (&h2, &rx2)] {
+            load(h, "<!doctype html><title>t</title>");
+            assert!(until(rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        }
+        drop(h1);
+        assert!(!gone(pid, 1), "the process stays for the other tab");
+        handle_alive(&h2, &rx2);
+        // A tab started now joins the surviving process.
+        let (h3, rx3) = t.spawn(3, 1, Some(A));
+        assert_eq!(pid_of(&h3), pid);
+        load(&h3, "<!doctype html><title>t</title>");
+        assert!(until(&rx3, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        drop(h2);
+        drop(h3);
+        assert!(gone(pid, 10), "the last tab closes the process");
+        assert_eq!(t.count(), 0);
+    }
+
+    #[test]
+    fn a_hung_tab_is_abandoned_without_killing_its_process() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h1, rx1) = t.spawn(1, 1, Some(A));
+        let (h2, rx2) = t.spawn(2, 1, Some(A));
+        let pid = pid_of(&h1);
+        for (h, rx) in [(&h1, &rx1), (&h2, &rx2)] {
+            load(h, "<!doctype html><title>t</title>");
+            assert!(until(rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        }
+        h1.send(ToContent::Eval("for (;;) {}".into()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h1.busy_since().is_none() {
+            assert!(Instant::now() < deadline, "the busy state reaches the browser");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(h1);
+        handle_alive(&h2, &rx2);
+        assert!(!gone(pid, 1), "the process survives the abandoned tab");
+        drop(h2);
+        assert!(gone(pid, 15), "the process ends with its last tab even with a hung thread in it");
+    }
+
+    #[test]
+    fn a_tab_moving_to_another_site_ends_in_a_new_process_and_renders() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (old, rx) = t.spawn(1, 1, Some(A));
+        load(&old, "<!doctype html><title>a</title>");
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        let old_pid = pid_of(&old);
+        // What the UI does: a new handle (new epoch) for the target's key, then the old one is dropped.
+        let (new, rx2) = t.spawn(1, 2, Some(B));
+        drop(old);
+        assert_ne!(pid_of(&new), old_pid);
+        load(&new, "<!doctype html><body style='margin:0;background:#00f'>b</body>");
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        let frame = until(&rx2, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue)));
+        assert!(frame.is_some(), "the page renders in the new process");
+        assert!(gone(old_pid, 10), "the old process ended with its only tab");
+    }
+
+    #[test]
+    fn a_tab_moving_between_sites_of_one_process_keeps_the_others_running() {
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (stay, rx_stay) = t.spawn(1, 1, Some(A));
+        let (moving, _rx) = t.spawn(2, 1, Some(A));
+        let shared_pid = pid_of(&stay);
+        let (moved, _rx2) = t.spawn(2, 2, Some(B));
+        drop(moving);
+        assert_ne!(pid_of(&moved), shared_pid);
+        load(&stay, "<!doctype html><title>t</title>");
+        assert!(until(&rx_stay, 30, |m| matches!(m, FromContent::Committed { .. })).is_some());
+        assert!(!gone(shared_pid, 1));
+    }
+
+    #[test]
+    fn a_cross_site_redirect_ends_in_the_target_sites_process() {
+        let target = serve(|_| html_response("<!doctype html><title>landed</title><body>landed</body>"));
+        let origin = serve(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let start = Url::parse(&format!("http://127.0.0.1:{origin}/")).unwrap();
+        let first_key = sites::key_for_url(&start);
+        assert_eq!(first_key, "http://127.0.0.1");
+        assert_ne!(first_key, sites::key_for_url(&Url::parse(&format!("http://localhost:{target}/")).unwrap()), "loopback names are different sites");
+
+        let t = TestHost::new(ProcessModel::Site, 12);
+        let (h1, rx1) = t.spawn(1, 1, Some(&first_key));
+        h1.send(ToContent::Navigate { request: Request::get(start), push_history: true });
+        let Some(FromContent::Committed { url, push_history, .. }) = until(&rx1, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("no commit") };
+        assert_eq!(url.host, "localhost", "the renderer followed the redirect itself");
+        // What the UI does on this commit.
+        let key = sites::commit_swap(Some(&first_key), process_shared(pid_of(&h1)), &url, false, false).expect("the commit is on another site");
+        assert_eq!(key, "http://localhost");
+        let old_pid = pid_of(&h1);
+        let (h2, rx2) = t.spawn(1, 2, Some(&key));
+        drop(h1);
+        h2.send(ToContent::Navigate { request: Request::get(url.clone()), push_history });
+        let Some(FromContent::Committed { url: again, .. }) = until(&rx2, 30, |m| matches!(m, FromContent::Committed { .. })) else { panic!("no second commit") };
+        assert_eq!(again.to_string(), url.to_string());
+        assert_ne!(pid_of(&h2), old_pid);
+        // Loop guard: the second commit does not move again.
+        assert_eq!(sites::commit_swap(Some(&key), false, &again, false, true), None);
+        assert_eq!(sites::commit_swap(Some(&key), false, &again, false, false), None, "and it is on the right site anyway");
+        assert!(has_frame(&rx2));
+        assert!(gone(old_pid, 10));
     }
 
     #[test]

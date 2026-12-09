@@ -66,6 +66,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<()
         system_fonts: true,
         console_to_stderr: std::env::var_os("RH_BENCH_CONSOLE").is_some(),
         download: None,
+        site: None,
     };
     let start = Instant::now();
     let handle = ContentHandle::spawn(1, 1, config, sink);

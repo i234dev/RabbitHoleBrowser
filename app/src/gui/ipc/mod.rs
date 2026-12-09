@@ -11,6 +11,7 @@
 pub mod wire;
 pub mod codec;
 pub mod protocol;
+pub mod sites;
 
 // Out-of-process renderers (Unix with socketpairs and descriptor passing):
 // the transport and shared memory primitives, the browser side (`host`) and

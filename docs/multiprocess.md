@@ -1,6 +1,7 @@
 # Multiprocess architecture and sandboxing
 
-Status: design, with milestone 1 in progress (see [Milestones](#milestones)).
+Status: design, with milestone 1 in progress (see [Milestones](#milestones) and
+[Process model: implemented now and planned](#process-model-implemented-now-and-planned)).
 This is ROADMAP phase 4. Until the milestones below ship and are on by
 default, everything still runs in one process, as the README security notice
 says.
@@ -155,6 +156,88 @@ renderers. Beyond it, a new site shares the renderer with the fewest live tabs
 `about:processes` (to be added). On Android the limit also drops when the
 system reports memory pressure (`ToContent::TrimMemory` already exists): idle
 background renderers are terminated and their tabs reloaded when shown.
+
+### Process model: implemented now and planned
+
+Implemented in milestone 1 (`RH_MULTIPROCESS=1`; with the flag off nothing
+here applies):
+
+- **Selection.** `RH_PROCESS_MODEL=site` (the default with the flag on) or
+  `per-tab`, read once (`ipc::host::process_model`). The browser starts a
+  tab's renderer for a key (`ContentConfig::site`): `site_key(url)` for
+  `http`, `https` and `file` documents (all local files share `file://`),
+  `internal:` for pages the UI generates (`about:`, `rabbithole:`, error
+  pages), and `opaque:` (`data:`, `blob:`, unknown schemes) which gets a
+  process of its own and is never shared. `ipc::host::start_tab` reuses the
+  live process whose key matches. A tab started without a key (a popup whose
+  opener is gone) also gets its own process. The pure decisions live in
+  `app/src/gui/ipc/sites.rs` (keys, "does this navigation need another
+  process", "does this commit sit on the wrong site") and in `host::choose`.
+- **Several tabs per process.** A process lives while any of its tabs does.
+  Closing one tab sends that tab's `Shutdown` only; the last tab closes the
+  renderer as before (channel closed, killed after two seconds if it hangs).
+  The renderer no longer exits by itself when its last tab ends (the browser
+  may be about to add one); the browser closes the channel. A crash of the
+  process (signal, protocol violation) sends `Crashed` to every tab in it
+  and the process takes no new tab. A panic in one tab's thread only affects
+  that tab (as in thread mode).
+- **Hung tabs.** A tab that does not answer is replaced by the UI
+  (`restart_content`, stop, swap) and its old handle dropped. When its process
+  hosts other tabs the process is **not** killed: the tab is abandoned and
+  its thread runs on, using CPU, until the process ends with its last tab,
+  exactly as thread mode abandons a hung content thread. When it was the only
+  tab, the process is killed after the grace period as before.
+- **Popups.** A popup tab (`window.open`, reserved browsing context) starts in
+  its opener's process. Its first cross-site navigation is not routed by the
+  UI (the opener's renderer asks the registry), so it is caught by the commit
+  check below.
+- **Swaps.** Before a navigation is sent to a tab (`App::navigate_request`:
+  omnibox, bookmarks, history, back and forward to another document, reload,
+  session restore, links, forms, and page-initiated navigations that come back
+  as `FromContent::Navigate`) the UI compares the target's key with the key the
+  tab's renderer was started for. If they differ, the tab's content is
+  replaced by a handle for the right key (`App::ensure_process`: new epoch,
+  old handle dropped, active state re-sent, same browsing context, no error
+  page) and then the request is sent, a POST body included. Same-site
+  navigations keep the process and send no extra message. Pages the UI generates
+  (`LoadHtml`) swap to `internal:`; the reader view swaps to its source's key.
+  New tabs, restored tabs and woken discarded tabs are started for the key of
+  the page they will show, so loading it needs no swap.
+- **Redirects.** The renderer follows redirects itself, so the document
+  commits in the old process first. When `FromContent::Committed` carries a
+  `http`, `https` or `file` URL of another site than the process was started
+  for (and the process is not shared, and the commit is not a page the UI
+  generated), the UI swaps and loads the committed URL again with a GET, with
+  the same history behaviour; at most once per navigation. **This costs one
+  extra request, and the page's scripts have already run in the wrong
+  process,** until the network is brokered (milestone 2). The same check
+  covers navigations the UI never routes (a script navigating a named
+  window). A POST that redirects across sites is repeated as a GET of the
+  final URL.
+- **Limit.** `RH_RENDERER_LIMIT` (default 12; 4 on Android, which has no
+  renderer processes yet). When a new process would exceed it, the tab joins
+  the live web process (not `internal:`, not an opaque one) with the fewest
+  tabs, once-per-run log line, and that process is marked shared and keeps the
+  set of keys it hosts: later tabs for those keys join it, tabs inside it
+  navigating among them are not swapped, and redirects do not move tabs out
+  of it.
+
+Not implemented yet:
+
+- A cross-site `ContextNavigate` into a tab is only caught after the commit
+  (above). The UI-side check does not see it.
+- `about:processes`, memory-pressure based limits, terminating idle
+  background renderers (Android).
+- Moving back-forward history entries between processes keeps working through
+  swaps, but scroll and form state of the left document are lost, as for any
+  reload.
+- Out-of-process iframes, the network broker and the sandbox: later
+  milestones.
+- The shared-process fallback weakens isolation by design when more than the
+  limit's worth of sites are open.
+- The tests start renderers from the test binary; no test drives the
+  `App`-level swap with a window (the decisions are pure functions with unit
+  tests, the host side has process tests).
 
 ### Utility processes (later)
 

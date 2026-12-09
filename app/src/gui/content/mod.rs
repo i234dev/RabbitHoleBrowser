@@ -315,6 +315,10 @@ pub struct ContentConfig {
     /// content runs in a renderer process) instead of saving it here.
     /// None: the content thread downloads itself.
     pub download: Option<DownloadHook>,
+    /// The site key of the renderer process this tab is started in (site
+    /// process model, `gui::ipc::sites`). None: no key (thread mode, tests,
+    /// or a document that gets a process of its own).
+    pub site: Option<String>,
 }
 
 /// See [`ContentConfig::download`].
@@ -348,6 +352,8 @@ pub struct ContentHandle {
     window_context: Option<WindowBinding>,
     /// The renderer process of this tab (`RH_MULTIPROCESS=1`).
     renderer_pid: Option<u32>,
+    /// The site key the tab was started with (`ContentConfig::site`).
+    site: Option<String>,
 }
 
 /// Start the thread of a content worker (a tab's thread in this process, or
@@ -385,6 +391,7 @@ impl ContentHandle {
         }
         let (tx, rx) = channel();
         let window_context = config.window_context.clone();
+        let site = config.site.clone();
         if let Some(registry) = window_context.as_ref().and_then(|b| b.registry().map(|r| (r, b))) { registry.0.attach(registry.1.id, tab_id, epoch, tx.clone()); }
         let failed_sink = sink.clone();
         let busy = Arc::new(AtomicU64::new(0));
@@ -396,13 +403,14 @@ impl ContentHandle {
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: None }
+        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: None, site }
     }
 
     /// The tab's content runs in a renderer process.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spawn_remote(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
         let window_context = config.window_context.clone();
+        let site = config.site.clone();
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
         // The renderer is started from this thread (the UI thread in the
@@ -422,7 +430,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: pid }
+        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: pid, site }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
@@ -430,6 +438,22 @@ impl ContentHandle {
     /// The renderer process hosting this tab, when it has one.
     #[allow(dead_code)]
     pub fn renderer_pid(&self) -> Option<u32> { self.renderer_pid }
+
+    /// The site key this tab's renderer was started for (site process model).
+    pub fn site(&self) -> Option<&str> { self.site.as_deref() }
+
+    /// Does this tab's renderer process already host `key` (it is shared
+    /// between sites because of the process limit)?
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn process_hosts(&self, key: &str) -> bool { self.renderer_pid.is_some_and(|pid| super::ipc::host::process_hosts(pid, key)) }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn process_hosts(&self, _key: &str) -> bool { false }
+
+    /// The tab's renderer process holds several sites on purpose.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn process_shared(&self) -> bool { self.renderer_pid.is_some_and(super::ipc::host::process_shared) }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn process_shared(&self) -> bool { false }
 
     pub fn send(&self, msg: ToContent) {
         let _ = self.tx.send(Inbox::Ui(msg));
