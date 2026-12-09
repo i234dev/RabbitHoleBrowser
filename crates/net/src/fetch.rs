@@ -318,6 +318,28 @@ pub struct NavigationRedirectContext {
     same_site_chain: bool,
 }
 
+impl NavigationRedirectContext {
+    /// The worst `Sec-Fetch-Site` value seen along the chain (`none`,
+    /// `same-origin`, `same-site` or `cross-site`). For serialization.
+    pub fn site(&self) -> &'static str { self.site }
+
+    /// Whether every hop so far stayed same-site. For serialization.
+    pub fn same_site_chain(&self) -> bool { self.same_site_chain }
+
+    /// Rebuild a context received from another process. `site` is mapped
+    /// onto the known values; anything else becomes `cross-site`, the most
+    /// restrictive one.
+    pub fn from_parts(site: &str, same_site_chain: bool) -> NavigationRedirectContext {
+        let site = match site {
+            "none" => "none",
+            "same-origin" => "same-origin",
+            "same-site" => "same-site",
+            _ => "cross-site",
+        };
+        NavigationRedirectContext { site, same_site_chain }
+    }
+}
+
 /// A check of each redirect target before it is fetched (Fetch "main
 /// fetch" runs Content Security Policy's "should request be blocked" for
 /// every redirect): `true` blocks the request with a network error.

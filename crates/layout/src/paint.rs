@@ -233,6 +233,19 @@ pub struct RasterForeground {
 pub type VideoForeground = RasterForeground;
 
 impl RasterForeground {
+    /// Row width in pixels and the premultiplied ARGB pixels (a whole
+    /// number of rows). For serialization between processes.
+    pub fn parts(&self) -> (usize, &[u32]) {
+        (self.width, &self.pixels)
+    }
+
+    /// Rebuild from [`RasterForeground::parts`]. `None` unless `width` is
+    /// non-zero and `pixels` is a non-empty whole number of rows.
+    pub fn from_parts(width: usize, pixels: Vec<u32>) -> Option<Self> {
+        if width == 0 || pixels.is_empty() || pixels.len() % width != 0 { return None; }
+        Some(Self { width, pixels })
+    }
+
     fn raster(list: &DisplayList, target: usize, foreground: &[usize], clip: Rect, viewport: Rect, scale: f32, fonts: &FontContext) -> Option<Option<std::sync::Arc<Self>>> {
         use DisplayItem as D;
         let (w, h) = ((clip.w * scale).round() as u32, (clip.h * scale).round() as u32);
@@ -331,6 +344,25 @@ impl std::fmt::Debug for PageLayer {
 }
 
 impl PageLayer {
+    /// The occupied bands (bounds in canvas device px, pixels), for
+    /// serialization between processes.
+    pub fn band_list(&self) -> &[(Rect, RasterForeground)] {
+        &self.bands
+    }
+
+    /// Rebuild a layer from [`PageLayer::band_list`] data. `None` unless
+    /// every band's bounds are finite and match its pixels exactly
+    /// (width = row width, height = number of rows), as `from_rows`
+    /// builds them: `paint` relies on it.
+    pub fn from_bands(motion: LayerMotion, bands: Vec<(Rect, RasterForeground)>) -> Option<Self> {
+        for (r, f) in &bands {
+            let (width, pixels) = f.parts();
+            let rows = pixels.len() / width;
+            if !(r.x.is_finite() && r.y.is_finite()) || r.w != width as f32 || r.h != rows as f32 { return None; }
+        }
+        Some(Self { bands, motion })
+    }
+
     /// Rough pixel bytes of the layer's bands (device px × 4), for diagnostics.
     pub fn approx_bytes(&self) -> usize {
         self.bands.iter().map(|(r, _)| (r.w.max(0.0) * r.h.max(0.0)) as usize * 4).sum()
@@ -1918,5 +1950,25 @@ mod video_plane_tests {
         }
         list.items.push(DisplayItem::Filtered { bounds: rect, filters: Vec::new(), svg: None, items: Vec::new() });
         assert!(video_plane(&list, &image, viewport, 1.0, &fonts).is_none());
+    }
+}
+
+#[cfg(test)]
+mod band_parts_tests {
+    use super::*;
+
+    #[test]
+    fn bands_rebuild_only_from_consistent_parts() {
+        assert!(RasterForeground::from_parts(0, vec![1]).is_none());
+        assert!(RasterForeground::from_parts(3, Vec::new()).is_none());
+        assert!(RasterForeground::from_parts(3, vec![0; 7]).is_none());
+        let f = RasterForeground::from_parts(3, vec![0xff00_0001; 6]).unwrap();
+        assert_eq!(f.parts().0, 3);
+        let ok = PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 5.0, 3.0, 2.0), f)]).unwrap();
+        assert_eq!(ok.band_list().len(), 1);
+        let f = RasterForeground::from_parts(3, vec![0; 6]).unwrap();
+        assert!(PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 5.0, 3.0, 3.0), f)]).is_none());
+        let f = RasterForeground::from_parts(3, vec![0; 6]).unwrap();
+        assert!(PageLayer::from_bands(LayerMotion::Fixed, vec![(Rect::new(f32::NAN, 0.0, 3.0, 2.0), f)]).is_none());
     }
 }
