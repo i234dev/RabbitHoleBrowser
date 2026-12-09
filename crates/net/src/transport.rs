@@ -94,6 +94,29 @@ fn dns_cache() -> &'static Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instan
 
 const DNS_TTL: Duration = Duration::from_secs(60);
 
+/// Development-only DNS override read once from `RH_HOST_RESOLVER_RULES`,
+/// a comma-separated list of `MAP <pattern> <ip>` rules as in Chrome's
+/// `--host-resolver-rules`: the pattern is `*`, `*.suffix` or a host name.
+/// The first matching rule wins. Unset: no effect.
+fn host_resolver_rule(host: &str) -> Option<std::net::IpAddr> {
+    static RULES: OnceLock<Vec<(String, std::net::IpAddr)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let Ok(spec) = std::env::var("RH_HOST_RESOLVER_RULES") else { return Vec::new() };
+        spec.split(',')
+            .filter_map(|r| {
+                let mut it = r.split_whitespace();
+                if !it.next()?.eq_ignore_ascii_case("MAP") {
+                    return None;
+                }
+                let pat = it.next()?.to_ascii_lowercase();
+                let ip = it.next()?.parse().ok()?;
+                Some((pat, ip))
+            })
+            .collect()
+    });
+    rules.iter().find(|(pat, _)| pat == "*" || pat == host || pat.strip_prefix("*.").is_some_and(|suffix| host.len() > suffix.len() && host.ends_with(suffix) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')).map(|(_, ip)| *ip)
+}
+
 /// Resolve `host:port` (cached for a minute).
 pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let host_clean = host.trim_start_matches('[').trim_end_matches(']');
@@ -109,6 +132,9 @@ pub fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     }
     if is_test_host(&lower) {
         return Ok(vec![SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port)]);
+    }
+    if let Some(ip) = host_resolver_rule(&lower) {
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let key = (lower, port);
     if let Some((addrs, t)) = dns_cache().lock().unwrap().get(&key) {

@@ -520,13 +520,14 @@ impl Engine {
         // Stylesheets fetched in the background arrived.
         let arrived = std::mem::take(&mut page.resources.sheets_arrived);
         let mut sheets_changed = false;
-        if side_changed || touched || arrived {
+        let rescan = std::mem::take(&mut page.cosmetic_rescan) && self.loader.cosmetic_filtering_applies(page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base));
+        if side_changed || touched || arrived || rescan {
             // Only the sheets outside the tree changed (adopted sheets,
             // shadow roots attached): collect again without hashing every
             // `<style>` of the document first; the stored signature then
             // matches no real one, so the next tree change collects again.
             let sig = if touched || arrived { stylesheet_signature(&page.doc) } else { page.sheet_signature ^ 1 };
-            if sig != page.sheet_signature || arrived {
+            if sig != page.sheet_signature || arrived || rescan {
                 sheets_changed = true;
                 page.sheet_signature = sig;
                 // Linked sheets not fetched yet load in the background and
@@ -545,6 +546,14 @@ impl Engine {
                     page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, Some(origin), &csp, &mut refused);
                 }
                 page.apply_style_refusals(refused);
+                // The cosmetic sheet is recomputed only after `load`; every
+                // other collection reuses the cached one (no DOM walk).
+                if rescan {
+                    page.cosmetic_sheet = self.loader.cosmetic_sheet(&page.doc, Some(origin));
+                }
+                if let Some(sheet) = page.cosmetic_sheet.clone() {
+                    page.sheets.push(sheet);
+                }
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Only shadow-root sheets changed (components attached or
                 // adopted sheets): keep the engine, restyle those hosts.
