@@ -1122,6 +1122,10 @@ fn freed_object(id: ObjectId) -> ! {
     panic!("use of freed object #{} {}", id.0, info)
 }
 
+#[path = "census.rs"]
+mod census;
+pub use census::{HeapCensus, CB};
+
 pub const SLOT_BYTES: usize = std::mem::size_of::<Option<Object>>();
 
 // Colours of the collector (`Heap::marks`, meaningful during a cycle).

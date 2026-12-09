@@ -1155,6 +1155,12 @@ impl Realm {
         (self.heap.live_count, self.heap.len(), crate::alloc::thread_bytes_in_use())
     }
 
+    /// Walk the live heap once and measure where its memory goes (on
+    /// demand diagnostics; see [`crate::heap::HeapCensus`]).
+    pub fn heap_census(&self) -> crate::heap::HeapCensus {
+        self.heap.census()
+    }
+
     /// Run a full garbage collection now (finishing an incremental cycle
     /// in progress first); returns the objects freed.
     pub fn gc(&mut self) -> usize {

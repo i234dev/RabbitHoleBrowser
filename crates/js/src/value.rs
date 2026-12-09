@@ -27,6 +27,24 @@ pub(crate) struct StrBox {
     s: StrInner,
 }
 
+/// What [`JsStr::census_info`] reports.
+pub(crate) struct StrCensus<'a> {
+    pub bytes: usize,
+    pub kind: u8,
+    pub interned: bool,
+    pub len: usize,
+    pub parts: Option<(&'a JsStr, &'a JsStr)>,
+}
+
+/// Interner entries and approximate table bytes (strings themselves are
+/// counted where they are reachable from).
+pub(crate) fn intern_table_stats() -> (usize, usize) {
+    INTERNED.with(|m| {
+        let m = m.borrow();
+        (m.len(), m.capacity() * (std::mem::size_of::<(Box<str>, JsStr)>() + 1) + m.keys().map(|k| k.len()).sum::<usize>())
+    })
+}
+
 /// Longest string whose code units live in the string's own allocation
 /// (they fit in the space a rope needs anyway).
 const INLINE_UNITS: usize = 20;
@@ -385,6 +403,39 @@ impl JsStr {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Memory census support: what this string's allocation costs.
+    /// `bytes` is the shared `Rc<StrBox>` allocation (counts + header) plus
+    /// the separately allocated code units (flat, or a flattened rope's
+    /// cache); `kind`: 0 flat, 1 inline, 2 rope not flattened, 3 flattened
+    /// rope. `parts` are the pieces an unflattened rope still holds.
+    pub(crate) fn census_info(&self) -> StrCensus<'_> {
+        let base = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<StrBox>();
+        // SAFETY: the handle holds a strong reference.
+        let b = unsafe { &*self.ptr() };
+        let (kind, extra, parts) = match &b.s {
+            StrInner::Flat(u) => (0u8, u.len() * 2, None),
+            StrInner::Inline { .. } => (1, 0, None),
+            StrInner::Rope { parts, flat, .. } => {
+                // SAFETY: read-only peek; nothing mutates the parts during a census.
+                let p = unsafe { (*parts.get()).as_ref().map(|(a, b)| (a, b)) };
+                match flat.get() {
+                    Some(f) => (3, f.len() * 2, p),
+                    None => (2, 0, p),
+                }
+            }
+        };
+        StrCensus { bytes: base + extra, kind, interned: b.interned.get(), len: self.len(), parts }
+    }
+
+    /// Units of a string whose units are available without flattening.
+    pub(crate) fn census_units(&self) -> Option<&[u16]> {
+        match self.inner() {
+            StrInner::Flat(b) => Some(b),
+            StrInner::Inline { len, units } => Some(&units[..*len as usize]),
+            StrInner::Rope { flat, .. } => flat.get().map(|b| &**b),
+        }
+    }
+
     /// Lossy conversion (lone surrogates become U+FFFD).
     pub fn to_rust_string(&self) -> String {
         let units = self.as_units();

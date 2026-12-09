@@ -368,6 +368,91 @@ enum Repr {
     Dict(Box<Dict>),
 }
 
+/// Read-only view of a property map's storage for the memory census.
+pub(crate) enum MapView<'a> {
+    Shaped { shape: &'a Rc<Shape>, values: &'a [Property], capacity: usize },
+    Dict { entries: &'a [Option<(PropertyKey, Property)>], entries_capacity: usize, index_capacity: usize },
+}
+
+impl PropertyMap {
+    pub(crate) fn census_view(&self) -> MapView<'_> {
+        match &self.repr {
+            Repr::Shaped(s) => MapView::Shaped { shape: s, values: &self.values, capacity: self.values.capacity() },
+            Repr::Dict(d) => MapView::Dict { entries: &d.entries, entries_capacity: d.entries.capacity(), index_capacity: d.index.capacity() },
+        }
+    }
+}
+
+/// What the thread's shape tree holds (see [`shape_census`]).
+#[derive(Debug, Default, Clone)]
+pub struct ShapeCensus {
+    /// Live shapes reachable from the root through transitions.
+    pub shapes: usize,
+    /// `size_of::<Shape>()` for each (the `Rc` header included).
+    pub shape_bytes: usize,
+    /// Distinct shared key vectors and their capacity in bytes.
+    pub key_vecs: usize,
+    pub key_bytes: usize,
+    /// Distinct key indexes (hash maps) and their estimated bytes.
+    pub indexes: usize,
+    pub index_bytes: usize,
+    /// Transition tables (small vectors, hash maps, by-id maps) in bytes.
+    pub transition_bytes: usize,
+    /// Longest shape.
+    pub max_len: usize,
+}
+
+/// Walk this thread's shape tree from the root, once per shape. Key
+/// vectors and key indexes are shared along transition chains and counted
+/// once by pointer. `on_key` sees every key string of every distinct key
+/// vector (so the caller can count the strings).
+pub fn shape_census(on_key: &mut dyn FnMut(&JsStr)) -> ShapeCensus {
+    use std::collections::HashSet;
+    let mut c = ShapeCensus::default();
+    let mut seen_keys: HashSet<usize> = HashSet::new();
+    let mut seen_idx: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<Rc<Shape>> = vec![Shape::root()];
+    while let Some(sh) = stack.pop() {
+        c.shapes += 1;
+        c.shape_bytes += std::mem::size_of::<Shape>() + 2 * std::mem::size_of::<usize>();
+        c.max_len = c.max_len.max(sh.len as usize);
+        if seen_keys.insert(Rc::as_ptr(&sh.keys) as usize) {
+            let k = sh.keys.borrow();
+            c.key_vecs += 1;
+            c.key_bytes += k.capacity() * std::mem::size_of::<PropertyKey>() + std::mem::size_of::<RefCell<Vec<PropertyKey>>>() + 2 * std::mem::size_of::<usize>();
+            for key in k.iter() {
+                if let PropertyKey::String(s) = key {
+                    on_key(s);
+                }
+            }
+        }
+        if seen_idx.insert(Rc::as_ptr(&sh.index) as usize) {
+            let ix = sh.index.borrow();
+            c.indexes += 1;
+            c.index_bytes += std::mem::size_of::<RefCell<KeyIndex>>() + ix.map.capacity() * (std::mem::size_of::<(PropertyKey, u32)>() + 1);
+        }
+        let t = sh.transitions.borrow();
+        c.transition_bytes += t.small.capacity() * std::mem::size_of::<(PropertyKey, Weak<Shape>, u32)>();
+        if let Some(m) = &t.map {
+            c.transition_bytes += m.capacity() * (std::mem::size_of::<(PropertyKey, Weak<Shape>)>() + 1);
+        }
+        c.transition_bytes += t.by_id.capacity() * (std::mem::size_of::<(u32, Weak<Shape>)>() + 1);
+        for (_, w, _) in t.small.iter() {
+            if let Some(ch) = w.upgrade() {
+                stack.push(ch);
+            }
+        }
+        if let Some(m) = &t.map {
+            for w in m.values() {
+                if let Some(ch) = w.upgrade() {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+    c
+}
+
 /// Iterator over the properties of a [`PropertyMap`] in insertion order
 /// (allocates nothing).
 pub enum PropIter<'a> {
