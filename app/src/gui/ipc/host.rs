@@ -63,7 +63,7 @@ pub fn configure(profile_dir: Option<PathBuf>, lists_dir: Option<PathBuf>, priva
 }
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -274,7 +274,7 @@ static HOST: OnceLock<Arc<Host>> = OnceLock::new();
 static LIMIT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     static HOST_FOR_TESTS: std::cell::RefCell<Option<Arc<Host>>> = const { std::cell::RefCell::new(None) };
 }
 
