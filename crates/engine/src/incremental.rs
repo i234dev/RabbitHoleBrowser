@@ -549,6 +549,7 @@ impl Engine {
                 // The cosmetic sheet is recomputed only after `load`; every
                 // other collection reuses the cached one (no DOM walk).
                 if rescan {
+                    let origin = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
                     page.cosmetic_sheet = self.loader.cosmetic_sheet(&page.doc, Some(origin));
                 }
                 if let Some(sheet) = page.cosmetic_sheet.clone() {

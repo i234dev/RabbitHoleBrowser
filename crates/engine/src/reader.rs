@@ -1059,14 +1059,14 @@ mod tests {
     #[test]
     fn lead_image_figure_and_relative_urls() {
         let html = format!(
-            r#"<html><head><title>Photos</title><meta property="og:image" content="https://cdn.example.com/hero.jpg"></head><body>
+            r##"<html><head><title>Photos</title><meta property="og:image" content="https://cdn.example.com/hero.jpg"></head><body>
 <main><h1>Photos from the harbour</h1>
 <p>{PARA1}</p>
 <figure><img src="../pics/harbour.jpg" alt="The harbour at dawn" width="800"><figcaption>The harbour at dawn.</figcaption></figure>
 <p>{PARA2}</p>
 <p><img src="data:image/gif;base64,R0lGOD" data-src="/pics/lazy.jpg" alt="Lazy"><img src="/t.gif" width="1" height="1"></p>
 <p>{PARA3} <a href="javascript:void(0)">Do not link</a> <a href="#top">Top</a> <a href="page2.html" onclick="evil()" class="x">Next page</a></p>
-</main></body></html>"#
+</main></body></html>"##
         );
         let doc = parse(&html);
         let a = extract(&doc, &base()).unwrap();
