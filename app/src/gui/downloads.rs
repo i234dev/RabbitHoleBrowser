@@ -10,6 +10,9 @@ use std::time::Instant;
 pub enum DownloadState {
     InProgress,
     Paused,
+    /// Android: the finished temp file is being copied into the public
+    /// Downloads folder.
+    Saving,
     Done,
     Failed(String),
     Cancelled,
@@ -29,11 +32,18 @@ pub struct DownloadItem {
     /// (time, bytes) of the last speed sample, and the smoothed speed.
     pub sample: Option<(Instant, u64)>,
     pub speed: Option<u64>,
+    /// Android: content URI of the file published in the public Downloads
+    /// folder (opened with ACTION_VIEW).
+    pub uri: Option<String>,
+    /// Where the finished file ended up, in words ("Downloads folder",
+    /// or the fallback folder when storage access was refused). Empty =
+    /// show `path`.
+    pub location: String,
 }
 
 impl DownloadItem {
     pub fn new(id: u64, url: String, filename: String, path: PathBuf, total: Option<u64>, resumable: bool, control: DownloadControl) -> DownloadItem {
-        DownloadItem { id, url, filename, path, done: 0, total, state: DownloadState::InProgress, control, resumable, sample: None, speed: None }
+        DownloadItem { id, url, filename, path, done: 0, total, state: DownloadState::InProgress, control, resumable, sample: None, speed: None, uri: None, location: String::new() }
     }
 
     /// Record progress and update the speed estimate.
@@ -94,11 +104,11 @@ impl Downloads {
 
     /// Remove finished, failed and cancelled entries.
     pub fn clear_finished(&mut self) {
-        self.items.retain(|d| matches!(d.state, DownloadState::InProgress | DownloadState::Paused));
+        self.items.retain(|d| matches!(d.state, DownloadState::InProgress | DownloadState::Paused | DownloadState::Saving));
     }
 
     pub fn remove(&mut self, id: u64) {
-        self.items.retain(|d| d.id != id || matches!(d.state, DownloadState::InProgress | DownloadState::Paused));
+        self.items.retain(|d| d.id != id || matches!(d.state, DownloadState::InProgress | DownloadState::Paused | DownloadState::Saving));
     }
 
     pub fn rows(&self) -> Vec<DownloadRow> {
@@ -108,12 +118,13 @@ impl Downloads {
                 id: d.id,
                 url: d.url.clone(),
                 filename: d.filename.clone(),
-                path: d.path.display().to_string(),
+                path: if d.location.is_empty() { d.path.display().to_string() } else { d.location.clone() },
                 done: d.done,
                 total: d.total,
                 state: match &d.state {
                     DownloadState::InProgress => "Downloading".into(),
                     DownloadState::Paused => "Paused".into(),
+                    DownloadState::Saving => "Saving to Downloads".into(),
                     DownloadState::Done => "Completed".into(),
                     DownloadState::Failed(e) => format!("Failed: {e}"),
                     DownloadState::Cancelled => "Cancelled".into(),
@@ -150,6 +161,94 @@ impl Downloads {
             }
         }
         (total > 0).then(|| done as f32 / total as f32)
+    }
+}
+
+// -------------------------------------------------------------- persistence
+
+/// Entries kept in the persisted list.
+pub const MAX_PERSISTED: usize = 200;
+
+fn clean(s: &str) -> String {
+    s.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect()
+}
+
+impl Downloads {
+    /// One line per finished, failed or cancelled download (oldest first):
+    /// `id TAB state TAB done TAB total TAB filename TAB path TAB url TAB
+    /// uri TAB location TAB error`. Downloads still running when the
+    /// browser stops are saved as interrupted (the partial file cannot be
+    /// resumed across runs), so "retry" is offered for them.
+    pub fn serialize(&self) -> String {
+        let finished: Vec<&DownloadItem> = self.items.iter().collect();
+        let skip = finished.len().saturating_sub(MAX_PERSISTED);
+        let mut out = String::new();
+        for d in finished.into_iter().skip(skip) {
+            let (state, error) = match &d.state {
+                DownloadState::Done => ("done", String::new()),
+                DownloadState::Cancelled => ("cancelled", String::new()),
+                DownloadState::Failed(e) => ("failed", e.clone()),
+                DownloadState::InProgress | DownloadState::Paused | DownloadState::Saving => ("failed", "interrupted".to_string()),
+            };
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                d.id,
+                state,
+                d.done,
+                d.total.map(|t| t.to_string()).unwrap_or_default(),
+                clean(&d.filename),
+                clean(&d.path.display().to_string()),
+                clean(&d.url),
+                clean(d.uri.as_deref().unwrap_or("")),
+                clean(&d.location),
+                clean(&error)
+            ));
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> Downloads {
+        let mut items = Vec::new();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 7 {
+                continue;
+            }
+            let (Ok(id), Ok(done)) = (f[0].trim().parse::<u64>(), f[2].trim().parse::<u64>()) else { continue };
+            let state = match f[1] {
+                "done" => DownloadState::Done,
+                "cancelled" => DownloadState::Cancelled,
+                "failed" => DownloadState::Failed(f.get(9).map(|e| e.to_string()).filter(|e| !e.is_empty()).unwrap_or_else(|| "failed".into())),
+                _ => continue,
+            };
+            let mut d = DownloadItem::new(id, f[6].to_string(), f[4].to_string(), PathBuf::from(f[5]), f[3].trim().parse().ok(), false, DownloadControl::default());
+            d.done = done;
+            d.state = state;
+            d.uri = f.get(7).map(|u| u.to_string()).filter(|u| !u.is_empty());
+            d.location = f.get(8).map(|l| l.to_string()).unwrap_or_default();
+            items.push(d);
+        }
+        if items.len() > MAX_PERSISTED {
+            items.drain(..items.len() - MAX_PERSISTED);
+        }
+        Downloads { items }
+    }
+
+    pub fn load(path: &Path) -> Downloads {
+        std::fs::read_to_string(path).map(|t| Downloads::parse(&t)).unwrap_or_default()
+    }
+
+    /// Write the list (atomically enough for a small file: a temp file and a rename).
+    pub fn save(&self, path: &Path) {
+        let tmp = path.with_extension("txt.tmp");
+        if std::fs::write(&tmp, self.serialize()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// The id after the highest one in the list.
+    pub fn next_id(&self) -> u64 {
+        self.items.iter().map(|d| d.id).max().unwrap_or(0) + 1
     }
 }
 
@@ -252,5 +351,55 @@ mod tests {
         d.items[0].state = DownloadState::Done;
         d.clear_finished();
         assert!(d.items.is_empty());
+    }
+
+    #[test]
+    fn persistence_round_trip() {
+        let mut d = Downloads::default();
+        let mut a = DownloadItem::new(3, "http://example.com/a.zip".into(), "a.zip".into(), PathBuf::from("/tmp/a.zip"), Some(10), true, DownloadControl::default());
+        a.done = 10;
+        a.state = DownloadState::Done;
+        a.uri = Some("content://media/external/downloads/7".into());
+        a.location = "Downloads folder".into();
+        let mut b = DownloadItem::new(4, "http://example.com/b\tx.zip".into(), "b.zip".into(), PathBuf::from("/tmp/b.zip"), None, false, DownloadControl::default());
+        b.state = DownloadState::Failed("HTTP error 404".into());
+        let c = DownloadItem::new(5, "http://example.com/c".into(), "c".into(), PathBuf::from("/tmp/c"), None, false, DownloadControl::default());
+        d.items = vec![a, b, c];
+        let text = d.serialize();
+        let back = Downloads::parse(&text);
+        assert_eq!(back.items.len(), 3);
+        assert_eq!(back.items[0].state, DownloadState::Done);
+        assert_eq!(back.items[0].uri.as_deref(), Some("content://media/external/downloads/7"));
+        assert_eq!(back.items[0].location, "Downloads folder");
+        assert_eq!(back.items[0].total, Some(10));
+        assert_eq!(back.items[1].state, DownloadState::Failed("HTTP error 404".into()));
+        assert_eq!(back.items[1].url, "http://example.com/b x.zip");
+        assert_eq!(back.items[2].state, DownloadState::Failed("interrupted".into()));
+        assert_eq!(back.next_id(), 6);
+        assert_eq!(Downloads::parse("garbage\n1\tweird\t0\t\ta\tb\tc\n").items.len(), 0);
+    }
+
+    #[test]
+    fn persistence_cap_and_file() {
+        let dir = std::env::temp_dir().join(format!("rh-dl-persist-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("downloads.txt");
+        let mut d = Downloads::default();
+        for i in 1..=(MAX_PERSISTED as u64 + 20) {
+            let mut it = DownloadItem::new(i, format!("http://example.com/{i}"), format!("f{i}"), PathBuf::from(format!("/tmp/f{i}")), None, false, DownloadControl::default());
+            it.state = DownloadState::Done;
+            d.items.push(it);
+        }
+        d.save(&path);
+        let mut back = Downloads::load(&path);
+        assert_eq!(back.items.len(), MAX_PERSISTED);
+        assert_eq!(back.items[0].id, 21);
+        back.remove(21);
+        back.save(&path);
+        assert_eq!(Downloads::load(&path).items.len(), MAX_PERSISTED - 1);
+        back.clear_finished();
+        back.save(&path);
+        assert!(Downloads::load(&path).items.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

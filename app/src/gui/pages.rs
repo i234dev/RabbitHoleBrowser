@@ -21,6 +21,29 @@ pub fn is_dark() -> bool {
     DARK.load(Ordering::Relaxed)
 }
 
+
+/// Phone-width layout shared by both themes: no fixed widths, stacked
+/// rows and touch-sized (about 44 px) links and buttons.
+const STYLE_MOBILE: &str = "@media (max-width:700px){
+header{padding:14px 16px}
+main{padding:12px}
+h2{margin:18px 0 6px 0}
+li{padding:10px 12px;overflow-wrap:anywhere}
+li .u{display:block;margin:2px 0 0 0}
+input[type=text],input[type=search]{width:100%!important;box-sizing:border-box;font-size:16px;padding:10px;margin:4px 0}
+select{font-size:16px;padding:10px;max-width:100%}
+button,input[type=submit]{font-size:16px;padding:11px 18px;margin:4px 0}
+.actions{float:none;display:block;margin:0 0 6px 0}
+.actions a{display:inline-block;padding:12px 14px 12px 0;margin:0;font-size:15px}
+.toggle{display:inline-block;padding:12px 16px;margin:4px 8px 4px 0;font-size:14px;border-radius:20px}
+li a{padding:6px 0}
+td{display:block;width:auto;padding:8px 4px}
+td.k{width:auto}
+.card{padding:6px 10px}
+.err{margin:24px auto}
+.err .btn,.err .btn2{padding:14px 18px}
+}";
+
 const STYLE_LIGHT: &str = "<style>
 body{font-family:sans-serif;margin:0;background:#f8f9fa;color:#202124}
 header{background:#1f1b2e;color:#f4efe6;padding:18px 32px;border-bottom:4px solid #e0a84a}
@@ -55,7 +78,7 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #c4c7cc;border-radiu
 .err .btn2{display:inline-block;color:#1a73e8;padding:8px 6px}
 .err details,.err .details{margin-top:24px;color:#5f6368;font-size:13px}
 .err code{background:#eceff1;padding:1px 4px;border-radius:3px}
-</style>";
+";
 
 const STYLE_DARK: &str = "<style>
 body{font-family:sans-serif;margin:0;background:#1e1f22;color:#e8eaed}
@@ -91,15 +114,11 @@ button,input[type=submit]{padding:5px 12px;border:1px solid #5f6368;border-radiu
 .err .btn2{display:inline-block;color:#8ab4f8;padding:8px 6px}
 .err details,.err .details{margin-top:24px;color:#9aa0a6;font-size:13px}
 .err code{background:#303134;padding:1px 4px;border-radius:3px}
-</style>";
+";
 
 /// The stylesheet for the current theme.
-pub fn style() -> &'static str {
-    if is_dark() {
-        STYLE_DARK
-    } else {
-        STYLE_LIGHT
-    }
+pub fn style() -> String {
+    format!("{}{}</style>", if is_dark() { STYLE_DARK } else { STYLE_LIGHT }, STYLE_MOBILE)
 }
 
 pub fn escape(s: &str) -> String {
@@ -107,7 +126,7 @@ pub fn escape(s: &str) -> String {
 }
 
 fn shell(title: &str, body: &str) -> String {
-    format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>{}</head><body><header><h1>{}</h1></header><main>{body}</main></body></html>", escape(title), style(), escape(title))
+    format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title>{}</head><body><header><h1>{}</h1></header><main>{body}</main></body></html>", escape(title), style(), escape(title))
 }
 
 /// Parse `a=1&b=2` (form encoding: `+` is a space).
@@ -186,13 +205,14 @@ pub fn bookmarks_page(bookmarks: &Bookmarks, edit: Option<&str>, bar_shown: bool
         body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
     }
     body.push_str(&format!(
-        "<p class=\"muted\">{} bookmarks. Ctrl+D bookmarks the current page. <a class=\"toggle\" href=\"rabbithole://settings/set?key=show_bookmarks_bar&amp;value={}&amp;back=bookmarks\">{} bookmarks bar</a> <a class=\"toggle\" href=\"rabbithole://bookmark/export\">Export to HTML</a></p>",
+        "<p class=\"muted\">{} bookmarks. {} <a class=\"toggle\" href=\"rabbithole://settings/set?key=show_bookmarks_bar&amp;value={}&amp;back=bookmarks\">{} bookmarks bar</a> <a class=\"toggle\" href=\"rabbithole://bookmark/export\">Export to HTML</a></p>",
         bookmarks.items.len(),
+        if cfg!(target_os = "android") { "Tap the star in the address bar to bookmark a page." } else { "Ctrl+D bookmarks the current page." },
         if bar_shown { 0 } else { 1 },
         if bar_shown { "Hide" } else { "Show" }
     ));
     if bookmarks.items.is_empty() {
-        body.push_str("<div class=\"empty\">No bookmarks yet. Press Ctrl+D on a page to bookmark it.</div>");
+        body.push_str("<div class=\"empty\">No bookmarks yet. Bookmark a page with the star in the address bar (Ctrl+D on desktop).</div>");
     }
     let mut folders: Vec<&str> = vec![""];
     folders.extend(bookmarks.folders());
@@ -257,10 +277,10 @@ pub struct DownloadRow {
 
 pub fn downloads_page(rows: &[DownloadRow], dir: &str, ask: bool) -> String {
     let mut body = format!(
-        "<p class=\"muted\">Saving to <code>{}</code> <a class=\"toggle\" href=\"rabbithole://download/open-folder\">Open folder</a> <a class=\"toggle\" href=\"rabbithole://settings/set?key=ask_download&amp;value={}&amp;back=downloads\">{}</a>{}</p>",
+        "<p class=\"muted\">Saving to <code>{}</code> <a class=\"toggle\" href=\"rabbithole://download/open-folder\">Open folder</a> {}{}</p>",
         escape(dir),
-        if ask { 0 } else { 1 },
-        if ask { "Ask where to save: on" } else { "Ask where to save: off" },
+        // Android always saves to the public Downloads folder: no prompt.
+        if cfg!(target_os = "android") { String::new() } else { format!("<a class=\"toggle\" href=\"rabbithole://settings/set?key=ask_download&amp;value={}&amp;back=downloads\">{}</a>", if ask { 0 } else { 1 }, if ask { "Ask where to save: on" } else { "Ask where to save: off" }) },
         if rows.iter().any(|r| !r.active && !r.paused) { " <a class=\"toggle\" href=\"rabbithole://download/clear\">Clear finished</a>" } else { "" }
     );
     if rows.is_empty() {

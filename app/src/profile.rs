@@ -38,6 +38,10 @@ impl Profile {
     pub fn bookmarks_path(&self) -> PathBuf {
         self.dir.join("bookmarks.txt")
     }
+    /// The persisted list of finished and failed downloads.
+    pub fn downloads_path(&self) -> PathBuf {
+        self.dir.join("downloads.txt")
+    }
     pub fn session_path(&self) -> PathBuf {
         self.dir.join("session.txt")
     }

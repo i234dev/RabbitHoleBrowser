@@ -1,7 +1,32 @@
 package dev.i234.rabbithole;
 
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.NativeActivity;
+import android.content.ActivityNotFoundException;
+import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.webkit.MimeTypeMap;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The browser's activity: a NativeActivity that also forwards links sent
@@ -42,5 +67,280 @@ public class MainActivity extends NativeActivity {
         } catch (UnsatisfiedLinkError e) {
             // Native side not registered yet.
         }
+    }
+
+    // ---------------------------------------------------------------- downloads
+    //
+    // Called from the native side on instance methods of the activity (a
+    // native thread cannot FindClass app classes). The browser downloads into
+    // its private storage; publishDownload() then copies the finished file
+    // into the public Downloads folder.
+
+    private static final String CHANNEL = "downloads";
+    private static final int REQ_STORAGE = 4101;
+    private static final int REQ_NOTIFY = 4102;
+    private long lastProgressMs = 0;
+    /** Counted down when the user answers the storage permission prompt (Android 8-9). */
+    private volatile CountDownLatch storageAnswer = null;
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_STORAGE) {
+            CountDownLatch latch = storageAnswer;
+            if (latch != null) {
+                latch.countDown();
+            }
+        }
+    }
+
+    private void ensureChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Downloads", NotificationManager.IMPORTANCE_LOW));
+            }
+        }
+    }
+
+    private boolean hasStoragePermission() {
+        return Build.VERSION.SDK_INT >= 29 || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Ask for what a download needs, once, when the first one starts. */
+    public void prepareDownloads() {
+        if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
+            // publishDownload() waits for the answer instead of falling back at once.
+            storageAnswer = new CountDownLatch(1);
+        }
+        runOnUiThread(() -> {
+            try {
+                ensureChannel();
+                if (Build.VERSION.SDK_INT <= 28 && !hasStoragePermission()) {
+                    requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
+                } else if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFY);
+                }
+            } catch (RuntimeException e) {
+                // No permission prompt: downloads still work.
+            }
+        });
+    }
+
+    private Notification.Builder builder() {
+        ensureChannel();
+        return Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+    }
+
+    private void post(int id, Notification n) {
+        try {
+            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(id, n);
+        } catch (RuntimeException e) {
+            // Notifications refused: the download itself is unaffected.
+        }
+    }
+
+    /** Progress notification, at most about twice a second (total <= 0: unknown). */
+    public void downloadProgress(int id, String name, long done, long total) {
+        long now = System.currentTimeMillis();
+        if (now - lastProgressMs < 500) {
+            return;
+        }
+        lastProgressMs = now;
+        Notification.Builder b = builder().setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle(name).setOngoing(true).setOnlyAlertOnce(true);
+        if (total > 0) {
+            b.setProgress(1000, (int) Math.min(1000L, done * 1000L / total), false);
+            b.setContentText((int) Math.min(100L, done * 100L / total) + "%");
+        } else {
+            b.setProgress(0, 0, true);
+        }
+        post(id, b.build());
+    }
+
+    public void downloadCancel(int id) {
+        try {
+            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancel(id);
+        } catch (RuntimeException e) {
+            // Ignore.
+        }
+    }
+
+    private static String mimeFor(String name) {
+        int dot = name.lastIndexOf('.');
+        String ext = dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        String mime = ext.isEmpty() ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        return mime != null ? mime : "application/octet-stream";
+    }
+
+    private static void copy(InputStream in, OutputStream out) throws java.io.IOException {
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+        }
+        out.flush();
+    }
+
+    /**
+     * Copy the finished private file to the public Downloads folder and
+     * replace the progress notification with "Download complete". Returns
+     * "uri\nlocation" ("location" is "Downloads folder", or the fallback
+     * folder when storage access was refused; uri is empty when the file
+     * cannot be opened from outside) or "!message" on failure. Blocking:
+     * call from a worker thread.
+     */
+    public String publishDownload(int id, String path, String name) {
+        File src = new File(path);
+        String mime = mimeFor(name);
+        String uri = "";
+        String location = "Downloads folder";
+        String finalName = name;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                Uri target = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (target == null) {
+                    return "!MediaStore refused the file";
+                }
+                try (InputStream in = new FileInputStream(src); OutputStream out = getContentResolver().openOutputStream(target)) {
+                    copy(in, out);
+                } catch (java.io.IOException | RuntimeException e) {
+                    getContentResolver().delete(target, null, null);
+                    throw e;
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(target, done, null, null);
+                try (Cursor c = getContentResolver().query(target, new String[] {MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+                    if (c != null && c.moveToFirst() && c.getString(0) != null) {
+                        finalName = c.getString(0);
+                    }
+                }
+                uri = target.toString();
+            } else if (awaitStoragePermission()) {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                dir.mkdirs();
+                File dst = uniqueFile(dir, name);
+                try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+                    copy(in, out);
+                }
+                finalName = dst.getName();
+                final String[] scanned = {""};
+                final CountDownLatch latch = new CountDownLatch(1);
+                MediaScannerConnection.scanFile(this, new String[] {dst.getAbsolutePath()}, new String[] {mime}, (p, u) -> {
+                    if (u != null) {
+                        scanned[0] = u.toString();
+                    }
+                    latch.countDown();
+                });
+                latch.await(4, TimeUnit.SECONDS);
+                uri = scanned[0];
+            } else {
+                // Storage access refused (Android 8/9): keep the file in the
+                // app's own external folder, which needs no permission.
+                File base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (base == null) {
+                    base = getFilesDir();
+                }
+                base.mkdirs();
+                File dst = uniqueFile(base, name);
+                try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+                    copy(in, out);
+                }
+                finalName = dst.getName();
+                location = dst.getParent() + " (storage permission refused)";
+            }
+        } catch (Exception e) {
+            return "!" + e;
+        }
+        src.delete();
+        Notification.Builder b = builder().setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle(finalName).setContentText("Download complete").setAutoCancel(true);
+        if (!uri.isEmpty()) {
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            b.setContentIntent(PendingIntent.getActivity(this, id, view, flags));
+        }
+        b.setOngoing(false).setProgress(0, 0, false);
+        post(id, b.build());
+        return uri + "\n" + location;
+    }
+
+    /** Android 8-9: true when public storage may be written, waiting for a pending prompt. */
+    private boolean awaitStoragePermission() throws InterruptedException {
+        CountDownLatch latch = storageAnswer;
+        if (!hasStoragePermission() && latch != null) {
+            latch.await(120, TimeUnit.SECONDS);
+        }
+        return hasStoragePermission();
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) {
+            return f;
+        }
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i < 10000; i++) {
+            f = new File(dir, stem + " (" + i + ")" + ext);
+            if (!f.exists()) {
+                return f;
+            }
+        }
+        return new File(dir, stem + "-" + System.currentTimeMillis() + ext);
+    }
+
+    /** about:downloads "open": ACTION_VIEW of the published content URI. */
+    public boolean openUri(String uri, String name) {
+        try {
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mimeFor(name)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(view);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return false;
+        }
+    }
+
+    /** about:downloads "show in folder": the system Downloads screen. */
+    public boolean showDownloads() {
+        try {
+            startActivity(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (ActivityNotFoundException e) {
+            return false;
+        }
+    }
+
+    // -------------------------------------------------------------------- share
+
+    /** The system share sheet for a page or link. */
+    public void shareText(String subject, String text) {
+        runOnUiThread(() -> {
+            Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
+            if (subject != null && !subject.isEmpty()) {
+                send.putExtra(Intent.EXTRA_SUBJECT, subject);
+            }
+            startActivity(Intent.createChooser(send, "Share"));
+        });
+    }
+
+    /** Let the user open the page in another browser or app. */
+    public void openWith(String url) {
+        runOnUiThread(() -> {
+            try {
+                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                Intent chooser = Intent.createChooser(view, "Open with");
+                // Not offered back to ourselves (API 24+; minSdk is 26).
+                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new android.content.ComponentName[] {new android.content.ComponentName(this, MainActivity.class)});
+                startActivity(chooser);
+            } catch (ActivityNotFoundException e) {
+                // No app handles it.
+            }
+        });
     }
 }

@@ -319,6 +319,12 @@ impl App {
         draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
         self.draw_security_icon();
         self.draw_consent_icon();
+        if chrome.mobile {
+            // The bookmark star inside the right end of the URL field.
+            let star = chrome.star_rect();
+            let color = if bookmarked { Some(chrome::STAR) } else { Some(p.text_muted) };
+            draw_button(&mut self.canvas, &fonts, self.ui_font, s, star, ToolButton::Star.glyph(false, bookmarked), true, false, color);
+        }
         if loading {
             let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
             draw_progress(&mut self.canvas, chrome.progress_bar(), t_anim);
@@ -496,14 +502,14 @@ impl App {
         draw_button(&mut self.canvas, &fonts, self.ui_font, s, chrome.find_button(0), "▲", n > 0, false, None);
         draw_button(&mut self.canvas, &fonts, self.ui_font, s, chrome.find_button(1), "▼", n > 0, false, None);
         let (count, color) = if text.is_empty() {
-            ("Enter: next   Shift+Enter: previous   Esc: close".to_string(), p.text_muted)
+            (if chrome.mobile { String::new() } else { "Enter: next   Shift+Enter: previous   Esc: close".to_string() }, p.text_muted)
         } else if n == 0 {
             ("No matches".to_string(), p.insecure)
         } else {
             (format!("{} of {}", cur + 1, n), p.text_muted)
         };
         let size = UI_FONT * s;
-        let bx = chrome.find_button(1).right() + 12.0 * s;
+        let bx = chrome.find_count_x();
         let baseline = baseline_in(&fonts, self.ui_font, size, chrome.find_field());
         self.canvas.draw_text(&fonts, self.ui_font, size, &count, bx, baseline, color);
         draw_button(&mut self.canvas, &fonts, self.ui_font, s, chrome.find_close(), "×", true, false, None);
