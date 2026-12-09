@@ -315,6 +315,9 @@ impl App {
         let mono_font = engine.fonts.select(Family::Mono, 400, false);
         let history = if options.private { History::default() } else { History::load(&profile.history_path()) };
         let bookmarks = Bookmarks::load(&profile.bookmarks_path());
+        // Finished and failed downloads survive restarts.
+        let downloads = if options.private { Downloads::default() } else { Downloads::load(&profile.downloads_path()) };
+        let next_download_id = downloads.next_id();
         let zoom_levels = if options.private { ZoomLevels::default() } else { ZoomLevels::load(&profile.zoom_path()) };
         let mut autocookies = AutoCookies::load(&profile.autocookies_path(), &profile.autocookies_sites_path());
         if options.private {
@@ -336,8 +339,8 @@ impl App {
             history,
             bookmarks,
             zoom_levels,
-            downloads: Downloads::default(),
-            next_download_id: Arc::new(AtomicU64::new(1)),
+            downloads,
+            next_download_id: Arc::new(AtomicU64::new(next_download_id)),
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
@@ -565,7 +568,16 @@ impl App {
     }
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
-        self.status = Some((msg.into(), Instant::now()));
+        let msg = msg.into();
+        // The mobile layout has no status bar: show the message as a toast.
+        if self.chrome().mobile && !msg.is_empty() {
+            // One status toast at a time: the new message replaces the old.
+            if let Some(old) = self.status.as_ref().map(|(m, _)| m.clone()) {
+                self.toasts.retain(|(t, _)| *t != old && *t != msg);
+            }
+            self.push_toast(msg.clone());
+        }
+        self.status = Some((msg, Instant::now()));
         self.request_redraw();
     }
 
@@ -583,7 +595,7 @@ impl App {
     }
 
     pub(crate) fn download_prefs(&self) -> DownloadPrefs {
-        DownloadPrefs { dir: self.download_dir(), ask: self.settings.ask_download, next_id: self.next_download_id.clone() }
+        DownloadPrefs { dir: self.download_dir(), ask: self.settings.ask_download && !cfg!(target_os = "android"), next_id: self.next_download_id.clone() }
     }
 
     fn content_settings(&self) -> ContentSettings {
@@ -1213,7 +1225,7 @@ impl App {
         match url.path.as_str() {
             "history" => pages::history_page(&self.history, &pages::query_value(q, "q").unwrap_or_default()),
             "bookmarks" => pages::bookmarks_page(&self.bookmarks, pages::query_value(q, "edit").as_deref(), self.settings.show_bookmarks_bar, notice),
-            "downloads" => pages::downloads_page(&self.downloads.rows(), &self.download_dir().display().to_string(), self.settings.ask_download),
+            "downloads" => pages::downloads_page(&self.downloads.rows(), &(if cfg!(target_os = "android") { "the public Downloads folder".to_string() } else { self.download_dir().display().to_string() }), self.settings.ask_download),
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
             "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private),
             "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
@@ -1427,6 +1439,14 @@ impl App {
         }
     }
 
+    /// Persist the download list (main window only: other windows would
+    /// overwrite its entries with their own view).
+    pub(crate) fn save_downloads(&self) {
+        if self.is_main_window() {
+            self.downloads.save(&self.profile.downloads_path());
+        }
+    }
+
     fn download_action(&mut self, verb: &str, id: Option<u64>) {
         match (verb, id) {
             ("cancel", Some(id)) => self.downloads.cancel(id),
@@ -1435,10 +1455,21 @@ impl App {
             ("retry", Some(id)) => {
                 if let Some(u) = self.downloads.get(id).and_then(|d| Url::parse(&d.url)) {
                     self.downloads.remove(id);
+                    self.save_downloads();
                     self.start_download(u);
                 }
             }
             ("open", Some(id)) => {
+                #[cfg(target_os = "android")]
+                {
+                    let Some((uri, name)) = self.downloads.get(id).map(|d| (d.uri.clone(), d.filename.clone())) else { return };
+                    match uri {
+                        Some(uri) if android::open_uri(&uri, &name) => {}
+                        Some(_) => self.set_status("No app can open this file"),
+                        None => self.set_status("This file cannot be opened from here"),
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
                 if let Some(p) = self.downloads.get(id).map(|d| d.path.clone()) {
                     if let Err(e) = downloads::open_with_system(&p) {
                         self.set_status(e);
@@ -1446,15 +1477,31 @@ impl App {
                 }
             }
             ("show", Some(id)) => {
+                #[cfg(target_os = "android")]
+                if !android::show_downloads() {
+                    self.set_status("No app shows the Downloads folder");
+                }
+                #[cfg(not(target_os = "android"))]
                 if let Some(p) = self.downloads.get(id).map(|d| d.path.clone()) {
                     if let Err(e) = downloads::show_in_folder(&p) {
                         self.set_status(e);
                     }
                 }
             }
-            ("remove", Some(id)) => self.downloads.remove(id),
-            ("clear", _) => self.downloads.clear_finished(),
+            ("remove", Some(id)) => {
+                self.downloads.remove(id);
+                self.save_downloads();
+            }
+            ("clear", _) => {
+                self.downloads.clear_finished();
+                self.save_downloads();
+            }
             ("open-folder", _) => {
+                #[cfg(target_os = "android")]
+                if !android::show_downloads() {
+                    self.set_status("No app shows the Downloads folder");
+                }
+                #[cfg(not(target_os = "android"))]
                 if let Err(e) = downloads::open_with_system(&self.download_dir()) {
                     self.set_status(e);
                 }
@@ -2068,6 +2115,13 @@ impl App {
                 } else {
                     self.downloads.items.push(DownloadItem::new(id, url, filename.clone(), path, total, resumable, control));
                 }
+                #[cfg(target_os = "android")]
+                {
+                    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        android::prepare_downloads();
+                    }
+                }
                 self.set_status(format!("Downloading {filename}…"));
             }
             DownloadEvent::Progress { id, done, total } => {
@@ -2076,6 +2130,8 @@ impl App {
                     if total.is_some() {
                         d.total = total;
                     }
+                    #[cfg(target_os = "android")]
+                    android::download_progress(id, &d.filename, d.done, d.total);
                 }
                 self.refresh_downloads_page(false);
                 self.request_redraw();
@@ -2091,11 +2147,19 @@ impl App {
             }
             DownloadEvent::Done { id, error } => {
                 let mut msg = String::new();
+                #[allow(unused_mut, unused_variables, unused_assignments)]
+                let mut publish: Option<(PathBuf, String)> = None;
                 if let Some(d) = self.downloads.get_mut(id) {
                     d.state = match error {
                         None => {
                             msg = format!("Download complete: {}", d.path.display());
-                            DownloadState::Done
+                            if cfg!(target_os = "android") {
+                                publish = Some((d.path.clone(), d.filename.clone()));
+                                msg = format!("Saving {} to Downloads…", d.filename);
+                                DownloadState::Saving
+                            } else {
+                                DownloadState::Done
+                            }
                         }
                         Some(e) if e.contains("cancelled") => {
                             msg = format!("Download cancelled: {}", d.filename);
@@ -2108,7 +2172,40 @@ impl App {
                     };
                     d.speed = None;
                 }
+                #[cfg(target_os = "android")]
+                match publish {
+                    Some((path, name)) => {
+                        // The copy can take a while: off the UI thread.
+                        let sink = self.sink.clone();
+                        std::thread::spawn(move || {
+                            let result = android::publish_download(id, &path, &name).map(|p| (p.uri, p.location));
+                            sink(0, 0, FromContent::Download(DownloadEvent::Published { id, result }));
+                        });
+                    }
+                    None => android::download_cancel(id),
+                }
                 self.save_cookies();
+                self.save_downloads();
+                self.set_status(msg);
+                self.refresh_downloads_page(true);
+            }
+            DownloadEvent::Published { id, result } => {
+                let mut msg = String::new();
+                if let Some(d) = self.downloads.get_mut(id) {
+                    match result {
+                        Ok((uri, location)) => {
+                            msg = format!("Saved {} to {location}", d.filename);
+                            d.uri = Some(uri).filter(|u| !u.is_empty());
+                            d.location = location;
+                            d.state = DownloadState::Done;
+                        }
+                        Err(e) => {
+                            msg = format!("Could not save {} to Downloads: {e}", d.filename);
+                            d.state = DownloadState::Failed(format!("could not save to Downloads: {e}"));
+                        }
+                    }
+                }
+                self.save_downloads();
                 self.set_status(msg);
                 self.refresh_downloads_page(true);
             }
@@ -2504,6 +2601,7 @@ impl App {
 
     pub(crate) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
         self.save_session();
+        self.save_downloads();
         if !self.options.private {
             self.history.flush(&self.profile.history_path());
             if let Ok(mut ls) = self.engine.local_storage.lock() {

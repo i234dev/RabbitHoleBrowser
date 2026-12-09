@@ -470,3 +470,108 @@ pub fn take_launch_url(app: &AndroidApp) -> Option<String> {
         }
     }
 }
+
+// ------------------------------------------- downloads, share (Java helpers)
+//
+// Instance methods of `MainActivity` (see MainActivity.java): from a native
+// thread only the activity object's own class is reachable.
+
+/// What `publish_download` reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Published {
+    /// Content URI of the file (empty when it cannot be opened from outside).
+    pub uri: String,
+    /// Where the file is, in words.
+    pub location: String,
+}
+
+/// Run `f` with the JNI environment and the activity (None when JNI fails).
+fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> Result<T, jni::errors::Error>) -> Option<T> {
+    let app = app()?;
+    // SAFETY: as in `register_natives`.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr() as jobject;
+    let r = vm.attach_current_thread(|env| -> Result<T, jni::errors::Error> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+        f(env, &activity)
+    });
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            log::warn!("activity call failed: {e}");
+            None
+        }
+    }
+}
+
+/// Ask for the permissions downloads need (storage on Android 8-9,
+/// notifications on 13+); returns at once, the user answers later.
+pub fn prepare_downloads() {
+    with_activity(|env, a| env.call_method(a, jni_str!("prepareDownloads"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
+pub fn download_progress(id: u64, name: &str, done: u64, total: Option<u64>) {
+    with_activity(|env, a| {
+        let name: JObject = env.new_string(name)?.into();
+        env.call_method(
+            a,
+            jni_str!("downloadProgress"),
+            jni_sig!("(ILjava/lang/String;JJ)V"),
+            &[JValue::Int(id as i32), JValue::from(&name), JValue::Long(done as i64), JValue::Long(total.map(|t| t as i64).unwrap_or(-1))],
+        )
+        .map(|_| ())
+    });
+}
+
+pub fn download_cancel(id: u64) {
+    with_activity(|env, a| env.call_method(a, jni_str!("downloadCancel"), jni_sig!("(I)V"), &[JValue::Int(id as i32)]).map(|_| ()));
+}
+
+/// Copy the finished file at `path` into the public Downloads folder
+/// (blocking: call from a worker thread).
+pub fn publish_download(id: u64, path: &std::path::Path, name: &str) -> Result<Published, String> {
+    let r = with_activity(|env, a| {
+        let p: JObject = env.new_string(path.to_string_lossy().as_ref())?.into();
+        let n: JObject = env.new_string(name)?.into();
+        let out = env
+            .call_method(a, jni_str!("publishDownload"), jni_sig!("(ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Int(id as i32), JValue::from(&p), JValue::from(&n)])?
+            .l()?;
+        Ok(super::crash_native::jstr(env, out))
+    });
+    let out = r.ok_or_else(|| "the Android activity is not reachable".to_string())?;
+    if let Some(msg) = out.strip_prefix('!') {
+        return Err(msg.to_string());
+    }
+    let (uri, location) = out.split_once('\n').unwrap_or((out.as_str(), "Downloads folder"));
+    Ok(Published { uri: uri.to_string(), location: location.to_string() })
+}
+
+pub fn open_uri(uri: &str, name: &str) -> bool {
+    with_activity(|env, a| {
+        let u: JObject = env.new_string(uri)?.into();
+        let n: JObject = env.new_string(name)?.into();
+        env.call_method(a, jni_str!("openUri"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"), &[JValue::from(&u), JValue::from(&n)])?.z()
+    })
+    .unwrap_or(false)
+}
+
+pub fn show_downloads() -> bool {
+    with_activity(|env, a| env.call_method(a, jni_str!("showDownloads"), jni_sig!("()Z"), &[])?.z()).unwrap_or(false)
+}
+
+/// The system share sheet (text/plain with a subject).
+pub fn share_text(subject: &str, text: &str) {
+    with_activity(|env, a| {
+        let s: JObject = env.new_string(subject)?.into();
+        let t: JObject = env.new_string(text)?.into();
+        env.call_method(a, jni_str!("shareText"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"), &[JValue::from(&s), JValue::from(&t)]).map(|_| ())
+    });
+}
+
+/// "Open with…": a chooser for another browser or app.
+pub fn open_with(url: &str) {
+    with_activity(|env, a| {
+        let u: JObject = env.new_string(url)?.into();
+        env.call_method(a, jni_str!("openWith"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::from(&u)]).map(|_| ())
+    });
+}

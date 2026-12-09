@@ -357,6 +357,11 @@ impl App {
                 self.new_tab(Some("about:autocookies"), false);
                 return;
             }
+            if chrome.mobile && button == MouseButton::Left && chrome.star_rect().contains(x, y) {
+                self.blur_url_field();
+                self.toggle_bookmark();
+                return;
+            }
             if chrome.url_field().contains(x, y) {
                 if button == MouseButton::Right {
                     self.open_url_menu(x, y);
@@ -740,6 +745,10 @@ impl App {
         if chrome.mobile {
             let label = if self.is_bookmarked() { "Remove bookmark" } else { "Bookmark this page" };
             items.insert(5, MenuItem::new(label, Action::ToggleBookmark));
+            if cfg!(target_os = "android") {
+                items.insert(6, MenuItem::new("Share…", Action::SharePage));
+                items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
+            }
         }
         let m = if chrome.mobile {
             let mut m = self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.y);
@@ -750,6 +759,37 @@ impl App {
         };
         self.menu = Some(m);
         self.request_redraw();
+    }
+
+    /// Android: the system share sheet for the current page (URL as the
+    /// text, the title as the subject).
+    fn share_page(&mut self) {
+        let Some((url, title)) = self.tab().and_then(|t| t.current_url.as_ref().map(|u| (u.to_string(), t.title.clone()))) else { return };
+        self.share_text(&title, &url);
+    }
+
+    fn share_text(&mut self, subject: &str, text: &str) {
+        #[cfg(target_os = "android")]
+        super::android::share_text(subject, text);
+        #[cfg(not(target_os = "android"))]
+        {
+            // No share sheet on desktop: copy the address.
+            let _ = subject;
+            self.clipboard_set(text);
+        }
+    }
+
+    /// Android: let the user open the current page in another browser or app.
+    fn open_page_with(&mut self) {
+        let Some(url) = self.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()) else { return };
+        if url.starts_with("about:") || url.starts_with("rabbithole:") {
+            self.set_status("Internal pages cannot be opened elsewhere");
+            return;
+        }
+        #[cfg(target_os = "android")]
+        super::android::open_with(&url);
+        #[cfg(not(target_os = "android"))]
+        self.clipboard_set(&url);
     }
 
     /// Mobile tab switcher: every tab, then New tab / Close tab.
@@ -817,6 +857,9 @@ impl App {
             items.push(MenuItem::new("Open link in private window", Action::OpenInPrivateWindow(l.clone())));
             items.push(MenuItem::new("Save link as…", Action::SaveUrl(l.clone())));
             items.push(MenuItem::new("Copy link address", Action::CopyLink(l.clone())));
+            if cfg!(target_os = "android") {
+                items.push(MenuItem::new("Share link…", Action::ShareLink(l.clone())));
+            }
         }
         if let Some(img) = &image {
             items.push(MenuItem::new("Open image in new tab", Action::OpenInNewTab(img.clone())).sep());
@@ -928,6 +971,9 @@ impl App {
                     self.clipboard_set(&u);
                 }
             }
+            Action::SharePage => self.share_page(),
+            Action::ShareLink(u) => self.share_text("", &u.to_string()),
+            Action::OpenWith => self.open_page_with(),
             Action::SelectOption(node, index) => self.send_active(ToContent::SelectOption { node, index }),
             Action::ToggleBookmark => self.toggle_bookmark(),
             Action::ToggleBookmarksBar => self.toggle_bookmarks_bar(),

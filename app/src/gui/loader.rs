@@ -47,6 +47,10 @@ pub enum DownloadEvent {
     /// Stopped by a pause request; `done` bytes are on disk.
     Paused { id: u64, done: u64 },
     Done { id: u64, error: Option<String> },
+    /// Android: the finished file was copied to the public Downloads
+    /// folder (`uri`, `location`) or could not be (`Err`, the file stays
+    /// in the app's private folder).
+    Published { id: u64, result: Result<(String, String), String> },
 }
 
 /// Where downloads go.
