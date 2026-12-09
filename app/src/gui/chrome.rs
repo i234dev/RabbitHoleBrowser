@@ -239,6 +239,8 @@ pub enum Action {
     CopySelection,
     SearchSelection,
     ViewText,
+    /// Open the page's reader view (about:reader).
+    ReaderView,
     CopyPageUrl,
     SelectOption(NodeId, usize),
     ToggleBookmark,

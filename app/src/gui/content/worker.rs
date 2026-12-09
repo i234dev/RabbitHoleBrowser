@@ -774,6 +774,7 @@ impl Worker {
                 self.pending = None;
                 self.show_html(&html, crate::gui::about_page("text"), true);
             }
+            ToContent::ShowReader { source, push_history } => self.show_reader(source, push_history),
             ToContent::Settings(s) => self.apply_settings(s),
             ToContent::PrintPdf(path) => self.print_pdf(path),
             ToContent::InspectTree => self.send_dom_tree(),
@@ -1221,6 +1222,24 @@ impl Worker {
         }
         let ev = crate::autocookies::ConsentEvent { host, url: page.url.to_string(), outcome: r.outcome, choice, button: r.button, vendor: r.vendor, in_frame: r.in_frame, steps: r.steps };
         self.send(FromContent::Consent(ev));
+    }
+
+    /// Reader view of `source` (see `gui::reader_page`): extracted from the
+    /// page when it is the original document, from the cache on reloads;
+    /// without either, the original page is loaded instead.
+    fn show_reader(&mut self, source: Url, push_history: bool) {
+        use crate::gui::reader_page as rp;
+        let html = match rp::resolve(self.page.as_ref(), &source) {
+            rp::Reader::Article(a) => rp::article_html(&a, &source),
+            rp::Reader::Unavailable => rp::unavailable_html(&source),
+            rp::Reader::Missing => return self.navigate(Request::get(source), push_history),
+        };
+        let Some(address) = Url::parse(&rp::address(&source)) else { return };
+        self.generation += 1;
+        self.service_worker_navigation = None;
+        self.navigation_client = None;
+        self.pending = None;
+        self.show_html(&html, address, push_history);
     }
 
     fn update_title(&mut self) {

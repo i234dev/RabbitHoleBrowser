@@ -182,6 +182,8 @@ pub enum ToContent {
     JavascriptUrl(Url),
     /// Show the page's readable text (about:text).
     ShowText,
+    /// Show the reader view (about:reader?url=source) of the page at `source`.
+    ShowReader { source: Url, push_history: bool },
     Settings(ContentSettings),
     /// Render the page to a PDF file.
     PrintPdf(PathBuf),

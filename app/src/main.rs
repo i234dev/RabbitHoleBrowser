@@ -27,6 +27,8 @@ USAGE:
     rabbithole diff <URL-A> <URL-B|PNG> [--out diff.png] [--width W] [--height H] [--tolerance T] [--max-percent P]
                                            Render two pages (or a page and a PNG) and compare them pixel by pixel
     rabbithole text <URL>                  Print the readable text of a page
+    rabbithole reader <URL> [--dark] [-o FILE]
+                                           Print (or write) the reader view of a page as HTML
     rabbithole links <URL>                 Print all links as `text<TAB>href`
     rabbithole dump <URL> [--dom] [--layout]
                                            Print the DOM and/or layout tree
@@ -102,7 +104,7 @@ fn main() -> ExitCode {
     });
     // Headless subcommands use the standard browser identity (like the
     // GUI); `--bot` opts into the RabbitHoleBot identity + robots.txt.
-    const HEADLESS: &[&str] = &["screenshot", "text", "links", "dump", "cookies", "js", "click"];
+    const HEADLESS: &[&str] = &["screenshot", "text", "reader", "links", "dump", "cookies", "js", "click"];
     if args.first().map(|a| HEADLESS.contains(&a.as_str()) || a == "diff" || a == "ui-bench").unwrap_or(false) {
         // `--browser-headers` is the (now default) legacy spelling.
         args.retain(|a| a != "--browser-headers");
@@ -176,6 +178,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("screenshot") => cli::screenshot(&args[1..]),
         Some("diff") => cli::diff(&args[1..]),
         Some("text") => cli::text(&args[1..]),
+        Some("reader") => cli::reader(&args[1..]),
         Some("links") => cli::links(&args[1..]),
         Some("dump") => cli::dump(&args[1..]),
         Some("cookies") => cli::cookies(&args[1..]),

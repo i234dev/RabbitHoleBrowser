@@ -24,6 +24,7 @@ mod interact;
 pub mod loader;
 pub mod omnibox;
 pub mod pages;
+pub mod reader_page;
 pub mod pdf;
 mod render;
 pub mod smooth;
@@ -1227,6 +1228,13 @@ impl App {
     }
 
     fn show_about_page_with(&mut self, idx: usize, url: &Url, push_history: bool, notice: Option<&str>) {
+        if url.path == "reader" {
+            // Extracted from the page on its content thread.
+            if let (Some(t), Some(source)) = (self.tabs.get(idx), reader_page::source_of(url)) {
+                t.send(ToContent::ShowReader { source, push_history });
+            }
+            return;
+        }
         if url.path == "text" {
             // Built from the page on its content thread.
             if let Some(t) = self.tabs.get(idx) {

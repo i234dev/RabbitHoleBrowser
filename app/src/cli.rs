@@ -359,6 +359,28 @@ pub fn text(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `rabbithole reader <URL> [--dark] [-o FILE]`: the reader view as HTML
+/// (the page `about:reader` shows), to stdout or a file.
+pub fn reader(args: &[String]) -> Result<(), String> {
+    use crate::gui::reader_page;
+    let (positional, flags) = parse_args(args, &["wait", "output"])?;
+    let url = url_arg(&positional, "reader")?;
+    let mut session = Session::new(false).with_js(JsOptions::from_flags(&flags, 1000)?);
+    let page = load_text_page(&mut session, url)?;
+    crate::gui::pages::set_dark(has_flag(&flags, "dark"));
+    let html = match rabbithole_engine::reader::extract(&page.doc, &page.base_url) {
+        Some(a) => reader_page::article_html(&a, &page.url),
+        None => reader_page::unavailable_html(&page.url),
+    };
+    match flag(&flags, "output") {
+        Some(path) => std::fs::write(path, html).map_err(|e| format!("could not write {path}: {e}")),
+        None => {
+            emit(&html);
+            Ok(())
+        }
+    }
+}
+
 /// `rabbithole links <URL>`
 pub fn links(args: &[String]) -> Result<(), String> {
     let (positional, flags) = parse_args(args, &["wait"])?;

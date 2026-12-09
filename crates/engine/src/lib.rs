@@ -20,6 +20,7 @@ pub mod images;
 pub mod incremental;
 pub mod keyscroll;
 pub mod pointer;
+pub mod reader;
 mod resources;
 mod svg_filters;
 mod present;
