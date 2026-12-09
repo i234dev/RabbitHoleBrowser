@@ -103,3 +103,26 @@ fn gui_popup_renderer_replacement_preserves_proxy_identity_and_revokes_old_owner
     assert_eq!(ui.eval(parent,"!p.closed&&p===open('', 'replace')&&p.location.href.endsWith('/replacement')"),"true");
     assert_eq!(ui.registry.owner(context),Some((child,2)));
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn gui_popup_messages_and_close_cross_renderer_processes(){
+    // Every tab runs in a renderer process of its own; the registry stays in this process.
+    crate::gui::ipc::host::tests::use_test_renderer();let _processes=crate::gui::ipc::host::Multiprocess::on();
+    let server=Server::new();let mut ui=Ui::new();let parent=ui.parent(&server.origin);
+    assert_eq!(ui.eval(parent,"var bad=false,good=false;var p=open('','messages');onmessage=e=>{if(e.data.bad)bad=true;if(e.data.good)good=e.isTrusted&&e.source===p&&e.origin===location.origin&&e.data.items[1]===2;};p!==null"),"true");
+    ui.opened_count(1);let(context,child)=ui.opened[0];
+    assert_ne!(ui.handles[&parent].renderer_pid(),None);assert_ne!(ui.handles[&parent].renderer_pid(),ui.handles[&child].renderer_pid());
+    ui.until(child,"document.readyState!=='loading'");
+    assert_eq!(ui.eval(child,"opener!==null&&document.URL==='about:blank'&&document.baseURI===opener.location.href"),"true");
+    assert_eq!(ui.eval(child,"var payload={good:true,items:[1,2]};opener.postMessage({bad:true},'https://wrong.example.test');opener.postMessage(payload,'*');payload.items[1]=99;true"),"true");
+    ui.until(parent,"good===true");assert_eq!(ui.eval(parent,"bad===false"),"true");
+    assert_eq!(ui.registry.info(context).unwrap().origin,server.origin);
+    // A message to the popup, and the popup closing itself through the registry.
+    assert_eq!(ui.eval(parent,"var back=false;p.postMessage('ping','*');true"),"true");
+    assert_eq!(ui.eval(child,"var got=null;onmessage=e=>{got=e.data;};true"),"true");
+    assert_eq!(ui.eval(parent,"p.postMessage('ping2','*');true"),"true");
+    ui.until(child,"got==='ping2'");
+    assert_eq!(ui.eval(parent,"p.close();p.closed"),"true");
+    ui.until(parent,"p.closed===true");
+}

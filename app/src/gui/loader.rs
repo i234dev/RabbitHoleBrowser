@@ -70,6 +70,9 @@ pub struct LoadJob {
     pub response: Option<Response>,
     pub viewport: Viewport,
     pub downloads: DownloadPrefs,
+    /// When set, a response that becomes a download is not saved here: the
+    /// hook receives the request (the owner of the downloads fetches it again).
+    pub download_hook: Option<Arc<dyn Fn(Request) + Send + Sync>>,
 }
 
 /// Run the job on a new thread.
@@ -111,6 +114,12 @@ fn run(job: LoadJob, deliver: impl Fn(LoadResult), downloads: impl Fn(DownloadEv
         deliver(LoadResult::Scripts(scripts));
     }
     if let Some(stream) = download {
+        if let Some(hook) = &job.download_hook {
+            // Close this connection; the owner of the downloads requests it again.
+            drop(stream);
+            hook(job.request.clone());
+            return;
+        }
         let id = job.downloads.next_id.fetch_add(1, Ordering::SeqCst);
         save_stream(stream, id, None, &job.downloads, &downloads);
     }

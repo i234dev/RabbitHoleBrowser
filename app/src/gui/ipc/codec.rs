@@ -31,7 +31,8 @@ use rabbithole_engine::net::{
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
     Request, RequestHeaderValue, RequestMode, Url,
 };
-use rabbithole_engine::script::WindowMessage;
+use rabbithole_engine::net::CookieContext;
+use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::style::{Edges, Length};
 use rabbithole_engine::{Modifiers, Viewport};
 
@@ -288,6 +289,77 @@ impl Encode for WindowMessage {
 impl Decode for WindowMessage {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(WindowMessage { source: u64::decode(r)?, data: String::decode(r)?, origin: String::decode(r)?, target_origin_key: Option::<String>::decode(r)? })
+    }
+}
+
+impl Encode for WindowOpenRequest {
+    fn encode(&self, w: &mut Writer) {
+        self.source.encode(w);
+        self.source_origin.encode(w);
+        self.source_url.encode(w);
+        self.source_base_url.encode(w);
+        self.url.encode(w);
+        self.name.encode(w);
+        self.noopener.encode(w);
+        self.noreferrer.encode(w);
+    }
+}
+impl Decode for WindowOpenRequest {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(WindowOpenRequest {
+            source: u64::decode(r)?,
+            source_origin: String::decode(r)?,
+            source_url: Url::decode(r)?,
+            source_base_url: Url::decode(r)?,
+            url: Option::<Url>::decode(r)?,
+            name: String::decode(r)?,
+            noopener: bool::decode(r)?,
+            noreferrer: bool::decode(r)?,
+        })
+    }
+}
+
+impl Encode for WindowInfo {
+    fn encode(&self, w: &mut Writer) {
+        self.url.encode(w);
+        self.base_url.encode(w);
+        self.origin.encode(w);
+        self.origin_key.encode(w);
+        self.opener.encode(w);
+        self.closed.encode(w);
+        self.name.encode(w);
+    }
+}
+impl Decode for WindowInfo {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(WindowInfo {
+            url: Url::decode(r)?,
+            base_url: Url::decode(r)?,
+            origin: String::decode(r)?,
+            origin_key: String::decode(r)?,
+            opener: Option::<u64>::decode(r)?,
+            closed: bool::decode(r)?,
+            name: String::decode(r)?,
+        })
+    }
+}
+
+impl Encode for CookieContext {
+    fn encode(&self, w: &mut Writer) {
+        self.initiator.encode(w);
+        self.top_level_navigation.encode(w);
+        self.safe_method.encode(w);
+        self.same_site_chain.encode(w);
+    }
+}
+impl Decode for CookieContext {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(CookieContext {
+            initiator: Option::<Url>::decode(r)?,
+            top_level_navigation: bool::decode(r)?,
+            safe_method: bool::decode(r)?,
+            same_site_chain: bool::decode(r)?,
+        })
     }
 }
 
@@ -625,6 +697,12 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
 /// Decode a frame. If the message carries the pixels they are used;
 /// otherwise `canvas` must be given and match the encoded size.
 pub fn decode_frame(r: &mut Reader, canvas: Option<Arc<Pixels>>) -> Result<Frame, WireError> {
+    decode_frame_with(r, |_, _| canvas)
+}
+
+/// Like [`decode_frame`], but the canvas is made from the encoded size
+/// (`canvas_for(width, height)`), for pixels that live in shared memory.
+pub fn decode_frame_with(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Option<Arc<Pixels>>) -> Result<Frame, WireError> {
     let seq = u64::decode(r)?;
     let origin = <(f32, f32)>::decode(r)?;
     let scale = f32::decode(r)?;
@@ -641,9 +719,9 @@ pub fn decode_frame(r: &mut Reader, canvas: Option<Arc<Pixels>>) -> Result<Frame
     let canvas = if bool::decode(r)? {
         let data = r.u32_vec()?;
         if data.len() as u64 != width as u64 * height as u64 { return Err(WireError::Invalid("frame pixels")); }
-        Arc::new(Pixels { width, height, data })
+        Arc::new(Pixels { width, height, data: data.into() })
     } else {
-        let canvas = canvas.ok_or(WireError::Invalid("frame canvas"))?;
+        let canvas = canvas_for(width, height).ok_or(WireError::Invalid("frame canvas"))?;
         if (canvas.width, canvas.height) != (width, height) || canvas.data.len() as u64 != width as u64 * height as u64 {
             return Err(WireError::Invalid("frame canvas size"));
         }
@@ -1034,7 +1112,7 @@ mod tests {
                 Arc::new(PageLayer::from_bands(LayerMotion::Scroll, Vec::new()).unwrap()),
             ],
             raster_timing: None,
-            canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456] }),
+            canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456].into() }),
             origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0),
             background: Color::rgba(1, 2, 3, 4),
             scroll_containers: Arc::new(vec![(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, true), (Rect::new(0.0, 0.0, 9.0, 9.0), false, true, false)]),
@@ -1092,7 +1170,7 @@ mod tests {
     fn frames_equal(a: &Frame, b: &Frame) {
         assert_eq!(a.seq, b.seq);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
-        assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data), (b.canvas.width, b.canvas.height, &b.canvas.data));
+        assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
         assert_eq!(a.layers.len(), b.layers.len());
         for (x, y) in a.layers.iter().zip(&b.layers) {
@@ -1228,7 +1306,7 @@ mod tests {
         };
         assert_eq!(full - w.buf.len(), 8 + f.canvas.data.len() * 4);
         assert!(decode_frame(&mut Reader::new(&w.buf), None).is_err());
-        let wrong = Arc::new(Pixels { width: 3, height: 3, data: vec![0; 9] });
+        let wrong = Arc::new(Pixels { width: 3, height: 3, data: vec![0; 9].into() });
         assert!(decode_frame(&mut Reader::new(&w.buf), Some(wrong)).is_err());
         let mut r = Reader::new(&w.buf);
         let back = decode_frame(&mut r, Some(f.canvas.clone())).unwrap();
@@ -1243,7 +1321,7 @@ mod tests {
     #[test]
     fn frame_size_is_checked() {
         let mut f = frame();
-        f.canvas = Arc::new(Pixels { width: 3, height: 2, data: vec![0; 6] });
+        f.canvas = Arc::new(Pixels { width: 3, height: 2, data: vec![0; 6].into() });
         let mut w = Writer::new();
         encode_frame(&f, &mut w, true);
         let mut bytes = w.buf;

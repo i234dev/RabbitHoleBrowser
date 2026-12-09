@@ -234,6 +234,17 @@ impl LocalStorage {
         ls
     }
 
+    /// Read the profile file once and keep the data in memory only: the
+    /// result has no save path, so nothing ever writes it back (renderer
+    /// processes, whose changes are not persisted).
+    pub fn load_read_only(path: &std::path::Path) -> LocalStorage {
+        let mut ls = LocalStorage::default();
+        if let Ok(text) = std::fs::read_to_string(path) {
+            ls.read_contents(&text);
+        }
+        ls
+    }
+
     pub fn save(&mut self) -> std::io::Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
         if !self.dirty {

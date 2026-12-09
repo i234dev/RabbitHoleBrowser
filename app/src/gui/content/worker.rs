@@ -195,7 +195,7 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
         let mut w = Worker::new(tab_id, epoch, config, sink, tx, busy);
         w.main_loop(rx);
     });
-    if let Some(binding) = window_context { binding.registry.renderer_gone(binding.id, tab_id, epoch); }
+    if let Some(binding) = window_context { binding.renderer_gone(); }
     if let Err((msg, loc)) = r {
         crash_busy.store(0, Ordering::Relaxed);
         let at = if loc.is_empty() { String::new() } else { format!(" at {loc}") };
@@ -649,26 +649,26 @@ impl Worker {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
             ToContent::ContextNavigate { id, ticket, request, replace, blank, javascript_origin } => {
                 let Some(binding) = self.config.window_context.clone().filter(|binding| binding.id == id) else { return };
-                if !binding.registry.acknowledge(id, self.tab_id, self.epoch, ticket) { return; }
+                if !binding.acknowledge(ticket) { return; }
                 if let Some(seed) = blank {
                     self.generation += 1;
                     self.service_worker_navigation = None;
                     self.navigation_client = None;
                     self.pending = None;
-                    if !binding.registry.prepare_blank(id, self.tab_id, self.epoch, seed) { return; }
+                    if !binding.prepare_blank(seed) { return; }
                     self.show_html("<!doctype html><html><head></head><body></body></html>", request.url, !replace);
                 } else {
                     // The owner already checked scheme/familiarity and bounded
                     // this command. Avoid moving large URLs into the UI queue.
                     if request.url.scheme == "javascript" {
-                        if javascript_origin.as_ref().is_some_and(|key| binding.registry.allow_javascript(id, self.tab_id, self.epoch, key)) { self.handle(ToContent::JavascriptUrl(request.url)); }
+                        if javascript_origin.as_ref().is_some_and(|key| binding.allow_javascript(key)) { self.handle(ToContent::JavascriptUrl(request.url)); }
                     }
                     else { self.send(FromContent::Loading(Some("Loading"))); self.navigate(request, !replace); }
                 }
             }
             ToContent::ContextMessage { id, ticket, message } => {
                 let Some(binding) = self.config.window_context.as_ref().filter(|binding| binding.id == id) else { return };
-                if !binding.registry.acknowledge(id, self.tab_id, self.epoch, ticket) { return; }
+                if !binding.acknowledge(ticket) { return; }
                 if let Some(page) = self.page.as_mut() {
                     let out = self.engine.deliver_window_message(page, &message);
                     self.apply_outcome(out);
@@ -816,6 +816,11 @@ impl Worker {
                 let mut req = Request::get(url);
                 if let Some(r) = referer {
                     req = req.with_referer(r);
+                }
+                if let Some(hook) = &self.config.download {
+                    // The owner of the downloads (the browser process) fetches and saves it.
+                    hook(req);
+                    return;
                 }
                 let sink = self.sink.clone();
                 let (tab_id, epoch) = (self.tab_id, self.epoch);
@@ -1009,6 +1014,7 @@ impl Worker {
             response,
             viewport: self.view.viewport,
             downloads: self.download_prefs(),
+            download_hook: self.config.download.clone(),
         };
         let generation = self.generation;
         let tx = self.tx.clone();
@@ -1222,7 +1228,7 @@ impl Worker {
             let st = rabbithole_js::alloc::reclaim_stats();
             crate::gui::memlog::log_line(&format!("navigated drop_old={drop_old:?} trims={trims:?} reclaim={:?} stats={st:?}", t.elapsed()));
         }
-        if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
+        if let Some(binding) = &self.config.window_context { binding.ready(); }
         self.dirty = true;
         if let Some(f) = fragment {
             self.scroll_to_fragment(&f);

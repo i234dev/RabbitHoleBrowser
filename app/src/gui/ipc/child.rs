@@ -90,9 +90,18 @@ pub fn channel_from_inherited_fd() -> io::Result<Channel> {
     Channel::from_owned_fd(fd)
 }
 
+/// Tests cannot be started with `--renderer`: they install a command that
+/// runs a test function playing the renderer instead.
+#[cfg(test)]
+pub static RENDERER_COMMAND_FOR_TESTS: std::sync::OnceLock<fn() -> Command> = std::sync::OnceLock::new();
+
 /// The command that starts a renderer: this executable with `--renderer`.
 /// `RH_RENDERER_EXE` overrides the executable (tests, debugging).
 pub fn renderer_command() -> io::Result<Command> {
+    #[cfg(test)]
+    if let Some(make) = RENDERER_COMMAND_FOR_TESTS.get() {
+        return Ok(make());
+    }
     let exe = match std::env::var_os("RH_RENDERER_EXE") {
         Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
         _ => std::env::current_exe()?,
@@ -262,7 +271,11 @@ mod tests {
 
     #[test]
     fn renderer_command_uses_override() {
-        // Only checks the default shape; the override is process-global state.
+        // Only checks the default shape; the test override is process-global
+        // state that the host tests install.
+        if RENDERER_COMMAND_FOR_TESTS.get().is_some() {
+            return;
+        }
         let cmd = renderer_command().unwrap();
         assert!(cmd.get_args().any(|a| a == "--renderer"));
     }

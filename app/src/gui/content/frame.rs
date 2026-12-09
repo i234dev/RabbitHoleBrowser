@@ -46,13 +46,60 @@ use rabbithole_engine::gfx::{Canvas, Color, Rect};
 pub struct Pixels {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u32>,
+    pub data: PixelData,
+}
+
+/// Where a frame's pixels live: an owned vector, or memory shared with a
+/// renderer process (read-only here; the lease gives the buffer back when
+/// the last reference to the frame goes away).
+#[derive(Clone)]
+pub enum PixelData {
+    Owned(Vec<u32>),
+    Shared(Arc<dyn PixelSource>, usize),
+}
+
+/// Memory a frame can borrow its pixels from. The contents may change
+/// while the frame is on screen if the other process misbehaves (a torn
+/// image, never a memory-safety problem for readers).
+pub trait PixelSource: Send + Sync {
+    fn pixels(&self) -> &[u32];
+}
+
+impl Default for PixelData {
+    fn default() -> PixelData {
+        PixelData::Owned(Vec::new())
+    }
+}
+
+impl From<Vec<u32>> for PixelData {
+    fn from(v: Vec<u32>) -> PixelData {
+        PixelData::Owned(v)
+    }
+}
+
+impl PixelData {
+    /// The first `len` pixels of a shared source (`len` is checked against
+    /// the source: a shorter source gives an empty image).
+    pub fn shared(source: Arc<dyn PixelSource>, len: usize) -> PixelData {
+        let len = if len <= source.pixels().len() { len } else { 0 };
+        PixelData::Shared(source, len)
+    }
+}
+
+impl std::ops::Deref for PixelData {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            PixelData::Owned(v) => v,
+            PixelData::Shared(source, len) => &source.pixels()[..*len],
+        }
+    }
 }
 
 impl Pixels {
     /// Take the pixels of a painted canvas.
     pub fn from_canvas(canvas: &mut Canvas) -> Pixels {
-        Pixels { width: canvas.width, height: canvas.height, data: std::mem::take(&mut canvas.data) }
+        Pixels { width: canvas.width, height: canvas.height, data: std::mem::take(&mut canvas.data).into() }
     }
 }
 
@@ -222,10 +269,12 @@ mod tests {
 
     #[test]
     fn present_shifts_by_scroll_difference() {
-        let mut c = Pixels { width: 2, height: 100, data: vec![0; 200] };
+        let mut c = Pixels { width: 2, height: 100, data: vec![0; 200].into() };
         for y in 0..100u32 {
-            c.data[(y * 2) as usize] = y;
-            c.data[(y * 2 + 1) as usize] = y;
+            if let PixelData::Owned(v) = &mut c.data {
+                v[(y * 2) as usize] = y;
+                v[(y * 2 + 1) as usize] = y;
+            }
         }
         let f = Frame {
             seq: 1,

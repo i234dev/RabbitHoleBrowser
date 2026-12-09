@@ -19,7 +19,7 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub use frame::{Frame, Pixels};
+pub use frame::{Frame, PixelData, PixelSource, Pixels};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -311,7 +311,14 @@ pub struct ContentConfig {
     pub system_fonts: bool,
     /// Echo console output to stderr.
     pub console_to_stderr: bool,
+    /// Hands a download to another owner (the browser process, when this
+    /// content runs in a renderer process) instead of saving it here.
+    /// None: the content thread downloads itself.
+    pub download: Option<DownloadHook>,
 }
+
+/// See [`ContentConfig::download`].
+pub type DownloadHook = Arc<dyn Fn(Request) + Send + Sync>;
 
 /// Messages a content thread receives: from the UI or its load workers.
 pub(crate) enum Inbox {
@@ -339,35 +346,90 @@ pub struct ContentHandle {
     /// When the thread started its current task (`now_ms`), 0 when idle.
     busy: Arc<AtomicU64>,
     window_context: Option<WindowBinding>,
+    /// The renderer process of this tab (`RH_MULTIPROCESS=1`).
+    renderer_pid: Option<u32>,
+}
+
+/// Start the thread of a content worker (a tab's thread in this process, or
+/// in a renderer process).
+pub(crate) fn spawn_worker_thread(
+    tab_id: u64,
+    epoch: u64,
+    config: ContentConfig,
+    sink: Sink,
+    rx: std::sync::mpsc::Receiver<Inbox>,
+    tx: Sender<Inbox>,
+    busy: Arc<AtomicU64>,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let _ = clock();
+    std::thread::Builder::new()
+        .name(format!("rabbithole-tab-{tab_id}"))
+        // Room for deep script recursion (~12k JS frames re-entering from
+        // native code); the JS stack guard throws a RangeError before the
+        // reservation runs out.
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            worker::run(tab_id, epoch, config, sink, rx, tx, busy);
+            on_exit();
+        })
 }
 
 impl ContentHandle {
-    /// Start a content thread for a tab.
+    /// Start a content thread for a tab (or, with `RH_MULTIPROCESS=1`, a
+    /// renderer process that hosts it).
     pub fn spawn(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if super::ipc::host::enabled() {
+            return Self::spawn_remote(tab_id, epoch, config, sink);
+        }
         let (tx, rx) = channel();
         let window_context = config.window_context.clone();
-        if let Some(binding) = &window_context { binding.registry.attach(binding.id, tab_id, epoch, tx.clone()); }
+        if let Some(registry) = window_context.as_ref().and_then(|b| b.registry().map(|r| (r, b))) { registry.0.attach(registry.1.id, tab_id, epoch, tx.clone()); }
         let failed_sink = sink.clone();
         let busy = Arc::new(AtomicU64::new(0));
         let worker_tx = tx.clone();
         let worker_busy = busy.clone();
-        let _ = clock();
-        let spawned = std::thread::Builder::new()
-            .name(format!("rabbithole-tab-{tab_id}"))
-            // Room for deep script recursion (~12k JS frames re-entering from
-            // native code); the JS stack guard throws a RangeError before the
-            // reservation runs out.
-            .stack_size(256 * 1024 * 1024)
-            .spawn(move || worker::run(tab_id, epoch, config, sink, rx, worker_tx, worker_busy));
+        let spawned = spawn_worker_thread(tab_id, epoch, config, sink, rx, worker_tx, worker_busy, || {});
         if let Err(e) = spawned {
             eprintln!("rabbithole: could not spawn content thread: {e}");
-            if let Some(binding) = &window_context { binding.registry.renderer_gone(binding.id, tab_id, epoch); }
+            if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, tx, busy, window_context }
+        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: None }
+    }
+
+    /// The tab's content runs in a renderer process.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn spawn_remote(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
+        let window_context = config.window_context.clone();
+        let (tx, rx) = channel();
+        let busy = Arc::new(AtomicU64::new(0));
+        // The renderer is started from this thread (the UI thread in the
+        // app): on Linux its parent-death signal is tied to the thread that
+        // forked it, which therefore has to outlive the renderer.
+        let pid = match super::ipc::host::start_tab(tab_id, epoch, config, sink.clone(), rx, busy.clone()) {
+            Ok(pid) => {
+                if let Some(binding) = &window_context {
+                    if let Some(registry) = binding.registry() { registry.attach(binding.id, tab_id, epoch, tx.clone()); }
+                }
+                Some(pid)
+            }
+            Err(e) => {
+                eprintln!("rabbithole: could not start the renderer process: {e}");
+                if let Some(binding) = &window_context { binding.renderer_gone(); }
+                sink(tab_id, epoch, FromContent::Crashed(format!("Could not start the renderer process: {e}")));
+                None
+            }
+        };
+        ContentHandle { tab_id, epoch, tx, busy, window_context, renderer_pid: pid }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
+
+    /// The renderer process hosting this tab, when it has one.
+    #[allow(dead_code)]
+    pub fn renderer_pid(&self) -> Option<u32> { self.renderer_pid }
 
     pub fn send(&self, msg: ToContent) {
         let _ = self.tx.send(Inbox::Ui(msg));
@@ -392,7 +454,10 @@ impl Drop for ContentHandle {
     fn drop(&mut self) {
         // The thread exits when it next looks at its inbox (a busy one
         // finishes its current task first; its messages are then ignored).
-        if let Some(binding) = &self.window_context { binding.registry.detach(binding.id, self.tab_id, self.epoch); }
+        // A renderer process is closed by the host (killed if it hangs).
+        if let Some(binding) = &self.window_context {
+            if let Some(registry) = binding.registry() { registry.detach(binding.id, self.tab_id, self.epoch); }
+        }
         let _ = self.tx.send(Inbox::Ui(ToContent::Shutdown));
     }
 }

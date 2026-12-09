@@ -1,4 +1,4 @@
-//! `rabbithole ui-bench <URL> [--legacy] [--seconds N]`: measure how long
+//! `rabbithole ui-bench <URL> [--legacy] [--seconds N] [--shot FILE.png]`: measure how long
 //! the UI thread is kept busy while a page loads, without a window.
 //!
 //! The default mode drives a content thread like the GUI does (60 Hz loop
@@ -6,7 +6,9 @@
 //! the worst time one loop iteration took. `--legacy` replays the old
 //! single-threaded design, where building the page (style, layout,
 //! scripts), timers and painting ran on the UI thread, and reports the
-//! worst of those steps.
+//! worst of those steps. `--shot` saves the last frame's canvas as a PNG;
+//! with `RH_MULTIPROCESS=1` the tab runs in a renderer process and the
+//! report adds its pid, resident memory and frame delivery times.
 
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -25,25 +27,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut url = None;
     let mut legacy = false;
     let mut seconds = 15u64;
+    let mut shot = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--legacy" => legacy = true,
             "--seconds" => seconds = it.next().and_then(|s| s.parse().ok()).ok_or("--seconds needs a number")?,
+            "--shot" => shot = Some(it.next().ok_or("--shot needs a file name")?.clone()),
             s if !s.starts_with('-') => url = Some(s.to_string()),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
-    let url = url.ok_or("usage: rabbithole ui-bench <URL> [--legacy] [--seconds N]")?;
+    let url = url.ok_or("usage: rabbithole ui-bench <URL> [--legacy] [--seconds N] [--shot FILE.png]")?;
     let url = Url::parse(&super::omnibox::resolve_input(&url, crate::settings::SearchEngine::DuckDuckGo, "about:home")).ok_or("bad URL")?;
     if legacy {
         legacy_run(url, Duration::from_secs(seconds))
     } else {
-        threaded_run(url, Duration::from_secs(seconds))
+        threaded_run(url, Duration::from_secs(seconds), shot)
     }
 }
 
-fn threaded_run(url: Url, duration: Duration) -> Result<(), String> {
+fn threaded_run(url: Url, duration: Duration, shot: Option<String>) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
     let sink: Sink = Arc::new(move |_tab, _epoch, msg| {
@@ -61,11 +65,17 @@ fn threaded_run(url: Url, duration: Duration) -> Result<(), String> {
         view,
         system_fonts: true,
         console_to_stderr: std::env::var_os("RH_BENCH_CONSOLE").is_some(),
+        download: None,
     };
     let start = Instant::now();
     let handle = ContentHandle::spawn(1, 1, config, sink);
     handle.send(ToContent::SetActive(true));
+    let nav_sent = Instant::now();
     handle.send(ToContent::Navigate { request: Request::get(url.clone()), push_history: true });
+    let mut first_frame_from_nav = None;
+    // Scroll positions sent and when, to time the frame painted for each.
+    let mut scrolls_sent: std::collections::VecDeque<(f32, Instant)> = Default::default();
+    let mut scroll_latencies: Vec<Duration> = Vec::new();
     let mut window = Canvas::new(W, H);
     let area = Rect::new(0.0, 80.0, W as f32, (H - 120) as f32);
     let mut frame: Option<Frame> = None;
@@ -84,6 +94,11 @@ fn threaded_run(url: Url, duration: Duration) -> Result<(), String> {
                 FromContent::Frame(f) => {
                     frames += 1;
                     first_paint.get_or_insert(t.duration_since(start));
+                    first_frame_from_nav.get_or_insert(t.duration_since(nav_sent));
+                    if let Some(at) = scrolls_sent.iter().position(|(y, _)| *y == f.scroll.1) {
+                        scroll_latencies.push(t.duration_since(scrolls_sent[at].1));
+                        scrolls_sent.drain(..=at);
+                    }
                     frame = Some(f);
                 }
                 FromContent::Committed { .. } => {
@@ -102,6 +117,9 @@ fn threaded_run(url: Url, duration: Duration) -> Result<(), String> {
             let max = (f.content.1 - view.viewport.height).max(0.0);
             scroll = (scroll + 20.0).min(max);
             handle.send(ToContent::Scroll { x: 0.0, y: scroll });
+            if scrolls_sent.len() < 4096 {
+                scrolls_sent.push_back((scroll, Instant::now()));
+            }
             f.present(&mut window, area, (0.0, scroll), 1.0);
         }
         let spent = tick.elapsed();
@@ -133,7 +151,53 @@ fn threaded_run(url: Url, duration: Duration) -> Result<(), String> {
     top.sort_by(|a, b| b.cmp(a));
     let top: Vec<String> = top.iter().take(8).map(|d| format!("{:.0}", d.as_secs_f64() * 1000.0)).collect();
     println!("longest busy periods (ms): {}", top.join(" "));
+    if let Some(pid) = handle.renderer_pid() {
+        println!("mode: renderer process (RH_MULTIPROCESS=1), pid {pid}");
+        match renderer_rss_kb(pid) {
+            Some(kb) => println!("renderer RSS after the run: {:.1} MB", kb as f64 / 1024.0),
+            None => println!("renderer RSS after the run: unavailable"),
+        }
+        println!("first frame from spawn: {}, from Navigate sent: {}", fmt(first_paint), fmt(first_frame_from_nav));
+        scroll_latencies.sort();
+        if scroll_latencies.is_empty() {
+            println!("scroll to frame latency: no samples");
+        } else {
+            let mean = scroll_latencies.iter().sum::<Duration>() / scroll_latencies.len() as u32;
+            let p95 = scroll_latencies[(scroll_latencies.len() * 95 / 100).min(scroll_latencies.len() - 1)];
+            println!(
+                "scroll to frame latency (Scroll sent to the frame painted for it, browser clock): n={} mean {:.1} ms, p95 {:.1} ms",
+                scroll_latencies.len(),
+                mean.as_secs_f64() * 1000.0,
+                p95.as_secs_f64() * 1000.0
+            );
+        }
+    }
+    if let Some(path) = shot {
+        match &frame {
+            Some(f) => {
+                save_png(f, &path)?;
+                println!("screenshot: {path} ({}x{})", f.canvas.width, f.canvas.height);
+            }
+            None => println!("screenshot: no frame to save"),
+        }
+    }
     Ok(())
+}
+
+/// Resident set size of a process in KiB (`ps`, macOS and Linux).
+fn renderer_rss_kb(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Save the canvas of a frame as a PNG.
+fn save_png(frame: &Frame, path: &str) -> Result<(), String> {
+    let canvas = &frame.canvas;
+    let mut rgba = Vec::with_capacity(canvas.data.len() * 4);
+    for p in canvas.data.iter() {
+        rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]);
+    }
+    image::save_buffer(path, &rgba, canvas.width, canvas.height, image::ExtendedColorType::Rgba8).map_err(|e| format!("could not write {path}: {e}"))
 }
 
 fn legacy_run(url: Url, duration: Duration) -> Result<(), String> {

@@ -50,6 +50,7 @@ fn config(view: ViewSize) -> ContentConfig {
         view,
         system_fonts: false,
         console_to_stderr: false,
+        download: None,
     }
 }
 

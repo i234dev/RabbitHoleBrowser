@@ -430,11 +430,16 @@ today.
 
 ## Measurements
 
-None yet. Each row will give the date, machine, build profile, page and
-conditions.
+Each row gives the date, machine, build profile, page and conditions. All
+rows are single runs (not averaged) of `ui-bench --seconds 8` with
+`RH_MULTIPROCESS=1`, per-tab processes, 1200x800 window, synthetic pages served
+from 127.0.0.1; partial and historical until repeated on more machines.
 
 | Measure | Value | Conditions |
 |---|---|---|
+| Renderer RSS after 8 s | 64.7 / 88.3 / 98.2 MB | 2026-12-10, Apple M5 Mac, release; text+images / JS animation / long scrolling page |
+| First frame from spawn | 52 / 38 / 58 ms (thread mode: 36 / 34 / 42 ms) | same runs |
+| Scroll sent to the frame painted for it | mean 1.5 / 8.9 / 4.3 ms, p95 1.5 / 24.3 / 10.4 ms (n=1 / 350 / 26) | same runs, browser clock; the animation page repaints every frame |
 
 ## Status of this document
 

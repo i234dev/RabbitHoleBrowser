@@ -188,6 +188,9 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     // window reads the real profile's lists but never writes them.
     let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
     rabbithole_engine::net::blocker::init(&lists_dir);
+    // What renderer processes (RH_MULTIPROCESS=1) read from the profile.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
     app.lists_dir = lists_dir;
     app.proxy = Some(proxy);
@@ -737,6 +740,7 @@ impl App {
             view,
             system_fonts: true,
             console_to_stderr: self.engine.console_to_stderr,
+            download: None,
         };
         Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
     }
@@ -895,7 +899,7 @@ impl App {
             for tab in &mut self.tabs {
                 if let Some(f) = &mut tab.frame {
                     // The content thread repaints when the tab is shown again.
-                    f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new() });
+                    f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new().into() });
                     f.layers.clear();
                     f.video = None;
                 }
