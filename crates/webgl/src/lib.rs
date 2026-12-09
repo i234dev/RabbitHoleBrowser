@@ -719,7 +719,7 @@ impl Context {
         Ok(())
     }
     pub fn compile_shader(&mut self, id: u32) -> Result<()> {
-        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, draw_buffers: if self.max_glsl_version >= 300 { 4 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
+        let limits = glsl::Limits { max_identifier: if self.max_glsl_version >= 300 { 1024 } else { 256 }, draw_buffers: if self.max_glsl_version >= 300 || self.has_ext("WEBGL_draw_buffers") { framebuffer::MAX_COLOR_ATTACHMENTS as u32 } else { 1 }, varying_vectors: if self.max_glsl_version >= 300 { 15 } else { 8 }, extensions: [("OES_standard_derivatives", "GL_OES_standard_derivatives"), ("EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"), ("EXT_frag_depth", "GL_EXT_frag_depth"), ("WEBGL_draw_buffers", "GL_EXT_draw_buffers")].iter().filter(|(e, _)| self.has_ext(e)).map(|(_, g)| g.to_string()).collect(), ..glsl::Limits::default() };
         let s = self.shaders.get_mut(&id).ok_or(Error::InvalidValue)?;
                 match glsl::compile(&s.source, s.kind == gl::VERTEX_SHADER, self.max_glsl_version, &limits) {
             Ok(c) => {

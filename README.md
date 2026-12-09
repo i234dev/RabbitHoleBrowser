@@ -465,14 +465,15 @@ reports agent-task results supplied by the project owner for v0.1.15 on
   (Mutation/Intersection/Resize), canvas 2D, fetch/XHR with CORS, WebSocket,
   EventSource, Streams, IndexedDB, Web Crypto, Workers, iframes with
   same-origin scripting and `postMessage`, history and Navigation API.
-- Experimental WebGL1 and WebGL2: own software shader evaluator, clipping and
-  triangle rasterizer, vertex/index buffers, uniforms, depth testing, RGB/alpha
-  blending, nearest/bilinear RGBA8 2D textures, canvas presentation and `readPixels`.
-  WebGL2 adds a bounded GLSL ES 3.00 subset, vertex array objects and checked
-  32-bit indices with fixed primitive restart. Shader math includes 32 typed
-  float/vector built-ins; general shader control flow remains unfinished. See
-  [supported operations and limits](docs/webgl.md); these are rendering subsets,
-  not full WebGL conformance.
+- Experimental WebGL1 and WebGL2: own software GLSL ES 1.00/3.00 compiler and
+  interpreter, clipping and rasterizer for points, lines and triangles, vertex
+  and index buffers, uniforms (including uniform buffers), depth, stencil and
+  blending, 2D, cube, 3D and array textures with mipmaps, framebuffers with up
+  to four color attachments (WebGL1 through `WEBGL_draw_buffers`), instancing, transform feedback, canvas
+  presentation and `readPixels`. Shaders may use loops, `switch`, `discard`,
+  arrays, structs, integers and screen-space derivatives. See
+  [supported operations, limits and the evidence for each](docs/webgl.md); these
+  are rendering subsets, not full WebGL conformance.
 - Service Worker lifecycle: classic scripts run in an isolated worker realm,
   with installation/activation, `waitUntil`, updates, `skipWaiting` and
   `clients.claim`. Registrations and origin-scoped Cache API data live in memory
@@ -504,15 +505,12 @@ reports agent-task results supplied by the project owner for v0.1.15 on
 
 ## Limitations (for now)
 
-- WebGL1/WebGL2 remain experimental. RGBA8 render-to-texture, WebGL2
-  divisor-based instancing and single-sample RGBA8 and D16 blits work. MRT,
-  stencil, multisampling, mipmaps, and general shader control flow remain
-  unsupported. Typed float/vector user
-  helpers support input parameters, locals and a final return within bounded
-  nonrecursive call graphs.
-  Texture minification/magnification filters must both be `NEAREST` or both
-  `LINEAR`; mixed filters are unsupported. WebGPU is unavailable. Full WebGL2
-  conformance and Three.js compatibility have not been established.
+- WebGL1/WebGL2 remain experimental. Multisampled rendering (the `antialias`
+  attribute is always false), compressed textures and extensions beyond those
+  listed in [docs/webgl.md](docs/webgl.md) are unsupported. WebGPU is
+  unavailable. Full WebGL2 conformance and Three.js compatibility have not been
+  established; the Khronos conformance figures are recorded in the
+  [0.2.61 record](docs/benchmarks/compatibility-2026-12-03-v0.2.61.md).
 - Service Worker navigation covers initially controlled top-level GET HTTP(S)
   loads in the same Engine, alongside controlled documents' `window.fetch()`.
   Initially uncontrolled navigation uses the existing loader, including redirects
@@ -664,7 +662,7 @@ A Cargo workspace; each stage of the pipeline is its own crate:
 | `crates/style`     | UA stylesheet, cascade (with layers), computed values, incremental restyle. |
 | `crates/layout`    | Box tree, block/inline/flex/grid/table layout, display list, incremental relayout. |
 | `crates/gfx`       | Software rasterizer, fonts and shaping, image decoding, canvas 2D backend. |
-| `crates/webgl`     | Experimental own software WebGL shader evaluator, clipping, rasterization and texture sampling. |
+| `crates/webgl`     | Experimental own software WebGL: GLSL compiler and interpreter, clipping, rasterization, textures and framebuffers. |
 | `crates/svg`       | SVG parsing and rendering. |
 | `crates/net`       | URL, HTTP/2 + HTTP/1.1, cache, cookies, CORS, WebSocket, EventSource. |
 | `crates/js`        | JavaScript engine: parser, compiler, interpreter, GC, builtins, regex, JIT front-end. |

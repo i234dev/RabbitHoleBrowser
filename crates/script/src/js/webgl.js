@@ -257,7 +257,7 @@
   function extensionNames(s) {
     const common = ['WEBGL_debug_renderer_info', 'EXT_texture_filter_anisotropic', 'OES_texture_float_linear'];
     if (s.version === 2) return common.concat(['EXT_color_buffer_float']);
-    return common.concat(['OES_standard_derivatives', 'EXT_shader_texture_lod', 'EXT_frag_depth', 'OES_element_index_uint', 'OES_vertex_array_object', 'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'OES_texture_float', 'OES_texture_half_float', 'OES_texture_half_float_linear']);
+    return common.concat(['OES_standard_derivatives', 'EXT_shader_texture_lod', 'EXT_frag_depth', 'WEBGL_draw_buffers', 'OES_element_index_uint', 'OES_vertex_array_object', 'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'OES_texture_float', 'OES_texture_half_float', 'OES_texture_half_float_linear']);
   }
   function makeExtension(ctx, s, name) {
     const proto = extensionProtos[name] || (extensionProtos[name] = (() => { const C = function () { illegal(); }; defineProperty(C, 'name', { value: name }); tag(C, name); return C.prototype; })());
@@ -273,6 +273,17 @@
       case 'WEBGL_debug_renderer_info': return s.debugInfo || (s.debugInfo = Object.create(WEBGL_debug_renderer_info.prototype));
       case 'EXT_texture_filter_anisotropic': constant('TEXTURE_MAX_ANISOTROPY_EXT', 0x84FE); constant('MAX_TEXTURE_MAX_ANISOTROPY_EXT', 0x84FF); break;
       case 'OES_standard_derivatives': constant('FRAGMENT_SHADER_DERIVATIVE_HINT_OES', 0x8B8B); break;
+      case 'WEBGL_draw_buffers':
+        for (let i = 0; i < 16; i++) { constant('COLOR_ATTACHMENT' + i + '_WEBGL', 0x8CE0 + i); constant('DRAW_BUFFER' + i + '_WEBGL', 0x8825 + i); }
+        constant('MAX_COLOR_ATTACHMENTS_WEBGL', 0x8CDF); constant('MAX_DRAW_BUFFERS_WEBGL', 0x8824);
+        method('drawBuffersWEBGL', function (buffers) {
+          required('drawBuffersWEBGL', 1, arguments);
+          if (buffers === null || (typeof buffers !== 'object' && typeof buffers !== 'function')) throw new TypeError('buffers must be iterable');
+          const list = []; for (const value of buffers) list.push(value >>> 0);
+          if (list.length > 4) { flag(s, GL.INVALID_VALUE); return; }
+          call(s, 'drawBuffers', list.length, ...list.concat([0, 0, 0, 0]).slice(0, 4));
+        });
+        break;
       case 'EXT_blend_minmax': constant('MIN_EXT', 0x8007); constant('MAX_EXT', 0x8008); break;
       case 'OES_texture_half_float': constant('HALF_FLOAT_OES', 0x8D61); break;
       case 'OES_vertex_array_object':
@@ -567,10 +578,10 @@
         case GL.SHADER_COMPILER: return true;
         case 0x85B5: if (s.version === 2) return s.currentVAO; flag(s, GL.INVALID_ENUM); return null;
         case 0x8D6B: if (s.version === 2) return 4294967294; flag(s, GL.INVALID_ENUM); return null;
-        case 0x8824: case 0x8CDF: if (s.version === 2) return 4; flag(s, GL.INVALID_ENUM); return null;
-        case 0x8826: case 0x8827: case 0x8828: { if (s.version !== 2) { flag(s, GL.INVALID_ENUM); return null; } const r = call(s, 'drawBufferAt', pname - 0x8825); return r.error ? null : r.value; }
+        case 0x8824: case 0x8CDF: if (s.version === 2 || (s.extensions && s.extensions.WEBGL_draw_buffers)) return 4; flag(s, GL.INVALID_ENUM); return null;
+        case 0x8826: case 0x8827: case 0x8828: { if (s.version !== 2 && !(s.extensions && s.extensions.WEBGL_draw_buffers)) { flag(s, GL.INVALID_ENUM); return null; } const r = call(s, 'drawBufferAt', pname - 0x8825); return r.error ? null : r.value; }
         case 0x0C02: case 0x8825: {
-          if (s.version !== 2) { flag(s, GL.INVALID_ENUM); return null; }
+          if (s.version !== 2 && !(pname === 0x8825 && s.extensions && s.extensions.WEBGL_draw_buffers)) { flag(s, GL.INVALID_ENUM); return null; }
           const r = call(s, 'bufferSelection', pname === 0x0C02); return r.error ? null : r.value;
         }
         case GL.MAX_VERTEX_ATTRIBS: return limits.maxVertexAttribs;

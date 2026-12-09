@@ -40,6 +40,7 @@ pub(crate) struct Ext {
     pub derivatives: bool,
     pub texture_lod: bool,
     pub frag_depth: bool,
+    pub draw_buffers: bool,
 }
 
 impl Default for Limits {
@@ -49,9 +50,9 @@ impl Default for Limits {
             vertex_uniform_vectors: 256,
             fragment_uniform_vectors: 224,
             varying_vectors: 15,
-            vertex_texture_units: 16,
-            texture_units: 16,
-            combined_texture_units: 32,
+            vertex_texture_units: crate::texture::MAX_TEXTURE_UNITS,
+            texture_units: crate::texture::MAX_TEXTURE_UNITS,
+            combined_texture_units: crate::texture::MAX_TEXTURE_UNITS,
             draw_buffers: 1,
             max_identifier: 1024,
             extensions: Vec::new(),
@@ -129,7 +130,7 @@ fn fold(vars: &[Var], e: &ast::Expr) -> Option<Vec<u32>> {
 /// Compiles one shader stage. `max_version` is 100 for WebGL 1 and 300 for WebGL 2.
 pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Limits) -> Result<Compiled, String> {
     let token_limit = if max_version >= 300 { 1024 } else { 256 };
-    let text = crate::preprocessor::preprocess(source, token_limit)?;
+    let text = crate::preprocessor::preprocess_with(source, token_limit, &limits.extensions)?;
     let version = if text.trim_start().starts_with("#version 300") { 300 } else { 100 };
     if version > max_version {
         return Err(format!("ERROR: 0:1: this context permits GLSL ES {max_version}, not {version}"));
@@ -151,9 +152,16 @@ pub(crate) fn compile(source: &str, vertex: bool, max_version: u32, limits: &Lim
             "GL_OES_standard_derivatives" => ext.derivatives = on,
             "GL_EXT_shader_texture_lod" => ext.texture_lod = on,
             "GL_EXT_frag_depth" => ext.frag_depth = on,
+            "GL_EXT_draw_buffers" => ext.draw_buffers = on,
             _ => {}
         }
     }
+    // gl_MaxDrawBuffers and gl_FragData only grow past 1 once the shader enables GL_EXT_draw_buffers.
+    let mut gated = limits.clone();
+    if version < 300 && !ext.draw_buffers && limits.extensions.iter().any(|e| e == "GL_EXT_draw_buffers") {
+        gated.draw_buffers = 1;
+    }
+    let limits = &gated;
     let toks = lex::lex(&text, version)?;
     let module = front::parse(&toks, version, vertex, limits, ext, &fold)?;
     if version >= 300 && !vertex {

@@ -438,12 +438,33 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         let written = |n: &str| fragment.builtins.iter().find(|b| b.0 == n).filter(|b| b.3).map(|b| b.1);
         written("gl_FragColor").or_else(|| written("gl_FragData")).map(|a| (a, Scalar::Float))
     };
+    // GL_EXT_draw_buffers (WebGL 1): gl_FragData[i] goes to draw buffer i, and gl_FragColor is
+    // broadcast to every draw buffer.
+    let mut es1_outputs = Vec::new();
+    if !es3 {
+        let data = fragment.builtins.iter().find(|b| b.0 == "gl_FragData");
+        let buffers = data.and_then(|b| b.2.array).unwrap_or(1) as usize;
+        if let (Some(data), true) = (data, buffers > 1) {
+            let colored = fragment.builtins.iter().find(|b| b.0 == "gl_FragColor").filter(|b| b.3).map(|b| b.1);
+            for loc in 1..buffers.min(4) {
+                if data.3 {
+                    es1_outputs.push((loc, data.1 + 4 * loc as u32));
+                } else if let Some(a) = colored {
+                    es1_outputs.push((loc, a));
+                }
+            }
+        }
+    }
     // Base type of the output written to each draw buffer (location).
     let mut output_kinds = [None; 4];
     if let Some((_, kind)) = color {
         output_kinds[0] = Some(kind);
     }
     let mut extra_outputs = Vec::new();
+    for &(loc, _) in &es1_outputs {
+        output_kinds[loc] = Some(Scalar::Float);
+    }
+    extra_outputs.extend(es1_outputs);
     if es3 {
         for o in used(&fragment, Storage::FragOut) {
             let kind = o.ty.element().scalar_kind().unwrap_or(Scalar::Float);
