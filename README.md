@@ -502,6 +502,14 @@ reports agent-task results supplied by the project owner for v0.1.15 on
   pause/resume, settings, session restore, private windows, print to PDF,
   developer tools (console, elements, network), automatic handling of cookie
   consent dialogs (`about:autocookies`), crash isolation per tab.
+- "Open in default browser" (main menu, `Ctrl+Shift+X`) and "Open link in
+  default browser" (first entry of the link context menu, on desktop and Android)
+  send an `http` or `https` address to the system's default browser; other
+  schemes are refused. On Linux and Windows, when RabbitHole is detected as the
+  default browser the address is copied instead. macOS does not detect this:
+  RabbitHole has no app bundle and cannot be registered as the `http` handler
+  there. On Android the app excludes itself and falls back to a chooser when no
+  other default browser is set.
 
 ## Limitations (for now)
 
@@ -570,8 +578,9 @@ Keyboard: `Ctrl+L`/`F6` focus the URL bar, `Enter` navigate, `Esc` cancel,
 `F5`/`Ctrl+R` reload, `Alt+←`/`Alt+→` or `Backspace` history, arrows /
 `PageUp`/`PageDown`/`Space`/`Home`/`End` scroll, `Ctrl+T`/`Ctrl+W` tabs,
 `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+H` history, `Ctrl+J` downloads,
-`Ctrl+Shift+J` JavaScript console, `Ctrl+±` zoom, `F11` fullscreen, `Ctrl+Q`
-quit. Typing something that is not a URL searches DuckDuckGo.
+`Ctrl+Shift+J` JavaScript console, `Ctrl+Shift+X` open in the default
+browser, `Ctrl+±` zoom, `F11` fullscreen, `Ctrl+Q` quit. Typing something
+that is not a URL searches DuckDuckGo.
 
 ### Command line
 

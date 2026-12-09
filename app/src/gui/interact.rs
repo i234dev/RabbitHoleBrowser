@@ -15,9 +15,12 @@ use winit::window::CursorIcon;
 use super::chrome::{field_shift, Action, FieldView, Menu, MenuItem, PageScrollbar, ToolButton};
 use super::content::{KeyInput, ToContent, ViewSize};
 use super::crash;
+use super::external;
 use super::omnibox;
 use super::tabstrip::{self, TabDrag};
 use super::{App, MouseDown, Panel, UiFocus};
+#[cfg(not(target_os = "android"))]
+use super::UserEvent;
 
 const LINE_SCROLL: f32 = 40.0;
 
@@ -717,6 +720,7 @@ impl App {
         let chrome = self.chrome();
         let r = chrome.button_rect(ToolButton::Menu);
         let zoom = self.tab().map(|t| t.zoom).unwrap_or(1.0);
+        let page_external = self.tab().and_then(|t| t.current_url.as_ref()).and_then(|u| external::external_url(&u.to_string())).is_some();
         let mut items = vec![
             MenuItem::new("New tab", Action::NewTab).key("Ctrl+T"),
             MenuItem::new("New window", Action::NewWindow).key("Ctrl+N"),
@@ -733,6 +737,7 @@ impl App {
             MenuItem::new("Save page as PDF…", Action::PrintPdf).key("Ctrl+P"),
             MenuItem::new("Reader view", Action::ReaderView).key("F9").disabled(!self.reader_available()),
             MenuItem::new("Page text", Action::ViewText),
+            MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).key("Ctrl+Shift+X").disabled(!page_external),
             MenuItem::new("Developer tools", Action::ToggleDevtools).key("F12"),
             MenuItem::new(if self.settings.javascript { "Disable JavaScript" } else { "Enable JavaScript" }, Action::ToggleJavaScript).sep(),
             self.ads_menu_item(),
@@ -743,12 +748,17 @@ impl App {
             MenuItem::new("Quit", Action::Quit).key("Ctrl+Q").sep(),
         ];
         if chrome.mobile {
+            if cfg!(target_os = "android") {
+                // On Android the entry sits after "Open with…" instead.
+                items.retain(|i| i.action != Action::OpenInDefaultBrowser);
+            }
             let label = if self.is_bookmarked() { "Remove bookmark" } else { "Bookmark this page" };
             items.insert(5, MenuItem::new(label, Action::ToggleBookmark));
             if cfg!(target_os = "android") {
                 items.insert(6, MenuItem::new("Share…", Action::SharePage));
                 items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
-                items.insert(8, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                items.insert(8, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
+                items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
             }
         }
         let m = if chrome.mobile {
@@ -791,6 +801,47 @@ impl App {
         super::android::open_with(&url);
         #[cfg(not(target_os = "android"))]
         self.clipboard_set(&url);
+    }
+
+    /// Send `url` (the page or a link) to the system's default browser.
+    /// Only http(s) goes out. On desktop, when RabbitHole itself is the
+    /// default browser the address is copied instead of launched; Android
+    /// excludes this app on the Java side.
+    fn open_in_default_browser(&mut self, url: &str) {
+        let Some(url) = external::external_url(url) else {
+            self.set_status("Only http and https pages can be opened in another browser");
+            return;
+        };
+        #[cfg(target_os = "android")]
+        {
+            super::android::open_in_default_browser(&url);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(proxy) = self.proxy.clone() else {
+                self.set_status("Cannot open another browser right now");
+                return;
+            };
+            // Detecting the default browser and spawning run processes: off the UI thread.
+            let spawned = std::thread::Builder::new().name("open-default-browser".into()).spawn(move || {
+                let default_is_us = external::rabbithole_is_default() == Some(true);
+                let result = if default_is_us { Ok(()) } else { external::open_in_default_browser(&url) };
+                let _ = proxy.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
+                    if default_is_us {
+                        app.clipboard_set(&url);
+                        app.set_status("RabbitHole is the default browser; the address was copied instead");
+                    } else {
+                        match result {
+                            Ok(()) => app.set_status("Opened in the default browser"),
+                            Err(e) => app.set_status(e),
+                        }
+                    }
+                })));
+            });
+            if spawned.is_err() {
+                self.set_status("Could not start the default browser");
+            }
+        }
     }
 
     /// Mobile tab switcher: every tab, then New tab / Close tab.
@@ -853,14 +904,7 @@ impl App {
         let (back, fwd) = self.tab().map(|t| (t.can_go_back(), t.can_go_forward())).unwrap_or((false, false));
         let mut items = Vec::new();
         if let Some(l) = &link {
-            items.push(MenuItem::new("Open link in new tab", Action::OpenInNewTab(l.clone())));
-            items.push(MenuItem::new("Open link in new window", Action::OpenInNewWindow(l.clone())));
-            items.push(MenuItem::new("Open link in private window", Action::OpenInPrivateWindow(l.clone())));
-            items.push(MenuItem::new("Save link as…", Action::SaveUrl(l.clone())));
-            items.push(MenuItem::new("Copy link address", Action::CopyLink(l.clone())));
-            if cfg!(target_os = "android") {
-                items.push(MenuItem::new("Share link…", Action::ShareLink(l.clone())));
-            }
+            items.extend(link_menu_items(l, cfg!(target_os = "android")));
         }
         if let Some(img) = &image {
             items.push(MenuItem::new("Open image in new tab", Action::OpenInNewTab(img.clone())).sep());
@@ -975,6 +1019,11 @@ impl App {
             Action::SharePage => self.share_page(),
             Action::ShareLink(u) => self.share_text("", &u.to_string()),
             Action::OpenWith => self.open_page_with(),
+            Action::OpenInDefaultBrowser => {
+                let url = self.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).unwrap_or_default();
+                self.open_in_default_browser(&url);
+            }
+            Action::OpenLinkInDefaultBrowser(u) => self.open_in_default_browser(&u.to_string()),
             Action::SelectOption(node, index) => self.send_active(ToContent::SelectOption { node, index }),
             Action::ToggleBookmark => self.toggle_bookmark(),
             Action::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
@@ -1142,6 +1191,10 @@ impl App {
                     "q" => return self.shutdown(event_loop),
                     "w" if shift => return self.shutdown(event_loop),
                     "w" => return self.close_tab(idx, event_loop),
+                    "x" if shift => {
+                        let url = self.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).unwrap_or_default();
+                        return self.open_in_default_browser(&url);
+                    }
                     "t" if shift => return self.reopen_closed_tab(),
                     "t" => {
                         self.new_tab(None, false);
@@ -1742,5 +1795,52 @@ mod scrollbar_tests {
         assert!(app.scrollbar_drag.is_none(), "content no longer overflows");
         assert!(app.page_scrollbar().is_none());
         assert!(!app.press_page_scrollbar(MouseButton::Left, 995.0, 200.0));
+    }
+}
+
+/// The link part of the context menu: "Open link in default browser" first
+/// and prominent (disabled unless the link is http/https), then the usual
+/// link actions.
+pub(crate) fn link_menu_items(l: &Url, android: bool) -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem::new("Open link in default browser", Action::OpenLinkInDefaultBrowser(l.clone())).prominent().disabled(external::external_url(&l.to_string()).is_none()),
+        MenuItem::new("Open link in new tab", Action::OpenInNewTab(l.clone())).sep(),
+        MenuItem::new("Open link in new window", Action::OpenInNewWindow(l.clone())),
+        MenuItem::new("Open link in private window", Action::OpenInPrivateWindow(l.clone())),
+        MenuItem::new("Save link as…", Action::SaveUrl(l.clone())),
+        MenuItem::new("Copy link address", Action::CopyLink(l.clone())),
+    ];
+    if android {
+        items.push(MenuItem::new("Share link…", Action::ShareLink(l.clone())));
+    }
+    items
+}
+
+#[cfg(test)]
+mod link_menu_tests {
+    use super::*;
+
+    #[test]
+    fn link_menu_order() {
+        let l = Url::parse("https://example.test/a").unwrap();
+        for android in [false, true] {
+            let items = link_menu_items(&l, android);
+            assert_eq!(items[0].label, "Open link in default browser");
+            assert!(items[0].prominent && items[0].enabled);
+            assert_eq!(items[0].action, Action::OpenLinkInDefaultBrowser(l.clone()));
+            assert_eq!(items[1].label, "Open link in new tab");
+            assert!(items[1].separator_before && !items[1].prominent);
+            assert_eq!(items.iter().any(|i| i.label == "Share link…"), android);
+            assert_eq!(items.iter().filter(|i| i.prominent).count(), 1);
+        }
+    }
+
+    #[test]
+    fn non_http_links_disable_the_default_browser_entry() {
+        for bad in ["file:///etc/hosts", "javascript:void(0)", "mailto:a@example.test", "about:blank"] {
+            let items = link_menu_items(&Url::parse(bad).unwrap(), false);
+            assert_eq!(items[0].label, "Open link in default browser");
+            assert!(!items[0].enabled, "{bad}");
+        }
     }
 }

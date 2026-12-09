@@ -248,6 +248,10 @@ pub enum Action {
     ShareLink(Url),
     /// Android: open the current page in another browser or app.
     OpenWith,
+    /// Open the current page in the system's default browser (http/https only).
+    OpenInDefaultBrowser,
+    /// Open a link in the system's default browser (http/https only).
+    OpenLinkInDefaultBrowser(Url),
     SelectOption(NodeId, usize),
     ToggleBookmark,
     ToggleBookmarksBar,
@@ -282,11 +286,13 @@ pub struct MenuItem {
     pub action: Action,
     pub enabled: bool,
     pub separator_before: bool,
+    /// Drawn in the accent colour and bold (the entry to reach for first).
+    pub prominent: bool,
 }
 
 impl MenuItem {
     pub fn new(label: &str, action: Action) -> MenuItem {
-        MenuItem { label: label.into(), shortcut: String::new(), action, enabled: true, separator_before: false }
+        MenuItem { label: label.into(), shortcut: String::new(), action, enabled: true, separator_before: false, prominent: false }
     }
     pub fn key(mut self, shortcut: &str) -> MenuItem {
         self.shortcut = shortcut.into();
@@ -294,6 +300,10 @@ impl MenuItem {
     }
     pub fn disabled(mut self, disabled: bool) -> MenuItem {
         self.enabled = !disabled;
+        self
+    }
+    pub fn prominent(mut self) -> MenuItem {
+        self.prominent = true;
         self
     }
     pub fn sep(mut self) -> MenuItem {
@@ -334,7 +344,9 @@ impl Menu {
         }
         for it in &items {
             let sc = if mobile || it.shortcut.is_empty() { 0.0 } else { fonts.measure(font, UI_FONT * s, &it.shortcut) + 28.0 * s };
-            w = w.max(fonts.measure(font, UI_FONT * s, &it.label) + sc + pad * 2.0);
+            // A prominent label is drawn bold, which is wider.
+            let label = fonts.measure(font, UI_FONT * s, &it.label) * if it.prominent { 1.15 } else { 1.0 };
+            w = w.max(label + sc + pad * 2.0);
         }
         w = w.min(win_w - 8.0 * s).max(40.0 * s);
         let max_visible = (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 24);
@@ -393,7 +405,7 @@ impl Menu {
         }
     }
 
-    pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32) {
+    pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
         let p = pal();
         let r = self.rect;
         canvas.fill_rounded_rect(Rect::new(r.x + 2.0 * s, r.y + 3.0 * s, r.w, r.h), 6.0 * s, p.shadow);
@@ -410,8 +422,15 @@ impl Menu {
                 canvas.fill_rounded_rect(Rect::new(r.x + 4.0 * s, row.y, r.w - 8.0 * s, row.h), 4.0 * s, p.hover_bg);
             }
             let baseline = row.y + (row.h + m.ascent - m.descent) / 2.0;
-            let color = if it.enabled { p.text } else { p.text_disabled };
-            canvas.draw_text(fonts, font, size, &it.label, r.x + 16.0 * s, baseline, color);
+            let prominent = it.prominent && it.enabled;
+            let color = if prominent {
+                p.accent
+            } else if it.enabled {
+                p.text
+            } else {
+                p.text_disabled
+            };
+            canvas.draw_text(fonts, if prominent { bold } else { font }, size, &it.label, r.x + 16.0 * s, baseline, color);
             if !it.shortcut.is_empty() {
                 let w = fonts.measure(font, size, &it.shortcut);
                 canvas.draw_text(fonts, font, size, &it.shortcut, r.right() - 16.0 * s - w, baseline, p.text_muted);

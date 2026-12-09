@@ -345,6 +345,34 @@ public class MainActivity extends NativeActivity {
     }
 
     /**
+     * Open {@code url} in the user's default browser. When there is no
+     * default, or it is this app or the system resolver, fall back to the
+     * {@link #openWith} chooser (which excludes this app).
+     */
+    public void openInDefaultBrowser(String url) {
+        runOnUiThread(() -> {
+            try {
+                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                view.addCategory(Intent.CATEGORY_BROWSABLE);
+                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                android.content.pm.ResolveInfo ri = getPackageManager().resolveActivity(view, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+                if (ri != null && ri.activityInfo != null) {
+                    String pkg = ri.activityInfo.packageName;
+                    String name = ri.activityInfo.name == null ? "" : ri.activityInfo.name;
+                    if (pkg != null && !pkg.equals(getPackageName()) && !pkg.equals("android") && !name.contains("ResolverActivity")) {
+                        view.setPackage(pkg);
+                        startActivity(view);
+                        return;
+                    }
+                }
+            } catch (RuntimeException e) {
+                // Fall through to the chooser.
+            }
+            openWith(url);
+        });
+    }
+
+    /**
      * Ask the launcher to pin a shortcut that opens {@code url} in this app
      * (API 26+). The icon is given as ARGB pixels. Returns false when the
      * launcher cannot pin shortcuts.

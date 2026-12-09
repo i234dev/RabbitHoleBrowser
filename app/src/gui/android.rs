@@ -576,6 +576,15 @@ pub fn open_with(url: &str) {
     });
 }
 
+/// "Open in default browser": the default browser app, or the chooser when
+/// there is none (or it is this app).
+pub fn open_in_default_browser(url: &str) {
+    with_activity(|env, a| {
+        let u: JObject = env.new_string(url)?.into();
+        env.call_method(a, jni_str!("openInDefaultBrowser"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::from(&u)]).map(|_| ())
+    });
+}
+
 /// Whether the launcher can pin shortcuts.
 pub fn can_pin_shortcut() -> bool {
     with_activity(|env, a| env.call_method(a, jni_str!("canPinShortcut"), jni_sig!("()Z"), &[])?.z()).unwrap_or(false)

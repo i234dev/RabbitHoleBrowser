@@ -671,13 +671,13 @@ impl App {
             }
         }
         if let Some(m) = &self.dropdown {
-            m.draw(&mut self.canvas, &fonts, self.ui_font, s);
+            m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
         }
         if let Some(m) = &self.menu {
-            m.draw(&mut self.canvas, &fonts, self.ui_font, s);
+            m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
         }
         if let Some(m) = &self.context_menu {
-            m.draw(&mut self.canvas, &fonts, self.ui_font, s);
+            m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
         }
     }
 }

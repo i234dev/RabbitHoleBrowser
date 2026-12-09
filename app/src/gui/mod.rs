@@ -19,6 +19,7 @@ pub mod crash;
 pub mod crash_native;
 pub mod browsing_context;
 pub mod downloads;
+pub mod external;
 pub mod input;
 mod interact;
 mod adblock_ui;
