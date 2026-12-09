@@ -1,0 +1,442 @@
+# Multiprocess architecture and sandboxing
+
+Status: design, with milestone 1 in progress (see [Milestones](#milestones)).
+This is ROADMAP phase 4. Until the milestones below ship and are on by
+default, everything still runs in one process, as the README security notice
+says.
+
+This document describes where RabbitHole is going, what each step changes in
+the code, and what each step does not protect against. File paths are relative
+to the repository root.
+
+## Today (single process)
+
+- The UI (winit window, tab strip, omnibox, settings, history, bookmarks,
+  downloads list, crash reports) runs on the main thread: `app/src/gui/mod.rs`.
+- Every tab's engine runs on a content thread of its own
+  (`app/src/gui/content/worker.rs`, started by `ContentHandle::spawn` in
+  `app/src/gui/content/mod.rs`). The UI sends `ToContent` messages and receives
+  `FromContent` messages through a `Sink` callback, including rasterized
+  `Frame`s (`app/src/gui/content/frame.rs`).
+- Navigation loads run on a `rabbithole-load` thread per navigation
+  (`app/src/gui/loader.rs`), which also parses the document.
+- Network, cookies, the HTTP cache, localStorage, IndexedDB, Cache Storage,
+  downloads, the ad blocker and the JavaScript and WebAssembly JITs all live in
+  the same process and are shared between tabs through `Arc`s handed out in
+  `ContentConfig`.
+- A Rust panic in a tab ends only that tab's thread (`rabbithole_js::panics::catch`
+  in `worker::run`); the UI shows the crash page and starts a new thread
+  (`App::restart_content`). A memory-safety bug (a JIT bug, an `unsafe` bug, a
+  native decoder crash) kills the whole browser, and an exploited bug has the
+  user's full privileges: every cookie, every file the user can read, the
+  network.
+
+The content-thread message seam is the natural process boundary: the protocol
+is already asynchronous and owned-data, and the cross-window operations already
+go through one trait (`WindowHost`, `crates/script/src/windows.rs`).
+
+## Threat model
+
+Attacker: a web page (or an ad or iframe inside it) that finds and exploits a
+bug in the engine (parser, layout, JS VM, JIT, wasm, image or media decoder)
+and runs arbitrary native code in the process that renders it.
+
+Goals of the design, in order:
+
+1. **Contain crashes.** A renderer crash (panic, segfault, abort, OOM kill)
+   loses that renderer's tabs only; the browser shows a crash page with Reload
+   and keeps running.
+2. **Contain compromise to the OS.** A compromised renderer cannot read or
+   write the user's files, open network connections of its own, start
+   programs, or talk to other local services. (Milestone 2 onwards.)
+3. **Contain compromise to its sites.** A compromised renderer cannot read
+   cookies, storage or page contents of other sites. This needs site isolation
+   (one site per renderer) **and** brokered network and storage with per-origin
+   checks in the browser process; until both exist, goal 3 is not met.
+
+Explicitly out of scope (for now):
+
+- Bugs in the browser process itself (UI, IPC decoding, network stack in the
+  browser): the browser process is trusted and unsandboxed. IPC decoding must
+  therefore treat every byte from a renderer as hostile (bounded lengths, no
+  panics on bad input, unknown tags rejected).
+- Side channels (Spectre-style reads within a renderer, timing attacks across
+  processes). Site isolation is the mitigation for cross-site reads; we do not
+  promise more.
+- Kernel and driver exploits from inside the sandbox. The seccomp filter
+  reduces the kernel surface but is not a guarantee.
+- Same-site attacks: two pages of the same site share a renderer by design.
+- Malicious extensions (there are none) and local attackers with the user's
+  account.
+- The GPU path (ROADMAP phase 3) and WebGL run in the renderer as software
+  today; a GPU process is a later step.
+
+## Process model
+
+### Browser process
+
+The binary started by the user. It owns:
+
+- the UI and window, input routing, the tab strip, about: pages;
+- profile data: cookies (`cookies.txt`), history, bookmarks, session,
+  settings, downloads list, crash reports;
+- the network stack (milestone 2): `Fetcher`, connection pools, TLS, DNS,
+  the HTTP cache, the ad blocker, CORS and cookie decisions;
+- storage (milestone 2): localStorage, IndexedDB, Cache Storage, per origin;
+- the browsing-context registry (`app/src/gui/browsing_context.rs`), which
+  already enforces opener, group, name and origin rules;
+- downloads and file pickers (writing files the user chose);
+- permissions (notifications, clipboard writes) and the renderer pool.
+
+### Renderer processes
+
+The same executable started as `rabbithole --renderer` with an inherited IPC
+socket. A renderer hosts one or more tabs' content workers (one
+`worker::run` thread per tab, exactly as today) and everything that runs on
+them: DOM, style, layout, paint, JS and wasm (with their JITs), Web Workers,
+service-worker realms, media decoding, WebGL (software).
+
+**Site isolation.** The renderer for a top-level document is chosen by its
+*site key*: `scheme + "://" + registrable domain`, from
+`rabbithole_net::url::site_of` (`crates/net/src/url.rs`). For example
+`https://a.example.com/x` and `https://b.example.com/y` share
+`https://example.com`; `http://example.com` is a different site from
+`https://example.com`. Special cases:
+
+- `about:`, `data:` and other opaque origins: their own renderer, except
+  `about:blank` popups, which stay with their opener (same origin).
+- Internal pages generated by the UI (`LoadHtml`): a dedicated "internal"
+  renderer key, never shared with web content.
+- `file:` URLs: one `file://` key (all local files share a renderer).
+- IP addresses and `localhost`: the host itself.
+
+`site_of` approximates eTLD+1 without the full public suffix list (it knows
+two-label suffixes such as `co.uk`). Hosting domains with many owners
+(`*.github.io`, `*.blogspot.com`) are therefore one site today. This is a known
+isolation gap; the fix is a compiled-in public suffix list.
+
+**Per-tab fallback.** `RH_PROCESS_MODEL=per-tab` gives every tab its own
+renderer regardless of site, without cross-site navigation swaps. It is the
+first step of milestone 1 and a debugging aid.
+
+**Process swaps.** When a tab navigates to a different site, the browser
+starts (or reuses) a renderer for the new site and moves the tab there, the
+same way `App::restart_content` already replaces a content thread (new epoch,
+messages from the old one ignored). Swap points:
+
+- UI navigations (omnibox, bookmarks, history, back/forward to another
+  document): `App::navigate_tab` and friends, before sending
+  `ToContent::Navigate`.
+- Page-initiated navigations already come back to the UI as
+  `FromContent::Navigate`, which the UI routes; the swap happens there.
+- Server redirects to another site: with network in the renderer
+  (milestone 1) the redirect is followed inside the renderer and the document
+  commits there; the browser sees `FromContent::Committed` with a foreign
+  site and reloads the URL in the right renderer (one extra request). With
+  the brokered network (milestone 2) the browser sees the redirect before the
+  commit and swaps first.
+- `about:blank` popups and same-site `window.open` stay in the opener's
+  renderer; cross-site popups get the target site's renderer and talk to the
+  opener through the browser-side registry (as today, with IPC in between).
+
+**Cross-site iframes.** In milestones 1 and 2 an iframe renders in its
+parent's process, whatever its site (`crates/engine/src/frames.rs` builds the
+child document in the same engine). A compromised renderer can therefore read
+cross-site iframe content (and, with milestone 2, the network broker grants
+the renderer the iframe's origin for requests it makes on the iframe's
+behalf). This is the main remaining isolation gap; the fix is out-of-process
+iframes (OOPIF), which need cross-process layout of the frame box, input
+routing, and `postMessage` between frame trees. It is a later milestone.
+
+**Process limit.** Each renderer costs memory (see [Measurements](#measurements)).
+`RH_RENDERER_LIMIT` (default 12 on desktop, 4 on Android) caps the number of
+renderers. Beyond it, a new site shares the renderer with the fewest live tabs
+(never the internal-pages renderer); sharing is logged and visible in
+`about:processes` (to be added). On Android the limit also drops when the
+system reports memory pressure (`ToContent::TrimMemory` already exists): idle
+background renderers are terminated and their tabs reloaded when shown.
+
+### Utility processes (later)
+
+- A GPU process when ROADMAP phase 3 lands (compositing and WebGL on the GPU).
+- An audio/media process: the audio mixer (`crates/media/src/audio`) is a
+  process-wide singleton that opens the device. In a sandboxed renderer the
+  device is not reachable; PCM goes to the browser (or an audio process) over
+  a shared-memory ring, and the media clock comes back.
+
+## IPC
+
+### Transport
+
+| Platform | Channel | Handle passing |
+|---|---|---|
+| Linux | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
+| macOS | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
+| Windows (later) | anonymous named pipe pair, handle inherited | `DuplicateHandle` into the child |
+| Android (later) | bound service; `ParcelFileDescriptor` of a socketpair passed over Binder once, then the same stream protocol | `SCM_RIGHTS` on the socket |
+
+One socket per renderer process. The browser keeps a writer thread (draining
+an mpsc queue) and a reader thread per renderer. Messages are framed as
+`u32 length + u8 kind + payload`, length capped (64 MiB; frame pixels never go
+through the socket). The child is started with `std::process::Command` on
+`std::env::current_exe()`, argument `--renderer`, with the socket duplicated to
+fd 3 in `pre_exec`; on Linux `PR_SET_PDEATHSIG(SIGKILL)` makes it die with the
+browser, and on every platform a renderer exits when its socket reaches EOF.
+
+### Serialization
+
+A small hand-written binary codec (`app/src/gui/ipc/wire.rs`): little-endian
+integers, length-prefixed strings and byte vectors, tagged enums, explicit
+`Encode`/`Decode` impls for every type carried by `ToContent`, `FromContent`
+and the envelope. No new dependency: serde is not derived anywhere in the
+engine crates today, and a codec under our control makes the "every byte is
+hostile" rule easy to audit (every length is checked against the remaining
+input and a cap; decoding never panics). A round-trip test covers every
+message variant, and the match in the encoder is exhaustive so a new variant
+cannot be added without a codec.
+
+Types that are not plain data today and how they cross:
+
+- `Request.redirect_check` (a closure, set only by script `fetch()` in
+  `crates/script/src/node.rs`): never crosses in milestone 1 (only
+  navigations cross, which never carry one); in milestone 2 the browser asks
+  the renderer at each redirect (a synchronous callback over IPC).
+- `&'static str` fields (`Loading`, `Hover.cursor`, `MemReport`): mapped to
+  known values on decode (unknown → a default).
+- `Favicon(Arc<Image>)`: rasterized to RGBA.
+- `DownloadEvent::Ask { reply }` and `Started { control }`: downloads run in
+  the browser process (below), so these never cross.
+- `Frame.video` (a live `VideoReader` into the decoder): see Frames.
+- `Frame.raster_timing`: diagnostics only, dropped across processes.
+
+### Frames and shared memory
+
+A frame canvas is about `width × 2·height × 4` bytes (overscan of half a
+viewport above and below, `OVERSCAN` in `worker.rs`): about 7.7 MB at
+1200×800, 30 MB at 2560×1440 ×2. Copying that through a socket at 60 Hz is not
+acceptable, so pixels go through shared memory:
+
+- The renderer allocates frame buffers as anonymous shared memory
+  (`memfd_create` on Linux; `shm_open` + immediate `shm_unlink` on macOS;
+  `ashmem`/`ASharedMemory` on Android; a pagefile-backed section on Windows),
+  sends the descriptor once per buffer with `SCM_RIGHTS`, and from then on only
+  a buffer id with each frame.
+- The browser maps each buffer read-only. The `Frame` the UI gets has its
+  canvas backed by the mapping (zero copy). When the UI drops the frame, the
+  browser sends `Release(buffer)` and the renderer may paint into it again.
+  The renderer keeps a small pool per tab (normally 2, at most 3 buffers;
+  resized buffers are replaced).
+- Layer bands (`PageLayer`, `crates/layout/src/paint.rs`) are usually small
+  and go inline in milestone 1; they move to the same pool if measurements
+  show it matters.
+- The renderer never maps browser memory. A renderer that keeps writing into a
+  buffer it does not own any more can only corrupt its own tab's image.
+
+Video: today the UI pulls decoded pictures from the decoder at present time
+(`VideoLayer::present` in `frame.rs`), which needs the decoder in the browser
+process. Across processes the renderer composites the video plane itself and
+sends a frame per video picture (`VideoReady` becomes a repaint in the
+renderer). This costs a full-frame paint per video picture; a dedicated
+video shared-memory ring that the UI composites, as today, is the follow-up.
+
+### Synchronous calls
+
+Some engine operations need an answer from the browser before script
+continues. They are request/response messages with an id; the calling
+renderer thread blocks on a reply channel (other renderer threads keep
+running, so two tabs in one renderer cannot deadlock each other):
+
+- `WindowHost` (`open`, `info`, `navigate`, `focus`, `close`, `set_name`,
+  `post_message`, `disown`, `document_changed`) and the registry calls made by
+  the worker (`ready`, `acknowledge`, `prepare_blank`, `allow_javascript`). A
+  `RemoteWindowHost` in the renderer forwards them; the browser runs the
+  existing `RendererWindowHost` checks for the (tab, epoch) the connection
+  owns. A renderer can only act for tabs the browser placed in it.
+- `document.cookie` get and set (milestone 1 cookie broker, below).
+- localStorage get/set/keys/estimate, IndexedDB and Cache Storage operations
+  (milestone 2).
+- Sync XHR: in milestone 2 it is a normal brokered fetch whose caller waits.
+
+The browser never blocks on a renderer.
+
+### Liveness and crashes
+
+- Busy tracking (`ContentHandle::busy_for`, the "page not responding" bar):
+  the renderer reports busy-start and idle transitions per tab, with the
+  elapsed time, and the browser keeps the same `busy` atomic as today.
+- A panic in one tab's thread is still caught in the renderer and reported as
+  `FromContent::Crashed` (the process keeps its other tabs).
+- When a renderer process dies (EOF on its socket, then `waitpid` for the exit
+  status or signal), the browser sends `FromContent::Crashed("renderer process
+  exited: signal 11")` for each of its tabs. The existing UI path
+  (`crash::save_tab_crash`, `restart_content`, `pages::error_page` with the
+  "This tab crashed" page and Reload) does the rest; the replacement content
+  starts in a fresh renderer.
+- "Stop" on a hung tab whose renderer hosts only that tab kills the process
+  instead of abandoning a thread.
+- The panic text of a renderer comes from the message, since
+  `crash::save_tab_crash` cannot look up another process's panic slot.
+
+## What moves where
+
+| Component | Milestone 1 | Milestone 2 |
+|---|---|---|
+| DOM, style, layout, paint, JS, wasm, JITs | renderer | renderer (sandboxed) |
+| Navigation and subresource fetches | renderer (own `Fetcher`, memory HTTP cache) | browser, brokered |
+| Cookies | browser, brokered (`CookieStore` trait in `crates/net`) | browser |
+| localStorage, IndexedDB, Cache Storage | renderer, in memory, seeded read-only from the profile; not persisted | browser, brokered per origin |
+| HTTP disk cache | browser only (renderers use memory caches) | browser |
+| Ad blocker | renderer (loads the bundled and profile lists at start) | browser (network side); cosmetic filtering stays in the renderer |
+| Downloads, "Save as", Print to PDF | browser (renderer sends the request or the bytes) | browser |
+| WebSocket, EventSource | renderer | browser, brokered as streams |
+| WebRTC (UDP) | renderer | not available in a sandboxed renderer until brokered |
+| Audio output | renderer (own mixer) | browser or audio process (later); silent in a sandboxed renderer until then |
+| Fonts | renderer scans system fonts at start | same, before entering the sandbox |
+| Time zone data, `/dev/urandom` | lazily on use | preloaded before entering the sandbox (`getrandom` syscall afterwards) |
+
+### Network broker (milestone 2)
+
+All HTTP goes through one private function, `Fetcher::run`
+(`crates/net/src/fetch.rs`), which does redirects, cookies, CORS, the blocker
+and the HTTP cache, and opens sockets only through `transport::connect`
+(`crates/net/src/transport.rs`). The broker cuts at `Fetcher::run`: in a
+renderer the `Fetcher` carries a remote endpoint, `run` sends the request to
+the browser, and the response head and body come back as a stream (32 KiB
+chunks, the existing `ApiBodyStream` demand protocol) over the IPC socket.
+The browser runs the real `Fetcher::run` with:
+
+- an initiator origin check: the renderer may only claim an initiator whose
+  site is its own site key (or, until OOPIF, one of its iframes' sites, which
+  the browser learns from the frame tree the renderer reports; this is the
+  documented gap);
+- cookies attached and stored in the browser only; `document.cookie` answers
+  only for the renderer's sites, without `HttpOnly` cookies;
+- CORS and CORB-like checks in the browser: no-cors responses of types a page
+  cannot use (JSON, HTML, XML to a cross-site no-cors request) are emptied
+  before they reach the renderer.
+
+WebSocket (`crates/net/src/websocket.rs`, which calls `transport::connect`
+itself) and EventSource are brokered the same way as streams. `file:` URLs
+are read by the browser and only for top-level `file:` documents the user
+opened. WebRTC data channels stay disabled in sandboxed renderers until UDP is
+brokered.
+
+## JIT policy per process
+
+The baseline JIT (`crates/jit/src/lib.rs`, `ExecMem`) is already W^X on Linux,
+Android and Windows: code is written into a `PROT_READ|PROT_WRITE` mapping and
+switched to `PROT_READ|PROT_EXEC` with `mprotect`; it never maps RWX. On Apple
+silicon it uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np`.
+
+- Renderers: JIT allowed. The Linux seccomp filter allows `mmap`/`mprotect`
+  but rejects any call that asks for `PROT_WRITE|PROT_EXEC` together, so a
+  compromised renderer cannot create RWX memory through the syscall interface
+  either. On macOS the Seatbelt profile allows `MAP_JIT` (a hardened-runtime
+  build needs the `com.apple.security.cs.allow-jit` entitlement).
+- Browser process: no page JIT runs there. The JIT memory functions stay
+  linked (one binary), but no page script runs in the browser process once
+  milestone 1 is on.
+- A per-site "JIT off" switch (`RABBITHOLE_JIT=off` per renderer) is cheap to
+  add later for a stricter mode.
+
+## Sandbox per platform
+
+The renderer enters the sandbox after its warm-up, before it accepts any
+page: fonts scanned, time zone table loaded, random seed taken, IPC socket
+and shared-memory buffers set up. After that it has no way to open files.
+
+### Linux
+
+1. **seccomp-bpf** (`prctl(PR_SET_NO_NEW_PRIVS)`, then
+   `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC)` so every
+   thread is covered). A hand-written BPF allowlist (no new dependency;
+   x86-64 and aarch64 syscall numbers from `libc`). The filter checks the
+   architecture first and kills on mismatch. Allowed: memory (`mmap`,
+   `munmap`, `mprotect`, `madvise`, `mremap`, `brk`) with the W+X argument
+   check; threads (`clone` with thread flags only, `clone3` returning `ENOSYS`
+   so libc falls back, `futex`, `set_robust_list`, `rseq`, `sched_yield`,
+   `sched_getaffinity`, `exit`, `exit_group`); time (`clock_gettime`,
+   `clock_nanosleep`, `nanosleep`, `gettimeofday`); I/O on existing descriptors
+   (`read`, `write`, `readv`, `writev`, `pread64`, `close`, `lseek`, `fstat`,
+   `sendmsg`, `recvmsg`, `recvfrom`, `sendto` with a null address, `poll`,
+   `ppoll`, `epoll_*`, `eventfd2`, `pipe2`, `dup`, `fcntl` without `F_SETOWN`);
+   signals (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`,
+   `tgkill` on itself); `getrandom`, `getpid`, `gettid`, `prctl(PR_SET_NAME)`,
+   `memfd_create` (frame buffers), `ftruncate`. Everything else returns
+   `EPERM`, in particular `open`, `openat`, `socket`, `connect`, `bind`,
+   `execve`, `ptrace`, `kill` of other processes. `EPERM` rather than kill makes
+   missing entries visible in logs during development; `RH_SANDBOX_STRICT=1`
+   switches unknown syscalls to `SECCOMP_RET_KILL_PROCESS`.
+2. **Landlock** (kernel 5.13+, when available): an empty ruleset that handles
+   every filesystem access right, as defence in depth. If Landlock is missing
+   the renderer still runs with seccomp only (logged).
+3. **Namespaces** are not used in milestone 2: unprivileged user namespaces are
+   disabled or restricted by AppArmor on current Ubuntu, so they cannot be the
+   base layer. A network namespace would be a later addition where available.
+
+### macOS
+
+`sandbox_init` with an SBPL profile string (the API Chrome's and WebKit's
+sandboxes build on; deprecated in the headers but still supported). The
+profile: `(deny default)`, allow `process-info*` on self, `sysctl-read` of a
+few names, `mach-lookup` of nothing (or the minimum the font and time zone
+code needs after warm-up, found by testing), `file-read*` of nothing after
+warm-up, `ipc-posix-shm` for our own buffers, signals to self, and
+`dynamic-code-generation` for the JIT. No `network*`, no `file-write*`, no
+`process-exec`, no `process-fork`. A failure to apply the profile aborts the
+renderer (it does not run unsandboxed).
+
+### Windows (later milestone)
+
+The renderer is started with a restricted token (deny-only SIDs, low integrity
+level) inside a job object (no child processes, no desktop switching, UI
+restrictions), ideally in an AppContainer with no capabilities, and with
+`PROCESS_MITIGATION_DYNAMIC_CODE_POLICY` *off* (the JIT needs it) but
+`ProhibitDynamicCode` replaced by the W^X discipline the JIT already has.
+Handles (pipe, sections) are duplicated into the child explicitly.
+
+### Android (later milestone)
+
+Renderers are `<service android:isolatedProcess="true"
+android:process=":renderer0">` entries in `app-android/android/AndroidManifest.xml`
+(a fixed number of slots, as Chrome does). An isolated process has no
+permissions, no network and no app data directory. The service loads the same
+`librabbithole.so` and calls a renderer entry over JNI with the
+`ParcelFileDescriptor` of the IPC socket it receives through Binder. Memory:
+the phones in use have 3–4 GB; with ~60–120 MB per renderer measured on
+desktop (to be confirmed on the phones), the default limit is 4 renderers, and
+the browser shares renderers before that when `onTrimMemory` reports pressure.
+The thread-local key budget (`docs/android-tls-keys.md`) is per process, so a
+renderer gets its own 128 keys.
+
+## Milestones
+
+1. **Out-of-process renderer behind a flag** (`RH_MULTIPROCESS=1`, default
+   off), Linux and macOS. Renderer mode in the same binary, the codec, socket
+   framing, frame shared memory, remote `ContentHandle`, remote `WindowHost`,
+   downloads in the browser, cookie broker, crash → crash page, per-tab
+   processes then site-keyed reuse with swaps. Network in the renderer.
+2. **Sandbox and brokers**, Linux and macOS: seccomp-bpf + Landlock,
+   Seatbelt; network, storage and downloads through the browser; tests that
+   a sandboxed renderer cannot open a file or a socket.
+3. **Android**: isolated-process renderer services, memory policy.
+4. **Windows**: named pipes, restricted token, job object, AppContainer.
+5. **Out-of-process iframes.**
+6. **Default on**, after measurements on all platforms, then drop the README
+   security notice to what is still true.
+
+With the flag off nothing changes: `ContentHandle::spawn` starts a thread as
+today.
+
+## Measurements
+
+None yet. Each row will give the date, machine, build profile, page and
+conditions.
+
+| Measure | Value | Conditions |
+|---|---|---|
+
+## Status of this document
+
+Written 2026-12-09 for 0.2.65 (branch `security-065`). Sections describing
+milestones that have not shipped describe a design, not current behaviour.
