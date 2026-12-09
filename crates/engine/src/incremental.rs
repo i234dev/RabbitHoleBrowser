@@ -520,7 +520,15 @@ impl Engine {
         // Stylesheets fetched in the background arrived.
         let arrived = std::mem::take(&mut page.resources.sheets_arrived);
         let mut sheets_changed = false;
-        let rescan = std::mem::take(&mut page.cosmetic_rescan) && self.loader.cosmetic_filtering_applies(page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base));
+        let mut rescan = std::mem::take(&mut page.cosmetic_rescan) && self.loader.cosmetic_filtering_applies(page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base));
+        if rescan {
+            // The load event fired: recompute the cosmetic sheet once (one
+            // DOM walk) and collect the sheets again only if it changed.
+            let origin = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
+            let fresh = self.loader.cosmetic_sheet(&page.doc, Some(origin));
+            rescan = fresh.as_ref().map(|s| s.source_id) != page.cosmetic_sheet.as_ref().map(|s| s.source_id);
+            page.cosmetic_sheet = fresh;
+        }
         if side_changed || touched || arrived || rescan {
             // Only the sheets outside the tree changed (adopted sheets,
             // shadow roots attached): collect again without hashing every
@@ -546,12 +554,8 @@ impl Engine {
                     page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, Some(origin), &csp, &mut refused);
                 }
                 page.apply_style_refusals(refused);
-                // The cosmetic sheet is recomputed only after `load`; every
-                // other collection reuses the cached one (no DOM walk).
-                if rescan {
-                    let origin = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
-                    page.cosmetic_sheet = self.loader.cosmetic_sheet(&page.doc, Some(origin));
-                }
+                // The cosmetic sheet is recomputed only after `load` (above);
+                // every other collection reuses the cached one (no DOM walk).
                 if let Some(sheet) = page.cosmetic_sheet.clone() {
                     page.sheets.push(sheet);
                 }

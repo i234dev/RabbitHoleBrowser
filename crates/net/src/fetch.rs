@@ -2814,7 +2814,13 @@ mod tests {
         assert!(!super::is_tracker_host("www.wikipedia.org"));
         assert!(!super::is_tracker_host("notdoubleclick.net"));
         let f = Fetcher::default();
-        let req = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        // A cross-site subresource of an http(s) page: blocked (by the
+        // filter lists, or the fallback list while they are being built).
+        let mut req = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        req.initiator = Some(Url::parse_absolute("https://news.example/").unwrap());
         assert!(matches!(f.request(&req), Err(FetchError::Blocked(_))));
+        // Without an http(s) initiator (internal pages): not checked.
+        let internal = Request::get(Url::parse_absolute("https://www.google-analytics.com/analytics.js").unwrap()).with_dest(Destination::Script);
+        assert!(!crate::blocker::should_block(&internal));
     }
 }
