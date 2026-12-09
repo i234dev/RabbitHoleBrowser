@@ -109,23 +109,33 @@ impl Frame {
         Rect::new(self.origin.0, self.origin.1, self.canvas.width as f32 / self.scale, self.canvas.height as f32 / self.scale)
     }
 
+    /// Where the canvas and the layers go when the frame is shown at
+    /// `scroll` in `area` (device px). Shared by `present` and the GPU
+    /// compositor so that both land on the same pixels.
+    pub fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Placement {
+        // A zoom change is shown at the old scale until the repaint.
+        let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
+        let x = area.x + ((self.origin.0 - scroll.0) * s).round();
+        let y = area.y + ((self.origin.1 - scroll.1) * s).round();
+        let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
+        Placement {
+            scale: s,
+            x,
+            y,
+            canvas: ((x as i32) as f32, (y as i32) as f32),
+            painted: ((painted.0 as i32) as f32, (painted.1 as i32) as f32),
+        }
+    }
+
     /// Paint the part of the frame visible at `scroll` into `area` of
     /// `dst` (device px): the frame shifted by the scroll difference, the
     /// page background where it has no pixels.
     pub fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
         dst.fill_rect(area, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
-        // A zoom change is shown at the old scale until the repaint.
-        let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
-        let x = area.x + ((self.origin.0 - scroll.0) * s).round();
-        let y = area.y + ((self.origin.1 - scroll.1) * s).round();
-        blit_clipped(dst, &self.canvas, x as i32, y as i32, area);
-        if !self.layers.is_empty() {
-            let canvas = ((x as i32) as f32, (y as i32) as f32);
-            let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
-            let painted = ((painted.0 as i32) as f32, (painted.1 as i32) as f32);
-            for layer in &self.layers {
-                layer.paint(dst, area, layer.position(area, canvas, painted, scroll, s));
-            }
+        let place = self.placement(area, scroll, scale);
+        blit_clipped(dst, &self.canvas, place.x as i32, place.y as i32, area);
+        for layer in &self.layers {
+            layer.paint(dst, area, layer.position(area, place.canvas, place.painted, scroll, place.scale));
         }
         if scroll == self.scroll && scale == self.scale {
             if let Some(timing) = self.video.as_ref().and_then(|v| v.present(dst, area, scroll, scale)) {
@@ -146,6 +156,20 @@ impl Frame {
     pub fn scroll_container_at_axis(&self, css: (f32, f32), scroll: (f32, f32), vertical: bool) -> bool {
         container_at(&self.scroll_containers, css, scroll, Some(vertical))
     }
+}
+
+/// Where a frame's canvas and layers are drawn (see [`Frame::placement`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// Scale the frame is shown at.
+    pub scale: f32,
+    /// Canvas top-left corner (whole device px).
+    pub x: f32,
+    pub y: f32,
+    /// The same, truncated to integers (what layers are placed from).
+    pub canvas: (f32, f32),
+    /// Where the canvas went at the frame's own scroll.
+    pub painted: (f32, f32),
 }
 
 /// (document rect, fixed, can scroll x, can scroll y).

@@ -26,7 +26,18 @@ impl App {
         #[cfg(not(target_os = "android"))]
         let full = size;
         let (Some(nw), Some(nh)) = (NonZeroU32::new(full.width), NonZeroU32::new(full.height)) else { return };
-        if w == 0 || h == 0 || self.surface.is_none() {
+        if w == 0 || h == 0 {
+            return;
+        }
+        if self.gpu.is_some() {
+            #[cfg(target_os = "android")]
+            let offset = (origin.0 as i32, origin.1 as i32);
+            #[cfg(not(target_os = "android"))]
+            let offset = (0, 0);
+            self.redraw_gpu(w, h, (full.width, full.height), offset);
+            return;
+        }
+        if self.surface.is_none() {
             return;
         }
         if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
@@ -70,19 +81,37 @@ impl App {
         let area = chrome.page_area();
         self.canvas.clear(pal().chrome_bg);
         let scale = self.page_scale();
-        let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
-            Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
-            None => { self.canvas.fill_rect(area, pal().page_bg); None }
+        let picture = if self.gpu.is_some() {
+            // The page is drawn by the GPU: overlays are painted over black
+            // here and over white in `redraw_gpu` to recover their alpha.
+            self.canvas.fill_rect(area, Color::BLACK);
+            None
+        } else {
+            match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
+                Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
+                None => { self.canvas.fill_rect(area, pal().page_bg); None }
+            }
         };
+        self.paint_over_page(area, false);
+        picture
+    }
+
+    /// Everything painted after the page: scrollbar, bars, chrome, toasts,
+    /// stats and popups. With `page_only` (the GPU path's second pass) the
+    /// parts that cannot reach the page area are skipped.
+    fn paint_over_page(&mut self, area: Rect, page_only: bool) {
+        let chrome = self.chrome();
         if let Some(tab) = self.tabs.get(self.active) {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }
         self.draw_hang_bar();
         self.draw_crash_bar();
-        self.draw_tab_bar();
-        self.draw_toolbar();
-        self.draw_bookmarks_bar();
+        if !page_only {
+            self.draw_tab_bar();
+            self.draw_toolbar();
+            self.draw_bookmarks_bar();
+        }
         self.draw_find_bar();
         self.draw_prompt_bar();
         self.draw_devtools();
@@ -90,7 +119,56 @@ impl App {
         self.draw_status_bar();
         self.draw_stats(area);
         self.draw_popups();
-        picture
+    }
+
+    /// GPU presenter path of `redraw`. The chrome is painted on the CPU as
+    /// before (`paint`, page area black), the overlays a second time over
+    /// white inside the page area, and the compositor draws page, layers
+    /// and chrome. Extra CPU cost over the page area: one fill, one
+    /// clipped overlay pass and one scan of the area to recover alpha.
+    fn redraw_gpu(&mut self, w: u32, h: u32, full: (u32, u32), offset: (i32, i32)) {
+        self.paint(w, h);
+        let area = self.chrome().page_area();
+        let Some(mut presenter) = self.gpu.take() else { return };
+        if (presenter.white.width, presenter.white.height) != (w, h) {
+            presenter.white.resize(w, h);
+        }
+        std::mem::swap(&mut self.canvas, &mut presenter.white);
+        self.canvas.push_clip(area);
+        self.canvas.fill_rect(area, Color::WHITE);
+        self.paint_over_page(area, true);
+        self.canvas.pop_clip();
+        std::mem::swap(&mut self.canvas, &mut presenter.white);
+        let rect = super::gpu::plan::IRect::covering(area).intersect(&super::gpu::plan::IRect::new(0, 0, w as i32, h as i32));
+        let overlay = super::gpu::recover_alpha(&mut self.canvas.data, &presenter.white.data, w as usize, rect);
+        presenter.resize(full);
+        let tab = self.tabs.get(self.active);
+        let scene = super::gpu::Scene {
+            target: full,
+            offset,
+            window: (w, h),
+            chrome: &self.canvas.data,
+            overlay,
+            area,
+            scroll: tab.map(|t| t.scroll).unwrap_or((0.0, 0.0)),
+            scale: self.page_scale(),
+            frame: tab.and_then(|t| t.frame.as_ref()),
+            page_bg: pal().page_bg,
+            clear: Color::from_u32(self.canvas.data.first().copied().unwrap_or(0)),
+        };
+        let result = presenter.comp.render(&scene);
+        match result {
+            Ok(picture) => {
+                self.gpu = Some(presenter);
+                if let Some((timing, path)) = picture {
+                    timing.composited(path);
+                }
+            }
+            Err(e) => {
+                drop(presenter);
+                self.drop_gpu(&e);
+            }
+        }
     }
 
     /// "This page is not responding" with Wait / Stop buttons.

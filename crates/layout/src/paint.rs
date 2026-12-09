@@ -532,6 +532,12 @@ impl PageLayer {
         self.bands.is_empty()
     }
 
+    /// The occupied bands: (rect in the layer's own device pixels, row
+    /// width, premultiplied ARGB rows).
+    pub fn band_pixels(&self) -> impl Iterator<Item = (Rect, usize, &[u32])> + '_ {
+        self.bands.iter().map(|(r, f)| (*r, f.width, f.pixels.as_slice()))
+    }
+
     /// Where the layer's top-left corner goes (device px) when the page is
     /// presented at `scroll`. `canvas` is where the page canvas goes and
     /// `painted` where it went at the frame's own scroll.

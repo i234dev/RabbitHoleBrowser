@@ -146,6 +146,49 @@ system property `debug.rabbithole.gpu_composite` (settable with
 See the "Status" section below; numbers are filled in from recorded runs
 only, with date, machine and conditions.
 
+## Implementation notes (milestone 1, presenter)
+
+Code: `app/src/gui/gpu/` (`plan.rs` pure planning, `backend.rs` the backend
+interface, `gl.rs` the `glow` backend, `context.rs` the `glutin`
+contexts, `compositor.rs`, `overlay.rs`), window integration in
+`app/src/gui/mod.rs` and `render.rs`, harness in
+`app/src/gui/composite_bench.rs`.
+
+- Flag: `RH_GPU_COMPOSITE=1`, read once; on Android also the system
+  property `debug.rabbithole.gpu_composite` (`adb shell setprop`). Off: no
+  GL code runs and `softbuffer` is used as before.
+- Versions: `glutin` 0.32 (CGL on macOS without features, EGL on Android,
+  default features elsewhere), `glow` 0.16. GLSL header chosen from the
+  created context: `300 es`, `330 core`, `410 core` (macOS 4.1).
+- Textures are uploaded as RGBA bytes of the `u32` ARGB values and
+  swizzled in the shader. The canvas is drawn opaque, layers and overlays
+  premultiplied (`ONE, ONE_MINUS_SRC_ALPHA`). Whole-pixel placements use
+  nearest filtering, so they are as exact as the software path; layers with
+  a non-pixel transform use bilinear filtering.
+- Canvas tiles are cached by the canvas `Arc` (a new canvas re-uploads
+  all its tiles, reusing the textures when the size is the same); layer
+  bands by the layer `Arc`.
+- `LayerProps::transform` is applied to the layer's own pixel coordinates
+  (`x' = a x + c y + e`, `y' = b x + d y + f`), and the result is placed at
+  `PageLayer::position`. The matrix therefore does not depend on the
+  scroll.
+- Chrome and overlays: the window canvas is still painted by the CPU, with
+  the page area black; the overlay drawing (scrollbar, bars, devtools,
+  toasts, stats, popups) runs a second time clipped to the page area over
+  white, and `recover_alpha` turns the two into premultiplied ARGB inside
+  the page area. Cost per frame in GPU mode: one page-area fill, one
+  clipped overlay pass and one scan of the area; the window rows that
+  changed since the last upload are uploaded.
+- Frames with a video plane are composited by `Frame::present` into a
+  scratch canvas and the page area is uploaded as one texture.
+- Failure: GL init errors fall back to `softbuffer` (logged once as
+  `rh_gpu ...`); an out-of-memory or lost context, or a failed swap, drops
+  the presenter, recreates the `softbuffer` surface and sends
+  `Compositor(false)`.
+- `rabbithole composite-bench <URL> [--gpu] [--seconds N] [--check-every N] [--anim]`
+  measures the presenters headlessly (offscreen GL); it does not include
+  the CPU chrome painting, which is the same canvas in both modes.
+
 ## Status
 
 Not measured yet.
