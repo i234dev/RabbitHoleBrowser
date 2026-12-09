@@ -222,7 +222,7 @@ impl WebmParser {
             } else {
                 0.0
             };
-            out.push(ParseEvent::Frame(CodedFrame { track, pts, dts: pts, dur, key: key || info.kind == TrackKind::Audio, data: lace.to_vec().into() }));
+            out.push(ParseEvent::Frame(CodedFrame { track, pts, dts: pts, dur, key: key || info.kind == TrackKind::Audio, data: lace.to_vec().into(), config: 0 }));
             pts += dur;
         }
         Ok(())

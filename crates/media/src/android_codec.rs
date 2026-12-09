@@ -8,6 +8,9 @@ use crate::video::{avcc_parameter_sets, h264_sps_dimensions, h264_to_annexb, yuv
 use std::ffi::{c_char, c_long, c_void, CStr};
 use std::sync::{Arc, OnceLock};
 
+mod aac;
+pub use aac::AndroidAacDecoder;
+
 const INFO_TRY_AGAIN_LATER: isize = -1;
 const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;

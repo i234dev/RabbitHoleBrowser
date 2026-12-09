@@ -53,6 +53,9 @@ pub struct CodedFrame {
     pub dur: f64,
     pub key: bool,
     pub data: Arc<[u8]>,
+    /// Codec configuration generation of the MSE track buffer this frame
+    /// was appended under (0 outside MSE).
+    pub config: u32,
 }
 
 #[derive(Debug)]

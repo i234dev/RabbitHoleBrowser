@@ -174,3 +174,27 @@ fn h264_sps_dimensions_match_the_fixtures() {
     assert_eq!(h264_sps_dimensions(&[0x67, 0x42]), None);
     assert_eq!(h264_sps_dimensions(&[0x68, 0xcb, 0x83, 0xcb, 0x20]), None);
 }
+
+#[test]
+fn progressive_file_plays_again_after_ending() {
+    std::env::set_var("RH_AUDIO", "null");
+    for name in ["tone.m4a", "tone-he.m4a"] {
+        let p = Player::new(PlayerSource::Bytes { data: fixture(name), mime: "audio/mp4".into() });
+        let t0 = Instant::now();
+        for round in 0..3 {
+            p.play();
+            while !p.status().ended {
+                assert!(t0.elapsed() < Duration::from_secs(30), "{name} round {round}: {:?}", p.status());
+                assert!(p.status().error.is_none(), "{name} round {round}: {:?}", p.status());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // As a looping element does: back to the start, play again.
+            p.seek(0.0);
+            while p.status().ended || p.status().seeking {
+                assert!(t0.elapsed() < Duration::from_secs(30), "{name} round {round} seek: {:?}", p.status());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(p.status().error.is_none(), "{name} round {round}: {:?}", p.status());
+        }
+    }
+}

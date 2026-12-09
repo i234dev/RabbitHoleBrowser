@@ -37,6 +37,9 @@ enum Inner {
     /// HE-AAC and other AAC flavours through Media Foundation (Windows).
     #[cfg(windows)]
     MfAac(crate::mf::MfAacDecoder),
+    /// HE-AAC through `AMediaCodec` (Android).
+    #[cfg(target_os = "android")]
+    AndroidAac(crate::android_codec::AndroidAacDecoder),
     Opus(OpusState),
 }
 
@@ -98,6 +101,18 @@ impl Decoder {
                         }
                     }
                 }
+                #[cfg(target_os = "android")]
+                {
+                    use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
+                    if params.codec == CODEC_ID_AAC {
+                        let asc = params.extra_data.as_deref().unwrap_or(&[]);
+                        let rate = params.sample_rate.unwrap_or(44_100);
+                        let ch = params.channels.as_ref().map(|c| c.count() as u32).unwrap_or(2);
+                        if let Some(d) = crate::android_codec::AndroidAacDecoder::new(asc, rate, ch) {
+                            return Ok(Decoder { inner: Inner::AndroidAac(d) });
+                        }
+                    }
+                }
                 return Err(format!("unsupported audio codec: {e}"));
             }
         };
@@ -132,6 +147,8 @@ impl Decoder {
             Inner::Opus(o) => return o.decode(data, pts),
             #[cfg(windows)]
             Inner::MfAac(d) => d.decode(data).map(|(rate, channels, samples)| Pcm { rate, channels, samples }),
+            #[cfg(target_os = "android")]
+            Inner::AndroidAac(d) => d.decode(data).map(|(rate, channels, samples)| Pcm { rate, channels, samples }),
         }?;
         Ok((pts, pcm))
     }
@@ -143,6 +160,8 @@ impl Decoder {
             Inner::Symphonia(dec) => dec.reset(),
             #[cfg(windows)]
             Inner::MfAac(d) => d.reset(),
+            #[cfg(target_os = "android")]
+            Inner::AndroidAac(d) => d.reset(),
             Inner::Opus(o) => {
                 let _ = match &mut o.decoder {
                     OpusDecoder::Single(d) => d.reset_state(),

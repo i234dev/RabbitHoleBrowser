@@ -25,11 +25,13 @@ pub struct TrackBuffer {
     /// group (overlap removal skips them).
     highest_end: Option<f64>,
     need_key: bool,
+    /// Bumped when a later init segment changes codec or codec configuration.
+    config: u32,
 }
 
 impl TrackBuffer {
     fn new(info: TrackInfo) -> TrackBuffer {
-        TrackBuffer { info, frames: Vec::new(), bytes: 0, max_dur: 0.0, last_dts: None, highest_end: None, need_key: true }
+        TrackBuffer { info, frames: Vec::new(), bytes: 0, max_dur: 0.0, last_dts: None, highest_end: None, need_key: true, config: 0 }
     }
 
     fn tolerance(&self) -> f64 {
@@ -226,6 +228,9 @@ impl SourceBufferState {
                         // (codec configuration may change).
                         for t in &tracks {
                             if let Some(tb) = self.tracks.iter_mut().find(|b| b.info.id == t.id || b.info.kind == t.kind) {
+                                if tb.info.codec != t.codec || tb.info.codec_private != t.codec_private {
+                                    tb.config = tb.config.wrapping_add(1);
+                                }
                                 tb.info = t.clone();
                                 tb.need_key = true;
                                 tb.last_dts = None;
@@ -294,6 +299,7 @@ impl SourceBufferState {
         if tb.last_dts.is_none() {
             tb.highest_end = None;
         }
+        f.config = tb.config;
         tb.insert(f);
         if end > self.group_end {
             self.group_end = end;
