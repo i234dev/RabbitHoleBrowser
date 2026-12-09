@@ -105,6 +105,17 @@ fn decoder_notes() -> Vec<String> {
     DECODERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| n.1.clone()).collect()
 }
 
+static LAYER_REJECTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Remember why a video could not be composited as a layer (each distinct
+/// reason is kept once, shown in the summary line).
+pub fn note_layer_reject(reason: &'static str) {
+    let mut r = LAYER_REJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.contains(&reason) && r.len() < 8 {
+        r.push(reason);
+    }
+}
+
 /// A one-line summary of the last `period` or more, when pictures reached the
 /// page or the window since the previous summary; `None` before `period` has
 /// passed or when nothing moved.
@@ -123,7 +134,12 @@ pub fn summary(period: Duration) -> Option<String> {
     }
     let d = |c: Counter| values[c as usize].saturating_sub(prev.values[c as usize]);
     let moved = d(Counter::Handoffs) > 0 || d(Counter::VideoLayers) > 0 || d(Counter::Shown) > 0;
-    let line = format_line(secs, &d);
+    let mut line = format_line(secs, &d);
+    let rejects = LAYER_REJECTS.lock().unwrap_or_else(|e| e.into_inner()).join(",");
+    if !rejects.is_empty() {
+        line.push_str(" | layer-reject: ");
+        line.push_str(&rejects);
+    }
     prev.at = now;
     prev.values = values;
     if moved {
