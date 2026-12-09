@@ -20,12 +20,13 @@
 
 mod cosmetic;
 mod network;
+mod table;
 
 pub use cosmetic::{selector_key, DocKeys, INCLUDE_UNKEYED_GENERIC, MAX_UNKEYED_GENERIC};
 pub use network::{RequestType, Skip};
 
 use cosmetic::{CosmeticBuilder, CosmeticParse, Cosmetics};
-use network::{Ctx, Filter, Index, Parsed, SITE_ELEMHIDE, SITE_GENERICHIDE};
+use network::{Ctx, Index, IndexBuilder, Parsed, SITE_ELEMHIDE, SITE_GENERICHIDE};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -131,9 +132,9 @@ const KIND_MASK: u32 = 3 << 30;
 
 #[derive(Default)]
 struct Builder {
-    important: Vec<Filter>,
-    block: Vec<Filter>,
-    exceptions: Vec<Filter>,
+    important: IndexBuilder,
+    block: IndexBuilder,
+    exceptions: IndexBuilder,
     sites: HashMap<Box<str>, u8>,
     cosmetics: CosmeticBuilder,
     lists: Vec<ListStats>,
@@ -216,9 +217,9 @@ impl Builder {
     }
 
     fn finish(self) -> Engine {
-        let important = Index::build(self.important);
-        let block = Index::build(self.block);
-        let exceptions = Index::build(self.exceptions);
+        let important = self.important.finish();
+        let block = self.block.finish();
+        let exceptions = self.exceptions.finish();
         let cosmetics = self.cosmetics.finish();
         let mut stats = EngineStats {
             lists: self.lists,
@@ -345,9 +346,9 @@ impl Engine {
     pub fn describe(&self, id: FilterId) -> Option<String> {
         let n = id.0 & !KIND_MASK;
         let f = match id.0 & KIND_MASK {
-            KIND_IMPORTANT => self.important.filter(n),
-            KIND_BLOCK => self.block.filter(n),
-            _ => self.exceptions.filter(n),
+            KIND_IMPORTANT => self.important.describe(n),
+            KIND_BLOCK => self.block.describe(n),
+            _ => self.exceptions.describe(n),
         }?;
         Some(format!(
             "{}{}",
@@ -356,7 +357,7 @@ impl Engine {
             } else {
                 ""
             },
-            f.describe()
+            f
         ))
     }
 
@@ -455,32 +456,32 @@ pub fn filters_dir(profile_dir: &Path) -> PathBuf {
     profile_dir.join("filters")
 }
 
-/// List texts to build the default engine from: each bundled list unless a
-/// newer downloaded copy exists in the profile.
-fn default_texts() -> Vec<String> {
-    let dir = PROFILE_DIR.lock().unwrap().clone().map(|p| filters_dir(&p));
-    LISTS
-        .iter()
-        .map(|(name, _)| {
-            let bundled = bundled_list(name).unwrap_or_default();
-            if let Some(dir) = &dir {
-                if let Ok(user) = std::fs::read_to_string(dir.join(format!("{name}.txt"))) {
-                    if let (Ok(uv), Some(bv)) = (validate_list(&user), list_version(&bundled)) {
-                        if newer(&uv, bv) {
-                            return user;
-                        }
-                    }
+/// Text of one list of the default engine: the bundled copy unless a newer
+/// downloaded copy exists in the profile.
+fn default_text(name: &str, dir: Option<&Path>) -> String {
+    let bundled = bundled_list(name).unwrap_or_default();
+    if let Some(dir) = dir {
+        if let Ok(user) = std::fs::read_to_string(dir.join(format!("{name}.txt"))) {
+            if let (Ok(uv), Some(bv)) = (validate_list(&user), list_version(&bundled)) {
+                if newer(&uv, bv) {
+                    return user;
                 }
             }
-            bundled
-        })
-        .collect()
+        }
+    }
+    bundled
 }
 
+/// Builds the default engine one list at a time: each list's text is freed
+/// as soon as it is parsed (the engine keeps no copy of it).
 fn build_default() -> Arc<Engine> {
-    let texts = default_texts();
-    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-    Arc::new(Engine::from_lists(&refs))
+    let dir = PROFILE_DIR.lock().unwrap().clone().map(|p| filters_dir(&p));
+    let mut b = Builder::default();
+    for (name, _) in LISTS {
+        let text = default_text(name, dir.as_deref());
+        b.add_list(&text);
+    }
+    Arc::new(b.finish())
 }
 
 /// The process-wide engine if it is built. The first call starts building

@@ -1,6 +1,10 @@
 //! Parse time, memory and match cost of the bundled lists:
 //! `cargo run --release -p rabbithole-adblock --example bench`
-use rabbithole_adblock::{bundled_list, Engine, RequestInfo, RequestType};
+//!
+//! With `ADBLOCK_DUMP=<file>` the decisions of an extended corpus (network
+//! requests and cosmetic selections) are written to `<file>`, one line each,
+//! so that two revisions of the engine can be compared with `diff`.
+use rabbithole_adblock::{bundled_list, DocKeys, Engine, RequestInfo, RequestType};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -70,6 +74,33 @@ fn main() {
         st.memory_estimate as f64 / 1048576.0
     );
 
+    // Memory split: network-only and cosmetic-only text.
+    {
+        let (mut net, mut cos) = (String::new(), String::new());
+        for t in &texts {
+            for l in t.lines() {
+                let dst = if l.contains("##") || l.contains("#@#") || l.contains("#?#") {
+                    &mut cos
+                } else {
+                    &mut net
+                };
+                dst.push_str(l);
+                dst.push('\n');
+            }
+        }
+        for (name, text) in [("network-only", &net), ("cosmetic-only", &cos)] {
+            let b = LIVE.load(Ordering::Relaxed);
+            let e2 = Engine::from_lists(&[text.as_str()]);
+            let d = LIVE.load(Ordering::Relaxed) - b;
+            println!(
+                "memory {}: allocator live delta {:.2} MiB (estimate {:.2} MiB)",
+                name,
+                d as f64 / 1048576.0,
+                e2.stats().memory_estimate as f64 / 1048576.0
+            );
+        }
+    }
+
     // Corpus: 5000 URLs on hosts taken from `||host^` filters, 5000 on
     // ordinary-looking hosts; mixed paths, types and parties.
     let mut hosts: Vec<&str> = Vec::new();
@@ -135,6 +166,9 @@ fn main() {
         let url = format!("https://{}{}", host, paths[next() % paths.len()]);
         corpus.push((url, host, types[next() % types.len()], next() % 4 != 0));
     }
+    if let Ok(path) = std::env::var("ADBLOCK_DUMP") {
+        dump(&e, &texts, &hosts, &path);
+    }
     let run = || {
         let mut blocked = 0;
         for (url, host, ty, third) in &corpus {
@@ -163,4 +197,129 @@ fn main() {
         per,
         median(per.clone())
     );
+}
+
+/// Decisions of an extended corpus, for comparing engine revisions.
+fn dump(e: &Engine, texts: &[String], hosts: &[&str], path: &str) {
+    use std::fmt::Write as _;
+    let sources = ["page.example", "news.test", "www.youtube.com", "reddit.com"];
+    let paths = [
+        "/",
+        "/x.js",
+        "/ads/banner.gif?a=1",
+        "/pixel?cid=1",
+        "/a/b/c.css",
+        "/collect?v=1&tid=UA-1",
+    ];
+    let types = [
+        RequestType::Script,
+        RequestType::Image,
+        RequestType::Stylesheet,
+        RequestType::XmlHttpRequest,
+        RequestType::SubDocument,
+        RequestType::Font,
+        RequestType::Media,
+        RequestType::WebSocket,
+        RequestType::Ping,
+        RequestType::Object,
+        RequestType::Other,
+        RequestType::Document,
+    ];
+    let mut out = String::new();
+    let mut seed = 777u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    // Every 3rd host of the lists, in several shapes.
+    for (n, h) in hosts.iter().enumerate().filter(|(n, _)| n % 3 == 0) {
+        let shapes = [
+            h.to_string(),
+            format!("a.b.{h}"),
+            format!("not{h}"),
+            format!("{h}.evil.net"),
+            h.to_uppercase(),
+        ];
+        for host in shapes {
+            let lower = host.to_ascii_lowercase();
+            let path = paths[next() % paths.len()];
+            let url = format!("https://{host}{path}");
+            let ty = types[next() % types.len()];
+            let src = sources[(n + next()) % sources.len()];
+            let third = next() % 4 != 0;
+            let r = e.check(&RequestInfo {
+                url: &url,
+                url_host: &lower,
+                source_host: src,
+                request_type: ty,
+                third_party: third,
+            });
+            let d = r.matched.and_then(|m| e.describe(m)).unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{url} {src} {ty:?} {third} -> {} {} {} {d}",
+                r.blocked, r.exception, r.important
+            );
+        }
+    }
+    // Cosmetic: hosts and class/id keys taken from the lists.
+    let mut cos_hosts: Vec<String> = vec!["plain.example".into(), "www.youtube.com".into()];
+    let mut classes: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    for t in texts {
+        for l in t.lines() {
+            if let Some(i) = l.find("##") {
+                let (dom, sel) = (&l[..i], &l[i + 2..]);
+                if dom.is_empty() {
+                    if let Some(c) = sel.strip_prefix('.') {
+                        let c: String = c
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .collect();
+                        classes.push(c);
+                    } else if let Some(c) = sel.strip_prefix('#') {
+                        let c: String = c
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .collect();
+                        ids.push(c);
+                    }
+                } else if let Some(d) = dom.split(',').next() {
+                    if !d.starts_with('~') && !d.contains('*') {
+                        cos_hosts.push(d.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let step = |v: &Vec<String>, k: usize| -> Vec<String> {
+        v.iter().step_by(k.max(1)).cloned().collect()
+    };
+    let keys = DocKeys {
+        classes: step(&classes, 3).into_iter().collect(),
+        ids: step(&ids, 3).into_iter().collect(),
+    };
+    let empty = DocKeys::default();
+    for (n, h) in cos_hosts.iter().enumerate().filter(|(n, _)| n % 4 == 0) {
+        for (tag, k) in [("keys", &keys), ("none", &empty)] {
+            let mut sels = e.hidden_selectors(h, k);
+            sels.sort();
+            let mut fnv = 0xcbf29ce484222325u64;
+            for s in &sels {
+                for b in s.bytes().chain(std::iter::once(0)) {
+                    fnv = (fnv ^ b as u64).wrapping_mul(0x100000001b3);
+                }
+            }
+            let _ = writeln!(
+                out,
+                "cos {n} {h} {tag} possible={} count={} hash={fnv:016x}",
+                e.cosmetics_possible(h),
+                sels.len()
+            );
+        }
+    }
+    std::fs::write(path, &out).unwrap();
+    println!("dump: {} lines written to {path}", out.lines().count());
 }

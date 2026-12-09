@@ -141,22 +141,48 @@ time, memory and per-request match cost.
 ## Measurements
 
 Date 2026-12-09. Machine: Dell laptop under WSL (i7-12700H), Linux x86-64,
-`ci` profile (release without LTO), base commit 27c09d7e plus uncommitted
-changes. Lists: EasyList and EasyPrivacy, both version 202612090942.
+`ci` profile (release without LTO), base commit 69ce0c88 plus uncommitted
+changes. Lists: EasyList and EasyPrivacy, both version 202612090942. The
+machine is shared with other builds, so timings vary between runs (the same
+binaries ranged from 1.3 to 3.4 microseconds per request on a busy
+machine); memory and counts do not.
 
 Engine (`cargo run --profile ci -p rabbithole-adblock --example bench`):
 
-| Item | Value |
-| --- | --- |
-| gunzip of both bundled lists | 24 ms |
-| parse + index, both lists (median of 5) | 56 ms (range 56-66 ms) |
-| memory (allocator live delta / engine estimate) | 18.3 MiB / 14.0 MiB |
-| match cost, 10,000 synthetic URLs, 58% blocked (median of 5 passes) | 1,289 ns per request |
-| network filters | 110,571 (host-keyed 97,792, token-keyed 12,768, fallback 11) |
-| cosmetic selectors | 13,634 generic (428 without a class/id key), 10,311 domain-specific |
+| Item | Current (compact index) | Previous (base 69ce0c88, same session) |
+| --- | --- | --- |
+| gunzip of both bundled lists | 21 ms | 21 ms |
+| parse + index, both lists (median of 5) | 48 ms (range 48-51 ms) | 78 ms (range 77-89 ms) |
+| memory (allocator live delta / engine estimate) | 4.7 MiB / 4.5 MiB | 18.3 MiB / 14.0 MiB |
+| of which network-only / cosmetic-only text | 3.5 MiB / 1.2 MiB | 15.6 MiB / 2.7 MiB |
+| match cost, 10,000 synthetic URLs, 58% blocked (median of 5 passes) | 1,337 ns per request | 1,443 ns per request |
+| network filters | 110,571 (host-keyed 97,792, token-keyed 12,768, fallback 11) | same |
+| cosmetic selectors | 13,634 generic (428 without a class/id key), 10,311 domain-specific | same |
+
+Earlier measurement (base commit 27c09d7e, same machine, lighter load, not
+repeated): parse 56 ms, 1,289 ns per request, 18.3 MiB.
+
+Memory layout of the compact index: a pure `||host^` filter is one record
+`[length][host bytes][2 bytes of type/party flags]` in a byte arena (about
+22 bytes) plus one 4-byte slot of an open-addressing table (hash of the host,
+8-bit tag, verified against the arena bytes, so a hash collision cannot
+match another host); other filters are 12-byte entries whose patterns share
+one arena, indexed by a CSR token table; cosmetic selectors share one text
+arena and the class/id and domain tables are string maps with stored keys.
+The engine keeps no copy of the list text (`describe` rebuilds `||host^` from
+the arena); the default engine parses one bundled list at a time and frees
+its text before reading the next.
+
+Decision equivalence: with `ADBLOCK_DUMP=<file>` the `bench` example writes
+the decision (blocked, exception, important, describing filter) of 158,312
+lines, namely about 153,000 requests on list hosts, their subdomain
+(`a.b.host`), look-alike (`nothost`, `host.evil.net`) and upper-case forms,
+with every resource type and four page hosts, and the cosmetic selections
+(count and hash) for 5,242 host/key combinations. The files produced by the
+base revision and the compact revision are byte-identical.
 
 The start-up fallback period (engine building on its background thread) is
-therefore about 60-90 ms of parsing plus decompression.
+therefore about 50-90 ms of parsing plus decompression.
 
 Per list:
 
@@ -185,7 +211,8 @@ after 80 ms with a 40 KB body, loopback, `RH_HOST_RESOLVER_RULES="MAP * 127.0.0.
 
 The 22 resources not blocked are the ones no filter matches for that
 host/type/path combination in this synthetic page. Peak RSS is higher with
-the blocker because the filter engine is resident (about 18 MiB). The page
+the blocker because the filter engine is resident (about 18 MiB when this
+measurement was taken, before the compact index; now about 5 MiB). The page
 clock starts when the document is created; the wall-time difference is mostly
 the 80 ms tracker delays that the blocked requests avoid. Single machine,
 loopback network; not a statement about real-world page loads.

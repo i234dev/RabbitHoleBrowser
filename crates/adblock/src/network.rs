@@ -1,6 +1,7 @@
 //! Network filters: parsing (Adblock Plus / EasyList syntax), the byte-level
 //! pattern matcher and the token index.
 
+use crate::table::{hash_parts, mix, Slots};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -73,7 +74,8 @@ pub(crate) struct DomainOpt {
     pub exclude: Vec<Box<str>>,
 }
 
-/// One parsed network filter.
+/// One parsed network filter. Only a parse result: [`IndexBuilder::push`]
+/// moves it into the compact index form and drops it.
 #[derive(Debug)]
 pub struct Filter {
     /// Pattern without anchors; lower-case unless `match-case`.
@@ -90,34 +92,41 @@ impl Filter {
         self.flags & F_IMPORTANT != 0
     }
 
-    /// Approximate heap + inline size.
-    pub(crate) fn mem(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.pattern.len()
-            + self.domains.as_ref().map_or(0, |d| {
-                std::mem::size_of::<DomainOpt>()
-                    + d.include
-                        .iter()
-                        .chain(&d.exclude)
-                        .map(|s| s.len() + 16)
-                        .sum::<usize>()
-            })
+    #[cfg(test)]
+    fn view(&self) -> View<'_> {
+        View {
+            pattern: &self.pattern,
+            flags: self.flags,
+            third: self.third,
+            types: self.types,
+            domains: self.domains.as_deref(),
+        }
     }
+}
 
-    /// A readable form (anchors and pattern; options are not reproduced).
-    pub fn describe(&self) -> String {
-        let mut s = String::new();
-        if self.flags & F_HOST != 0 {
-            s.push_str("||");
-        } else if self.flags & F_START != 0 {
-            s.push('|');
-        }
-        s.push_str(&String::from_utf8_lossy(&self.pattern));
-        if self.flags & F_END != 0 {
-            s.push('|');
-        }
-        s
+/// A filter as the matcher sees it, wherever its parts are stored.
+pub(crate) struct View<'a> {
+    pattern: &'a [u8],
+    flags: u8,
+    third: u8,
+    types: u16,
+    domains: Option<&'a DomainOpt>,
+}
+
+/// A readable form of a filter: anchors and pattern (options are not
+/// reproduced).
+fn describe_pattern(flags: u8, pattern: &[u8]) -> String {
+    let mut s = String::new();
+    if flags & F_HOST != 0 {
+        s.push_str("||");
+    } else if flags & F_START != 0 {
+        s.push('|');
     }
+    s.push_str(&String::from_utf8_lossy(pattern));
+    if flags & F_END != 0 {
+        s.push('|');
+    }
+    s
 }
 
 /// Why a line was not turned into a filter.
@@ -421,9 +430,9 @@ fn rest_match(pat: &[u8], mut i: usize, url: &[u8], mut pos: usize, end_anchor: 
     true
 }
 
-fn pattern_matches(f: &Filter, c: &Ctx) -> bool {
+fn pattern_matches(f: &View, c: &Ctx) -> bool {
     let url = if f.flags & F_CASE != 0 { c.orig } else { c.url };
-    let pat = &f.pattern[..];
+    let pat = f.pattern;
     let n = pat.len();
     let j = pat.iter().position(|&b| b == b'*').map_or(n, |k| k);
     let seg = &pat[..j];
@@ -472,7 +481,15 @@ pub(crate) fn domain_matches(host: &str, d: &str) -> bool {
             && host.as_bytes()[host.len() - d.len() - 1] == b'.')
 }
 
-fn filter_matches(f: &Filter, c: &Ctx) -> bool {
+/// The `$domain=` check of a filter against the page's host.
+fn domains_allow(d: &DomainOpt, source_host: &str) -> bool {
+    if d.exclude.iter().any(|x| domain_matches(source_host, x)) {
+        return false;
+    }
+    d.include.is_empty() || d.include.iter().any(|x| domain_matches(source_host, x))
+}
+
+fn view_matches(f: &View, c: &Ctx) -> bool {
     if f.types & c.ty == 0 {
         return false;
     }
@@ -481,15 +498,36 @@ fn filter_matches(f: &Filter, c: &Ctx) -> bool {
         2 if c.third_party => return false,
         _ => {}
     }
-    if let Some(d) = &f.domains {
-        if d.exclude.iter().any(|x| domain_matches(c.source_host, x)) {
-            return false;
-        }
-        if !d.include.is_empty() && !d.include.iter().any(|x| domain_matches(c.source_host, x)) {
+    if let Some(d) = f.domains {
+        if !domains_allow(d, c.source_host) {
             return false;
         }
     }
     pattern_matches(f, c)
+}
+
+#[cfg(test)]
+fn filter_matches(f: &Filter, c: &Ctx) -> bool {
+    view_matches(&f.view(), c)
+}
+
+/// Does the pure `||host^` pattern match the request? Same result as
+/// `pattern_matches` on the filter `||host^`.
+fn host_pattern_matches(host: &[u8], c: &Ctx) -> bool {
+    let url = c.url;
+    let at = |p: usize| -> bool {
+        url.get(p..p + host.len()) == Some(host)
+            && match url.get(p + host.len()) {
+                Some(&u) => is_sep(u),
+                // `^` also matches the end of the URL.
+                None => true,
+            }
+    };
+    if at(c.host_start) {
+        return true;
+    }
+    let end = c.host_end.min(url.len());
+    (c.host_start..end).any(|p| url[p] == b'.' && at(p + 1))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,7 +548,6 @@ impl Hasher for IdHasher {
         self.0 = i;
     }
 }
-type TokenMap = HashMap<u64, Vec<u32>, BuildHasherDefault<IdHasher>>;
 
 fn fnv(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -522,8 +559,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 /// Candidate tokens of a pattern: maximal alphanumeric runs (length >= 2)
 /// that a matching URL must contain as a whole token.
-fn pattern_tokens(f: &Filter) -> Vec<(u64, usize)> {
-    let p = &f.pattern;
+fn pattern_tokens(p: &[u8], flags: u8) -> Vec<(u64, usize)> {
     let n = p.len();
     let mut out = Vec::new();
     let mut i = 0;
@@ -537,19 +573,19 @@ fn pattern_tokens(f: &Filter) -> Vec<(u64, usize)> {
             i += 1;
         }
         let before_ok = if s == 0 {
-            f.flags & (F_HOST | F_START) != 0
+            flags & (F_HOST | F_START) != 0
         } else {
             p[s - 1] != b'*'
         };
         let after_ok = if i == n {
-            f.flags & F_END != 0
+            flags & F_END != 0
         } else {
             p[i] != b'*'
         };
         if before_ok && after_ok && i - s >= 2 {
             // URL tokens are hashed lower-case; `match-case` patterns keep
             // their case for the final comparison only.
-            let h = if f.flags & F_CASE != 0 {
+            let h = if flags & F_CASE != 0 {
                 fnv(&p[s..i].to_ascii_lowercase())
             } else {
                 fnv(&p[s..i])
@@ -560,24 +596,189 @@ fn pattern_tokens(f: &Filter) -> Vec<(u64, usize)> {
     out
 }
 
-/// A pure `||domain^` pattern: its host key.
-fn host_key(f: &Filter) -> Option<&str> {
+/// A pure `||domain^` pattern: its host key. Hosts longer than 255 bytes are
+/// left to the token index.
+fn host_key(f: &Filter) -> Option<&[u8]> {
     if f.flags & (F_HOST | F_END | F_CASE) != F_HOST {
         return None;
     }
     let h = f.pattern.strip_suffix(b"^")?;
-    if h.is_empty() || !h.iter().all(|&b| host_char(b)) || !h.contains(&b'.') {
+    if h.is_empty() || h.len() > 255 || !h.iter().all(|&b| host_char(b)) || !h.contains(&b'.') {
         return None;
     }
-    std::str::from_utf8(h).ok()
+    Some(h)
+}
+
+/// Ids of host-keyed filters have this bit; the rest is the byte position of
+/// the entry in the host arena. Other ids index `Index::filters`.
+const HOST_BIT: u32 = 1 << 29;
+
+/// Host-keyed record bits (after the host bytes): resource types (11 bits),
+/// party (2 bits), has-`$domain=` flag.
+const REC_TYPES: u16 = 0x7ff;
+const REC_THIRD_SHIFT: u16 = 12;
+const REC_DOMAINS: u16 = 0x4000;
+
+/// A non-host filter: pattern bytes live in `Index::pat`.
+struct Compact {
+    off: u32,
+    len: u32,
+    types: u16,
+    /// `F_*` bits plus `F_DOMAINS`.
+    flags: u8,
+    third: u8,
+}
+
+/// The compact form of the filters of one kind (important, block, exception).
+///
+/// * Pure `||host^` filters (the great majority of the lists) are not
+///   `Filter` structs: each is one record `[len u8][host][u16 options]` in a
+///   byte arena, found through an open-addressing slot table (hash of the
+///   host, verified against the arena bytes).
+/// * Every other filter is a 12-byte `Compact` plus its pattern in a shared
+///   byte arena; the token buckets are a CSR layout (sorted keys, offsets,
+///   ids).
+/// * Rare `$domain=` lists sit in side tables keyed by position/index.
+#[derive(Default)]
+pub(crate) struct IndexBuilder {
+    host_arena: Vec<u8>,
+    host_count: usize,
+    host_domains: Vec<(u32, Box<DomainOpt>)>,
+    pat: Vec<u8>,
+    filters: Vec<Compact>,
+    domains: Vec<(u32, Box<DomainOpt>)>,
+}
+
+/// `Compact::flags` bit: a `$domain=` list exists in `Index::domains`.
+const F_DOMAINS: u8 = 32;
+
+impl IndexBuilder {
+    pub fn push(&mut self, f: Filter) {
+        if self.host_arena.len() < (HOST_BIT as usize) - 512 {
+            if let Some(h) = host_key(&f) {
+                let pos = self.host_arena.len();
+                self.host_arena.push(h.len() as u8);
+                self.host_arena.extend_from_slice(h);
+                let mut rec = (f.types & REC_TYPES) | ((f.third as u16) << REC_THIRD_SHIFT);
+                if let Some(d) = f.domains {
+                    rec |= REC_DOMAINS;
+                    self.host_domains.push((pos as u32, d));
+                }
+                self.host_arena.extend_from_slice(&rec.to_le_bytes());
+                self.host_count += 1;
+                return;
+            }
+        }
+        let idx = self.filters.len() as u32;
+        let mut flags = f.flags & !F_IMPORTANT;
+        if let Some(d) = f.domains {
+            flags |= F_DOMAINS;
+            self.domains.push((idx, d));
+        }
+        self.filters.push(Compact {
+            off: self.pat.len() as u32,
+            len: f.pattern.len() as u32,
+            types: f.types,
+            flags,
+            third: f.third,
+        });
+        self.pat.extend_from_slice(&f.pattern);
+    }
+
+    pub fn finish(self) -> Index {
+        let IndexBuilder {
+            host_arena,
+            host_count,
+            host_domains,
+            pat,
+            filters,
+            domains,
+        } = self;
+        // Host table: one slot per record, in arena (= list) order.
+        let mut host_slots = Slots::new(host_count, host_arena.len());
+        let mut pos = 0;
+        while pos < host_arena.len() {
+            let len = host_arena[pos] as usize;
+            let h = hash_parts(&[&host_arena[pos + 1..pos + 1 + len]]);
+            host_slots.insert(h, pos);
+            pos += len + 3;
+        }
+        // Token buckets: the rarest token of every filter wins; ties go to
+        // the longer one.
+        let mut freq: HashMap<u64, u32, BuildHasherDefault<IdHasher>> = HashMap::default();
+        let cands: Vec<Vec<(u64, usize)>> = filters
+            .iter()
+            .map(|f| {
+                let t = pattern_tokens(
+                    &pat[f.off as usize..(f.off + f.len) as usize],
+                    f.flags & !F_DOMAINS,
+                );
+                for (h, _) in &t {
+                    *freq.entry(*h).or_insert(0) += 1;
+                }
+                t
+            })
+            .collect();
+        let mut pairs: Vec<(u64, u32)> = Vec::new();
+        let mut fallback: Vec<u32> = Vec::new();
+        for (i, c) in cands.iter().enumerate() {
+            let best = c
+                .iter()
+                .min_by_key(|(h, len)| (freq[h], std::cmp::Reverse(*len)));
+            match best {
+                Some((h, _)) => pairs.push((*h, i as u32)),
+                None => fallback.push(i as u32),
+            }
+        }
+        drop(cands);
+        drop(freq);
+        pairs.sort(); // by key, then filter order
+        let mut tok_keys: Vec<u64> = Vec::new();
+        let mut tok_start: Vec<u32> = Vec::new();
+        let mut tok_ids: Vec<u32> = Vec::with_capacity(pairs.len());
+        for (k, id) in &pairs {
+            if tok_keys.last() != Some(k) {
+                tok_keys.push(*k);
+                tok_start.push(tok_ids.len() as u32);
+            }
+            tok_ids.push(*id);
+        }
+        tok_start.push(tok_ids.len() as u32);
+        let mut tok_slots = Slots::new(tok_keys.len(), tok_keys.len());
+        for (g, k) in tok_keys.iter().enumerate() {
+            tok_slots.insert(mix(*k), g);
+        }
+        Index {
+            host_arena: host_arena.into_boxed_slice(),
+            host_count,
+            host_slots,
+            host_domains: host_domains.into_boxed_slice(),
+            pat: pat.into_boxed_slice(),
+            filters: filters.into_boxed_slice(),
+            domains: domains.into_boxed_slice(),
+            tok_slots,
+            tok_keys: tok_keys.into_boxed_slice(),
+            tok_start: tok_start.into_boxed_slice(),
+            tok_ids: tok_ids.into_boxed_slice(),
+            fallback: fallback.into_boxed_slice(),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Index {
-    filters: Vec<Filter>,
-    by_token: TokenMap,
-    by_host: HashMap<Box<str>, Vec<u32>>,
-    fallback: Vec<u32>,
+    host_arena: Box<[u8]>,
+    host_count: usize,
+    host_slots: Slots,
+    host_domains: Box<[(u32, Box<DomainOpt>)]>,
+    pat: Box<[u8]>,
+    filters: Box<[Compact]>,
+    domains: Box<[(u32, Box<DomainOpt>)]>,
+    tok_slots: Slots,
+    tok_keys: Box<[u64]>,
+    tok_start: Box<[u32]>,
+    tok_ids: Box<[u32]>,
+    fallback: Box<[u32]>,
 }
 
 #[derive(Default)]
@@ -589,86 +790,123 @@ pub(crate) struct IndexStats {
     pub memory: usize,
 }
 
+fn domain_list(list: &[(u32, Box<DomainOpt>)], key: u32) -> Option<&DomainOpt> {
+    list.binary_search_by_key(&key, |e| e.0)
+        .ok()
+        .map(|i| &*list[i].1)
+}
+
 impl Index {
+    #[cfg(test)]
     pub fn build(filters: Vec<Filter>) -> Index {
-        // Pass 1: how many filters could use each token.
-        let mut freq: HashMap<u64, u32, BuildHasherDefault<IdHasher>> = HashMap::default();
-        let cands: Vec<Vec<(u64, usize)>> = filters
-            .iter()
-            .map(|f| {
-                if host_key(f).is_some() {
-                    return Vec::new();
-                }
-                let t = pattern_tokens(f);
-                for (h, _) in &t {
-                    *freq.entry(*h).or_insert(0) += 1;
-                }
-                t
-            })
-            .collect();
-        let mut idx = Index::default();
-        for (i, f) in filters.iter().enumerate() {
-            let id = i as u32;
-            if let Some(h) = host_key(f) {
-                idx.by_host.entry(h.into()).or_default().push(id);
-                continue;
-            }
-            // Rarest token wins; ties go to the longer one.
-            let best = cands[i]
-                .iter()
-                .min_by_key(|(h, len)| (freq[h], std::cmp::Reverse(*len)));
-            match best {
-                Some((h, _)) => idx.by_token.entry(*h).or_default().push(id),
-                None => idx.fallback.push(id),
-            }
+        let mut b = IndexBuilder::default();
+        for f in filters {
+            b.push(f);
         }
-        idx.filters = filters;
-        idx
+        b.finish()
     }
 
-    pub fn filter(&self, id: u32) -> Option<&Filter> {
-        self.filters.get(id as usize)
+    fn view(&self, i: u32) -> View<'_> {
+        let f = &self.filters[i as usize];
+        View {
+            pattern: &self.pat[f.off as usize..(f.off + f.len) as usize],
+            flags: f.flags & !F_DOMAINS,
+            third: f.third,
+            types: f.types,
+            domains: if f.flags & F_DOMAINS != 0 {
+                domain_list(&self.domains, i)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// A readable form of a filter (without its options).
+    pub fn describe(&self, id: u32) -> Option<String> {
+        if id & HOST_BIT != 0 {
+            let pos = (id & !HOST_BIT) as usize;
+            let len = *self.host_arena.get(pos)? as usize;
+            let host = self.host_arena.get(pos + 1..pos + 1 + len)?;
+            let mut p = host.to_vec();
+            p.push(b'^');
+            Some(describe_pattern(F_HOST, &p))
+        } else {
+            let v = self.view_checked(id)?;
+            Some(describe_pattern(v.flags, v.pattern))
+        }
+    }
+
+    fn view_checked(&self, id: u32) -> Option<View<'_>> {
+        ((id as usize) < self.filters.len()).then(|| self.view(id))
     }
 
     pub fn stats(&self) -> IndexStats {
-        let mut s = IndexStats {
-            filters: self.filters.len(),
+        IndexStats {
+            filters: self.host_count + self.filters.len(),
+            host_keyed: self.host_count,
+            token_keyed: self.tok_ids.len(),
             fallback: self.fallback.len(),
-            ..Default::default()
-        };
-        s.host_keyed = self.by_host.values().map(Vec::len).sum();
-        s.token_keyed = self.by_token.values().map(Vec::len).sum();
-        s.memory = self.filters.iter().map(Filter::mem).sum::<usize>()
-            + self.by_token.len() * (8 + 24 + 8)
-            + self.by_token.values().map(|v| v.len() * 4).sum::<usize>()
-            + self
-                .by_host
-                .iter()
-                .map(|(k, v)| k.len() + 16 + 24 + v.len() * 4)
-                .sum::<usize>()
-            + self.fallback.len() * 4;
-        s
+            memory: self.host_arena.len()
+                + self.host_slots.memory()
+                + self.host_domains.len() * 40
+                + self.pat.len()
+                + self.filters.len() * std::mem::size_of::<Compact>()
+                + self.domains.len() * 40
+                + self.tok_slots.memory()
+                + self.tok_keys.len() * 8
+                + (self.tok_start.len() + self.tok_ids.len() + self.fallback.len()) * 4,
+        }
+    }
+
+    /// Does the host-keyed record at `pos` (host of `len` bytes) match?
+    fn host_record_matches(&self, pos: usize, len: usize, c: &Ctx) -> bool {
+        let r = pos + 1 + len;
+        let rec = u16::from_le_bytes([self.host_arena[r], self.host_arena[r + 1]]);
+        if rec & REC_TYPES & c.ty == 0 {
+            return false;
+        }
+        match (rec >> REC_THIRD_SHIFT) & 3 {
+            1 if !c.third_party => return false,
+            2 if c.third_party => return false,
+            _ => {}
+        }
+        if rec & REC_DOMAINS != 0 {
+            if let Some(d) = domain_list(&self.host_domains, pos as u32) {
+                if !domains_allow(d, c.source_host) {
+                    return false;
+                }
+            }
+        }
+        host_pattern_matches(&self.host_arena[pos + 1..r], c)
+    }
+
+    /// First matching record whose host is exactly `h`.
+    fn find_host(&self, h: &[u8], c: &Ctx) -> Option<u32> {
+        let hash = hash_parts(&[h]);
+        for pos in self.host_slots.probe(hash) {
+            if self.host_arena[pos] as usize == h.len()
+                && &self.host_arena[pos + 1..pos + 1 + h.len()] == h
+                && self.host_record_matches(pos, h.len(), c)
+            {
+                return Some(pos as u32 | HOST_BIT);
+            }
+        }
+        None
     }
 
     /// First filter matching the request.
     pub fn find(&self, c: &Ctx, host: &str) -> Option<u32> {
-        if self.filters.is_empty() {
+        if self.host_count == 0 && self.filters.is_empty() {
             return None;
         }
-        if !self.by_host.is_empty() {
-            let mut h = host;
-            loop {
-                if let Some(ids) = self.by_host.get(h) {
-                    for &id in ids {
-                        if filter_matches(&self.filters[id as usize], c) {
-                            return Some(id);
-                        }
-                    }
+        if self.host_count != 0 {
+            // The host and every parent domain that still contains a dot.
+            let mut h = host.as_bytes();
+            while let Some(i) = h.iter().position(|&b| b == b'.') {
+                if let Some(id) = self.find_host(h, c) {
+                    return Some(id);
                 }
-                match h.find('.') {
-                    Some(i) => h = &h[i + 1..],
-                    None => break,
-                }
+                h = &h[i + 1..];
             }
         }
         // Tokenize the URL once; look up every token's bucket.
@@ -689,16 +927,21 @@ impl Index {
             if i - s < 2 {
                 continue;
             }
-            if let Some(ids) = self.by_token.get(&h) {
-                for &id in ids {
-                    if filter_matches(&self.filters[id as usize], c) {
+            for g in self.tok_slots.probe(mix(h)) {
+                if self.tok_keys[g] != h {
+                    continue;
+                }
+                for &id in &self.tok_ids[self.tok_start[g] as usize..self.tok_start[g + 1] as usize]
+                {
+                    if view_matches(&self.view(id), c) {
                         return Some(id);
                     }
                 }
+                break;
             }
         }
-        for &id in &self.fallback {
-            if filter_matches(&self.filters[id as usize], c) {
+        for &id in self.fallback.iter() {
+            if view_matches(&self.view(id), c) {
                 return Some(id);
             }
         }
@@ -962,5 +1205,145 @@ mod tests {
         assert!(idx
             .find(&ctx("https://x.test/ok", "p.test", true, T_IMAGE), "x.test")
             .is_none());
+    }
+    fn find_in(idx: &Index, url: &str, src: &str, third: bool, ty: u16) -> Option<String> {
+        let host = {
+            let hs = url.find("://").map_or(0, |i| i + 3);
+            let he = url[hs..]
+                .find(['/', '?', '#'])
+                .map_or(url.len(), |i| hs + i);
+            &url[hs..he]
+        };
+        idx.find(&ctx(url, src, third, ty), host)
+            .and_then(|id| idx.describe(id))
+    }
+
+    #[test]
+    fn host_table_suffix_matching() {
+        let idx = Index::build(
+            [
+                "||doubleclick.net^",
+                "||ads.example.com^",
+                "||b.test^$script",
+            ]
+            .iter()
+            .map(|l| filt(l))
+            .collect(),
+        );
+        let f = |u: &str| find_in(&idx, u, "p.test", true, T_IMAGE);
+        assert_eq!(
+            f("https://doubleclick.net/x").as_deref(),
+            Some("||doubleclick.net^")
+        );
+        assert_eq!(
+            f("https://a.b.doubleclick.net/x").as_deref(),
+            Some("||doubleclick.net^")
+        );
+        assert_eq!(
+            f("https://x.ads.example.com/").as_deref(),
+            Some("||ads.example.com^")
+        );
+        assert_eq!(f("https://notdoubleclick.net/x"), None);
+        assert_eq!(f("https://doubleclick.net.evil.net/x"), None);
+        assert_eq!(f("https://evil.net/?u=doubleclick.net"), None);
+        assert_eq!(f("https://example.com/"), None);
+        assert_eq!(f("https://net/"), None);
+        assert_eq!(f("https://com/"), None);
+        // The record's own options still apply.
+        assert_eq!(
+            find_in(&idx, "https://b.test/a.js", "p", true, T_SCRIPT).as_deref(),
+            Some("||b.test^")
+        );
+        assert_eq!(
+            find_in(&idx, "https://b.test/a.png", "p", true, T_IMAGE),
+            None
+        );
+    }
+
+    #[test]
+    fn host_table_duplicates_keep_list_order_and_domains() {
+        let idx = Index::build(
+            [
+                "||t.test^$image",
+                "||t.test^$script,domain=only.test",
+                "||t.test^$~third-party",
+            ]
+            .iter()
+            .map(|l| filt(l))
+            .collect(),
+        );
+        assert_eq!(idx.stats().host_keyed, 3);
+        // All three apply to a script from only.test; the second one needs the domain.
+        assert!(find_in(&idx, "https://t.test/a.js", "only.test", true, T_SCRIPT).is_some());
+        assert!(find_in(&idx, "https://t.test/a.js", "x.only.test", true, T_SCRIPT).is_some());
+        assert!(find_in(&idx, "https://t.test/a.js", "other.test", true, T_SCRIPT).is_none());
+        assert!(find_in(&idx, "https://t.test/a.js", "other.test", false, T_SCRIPT).is_some());
+        assert!(find_in(&idx, "https://t.test/a.png", "other.test", true, T_IMAGE).is_some());
+    }
+
+    #[test]
+    fn host_table_many_hosts_and_userinfo_hosts() {
+        let n = 20_000;
+        let filters: Vec<Filter> = (0..n).map(|i| filt(&format!("||h{i}.example^"))).collect();
+        let idx = Index::build(filters);
+        assert_eq!(idx.stats().host_keyed, n);
+        for i in (0..n).step_by(7) {
+            let u = format!("https://www.h{i}.example/x");
+            assert_eq!(
+                find_in(&idx, &u, "p.test", true, T_IMAGE),
+                Some(format!("||h{i}.example^"))
+            );
+            let u = format!("https://noth{i}.example/x");
+            assert_eq!(find_in(&idx, &u, "p.test", true, T_IMAGE), None);
+        }
+        assert_eq!(
+            find_in(
+                &idx,
+                &format!("https://h{n}.example/"),
+                "p.test",
+                true,
+                T_IMAGE
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn host_hash_collisions_are_verified_against_the_arena() {
+        // Force every record onto one probe path: lookups must still compare
+        // the host bytes (different hosts, same slot tag and home).
+        let idx = Index::build(
+            ["||a1.test^", "||a2.test^", "||a3.test^"]
+                .iter()
+                .map(|l| filt(l))
+                .collect(),
+        );
+        let mut forced = Index::default();
+        forced.host_arena = idx.host_arena.clone();
+        forced.host_count = idx.host_count;
+        let mut slots = Slots::new(3, forced.host_arena.len());
+        let mut pos = 0;
+        while pos < forced.host_arena.len() {
+            slots.insert(42, pos);
+            pos += forced.host_arena[pos] as usize + 3;
+        }
+        forced.host_slots = slots;
+        // `find_host` hashes the host itself, so probe with the forced hash
+        // through the same verification code path.
+        let c = ctx("https://a2.test/x", "p", true, T_IMAGE);
+        let mut hits = Vec::new();
+        for pos in forced.host_slots.probe(42) {
+            let len = forced.host_arena[pos] as usize;
+            if &forced.host_arena[pos + 1..pos + 1 + len] == b"a2.test"
+                && forced.host_record_matches(pos, len, &c)
+            {
+                hits.push(pos);
+            }
+        }
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            forced.describe(hits[0] as u32 | HOST_BIT).as_deref(),
+            Some("||a2.test^")
+        );
     }
 }

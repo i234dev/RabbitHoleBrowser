@@ -1,8 +1,10 @@
 //! Cosmetic (element hiding) filters: `##selector`, `domain##selector`
 //! and `#@#` exceptions.
 
-use crate::network::domain_matches;
+use crate::network::{domain_matches, IdHasher};
+use crate::table::{hash_parts, StrMap, StrMapBuilder};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 /// Generic selectors without a class or id key are applied to every page;
 /// when a list set has more than this many, none of them is applied (the
@@ -151,37 +153,61 @@ pub fn selector_key(sel: &str) -> Option<String> {
     key
 }
 
+/// Selectors and their lookup tables. Selector text lives in one arena;
+/// the key tables map a class/id key or a domain to selector ids (see
+/// `table::StrMap`), so no per-selector or per-key allocation remains.
 #[derive(Default)]
 pub(crate) struct Cosmetics {
-    selectors: Vec<Box<str>>,
-    keyed: HashMap<Box<str>, Vec<u32>>,
-    unkeyed: Vec<u32>,
+    sel_text: Box<str>,
+    /// `sel_off[i]..sel_off[i + 1]` is selector `i` in `sel_text`.
+    sel_off: Box<[u32]>,
+    /// Class/id key (`.name`, `#name`) -> generic selectors.
+    keyed: StrMap,
+    unkeyed: Box<[u32]>,
     /// Generic selectors that exclude some domains (`~a.test##.ad`).
     generic_excl: HashMap<u32, Vec<Box<str>>>,
-    specific: HashMap<Box<str>, Vec<u32>>,
+    /// Domain -> domain-specific selectors.
+    specific: StrMap,
     /// Specific selectors with extra excluded domains.
     specific_excl: HashMap<u32, Vec<Box<str>>>,
     /// `#@#` exceptions: selector text -> domains ("" = everywhere).
     exceptions: HashMap<Box<str>, Vec<Box<str>>>,
     pub generic_count: usize,
     pub specific_count: usize,
-    pub exception_count: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct CosmeticBuilder {
-    c: Cosmetics,
-    intern: HashMap<String, u32>,
+    sel_text: String,
+    sel_off: Vec<u32>,
+    /// Selector text hash -> id (a hash clash only loses deduplication).
+    intern: HashMap<u64, u32, BuildHasherDefault<IdHasher>>,
+    keyed: StrMapBuilder,
+    unkeyed: Vec<u32>,
+    generic_excl: HashMap<u32, Vec<Box<str>>>,
+    specific: StrMapBuilder,
+    specific_excl: HashMap<u32, Vec<Box<str>>>,
+    exceptions: HashMap<Box<str>, Vec<Box<str>>>,
+    generic_count: usize,
+    specific_count: usize,
 }
 
 impl CosmeticBuilder {
     fn id(&mut self, sel: &str) -> u32 {
-        if let Some(&i) = self.intern.get(sel) {
-            return i;
+        if self.sel_off.is_empty() {
+            self.sel_off.push(0);
         }
-        let i = self.c.selectors.len() as u32;
-        self.c.selectors.push(sel.into());
-        self.intern.insert(sel.to_string(), i);
+        let h = hash_parts(&[sel.as_bytes()]);
+        if let Some(&i) = self.intern.get(&h) {
+            let (a, b) = (self.sel_off[i as usize], self.sel_off[i as usize + 1]);
+            if &self.sel_text[a as usize..b as usize] == sel {
+                return i;
+            }
+        }
+        let i = (self.sel_off.len() - 1) as u32;
+        self.sel_text.push_str(sel);
+        self.sel_off.push(self.sel_text.len() as u32);
+        self.intern.entry(h).or_insert(i);
         i
     }
 
@@ -208,46 +234,57 @@ impl CosmeticBuilder {
             if !exc.is_empty() {
                 return Err(());
             }
-            let e = self.c.exceptions.entry(l.selector.into()).or_default();
+            let e = self.exceptions.entry(l.selector.into()).or_default();
             if inc.is_empty() {
                 e.push("".into());
             } else {
                 e.extend(inc);
             }
-            self.c.exception_count += 1;
             return Ok(());
         }
         let id = self.id(l.selector);
         if inc.is_empty() {
             match selector_key(l.selector) {
-                Some(k) => self.c.keyed.entry(k.into()).or_default().push(id),
-                None => self.c.unkeyed.push(id),
+                Some(k) => self.keyed.push(k.as_bytes(), id),
+                None => self.unkeyed.push(id),
             }
             if !exc.is_empty() {
-                self.c.generic_excl.entry(id).or_default().extend(exc);
+                self.generic_excl.entry(id).or_default().extend(exc);
             }
-            self.c.generic_count += 1;
+            self.generic_count += 1;
         } else {
             for d in inc {
-                self.c.specific.entry(d).or_default().push(id);
+                self.specific.push(d.as_bytes(), id);
             }
             if !exc.is_empty() {
-                self.c.specific_excl.entry(id).or_default().extend(exc);
+                self.specific_excl.entry(id).or_default().extend(exc);
             }
-            self.c.specific_count += 1;
+            self.specific_count += 1;
         }
         Ok(())
     }
 
     pub fn finish(mut self) -> Cosmetics {
-        for v in self.c.keyed.values_mut() {
-            v.sort_unstable();
-            v.dedup();
+        self.unkeyed.sort_unstable();
+        self.unkeyed.dedup();
+        if self.sel_off.is_empty() {
+            self.sel_off.push(0);
         }
-        self.c.unkeyed.sort_unstable();
-        self.c.unkeyed.dedup();
-        self.c.selectors.shrink_to_fit();
-        self.c
+        self.generic_excl.shrink_to_fit();
+        self.specific_excl.shrink_to_fit();
+        self.exceptions.shrink_to_fit();
+        Cosmetics {
+            sel_text: self.sel_text.into_boxed_str(),
+            sel_off: self.sel_off.into_boxed_slice(),
+            keyed: self.keyed.finish(),
+            unkeyed: self.unkeyed.into_boxed_slice(),
+            generic_excl: self.generic_excl,
+            specific: self.specific.finish(),
+            specific_excl: self.specific_excl,
+            exceptions: self.exceptions,
+            generic_count: self.generic_count,
+            specific_count: self.specific_count,
+        }
     }
 }
 
@@ -266,7 +303,7 @@ impl Cosmetics {
         }
         let mut h = host;
         loop {
-            if self.specific.contains_key(h) {
+            if self.specific.contains(h.as_bytes()) {
                 return true;
             }
             match h.find('.') {
@@ -281,23 +318,27 @@ impl Cosmetics {
     }
 
     pub(crate) fn memory(&self) -> usize {
-        self.selectors.iter().map(|s| s.len() + 16).sum::<usize>()
-            + self
-                .keyed
-                .iter()
-                .map(|(k, v)| k.len() + 16 + 24 + v.len() * 4)
+        let excl = |m: &HashMap<u32, Vec<Box<str>>>| {
+            m.values()
+                .map(|v| 4 + 24 + 8 + v.iter().map(|d| d.len() + 16).sum::<usize>())
                 .sum::<usize>()
-            + self
-                .specific
-                .iter()
-                .map(|(k, v)| k.len() + 16 + 24 + v.len() * 4)
-                .sum::<usize>()
+        };
+        self.sel_text.len()
+            + self.sel_off.len() * 4
+            + self.keyed.memory()
+            + self.specific.memory()
+            + self.unkeyed.len() * 4
+            + excl(&self.generic_excl)
+            + excl(&self.specific_excl)
             + self
                 .exceptions
                 .iter()
                 .map(|(k, v)| k.len() + 16 + 24 + v.iter().map(|d| d.len() + 16).sum::<usize>())
                 .sum::<usize>()
-            + self.unkeyed.len() * 4
+    }
+
+    fn selector(&self, i: u32) -> &str {
+        &self.sel_text[self.sel_off[i as usize] as usize..self.sel_off[i as usize + 1] as usize]
     }
 
     fn excepted(&self, sel: &str, host: &str) -> bool {
@@ -315,8 +356,8 @@ impl Cosmetics {
         // Domain-specific: the host and every parent domain.
         let mut h = host;
         loop {
-            if let Some(v) = self.specific.get(h) {
-                for &i in v {
+            {
+                for &i in self.specific.get(&[h.as_bytes()]) {
                     let blocked = self
                         .specific_excl
                         .get(&i)
@@ -332,27 +373,25 @@ impl Cosmetics {
             }
         }
         if generic {
-            let mut push_key = |k: String| {
-                if let Some(v) = self.keyed.get(k.as_str()) {
-                    for &i in v {
-                        let blocked = self
-                            .generic_excl
-                            .get(&i)
-                            .is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
-                        if !blocked {
-                            ids.push(i);
-                        }
+            let mut push_key = |prefix: &[u8], k: &str| {
+                for &i in self.keyed.get(&[prefix, k.as_bytes()]) {
+                    let blocked = self
+                        .generic_excl
+                        .get(&i)
+                        .is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
+                    if !blocked {
+                        ids.push(i);
                     }
                 }
             };
             for c in &keys.classes {
-                push_key(format!(".{c}"));
+                push_key(b".", c);
             }
             for i in &keys.ids {
-                push_key(format!("#{i}"));
+                push_key(b"#", i);
             }
             if INCLUDE_UNKEYED_GENERIC && self.unkeyed.len() <= MAX_UNKEYED_GENERIC {
-                for &i in &self.unkeyed {
+                for &i in self.unkeyed.iter() {
                     let blocked = self
                         .generic_excl
                         .get(&i)
@@ -366,7 +405,7 @@ impl Cosmetics {
         ids.sort_unstable();
         ids.dedup();
         ids.into_iter()
-            .map(|i| &*self.selectors[i as usize])
+            .map(|i| self.selector(i))
             .filter(|s| !self.excepted(s, host))
             .map(str::to_string)
             .collect()
@@ -480,5 +519,29 @@ mod tests {
         } else {
             panic!();
         }
+    }
+
+    #[test]
+    fn key_lookup_is_exact_and_selectors_are_shared() {
+        let c = build(&[
+            "##.ad",
+            "a.test##.ad",
+            "b.test##.ad",
+            "###ad",
+            "c.test##.promo-x",
+        ]);
+        // `.ad`, `#ad` and `.promo-x` are different keys; `.ad` is stored once.
+        assert_eq!(
+            c.select("z.test", &keys(&["ad-x", "a"], &[]), true).len(),
+            0
+        );
+        assert_eq!(c.select("z.test", &keys(&["ad"], &[]), true), vec![".ad"]);
+        assert_eq!(c.select("z.test", &keys(&[], &["ad"]), true), vec!["#ad"]);
+        assert_eq!(c.select("a.test", &keys(&["ad"], &[]), true), vec![".ad"]);
+        assert_eq!(c.select("sub.b.test", &keys(&[], &[]), true), vec![".ad"]);
+        assert_eq!(c.select("ba.test", &keys(&[], &[]), true).len(), 0);
+        assert_eq!(c.select("c.test", &keys(&[], &[]), true), vec![".promo-x"]);
+        assert_eq!(c.sel_off.len(), 3 + 1);
+        assert!(c.possible("c.test"));
     }
 }
