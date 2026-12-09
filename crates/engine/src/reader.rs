@@ -39,17 +39,57 @@ pub struct Article {
 // ------------------------------------------------------------- hint tables
 
 const NEGATIVE_PREFIXES: &[&str] = &[
-    "comment", "sidebar", "advert", "promo", "cookie", "newsletter", "subscri", "breadcrumb", "related", "sponsor", "social", "share",
-    "popup", "modal", "masthead", "footer", "nav", "menu", "widget", "toolbar", "outbrain", "taboola", "recommend", "pagination", "pager",
+    "comment",
+    "sidebar",
+    "advert",
+    "promo",
+    "cookie",
+    "newsletter",
+    "subscri",
+    "breadcrumb",
+    "related",
+    "sponsor",
+    "social",
+    "share",
+    "popup",
+    "modal",
+    "masthead",
+    "footer",
+    "nav",
+    "menu",
+    "widget",
+    "toolbar",
+    "outbrain",
+    "taboola",
+    "recommend",
+    "pagination",
+    "pager",
     "skip",
 ];
-const NEGATIVE_EXACT: &[&str] = &["ad", "ads", "adv", "aside", "rail", "sharetools", "disqus", "hidden", "banner-ad"];
-const POSITIVE_PREFIXES: &[&str] = &["article", "entry", "post", "story", "content", "body", "text", "main", "hentry", "blog", "prose"];
+const NEGATIVE_EXACT: &[&str] = &[
+    "ad",
+    "ads",
+    "adv",
+    "aside",
+    "rail",
+    "sharetools",
+    "disqus",
+    "hidden",
+    "banner-ad",
+];
+const POSITIVE_PREFIXES: &[&str] = &[
+    "article", "entry", "post", "story", "content", "body", "text", "main", "hentry", "blog",
+    "prose",
+];
 /// Positive hints strong enough to keep an element despite a negative hint.
 const STRONG_POSITIVE: &[&str] = &["article", "articlebody", "main", "hentry"];
 
 fn tokens(s: &str) -> Vec<String> {
-    s.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect()
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn hint_tokens(doc: &Document, n: NodeId) -> Vec<String> {
@@ -97,9 +137,39 @@ fn collapse(s: &str) -> String {
 fn is_dropped_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "script" | "style" | "noscript" | "template" | "nav" | "aside" | "footer" | "header" | "form" | "iframe" | "frame" | "frameset" | "svg" | "math"
-            | "button" | "select" | "input" | "textarea" | "object" | "embed" | "dialog" | "link" | "meta" | "canvas" | "audio" | "video" | "map"
-            | "head" | "title" | "label" | "menu" | "datalist" | "fieldset"
+        "script"
+            | "style"
+            | "noscript"
+            | "template"
+            | "nav"
+            | "aside"
+            | "footer"
+            | "header"
+            | "form"
+            | "iframe"
+            | "frame"
+            | "frameset"
+            | "svg"
+            | "math"
+            | "button"
+            | "select"
+            | "input"
+            | "textarea"
+            | "object"
+            | "embed"
+            | "dialog"
+            | "link"
+            | "meta"
+            | "canvas"
+            | "audio"
+            | "video"
+            | "map"
+            | "head"
+            | "title"
+            | "label"
+            | "menu"
+            | "datalist"
+            | "fieldset"
     )
 }
 
@@ -108,7 +178,11 @@ fn is_hidden(doc: &Document, n: NodeId) -> bool {
         return true;
     }
     if let Some(style) = doc.attr(n, "style") {
-        let s: String = style.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+        let s: String = style
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
         if s.contains("display:none") || s.contains("visibility:hidden") {
             return true;
         }
@@ -159,11 +233,23 @@ fn link_density(doc: &Document, n: NodeId) -> f32 {
     for d in doc.descendants(n) {
         if doc.is_element(d, "a") {
             // Count outermost links only.
-            let nested = doc.ancestor_or_self(doc.parent(d).unwrap_or(d), |x| x != n && doc.is_element(x, "a")).is_some();
+            let nested = doc
+                .ancestor_or_self(doc.parent(d).unwrap_or(d), |x| {
+                    x != n && doc.is_element(x, "a")
+                })
+                .is_some();
             if nested {
                 continue;
             }
-            let w = if doc.attr(d, "href").map(|h| h.starts_with('#')).unwrap_or(false) { 0.3 } else { 1.0 };
+            let w = if doc
+                .attr(d, "href")
+                .map(|h| h.starts_with('#'))
+                .unwrap_or(false)
+            {
+                0.3
+            } else {
+                1.0
+            };
             linked += w * char_len(&inner_text(doc, d)) as f32;
         }
     }
@@ -173,9 +259,40 @@ fn link_density(doc: &Document, n: NodeId) -> f32 {
 fn is_block_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "div" | "p" | "section" | "article" | "main" | "ul" | "ol" | "li" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "blockquote"
-            | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "figure" | "figcaption" | "dl" | "dt" | "dd" | "hr" | "details" | "summary" | "center"
-            | "address" | "body"
+        "div"
+            | "p"
+            | "section"
+            | "article"
+            | "main"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "blockquote"
+            | "pre"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "figure"
+            | "figcaption"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "hr"
+            | "details"
+            | "summary"
+            | "center"
+            | "address"
+            | "body"
     )
 }
 
@@ -186,9 +303,20 @@ fn looks_like_byline(doc: &Document, n: NodeId) -> bool {
         Some(e) => e,
         None => return false,
     };
-    let rel = el.attr("rel").map(|r| r.split_whitespace().any(|x| x.eq_ignore_ascii_case("author"))).unwrap_or(false);
-    let prop = el.attr("itemprop").map(|p| p.split_whitespace().any(|x| x == "author")).unwrap_or(false);
-    let cls = hint_tokens(doc, n).iter().any(|t| t == "byline" || t == "dateline" || t == "author" || t == "authors");
+    let rel = el
+        .attr("rel")
+        .map(|r| {
+            r.split_whitespace()
+                .any(|x| x.eq_ignore_ascii_case("author"))
+        })
+        .unwrap_or(false);
+    let prop = el
+        .attr("itemprop")
+        .map(|p| p.split_whitespace().any(|x| x == "author"))
+        .unwrap_or(false);
+    let cls = hint_tokens(doc, n)
+        .iter()
+        .any(|t| t == "byline" || t == "dateline" || t == "author" || t == "authors");
     if !(rel || prop || cls) {
         return false;
     }
@@ -198,7 +326,9 @@ fn looks_like_byline(doc: &Document, n: NodeId) -> bool {
 
 /// Whether the element (with its whole subtree) is left out of the article.
 fn is_removed(doc: &Document, n: NodeId) -> bool {
-    let Some(el) = doc.element(n) else { return false };
+    let Some(el) = doc.element(n) else {
+        return false;
+    };
     let tag = el.tag.as_str();
     if tag == "body" || tag == "html" {
         return false;
@@ -207,7 +337,18 @@ fn is_removed(doc: &Document, n: NodeId) -> bool {
         return true;
     }
     if let Some(role) = el.attr("role") {
-        if matches!(role, "navigation" | "banner" | "complementary" | "contentinfo" | "search" | "dialog" | "alertdialog" | "menu" | "menubar") {
+        if matches!(
+            role,
+            "navigation"
+                | "banner"
+                | "complementary"
+                | "contentinfo"
+                | "search"
+                | "dialog"
+                | "alertdialog"
+                | "menu"
+                | "menubar"
+        ) {
             return true;
         }
     }
@@ -215,7 +356,8 @@ fn is_removed(doc: &Document, n: NodeId) -> bool {
         return false;
     }
     let t = hint_tokens(doc, n);
-    if t.iter().any(|x| is_negative(x)) && !t.iter().any(|x| STRONG_POSITIVE.contains(&x.as_str())) {
+    if t.iter().any(|x| is_negative(x)) && !t.iter().any(|x| STRONG_POSITIVE.contains(&x.as_str()))
+    {
         return true;
     }
     false
@@ -249,7 +391,9 @@ fn is_paragraph_like(doc: &Document, n: NodeId, tag: &str) -> bool {
     match tag {
         "p" | "pre" | "td" | "blockquote" => true,
         // A div whose children are all inline holds loose text.
-        "div" | "section" => !doc.child_elements(n).any(|c| doc.tag(c).map(is_block_tag).unwrap_or(false)),
+        "div" | "section" => !doc
+            .child_elements(n)
+            .any(|c| doc.tag(c).map(is_block_tag).unwrap_or(false)),
         _ => false,
     }
 }
@@ -267,7 +411,9 @@ fn score_walk(doc: &Document, n: NodeId, scores: &mut HashMap<NodeId, f32>, dept
             let text = inner_text(doc, c);
             let len = char_len(&text);
             if len >= 25 {
-                let points = 1.0 + text.matches([',', '，', '、']).count() as f32 + (len / 100).min(3) as f32;
+                let points = 1.0
+                    + text.matches([',', '，', '、']).count() as f32
+                    + (len / 100).min(3) as f32;
                 let mut anc = doc.parent(c);
                 let mut level = 0usize;
                 while let Some(a) = anc {
@@ -275,7 +421,9 @@ fn score_walk(doc: &Document, n: NodeId, scores: &mut HashMap<NodeId, f32>, dept
                         break;
                     }
                     let atag = doc.tag(a).unwrap_or("");
-                    let entry = scores.entry(a).or_insert_with(|| base_score(atag) + class_weight(doc, a));
+                    let entry = scores
+                        .entry(a)
+                        .or_insert_with(|| base_score(atag) + class_weight(doc, a));
                     let divider = match level {
                         0 => 1.0,
                         1 => 2.0,
@@ -299,7 +447,11 @@ fn pick_scored(doc: &Document, body: NodeId) -> Vec<NodeId> {
         *s *= 1.0 - link_density(doc, *n);
     }
     // Deterministic: highest score, earliest in the document on ties.
-    let order: HashMap<NodeId, usize> = doc.descendants(body).enumerate().map(|(i, n)| (n, i)).collect();
+    let order: HashMap<NodeId, usize> = doc
+        .descendants(body)
+        .enumerate()
+        .map(|(i, n)| (n, i))
+        .collect();
     let mut best: Option<(NodeId, f32)> = None;
     for (&n, &s) in scores.iter() {
         let better = match best {
@@ -311,7 +463,9 @@ fn pick_scored(doc: &Document, body: NodeId) -> Vec<NodeId> {
         }
     }
     // No paragraph-like block at all: nothing to read.
-    let Some((mut top, mut top_score)) = best else { return Vec::new() };
+    let Some((mut top, mut top_score)) = best else {
+        return Vec::new();
+    };
     // Climb to a parent that gathers more than its best child.
     let mut last = top_score;
     let threshold = last / 3.0;
@@ -336,7 +490,9 @@ fn pick_scored(doc: &Document, body: NodeId) -> Vec<NodeId> {
         cur = p;
     }
     // Qualifying siblings.
-    let Some(parent) = doc.parent(top) else { return vec![top] };
+    let Some(parent) = doc.parent(top) else {
+        return vec![top];
+    };
     if doc.is_element(parent, "html") {
         return vec![top];
     }
@@ -352,16 +508,22 @@ fn pick_scored(doc: &Document, body: NodeId) -> Vec<NodeId> {
             continue;
         }
         let mut bonus = 0.0;
-        if !top_class.is_empty() && doc.attr(s, "class").map(str::trim) == Some(top_class.as_str()) {
+        if !top_class.is_empty() && doc.attr(s, "class").map(str::trim) == Some(top_class.as_str())
+        {
             bonus = top_score * 0.2;
         }
-        if scores.get(&s).map(|v| v + bonus >= sibling_threshold).unwrap_or(false) {
+        if scores
+            .get(&s)
+            .map(|v| v + bonus >= sibling_threshold)
+            .unwrap_or(false)
+        {
             out.push(s);
         } else if doc.is_element(s, "p") {
             let text = inner_text(doc, s);
             let len = char_len(&text);
             let ld = link_density(doc, s);
-            if (len > 80 && ld < 0.25) || (len > 0 && len <= 80 && ld == 0.0 && text.contains(". ")) {
+            if (len > 80 && ld < 0.25) || (len > 0 && len <= 80 && ld == 0.0 && text.contains(". "))
+            {
                 out.push(s);
             }
         }
@@ -381,7 +543,10 @@ fn pick_semantic(doc: &Document, body: NodeId) -> Option<NodeId> {
     let live = |tag: Option<&str>, prop: Option<&str>| -> Vec<NodeId> {
         doc.descendants(body)
             .filter(|&n| {
-                tag.map(|t| doc.is_element(n, t)).unwrap_or(false) || prop.map(|p| doc.attr(n, "itemprop") == Some(p)).unwrap_or(false)
+                tag.map(|t| doc.is_element(n, t)).unwrap_or(false)
+                    || prop
+                        .map(|p| doc.attr(n, "itemprop") == Some(p))
+                        .unwrap_or(false)
             })
             .filter(|&n| !in_removed(doc, n))
             .collect()
@@ -399,7 +564,10 @@ fn pick_semantic(doc: &Document, body: NodeId) -> Option<NodeId> {
     let mains = live(Some("main"), None);
     if mains.len() == 1 && rich(doc, mains[0]) {
         // A single <article> inside <main> is the better pick.
-        let inner: Vec<NodeId> = doc.descendants(mains[0]).filter(|&n| doc.is_element(n, "article") && !in_removed(doc, n)).collect();
+        let inner: Vec<NodeId> = doc
+            .descendants(mains[0])
+            .filter(|&n| doc.is_element(n, "article") && !in_removed(doc, n))
+            .collect();
         if inner.len() == 1 && rich(doc, inner[0]) {
             return Some(inner[0]);
         }
@@ -415,7 +583,10 @@ fn meta(doc: &Document, keys: &[&str]) -> Option<String> {
         if !doc.is_element(n, "meta") {
             continue;
         }
-        let key = doc.attr(n, "property").or_else(|| doc.attr(n, "name")).or_else(|| doc.attr(n, "itemprop"));
+        let key = doc
+            .attr(n, "property")
+            .or_else(|| doc.attr(n, "name"))
+            .or_else(|| doc.attr(n, "itemprop"));
         let Some(key) = key else { continue };
         let key = key.to_ascii_lowercase();
         if keys.iter().any(|k| *k == key) {
@@ -463,13 +634,28 @@ fn find_title(doc: &Document) -> String {
 }
 
 fn find_byline(doc: &Document) -> Option<String> {
-    if let Some(a) = meta(doc, &["author", "article:author", "dc.creator", "byl", "twitter:creator", "parsely-author"]) {
+    if let Some(a) = meta(
+        doc,
+        &[
+            "author",
+            "article:author",
+            "dc.creator",
+            "byl",
+            "twitter:creator",
+            "parsely-author",
+        ],
+    ) {
         if !a.starts_with("http://") && !a.starts_with("https://") && char_len(&a) < 100 {
             return Some(a);
         }
     }
     for n in doc.descendants(Document::ROOT) {
-        if doc.element(n).is_some() && !doc.is_element(n, "meta") && !doc.is_element(n, "link") && looks_like_byline(doc, n) && !in_removed_ignoring_byline(doc, n) {
+        if doc.element(n).is_some()
+            && !doc.is_element(n, "meta")
+            && !doc.is_element(n, "link")
+            && looks_like_byline(doc, n)
+            && !in_removed_ignoring_byline(doc, n)
+        {
             let t = inner_text(doc, n);
             let t = strip_by(&t);
             if !t.is_empty() {
@@ -489,7 +675,10 @@ fn in_removed_ignoring_byline(doc: &Document, n: NodeId) -> bool {
             return true;
         }
         if let Some(tag) = doc.tag(c) {
-            if matches!(tag, "script" | "style" | "template" | "nav" | "aside" | "footer" | "form") {
+            if matches!(
+                tag,
+                "script" | "style" | "template" | "nav" | "aside" | "footer" | "form"
+            ) {
                 return true;
             }
         }
@@ -502,11 +691,24 @@ fn strip_by(s: &str) -> String {
     let t = s.trim();
     let lower = t.to_ascii_lowercase();
     let t = if lower.starts_with("by ") { &t[3..] } else { t };
-    t.trim_matches(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '-').to_string()
+    t.trim_matches(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '-')
+        .to_string()
 }
 
 fn find_published(doc: &Document) -> Option<String> {
-    if let Some(v) = meta(doc, &["article:published_time", "og:article:published_time", "datepublished", "date", "dc.date", "dc.date.issued", "pubdate", "publishdate"]) {
+    if let Some(v) = meta(
+        doc,
+        &[
+            "article:published_time",
+            "og:article:published_time",
+            "datepublished",
+            "date",
+            "dc.date",
+            "dc.date.issued",
+            "pubdate",
+            "publishdate",
+        ],
+    ) {
         return Some(short_date(&v));
     }
     for n in doc.descendants(Document::ROOT) {
@@ -524,7 +726,12 @@ fn find_published(doc: &Document) -> Option<String> {
 
 fn short_date(s: &str) -> String {
     let b = s.as_bytes();
-    let iso = b.len() >= 10 && b[4] == b'-' && b[7] == b'-' && b[..4].iter().all(u8::is_ascii_digit) && b[5..7].iter().all(u8::is_ascii_digit) && b[8..10].iter().all(u8::is_ascii_digit);
+    let iso = b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit);
     if iso {
         s[..10].to_string()
     } else {
@@ -578,7 +785,12 @@ struct Renderer<'a> {
 impl<'a> Renderer<'a> {
     fn img(&mut self, n: NodeId) -> String {
         let doc = self.doc;
-        let small = |a: &str| doc.attr(n, a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).map(|v| v <= 3.0).unwrap_or(false);
+        let small = |a: &str| {
+            doc.attr(n, a)
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .map(|v| v <= 3.0)
+                .unwrap_or(false)
+        };
         if small("width") || small("height") {
             return String::new();
         }
@@ -594,12 +806,19 @@ impl<'a> Renderer<'a> {
         if src.is_empty() || src.starts_with("data:") {
             if let Some(set) = doc.attr(n, "srcset").or_else(|| doc.attr(n, "data-srcset")) {
                 // Last candidate: the largest by convention.
-                if let Some(last) = set.split(',').map(str::trim).filter(|c| !c.is_empty()).last() {
+                if let Some(last) = set
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .last()
+                {
                     src = last.split_whitespace().next().unwrap_or("").to_string();
                 }
             }
         }
-        let Some(abs) = resolve(self.base, &src) else { return String::new() };
+        let Some(abs) = resolve(self.base, &src) else {
+            return String::new();
+        };
         self.images.push(abs.clone());
         let mut tag = format!("<img src=\"{}\"", escape(&abs));
         if let Some(a) = doc.attr(n, "alt") {
@@ -643,7 +862,10 @@ impl<'a> Renderer<'a> {
         }
         if tag == "time" {
             // A date alone in its container is shown in the header instead.
-            let alone = doc.parent(n).map(|p| inner_text(doc, p) == inner_text(doc, n)).unwrap_or(false);
+            let alone = doc
+                .parent(n)
+                .map(|p| inner_text(doc, p) == inner_text(doc, n))
+                .unwrap_or(false);
             if alone {
                 return;
             }
@@ -658,7 +880,9 @@ impl<'a> Renderer<'a> {
             "strong" | "b" => self.wrap(n, "strong", out, depth),
             "code" | "kbd" | "samp" | "tt" => self.wrap(n, "code", out, depth),
             "a" => {
-                let href = doc.attr(n, "href").map(str::trim).filter(|h| !h.starts_with('#') && !h.to_ascii_lowercase().starts_with("javascript:"));
+                let href = doc.attr(n, "href").map(str::trim).filter(|h| {
+                    !h.starts_with('#') && !h.to_ascii_lowercase().starts_with("javascript:")
+                });
                 let abs = href.and_then(|h| {
                     if h.to_ascii_lowercase().starts_with("mailto:") {
                         Some(h.to_string())
@@ -704,7 +928,8 @@ impl<'a> Renderer<'a> {
 
     fn flush(run: &mut String, out: &mut String, wrap_p: bool) {
         let t = run.trim();
-        let has_content = !t.is_empty() && (t.contains("<img") || t.replace("<br>", "").trim().len() > 0);
+        let has_content =
+            !t.is_empty() && (t.contains("<img") || t.replace("<br>", "").trim().len() > 0);
         if has_content {
             // Trim stray <br> at the ends.
             let mut t = t;
@@ -766,7 +991,11 @@ impl<'a> Renderer<'a> {
             "p" | "dt" | "dd" | "address" | "summary" => {
                 let mut run = self.inline_children(n, depth);
                 if tag == "dt" {
-                    run = if run.trim().is_empty() { run } else { format!("<strong>{}</strong>", run.trim()) };
+                    run = if run.trim().is_empty() {
+                        run
+                    } else {
+                        format!("<strong>{}</strong>", run.trim())
+                    };
                 }
                 Self::flush(&mut run, out, true);
             }
@@ -775,7 +1004,12 @@ impl<'a> Renderer<'a> {
                 if text.is_empty() {
                     return;
                 }
-                if tag == "h1" && !self.title.is_empty() && (self.title == text || self.title.contains(&text) || text.contains(&self.title)) {
+                if tag == "h1"
+                    && !self.title.is_empty()
+                    && (self.title == text
+                        || self.title.contains(&text)
+                        || text.contains(&self.title))
+                {
                     return;
                 }
                 let level = if tag == "h1" { "h2" } else { tag };
@@ -850,7 +1084,8 @@ impl<'a> Renderer<'a> {
                 self.blocks(n, out, true, depth);
             }
             "hr" => {}
-            "div" | "section" | "dl" | "details" | "center" | "article" | "main" | "li" | "body" => {
+            "div" | "section" | "dl" | "details" | "center" | "article" | "main" | "li"
+            | "body" => {
                 if matches!(tag, "div" | "section") && self.low_quality(n, 400) {
                     return;
                 }
@@ -902,7 +1137,13 @@ pub fn extract(doc: &Document, base: &Url) -> Option<Article> {
         Some(n) => vec![n],
         None => pick_scored(doc, body),
     };
-    let mut r = Renderer { doc, base, title: title.clone(), images: Vec::new(), chars: 0 };
+    let mut r = Renderer {
+        doc,
+        base,
+        title: title.clone(),
+        images: Vec::new(),
+        chars: 0,
+    };
     let mut html = String::new();
     for root in roots {
         // The container itself is rendered as a block container so that the
@@ -912,9 +1153,18 @@ pub fn extract(doc: &Document, base: &Url) -> Option<Article> {
     if r.chars < MIN_TEXT_CHARS {
         return None;
     }
-    let lead = meta(doc, &["og:image", "og:image:url", "twitter:image", "twitter:image:src", "image"])
-        .and_then(|u| resolve(base, &u))
-        .filter(|u| !r.images.iter().any(|i| i == u));
+    let lead = meta(
+        doc,
+        &[
+            "og:image",
+            "og:image:url",
+            "twitter:image",
+            "twitter:image:src",
+            "image",
+        ],
+    )
+    .and_then(|u| resolve(base, &u))
+    .filter(|u| !r.images.iter().any(|i| i == u));
     // A lead image is shown only when the content does not start with an image.
     let lead = lead.filter(|_| !html.starts_with("<figure><img") && !html.starts_with("<p><img"));
     Some(Article {
@@ -1005,14 +1255,28 @@ mod tests {
         assert_eq!(a.byline.as_deref(), Some("Jane Doe"));
         assert_eq!(a.site_name.as_deref(), Some("Example News"));
         assert_eq!(a.published.as_deref(), Some("2026-03-04"));
-        assert_eq!(a.lead_image.as_deref(), Some("https://news.example.com/img/lead.jpg"));
+        assert_eq!(
+            a.lead_image.as_deref(),
+            Some("https://news.example.com/img/lead.jpg")
+        );
         let h = &a.content_html;
         assert!(h.contains("approve a new budget"), "{h}");
         assert!(h.contains("Residents who attended"));
         assert!(h.contains("<h2>What happens next</h2>"));
-        assert!(h.contains("<a href=\"https://news.example.com/related/budget\">Read the budget summary</a>"));
+        assert!(h.contains(
+            "<a href=\"https://news.example.com/related/budget\">Read the budget summary</a>"
+        ));
         assert!(h.contains("<blockquote>") && h.contains("<li>Roads</li>"));
-        for junk in ["Most read", "First!", "Copyright", "tracking", "Buy our product", "World", "By Jane Doe", "<h1"] {
+        for junk in [
+            "Most read",
+            "First!",
+            "Copyright",
+            "tracking",
+            "Buy our product",
+            "World",
+            "By Jane Doe",
+            "<h1",
+        ] {
             assert!(!h.contains(junk), "unexpected {junk:?} in {h}");
         }
         assert!(is_probably_readerable(&doc));
@@ -1038,7 +1302,11 @@ mod tests {
         assert_eq!(a.published.as_deref(), Some("2026-02-01"));
         assert!(a.content_html.contains("<pre>fn main() {"));
         assert!(a.content_html.contains("a &lt; b"));
-        assert!(a.content_html.contains("<em>emphasis</em>") && a.content_html.contains("<strong>strong</strong>") && a.content_html.contains("<code>inline code</code>"));
+        assert!(
+            a.content_html.contains("<em>emphasis</em>")
+                && a.content_html.contains("<strong>strong</strong>")
+                && a.content_html.contains("<code>inline code</code>")
+        );
         assert!(!a.content_html.contains("newsletter") && !a.content_html.contains("Archive"));
         assert!(!a.content_html.contains("<h2>My week"));
         assert!(is_probably_readerable(&doc));
@@ -1070,11 +1338,19 @@ mod tests {
         );
         let doc = parse(&html);
         let a = extract(&doc, &base()).unwrap();
-        assert_eq!(a.lead_image.as_deref(), Some("https://cdn.example.com/hero.jpg"));
+        assert_eq!(
+            a.lead_image.as_deref(),
+            Some("https://cdn.example.com/hero.jpg")
+        );
         let h = &a.content_html;
         assert!(h.contains("<figure><img src=\"https://news.example.com/2026/pics/harbour.jpg\" alt=\"The harbour at dawn\"><figcaption>The harbour at dawn.</figcaption></figure>"), "{h}");
         assert!(h.contains("https://news.example.com/pics/lazy.jpg"));
-        assert!(!h.contains("t.gif") && !h.contains("javascript") && !h.contains("onclick") && !h.contains("class="));
+        assert!(
+            !h.contains("t.gif")
+                && !h.contains("javascript")
+                && !h.contains("onclick")
+                && !h.contains("class=")
+        );
         assert!(h.contains("<a href=\"https://news.example.com/2026/03/page2.html\">Next page</a>"));
         assert!(h.contains("Top") && !h.contains("#top"));
     }
@@ -1098,8 +1374,13 @@ mod tests {
         let a = extract(&parse(&html), &base()).unwrap();
         let h = &a.content_html;
         assert!(!h.contains("onclick") && !h.contains("style=") && !h.contains("<script"));
-        assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && h.contains("Fish &amp; chips"));
-        assert!(h.contains("<table><tr><th>Name</th><td>Value</td></tr></table>"), "{h}");
+        assert!(
+            h.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && h.contains("Fish &amp; chips")
+        );
+        assert!(
+            h.contains("<table><tr><th>Name</th><td>Value</td></tr></table>"),
+            "{h}"
+        );
     }
 
     #[test]
@@ -1111,7 +1392,9 @@ mod tests {
 <div id="footer">All rights reserved. This is some footer text that is rather long and should be dropped.</div></div></body></html>"#
         );
         let a = extract(&parse(&html), &base()).unwrap();
-        assert!(a.content_html.contains("<p>") && a.content_html.contains("Residents who attended"));
+        assert!(
+            a.content_html.contains("<p>") && a.content_html.contains("Residents who attended")
+        );
         assert!(!a.content_html.contains("footer text"));
         assert_eq!(a.site_name.as_deref(), Some("news.example.com"));
     }

@@ -94,7 +94,14 @@ impl Filter {
     pub(crate) fn mem(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.pattern.len()
-            + self.domains.as_ref().map_or(0, |d| std::mem::size_of::<DomainOpt>() + d.include.iter().chain(&d.exclude).map(|s| s.len() + 16).sum::<usize>())
+            + self.domains.as_ref().map_or(0, |d| {
+                std::mem::size_of::<DomainOpt>()
+                    + d.include
+                        .iter()
+                        .chain(&d.exclude)
+                        .map(|s| s.len() + 16)
+                        .sum::<usize>()
+            })
     }
 
     /// A readable form (anchors and pattern; options are not reproduced).
@@ -141,9 +148,15 @@ impl Skip {
 
 /// A parsed network line.
 pub enum Parsed {
-    Filter { exception: bool, filter: Filter },
+    Filter {
+        exception: bool,
+        filter: Filter,
+    },
     /// `@@||host^$document|elemhide|generichide`: (host, SITE_* flags).
-    Site { host: String, flags: u8 },
+    Site {
+        host: String,
+        flags: u8,
+    },
 }
 
 fn host_char(b: u8) -> bool {
@@ -162,7 +175,11 @@ pub fn parse(line: &str) -> Result<Parsed, Skip> {
         _ => (rest, None),
     };
     // Regular expression filters are not supported (no regex at match time).
-    if pat.len() >= 3 && pat.starts_with('/') && pat.ends_with('/') && pat.bytes().any(|b| b"\\[](){}|+?".contains(&b)) {
+    if pat.len() >= 3
+        && pat.starts_with('/')
+        && pat.ends_with('/')
+        && pat.bytes().any(|b| b"\\[](){}|+?".contains(&b))
+    {
         return Err(Skip::Regex);
     }
     let mut types_inc = 0u16;
@@ -265,20 +282,46 @@ pub fn parse(line: &str) -> Result<Parsed, Skip> {
     if site != 0 {
         // Only plain `||host^` forms are supported for site exceptions.
         let h = p.strip_suffix('^').unwrap_or(p);
-        if flags & F_HOST == 0 || h.is_empty() || !h.bytes().all(host_char) || third != 0 || domains.is_some() || flags & F_END != 0 {
+        if flags & F_HOST == 0
+            || h.is_empty()
+            || !h.bytes().all(host_char)
+            || third != 0
+            || domains.is_some()
+            || flags & F_END != 0
+        {
             return Err(Skip::SiteException);
         }
-        return Ok(Parsed::Site { host: h.to_ascii_lowercase(), flags: site });
+        return Ok(Parsed::Site {
+            host: h.to_ascii_lowercase(),
+            flags: site,
+        });
     }
     if p.is_empty() && flags & (F_HOST | F_START | F_END) != 0 {
         return Err(Skip::Empty);
     }
-    let pattern: Box<[u8]> = if flags & F_CASE != 0 { p.as_bytes().into() } else { p.to_ascii_lowercase().into_bytes().into() };
-    let types = if types_inc != 0 { types_inc & !types_exc } else { T_DEFAULT & !types_exc };
+    let pattern: Box<[u8]> = if flags & F_CASE != 0 {
+        p.as_bytes().into()
+    } else {
+        p.to_ascii_lowercase().into_bytes().into()
+    };
+    let types = if types_inc != 0 {
+        types_inc & !types_exc
+    } else {
+        T_DEFAULT & !types_exc
+    };
     if types == 0 {
         return Err(Skip::Empty);
     }
-    Ok(Parsed::Filter { exception, filter: Filter { pattern, flags, third, types, domains } })
+    Ok(Parsed::Filter {
+        exception,
+        filter: Filter {
+            pattern,
+            flags,
+            third,
+            types,
+            domains,
+        },
+    })
 }
 
 fn looks_like_options(s: &str) -> bool {
@@ -286,7 +329,10 @@ fn looks_like_options(s: &str) -> bool {
         && s.split(',').all(|o| {
             let o = o.strip_prefix('~').unwrap_or(o);
             let name = o.split('=').next().unwrap_or("");
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit())
         })
 }
 
@@ -361,7 +407,10 @@ fn rest_match(pat: &[u8], mut i: usize, url: &[u8], mut pos: usize, end_anchor: 
     while i < n {
         // pat[i] == '*'
         i += 1;
-        let j = pat[i..].iter().position(|&b| b == b'*').map_or(n, |k| i + k);
+        let j = pat[i..]
+            .iter()
+            .position(|&b| b == b'*')
+            .map_or(n, |k| i + k);
         let last = j == n;
         match seg_find(&pat[i..j], url, pos, last && end_anchor) {
             Some(e) => pos = e,
@@ -417,7 +466,10 @@ fn pattern_matches(f: &Filter, c: &Ctx) -> bool {
 }
 
 pub(crate) fn domain_matches(host: &str, d: &str) -> bool {
-    host == d || (host.len() > d.len() && host.ends_with(d) && host.as_bytes()[host.len() - d.len() - 1] == b'.')
+    host == d
+        || (host.len() > d.len()
+            && host.ends_with(d)
+            && host.as_bytes()[host.len() - d.len() - 1] == b'.')
 }
 
 fn filter_matches(f: &Filter, c: &Ctx) -> bool {
@@ -484,12 +536,24 @@ fn pattern_tokens(f: &Filter) -> Vec<(u64, usize)> {
         while i < n && p[i].is_ascii_alphanumeric() {
             i += 1;
         }
-        let before_ok = if s == 0 { f.flags & (F_HOST | F_START) != 0 } else { p[s - 1] != b'*' };
-        let after_ok = if i == n { f.flags & F_END != 0 } else { p[i] != b'*' };
+        let before_ok = if s == 0 {
+            f.flags & (F_HOST | F_START) != 0
+        } else {
+            p[s - 1] != b'*'
+        };
+        let after_ok = if i == n {
+            f.flags & F_END != 0
+        } else {
+            p[i] != b'*'
+        };
         if before_ok && after_ok && i - s >= 2 {
             // URL tokens are hashed lower-case; `match-case` patterns keep
             // their case for the final comparison only.
-            let h = if f.flags & F_CASE != 0 { fnv(&p[s..i].to_ascii_lowercase()) } else { fnv(&p[s..i]) };
+            let h = if f.flags & F_CASE != 0 {
+                fnv(&p[s..i].to_ascii_lowercase())
+            } else {
+                fnv(&p[s..i])
+            };
             out.push((h, i - s));
         }
     }
@@ -550,7 +614,9 @@ impl Index {
                 continue;
             }
             // Rarest token wins; ties go to the longer one.
-            let best = cands[i].iter().min_by_key(|(h, len)| (freq[h], std::cmp::Reverse(*len)));
+            let best = cands[i]
+                .iter()
+                .min_by_key(|(h, len)| (freq[h], std::cmp::Reverse(*len)));
             match best {
                 Some((h, _)) => idx.by_token.entry(*h).or_default().push(id),
                 None => idx.fallback.push(id),
@@ -565,13 +631,21 @@ impl Index {
     }
 
     pub fn stats(&self) -> IndexStats {
-        let mut s = IndexStats { filters: self.filters.len(), fallback: self.fallback.len(), ..Default::default() };
+        let mut s = IndexStats {
+            filters: self.filters.len(),
+            fallback: self.fallback.len(),
+            ..Default::default()
+        };
         s.host_keyed = self.by_host.values().map(Vec::len).sum();
         s.token_keyed = self.by_token.values().map(Vec::len).sum();
         s.memory = self.filters.iter().map(Filter::mem).sum::<usize>()
             + self.by_token.len() * (8 + 24 + 8)
             + self.by_token.values().map(|v| v.len() * 4).sum::<usize>()
-            + self.by_host.iter().map(|(k, v)| k.len() + 16 + 24 + v.len() * 4).sum::<usize>()
+            + self
+                .by_host
+                .iter()
+                .map(|(k, v)| k.len() + 16 + 24 + v.len() * 4)
+                .sum::<usize>()
             + self.fallback.len() * 4;
         s
     }
@@ -645,8 +719,18 @@ mod tests {
 
     fn ctx<'a>(url: &'a str, src: &'a str, third: bool, ty: u16) -> Ctx<'a> {
         let hs = url.find("://").map_or(0, |i| i + 3);
-        let he = url[hs..].find(['/', '?', '#']).map_or(url.len(), |i| hs + i);
-        Ctx { url: url.as_bytes(), orig: url.as_bytes(), host_start: hs, host_end: he, source_host: src, third_party: third, ty }
+        let he = url[hs..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |i| hs + i);
+        Ctx {
+            url: url.as_bytes(),
+            orig: url.as_bytes(),
+            host_start: hs,
+            host_end: he,
+            source_host: src,
+            third_party: third,
+            ty,
+        }
     }
 
     fn m(line: &str, url: &str) -> bool {
@@ -700,34 +784,91 @@ mod tests {
     #[test]
     fn options_types_and_party() {
         let f = filt("||t.example^$script,third-party");
-        assert!(filter_matches(&f, &ctx("https://t.example/a.js", "p.test", true, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://t.example/a.js", "p.test", false, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://t.example/a.png", "p.test", true, T_IMAGE)));
+        assert!(filter_matches(
+            &f,
+            &ctx("https://t.example/a.js", "p.test", true, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://t.example/a.js", "p.test", false, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://t.example/a.png", "p.test", true, T_IMAGE)
+        ));
         let f = filt("||t.example^$~image,~third-party");
-        assert!(filter_matches(&f, &ctx("https://t.example/a.js", "p.test", false, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://t.example/a.js", "p.test", true, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://t.example/a.png", "p.test", false, T_IMAGE)));
+        assert!(filter_matches(
+            &f,
+            &ctx("https://t.example/a.js", "p.test", false, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://t.example/a.js", "p.test", true, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://t.example/a.png", "p.test", false, T_IMAGE)
+        ));
         // No type option: not applied to documents.
         let f = filt("||t.example^");
-        assert!(!filter_matches(&f, &ctx("https://t.example/", "p.test", true, T_DOCUMENT)));
-        for (opt, t) in [("stylesheet", T_STYLESHEET), ("xmlhttprequest", T_XHR), ("subdocument", T_SUBDOCUMENT), ("font", T_FONT), ("media", T_MEDIA), ("websocket", T_WEBSOCKET), ("ping", T_PING), ("other", T_OTHER)] {
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://t.example/", "p.test", true, T_DOCUMENT)
+        ));
+        for (opt, t) in [
+            ("stylesheet", T_STYLESHEET),
+            ("xmlhttprequest", T_XHR),
+            ("subdocument", T_SUBDOCUMENT),
+            ("font", T_FONT),
+            ("media", T_MEDIA),
+            ("websocket", T_WEBSOCKET),
+            ("ping", T_PING),
+            ("other", T_OTHER),
+        ] {
             let f = filt(&format!("||t.example^${opt}"));
-            assert!(filter_matches(&f, &ctx("https://t.example/a", "p.test", true, t)), "{opt}");
-            assert!(!filter_matches(&f, &ctx("https://t.example/a", "p.test", true, T_SCRIPT)), "{opt}");
+            assert!(
+                filter_matches(&f, &ctx("https://t.example/a", "p.test", true, t)),
+                "{opt}"
+            );
+            assert!(
+                !filter_matches(&f, &ctx("https://t.example/a", "p.test", true, T_SCRIPT)),
+                "{opt}"
+            );
         }
     }
 
     #[test]
     fn domain_option() {
         let f = filt("/ads.js$domain=a.test|~sub.a.test");
-        assert!(filter_matches(&f, &ctx("https://c.test/ads.js", "a.test", true, T_SCRIPT)));
-        assert!(filter_matches(&f, &ctx("https://c.test/ads.js", "x.a.test", true, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://c.test/ads.js", "sub.a.test", true, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://c.test/ads.js", "b.test", true, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://c.test/ads.js", "nota.test", true, T_SCRIPT)));
+        assert!(filter_matches(
+            &f,
+            &ctx("https://c.test/ads.js", "a.test", true, T_SCRIPT)
+        ));
+        assert!(filter_matches(
+            &f,
+            &ctx("https://c.test/ads.js", "x.a.test", true, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://c.test/ads.js", "sub.a.test", true, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://c.test/ads.js", "b.test", true, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://c.test/ads.js", "nota.test", true, T_SCRIPT)
+        ));
         let f = filt("/ads.js$domain=~a.test");
-        assert!(filter_matches(&f, &ctx("https://c.test/ads.js", "b.test", true, T_SCRIPT)));
-        assert!(!filter_matches(&f, &ctx("https://c.test/ads.js", "a.test", true, T_SCRIPT)));
+        assert!(filter_matches(
+            &f,
+            &ctx("https://c.test/ads.js", "b.test", true, T_SCRIPT)
+        ));
+        assert!(!filter_matches(
+            &f,
+            &ctx("https://c.test/ads.js", "a.test", true, T_SCRIPT)
+        ));
     }
 
     #[test]
@@ -742,13 +883,28 @@ mod tests {
 
     #[test]
     fn unsupported_syntax_is_skipped() {
-        assert!(matches!(parse("||x.test^$redirect=noopjs"), Err(Skip::UnsupportedOption)));
-        assert!(matches!(parse("||x.test^$csp=script-src 'none'"), Err(Skip::UnsupportedOption)));
-        assert!(matches!(parse("||x.test^$removeparam=utm"), Err(Skip::UnsupportedOption)));
+        assert!(matches!(
+            parse("||x.test^$redirect=noopjs"),
+            Err(Skip::UnsupportedOption)
+        ));
+        assert!(matches!(
+            parse("||x.test^$csp=script-src 'none'"),
+            Err(Skip::UnsupportedOption)
+        ));
+        assert!(matches!(
+            parse("||x.test^$removeparam=utm"),
+            Err(Skip::UnsupportedOption)
+        ));
         assert!(matches!(parse("||x.test^$popup"), Err(Skip::Popup)));
         assert!(matches!(parse("/ad[0-9]+\\.js/"), Err(Skip::Regex)));
-        assert!(matches!(parse("/ads.js$domain=google.*"), Err(Skip::BadDomain)));
-        assert!(matches!(parse("||x.test^$document"), Err(Skip::DocumentBlock)));
+        assert!(matches!(
+            parse("/ads.js$domain=google.*"),
+            Err(Skip::BadDomain)
+        ));
+        assert!(matches!(
+            parse("||x.test^$document"),
+            Err(Skip::DocumentBlock)
+        ));
         // A plain `/path/` is a literal pattern, not a regex.
         assert!(parse("/banner/").is_ok());
         // `$` inside a URL pattern is not an option separator.
@@ -757,9 +913,17 @@ mod tests {
 
     #[test]
     fn exception_and_site_flags() {
-        assert!(matches!(parse("@@||x.test^$script"), Ok(Parsed::Filter { exception: true, .. })));
+        assert!(matches!(
+            parse("@@||x.test^$script"),
+            Ok(Parsed::Filter {
+                exception: true,
+                ..
+            })
+        ));
         match parse("@@||x.test^$document") {
-            Ok(Parsed::Site { host, flags }) => assert_eq!((host.as_str(), flags), ("x.test", SITE_DOCUMENT)),
+            Ok(Parsed::Site { host, flags }) => {
+                assert_eq!((host.as_str(), flags), ("x.test", SITE_DOCUMENT))
+            }
             _ => panic!(),
         }
         match parse("@@||x.test^$elemhide,generichide") {
@@ -770,7 +934,14 @@ mod tests {
 
     #[test]
     fn index_buckets() {
-        let list = ["||ads.example.com^", "/banner/*/img", "&ad_box_", "adserver", "||t.test^$third-party", "|https://a."];
+        let list = [
+            "||ads.example.com^",
+            "/banner/*/img",
+            "&ad_box_",
+            "adserver",
+            "||t.test^$third-party",
+            "|https://a.",
+        ];
         let filters: Vec<Filter> = list.iter().map(|l| filt(l)).collect();
         let idx = Index::build(filters);
         let st = idx.stats();
@@ -785,7 +956,11 @@ mod tests {
         // ends, so its token `adserver` must not be a bucket key.
         assert!(idx.find(&c, "x.test").is_some());
         let u = "https://x.test/banner/3/img.png";
-        assert!(idx.find(&ctx(u, "p.test", true, T_IMAGE), "x.test").is_some());
-        assert!(idx.find(&ctx("https://x.test/ok", "p.test", true, T_IMAGE), "x.test").is_none());
+        assert!(idx
+            .find(&ctx(u, "p.test", true, T_IMAGE), "x.test")
+            .is_some());
+        assert!(idx
+            .find(&ctx("https://x.test/ok", "p.test", true, T_IMAGE), "x.test")
+            .is_none());
     }
 }

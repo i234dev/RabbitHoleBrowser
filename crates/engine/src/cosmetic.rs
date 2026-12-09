@@ -47,12 +47,18 @@ impl Loader {
                 }
             }
         }
-        let selectors: Vec<String> = engine.hidden_selectors(&host, &keys).into_iter().filter(|s| selector_is_valid(s)).collect();
+        let selectors: Vec<String> = engine
+            .hidden_selectors(&host, &keys)
+            .into_iter()
+            .filter(|s| selector_is_valid(s))
+            .collect();
         if selectors.is_empty() {
             return None;
         }
         let css = format!("{}{{display:none!important}}", selectors.join(","));
-        let mut sheet = parsed_sheet_cached(&css, None, "adblock-cosmetic", || rabbithole_css::parse_stylesheet(&css));
+        let mut sheet = parsed_sheet_cached(&css, None, "adblock-cosmetic", || {
+            rabbithole_css::parse_stylesheet(&css)
+        });
         sheet.source_id = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();

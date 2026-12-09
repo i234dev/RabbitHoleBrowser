@@ -54,7 +54,9 @@ pub(crate) fn parse_line(line: &str) -> CosmeticParse<'_> {
         }
         i += 1;
     }
-    let Some((s, e)) = found else { return CosmeticParse::No };
+    let Some((s, e)) = found else {
+        return CosmeticParse::No;
+    };
     let sep = &line[s..e];
     let selector = &line[e..];
     let domains = &line[..s];
@@ -62,18 +64,40 @@ pub(crate) fn parse_line(line: &str) -> CosmeticParse<'_> {
         return CosmeticParse::Unsupported;
     }
     // Domain part must look like a domain list (not a URL pattern with `#`).
-    if domains.bytes().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b',' | b'~' | b'*' | b'_'))) {
+    if domains.bytes().any(|c| {
+        !(c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b',' | b'~' | b'*' | b'_'))
+    }) {
         return CosmeticParse::No;
     }
     if selector.is_empty() || unsupported_selector(selector) {
         return CosmeticParse::Unsupported;
     }
-    CosmeticParse::Line(CosmeticLine { exception: sep == "#@#", domains, selector })
+    CosmeticParse::Line(CosmeticLine {
+        exception: sep == "#@#",
+        domains,
+        selector,
+    })
 }
 
 fn unsupported_selector(s: &str) -> bool {
     const BAD: &[&str] = &[
-        ":has-text(", ":-abp-", ":-ext-", ":xpath(", ":matches-", ":upward(", ":min-text-length(", ":others(", ":watch-attr(", ":remove(", ":style(", ":contains(", ":nth-ancestor(", ":if(", ":if-not(", ":not-has", "+js(",
+        ":has-text(",
+        ":-abp-",
+        ":-ext-",
+        ":xpath(",
+        ":matches-",
+        ":upward(",
+        ":min-text-length(",
+        ":others(",
+        ":watch-attr(",
+        ":remove(",
+        ":style(",
+        ":contains(",
+        ":nth-ancestor(",
+        ":if(",
+        ":if-not(",
+        ":not-has",
+        "+js(",
     ];
     BAD.iter().any(|p| s.contains(p))
 }
@@ -109,7 +133,8 @@ pub fn selector_key(sel: &str) -> Option<String> {
             b'.' | b'#' if paren == 0 && !bracket => {
                 let s = i + 1;
                 let mut j = s;
-                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') {
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-')
+                {
                     j += 1;
                 }
                 let escaped = b.get(j) == Some(&b'\\');
@@ -257,9 +282,21 @@ impl Cosmetics {
 
     pub(crate) fn memory(&self) -> usize {
         self.selectors.iter().map(|s| s.len() + 16).sum::<usize>()
-            + self.keyed.iter().map(|(k, v)| k.len() + 16 + 24 + v.len() * 4).sum::<usize>()
-            + self.specific.iter().map(|(k, v)| k.len() + 16 + 24 + v.len() * 4).sum::<usize>()
-            + self.exceptions.iter().map(|(k, v)| k.len() + 16 + 24 + v.iter().map(|d| d.len() + 16).sum::<usize>()).sum::<usize>()
+            + self
+                .keyed
+                .iter()
+                .map(|(k, v)| k.len() + 16 + 24 + v.len() * 4)
+                .sum::<usize>()
+            + self
+                .specific
+                .iter()
+                .map(|(k, v)| k.len() + 16 + 24 + v.len() * 4)
+                .sum::<usize>()
+            + self
+                .exceptions
+                .iter()
+                .map(|(k, v)| k.len() + 16 + 24 + v.iter().map(|d| d.len() + 16).sum::<usize>())
+                .sum::<usize>()
             + self.unkeyed.len() * 4
     }
 
@@ -280,7 +317,10 @@ impl Cosmetics {
         loop {
             if let Some(v) = self.specific.get(h) {
                 for &i in v {
-                    let blocked = self.specific_excl.get(&i).is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
+                    let blocked = self
+                        .specific_excl
+                        .get(&i)
+                        .is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
                     if !blocked {
                         ids.push(i);
                     }
@@ -295,7 +335,10 @@ impl Cosmetics {
             let mut push_key = |k: String| {
                 if let Some(v) = self.keyed.get(k.as_str()) {
                     for &i in v {
-                        let blocked = self.generic_excl.get(&i).is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
+                        let blocked = self
+                            .generic_excl
+                            .get(&i)
+                            .is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
                         if !blocked {
                             ids.push(i);
                         }
@@ -310,7 +353,10 @@ impl Cosmetics {
             }
             if INCLUDE_UNKEYED_GENERIC && self.unkeyed.len() <= MAX_UNKEYED_GENERIC {
                 for &i in &self.unkeyed {
-                    let blocked = self.generic_excl.get(&i).is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
+                    let blocked = self
+                        .generic_excl
+                        .get(&i)
+                        .is_some_and(|ex| ex.iter().any(|d| domain_matches(host, d)));
                     if !blocked {
                         ids.push(i);
                     }
@@ -319,7 +365,11 @@ impl Cosmetics {
         }
         ids.sort_unstable();
         ids.dedup();
-        ids.into_iter().map(|i| &*self.selectors[i as usize]).filter(|s| !self.excepted(s, host)).map(str::to_string).collect()
+        ids.into_iter()
+            .map(|i| &*self.selectors[i as usize])
+            .filter(|s| !self.excepted(s, host))
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -339,13 +389,19 @@ mod tests {
     }
 
     fn keys(classes: &[&str], ids: &[&str]) -> DocKeys {
-        DocKeys { classes: classes.iter().map(|s| s.to_string()).collect(), ids: ids.iter().map(|s| s.to_string()).collect() }
+        DocKeys {
+            classes: classes.iter().map(|s| s.to_string()).collect(),
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+        }
     }
 
     #[test]
     fn keys_of_selectors() {
         assert_eq!(selector_key(".ad-banner").as_deref(), Some(".ad-banner"));
-        assert_eq!(selector_key("div#top > .promo a").as_deref(), Some(".promo"));
+        assert_eq!(
+            selector_key("div#top > .promo a").as_deref(),
+            Some(".promo")
+        );
         assert_eq!(selector_key("a[href*=\".ad\"]"), None);
         assert_eq!(selector_key("div:not(.x)"), None);
         assert_eq!(selector_key(".a, .b"), None);
@@ -357,7 +413,10 @@ mod tests {
     fn generic_needs_key_in_document() {
         let c = build(&["##.ad-banner", "###sponsor", "##div[data-ad]"]);
         // Unkeyed generic selectors are off by default.
-        assert_eq!(c.select("x.test", &keys(&[], &[]), true).len(), INCLUDE_UNKEYED_GENERIC as usize);
+        assert_eq!(
+            c.select("x.test", &keys(&[], &[]), true).len(),
+            INCLUDE_UNKEYED_GENERIC as usize
+        );
         let mut s = c.select("x.test", &keys(&["ad-banner", "other"], &["sponsor"]), true);
         s.sort();
         let mut want = vec!["#sponsor", ".ad-banner"];
@@ -365,15 +424,27 @@ mod tests {
             want.push("div[data-ad]");
         }
         assert_eq!(s, want);
-        assert!(c.select("x.test", &keys(&["ad-banner"], &[]), false).is_empty());
+        assert!(c
+            .select("x.test", &keys(&["ad-banner"], &[]), false)
+            .is_empty());
     }
 
     #[test]
     fn specific_domains_and_exclusions() {
-        let c = build(&["a.test##.promo", "a.test,~sub.a.test##.side", "~b.test###gen"]);
+        let c = build(&[
+            "a.test##.promo",
+            "a.test,~sub.a.test##.side",
+            "~b.test###gen",
+        ]);
         let k = keys(&[], &["gen"]);
-        assert_eq!(c.select("a.test", &k, true), vec![".promo", ".side", "#gen"]);
-        assert_eq!(c.select("www.a.test", &k, true), vec![".promo", ".side", "#gen"]);
+        assert_eq!(
+            c.select("a.test", &k, true),
+            vec![".promo", ".side", "#gen"]
+        );
+        assert_eq!(
+            c.select("www.a.test", &k, true),
+            vec![".promo", ".side", "#gen"]
+        );
         assert_eq!(c.select("sub.a.test", &k, true), vec![".promo", "#gen"]);
         assert!(c.select("b.test", &k, true).is_empty());
     }
@@ -390,7 +461,15 @@ mod tests {
 
     #[test]
     fn unsupported_cosmetic_syntax() {
-        for l in ["a.test#?#div:has(> .x)", "a.test#$#body{x:y}", "a.test#%#//scriptlet('x')", "a.test##+js(aopr, x)", "a.test##div:has-text(Ad)", "##.x:-abp-contains(a)", "a.test#@$#x"] {
+        for l in [
+            "a.test#?#div:has(> .x)",
+            "a.test#$#body{x:y}",
+            "a.test#%#//scriptlet('x')",
+            "a.test##+js(aopr, x)",
+            "a.test##div:has-text(Ad)",
+            "##.x:-abp-contains(a)",
+            "a.test#@$#x",
+        ] {
             assert!(matches!(parse_line(l), CosmeticParse::Unsupported), "{l}");
         }
         assert!(matches!(parse_line("||x.test^$script"), CosmeticParse::No));

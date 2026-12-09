@@ -24,14 +24,20 @@ pub fn wait_until_ready() {
 }
 
 fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme == b.scheme && a.host == b.host && a.port.or(a.default_port()) == b.port.or(b.default_port())
+    a.scheme == b.scheme
+        && a.host == b.host
+        && a.port.or(a.default_port()) == b.port.or(b.default_port())
 }
 
 fn request_type(dest: Destination) -> RequestType {
     match dest {
         Destination::Image => RequestType::Image,
         Destination::Style => RequestType::Stylesheet,
-        Destination::Script | Destination::Worker | Destination::SharedWorker | Destination::AudioWorklet | Destination::PaintWorklet => RequestType::Script,
+        Destination::Script
+        | Destination::Worker
+        | Destination::SharedWorker
+        | Destination::AudioWorklet
+        | Destination::PaintWorklet => RequestType::Script,
         Destination::Font => RequestType::Font,
         Destination::Audio | Destination::Video => RequestType::Media,
         Destination::Empty => RequestType::XmlHttpRequest,
@@ -46,7 +52,13 @@ fn decide(url: &Url, initiator: &Url, ty: RequestType) -> bool {
             let third_party = crate::site_of(&initiator.host) != crate::site_of(&url.host);
             let full = url.to_string();
             let host = url.host.trim_end_matches('.').to_ascii_lowercase();
-            let info = RequestInfo { url: &full, url_host: &host, source_host: &initiator.host, request_type: ty, third_party };
+            let info = RequestInfo {
+                url: &full,
+                url_host: &host,
+                source_host: &initiator.host,
+                request_type: ty,
+                third_party,
+            };
             engine.check(&info).blocked
         }
         // The engine is still being built: only the tiny fallback list.
@@ -64,7 +76,14 @@ pub(crate) fn should_block(req: &Request) -> bool {
     // requests (the referrer policy is applied later, inside `Fetcher::run`,
     // so `no-referrer` pages are still covered); `initiator` is set by
     // script-originated requests.
-    let Some(initiator) = req.initiator.as_ref().or(req.referer.as_ref()).filter(|i| i.is_http()) else { return false };
+    let Some(initiator) = req
+        .initiator
+        .as_ref()
+        .or(req.referer.as_ref())
+        .filter(|i| i.is_http())
+    else {
+        return false;
+    };
     if !req.url.is_http() || same_origin(initiator, &req.url) {
         return false;
     }
@@ -73,7 +92,9 @@ pub(crate) fn should_block(req: &Request) -> bool {
 
 /// The same for a WebSocket handshake to `url` (`ws:` or `wss:`).
 pub(crate) fn should_block_websocket(url: &Url, initiator: Option<&Url>) -> bool {
-    let Some(initiator) = initiator.filter(|i| i.is_http()) else { return false };
+    let Some(initiator) = initiator.filter(|i| i.is_http()) else {
+        return false;
+    };
     // Hosts only: the scheme differs between `https:` and `wss:`, so a
     // same-origin comparison would never hold. A socket to another port of
     // the page's own host is therefore also treated as first-party.
@@ -87,7 +108,10 @@ pub(crate) fn should_block_websocket(url: &Url, initiator: Option<&Url>) -> bool
 /// them and install them under `<profile_dir>/filters/`; the process-wide
 /// engine is rebuilt from them. Returns, per list, its new `! Version:` or
 /// the reason it was not updated. Blocking: run it on a worker thread.
-pub fn download_lists(fetcher: &Fetcher, profile_dir: &Path) -> Vec<(&'static str, Result<String, String>)> {
+pub fn download_lists(
+    fetcher: &Fetcher,
+    profile_dir: &Path,
+) -> Vec<(&'static str, Result<String, String>)> {
     rabbithole_adblock::LISTS
         .iter()
         .map(|(name, url)| {
@@ -128,25 +152,50 @@ mod tests {
         nav.initiator = Some(u("https://page.test/"));
         assert!(!should_block(&nav));
         // No initiator, or a non-http initiator (about:, rabbithole:): exempt.
-        let mut r = Request::get(u("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"));
+        let mut r = Request::get(u(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+        ));
         r.dest = Destination::Script;
         assert!(!should_block(&r));
         r.initiator = Some(u("about:home"));
         assert!(!should_block(&r));
         // Same origin: exempt, even for a host on a list.
-        assert!(!should_block(&sub("https://pagead2.googlesyndication.com/a.js", "https://pagead2.googlesyndication.com/", Destination::Script)));
+        assert!(!should_block(&sub(
+            "https://pagead2.googlesyndication.com/a.js",
+            "https://pagead2.googlesyndication.com/",
+            Destination::Script
+        )));
         // Cross-origin tracker script: blocked.
-        assert!(should_block(&sub("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://news.test/", Destination::Script)));
-        assert!(!should_block(&sub("https://cdn.example.org/lib.js", "https://news.test/", Destination::Script)));
+        assert!(should_block(&sub(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://news.test/",
+            Destination::Script
+        )));
+        assert!(!should_block(&sub(
+            "https://cdn.example.org/lib.js",
+            "https://news.test/",
+            Destination::Script
+        )));
     }
 
     #[test]
     fn counter_and_error_text() {
         rabbithole_adblock::ensure_ready();
         let f = Fetcher::isolated();
-        let req = sub("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "https://news.test/", Destination::Script);
+        let req = sub(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://news.test/",
+            Destination::Script,
+        );
         let e = f.request(&req).unwrap_err();
-        assert_eq!(e.to_string(), "blocked ad/tracker host: pagead2.googlesyndication.com");
-        assert_eq!(f.blocked_requests.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            e.to_string(),
+            "blocked ad/tracker host: pagead2.googlesyndication.com"
+        );
+        assert_eq!(
+            f.blocked_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 }

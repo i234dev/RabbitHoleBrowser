@@ -47,7 +47,10 @@ pub fn resolve(page: Option<&Page>, source: &Url) -> Reader {
         return article.map(Reader::Article).unwrap_or(Reader::Unavailable);
     }
     CACHE.with(|c| match c.borrow().as_ref() {
-        Some((ck, a)) if *ck == k => a.clone().map(Reader::Article).unwrap_or(Reader::Unavailable),
+        Some((ck, a)) if *ck == k => a
+            .clone()
+            .map(Reader::Article)
+            .unwrap_or(Reader::Unavailable),
         _ => Reader::Missing,
     })
 }
@@ -63,8 +66,10 @@ pub fn source_of(about: &Url) -> Option<Url> {
     Url::parse(&v).filter(|u| matches!(u.scheme.as_str(), "http" | "https" | "file"))
 }
 
-const CSS_LIGHT: &str = "--bg:#fbfaf7;--fg:#222;--muted:#6b6b6b;--link:#1a0dab;--rule:#e2dfd8;--code:#f0eee8;";
-const CSS_DARK: &str = "--bg:#1b1c1e;--fg:#dcdcdc;--muted:#9a9a9a;--link:#8ab4f8;--rule:#38393c;--code:#27282b;";
+const CSS_LIGHT: &str =
+    "--bg:#fbfaf7;--fg:#222;--muted:#6b6b6b;--link:#1a0dab;--rule:#e2dfd8;--code:#f0eee8;";
+const CSS_DARK: &str =
+    "--bg:#1b1c1e;--fg:#dcdcdc;--muted:#9a9a9a;--link:#8ab4f8;--rule:#38393c;--code:#27282b;";
 
 fn shell(title: &str, body: &str) -> String {
     let vars = if is_dark() { CSS_DARK } else { CSS_LIGHT };
@@ -100,8 +105,15 @@ pub fn article_html(a: &Article, source: &Url) -> String {
     let site = a.site_name.as_deref().unwrap_or("");
     b.push_str(&format!(
         "<p class=\"meta\">{}{}<a href=\"{}\">View original</a></p>",
-        if site.is_empty() { String::new() } else { format!("{} &middot; ", escape(site)) },
-        a.published.as_ref().map(|d| format!("{} &middot; ", escape(d))).unwrap_or_default(),
+        if site.is_empty() {
+            String::new()
+        } else {
+            format!("{} &middot; ", escape(site))
+        },
+        a.published
+            .as_ref()
+            .map(|d| format!("{} &middot; ", escape(d)))
+            .unwrap_or_default(),
         escape(&source.to_string())
     ));
     if !a.title.is_empty() {
@@ -113,10 +125,17 @@ pub fn article_html(a: &Article, source: &Url) -> String {
         b.push_str("<div class=\"byline\" style=\"padding:0\"></div>");
     }
     if let Some(img) = &a.lead_image {
-        b.push_str(&format!("<img class=\"lead\" src=\"{}\" alt=\"\">", escape(img)));
+        b.push_str(&format!(
+            "<img class=\"lead\" src=\"{}\" alt=\"\">",
+            escape(img)
+        ));
     }
     b.push_str(&a.content_html);
-    let title = if a.title.is_empty() { "Reader view" } else { &a.title };
+    let title = if a.title.is_empty() {
+        "Reader view"
+    } else {
+        &a.title
+    };
     shell(title, &b)
 }
 
@@ -135,13 +154,18 @@ impl super::App {
     /// Reader view applies to web pages (and local files), not to internal
     /// pages (including the reader page itself).
     pub(crate) fn reader_available(&self) -> bool {
-        self.tab().and_then(|t| t.current_url.as_ref()).map(|u| matches!(u.scheme.as_str(), "http" | "https" | "file")).unwrap_or(false)
+        self.tab()
+            .and_then(|t| t.current_url.as_ref())
+            .map(|u| matches!(u.scheme.as_str(), "http" | "https" | "file"))
+            .unwrap_or(false)
     }
 
     pub(crate) fn open_reader(&mut self, idx: usize) {
         let url = self.tabs.get(idx).and_then(|t| t.current_url.clone());
         match url {
-            Some(u) if matches!(u.scheme.as_str(), "http" | "https" | "file") => self.navigate_tab(idx, &address(&u), true),
+            Some(u) if matches!(u.scheme.as_str(), "http" | "https" | "file") => {
+                self.navigate_tab(idx, &address(&u), true)
+            }
             _ => self.set_status("Reader view is only available for web pages".to_string()),
         }
     }
@@ -167,9 +191,14 @@ mod tests {
     fn address_round_trips() {
         let src = Url::parse("https://example.com/a?b=1&c=2#frag").unwrap();
         let about = Url::parse(&address(&src)).unwrap();
-        assert_eq!((about.scheme.as_str(), about.path.as_str()), ("about", "reader"));
+        assert_eq!(
+            (about.scheme.as_str(), about.path.as_str()),
+            ("about", "reader")
+        );
         assert_eq!(source_of(&about).unwrap().to_string(), src.to_string());
-        assert!(source_of(&Url::parse("about:reader?url=javascript%3Aalert(1)").unwrap()).is_none());
+        assert!(
+            source_of(&Url::parse("about:reader?url=javascript%3Aalert(1)").unwrap()).is_none()
+        );
         assert!(source_of(&Url::parse("about:reader").unwrap()).is_none());
     }
 
@@ -178,8 +207,15 @@ mod tests {
         let src = Url::parse("https://example.com/post").unwrap();
         let html = article_html(&article(), &src);
         assert!(html.contains("A &lt;b&gt;title&lt;/b&gt;") && !html.contains("<b>title"));
-        assert!(html.contains("By Jane &amp; Co") && html.contains("href=\"https://example.com/post\">View original"));
-        assert!(html.contains("<meta name=\"viewport\"") && html.contains("max-width:38em") && html.contains("<p>Body</p>"));
+        assert!(
+            html.contains("By Jane &amp; Co")
+                && html.contains("href=\"https://example.com/post\">View original")
+        );
+        assert!(
+            html.contains("<meta name=\"viewport\"")
+                && html.contains("max-width:38em")
+                && html.contains("<p>Body</p>")
+        );
         assert!(unavailable_html(&src).contains("Reader view not available"));
     }
 

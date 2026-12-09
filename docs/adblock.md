@@ -140,8 +140,58 @@ time, memory and per-request match cost.
 
 ## Measurements
 
-Not recorded yet: parse time of the bundled lists (the length of the
-start-up fallback period), memory, per-request match cost, fallback-bucket
-size, unkeyed generic selector count, and the blocker on/off page-load
-comparison are produced by the `bench` example and `shot` on the build
-machine and will be entered here with their date, commit and conditions.
+Date 2026-12-09. Machine: Dell laptop under WSL (i7-12700H), Linux x86-64,
+`ci` profile (release without LTO), base commit 27c09d7e plus uncommitted
+changes. Lists: EasyList and EasyPrivacy, both version 202612090942.
+
+Engine (`cargo run --profile ci -p rabbithole-adblock --example bench`):
+
+| Item | Value |
+| --- | --- |
+| gunzip of both bundled lists | 24 ms |
+| parse + index, both lists (median of 5) | 56 ms (range 56-66 ms) |
+| memory (allocator live delta / engine estimate) | 18.3 MiB / 14.0 MiB |
+| match cost, 10,000 synthetic URLs, 58% blocked (median of 5 passes) | 1,289 ns per request |
+| network filters | 110,571 (host-keyed 97,792, token-keyed 12,768, fallback 11) |
+| cosmetic selectors | 13,634 generic (428 without a class/id key), 10,311 domain-specific |
+
+The start-up fallback period (engine building on its background thread) is
+therefore about 60-90 ms of parsing plus decompression.
+
+Per list:
+
+| List | Lines | Block (important) | Exceptions | Site-wide exceptions | Cosmetic hide / exceptions | Supported | Unsupported |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EasyList | 82,074 | 53,114 (0) | 538 | 155 | 23,943 / 340 | 78,090 | 3,984 |
+| EasyPrivacy | 57,009 | 56,058 (4) | 861 | 0 | 2 / 0 | 56,921 | 88 |
+
+Unsupported by reason. EasyList: popup 2,757, document-block 563,
+cosmetic-domain-entity 317, cosmetic-procedural 299, regex 22,
+site-exception (not plain `||host^`) 16, other option 10. EasyPrivacy:
+cosmetic-procedural 45, other option 35, regex 7, domain regex/entity 1.
+
+Unkeyed generic cosmetic selectors: 428, more than the 50 that would justify
+applying them by default, so `INCLUDE_UNKEYED_GENERIC` stays off.
+
+Page load with the blocker on and off (`shot` of `crates/adblock/testdata/serve.py`:
+100 third-party resources on 25 real EasyList/EasyPrivacy hosts, each answered
+after 80 ms with a 40 KB body, loopback, `RH_HOST_RESOLVER_RULES="MAP * 127.0.0.1"`,
+1000x700 viewport, shot's default 300 ms wait; 5 runs each, medians):
+
+| Blocker | `load` event (page clock) | shot wall time | Peak RSS | Requests blocked | Tracker-host requests served |
+| --- | --- | --- | --- | --- | --- |
+| on | 128 ms | 412 ms (includes 300 ms wait) | 103,340 kB | 78 | 22 |
+| off | 143 ms | 1,883 ms | 83,388 kB | 0 | 100 |
+
+The 22 resources not blocked are the ones no filter matches for that
+host/type/path combination in this synthetic page. Peak RSS is higher with
+the blocker because the filter engine is resident (about 18 MiB). The page
+clock starts when the document is created; the wall-time difference is mostly
+the 80 ms tracker delays that the blocked requests avoid. Single machine,
+loopback network; not a statement about real-world page loads.
+
+Cosmetic hiding was checked on the same page: `.ad_banner` and `.ad-slot`
+are hidden with the blocker on (screenshots `adblock-on.png` and
+`adblock-off.png`), and an `.ad-wrapper` element appended by a script before
+`load` is hidden after the load-event recomputation (`adblock-dyn-on.png`
+vs `adblock-dyn-off.png`).

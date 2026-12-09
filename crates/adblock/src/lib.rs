@@ -60,7 +60,12 @@ pub struct Decision {
 }
 
 impl Decision {
-    const ALLOW: Decision = Decision { blocked: false, matched: None, exception: false, important: false };
+    const ALLOW: Decision = Decision {
+        blocked: false,
+        matched: None,
+        exception: false,
+        important: false,
+    };
 }
 
 /// What was read from one list.
@@ -84,7 +89,11 @@ pub struct ListStats {
 
 impl ListStats {
     pub fn supported(&self) -> usize {
-        self.block + self.exceptions + self.site_exceptions + self.cosmetic_hide + self.cosmetic_exceptions
+        self.block
+            + self.exceptions
+            + self.site_exceptions
+            + self.cosmetic_hide
+            + self.cosmetic_exceptions
     }
     pub fn unsupported_total(&self) -> usize {
         self.unsupported.values().sum()
@@ -160,7 +169,9 @@ impl Builder {
                     match self.cosmetics.add(&l) {
                         Ok(()) if exception => st.cosmetic_exceptions += 1,
                         Ok(()) => st.cosmetic_hide += 1,
-                        Err(()) => *st.unsupported.entry("cosmetic-domain-entity").or_default() += 1,
+                        Err(()) => {
+                            *st.unsupported.entry("cosmetic-domain-entity").or_default() += 1
+                        }
                     }
                     continue;
                 }
@@ -175,11 +186,17 @@ impl Builder {
                 continue;
             }
             match network::parse(line) {
-                Ok(Parsed::Filter { exception: true, filter }) => {
+                Ok(Parsed::Filter {
+                    exception: true,
+                    filter,
+                }) => {
                     st.exceptions += 1;
                     self.exceptions.push(filter);
                 }
-                Ok(Parsed::Filter { exception: false, filter }) => {
+                Ok(Parsed::Filter {
+                    exception: false,
+                    filter,
+                }) => {
                     st.block += 1;
                     if filter.important() {
                         st.important += 1;
@@ -203,7 +220,10 @@ impl Builder {
         let block = Index::build(self.block);
         let exceptions = Index::build(self.exceptions);
         let cosmetics = self.cosmetics.finish();
-        let mut stats = EngineStats { lists: self.lists, ..Default::default() };
+        let mut stats = EngineStats {
+            lists: self.lists,
+            ..Default::default()
+        };
         let mut mem = 0;
         for i in [&important, &block, &exceptions] {
             let s = i.stats();
@@ -216,8 +236,16 @@ impl Builder {
         stats.generic_cosmetic = cosmetics.generic_count;
         stats.specific_cosmetic = cosmetics.specific_count;
         stats.unkeyed_generic = cosmetics.unkeyed_count();
-        stats.memory_estimate = mem + cosmetics.memory() + self.sites.iter().map(|(k, _)| k.len() + 32).sum::<usize>();
-        Engine { important, block, exceptions, sites: self.sites, cosmetics, stats }
+        stats.memory_estimate =
+            mem + cosmetics.memory() + self.sites.iter().map(|(k, _)| k.len() + 32).sum::<usize>();
+        Engine {
+            important,
+            block,
+            exceptions,
+            sites: self.sites,
+            cosmetics,
+            stats,
+        }
     }
 }
 
@@ -271,19 +299,46 @@ impl Engine {
         };
         let b = url.as_bytes();
         let mut hs = url.find("://").map_or(0, |i| i + 3);
-        let auth_end = url[hs..].find(['/', '?', '#']).map_or(url.len(), |i| hs + i);
+        let auth_end = url[hs..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |i| hs + i);
         if let Some(at) = url[hs..auth_end].rfind('@') {
             hs += at + 1;
         }
-        let ctx = Ctx { url: b, orig: r.url.as_bytes(), host_start: hs, host_end: auth_end, source_host: r.source_host, third_party: r.third_party, ty: r.request_type.bit() };
+        let ctx = Ctx {
+            url: b,
+            orig: r.url.as_bytes(),
+            host_start: hs,
+            host_end: auth_end,
+            source_host: r.source_host,
+            third_party: r.third_party,
+            ty: r.request_type.bit(),
+        };
         if let Some(id) = self.important.find(&ctx, r.url_host) {
-            return Decision { blocked: true, matched: Some(FilterId(id | KIND_IMPORTANT)), exception: false, important: true };
+            return Decision {
+                blocked: true,
+                matched: Some(FilterId(id | KIND_IMPORTANT)),
+                exception: false,
+                important: true,
+            };
         }
-        let Some(id) = self.block.find(&ctx, r.url_host) else { return Decision::ALLOW };
+        let Some(id) = self.block.find(&ctx, r.url_host) else {
+            return Decision::ALLOW;
+        };
         if let Some(e) = self.exceptions.find(&ctx, r.url_host) {
-            return Decision { blocked: false, matched: Some(FilterId(e | KIND_EXCEPTION)), exception: true, important: false };
+            return Decision {
+                blocked: false,
+                matched: Some(FilterId(e | KIND_EXCEPTION)),
+                exception: true,
+                important: false,
+            };
         }
-        Decision { blocked: true, matched: Some(FilterId(id | KIND_BLOCK)), exception: false, important: false }
+        Decision {
+            blocked: true,
+            matched: Some(FilterId(id | KIND_BLOCK)),
+            exception: false,
+            important: false,
+        }
     }
 
     /// A readable form of a filter that decided (without its options).
@@ -294,13 +349,22 @@ impl Engine {
             KIND_BLOCK => self.block.filter(n),
             _ => self.exceptions.filter(n),
         }?;
-        Some(format!("{}{}", if id.0 & KIND_MASK == KIND_EXCEPTION { "@@" } else { "" }, f.describe()))
+        Some(format!(
+            "{}{}",
+            if id.0 & KIND_MASK == KIND_EXCEPTION {
+                "@@"
+            } else {
+                ""
+            },
+            f.describe()
+        ))
     }
 
     /// Could any cosmetic selector apply to a page of `host`? (`false`:
     /// skip collecting the document's classes and ids.)
     pub fn cosmetics_possible(&self, host: &str) -> bool {
-        self.page_flags(host) & (network::SITE_DOCUMENT | SITE_ELEMHIDE) == 0 && self.cosmetics.possible(host)
+        self.page_flags(host) & (network::SITE_DOCUMENT | SITE_ELEMHIDE) == 0
+            && self.cosmetics.possible(host)
     }
 
     /// Selectors to hide on a page of `host`, given the class names and ids
@@ -310,7 +374,8 @@ impl Engine {
         if flags & (network::SITE_DOCUMENT | SITE_ELEMHIDE) != 0 {
             return Vec::new();
         }
-        self.cosmetics.select(host, keys, flags & SITE_GENERICHIDE == 0)
+        self.cosmetics
+            .select(host, keys, flags & SITE_GENERICHIDE == 0)
     }
 }
 
@@ -321,7 +386,13 @@ static EASYLIST_GZ: &[u8] = include_bytes!("../lists/easylist.txt.gz");
 static EASYPRIVACY_GZ: &[u8] = include_bytes!("../lists/easyprivacy.txt.gz");
 
 /// The bundled lists: (file stem, download URL).
-pub const LISTS: [(&str, &str); 2] = [("easylist", "https://easylist.to/easylist/easylist.txt"), ("easyprivacy", "https://easylist.to/easylist/easyprivacy.txt")];
+pub const LISTS: [(&str, &str); 2] = [
+    ("easylist", "https://easylist.to/easylist/easylist.txt"),
+    (
+        "easyprivacy",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+];
 
 fn gunzip(data: &[u8]) -> String {
     use std::io::Read;
@@ -345,7 +416,10 @@ pub fn bundled_list(name: &str) -> Option<String> {
 
 /// The `! Version:` header of list text (`YYYYMMDDHHMM`).
 pub fn list_version(text: &str) -> Option<&str> {
-    text.lines().take(30).find_map(|l| l.strip_prefix("! Version:")).map(str::trim)
+    text.lines()
+        .take(30)
+        .find_map(|l| l.strip_prefix("! Version:"))
+        .map(str::trim)
 }
 
 fn newer(candidate: &str, than: &str) -> bool {
@@ -423,9 +497,11 @@ pub fn engine() -> Option<Arc<Engine>> {
 /// Start building the process-wide engine on a background thread (once).
 pub fn start_background_load() {
     BACKGROUND.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("adblock-init".into()).spawn(|| {
-            ensure_ready();
-        });
+        let _ = std::thread::Builder::new()
+            .name("adblock-init".into())
+            .spawn(|| {
+                ensure_ready();
+            });
     });
 }
 
@@ -503,30 +579,84 @@ mod tests {
         Engine::from_lists(&[lines])
     }
 
-    fn req<'a>(url: &'a str, host: &'a str, src: &'a str, ty: RequestType, third: bool) -> RequestInfo<'a> {
-        RequestInfo { url, url_host: host, source_host: src, request_type: ty, third_party: third }
+    fn req<'a>(
+        url: &'a str,
+        host: &'a str,
+        src: &'a str,
+        ty: RequestType,
+        third: bool,
+    ) -> RequestInfo<'a> {
+        RequestInfo {
+            url,
+            url_host: host,
+            source_host: src,
+            request_type: ty,
+            third_party: third,
+        }
     }
 
     #[test]
     fn exception_beats_block_unless_important() {
         let e = eng("||ads.test^\n@@||ads.test^$script\n||bad.test^$important\n@@||bad.test^\n");
-        let r = e.check(&req("https://ads.test/x.js", "ads.test", "p.test", RequestType::Script, true));
+        let r = e.check(&req(
+            "https://ads.test/x.js",
+            "ads.test",
+            "p.test",
+            RequestType::Script,
+            true,
+        ));
         assert!(!r.blocked && r.exception);
-        assert_eq!(e.describe(r.matched.unwrap()).as_deref(), Some("@@||ads.test^"));
-        let r = e.check(&req("https://ads.test/x.png", "ads.test", "p.test", RequestType::Image, true));
+        assert_eq!(
+            e.describe(r.matched.unwrap()).as_deref(),
+            Some("@@||ads.test^")
+        );
+        let r = e.check(&req(
+            "https://ads.test/x.png",
+            "ads.test",
+            "p.test",
+            RequestType::Image,
+            true,
+        ));
         assert!(r.blocked && !r.important);
-        let r = e.check(&req("https://bad.test/x.png", "bad.test", "p.test", RequestType::Image, true));
+        let r = e.check(&req(
+            "https://bad.test/x.png",
+            "bad.test",
+            "p.test",
+            RequestType::Image,
+            true,
+        ));
         assert!(r.blocked && r.important);
-        assert_eq!(e.describe(r.matched.unwrap()).as_deref(), Some("||bad.test^"));
+        assert_eq!(
+            e.describe(r.matched.unwrap()).as_deref(),
+            Some("||bad.test^")
+        );
     }
 
     #[test]
     fn site_wide_exceptions() {
         let e = eng("||ads.test^\n##.ad\n@@||friendly.test^$document\n@@||nocosm.test^$elemhide\n@@||nogen.test^$generichide\nnocosm.test,nogen.test##.sp\n");
-        let k = DocKeys { classes: ["ad".to_string()].into(), ids: Default::default() };
-        let r = e.check(&req("https://ads.test/x.js", "ads.test", "www.friendly.test", RequestType::Script, true));
+        let k = DocKeys {
+            classes: ["ad".to_string()].into(),
+            ids: Default::default(),
+        };
+        let r = e.check(&req(
+            "https://ads.test/x.js",
+            "ads.test",
+            "www.friendly.test",
+            RequestType::Script,
+            true,
+        ));
         assert!(!r.blocked);
-        assert!(e.check(&req("https://ads.test/x.js", "ads.test", "other.test", RequestType::Script, true)).blocked);
+        assert!(
+            e.check(&req(
+                "https://ads.test/x.js",
+                "ads.test",
+                "other.test",
+                RequestType::Script,
+                true
+            ))
+            .blocked
+        );
         assert!(e.hidden_selectors("nocosm.test", &k).is_empty());
         assert_eq!(e.hidden_selectors("nogen.test", &k), vec![".sp"]);
         assert_eq!(e.hidden_selectors("plain.test", &k), vec![".ad"]);
@@ -546,10 +676,46 @@ mod tests {
     #[test]
     fn ignores_url_case_and_userinfo() {
         let e = eng("||ads.test^\n/AdBanner$match-case\n");
-        assert!(e.check(&req("https://user:pw@ads.test/x", "ads.test", "p.test", RequestType::Script, true)).blocked);
-        assert!(e.check(&req("https://ADS.test/x", "ads.test", "p.test", RequestType::Script, true)).blocked);
-        assert!(e.check(&req("https://c.test/AdBanner", "c.test", "p.test", RequestType::Image, true)).blocked);
-        assert!(!e.check(&req("https://c.test/adbanner", "c.test", "p.test", RequestType::Image, true)).blocked);
+        assert!(
+            e.check(&req(
+                "https://user:pw@ads.test/x",
+                "ads.test",
+                "p.test",
+                RequestType::Script,
+                true
+            ))
+            .blocked
+        );
+        assert!(
+            e.check(&req(
+                "https://ADS.test/x",
+                "ads.test",
+                "p.test",
+                RequestType::Script,
+                true
+            ))
+            .blocked
+        );
+        assert!(
+            e.check(&req(
+                "https://c.test/AdBanner",
+                "c.test",
+                "p.test",
+                RequestType::Image,
+                true
+            ))
+            .blocked
+        );
+        assert!(
+            !e.check(&req(
+                "https://c.test/adbanner",
+                "c.test",
+                "p.test",
+                RequestType::Image,
+                true
+            ))
+            .blocked
+        );
     }
 
     #[test]
@@ -566,12 +732,32 @@ mod tests {
 
     #[test]
     fn bundled_lists_block_well_known_trackers() {
-        let e = Engine::from_lists(&[&bundled_list("easylist").unwrap(), &bundled_list("easyprivacy").unwrap()]);
-        let blocked = |url: &str, host: &str, ty| e.check(&req(url, host, "news.test", ty, true)).blocked;
-        assert!(blocked("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "pagead2.googlesyndication.com", RequestType::Script));
-        assert!(blocked("https://securepubads.g.doubleclick.net/tag/js/gpt.js", "securepubads.g.doubleclick.net", RequestType::Script));
-        assert!(!blocked("https://www.example.org/index.html", "www.example.org", RequestType::Script));
-        assert!(!blocked("https://cdn.example.org/app.js", "cdn.example.org", RequestType::Script));
+        let e = Engine::from_lists(&[
+            &bundled_list("easylist").unwrap(),
+            &bundled_list("easyprivacy").unwrap(),
+        ]);
+        let blocked =
+            |url: &str, host: &str, ty| e.check(&req(url, host, "news.test", ty, true)).blocked;
+        assert!(blocked(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "pagead2.googlesyndication.com",
+            RequestType::Script
+        ));
+        assert!(blocked(
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "securepubads.g.doubleclick.net",
+            RequestType::Script
+        ));
+        assert!(!blocked(
+            "https://www.example.org/index.html",
+            "www.example.org",
+            RequestType::Script
+        ));
+        assert!(!blocked(
+            "https://cdn.example.org/app.js",
+            "cdn.example.org",
+            RequestType::Script
+        ));
     }
 
     #[test]
@@ -582,12 +768,27 @@ mod tests {
         for i in 0..1200 {
             text.push_str(&format!("||filler{i}.test^\n"));
         }
-        assert_eq!(install_downloaded(&dir, "easylist", &text).as_deref(), Ok("999912312359"));
+        assert_eq!(
+            install_downloaded(&dir, "easylist", &text).as_deref(),
+            Ok("999912312359")
+        );
         assert!(install_downloaded(&dir, "bogus", &text).is_err());
         assert!(install_downloaded(&dir, "easylist", "not a list").is_err());
         let e = engine().unwrap_or_else(ensure_ready);
-        assert!(e.check(&req("https://only-in-user-list.test/x", "only-in-user-list.test", "p.test", RequestType::Script, true)).blocked);
-        assert_eq!(load_user_lists(&dir), vec![("easylist".to_string(), "999912312359".to_string())]);
+        assert!(
+            e.check(&req(
+                "https://only-in-user-list.test/x",
+                "only-in-user-list.test",
+                "p.test",
+                RequestType::Script,
+                true
+            ))
+            .blocked
+        );
+        assert_eq!(
+            load_user_lists(&dir),
+            vec![("easylist".to_string(), "999912312359".to_string())]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

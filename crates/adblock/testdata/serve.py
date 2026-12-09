@@ -84,7 +84,11 @@ class H(BaseHTTPRequestHandler):
         third = host not in ("127.0.0.1", "localhost")
         with self.lock:
             self.stats["third" if third else "first"] += 1
-        if not third:
+        if not third and self.path == "/dyn":
+            # An ad element added by a script before `load`: hidden only if
+            # the cosmetic sheet is recomputed at the load event.
+            self.send(b"<!doctype html><title>dyn</title><style>.ad-wrapper{background:#f0c;height:60px}</style><p>before</p><script>var d=document.createElement('div');d.className='ad-wrapper';d.textContent='script-added .ad-wrapper';document.body.appendChild(d)</script><p>after</p>", "text/html")
+        elif not third:
             self.send(page(), "text/html")
             return
         time.sleep(DELAY)
