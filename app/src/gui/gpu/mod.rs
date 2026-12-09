@@ -34,18 +34,47 @@ pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let env = std::env::var("RH_GPU_COMPOSITE").ok();
-        plan::flag_enabled(env.as_deref(), android_property().as_deref())
+        plan::flag_enabled(env.as_deref(), android_property("debug.rabbithole.gpu_composite").as_deref())
     })
 }
 
+/// Extra diagnostics of the compositor path: `RH_GPU_TRACE=1`, on Android
+/// the property `debug.rabbithole.gpu_trace`. Read once.
+pub fn trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("RH_GPU_TRACE").ok();
+        plan::flag_enabled(env.as_deref(), android_property("debug.rabbithole.gpu_trace").as_deref())
+    })
+}
+
+/// Log `msg` when tracing is on, at most once a second per `key`.
+pub fn trace(key: &'static str, msg: impl FnOnce() -> String) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
+    if !trace_enabled() {
+        return;
+    }
+    let Ok(mut last) = LAST.lock() else { return };
+    let now = Instant::now();
+    match last.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, t)) if now.duration_since(*t) < Duration::from_secs(1) => return,
+        Some((_, t)) => *t = now,
+        None => last.push((key, now)),
+    }
+    log(&format!("trace {key}: {}", msg()));
+}
+
 #[cfg(target_os = "android")]
-fn android_property() -> Option<String> {
-    use std::ffi::{c_char, c_int, CStr};
+fn android_property(name: &str) -> Option<String> {
+    use std::ffi::{c_char, c_int, CStr, CString};
     extern "C" {
         fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
     }
     let mut buf = [0 as c_char; 92];
-    let n = unsafe { __system_property_get(c"debug.rabbithole.gpu_composite".as_ptr(), buf.as_mut_ptr()) };
+    let name = CString::new(name).ok()?;
+    let n = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
     if n <= 0 {
         return None;
     }
@@ -53,7 +82,7 @@ fn android_property() -> Option<String> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn android_property() -> Option<String> {
+fn android_property(_name: &str) -> Option<String> {
     None
 }
 

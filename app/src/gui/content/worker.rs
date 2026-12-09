@@ -1418,6 +1418,7 @@ impl Worker {
     fn paint(&mut self) {
         let t = Instant::now();
         if !(self.compositor && self.follow_animation()) {
+            super::super::gpu::trace("paint-frame", || format!("compositor {}", self.compositor));
             self.paint_frame();
         }
         debug_time("paint", t);
@@ -1427,25 +1428,25 @@ impl Worker {
     /// animated layers of the current frame changed, send their new
     /// properties instead of painting. False: a normal paint is needed.
     fn follow_animation(&mut self) -> bool {
-        let Some(p) = self.painted.as_ref() else { return false };
-        let Some(a) = p.anim.as_ref() else { return false };
+        let Some(p) = self.painted.as_ref() else { return self.no_follow("no painted frame") };
+        let Some(a) = p.anim.as_ref() else { return self.no_follow("frame has no animated layers") };
         if p.scroll_dependent || self.needs_repaint_at_scroll() {
-            return false;
+            return self.no_follow("scroll dependent");
         }
         if a.view != (self.view.width, self.view.height) || self.overlay_rows(Overlays::All, (0.0, 0.0), (0.0, 0.0), u32::MAX).is_some() {
-            return false;
+            return self.no_follow("view changed or overlays");
         }
         let (seq, runs, old, content, origin) = (a.seq, a.runs.clone(), a.props.clone(), a.content, (p.covered.x, p.covered.y));
         let s = self.view.scale;
-        let Some(page) = self.page.as_mut() else { return false };
+        let Some(page) = self.page.as_mut() else { return self.no_follow("no page") };
         self.engine.flush_display_list(page);
         self.engine.present(page);
         if page.scroll_anchored || content != (page.content_width(), page.content_height()) || !self.engine.only_animation_changed(page) {
-            return false;
+            return self.no_follow("more than the animation changed");
         }
         let mut props = old.clone();
         for &(layer, run) in &runs {
-            let Some((m, opacity)) = page.display_list.animated.get(run).and_then(|r| r.values(&page.display_list.items)) else { return false };
+            let Some((m, opacity)) = page.display_list.animated.get(run).and_then(|r| r.values(&page.display_list.items)) else { return self.no_follow("animated values") };
             props[layer] = animated_props(m, opacity, s, origin);
         }
         self.dirty = false;
@@ -1456,6 +1457,11 @@ impl Worker {
             self.send(FromContent::LayerProps { seq, props });
         }
         true
+    }
+
+    fn no_follow(&self, why: &'static str) -> bool {
+        super::super::gpu::trace("no-follow", || why.to_string());
+        false
     }
 
     fn paint_frame(&mut self) {
