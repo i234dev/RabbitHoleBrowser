@@ -2246,3 +2246,46 @@ fn idl_functions_check_receiver_and_arguments() {
     // Exceptions from the target propagate.
     err("idl(function () { throw new RangeError('boom'); }, undefined, 0)()", "boom");
 }
+
+/// Accessor properties keep their getter and setter out of every data view.
+#[test]
+fn accessor_properties_never_expose_the_getter_as_a_value() {
+    let setup = "const o = { get g() { return 7; }, set g(v) { this._s = v; }, get only() { return 'x'; }, set wo(v) { this._w = v; } }; ";
+    let t = |body: &str, expected: &str| eq(&format!("{setup}{body}"), expected);
+    // Descriptors.
+    t("const d = Object.getOwnPropertyDescriptor(o, 'g'); [typeof d.get, typeof d.set, 'value' in d, d.value, 'writable' in d].join()", "function,function,false,,false");
+    t("const d = Object.getOwnPropertyDescriptor(o, 'only'); [typeof d.get, d.set, 'value' in d].join()", "function,,false");
+    t("const d = Object.getOwnPropertyDescriptor(o, 'wo'); [d.get, typeof d.set].join()", ",function");
+    // Copies call the getter.
+    t("const c = Object.assign({}, o); [c.g, Object.getOwnPropertyDescriptor(c, 'g').value, Object.getOwnPropertyDescriptor(c, 'g').get].join()", "7,7,");
+    t("const c = { ...o }; [c.g, c.only, typeof Object.getOwnPropertyDescriptor(c, 'g').value, Object.getOwnPropertyDescriptor(c, 'g').get].join()", "7,x,number,");
+    t("JSON.stringify({ get a() { return 1; }, get f() { return 2; }, set s(v) {} })", "{\"a\":1,\"f\":2}");
+    t("Object.values({ get a() { return 1; }, set s(v) {} }).join()", "1,");
+    t("Object.entries({ get a() { return 1; } }).map(e => e.join(':')).join()", "a:1");
+    t("typeof structuredClone === 'undefined' ? 'skip' : (() => { const c = structuredClone({ a: 1, get b() { return 2; } }); return [c.a, c.b].join(); })()", "1,2");
+    // for-in with o[k] calls the getter.
+    t("let n = 0; const p = { get a() { n++; return 3; } }; let s = 0; for (const k in p) s += p[k]; [n, s].join()", "1,3");
+    // Reflect.get with a receiver.
+    t("Reflect.get({ get a() { return this.v; } }, 'a', { v: 42 })", "42");
+    t("Reflect.get(o, 'wo')", "undefined");
+    // The setter runs; the getter is not called by a set.
+    t("const q = Object.create(o); q.g = 5; [q._s, Object.hasOwn(q, 'g')].join()", "5,false");
+    // Accessor -> data.
+    t("const a = { get x() { return 1; } }; Object.defineProperty(a, 'x', { value: 9, configurable: true }); const d = Object.getOwnPropertyDescriptor(a, 'x'); [a.x, d.value, d.get, d.set, d.writable].join()", "9,9,,,false");
+    t("const a = { get x() { return 1; }, set x(v) {} }; Object.defineProperty(a, 'x', { value: undefined }); const d = Object.getOwnPropertyDescriptor(a, 'x'); [a.x, 'get' in d, 'value' in d].join()", ",false,true");
+    // Data -> accessor.
+    t("const a = { x: 5 }; Object.defineProperty(a, 'x', { get() { return 6; } }); const d = Object.getOwnPropertyDescriptor(a, 'x'); [a.x, 'value' in d, d.set, typeof d.get].join()", "6,false,,function");
+    t("const a = { x: 5 }; Object.defineProperty(a, 'x', { set(v) {} }); const d = Object.getOwnPropertyDescriptor(a, 'x'); [a.x, d.get, typeof d.set].join()", ",,function");
+    // Keeping one half while replacing the other.
+    t("const a = { get x() { return 1; }, set x(v) { this.w = v; } }; Object.defineProperty(a, 'x', { get() { return 2; } }); a.x = 4; [a.x, a.w].join()", "2,4");
+    t("const a = { get x() { return 1; }, set x(v) { this.w = v; } }; Object.defineProperty(a, 'x', { set(v) { this.w = v * 2; } }); a.x = 4; [a.x, a.w].join()", "1,8");
+    // Delete and re-add.
+    t("const a = { get x() { return 1; } }; delete a.x; const b = a.x; a.x = 3; [b, a.x, Object.getOwnPropertyDescriptor(a, 'x').value].join()", ",3,3");
+    t("const a = { get x() { return 1; } }; delete a.x; Object.defineProperty(a, 'x', { get() { return 8; }, configurable: true }); a.x", "8");
+    // Hot loops through the caches and the JIT see the accessor, then the data.
+    t("const a = { get x() { return 2; } }; let s = 0; for (let i = 0; i < 3000; i++) s += a.x; Object.defineProperty(a, 'x', { value: 5 }); for (let i = 0; i < 3000; i++) s += a.x; s", "21000");
+    // Arrow closures keep their lexical environment.
+    t("function F() { this.v = 3; this.f = () => this.v; this.g = () => new.target === F; } const f = new F(); let s = 0; for (let i = 0; i < 3000; i++) s += f.f(); [s, f.g()].join()", "9000,true");
+    t("function h() { return (() => arguments.length)(); } let s = 0; for (let i = 0; i < 3000; i++) s += h(1, 2); s", "6000");
+    t("class A { x = 4; } class B extends A { y = 5; } const b = new B(); [b.x, b.y].join()", "4,5");
+}

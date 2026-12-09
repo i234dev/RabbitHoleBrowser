@@ -1135,23 +1135,22 @@ impl Gen<'_> {
         a.jmp(both);
         // arrows: the lexical `this` and `new.target` (no lexical `arguments`)
         a.bind(arrow);
-        let (t1, t2) = (a.label(), a.label());
-        a.alu_mi64(Alu::Cmp, Mem::base(R9, c.cl_args_tag), c.some_value as i32);
-        a.jcc(CC_E, slow);
+        // (an absent `extra` box reads as undefined for both)
+        let noextra = a.label();
         a.mov_rr64(RAX, TAGMIN);
-        a.alu_mi64(Alu::Cmp, Mem::base(R9, c.cl_this_tag), c.some_value as i32);
-        a.jcc(CC_NE, t1);
-        a.load64(RAX, Mem::base(R9, c.cl_this_val));
-        a.bind(t1);
+        a.mov_rr64(RCX, TAGMIN);
+        a.alu_mi64(Alu::Cmp, Mem::base(R9, c.cl_extra), 0);
+        a.jcc(CC_E, noextra);
+        a.load64(RDX, Mem::base(R9, c.cl_extra));
+        a.alu_rm64(Alu::Cmp, TAGMIN, Mem::base(RDX, c.ex_args));
+        a.jcc(CC_NE, slow);
+        a.load64(RAX, Mem::base(RDX, c.ex_this));
         a.cmp_rr64(RAX, RCMIN);
         a.jcc(CC_AE, slow);
-        a.mov_rr64(RCX, TAGMIN);
-        a.alu_mi64(Alu::Cmp, Mem::base(R9, c.cl_nt_tag), c.some_value as i32);
-        a.jcc(CC_NE, t2);
-        a.load64(RCX, Mem::base(R9, c.cl_nt_val));
-        a.bind(t2);
+        a.load64(RCX, Mem::base(RDX, c.ex_nt));
         a.cmp_rr64(RCX, RCMIN);
         a.jcc(CC_AE, slow);
+        a.bind(noextra);
         a.bind(both);
         a.store64(scr(0), RAX);
         a.store64(scr(1), RCX);

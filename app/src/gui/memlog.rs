@@ -77,6 +77,21 @@ pub fn purge_later() {
     });
 }
 
+/// Whether the heap census runs when a memory report is requested (it walks
+/// the whole script heap, which takes long on a phone): on Android when
+/// `debug.rabbithole.census` is 1, on desktop with `RH_MEM_LOG`.
+pub fn census_enabled() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| system_property("debug.rabbithole.census") == "1")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::var_os("RH_MEM_LOG").is_some()
+    }
+}
+
 /// One diagnostics line: logcat on Android (tag RabbitHole), stderr elsewhere.
 pub fn log_line(line: &str) {
     #[cfg(target_os = "android")]

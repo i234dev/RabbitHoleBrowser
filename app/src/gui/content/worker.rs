@@ -239,6 +239,10 @@ struct Worker {
     find: Find,
     last_scroll_dispatch: Instant,
     settle_pending: Option<SettlePending>,
+    /// When the last document was committed, until its first frame is sent
+    /// (Android memory diagnostics).
+    #[cfg(target_os = "android")]
+    commit_at: Option<Instant>,
     last_input: Instant,
     /// The last idle collector step left work.
     gc_more: bool,
@@ -319,6 +323,8 @@ impl Worker {
             find: Find::default(),
             last_scroll_dispatch: Instant::now(),
             settle_pending: None,
+            #[cfg(target_os = "android")]
+            commit_at: None,
             last_input: Instant::now(),
             gc_more: false,
             scroll_event_pending: false,
@@ -1143,6 +1149,19 @@ impl Worker {
         let paint = self.cache.as_ref().map(|c| c.canvas.data.len() * 4).unwrap_or(0);
         let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum();
         crate::gui::memlog::log_line(&format!("{label} tab={} caches {}", self.tab_id, self.engine.loader.cache_report()));
+        if let Some(page) = self.page.as_mut().filter(|_| crate::gui::memlog::census_enabled()) {
+            // On demand only (a report was asked for): walks the whole heap.
+            let c = page.memory_census();
+            for (name, js) in &c.js {
+                crate::gui::memlog::log_line(&format!("{label} tab={} js[{name}] {}", self.tab_id, js.one_line()));
+                for l in js.detail_lines() {
+                    crate::gui::memlog::log_line(&format!("{label} tab={} js[{name}] {l}", self.tab_id));
+                }
+            }
+            for l in c.lines().into_iter().filter(|l| !l.starts_with("js[")) {
+                crate::gui::memlog::log_line(&format!("{label} tab={} {l}", self.tab_id));
+            }
+        }
         crate::gui::memlog::log_line(&format!(
             "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} live_pages={} live_realms={} thread_net={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
             self.tab_id, m.images, fmt_mb(m.image_bytes), fmt_mb(m.anim_bytes), fmt_mb(cb), fmt_mb(cub), m.js_live_objects, m.js_slots,
@@ -1176,20 +1195,32 @@ impl Worker {
         // even when it equals the old one's.
         self.sent_state = PageState::default();
         self.inner_scroll_key = None;
+        #[cfg(target_os = "android")]
+        {
+            self.commit_at = Some(Instant::now());
+        }
         self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));
-        self.page = Some(page);
+        // The old page is dropped here (its script heap, DOM and boxes are
+        // freed synchronously); on Android the phases are timed.
+        #[cfg(target_os = "android")]
+        let t_drop = Instant::now();
+        let old = self.page.replace(page);
+        drop(old);
         // The previous page's images are no longer held: let the shared
         // cache's budget evict them.
         #[cfg(target_os = "android")]
         {
+            let drop_old = t_drop.elapsed();
+            let t_trim = Instant::now();
             self.engine.loader.trim_image_cache(false);
             self.engine.loader.trim_caches(false);
+            let trims = t_trim.elapsed();
             let t = Instant::now();
             let st = rabbithole_js::alloc::reclaim_stats();
-            crate::gui::memlog::log_line(&format!("navigated reclaim={st:?} in {:?}", t.elapsed()));
+            crate::gui::memlog::log_line(&format!("navigated drop_old={drop_old:?} trims={trims:?} reclaim={:?} stats={st:?}", t.elapsed()));
         }
         if let Some(binding) = &self.config.window_context { binding.registry.ready(binding.id, self.tab_id, self.epoch); }
         self.dirty = true;
@@ -1670,6 +1701,10 @@ impl Worker {
         };
         self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent: fixed });
         self.send(FromContent::Frame(frame));
+        #[cfg(target_os = "android")]
+        if let Some(at) = self.commit_at.take() {
+            crate::gui::memlog::log_line(&format!("first_paint commit_to_frame={:?}", at.elapsed()));
+        }
         if let (Some(start), Some(present), Some(raster)) = (video_paint, present_end, raster_end) {
             let end = Instant::now();
             self.page.as_mut().unwrap().finish_video_paint(video_paint);

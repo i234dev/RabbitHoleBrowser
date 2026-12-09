@@ -8,6 +8,7 @@
 //! thread that owns the fonts and paints.
 
 pub mod animations;
+pub mod census;
 pub mod consent;
 mod cosmetic;
 pub mod diff;

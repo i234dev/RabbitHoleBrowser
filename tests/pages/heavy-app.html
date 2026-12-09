@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heavy synthetic app</title>
+<style>
+  body { font: 14px/1.4 sans-serif; margin: 0; }
+  #app { padding: 8px; }
+  .row { display: flex; gap: 6px; padding: 2px 4px; border-bottom: 1px solid #ddd; }
+  .row .name { flex: 1 1 auto; }
+  .row .tag { flex: 0 0 90px; color: #555; }
+  .row.alt { background: #f6f6fa; }
+  .card { margin: 4px; padding: 6px; border: 1px solid #ccd; border-radius: 4px; }
+  #status { position: fixed; top: 0; right: 0; background: #223; color: #fff; padding: 2px 6px; }
+</style>
+</head>
+<body>
+<div id="status">starting</div>
+<div id="app"></div>
+<script>
+"use strict";
+// A deterministic component-framework style workload: class instances,
+// closures, props objects, registries, repeated strings, a large JSON
+// payload and a template-built DOM. No network, no randomness.
+(function () {
+  var seed = 12345;
+  function rnd() { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+  function ri(n) { return Math.floor(rnd() * n); }
+
+  var KEYS = ['id', 'label', 'title', 'variant', 'size', 'disabled', 'selected', 'index', 'href', 'icon', 'kind', 'status', 'count', 'tone'];
+  var WORDS = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india', 'juliet', 'kilo', 'lima', 'mike', 'november', 'oscar', 'papa', 'quebec', 'romeo', 'sierra', 'tango'];
+
+  function makeProps(i) {
+    var n = 3 + (i % 10);
+    var p = {};
+    for (var k = 0; k < n; k++) {
+      var key = KEYS[(i + k) % KEYS.length];
+      var m = (i + k) % 4;
+      // Equal strings built by concatenation (not interned literals).
+      p[key] = m === 0 ? i : m === 1 ? 'label-' + (i % 700) + '-' + WORDS[i % WORDS.length] : m === 2 ? (i % 3 === 0) : ['x', i % 50].join(':');
+    }
+    return p;
+  }
+
+  class Component {
+    constructor(props, parent, registry) {
+      this.props = props;
+      this.parent = parent;
+      this.children = [];
+      this.state = { open: false, hover: false, n: 0 };
+      this.listeners = [];
+      this.uid = registry.size;
+      this.name = 'Comp' + (this.uid % 97);
+      this.cls = 'c-' + (this.uid % 40) + ' ' + 'v-' + (this.uid % 7);
+      registry.set(this.uid, this);
+    }
+    on(type, fn) { this.listeners.push({ type: type, fn: fn }); }
+    add(child) { this.children.push(child); return child; }
+  }
+  class Button extends Component {
+    constructor(props, parent, registry) {
+      super(props, parent, registry);
+      var self = this;
+      this.on('click', function () { self.state.n++; });
+      this.on('hover', function (e) { self.state.hover = !!e; });
+      this.render = function () { return self.props.label + ':' + self.state.n; };
+    }
+  }
+  class List extends Component {
+    constructor(props, parent, registry) {
+      super(props, parent, registry);
+      this.items = [];
+      this.on('scroll', () => this.items.length);
+    }
+  }
+
+  var registry = new Map();
+  var mounted = new Set();
+  var byName = new Map();
+  var roots = [];
+  var N = 45000;
+  var cur = null;
+  for (var i = 0; i < N; i++) {
+    var props = makeProps(i);
+    var c;
+    if (i % 9 === 0) { cur = new List(props, null, registry); roots.push(cur); c = cur; }
+    else { c = new Button(props, cur, registry); cur.add(c); cur.items.push(props.label || i); }
+    mounted.add(c);
+    var bucket = byName.get(c.name);
+    if (!bucket) { bucket = []; byName.set(c.name, bucket); }
+    bucket.push(c);
+  }
+
+  // Long strings: ropes built by concatenation, some flattened.
+  var longs = [];
+  for (var j = 0; j < 300; j++) {
+    var s = '';
+    for (var q = 0; q < 200; q++) s += WORDS[(j + q) % WORDS.length] + ' ';
+    if (j % 2 === 0) s.charCodeAt(5); // flattens
+    longs.push(s);
+  }
+  var dupes = [];
+  for (var d = 0; d < 20000; d++) dupes.push('section/' + (d % 300) + '/item/' + (d % 17));
+
+  // A large JSON payload (about 5 MB), parsed and kept.
+  var rows = [];
+  for (var r = 0; r < 22000; r++) {
+    rows.push({ id: r, name: 'Row number ' + r + ' ' + WORDS[r % 20], tags: [WORDS[r % 20], WORDS[(r * 7) % 20]], score: (r % 1000) / 10, nested: { a: r, b: 'v' + (r % 100), ok: r % 2 === 0 }, text: WORDS.join(' ').repeat(1 + r % 2) });
+  }
+  var payload = JSON.stringify({ version: 3, rows: rows });
+  rows = null;
+  var data = JSON.parse(payload);
+  var payloadLength = payload.length;
+  payload = null;
+
+  // Template-built DOM, about 20000 elements.
+  var app = document.getElementById('app');
+  var frag = document.createDocumentFragment();
+  var domRefs = [];
+  for (var s2 = 0; s2 < 400; s2++) {
+    var section = document.createElement('section');
+    section.className = 'card';
+    section.setAttribute('data-section', String(s2));
+    var h = document.createElement('h3');
+    h.textContent = 'Section ' + s2;
+    section.appendChild(h);
+    for (var k = 0; k < 16; k++) {
+      var row = document.createElement('div');
+      row.className = 'row' + (k % 2 ? ' alt' : '');
+      row.setAttribute('data-id', s2 + '-' + k);
+      row.setAttribute('aria-label', 'Row ' + k + ' of section ' + s2);
+      var name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = data.rows[(s2 * 16 + k) % data.rows.length].name;
+      var tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = WORDS[(s2 + k) % 20];
+      var b = document.createElement('b');
+      b.textContent = String(k);
+      row.appendChild(name); row.appendChild(tag); row.appendChild(b);
+      (function (comp) { row.addEventListener('click', function () { comp.state.n++; }); })(registry.get((s2 * 16 + k) % N));
+      domRefs.push(row);
+      section.appendChild(row);
+    }
+    frag.appendChild(section);
+  }
+  app.appendChild(frag);
+
+  window.__app = { registry: registry, mounted: mounted, byName: byName, roots: roots, longs: longs, dupes: dupes, data: data, domRefs: domRefs };
+  document.getElementById('status').textContent = 'ready ' + registry.size + ' components, ' + domRefs.length + ' rows, payload ' + payloadLength;
+  console.log('heavy-app ready', registry.size, domRefs.length, payloadLength);
+  // Light periodic activity so the page keeps running.
+  var tick = 0;
+  setInterval(function () { tick++; window.__app.mounted.size; }, 1000);
+  // `?loop`: navigate away after a while (memory measurements of a navigation).
+  if (location.search.indexOf('loop') >= 0) setTimeout(function () { location.href = 'light.html?loop'; }, 25000);
+})();
+</script>
+</body>
+</html>

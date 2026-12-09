@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Light page</title></head>
+<body><h1>Light page</h1><p>A tiny document to navigate to.</p><script>
+// `?loop`: go back to the heavy page after a while (measurement helper).
+if (location.search.indexOf('loop') >= 0) setTimeout(function () { location.href = 'heavy-app.html?loop'; }, 10000);
+</script>
+</body></html>
